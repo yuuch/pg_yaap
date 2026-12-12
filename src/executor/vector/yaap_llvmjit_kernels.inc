@@ -1156,11 +1156,55 @@ yaap_llvmjit_compile_agg_kernel(const YaapAggJitRequest *req,
 		return false;
 	}
 
+	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
+	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_agg_request(req) : 0ULL;
+	char gather_name[128];
+	char batch_name[128];
+	if (use_obj_cache)
+	{
+		std::snprintf(gather_name, sizeof(gather_name), "yaap_ag_%016llx_g",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(batch_name, sizeof(batch_name), "yaap_ag_%016llx_b",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t g_addr = 0, b_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash, YAAP_JIT_OBJ_AGG,
+			gather_name, &g_addr, batch_name, &b_addr,
+			&hit_handle, &link_ns, &llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->gather_fn = reinterpret_cast<YaapCompiledAggGatherFn>(static_cast<uintptr_t>(g_addr));
+			out->batch_ptrs_fn = reinterpret_cast<YaapCompiledAggBatchPtrsFn>(static_cast<uintptr_t>(b_addr));
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(gather_name, sizeof(gather_name), "pg_yaap_agg_gather_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(batch_name, sizeof(batch_name), "pg_yaap_agg_batch_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
 	const auto t_ir_start = std::chrono::steady_clock::now();
 	LLVMOrcThreadSafeContextRef tsc = nullptr;
 	LLVMContextRef lc = nullptr;
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
+		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_AGG : 0u);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
@@ -1168,14 +1212,6 @@ yaap_llvmjit_compile_agg_kernel(const YaapAggJitRequest *req,
 	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_agg_jit", lc);
 	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
 	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
-
-	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-	char gather_name[128];
-	char batch_name[128];
-	std::snprintf(gather_name, sizeof(gather_name), "pg_yaap_agg_gather_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(batch_name, sizeof(batch_name), "pg_yaap_agg_batch_%llu",
-				  static_cast<unsigned long long>(serial));
 
 	if (build_agg_kernel_fn(mod, req, gather_name, /*is_gather=*/true) == nullptr ||
 		build_agg_kernel_fn(mod, req, batch_name, /*is_gather=*/false) == nullptr)
@@ -1199,7 +1235,8 @@ yaap_llvmjit_compile_agg_kernel(const YaapAggJitRequest *req,
 	if (!optimize_and_link_module_locked(mod, tsc, req->opt_tier,
 										 gather_name, &gather_addr,
 										 batch_name, &batch_addr,
-										 &handle, &opt_ns, &codegen_ns, &llvm_err))
+										 &handle, &opt_ns, &codegen_ns, &llvm_err,
+										 key_hash, use_obj_cache ? YAAP_JIT_OBJ_AGG : 0u))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
@@ -1649,11 +1686,55 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 		return false;
 	}
 
+	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
+	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_join_request(req) : 0ULL;
+	char hash_name[128];
+	char match_name[128];
+	if (use_obj_cache)
+	{
+		std::snprintf(hash_name, sizeof(hash_name), "yaap_jp_%016llx_h",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(match_name, sizeof(match_name), "yaap_jp_%016llx_m",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t h_addr = 0, m_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash, YAAP_JIT_OBJ_JOIN_PROBE,
+			hash_name, &h_addr, match_name, &m_addr,
+			&hit_handle, &link_ns, &llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->hash_batch_fn = reinterpret_cast<YaapCompiledJoinHashBatchFn>(static_cast<uintptr_t>(h_addr));
+			out->match_key_fn = reinterpret_cast<YaapCompiledJoinMatchKeyFn>(static_cast<uintptr_t>(m_addr));
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(hash_name, sizeof(hash_name), "pg_yaap_join_hash_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(match_name, sizeof(match_name), "pg_yaap_join_match_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
 	const auto t_ir_start = std::chrono::steady_clock::now();
 	LLVMOrcThreadSafeContextRef tsc = nullptr;
 	LLVMContextRef lc = nullptr;
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
+		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_JOIN_PROBE : 0u);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
@@ -1661,14 +1742,6 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_join_probe_jit", lc);
 	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
 	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
-
-	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-	char hash_name[128];
-	char match_name[128];
-	std::snprintf(hash_name, sizeof(hash_name), "pg_yaap_join_hash_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(match_name, sizeof(match_name), "pg_yaap_join_match_%llu",
-				  static_cast<unsigned long long>(serial));
 
 	if (build_join_hash_batch_fn(mod, req, hash_name) == nullptr ||
 		build_join_match_key_fn(mod, req, match_name) == nullptr)
@@ -1692,7 +1765,8 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 	if (!optimize_and_link_module_locked(mod, tsc, req->opt_tier,
 										 hash_name, &hash_addr,
 										 match_name, &match_addr,
-										 &handle, &opt_ns, &codegen_ns, &llvm_err))
+										 &handle, &opt_ns, &codegen_ns, &llvm_err,
+										 key_hash, use_obj_cache ? YAAP_JIT_OBJ_JOIN_PROBE : 0u))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;

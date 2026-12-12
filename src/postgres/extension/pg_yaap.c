@@ -27,6 +27,9 @@
 #include "parser/scansup.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
+#include "storage/shmem.h"
+#include "utils/builtins.h"
+#include "vector/yaap_jit_shm_cache.hpp"
 #include "storage/lwlock.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -301,6 +304,49 @@ pg_yaap_extract_plan_id(const PlannedStmt *stmt)
 }
 
 
+
+static shmem_request_hook_type prev_shmem_request_hook = NULL;
+static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+
+static void
+pg_yaap_shmem_request(void)
+{
+	if (prev_shmem_request_hook)
+		prev_shmem_request_hook();
+	pg_yaap_jit_shm_request();
+}
+
+static void
+pg_yaap_shmem_startup(void)
+{
+	if (prev_shmem_startup_hook)
+		prev_shmem_startup_hook();
+	pg_yaap_jit_shm_startup();
+}
+
+PG_FUNCTION_INFO_V1(pg_yaap_jit_shm_cache_stats);
+Datum
+pg_yaap_jit_shm_cache_stats(PG_FUNCTION_ARGS)
+{
+	YaapJitShmCacheStats st;
+	char buf[512];
+	pg_yaap_jit_shm_cache_get_stats(&st);
+	snprintf(buf, sizeof(buf),
+		"active=%d entries=%u/%u compiling=%u bytes_used=%u/%u hits=%llu misses=%llu stores=%llu single_flight_waits=%llu ring_resets=%llu bytes_stored=%llu",
+		st.active ? 1 : 0,
+		st.ready_entries,
+		st.max_slots,
+		st.compiling_entries,
+		st.data_used,
+		st.data_capacity,
+		(unsigned long long) st.hits,
+		(unsigned long long) st.misses,
+		(unsigned long long) st.stores,
+		(unsigned long long) st.single_flight_waits,
+		(unsigned long long) st.ring_resets,
+		(unsigned long long) st.bytes_stored);
+	PG_RETURN_TEXT_P(cstring_to_text(buf));
+}
 
 void _PG_init(void);
 void _PG_fini(void);
@@ -1407,6 +1453,15 @@ _PG_init(void)
 	pg_yaap_register_gucs();
 	pg_yaap_init_state_table();
 	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
+
+	if (process_shared_preload_libraries_in_progress)
+	{
+		prev_shmem_request_hook = shmem_request_hook;
+		shmem_request_hook = pg_yaap_shmem_request;
+
+		prev_shmem_startup_hook = shmem_startup_hook;
+		shmem_startup_hook = pg_yaap_shmem_startup;
+	}
 
 	prev_planner_hook = planner_hook;
 	planner_hook = pg_yaap_planner_hook;

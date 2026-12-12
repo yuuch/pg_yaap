@@ -1,4 +1,5 @@
 #include "vector/yaap_jit_kernel_host.hpp"
+#include "vector/yaap_jit_shm_cache.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
 extern "C" {
@@ -191,7 +192,8 @@ pg_yaap_get_or_compile_micro_kernel(
 			return true;
 		}
 	}
-	if (cache_only)
+	if (cache_only &&
+	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_micro_request(req), YAAP_JIT_OBJ_MICRO_KERNEL))
 		return false;
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
@@ -256,7 +258,8 @@ pg_yaap_get_or_compile_agg_kernel(
 			return true;
 		}
 	}
-	if (cache_only)
+	if (cache_only &&
+	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_agg_request(req), YAAP_JIT_OBJ_AGG))
 		return false;
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
@@ -326,7 +329,8 @@ pg_yaap_get_or_compile_join_probe_kernel(
 			return true;
 		}
 	}
-	if (cache_only)
+	if (cache_only &&
+	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_join_request(req), YAAP_JIT_OBJ_JOIN_PROBE))
 		return false;
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();

@@ -64,7 +64,11 @@ struct YaapSingletonOrcEngine {
 	uint64_t total_modules_compiled = 0;
 	uint64_t live_tracked_modules = 0;
 	uint64_t evicted_modules = 0;
+	uint64_t object_cache_hits = 0;
+	uint64_t object_cache_stores = 0;
 };
+
+static YaapJitObjCacheCallbacks g_obj_cache_cbs{};
 
 struct YaapOrcModuleHandle {
 	LLVMOrcResourceTrackerRef rt = nullptr;
@@ -1467,78 +1471,29 @@ yaap_llvmjit_get_engine_stats(YaapJitEngineStats *out_stats)
 	out_stats->total_modules_compiled = g_engine.total_modules_compiled;
 	out_stats->live_tracked_modules = g_engine.live_tracked_modules;
 	out_stats->evicted_modules = g_engine.evicted_modules;
+	out_stats->object_cache_hits = g_engine.object_cache_hits;
+	out_stats->object_cache_stores = g_engine.object_cache_stores;
+}
+
+static void
+yaap_llvmjit_set_object_cache_callbacks(const YaapJitObjCacheCallbacks *cbs)
+{
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	if (cbs == nullptr)
+		std::memset(&g_obj_cache_cbs, 0, sizeof(g_obj_cache_cbs));
+	else
+		g_obj_cache_cbs = *cbs;
 }
 
 static bool
-optimize_and_link_module_locked(LLVMModuleRef mod,
-								LLVMOrcThreadSafeContextRef tsc,
-								uint8_t opt_tier,
-								const char *sym0_name,
-								uint64_t *out_sym0_addr,
-								const char *sym1_name,
-								uint64_t *out_sym1_addr,
-								YaapOrcModuleHandle **out_handle,
-								uint64_t *out_opt_ns,
-								uint64_t *out_codegen_ns,
-								std::string *out_err)
+link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
+						  const char *sym0_name,
+						  uint64_t *out_sym0_addr,
+						  const char *sym1_name,
+						  uint64_t *out_sym1_addr,
+						  YaapOrcModuleHandle **out_handle,
+						  std::string *out_err)
 {
-	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
-	const auto t_opt_start = std::chrono::steady_clock::now();
-
-	LLVMTargetMachineRef pass_tm = pass_target_machine_for_tier_locked(eff_tier);
-	if (pass_tm == nullptr)
-	{
-		LLVMDisposeModule(mod);
-		LLVMOrcDisposeThreadSafeContext(tsc);
-		if (out_err != nullptr)
-			*out_err = "persistent TargetMachine unavailable";
-		return false;
-	}
-
-	{
-		LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-		LLVMErrorRef pass_err = LLVMRunPasses(mod, pass_pipeline_for_tier(eff_tier), pass_tm, opts);
-		LLVMDisposePassBuilderOptions(opts);
-		if (consume_llvm_error(pass_err, out_err))
-		{
-			LLVMDisposeModule(mod);
-			LLVMOrcDisposeThreadSafeContext(tsc);
-			return false;
-		}
-	}
-
-	const auto t_opt_end = std::chrono::steady_clock::now();
-	*out_opt_ns = static_cast<uint64_t>(
-		std::chrono::duration_cast<std::chrono::nanoseconds>(t_opt_end - t_opt_start).count());
-
-	/*
-	 * Emit object code directly via our persistent singleton TargetMachine
-	 * rather than LLVMOrcLLJITAddLLVMIRModuleWithRT: LLJIT's default
-	 * ConcurrentIRCompiler calls JTMB.createTargetMachine() (~10.5 ms on
-	 * AArch64 LLVM 22) on every module! Emitting straight to an in-memory
-	 * object buffer reuses pass_tm in ~0.2-0.8 ms and lets us immediately
-	 * free LLVMModule + LLVMContext so cached kernels retain zero IR memory.
-	 */
-	LLVMMemoryBufferRef obj_buf = nullptr;
-	char *emit_err = nullptr;
-	if (LLVMTargetMachineEmitToMemoryBuffer(pass_tm, mod, LLVMObjectFile, &emit_err, &obj_buf) != 0 ||
-		obj_buf == nullptr)
-	{
-		if (out_err != nullptr)
-			*out_err = (emit_err != nullptr) ? emit_err : "LLVMTargetMachineEmitToMemoryBuffer failed";
-		if (emit_err != nullptr)
-			LLVMDisposeMessage(emit_err);
-		LLVMDisposeModule(mod);
-		LLVMOrcDisposeThreadSafeContext(tsc);
-		return false;
-	}
-	if (emit_err != nullptr)
-		LLVMDisposeMessage(emit_err);
-
-	/* IR module & context are no longer needed once object buffer is emitted */
-	LLVMDisposeModule(mod);
-	LLVMOrcDisposeThreadSafeContext(tsc);
-
 	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(g_engine.lljit);
 	LLVMOrcResourceTrackerRef rt = LLVMOrcJITDylibCreateResourceTracker(main_jd);
 	if (rt == nullptr)
@@ -1589,16 +1544,161 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 		maybe_append_perf_map_entry_locked(addr1, 0x400, sym1_name);
 	}
 
-	const auto t_cg_end = std::chrono::steady_clock::now();
-	*out_codegen_ns = static_cast<uint64_t>(
-		std::chrono::duration_cast<std::chrono::nanoseconds>(t_cg_end - t_opt_end).count());
-
 	auto *handle = new YaapOrcModuleHandle();
 	handle->rt = rt;
 	handle->generation = g_engine.generation;
-	++g_engine.total_modules_compiled;
 	++g_engine.live_tracked_modules;
 	*out_handle = handle;
+	return true;
+}
+
+/* Returns 1 on HIT, 0 on MISS, -1 on link failure. */
+static int
+try_load_from_obj_cache_locked(uint64_t key_hash,
+							   uint32_t kind_tag,
+							   const char *sym0_name,
+							   uint64_t *out_sym0_addr,
+							   const char *sym1_name,
+							   uint64_t *out_sym1_addr,
+							   YaapOrcModuleHandle **out_handle,
+							   uint64_t *out_link_ns,
+							   std::string *out_err)
+{
+	if (g_obj_cache_cbs.lookup == nullptr)
+		return 0;
+	const void *bytes = nullptr;
+	size_t len = 0;
+	void *lease = nullptr;
+	if (!g_obj_cache_cbs.lookup(g_obj_cache_cbs.user_ctx, key_hash, kind_tag,
+								&bytes, &len, &lease))
+		return 0;
+
+	const auto t_link_start = std::chrono::steady_clock::now();
+	LLVMMemoryBufferRef obj_buf = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+		static_cast<const char *>(bytes), len, "yaap_pic_cached_obj");
+	if (g_obj_cache_cbs.release != nullptr)
+		g_obj_cache_cbs.release(g_obj_cache_cbs.user_ctx, lease);
+
+	if (obj_buf == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "failed to copy cached PIC object buffer";
+		return -1;
+	}
+	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
+								   sym1_name, out_sym1_addr, out_handle, out_err))
+		return -1;
+
+	const auto t_link_end = std::chrono::steady_clock::now();
+	*out_link_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_link_end - t_link_start).count());
+	++g_engine.object_cache_hits;
+	return 1;
+}
+
+static inline void
+abort_obj_cache_compile_if_active(uint64_t key_hash, uint32_t kind_tag)
+{
+	if (kind_tag != 0 && g_obj_cache_cbs.abort_compile != nullptr)
+		g_obj_cache_cbs.abort_compile(g_obj_cache_cbs.user_ctx, key_hash, kind_tag);
+}
+
+static bool
+optimize_and_link_module_locked(LLVMModuleRef mod,
+								LLVMOrcThreadSafeContextRef tsc,
+								uint8_t opt_tier,
+								const char *sym0_name,
+								uint64_t *out_sym0_addr,
+								const char *sym1_name,
+								uint64_t *out_sym1_addr,
+								YaapOrcModuleHandle **out_handle,
+								uint64_t *out_opt_ns,
+								uint64_t *out_codegen_ns,
+								std::string *out_err,
+								uint64_t cache_key_hash = 0,
+								uint32_t cache_kind_tag = 0)
+{
+	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
+	const auto t_opt_start = std::chrono::steady_clock::now();
+
+	LLVMTargetMachineRef pass_tm = pass_target_machine_for_tier_locked(eff_tier);
+	if (pass_tm == nullptr)
+	{
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+		if (out_err != nullptr)
+			*out_err = "persistent TargetMachine unavailable";
+		return false;
+	}
+
+	{
+		LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+		LLVMErrorRef pass_err = LLVMRunPasses(mod, pass_pipeline_for_tier(eff_tier), pass_tm, opts);
+		LLVMDisposePassBuilderOptions(opts);
+		if (consume_llvm_error(pass_err, out_err))
+		{
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+			LLVMDisposeModule(mod);
+			LLVMOrcDisposeThreadSafeContext(tsc);
+			return false;
+		}
+	}
+
+	const auto t_opt_end = std::chrono::steady_clock::now();
+	*out_opt_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_opt_end - t_opt_start).count());
+
+	/*
+	 * Emit object code directly via our persistent singleton TargetMachine
+	 * rather than LLVMOrcLLJITAddLLVMIRModuleWithRT: LLJIT's default
+	 * ConcurrentIRCompiler calls JTMB.createTargetMachine() (~10.5 ms on
+	 * AArch64 LLVM 22) on every module! Emitting straight to an in-memory
+	 * object buffer reuses pass_tm in ~0.2-0.8 ms and lets us immediately
+	 * free LLVMModule + LLVMContext so cached kernels retain zero IR memory.
+	 */
+	LLVMMemoryBufferRef obj_buf = nullptr;
+	char *emit_err = nullptr;
+	if (LLVMTargetMachineEmitToMemoryBuffer(pass_tm, mod, LLVMObjectFile, &emit_err, &obj_buf) != 0 ||
+		obj_buf == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = (emit_err != nullptr) ? emit_err : "LLVMTargetMachineEmitToMemoryBuffer failed";
+		if (emit_err != nullptr)
+			LLVMDisposeMessage(emit_err);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		return false;
+	}
+	if (emit_err != nullptr)
+		LLVMDisposeMessage(emit_err);
+
+	/* IR module & context are no longer needed once object buffer is emitted */
+	LLVMDisposeModule(mod);
+	LLVMOrcDisposeThreadSafeContext(tsc);
+
+	/* Publish relocatable PIC object bytes to cross-process shared cache before LLJIT takes ownership */
+	if (cache_kind_tag != 0 && g_obj_cache_cbs.store != nullptr)
+	{
+		const char *obj_bytes = LLVMGetBufferStart(obj_buf);
+		const size_t obj_len = LLVMGetBufferSize(obj_buf);
+		if (obj_bytes != nullptr && obj_len > 0)
+		{
+			g_obj_cache_cbs.store(g_obj_cache_cbs.user_ctx, cache_key_hash, cache_kind_tag,
+								  obj_bytes, obj_len);
+			++g_engine.object_cache_stores;
+		}
+	}
+
+	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
+								   sym1_name, out_sym1_addr, out_handle, out_err))
+		return false;
+
+	const auto t_cg_end = std::chrono::steady_clock::now();
+	*out_codegen_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_cg_end - t_opt_end).count());
+	++g_engine.total_modules_compiled;
 	return true;
 }
 
@@ -1631,11 +1731,64 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		return false;
 	}
 
+	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
+	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_deform_request(req) : 0ULL;
+	char funcname[128];
+	char inner_funcname[144];
+	char batch_funcname[128];
+	if (use_obj_cache)
+	{
+		std::snprintf(funcname, sizeof(funcname), "yaap_df_%016llx_s",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(inner_funcname, sizeof(inner_funcname), "yaap_df_%016llx_i",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(batch_funcname, sizeof(batch_funcname), "yaap_df_%016llx_b",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t s_addr = 0, b_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash, YAAP_JIT_OBJ_DEFORM,
+			funcname, &s_addr,
+			req->want_batch ? batch_funcname : nullptr,
+			req->want_batch ? &b_addr : nullptr,
+			&hit_handle, &link_ns, &llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->scalar_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(s_addr));
+			out->batch_fn = req->want_batch
+				? reinterpret_cast<void *>(static_cast<uintptr_t>(b_addr))
+				: nullptr;
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(funcname, sizeof(funcname), "pg_yaap_deform_to_chunk_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(inner_funcname, sizeof(inner_funcname), "pg_yaap_deform_inner_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(batch_funcname, sizeof(batch_funcname), "pg_yaap_deform_batch_to_chunk_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
 	const auto t_ir_start = std::chrono::steady_clock::now();
 	LLVMOrcThreadSafeContextRef tsc = nullptr;
 	LLVMContextRef lc = nullptr;
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
+		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
@@ -1648,17 +1801,6 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		? LLVMInt64TypeInContext(lc)
 		: LLVMInt32TypeInContext(lc);
 	LLVMTypeRef type_heap_tuple_header = build_heap_tuple_header_llvm_type(lc, req->layout);
-
-	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-	char funcname[128];
-	char inner_funcname[144];
-	char batch_funcname[128];
-	std::snprintf(funcname, sizeof(funcname), "pg_yaap_deform_to_chunk_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(inner_funcname, sizeof(inner_funcname), "pg_yaap_deform_inner_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(batch_funcname, sizeof(batch_funcname), "pg_yaap_deform_batch_to_chunk_%llu",
-				  static_cast<unsigned long long>(serial));
 
 	const char *body_name = req->want_batch ? inner_funcname : funcname;
 	LLVMValueRef v_body_fn =
@@ -1733,7 +1875,9 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 										 &handle,
 										 &opt_ns,
 										 &codegen_ns,
-										 &llvm_err))
+										 &llvm_err,
+										 key_hash,
+										 use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
@@ -1809,11 +1953,55 @@ yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
 		return false;
 	}
 
+	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
+	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_micro_request(req) : 0ULL;
+	char dense_name[128];
+	char general_name[128];
+	if (use_obj_cache)
+	{
+		std::snprintf(dense_name, sizeof(dense_name), "yaap_mk_%016llx_d",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(general_name, sizeof(general_name), "yaap_mk_%016llx_g",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t d_addr = 0, g_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash, YAAP_JIT_OBJ_MICRO_KERNEL,
+			dense_name, &d_addr, general_name, &g_addr,
+			&hit_handle, &link_ns, &llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->dense_nonnull_fn = reinterpret_cast<YaapCompiledBatchKernelFn>(static_cast<uintptr_t>(d_addr));
+			out->general_fn = reinterpret_cast<YaapCompiledBatchKernelFn>(static_cast<uintptr_t>(g_addr));
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(dense_name, sizeof(dense_name), "pg_yaap_pic_micro_dense_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(general_name, sizeof(general_name), "pg_yaap_pic_micro_general_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
 	const auto t_ir_start = std::chrono::steady_clock::now();
 	LLVMOrcThreadSafeContextRef tsc = nullptr;
 	LLVMContextRef lc = nullptr;
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
+		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_MICRO_KERNEL : 0u);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
@@ -1821,14 +2009,6 @@ yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
 	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_pic_micro", lc);
 	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
 	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
-
-	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-	char dense_name[128];
-	char general_name[128];
-	std::snprintf(dense_name, sizeof(dense_name), "pg_yaap_pic_micro_dense_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(general_name, sizeof(general_name), "pg_yaap_pic_micro_general_%llu",
-				  static_cast<unsigned long long>(serial));
 
 	if (build_pic_micro_kernel_v2_fn(mod, req, dense_name, /*dense_nonnull=*/true) == nullptr ||
 		build_pic_micro_kernel_v2_fn(mod, req, general_name, /*dense_nonnull=*/false) == nullptr)
@@ -1859,7 +2039,9 @@ yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
 										 &handle,
 										 &opt_ns,
 										 &codegen_ns,
-										 &llvm_err))
+										 &llvm_err,
+										 key_hash,
+										 use_obj_cache ? YAAP_JIT_OBJ_MICRO_KERNEL : 0u))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
@@ -1903,5 +2085,6 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->get_engine_stats = yaap_llvmjit_get_engine_stats;
 	out_vtable->compile_agg_kernel = yaap_llvmjit_compile_agg_kernel;
 	out_vtable->compile_join_probe_kernel = yaap_llvmjit_compile_join_probe_kernel;
+	out_vtable->set_object_cache_callbacks = yaap_llvmjit_set_object_cache_callbacks;
 	return true;
 }

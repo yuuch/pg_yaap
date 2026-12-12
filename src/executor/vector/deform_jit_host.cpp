@@ -14,6 +14,7 @@ extern "C" {
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/yaap_jit_provider.h"
 #include "vector/yaap_jit_kernel_host.hpp"
+#include "vector/yaap_jit_shm_cache.hpp"
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -479,6 +480,13 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	g_provider.vtable = vt;
 	g_provider.available = true;
 	g_provider.unavailable_reason.clear();
+
+	if (g_provider.vtable.set_object_cache_callbacks != nullptr)
+	{
+		YaapJitObjCacheCallbacks shm_cbs{};
+		if (pg_yaap_jit_shm_cache_get_callbacks(&shm_cbs))
+			g_provider.vtable.set_object_cache_callbacks(&shm_cbs);
+	}
 
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: loaded JIT provider pid=%d name=%s path=%s",

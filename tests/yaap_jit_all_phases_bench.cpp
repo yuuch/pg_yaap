@@ -590,6 +590,137 @@ RunPhase3TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
 
 }  // namespace
 
+
+/* ============================================================================
+ * Phase 5: Cross-Process PIC Relocatable Object (.o) Cache Microbenchmark
+ * ============================================================================ */
+struct MemObjCache {
+	struct Entry {
+		uint64_t key_hash;
+		uint32_t kind_tag;
+		std::vector<uint8_t> bytes;
+	};
+	std::vector<Entry> entries;
+	uint64_t hits = 0;
+	uint64_t stores = 0;
+};
+
+static int
+MemObjCacheLookup(void *ctx, uint64_t key_hash, uint32_t kind_tag,
+				  const void **out_bytes, size_t *out_len, void **out_lease)
+{
+	auto *c = static_cast<MemObjCache *>(ctx);
+	for (const auto &e : c->entries)
+	{
+		if (e.key_hash == key_hash && e.kind_tag == kind_tag)
+		{
+			++c->hits;
+			*out_bytes = e.bytes.data();
+			*out_len = e.bytes.size();
+			*out_lease = nullptr;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+MemObjCacheStore(void *ctx, uint64_t key_hash, uint32_t kind_tag,
+				 const void *bytes, size_t len)
+{
+	auto *c = static_cast<MemObjCache *>(ctx);
+	MemObjCache::Entry e;
+	e.key_hash = key_hash;
+	e.kind_tag = kind_tag;
+	e.bytes.assign(static_cast<const uint8_t *>(bytes),
+				   static_cast<const uint8_t *>(bytes) + len);
+	c->entries.push_back(std::move(e));
+	++c->stores;
+}
+
+static void
+TestPhase5PicObjectCache(const YaapJitProviderVTable &vt, bool run_bench)
+{
+	Check(vt.set_object_cache_callbacks != nullptr, "Phase 5 set_object_cache_callbacks present");
+	MemObjCache cache;
+	YaapJitObjCacheCallbacks cbs{};
+	cbs.user_ctx = &cache;
+	cbs.lookup = MemObjCacheLookup;
+	cbs.store = MemObjCacheStore;
+	cbs.abort_compile = nullptr;
+	cbs.release = nullptr;
+	vt.set_object_cache_callbacks(&cbs);
+
+	YaapAggJitDescABI aggs[4]{};
+	aggs[0] = {YAAP_AGG_JIT_SUM_INT64, YAAP_AGG_IN_INT64, 0, 0};
+	aggs[1] = {YAAP_AGG_JIT_COUNT_STAR, YAAP_AGG_IN_INT64, 0, 16};
+	aggs[2] = {YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 1, 24};
+	aggs[3] = {YAAP_AGG_JIT_MIN_INT64, YAAP_AGG_IN_INT64, 0, 56};
+
+	YaapAggJitRequest req{};
+	req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+	req.row_width = 72;
+	req.agg_count = 4;
+	req.num_in_cols = 2;
+	req.aggs = aggs;
+
+	char err[256]{};
+	YaapAggJitCompileResult cold{};
+	Check(vt.compile_agg_kernel(&req, &cold, err, sizeof(err)), "Phase 5 cold compile");
+	Check(cache.stores == 1 && cache.hits == 0, "Phase 5 cold miss stored .o");
+	const size_t obj_bytes = cache.entries[0].bytes.size();
+	vt.release_context(cold.context);
+
+	YaapAggJitCompileResult warm{};
+	Check(vt.compile_agg_kernel(&req, &warm, err, sizeof(err)), "Phase 5 warm .o reload");
+	Check(cache.hits == 1 && warm.ir_build_ns == 0 && warm.opt_pass_ns == 0,
+		  "Phase 5 warm hit skipped IR+opt+codegen");
+
+	constexpr uint16_t N = 16;
+	int64_t c0[N], c1[N];
+	uint16_t rows[N];
+	alignas(8) uint8_t state[72]{};
+	uint8_t *ptrs[N];
+	int64_t ref_sum0 = 0, ref_min0 = INT64_MAX;
+	for (uint16_t i = 0; i < N; ++i)
+	{
+		c0[i] = 100 + i * 3;
+		c1[i] = 500 - i * 7;
+		rows[i] = i;
+		ptrs[i] = state;
+		ref_sum0 += c0[i];
+		if (c0[i] < ref_min0) ref_min0 = c0[i];
+	}
+	YaapColumnSliceABI slices[2]{};
+	slices[0].data = reinterpret_cast<uint8_t *>(c0);
+	slices[0].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	slices[1].data = reinterpret_cast<uint8_t *>(c1);
+	slices[1].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	YaapJitRuntimeContext rt{};
+	rt.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+	warm.batch_ptrs_fn(&rt, ptrs, slices, rows, N);
+	int64_t got_sum0 = 0, got_cnt = 0, got_min0 = 0;
+	std::memcpy(&got_sum0, state + 0, 8);
+	std::memcpy(&got_cnt, state + 16, 8);
+	std::memcpy(&got_min0, state + 56, 8);
+	Check(got_sum0 == ref_sum0 && got_cnt == N && got_min0 == ref_min0,
+		  "Phase 5 reloaded PIC .o bit-exact execution");
+	vt.release_context(warm.context);
+	vt.set_object_cache_callbacks(nullptr);
+
+	if (run_bench)
+	{
+		const double cold_ms = static_cast<double>(cold.compile_ns) / 1e6;
+		const double warm_ms = static_cast<double>(warm.compile_ns) / 1e6;
+		std::printf("[Phase 5] PIC Object (.o) Cache (obj_size=%zu bytes):\n", obj_bytes);
+		std::printf("  Cold LLVM Compile (LightO1) = %.3f ms\n", cold_ms);
+		std::printf("  Warm .o Reload (JITLink)    = %.3f ms (%.1fx faster)\n",
+					warm_ms, warm_ms > 0.0 ? cold_ms / warm_ms : 0.0);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -619,6 +750,7 @@ main(int argc, char **argv)
 	RunPhase1TestAndBench(vt, bench_mode);
 	RunPhase2TestAndBench(vt, bench_mode);
 	RunPhase3TestAndBench(vt, bench_mode);
+	TestPhase5PicObjectCache(vt, bench_mode);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

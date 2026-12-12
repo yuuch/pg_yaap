@@ -159,11 +159,43 @@ typedef struct YaapJoinProbeJitCompileResult {
 	uint64_t codegen_link_ns;
 } YaapJoinProbeJitCompileResult;
 
+typedef enum YaapJitObjKind {
+	YAAP_JIT_OBJ_DEFORM       = 1,
+	YAAP_JIT_OBJ_MICRO_KERNEL = 2,
+	YAAP_JIT_OBJ_AGG          = 3,
+	YAAP_JIT_OBJ_JOIN_PROBE   = 4
+} YaapJitObjKind;
+
+typedef struct YaapJitObjCacheCallbacks {
+	void *user_ctx;
+	/* Returns 1 on HIT (fills out_bytes/out_len/out_lease), 0 on MISS. */
+	int (*lookup)(void *user_ctx,
+				  uint64_t key_hash,
+				  uint32_t kind_tag,
+				  const void **out_bytes,
+				  size_t *out_len,
+				  void **out_lease);
+	/* Publishes newly emitted relocatable PIC object bytes to shared cache. */
+	void (*store)(void *user_ctx,
+				  uint64_t key_hash,
+				  uint32_t kind_tag,
+				  const void *bytes,
+				  size_t len);
+	/* Clears single-flight COMPILING slot if compilation fails. */
+	void (*abort_compile)(void *user_ctx,
+						  uint64_t key_hash,
+						  uint32_t kind_tag);
+	/* Releases temporary buffer returned by lookup(). */
+	void (*release)(void *user_ctx, void *lease);
+} YaapJitObjCacheCallbacks;
+
 typedef struct YaapJitEngineStats {
 	uint64_t lljit_init_count;
 	uint64_t total_modules_compiled;
 	uint64_t live_tracked_modules;
 	uint64_t evicted_modules;
+	uint64_t object_cache_hits;
+	uint64_t object_cache_stores;
 } YaapJitEngineStats;
 
 typedef struct YaapJitProviderVTable {
@@ -192,6 +224,8 @@ typedef struct YaapJitProviderVTable {
 									  YaapJoinProbeJitCompileResult *out,
 									  char *err_buf,
 									  size_t err_buf_len);
+	/* Cross-process PIC relocatable object cache hook (optional; NULL disables) */
+	void (*set_object_cache_callbacks)(const YaapJitObjCacheCallbacks *cbs);
 } YaapJitProviderVTable;
 
 typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
@@ -201,6 +235,102 @@ typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
 YAAP_JIT_EXPORT bool YaapJitProviderInit(YaapJitProviderVTable *out_vtable,
 										 char *err_buf,
 										 size_t err_buf_len);
+
+/* Deterministic 64-bit FNV-1a request hashers shared between provider and host */
+static inline uint64_t
+yaap_jit_fnv1a_bytes(uint64_t h, const void *data, size_t len)
+{
+	const uint8_t *p = (const uint8_t *) data;
+	for (size_t i = 0; i < len; ++i)
+	{
+		h ^= (uint64_t) p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static inline uint64_t
+yaap_jit_fnv1a_u64(uint64_t h, uint64_t v)
+{
+	return yaap_jit_fnv1a_bytes(h, &v, sizeof(v));
+}
+
+static inline uint64_t
+yaap_jit_hash_deform_request(const YaapJitCompileRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_DEFORM);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->want_batch ? 1ULL : 0ULL);
+	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->natts);
+	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->ntargets);
+	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->last_att_index);
+	if (req->layout != NULL)
+		h = yaap_jit_fnv1a_bytes(h, req->layout, sizeof(*req->layout));
+	/* Include helper function pointers so cross-process deform cache only hits
+	 * across processes sharing the exact same postmaster ASLR slide. */
+	if (req->helpers != NULL)
+		h = yaap_jit_fnv1a_bytes(h, req->helpers, sizeof(*req->helpers));
+	if (req->atts != NULL && req->natts > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->atts, (size_t) req->natts * sizeof(*req->atts));
+	if (req->targets != NULL && req->ntargets > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->targets, (size_t) req->ntargets * sizeof(*req->targets));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_micro_request(const YaapPicMicroProgramRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_MICRO_KERNEL);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->compact_output);
+	h = yaap_jit_fnv1a_u64(h, req->num_regs);
+	h = yaap_jit_fnv1a_u64(h, req->num_in_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_out_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_insts);
+	if (req->insts != NULL && req->num_insts > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->insts, (size_t) req->num_insts * sizeof(*req->insts));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_agg_request(const YaapAggJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_AGG);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->row_width);
+	h = yaap_jit_fnv1a_u64(h, req->agg_count);
+	h = yaap_jit_fnv1a_u64(h, req->num_in_cols);
+	if (req->aggs != NULL && req->agg_count > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->aggs, (size_t) req->agg_count * sizeof(*req->aggs));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_join_request(const YaapJoinProbeJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_JOIN_PROBE);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->build_key_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->build_row_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->build_key_validity_offset);
+	h = yaap_jit_fnv1a_u64(h, req->build_row_validity_offset);
+	h = yaap_jit_fnv1a_u64(h, req->num_keys);
+	h = yaap_jit_fnv1a_u64(h, req->num_filters);
+	h = yaap_jit_fnv1a_u64(h, req->num_probe_cols);
+	if (req->keys != NULL && req->num_keys > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->keys, (size_t) req->num_keys * sizeof(*req->keys));
+	if (req->filters != NULL && req->num_filters > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->filters, (size_t) req->num_filters * sizeof(*req->filters));
+	return h == 0 ? 1ULL : h;
+}
 
 #ifdef __cplusplus
 }
