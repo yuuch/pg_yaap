@@ -23,8 +23,8 @@ Shards:
   datafusion
   duckdb_0 .. duckdb_3
   sqlite_core
-  sqlite_index_0 .. sqlite_index_1
-  sqlite_random_0 .. sqlite_random_4
+  sqlite_index_0 .. sqlite_index_4
+  sqlite_random_0 .. sqlite_random_7
 
 Options:
   --pg-bin <dir>        PostgreSQL 18 bin directory (default: /usr/lib/postgresql/18/bin)
@@ -171,18 +171,18 @@ case "$SHARD" in
       "$CORPUS_DIR/sqlite/test/evidence/*.test"
     )
     ;;
-  sqlite_index_[0-1])
+  sqlite_index_[0-4])
     PART_ID="${SHARD#sqlite_index_}"
     sparse_checkout_corpus "sqlite" "$SQLITE_REPO" "$SQLITE_SHA" "$SQLITE_SPARSE_PATH"
     DIALECT="sqlite"
-    PART_ARGS=(--partition-count 2 --partition-id "$PART_ID")
+    PART_ARGS=(--partition-count 5 --partition-id "$PART_ID")
     GLOB_ARGS=("$CORPUS_DIR/sqlite/test/index/**/*.test")
     ;;
-  sqlite_random_[0-4])
+  sqlite_random_[0-7])
     PART_ID="${SHARD#sqlite_random_}"
     sparse_checkout_corpus "sqlite" "$SQLITE_REPO" "$SQLITE_SHA" "$SQLITE_SPARSE_PATH"
     DIALECT="sqlite"
-    PART_ARGS=(--partition-count 5 --partition-id "$PART_ID")
+    PART_ARGS=(--partition-count 8 --partition-id "$PART_ID")
     GLOB_ARGS=("$CORPUS_DIR/sqlite/test/random/**/*.test")
     ;;
   *)

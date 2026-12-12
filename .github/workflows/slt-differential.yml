@@ -4,14 +4,14 @@ on:
   workflow_call:
     inputs:
       profile:
-        description: 'Corpus profile: core (7 shards: RW+DF+DuckDB+SQLite Core) or full (14 shards: adds SQLite index/random)'
+        description: 'Corpus profile: core (7 shards: RW+DF+DuckDB+SQLite Core) or full (20 shards: adds SQLite index/random)'
         required: false
         default: 'full'
         type: string
       runner_tag:
         description: 'Release tag in yuuch/sqllogictest-rs to fetch prebuilt sqllogictest binary from'
         required: false
-        default: 'v0.29.1-diff.1'
+        default: 'v0.29.1-diff.2'
         type: string
   workflow_dispatch:
     inputs:
@@ -26,7 +26,7 @@ on:
       runner_tag:
         description: 'Release tag in yuuch/sqllogictest-rs to fetch prebuilt sqllogictest binary from'
         required: false
-        default: 'v0.29.1-diff.1'
+        default: 'v0.29.1-diff.2'
         type: string
 
 concurrency:
@@ -53,7 +53,7 @@ jobs:
           if [ "$PROFILE" = "core" ]; then
             echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core"]' >> "$GITHUB_OUTPUT"
           else
-            echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core","sqlite_index_0","sqlite_index_1","sqlite_random_0","sqlite_random_1","sqlite_random_2","sqlite_random_3","sqlite_random_4"]' >> "$GITHUB_OUTPUT"
+            echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core","sqlite_index_0","sqlite_index_1","sqlite_index_2","sqlite_index_3","sqlite_index_4","sqlite_random_0","sqlite_random_1","sqlite_random_2","sqlite_random_3","sqlite_random_4","sqlite_random_5","sqlite_random_6","sqlite_random_7"]' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install PostgreSQL 18 & build toolchain
@@ -86,7 +86,7 @@ jobs:
 
       - name: Fetch prebuilt sqllogictest runner (with source-build fallback)
         env:
-          RUNNER_TAG: ${{ inputs.runner_tag || 'v0.29.1-diff.1' }}
+          RUNNER_TAG: ${{ inputs.runner_tag || 'v0.29.1-diff.2' }}
         run: |
           URL="https://github.com/yuuch/sqllogictest-rs/releases/download/${RUNNER_TAG}/sqllogictest-linux-x86_64.tar.gz"
           echo "Attempting download from ${URL}..."
