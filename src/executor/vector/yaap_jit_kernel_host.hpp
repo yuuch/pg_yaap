@@ -1,0 +1,56 @@
+#pragma once
+
+/*
+ * Process-wide JIT kernel host cache & adaptive compilation gate for
+ * Phases 1, 2, 3, and 4 (strictly inside src/executor/vector/).
+ */
+
+#include "jit/yaap_jit_abi.h"
+#include "vector/yaap_jit_provider.h"
+
+#include <cstdint>
+
+namespace pg_yaap {
+
+/* Adaptive chunk threshold: first 4 chunks (8,192 rows) run on the C++
+ * vectorized interpreter with 0 ms JIT compile overhead under pg_yaap.jit=auto. */
+static constexpr uint32_t kAdaptiveJitChunkThreshold = 4u;
+
+/* Returns true if JIT should compile on this chunk under current pg_yaap.jit GUC. */
+bool pg_yaap_jit_should_compile_adaptive(uint32_t observed_chunks) noexcept;
+
+/* Returns true if pg_yaap.jit != off. */
+bool pg_yaap_jit_is_enabled() noexcept;
+
+/* Shared provider vtable accessor (implemented in deform_jit_host.cpp). */
+const YaapJitProviderVTable *pg_yaap_get_loaded_jit_provider() noexcept;
+
+/* Phase 1: Lookup or compile a PIC Expression / Fused Filter+Projection kernel. */
+bool pg_yaap_get_or_compile_micro_kernel(
+	const YaapPicMicroProgramRequest *req,
+	uint64_t structural_hash,
+	bool cache_only,
+	YaapCompiledBatchKernelFn *out_dense_fn,
+	YaapCompiledBatchKernelFn *out_general_fn,
+	uint64_t *out_compile_ns = nullptr);
+
+/* Phase 2: Lookup or compile a TupleDataLayout-specialized aggregation kernel. */
+bool pg_yaap_get_or_compile_agg_kernel(
+	const YaapAggJitRequest *req,
+	bool cache_only,
+	YaapCompiledAggGatherFn *out_gather_fn,
+	YaapCompiledAggBatchPtrsFn *out_batch_fn,
+	uint64_t *out_compile_ns = nullptr);
+
+/* Phase 3: Lookup or compile a composite-key / residual-filter Hash Join Probe kernel. */
+bool pg_yaap_get_or_compile_join_probe_kernel(
+	const YaapJoinProbeJitRequest *req,
+	bool cache_only,
+	YaapCompiledJoinHashBatchFn *out_hash_fn,
+	YaapCompiledJoinMatchKeyFn *out_match_fn,
+	uint64_t *out_compile_ns = nullptr);
+
+/* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
+void pg_yaap_clear_compiled_kernel_caches() noexcept;
+
+}  // namespace pg_yaap

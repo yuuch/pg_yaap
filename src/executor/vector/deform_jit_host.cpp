@@ -13,6 +13,7 @@ extern "C" {
 
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/yaap_jit_provider.h"
+#include "vector/yaap_jit_kernel_host.hpp"
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -270,6 +271,7 @@ release_provider_context(void *context)
 static void
 clear_all_jit_contexts()
 {
+	pg_yaap_clear_compiled_kernel_caches();
 	for (auto &entry : g_deform_jit_cache)
 	{
 		if (entry.context != nullptr)
@@ -663,6 +665,7 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	req.ntargets = static_cast<int32_t>(cache_key.targets.size());
 	req.last_att_index = program->last_att_index;
 	req.want_batch = want_batch;
+	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
 
 	YaapJitCompileResult res{};
 	char err_buf[512] = {0};
@@ -726,12 +729,23 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	}
 
 	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: deform JIT compile pid=%d provider=%s compile_ms=%.3f",
+		elog(LOG, "pg_yaap: deform JIT compile pid=%d provider=%s compile_ms=%.3f (ir=%.3f opt=%.3f cg=%.3f)",
 			 MyProcPid,
 			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : "yaap_llvmjit",
-			 static_cast<double>(res.compile_ns) / 1e6);
+			 static_cast<double>(res.compile_ns) / 1e6,
+			 static_cast<double>(res.ir_build_ns) / 1e6,
+			 static_cast<double>(res.opt_pass_ns) / 1e6,
+			 static_cast<double>(res.codegen_link_ns) / 1e6);
 
 	return true;
+}
+
+const YaapJitProviderVTable *
+pg_yaap_get_loaded_jit_provider() noexcept
+{
+	if (!ensure_jit_provider_loaded(nullptr, nullptr))
+		return nullptr;
+	return g_provider.available ? &g_provider.vtable : nullptr;
 }
 
 void

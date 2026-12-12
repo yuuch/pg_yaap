@@ -1,0 +1,383 @@
+#include "vector/yaap_jit_kernel_host.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
+
+extern "C" {
+#include "postgres.h"
+#include "miscadmin.h"
+#include "utils/elog.h"
+}
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace pg_yaap {
+
+namespace {
+
+static constexpr size_t kMaxKernelCacheEntries = 256;
+
+struct MicroCacheKey {
+	uint64_t structural_hash = 0;
+	uint8_t  opt_tier = 0;
+	bool     compact_output = false;
+	uint16_t num_regs = 0;
+	uint16_t num_in_cols = 0;
+	uint16_t num_out_cols = 0;
+	std::vector<YaapMicroInstABI> insts;
+
+	bool operator==(const MicroCacheKey &o) const noexcept
+	{
+		if (structural_hash != o.structural_hash ||
+			opt_tier != o.opt_tier ||
+			compact_output != o.compact_output ||
+			num_regs != o.num_regs ||
+			num_in_cols != o.num_in_cols ||
+			num_out_cols != o.num_out_cols ||
+			insts.size() != o.insts.size())
+			return false;
+		return insts.empty() ||
+			   std::memcmp(insts.data(), o.insts.data(),
+						   insts.size() * sizeof(YaapMicroInstABI)) == 0;
+	}
+};
+
+struct MicroCacheEntry {
+	MicroCacheKey key;
+	void *context = nullptr;
+	YaapCompiledBatchKernelFn dense_fn = nullptr;
+	YaapCompiledBatchKernelFn general_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+struct AggCacheKey {
+	uint8_t  opt_tier = 0;
+	uint32_t row_width = 0;
+	uint16_t num_in_cols = 0;
+	std::vector<YaapAggJitDescABI> aggs;
+
+	bool operator==(const AggCacheKey &o) const noexcept
+	{
+		if (opt_tier != o.opt_tier ||
+			row_width != o.row_width ||
+			num_in_cols != o.num_in_cols ||
+			aggs.size() != o.aggs.size())
+			return false;
+		return aggs.empty() ||
+			   std::memcmp(aggs.data(), o.aggs.data(),
+						   aggs.size() * sizeof(YaapAggJitDescABI)) == 0;
+	}
+};
+
+struct AggCacheEntry {
+	AggCacheKey key;
+	void *context = nullptr;
+	YaapCompiledAggGatherFn gather_fn = nullptr;
+	YaapCompiledAggBatchPtrsFn batch_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+struct JoinCacheKey {
+	uint8_t  opt_tier = 0;
+	uint8_t  build_key_has_validity = 0;
+	uint8_t  build_row_has_validity = 0;
+	uint32_t build_key_validity_offset = 0;
+	uint32_t build_row_validity_offset = 0;
+	uint16_t num_probe_cols = 0;
+	std::vector<YaapJoinKeyColABI> keys;
+	std::vector<YaapJoinResidualFilterABI> filters;
+
+	bool operator==(const JoinCacheKey &o) const noexcept
+	{
+		if (opt_tier != o.opt_tier ||
+			build_key_has_validity != o.build_key_has_validity ||
+			build_row_has_validity != o.build_row_has_validity ||
+			build_key_validity_offset != o.build_key_validity_offset ||
+			build_row_validity_offset != o.build_row_validity_offset ||
+			num_probe_cols != o.num_probe_cols ||
+			keys.size() != o.keys.size() ||
+			filters.size() != o.filters.size())
+			return false;
+		if (!keys.empty() &&
+			std::memcmp(keys.data(), o.keys.data(), keys.size() * sizeof(YaapJoinKeyColABI)) != 0)
+			return false;
+		if (!filters.empty() &&
+			std::memcmp(filters.data(), o.filters.data(),
+						filters.size() * sizeof(YaapJoinResidualFilterABI)) != 0)
+			return false;
+		return true;
+	}
+};
+
+struct JoinCacheEntry {
+	JoinCacheKey key;
+	void *context = nullptr;
+	YaapCompiledJoinHashBatchFn hash_fn = nullptr;
+	YaapCompiledJoinMatchKeyFn match_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+static std::vector<MicroCacheEntry> g_micro_cache;
+static std::vector<AggCacheEntry>   g_agg_cache;
+static std::vector<JoinCacheEntry>  g_join_cache;
+static uint64_t g_kernel_cache_tick = 0;
+
+template <typename EntryT>
+static void
+EvictLruIfFull(std::vector<EntryT> &cache, const YaapJitProviderVTable *vt)
+{
+	if (cache.size() < kMaxKernelCacheEntries)
+		return;
+	auto it = std::min_element(cache.begin(), cache.end(),
+		[](const EntryT &a, const EntryT &b) { return a.last_use_tick < b.last_use_tick; });
+	if (it != cache.end())
+	{
+		if (it->context != nullptr && vt != nullptr && vt->release_context != nullptr)
+			vt->release_context(it->context);
+		*it = std::move(cache.back());
+		cache.pop_back();
+	}
+}
+
+}  // namespace
+
+bool
+pg_yaap_jit_is_enabled() noexcept
+{
+	return pg_yaap_jit_mode != YAAP_JIT_OFF;
+}
+
+bool
+pg_yaap_jit_should_compile_adaptive(uint32_t observed_chunks) noexcept
+{
+	if (pg_yaap_jit_mode == YAAP_JIT_OFF)
+		return false;
+	if (pg_yaap_jit_mode == YAAP_JIT_REQUIRED)
+		return true;
+	return observed_chunks >= kAdaptiveJitChunkThreshold;
+}
+
+bool
+pg_yaap_get_or_compile_micro_kernel(
+	const YaapPicMicroProgramRequest *req,
+	uint64_t structural_hash,
+	bool cache_only,
+	YaapCompiledBatchKernelFn *out_dense_fn,
+	YaapCompiledBatchKernelFn *out_general_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_dense_fn != nullptr) *out_dense_fn = nullptr;
+	if (out_general_fn != nullptr) *out_general_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr || req->insts == nullptr || req->num_insts == 0)
+		return false;
+
+	MicroCacheKey key;
+	key.structural_hash = structural_hash;
+	key.opt_tier = req->opt_tier;
+	key.compact_output = req->compact_output;
+	key.num_regs = req->num_regs;
+	key.num_in_cols = req->num_in_cols;
+	key.num_out_cols = req->num_out_cols;
+	key.insts.assign(req->insts, req->insts + req->num_insts);
+
+	for (auto &e : g_micro_cache)
+	{
+		if (e.key == key)
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_dense_fn != nullptr) *out_dense_fn = e.dense_fn;
+			if (out_general_fn != nullptr) *out_general_fn = e.general_fn;
+			return true;
+		}
+	}
+	if (cache_only)
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_pic_micro_kernel == nullptr)
+		return false;
+
+	YaapPicMicroCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_pic_micro_kernel(req, &res, err_buf, sizeof(err_buf)) ||
+		res.dense_nonnull_fn == nullptr || res.general_fn == nullptr)
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	EvictLruIfFull(g_micro_cache, vt);
+	g_micro_cache.push_back(MicroCacheEntry{
+		std::move(key),
+		res.context,
+		res.dense_nonnull_fn,
+		res.general_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_dense_fn != nullptr) *out_dense_fn = res.dense_nonnull_fn;
+	if (out_general_fn != nullptr) *out_general_fn = res.general_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: expr/micro JIT compiled pid=%d insts=%u compile_ms=%.3f",
+			 MyProcPid, req->num_insts, static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
+bool
+pg_yaap_get_or_compile_agg_kernel(
+	const YaapAggJitRequest *req,
+	bool cache_only,
+	YaapCompiledAggGatherFn *out_gather_fn,
+	YaapCompiledAggBatchPtrsFn *out_batch_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_gather_fn != nullptr) *out_gather_fn = nullptr;
+	if (out_batch_fn != nullptr) *out_batch_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr || req->aggs == nullptr || req->agg_count == 0)
+		return false;
+
+	AggCacheKey key;
+	key.opt_tier = req->opt_tier;
+	key.row_width = req->row_width;
+	key.num_in_cols = req->num_in_cols;
+	key.aggs.assign(req->aggs, req->aggs + req->agg_count);
+
+	for (auto &e : g_agg_cache)
+	{
+		if (e.key == key)
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_gather_fn != nullptr) *out_gather_fn = e.gather_fn;
+			if (out_batch_fn != nullptr) *out_batch_fn = e.batch_fn;
+			return true;
+		}
+	}
+	if (cache_only)
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_agg_kernel == nullptr)
+		return false;
+
+	YaapAggJitCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_agg_kernel(req, &res, err_buf, sizeof(err_buf)) ||
+		res.gather_fn == nullptr || res.batch_ptrs_fn == nullptr)
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	EvictLruIfFull(g_agg_cache, vt);
+	g_agg_cache.push_back(AggCacheEntry{
+		std::move(key),
+		res.context,
+		res.gather_fn,
+		res.batch_ptrs_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_gather_fn != nullptr) *out_gather_fn = res.gather_fn;
+	if (out_batch_fn != nullptr) *out_batch_fn = res.batch_ptrs_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: agg JIT compiled pid=%d aggs=%u compile_ms=%.3f",
+			 MyProcPid, req->agg_count, static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
+bool
+pg_yaap_get_or_compile_join_probe_kernel(
+	const YaapJoinProbeJitRequest *req,
+	bool cache_only,
+	YaapCompiledJoinHashBatchFn *out_hash_fn,
+	YaapCompiledJoinMatchKeyFn *out_match_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_hash_fn != nullptr) *out_hash_fn = nullptr;
+	if (out_match_fn != nullptr) *out_match_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr || req->keys == nullptr || req->num_keys == 0)
+		return false;
+
+	JoinCacheKey key;
+	key.opt_tier = req->opt_tier;
+	key.build_key_has_validity = req->build_key_has_validity;
+	key.build_row_has_validity = req->build_row_has_validity;
+	key.build_key_validity_offset = req->build_key_validity_offset;
+	key.build_row_validity_offset = req->build_row_validity_offset;
+	key.num_probe_cols = req->num_probe_cols;
+	key.keys.assign(req->keys, req->keys + req->num_keys);
+	if (req->filters != nullptr && req->num_filters > 0)
+		key.filters.assign(req->filters, req->filters + req->num_filters);
+
+	for (auto &e : g_join_cache)
+	{
+		if (e.key == key)
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_hash_fn != nullptr) *out_hash_fn = e.hash_fn;
+			if (out_match_fn != nullptr) *out_match_fn = e.match_fn;
+			return true;
+		}
+	}
+	if (cache_only)
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_join_probe_kernel == nullptr)
+		return false;
+
+	YaapJoinProbeJitCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_join_probe_kernel(req, &res, err_buf, sizeof(err_buf)) ||
+		res.hash_batch_fn == nullptr || res.match_key_fn == nullptr)
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	EvictLruIfFull(g_join_cache, vt);
+	g_join_cache.push_back(JoinCacheEntry{
+		std::move(key),
+		res.context,
+		res.hash_batch_fn,
+		res.match_key_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_hash_fn != nullptr) *out_hash_fn = res.hash_batch_fn;
+	if (out_match_fn != nullptr) *out_match_fn = res.match_key_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: join probe JIT compiled pid=%d keys=%u filters=%u compile_ms=%.3f",
+			 MyProcPid, req->num_keys, req->num_filters,
+			 static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
+void
+pg_yaap_clear_compiled_kernel_caches() noexcept
+{
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	auto release_all = [&](auto &cache) {
+		for (auto &e : cache)
+		{
+			if (e.context != nullptr && vt != nullptr && vt->release_context != nullptr)
+				vt->release_context(e.context);
+			e.context = nullptr;
+		}
+		cache.clear();
+	};
+	release_all(g_micro_cache);
+	release_all(g_agg_cache);
+	release_all(g_join_cache);
+}
+
+}  // namespace pg_yaap

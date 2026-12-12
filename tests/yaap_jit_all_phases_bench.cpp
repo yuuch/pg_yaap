@@ -1,0 +1,638 @@
+/*
+ * Comprehensive Unit & Benchmark Suite for pg_yaap Phases 1, 2, 3, and 4:
+ *   - Phase 1: PG-free ExprProgram lowering + Fused Filter -> Projection PIC JIT
+ *   - Phase 2: TupleDataLayout-specialized unrolled Aggregation JIT (192-bit Decimal + Int64)
+ *   - Phase 3: Composite-Key (INT32, INT64, INT16) + Residual-Predicate Hash Join Probe JIT
+ *   - Phase 4: Adaptive tiering, compile latency breakdown, and ResourceTracker eviction
+ */
+
+#include "expression/expr_executor.hpp"
+#include "functions/kernels/agg_state_kernels.hpp"
+#include "jit/expr_jit_lowering.hpp"
+#include "jit/yaap_jit_abi.h"
+#include "jit/yaap_jit_abi_bridge.hpp"
+#include "vector/yaap_jit_provider.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <vector>
+
+using namespace yaap::core;
+using namespace yaap::core::jit;
+
+namespace {
+
+static uint64_t
+NowNs() noexcept
+{
+	return static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch())
+			.count());
+}
+
+static void
+Check(bool cond, const char *msg)
+{
+	if (!cond)
+	{
+		std::fprintf(stderr, "FAIL: %s\n", msg);
+		std::exit(1);
+	}
+}
+
+/* Reference Mix64 + HashStart + HashCombine matching tuple_data_ops_hash_cmp.cpp 1:1 */
+static inline uint64_t
+RefMix64(uint64_t v) noexcept
+{
+	v ^= v >> 30;
+	v *= 0xbf58476d1ce4e5b9ULL;
+	v ^= v >> 27;
+	v *= 0x94d049bb133111ebULL;
+	v ^= v >> 31;
+	return v;
+}
+
+static inline uint64_t
+RefHashCombine(uint64_t h, uint64_t val, uint16_t col_idx) noexcept
+{
+	const uint64_t lane = val + (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(col_idx + 1u));
+	return RefMix64(h ^ RefMix64(lane));
+}
+
+/* ============================================================================
+ * Phase 1: ExprProgram Lowering + Fused Filter -> Projection Test & Benchmark
+ * ============================================================================ */
+static void
+RunPhase1TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	/* Build a real yaap::core::ExprProgram pair (TPC-H Q6-like):
+	 *   Filter: col0 (DATE32/INT32) >= 100 AND col0 < 500 AND col1 (DEC64 s=2) >= 5 AND col1 <= 7
+	 *   Proj:   col3 (DEC64 s=2) = col2 (DEC64 s=2) * col1 (DEC64 s=2) / 100
+	 */
+	ExprProgram flt_prog;
+	const LogicalType t_i32 = LogicalType::Integer();
+	const LogicalType t_dec2 = LogicalType::Decimal(15, 2);
+	const LogicalType t_bool = LogicalType::Boolean();
+
+	auto add_native = [&](ExprProgram &prog, NativeKernelId id, LogicalType ret) -> uint16_t {
+		BoundFunction bf;
+		bf.provider = FunctionProviderKind::NATIVE;
+		bf.native_kernel_id = id;
+		bf.kernel_hash = static_cast<uint64_t>(id) + 1u;
+		bf.signature.return_type = ret;
+		return prog.AddFuncBinding(bf);
+	};
+
+	const uint16_t fn_cmp_i32 = add_native(flt_prog, NativeKernelId::kCmpI32, t_bool);
+	const uint16_t fn_cmp_dec = add_native(flt_prog, NativeKernelId::kCmpDec, t_bool);
+	const uint16_t fn_and = add_native(flt_prog, NativeKernelId::kBoolAnd, t_bool);
+
+	/* Scratch slots */
+	const uint16_t S0 = kExprScratchSlotBase + 0;
+	const uint16_t S1 = kExprScratchSlotBase + 1;
+	const uint16_t S2 = kExprScratchSlotBase + 2;
+	const uint16_t S3 = kExprScratchSlotBase + 3;
+	const uint16_t S4 = kExprScratchSlotBase + 4;
+	const uint16_t S5 = kExprScratchSlotBase + 5;
+	const uint16_t S6 = kExprScratchSlotBase + 6;
+	const uint16_t S7 = kExprScratchSlotBase + 7;
+	const uint16_t S8 = kExprScratchSlotBase + 8;
+	const uint16_t S9 = kExprScratchSlotBase + 9;
+	const uint16_t S10 = kExprScratchSlotBase + 10;
+
+	/* Filter steps */
+	{
+		SerializedExprStep st{};
+		st.kind = StepKind::CONST_INT32; st.imm_u64 = 100; st.out = MakeStepOperand(S0, t_i32);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp_i32; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i32); st.inline_args[1] = MakeStepOperand(S0, t_i32);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GE); st.out = MakeStepOperand(S1, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT32; st.imm_u64 = 500; st.out = MakeStepOperand(S2, t_i32);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp_i32; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i32); st.inline_args[1] = MakeStepOperand(S2, t_i32);
+		st.bind_data = KernelBindData::Cmp(CmpKind::LT); st.out = MakeStepOperand(S3, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S1, t_bool); st.inline_args[1] = MakeStepOperand(S3, t_bool);
+		st.out = MakeStepOperand(S4, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 5; st.out = MakeStepOperand(S5, t_dec2);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp_dec; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(1, t_dec2); st.inline_args[1] = MakeStepOperand(S5, t_dec2);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GE); st.out = MakeStepOperand(S6, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 7; st.out = MakeStepOperand(S7, t_dec2);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp_dec; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(1, t_dec2); st.inline_args[1] = MakeStepOperand(S7, t_dec2);
+		st.bind_data = KernelBindData::Cmp(CmpKind::LE); st.out = MakeStepOperand(S8, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S6, t_bool); st.inline_args[1] = MakeStepOperand(S8, t_bool);
+		st.out = MakeStepOperand(S9, t_bool);
+		flt_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S4, t_bool); st.inline_args[1] = MakeStepOperand(S9, t_bool);
+		st.out = MakeStepOperand(S10, t_bool);
+		flt_prog.AppendStep(st);
+
+		flt_prog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(flt_prog.steps.size()), S10, 0, 0});
+	}
+
+	/* Projection program: col3 = col2 * col1 (DEC64 s=2 * s=2 -> s=2, divisor 100) */
+	ExprProgram prj_prog;
+	const uint16_t fn_mul_dec = add_native(prj_prog, NativeKernelId::kMulDec, t_dec2);
+	{
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_mul_dec; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(2, t_dec2); st.inline_args[1] = MakeStepOperand(1, t_dec2);
+		st.out = MakeStepOperand(3, t_dec2);
+		prj_prog.AppendStep(st);
+		prj_prog.exprs.push_back(BoundExprDesc{0, 1, 3, 2, 0});
+	}
+
+	LoweredExprJitPlan plan = LowerFusedFilterProjForJit(flt_prog, prj_prog, /*compact_output=*/true);
+	Check(plan.eligible && plan.has_filter && plan.uses_decimal, "Phase 1 fused plan must be eligible");
+	Check(plan.in_chunk_slots.size() == 3 && plan.out_slots.size() == 1, "Phase 1 slot counts");
+
+	YaapPicMicroProgramRequest req_t0 = plan.MakeRequest(YAAP_JIT_OPT_BASELINE_FAST);
+	YaapPicMicroProgramRequest req_t1 = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+	YaapPicMicroCompileResult res_t0{}, res_t1{};
+	char err[256] = {0};
+	Check(vt.compile_pic_micro_kernel(&req_t0, &res_t0, err, sizeof(err)), "Phase 1 Tier 0 compile");
+	Check(vt.compile_pic_micro_kernel(&req_t1, &res_t1, err, sizeof(err)), "Phase 1 Tier 1 compile");
+
+	/* Prepare 2048-row test chunk */
+	constexpr uint16_t N = 2048;
+	std::vector<int32_t> col0(N);
+	std::vector<int64_t> col1(N), col2(N), out_jit(N, 0), out_ref(N, 0);
+	std::vector<uint16_t> sel_jit(N, 0), sel_ref(N, 0);
+	for (uint16_t i = 0; i < N; ++i)
+	{
+		col0[i] = static_cast<int32_t>((i * 7) % 800);
+		col1[i] = static_cast<int64_t>(2 + (i % 10));
+		col2[i] = static_cast<int64_t>(10000 + i * 37);
+	}
+
+	/* Reference 2-pass unfused C++ */
+	auto run_ref = [&]() -> uint16_t {
+		uint16_t m = 0;
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			if (col0[i] >= 100 && col0[i] < 500 && col1[i] >= 5 && col1[i] <= 7)
+				sel_ref[m++] = i;
+		}
+		for (uint16_t j = 0; j < m; ++j)
+		{
+			const uint16_t r = sel_ref[j];
+			out_ref[j] = static_cast<int64_t>((static_cast<__int128>(col2[r]) * col1[r]) / 100);
+		}
+		return m;
+	};
+	const uint16_t ref_cnt = run_ref();
+
+	YaapColumnSliceABI in_slices[3]{};
+	in_slices[0].data = reinterpret_cast<uint8_t *>(col0.data());
+	in_slices[0].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	in_slices[1].data = reinterpret_cast<uint8_t *>(col1.data());
+	in_slices[1].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	in_slices[2].data = reinterpret_cast<uint8_t *>(col2.data());
+	in_slices[2].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	YaapColumnSliceABI out_slices[1]{};
+	out_slices[0].data = reinterpret_cast<uint8_t *>(out_jit.data());
+	out_slices[0].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	YaapJitErrorSlotABI err_slot{};
+	YaapJitRuntimeContext jctx{};
+	jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+	jctx.error_slot = &err_slot;
+
+	uint16_t jit_cnt = 0;
+	Check(res_t1.dense_nonnull_fn(&jctx, in_slices, out_slices, nullptr, sel_jit.data(), N, &jit_cnt) == YAAP_JIT_STATUS_OK,
+		  "Phase 1 dense_nonnull_fn status");
+	Check(jit_cnt == ref_cnt, "Phase 1 matched row count parity");
+	for (uint16_t j = 0; j < ref_cnt; ++j)
+	{
+		Check(sel_jit[j] == sel_ref[j], "Phase 1 selection row parity");
+		Check(out_jit[j] == out_ref[j], "Phase 1 decimal projection parity");
+	}
+
+	/* Verify general_fn with NULLs (mark every 5th row of col1 NULL) */
+	uint64_t val_words[32];
+	std::memset(val_words, 0xFF, sizeof(val_words));
+	for (uint16_t i = 0; i < N; i += 5)
+		val_words[i >> 6] &= ~(1ULL << (i & 63));
+	in_slices[1].validity_words = val_words;
+	in_slices[1].flags = YAAP_COL_SLICE_FLAG_FLAT;
+	uint16_t gen_cnt = 0;
+	Check(res_t1.general_fn(&jctx, in_slices, out_slices, nullptr, sel_jit.data(), N, &gen_cnt) == YAAP_JIT_STATUS_OK,
+		  "Phase 1 general_fn NULL status");
+	uint16_t expected_gen = 0;
+	for (uint16_t i = 0; i < N; ++i)
+		if ((i % 5) != 0 && col0[i] >= 100 && col0[i] < 500 && col1[i] >= 5 && col1[i] <= 7)
+			++expected_gen;
+	Check(gen_cnt == expected_gen, "Phase 1 general_fn NULL filtering parity");
+	in_slices[1].validity_words = nullptr;
+	in_slices[1].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	if (bench_mode)
+	{
+		constexpr int kChunks = 5000; /* 10.24M rows */
+		uint64_t sink = 0;
+		const uint64_t t0 = NowNs();
+		for (int c = 0; c < kChunks; ++c) { sink += run_ref(); sink += static_cast<uint64_t>(out_ref[0]); }
+		const uint64_t ref_ns = NowNs() - t0;
+
+		const uint64_t t1 = NowNs();
+		for (int c = 0; c < kChunks; ++c)
+		{
+			res_t0.dense_nonnull_fn(&jctx, in_slices, out_slices, nullptr, sel_jit.data(), N, &jit_cnt);
+			sink += jit_cnt + static_cast<uint64_t>(out_jit[0]);
+		}
+		const uint64_t jit0_ns = NowNs() - t1;
+
+		const uint64_t t2 = NowNs();
+		for (int c = 0; c < kChunks; ++c)
+		{
+			res_t1.dense_nonnull_fn(&jctx, in_slices, out_slices, nullptr, sel_jit.data(), N, &jit_cnt);
+			sink += jit_cnt + static_cast<uint64_t>(out_jit[0]);
+		}
+		const uint64_t jit1_ns = NowNs() - t2;
+
+		const double rows = static_cast<double>(kChunks) * N;
+		std::printf("[Phase 1] Fused Q6 Filter+Proj (%.1fM rows, sink=%llu):\n", rows / 1e6,
+					static_cast<unsigned long long>(sink & 0xFFFF));
+		std::printf("  Compile: BaselineFast=%.3f ms | LightO1=%.3f ms (ir=%.3f opt=%.3f cg=%.3f)\n",
+					res_t0.compile_ns / 1e6, res_t1.compile_ns / 1e6,
+					res_t1.ir_build_ns / 1e6, res_t1.opt_pass_ns / 1e6, res_t1.codegen_link_ns / 1e6);
+		std::printf("  Exec:    Unfused C++ 2-pass = %.3f ns/row (%.1f Mrows/s)\n",
+					ref_ns / rows, rows / (ref_ns / 1e3));
+		std::printf("           JIT BaselineFast   = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+					jit0_ns / rows, rows / (jit0_ns / 1e3), static_cast<double>(ref_ns) / jit0_ns);
+		std::printf("           JIT LightO1        = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+					jit1_ns / rows, rows / (jit1_ns / 1e3), static_cast<double>(ref_ns) / jit1_ns);
+	}
+
+	vt.release_context(res_t0.context);
+	vt.release_context(res_t1.context);
+}
+
+/* ============================================================================
+ * Phase 2: TupleDataLayout-Specialized Compiled Aggregation Test & Benchmark
+ * ============================================================================ */
+static void
+RunPhase2TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	/* TPC-H Q1-style 8-aggregate layout:
+	 *   0: SUM_NUMERIC (off 0, 32B)   col0
+	 *   1: SUM_NUMERIC (off 32, 32B)  col1
+	 *   2: SUM_NUMERIC (off 64, 32B)  col2
+	 *   3: SUM_NUMERIC (off 96, 32B)  col3
+	 *   4: AVG_NUMERIC (off 128, 32B) col0
+	 *   5: AVG_NUMERIC (off 160, 32B) col1
+	 *   6: AVG_NUMERIC (off 192, 32B) col4
+	 *   7: COUNT_STAR  (off 224, 8B)  -
+	 *   row_width = 232 bytes
+	 */
+	constexpr uint32_t kRowWidth = 232;
+	constexpr uint32_t kNumGroups = 8;
+	YaapAggJitDescABI aggs[8] = {
+		{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 0, 0},
+		{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 1, 32},
+		{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 2, 64},
+		{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 3, 96},
+		{YAAP_AGG_JIT_AVG_NUMERIC, YAAP_AGG_IN_INT64, 0, 128},
+		{YAAP_AGG_JIT_AVG_NUMERIC, YAAP_AGG_IN_INT64, 1, 160},
+		{YAAP_AGG_JIT_AVG_NUMERIC, YAAP_AGG_IN_INT64, 4, 192},
+		{YAAP_AGG_JIT_COUNT_STAR,  YAAP_AGG_IN_INT64, 0, 224}
+	};
+
+	YaapAggJitRequest req_t0{YAAP_JIT_RUNTIME_ABI_VERSION, YAAP_JIT_OPT_BASELINE_FAST, {0,0,0}, kRowWidth, 8, 5, aggs};
+	YaapAggJitRequest req_t1{YAAP_JIT_RUNTIME_ABI_VERSION, YAAP_JIT_OPT_LIGHT_O1, {0,0,0}, kRowWidth, 8, 5, aggs};
+	YaapAggJitCompileResult res_t0{}, res_t1{};
+	char err[256] = {0};
+	Check(vt.compile_agg_kernel(&req_t0, &res_t0, err, sizeof(err)), "Phase 2 Tier 0 compile");
+	Check(vt.compile_agg_kernel(&req_t1, &res_t1, err, sizeof(err)), "Phase 2 Tier 1 compile");
+
+	constexpr uint16_t N = 2048;
+	std::vector<int64_t> cols[5];
+	for (int c = 0; c < 5; ++c)
+	{
+		cols[c].resize(N);
+		for (uint16_t i = 0; i < N; ++i)
+			cols[c][i] = (c == 3 && (i & 1)) ? -(1000000LL + i * 17LL) : (100000LL * (c + 1) + i * 13LL);
+	}
+	std::vector<uint32_t> canon_idx(N);
+	std::vector<uint16_t> row_idx(N);
+	for (uint16_t i = 0; i < N; ++i)
+	{
+		canon_idx[i] = i & (kNumGroups - 1);
+		row_idx[i] = i;
+	}
+
+	std::vector<uint8_t> tdc_ref(kNumGroups * kRowWidth, 0);
+	std::vector<uint8_t> tdc_jit(kNumGroups * kRowWidth, 0);
+
+	/* Reference generic switch(agg.kind) loop */
+	auto run_ref = [&](uint8_t *base) {
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			uint8_t *rp = base + static_cast<size_t>(canon_idx[i]) * kRowWidth;
+			const uint16_t r = row_idx[i];
+			for (int a = 0; a < 8; ++a)
+			{
+				const auto &ad = aggs[a];
+				switch (ad.kind)
+				{
+					case YAAP_AGG_JIT_SUM_NUMERIC:
+					case YAAP_AGG_JIT_AVG_NUMERIC:
+						agg_kernels::DecimalSumStateOps::AddFinite(
+							rp + ad.state_offset, WideIntFromInt64(cols[ad.src_col_idx][r]), 1);
+						break;
+					case YAAP_AGG_JIT_COUNT_STAR:
+					{
+						int64_t cnt = 0;
+						std::memcpy(&cnt, rp + ad.state_offset, 8);
+						cnt += 1;
+						std::memcpy(rp + ad.state_offset, &cnt, 8);
+						break;
+					}
+					default: break;
+				}
+			}
+		}
+	};
+
+	YaapColumnSliceABI in_slices[5]{};
+	for (int c = 0; c < 5; ++c)
+	{
+		in_slices[c].data = reinterpret_cast<uint8_t *>(cols[c].data());
+		in_slices[c].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	}
+	YaapJitRuntimeContext jctx{};
+	jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+
+	run_ref(tdc_ref.data());
+	Check(res_t1.gather_fn(&jctx, tdc_jit.data(), canon_idx.data(), in_slices, row_idx.data(), N) == YAAP_JIT_STATUS_OK,
+		  "Phase 2 gather_fn status");
+	Check(std::memcmp(tdc_ref.data(), tdc_jit.data(), tdc_ref.size()) == 0,
+		  "Phase 2 bit-exact 192-bit DecimalAccum192 + COUNT_STAR parity");
+
+	if (bench_mode)
+	{
+		constexpr int kChunks = 2500; /* 5.12M rows × 8 aggs = 41M agg updates */
+		std::fill(tdc_ref.begin(), tdc_ref.end(), 0);
+		const uint64_t t0 = NowNs();
+		for (int c = 0; c < kChunks; ++c) run_ref(tdc_ref.data());
+		const uint64_t ref_ns = NowNs() - t0;
+
+		std::fill(tdc_jit.begin(), tdc_jit.end(), 0);
+		const uint64_t t1 = NowNs();
+		for (int c = 0; c < kChunks; ++c)
+			res_t0.gather_fn(&jctx, tdc_jit.data(), canon_idx.data(), in_slices, row_idx.data(), N);
+		const uint64_t jit0_ns = NowNs() - t1;
+		Check(std::memcmp(tdc_ref.data(), tdc_jit.data(), tdc_ref.size()) == 0, "Phase 2 Tier 0 multi-chunk parity");
+
+		std::fill(tdc_jit.begin(), tdc_jit.end(), 0);
+		const uint64_t t2 = NowNs();
+		for (int c = 0; c < kChunks; ++c)
+			res_t1.gather_fn(&jctx, tdc_jit.data(), canon_idx.data(), in_slices, row_idx.data(), N);
+		const uint64_t jit1_ns = NowNs() - t2;
+		Check(std::memcmp(tdc_ref.data(), tdc_jit.data(), tdc_ref.size()) == 0, "Phase 2 Tier 1 multi-chunk parity");
+
+		const double rows = static_cast<double>(kChunks) * N;
+		std::printf("[Phase 2] TPC-H Q1 8-Aggregate Update (%.1fM rows, 192-bit DecimalAccum192):\n", rows / 1e6);
+		std::printf("  Compile: BaselineFast=%.3f ms | LightO1=%.3f ms (ir=%.3f opt=%.3f cg=%.3f)\n",
+					res_t0.compile_ns / 1e6, res_t1.compile_ns / 1e6,
+					res_t1.ir_build_ns / 1e6, res_t1.opt_pass_ns / 1e6, res_t1.codegen_link_ns / 1e6);
+		std::printf("  Exec:    Generic C++ switch  = %.3f ns/row (%.1f Mrows/s)\n",
+					ref_ns / rows, rows / (ref_ns / 1e3));
+		std::printf("           JIT BaselineFast    = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+					jit0_ns / rows, rows / (jit0_ns / 1e3), static_cast<double>(ref_ns) / jit0_ns);
+		std::printf("           JIT LightO1         = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+					jit1_ns / rows, rows / (jit1_ns / 1e3), static_cast<double>(ref_ns) / jit1_ns);
+	}
+
+	vt.release_context(res_t0.context);
+	vt.release_context(res_t1.context);
+}
+
+/* ============================================================================
+ * Phase 3: Composite-Key + Residual-Predicate Hash Join Probe Test & Benchmark
+ * ============================================================================ */
+static void
+RunPhase3TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	/* 3-column mixed composite key: (INT32 @0, INT64 @8, INT16 @16) + residual filter (f64 @24) */
+	YaapJoinKeyColABI keys[3] = {
+		{YAAP_JOIN_COL_INT32, 0, 0, 0, 0, 0},
+		{YAAP_JOIN_COL_INT64, 0, 1, 1, 0, 8},
+		{YAAP_JOIN_COL_INT16, 0, 2, 2, 0, 16}
+	};
+	YaapJoinResidualFilterABI filters[1] = {
+		{YAAP_MICRO_CMP_LT, YAAP_JOIN_COL_FLOAT64, 3, 3, 0, 24}
+	};
+
+	YaapJoinProbeJitRequest req_t1{};
+	req_t1.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+	req_t1.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+	req_t1.build_key_has_validity = 1;
+	req_t1.build_row_has_validity = 1;
+	req_t1.build_key_validity_offset = 32;
+	req_t1.build_row_validity_offset = 32;
+	req_t1.num_keys = 3;
+	req_t1.num_filters = 1;
+	req_t1.num_probe_cols = 4;
+	req_t1.keys = keys;
+	req_t1.filters = filters;
+
+	YaapJoinProbeJitCompileResult res_t1{};
+	char err[256] = {0};
+	Check(vt.compile_join_probe_kernel(&req_t1, &res_t1, err, sizeof(err)), "Phase 3 LightO1 compile");
+
+	constexpr uint16_t N = 64;
+	std::vector<int32_t> p0(N);
+	std::vector<int64_t> p1(N);
+	std::vector<int16_t> p2(N);
+	std::vector<double>  p3(N);
+	std::vector<uint16_t> phys(N);
+	for (uint16_t i = 0; i < N; ++i)
+	{
+		p0[i] = static_cast<int32_t>(1000 - i * 3);
+		p1[i] = static_cast<int64_t>(1000000000LL + i * 97);
+		p2[i] = static_cast<int16_t>(-50 + i);
+		p3[i] = static_cast<double>(i) * 1.5;
+		phys[i] = i;
+	}
+
+	YaapColumnSliceABI probe_slices[4]{};
+	probe_slices[0].data = reinterpret_cast<uint8_t *>(p0.data()); probe_slices[0].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	probe_slices[1].data = reinterpret_cast<uint8_t *>(p1.data()); probe_slices[1].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	probe_slices[2].data = reinterpret_cast<uint8_t *>(p2.data()); probe_slices[2].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+	probe_slices[3].data = reinterpret_cast<uint8_t *>(p3.data()); probe_slices[3].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	uint64_t jit_hashes[N]{}, ref_hashes[N]{};
+	uint8_t jit_valid[N]{};
+	res_t1.hash_batch_fn(probe_slices, phys.data(), N, jit_hashes, jit_valid);
+
+	for (uint16_t i = 0; i < N; ++i)
+	{
+		uint64_t h = 0x9ae16a3b2f90404fULL;
+		h = RefHashCombine(h, static_cast<uint64_t>(static_cast<uint32_t>(p0[i])), 0);
+		h = RefHashCombine(h, static_cast<uint64_t>(p1[i]), 1);
+		h = RefHashCombine(h, static_cast<uint64_t>(static_cast<uint16_t>(p2[i])), 2);
+		ref_hashes[i] = RefMix64(h ^ 3ULL);
+		Check(jit_valid[i] == 1 && jit_hashes[i] == ref_hashes[i], "Phase 3 bit-exact composite hash parity");
+	}
+
+	/* Build candidate row matching row 7 with build_f64 = p3[7] + 1.0 */
+	uint8_t build_row[40]{};
+	std::memcpy(build_row + 0, &p0[7], 4);
+	std::memcpy(build_row + 8, &p1[7], 8);
+	std::memcpy(build_row + 16, &p2[7], 2);
+	double bf_pass = p3[7] + 1.0;
+	double bf_fail = p3[7] - 1.0;
+	std::memcpy(build_row + 24, &bf_pass, 8);
+	Check(res_t1.match_key_fn(probe_slices, 7, build_row, build_row) == 1u, "Phase 3 match + residual pass");
+	Check(res_t1.match_key_fn(probe_slices, 8, build_row, build_row) == 0u, "Phase 3 mismatch key rejected");
+	std::memcpy(build_row + 24, &bf_fail, 8);
+	Check(res_t1.match_key_fn(probe_slices, 7, build_row, build_row) == 0u, "Phase 3 residual filter rejected");
+	std::memcpy(build_row + 24, &bf_pass, 8);
+	build_row[32] = 0x04; /* mark key col 2 NULL in build validity bitmap */
+	Check(res_t1.match_key_fn(probe_slices, 7, build_row, build_row) == 0u, "Phase 3 build NULL rejected");
+	build_row[32] = 0x00;
+
+	if (bench_mode)
+	{
+		/* Generic per-column switch reference */
+		auto run_ref = [&]() -> uint64_t {
+			uint64_t sum = 0;
+			for (uint16_t i = 0; i < N; ++i)
+			{
+				uint64_t h = 0x9ae16a3b2f90404fULL;
+				for (uint16_t k = 0; k < 3; ++k)
+				{
+					uint64_t v = 0;
+					switch (keys[k].col_kind)
+					{
+						case YAAP_JOIN_COL_INT32: v = static_cast<uint32_t>(p0[phys[i]]); break;
+						case YAAP_JOIN_COL_INT64: v = static_cast<uint64_t>(p1[phys[i]]); break;
+						case YAAP_JOIN_COL_INT16: v = static_cast<uint16_t>(p2[phys[i]]); break;
+						default: break;
+					}
+					h = RefHashCombine(h, v, k);
+				}
+				ref_hashes[i] = h;
+				/* Key + residual check */
+				int32_t b0; int64_t b1; int16_t b2; double b3;
+				std::memcpy(&b0, build_row + 0, 4);
+				std::memcpy(&b1, build_row + 8, 8);
+				std::memcpy(&b2, build_row + 16, 2);
+				std::memcpy(&b3, build_row + 24, 8);
+				if (p0[i] == b0 && p1[i] == b1 && p2[i] == b2 && p3[i] < b3)
+					sum += 1;
+			}
+			return sum + (ref_hashes[0] & 1u);
+		};
+
+		constexpr int kIters = 100000; /* 6.4M probe rows */
+		uint64_t sink = 0;
+		const uint64_t t0 = NowNs();
+		for (int it = 0; it < kIters; ++it) sink += run_ref();
+		const uint64_t ref_ns = NowNs() - t0;
+
+		const uint64_t t1 = NowNs();
+		for (int it = 0; it < kIters; ++it)
+		{
+			res_t1.hash_batch_fn(probe_slices, phys.data(), N, jit_hashes, jit_valid);
+			for (uint16_t i = 0; i < N; ++i)
+				sink += res_t1.match_key_fn(probe_slices, phys[i], build_row, build_row);
+			sink += (jit_hashes[0] & 1u);
+		}
+		const uint64_t jit_ns = NowNs() - t1;
+
+		const double rows = static_cast<double>(kIters) * N;
+		std::printf("[Phase 3] 3-Col Mixed Key (I32,I64,I16) + Residual Filter Probe (%.1fM rows, sink=%llu):\n",
+					rows / 1e6, static_cast<unsigned long long>(sink & 0xFFFF));
+		std::printf("  Compile: LightO1=%.3f ms (ir=%.3f opt=%.3f cg=%.3f)\n",
+					res_t1.compile_ns / 1e6, res_t1.ir_build_ns / 1e6,
+					res_t1.opt_pass_ns / 1e6, res_t1.codegen_link_ns / 1e6);
+		std::printf("  Exec:    Generic C++ switch  = %.3f ns/row (%.1f Mrows/s)\n",
+					ref_ns / rows, rows / (ref_ns / 1e3));
+		std::printf("           JIT LightO1         = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+					jit_ns / rows, rows / (jit_ns / 1e3), static_cast<double>(ref_ns) / jit_ns);
+	}
+
+	vt.release_context(res_t1.context);
+}
+
+}  // namespace
+
+int
+main(int argc, char **argv)
+{
+	std::string provider_path = "./yaap_llvmjit.dylib";
+	bool bench_mode = false;
+	for (int i = 1; i < argc; ++i)
+	{
+		if (std::strcmp(argv[i], "--bench") == 0)
+			bench_mode = true;
+		else
+			provider_path = argv[i];
+	}
+
+	void *dl = dlopen(provider_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	Check(dl != nullptr, "dlopen yaap_llvmjit provider");
+	auto init_fn = reinterpret_cast<YaapJitProviderInitFn>(dlsym(dl, YAAP_JIT_PROVIDER_INIT_SYMBOL));
+	Check(init_fn != nullptr, "dlsym YaapJitProviderInit");
+
+	YaapJitProviderVTable vt{};
+	char err[256] = {0};
+	Check(init_fn(&vt, err, sizeof(err)), "YaapJitProviderInit");
+	Check(vt.compile_pic_micro_kernel != nullptr &&
+		  vt.compile_agg_kernel != nullptr &&
+		  vt.compile_join_probe_kernel != nullptr,
+		  "All Phase 1-3 provider hooks populated");
+
+	RunPhase1TestAndBench(vt, bench_mode);
+	RunPhase2TestAndBench(vt, bench_mode);
+	RunPhase3TestAndBench(vt, bench_mode);
+
+	/* Phase 4: Verify zero live tracked modules after all releases */
+	YaapJitEngineStats stats{};
+	vt.get_engine_stats(&stats);
+	Check(stats.lljit_init_count == 1, "Singleton LLJIT initialized exactly once");
+	Check(stats.live_tracked_modules == 0, "Zero ResourceTracker module leaks across Phases 1-3");
+	std::printf("[Phase 4] EngineStats: lljit_inits=%llu total_compiled=%llu live=%llu evicted=%llu\n",
+				static_cast<unsigned long long>(stats.lljit_init_count),
+				static_cast<unsigned long long>(stats.total_modules_compiled),
+				static_cast<unsigned long long>(stats.live_tracked_modules),
+				static_cast<unsigned long long>(stats.evicted_modules));
+
+	vt.shutdown();
+	dlclose(dl);
+	std::printf("ALL PHASES 1-4 UNIT VERIFICATION PASSED\n");
+	return 0;
+}

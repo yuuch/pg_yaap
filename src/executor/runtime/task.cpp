@@ -16,6 +16,8 @@ extern "C" {
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "operators/filter_proj/exec_filter.hpp"
+#include "operators/filter_proj/exec_projection.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -419,6 +421,45 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 				if (!backtrack())
 					return PushResult::NEED_MORE_INPUT;
 				continue;
+			}
+		}
+
+		/* Phase 1: Fused Filter -> Projection JIT fast path. */
+		if (op->type() == ExecOperatorType::FILTER &&
+		    cur_idx + 1 < n_ops &&
+		    pipeline.ops[cur_idx + 1]->type() == ExecOperatorType::PROJECTION &&
+		    cur_chunk->logical_count() > 0)
+		{
+			auto *filter_op = static_cast<ExecFilter *>(op);
+			auto *proj_op = static_cast<ExecProjection *>(pipeline.ops[cur_idx + 1]);
+			if (!filter_op->program().Empty() && !proj_op->program().Empty())
+			{
+				auto &fstate = static_cast<FilterOperatorState &>(*run.local_ops[cur_idx]);
+				uint16_t selected_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				instr_time start{};
+				if (timing)
+					INSTR_TIME_SET_CURRENT(start);
+				const int32_t matched = TryEvalFusedFilterProjectionJit(
+					ctx, *cur_chunk, fstate.eval_state, proj_op->program(), selected_rows);
+				if (matched >= 0)
+				{
+					if (inst)
+					{
+						RecordOpStatsLocal(ctx, run, filter_op, static_cast<uint64_t>(matched), timing, start);
+						RecordOpStatsLocal(ctx, run, proj_op, static_cast<uint64_t>(matched), false, start);
+					}
+					if (matched == 0)
+					{
+						cur_chunk->reset_lightweight();
+						if (!backtrack())
+							return PushResult::NEED_MORE_INPUT;
+						continue;
+					}
+					if (cur_chunk->has_selection || static_cast<uint16_t>(matched) < cur_chunk->count)
+						cur_chunk->set_selection(selected_rows, static_cast<uint16_t>(matched));
+					cur_idx += 2;
+					continue;
+				}
 			}
 		}
 

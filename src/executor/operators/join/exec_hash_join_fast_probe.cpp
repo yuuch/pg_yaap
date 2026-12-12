@@ -1,4 +1,6 @@
 #include "operators/join/exec_hash_join_fast_probe.hpp"
+#include "jit/yaap_jit_abi_bridge.hpp"
+#include "vector/yaap_jit_kernel_host.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -551,6 +553,57 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			state.fast_batch_enabled = true;
 		}
 	}
+	if (!state.fast_batch_enabled && batch_mode_ok &&
+	    probe_layout->column_count >= 2 && probe_layout->column_count <= 16)
+	{
+		bool all_supported = true;
+		std::vector<YaapJoinKeyColABI> keys;
+		std::vector<uint16_t> probe_slots;
+		keys.reserve(probe_layout->column_count);
+		for (uint16_t k = 0; k < probe_layout->column_count; ++k)
+		{
+			const TdcColumnDesc &pc = probe_layout->columns[k];
+			const TdcColumnDesc &bc = build_key_layout->columns[k];
+			if (pc.kind != bc.kind || pc.width != bc.width || pc.src_col_idx >= kDataChunkMaxSlots)
+			{
+				all_supported = false;
+				break;
+			}
+			if (pc.kind != TdcColumnKind::UINT8 &&
+			    pc.kind != TdcColumnKind::INT16 &&
+			    pc.kind != TdcColumnKind::INT32 &&
+			    pc.kind != TdcColumnKind::UINT32 &&
+			    pc.kind != TdcColumnKind::INT64)
+			{
+				all_supported = false;
+				break;
+			}
+			uint16_t p_idx = UINT16_MAX;
+			for (uint16_t s = 0; s < probe_slots.size(); ++s)
+			{
+				if (probe_slots[s] == pc.src_col_idx) { p_idx = s; break; }
+			}
+			if (p_idx == UINT16_MAX)
+			{
+				p_idx = static_cast<uint16_t>(probe_slots.size());
+				probe_slots.push_back(pc.src_col_idx);
+			}
+			YaapJoinKeyColABI jk{};
+			jk.col_kind = static_cast<uint8_t>(pc.kind);
+			jk.probe_col_idx = p_idx;
+			jk.build_key_col_idx = k;
+			jk.build_key_offset = bc.offset;
+			keys.push_back(jk);
+		}
+		if (all_supported && !keys.empty())
+		{
+			state.fast_key_kind = 4;
+			state.build_key_layout = build_key_layout;
+			state.jit_keys = std::move(keys);
+			state.jit_probe_slots = std::move(probe_slots);
+			state.fast_batch_enabled = true;
+		}
+	}
 }
 
 static void
@@ -998,6 +1051,41 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	if (!state.fast_batch_enabled)
 		return false;
 
+	const bool build_has_validity_early =
+		(state.build_key_layout != nullptr && state.build_key_layout->validity_width > 0);
+	YaapColumnSliceABI jit_probe_slices[16];
+	if (state.fast_key_kind == 4)
+	{
+		if (!pg_yaap_jit_is_enabled() || state.jit_compile_failed || state.jit_probe_slots.size() > 16)
+			return false;
+		++state.jit_observed_chunks;
+		if (state.jit_hash_batch_fn == nullptr || state.jit_match_key_fn == nullptr)
+		{
+			const bool should_compile = pg_yaap_jit_should_compile_adaptive(state.jit_observed_chunks);
+			YaapJoinProbeJitRequest jreq{};
+			jreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+			jreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+			jreq.build_key_has_validity = build_has_validity_early ? 1u : 0u;
+			jreq.build_row_has_validity = 0u;
+			jreq.build_key_validity_offset = build_has_validity_early
+				? TupleDataLayoutValidityOffset(state.build_key_layout) : 0u;
+			jreq.num_keys = static_cast<uint16_t>(state.jit_keys.size());
+			jreq.num_filters = 0u;
+			jreq.num_probe_cols = static_cast<uint16_t>(state.jit_probe_slots.size());
+			jreq.keys = state.jit_keys.data();
+			jreq.filters = nullptr;
+			if (!pg_yaap_get_or_compile_join_probe_kernel(
+					&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn))
+			{
+				if (should_compile)
+					state.jit_compile_failed = true;
+				return false;
+			}
+		}
+		for (size_t s = 0; s < state.jit_probe_slots.size(); ++s)
+			jit_probe_slices[s] = yaap::core::jit::BindReadColumnSlice(in, state.jit_probe_slots[s]);
+	}
+
 	const bool use_simple_filter = (simple_filter != nullptr && simple_filter->active);
 	const bool need_row_ptr = state.needs_build_row || use_simple_filter;
 	const HashJoinMatchMode join_mode = state.join_mode;
@@ -1088,7 +1176,9 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	const bool build_has_validity =
 		(state.build_key_layout != nullptr && state.build_key_layout->validity_width > 0);
 	const bool keys_same_as_rows = (row_refs == key_refs);
-	const bool flat_chunk =
+
+
+	const bool flat_chunk = (state.fast_key_kind != 4) &&
 		!in.has_any_dictionary_on_slot(state.probe_chunk_slot) &&
 		!in.is_constant(state.probe_chunk_slot) &&
 		(state.fast_key_kind != 3 ||
@@ -1444,7 +1534,9 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		return true;
 	}
 
-	auto key_matches = [&](const uint8_t *kptr, int64_t pk0, int32_t pk1) -> bool {
+	auto key_matches = [&](const uint8_t *kptr, uint16_t probe_phys, int64_t pk0, int32_t pk1) -> bool {
+		if (state.fast_key_kind == 4)
+			return state.jit_match_key_fn(jit_probe_slices, probe_phys, kptr, nullptr) != 0;
 		if (build_has_validity)
 		{
 			if (TupleDataLayoutColumnIsNull(state.build_key_layout, kptr, 0))
@@ -1480,7 +1572,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			pk0 = probe_i32_0 != nullptr ? probe_i32_0[phys] : in.get_int32(state.probe_chunk_slot, phys);
 		else if (state.fast_key_kind == 2)
 			pk0 = probe_i64_0 != nullptr ? probe_i64_0[phys] : in.get_int64(state.probe_chunk_slot, phys);
-		else
+		else if (state.fast_key_kind == 3)
 		{
 			pk0 = probe_i32_0 != nullptr ? probe_i32_0[phys] : in.get_int32(state.probe_chunk_slot, phys);
 			pk1 = probe_i32_1 != nullptr ? probe_i32_1[phys] : in.get_int32(state.probe_chunk_slot2, phys);
@@ -1504,7 +1596,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				TupleDataCollection *ktdc = nullptr;
 				const uint8_t *kptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
 					segment_count, batch_row_count, key_refs, cur, &ktdc);
-				if (key_matches(kptr, pk0, pk1))
+				if (key_matches(kptr, phys, pk0, pk1))
 				{
 					const TupleDataCollection *rtdc = nullptr;
 					const uint8_t *rptr = nullptr;
@@ -1599,6 +1691,29 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		const uint16_t base_idx = cursor.probe_row_idx;
 		const uint16_t n = std::min<uint16_t>(kBatch, static_cast<uint16_t>(in_logical - base_idx));
 
+		if (state.fast_key_kind == 4)
+		{
+			uint64_t hash_arr[kBatch];
+			uint8_t valid_u8[kBatch];
+			for (uint16_t i = 0; i < n; ++i)
+				phys_arr[i] = no_sel ? static_cast<uint16_t>(base_idx + i) : in.sel_rows()[base_idx + i];
+			state.jit_hash_batch_fn(jit_probe_slices, phys_arr, n, hash_arr, valid_u8);
+			for (uint16_t i = 0; i < n; ++i)
+			{
+				valid_arr[i] = (valid_u8[i] != 0);
+				if (!valid_arr[i])
+					continue;
+				const uint64_t hash = hash_arr[i];
+				const uint32_t part = static_cast<uint32_t>(hash >> build_partition_shift) & build_partition_mask;
+				if (unlikely(((partition_mask >> part) & 1u) == 0))
+					elog(ERROR, "pg_yaap: probe row belongs to a partition outside the resident hash batch");
+				const uint32_t bkt = bucket_offsets[part] + (static_cast<uint32_t>(hash) & bucket_masks[part]);
+				bucket_arr[i] = bkt;
+				salt_arr[i] = HashJoinSalt(hash);
+				__builtin_prefetch(&batch_heads[bkt], 0, 1);
+			}
+		}
+		else
 		for (uint16_t i = 0; i < n; ++i)
 		{
 			const uint16_t phys = no_sel ? static_cast<uint16_t>(base_idx + i)
@@ -1728,7 +1843,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					TupleDataCollection *ktdc = nullptr;
 					const uint8_t *kptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
 						segment_count, batch_row_count, key_refs, cur, &ktdc);
-					if (key_matches(kptr, pk0, pk1))
+					if (key_matches(kptr, phys_arr[i], pk0, pk1))
 					{
 						const TupleDataCollection *rtdc = nullptr;
 						const uint8_t *rptr = nullptr;

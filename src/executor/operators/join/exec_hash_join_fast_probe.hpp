@@ -7,6 +7,7 @@
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "common/pipeline_types.hpp"
+#include "jit/yaap_jit_abi.h"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -38,7 +39,13 @@ struct HashJoinFastProbeState {
 	bool fast_inner_enabled = false;
 	bool fast_batch_enabled = false;
 	bool probe_key_is_int32 = false;
-	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32 */
+	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32, 4 = JIT composite */
+	std::vector<YaapJoinKeyColABI> jit_keys;
+	std::vector<uint16_t> jit_probe_slots;
+	mutable uint32_t jit_observed_chunks = 0;
+	mutable YaapCompiledJoinHashBatchFn jit_hash_batch_fn = nullptr;
+	mutable YaapCompiledJoinMatchKeyFn jit_match_key_fn = nullptr;
+	mutable bool jit_compile_failed = false;
 	uint16_t probe_chunk_slot = 0;
 	uint16_t probe_chunk_slot2 = 0;
 	uint16_t build_key_offset = 0;

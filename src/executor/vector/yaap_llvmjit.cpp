@@ -3,6 +3,7 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/LLJIT.h>
+#include <llvm-c/Orc.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
@@ -13,15 +14,65 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 static constexpr int64_t kNumericNBase = 10000;
-static std::atomic<uint64_t> g_deform_jit_serial{0};
-static bool g_native_target_initialized = false;
+
+/* Exact byte offsets matching frozen standard-layout structs in yaap_jit_abi.h */
+
+
+
+
+static std::atomic<uint64_t> g_jit_symbol_serial{0};
+
+/*
+ * Process-level singleton ORC LLJIT & persistent TargetMachine cache.
+ *
+ * Eliminates the ~2-5 ms per-miss LLJIT + TargetMachine construction overhead
+ * of the v1 provider and shifts compiled module lifetime management onto
+ * fine-grained ORC ResourceTrackers so evicted cache entries immediately
+ * reclaim JITLink executable slabs without tearing down LLJIT.
+ */
+struct YaapSingletonOrcEngine {
+	bool native_target_inited = false;
+	bool initialized = false;
+	bool perf_map_checked = false;
+	bool perf_map_enabled = false;
+	uint64_t generation = 0;
+
+	std::string triple;
+	std::string cpu;
+	std::string features;
+	LLVMTargetRef target = nullptr;
+	LLVMOrcLLJITRef lljit = nullptr;
+
+	/* Persistent TargetMachines reused across LLVMRunPasses & EmitToMemoryBuffer: */
+	LLVMTargetMachineRef pass_tm_fast = nullptr;       /* -O1 + FastISel for ultra-low-latency JIT */
+	LLVMTargetMachineRef pass_tm_o1 = nullptr;         /* -O1 SelectionDAG */
+	LLVMTargetMachineRef pass_tm_default = nullptr;    /* -O2 SelectionDAG */
+	LLVMTargetMachineRef pass_tm_aggressive = nullptr; /* -O3 SelectionDAG */
+
+	/* Telemetry counters: */
+	uint64_t lljit_init_count = 0;
+	uint64_t total_modules_compiled = 0;
+	uint64_t live_tracked_modules = 0;
+	uint64_t evicted_modules = 0;
+};
+
+struct YaapOrcModuleHandle {
+	LLVMOrcResourceTrackerRef rt = nullptr;
+	uint64_t generation = 0;
+};
+
+static std::mutex g_engine_mu;
+static YaapSingletonOrcEngine g_engine;
 
 static void
 write_err(char *err_buf, size_t err_buf_len, const char *msg)
@@ -47,14 +98,247 @@ consume_llvm_error(LLVMErrorRef err, std::string *out_msg)
 }
 
 static void
-ensure_llvm_native_target_initialized()
+ensure_llvm_native_target_initialized_locked()
 {
-	if (g_native_target_initialized)
+	if (g_engine.native_target_inited)
 		return;
 	LLVMInitializeNativeTarget();
 	LLVMInitializeNativeAsmPrinter();
 	LLVMInitializeNativeAsmParser();
-	g_native_target_initialized = true;
+	g_engine.native_target_inited = true;
+}
+
+static LLVMTargetMachineRef
+create_host_target_machine_locked(LLVMCodeGenOptLevel opt_level)
+{
+	if (g_engine.target == nullptr)
+		return nullptr;
+	return LLVMCreateTargetMachine(
+		g_engine.target,
+		g_engine.triple.c_str(),
+		g_engine.cpu.c_str(),
+		g_engine.features.c_str(),
+		opt_level,
+		LLVMRelocPIC,
+		LLVMCodeModelDefault);
+}
+
+static bool
+ensure_singleton_engine_locked(uint64_t *out_init_ns, std::string *out_err)
+{
+	if (out_init_ns != nullptr)
+		*out_init_ns = 0;
+	if (g_engine.initialized && g_engine.lljit != nullptr)
+		return true;
+
+	const auto t0 = std::chrono::steady_clock::now();
+	ensure_llvm_native_target_initialized_locked();
+
+	if (!g_engine.perf_map_checked)
+	{
+		const char *env_perf = std::getenv("YAAP_JIT_PERF_MAP");
+		g_engine.perf_map_enabled =
+			(env_perf != nullptr && (env_perf[0] == '1' || env_perf[0] == 't' || env_perf[0] == 'T'));
+		g_engine.perf_map_checked = true;
+	}
+
+	char *raw_triple = LLVMGetDefaultTargetTriple();
+	char *raw_cpu = LLVMGetHostCPUName();
+	char *raw_features = LLVMGetHostCPUFeatures();
+	g_engine.triple = (raw_triple != nullptr) ? raw_triple : "";
+	g_engine.cpu = (raw_cpu != nullptr) ? raw_cpu : "";
+	g_engine.features = (raw_features != nullptr) ? raw_features : "";
+	if (raw_triple != nullptr)
+		LLVMDisposeMessage(raw_triple);
+	if (raw_cpu != nullptr)
+		LLVMDisposeMessage(raw_cpu);
+	if (raw_features != nullptr)
+		LLVMDisposeMessage(raw_features);
+
+	char *target_err = nullptr;
+	LLVMTargetRef target = nullptr;
+	if (LLVMGetTargetFromTriple(g_engine.triple.c_str(), &target, &target_err) != 0 ||
+		target == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = (target_err != nullptr) ? target_err : "LLVMGetTargetFromTriple failed";
+		if (target_err != nullptr)
+			LLVMDisposeMessage(target_err);
+		return false;
+	}
+	if (target_err != nullptr)
+		LLVMDisposeMessage(target_err);
+	g_engine.target = target;
+
+	/*
+	 * Configure ORC LLJIT with -O1 (LLVMCodeGenLevelLess) PIC backend codegen:
+	 * avoids expensive -O3 machine-block tail duplication and scheduling latency
+	 * while retaining full register allocation (unlike -O0 FastISel stack spills).
+	 *
+	 * Note: LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine takes ownership
+	 * of tm_for_orc and destroys it before returning.
+	 */
+	LLVMTargetMachineRef tm_for_orc = create_host_target_machine_locked(LLVMCodeGenLevelLess);
+	if (tm_for_orc == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "failed to create host TargetMachine for ORC LLJIT";
+		return false;
+	}
+	LLVMOrcJITTargetMachineBuilderRef jtmb =
+		LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine(tm_for_orc);
+
+	LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
+	LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
+
+	LLVMOrcLLJITRef lljit = nullptr;
+	if (consume_llvm_error(LLVMOrcCreateLLJIT(&lljit, builder), out_err))
+		return false;
+
+	LLVMOrcDefinitionGeneratorRef dg = nullptr;
+	LLVMErrorRef dg_err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+		&dg, LLVMOrcLLJITGetGlobalPrefix(lljit), nullptr, nullptr);
+	if (dg_err == nullptr && dg != nullptr)
+		LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(lljit), dg);
+	else if (dg_err != nullptr)
+		LLVMConsumeError(dg_err);
+
+	g_engine.pass_tm_fast = create_host_target_machine_locked(LLVMCodeGenLevelNone);
+	g_engine.pass_tm_o1 = create_host_target_machine_locked(LLVMCodeGenLevelLess);
+	if (g_engine.pass_tm_fast == nullptr || g_engine.pass_tm_o1 == nullptr)
+	{
+		if (g_engine.pass_tm_fast != nullptr)
+			LLVMDisposeTargetMachine(g_engine.pass_tm_fast);
+		if (g_engine.pass_tm_o1 != nullptr)
+			LLVMDisposeTargetMachine(g_engine.pass_tm_o1);
+		g_engine.pass_tm_fast = nullptr;
+		g_engine.pass_tm_o1 = nullptr;
+		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
+		if (d_err != nullptr)
+			LLVMConsumeError(d_err);
+		if (out_err != nullptr)
+			*out_err = "failed to create persistent pass TargetMachine";
+		return false;
+	}
+	LLVMSetTargetMachineFastISel(g_engine.pass_tm_fast, 1);
+
+	g_engine.lljit = lljit;
+	g_engine.initialized = true;
+	++g_engine.generation;
+	++g_engine.lljit_init_count;
+
+	const auto t1 = std::chrono::steady_clock::now();
+	if (out_init_ns != nullptr)
+	{
+		*out_init_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+	}
+	return true;
+}
+
+static uint8_t
+resolve_effective_opt_tier(uint8_t requested_tier)
+{
+	static int cached_env_override = -2;
+	if (cached_env_override == -2)
+	{
+		const char *env = std::getenv("YAAP_JIT_OPT_TIER");
+		if (env != nullptr && env[0] >= '0' && env[0] <= '3' && env[1] == '\0')
+			cached_env_override = env[0] - '0';
+		else
+			cached_env_override = -1;
+	}
+	if (cached_env_override >= 0)
+		return static_cast<uint8_t>(cached_env_override);
+	if (requested_tier > YAAP_JIT_OPT_DEFAULT_O3)
+		return YAAP_JIT_OPT_LIGHT_O1;
+	return requested_tier;
+}
+
+static const char *
+pass_pipeline_for_tier(uint8_t tier)
+{
+	static constexpr const char kCuratedLightPasses[] =
+		"cgscc(inline),function(sroa,early-cse,correlated-propagation,jump-threading,instcombine,reassociate,simplifycfg,loop(loop-rotate),loop-mssa(licm),instcombine,simplifycfg)";
+	switch (static_cast<YaapJitOptTier>(tier))
+	{
+		case YAAP_JIT_OPT_BASELINE_FAST:
+			return "always-inline,function(sroa,early-cse,instcombine,simplifycfg)";
+		case YAAP_JIT_OPT_LIGHT_O1:
+			return kCuratedLightPasses;
+		case YAAP_JIT_OPT_DEFAULT_O1:
+			return "default<O1>";
+		case YAAP_JIT_OPT_DEFAULT_O3:
+			return "default<O3>";
+		default:
+			return kCuratedLightPasses;
+	}
+}
+
+static LLVMTargetMachineRef
+pass_target_machine_for_tier_locked(uint8_t tier)
+{
+	switch (static_cast<YaapJitOptTier>(tier))
+	{
+		case YAAP_JIT_OPT_BASELINE_FAST:
+			return g_engine.pass_tm_fast;
+		case YAAP_JIT_OPT_DEFAULT_O3:
+			if (g_engine.pass_tm_aggressive == nullptr)
+				g_engine.pass_tm_aggressive = create_host_target_machine_locked(LLVMCodeGenLevelAggressive);
+			return g_engine.pass_tm_aggressive != nullptr ? g_engine.pass_tm_aggressive : g_engine.pass_tm_o1;
+		case YAAP_JIT_OPT_LIGHT_O1:
+		case YAAP_JIT_OPT_DEFAULT_O1:
+		default:
+			return g_engine.pass_tm_o1;
+	}
+}
+
+static void
+maybe_append_perf_map_entry_locked(uint64_t addr, uint32_t approx_size, const char *sym_name)
+{
+	if (!g_engine.perf_map_enabled || addr == 0 || sym_name == nullptr)
+		return;
+	char path[128];
+	std::snprintf(path, sizeof(path), "/tmp/perf-%d.map", static_cast<int>(getpid()));
+	FILE *fp = std::fopen(path, "a");
+	if (fp == nullptr)
+		return;
+	std::fprintf(fp, "%llx %x %s\n",
+				 static_cast<unsigned long long>(addr),
+				 approx_size,
+				 sym_name);
+	std::fclose(fp);
+}
+
+static bool
+allocate_thread_safe_llvm_context(LLVMOrcThreadSafeContextRef *out_tsc,
+								  LLVMContextRef *out_lc)
+{
+#if LLVM_VERSION_MAJOR >= 21
+	LLVMContextRef lc = LLVMContextCreate();
+	if (lc == nullptr)
+		return false;
+	LLVMOrcThreadSafeContextRef tsc =
+		LLVMOrcCreateNewThreadSafeContextFromLLVMContext(lc);
+	if (tsc == nullptr)
+	{
+		LLVMContextDispose(lc);
+		return false;
+	}
+#else
+	LLVMOrcThreadSafeContextRef tsc = LLVMOrcCreateNewThreadSafeContext();
+	if (tsc == nullptr)
+		return false;
+	LLVMContextRef lc = LLVMOrcThreadSafeContextGetContext(tsc);
+	if (lc == nullptr)
+	{
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		return false;
+	}
+#endif
+	*out_tsc = tsc;
+	*out_lc = lc;
+	return true;
 }
 
 static inline LLVMTypeRef
@@ -134,6 +418,16 @@ l_callsite_alwaysinline(LLVMValueRef call_val)
 	LLVMAddCallSiteAttribute(call_val, LLVMAttributeFunctionIndex, attr);
 }
 
+static inline void
+l_func_alwaysinline(LLVMValueRef fn_val)
+{
+	static const char attr_name[] = "alwaysinline";
+	unsigned id = LLVMGetEnumAttributeKindForName(attr_name, sizeof(attr_name) - 1);
+	LLVMAttributeRef attr =
+		LLVMCreateEnumAttribute(LLVMGetTypeContext(LLVMTypeOf(fn_val)), id, 0);
+	LLVMAddAttributeAtIndex(fn_val, LLVMAttributeFunctionIndex, attr);
+}
+
 static LLVMTypeRef
 build_heap_tuple_header_llvm_type(LLVMContextRef lc, const YaapJitLayoutInfo *layout)
 {
@@ -151,10 +445,6 @@ build_heap_tuple_header_llvm_type(LLVMContextRef lc, const YaapJitLayoutInfo *la
 	LLVMStructSetBody(hdr_ty, elems, 6, /*Packed=*/1);
 	return hdr_ty;
 }
-
-struct YaapOrcJitHandle {
-	LLVMOrcLLJITRef lljit = nullptr;
-};
 
 static LLVMValueRef
 build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
@@ -560,6 +850,8 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	};
 	LLVMTypeRef func_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), param_types, 5, 0);
 	LLVMValueRef v_func = LLVMAddFunction(mod, funcname, func_sig);
+	if (req->want_batch)
+		l_func_alwaysinline(v_func);
 	LLVMValueRef v_tuphdr = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 1);
 	LLVMValueRef v_col_validity = LLVMGetParam(v_func, 2);
@@ -590,7 +882,23 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMValueRef v_fixed_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_fixed_bytes), l_ptr(fixed_fn_ty));
 	LLVMValueRef v_bpchar1_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_bpchar1_uint8), l_ptr(bpchar1_fn_ty));
 	LLVMValueRef v_varsize_any_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->varsize_any), l_ptr(varsize_any_ty));
-	LLVMValueRef v_num_fast_s2_fn = build_numeric_scale2_fast_store_helper(mod, lc, layout, num_fn_ty, v_num_fn, funcname);
+
+	int numeric_fast_target_count = 0;
+	for (int32_t i = 0; i < req->ntargets; i++)
+	{
+		if (req->targets[i].decode_kind == YAAP_JIT_DECODE_NUMERIC &&
+			req->targets[i].numeric_scale == layout->fast_numeric_scale &&
+			req->targets[i].numeric_prec > 0 &&
+			req->targets[i].numeric_prec <= 18)
+		{
+			++numeric_fast_target_count;
+		}
+	}
+	/* Only materialize the 19-BB numeric scale-2 IR helper when the table scan
+	 * actually decodes a qualifying NUMERIC(p<=18, 2) target column! */
+	LLVMValueRef v_num_fast_s2_fn = (numeric_fast_target_count > 0)
+		? build_numeric_scale2_fast_store_helper(mod, lc, layout, num_fn_ty, v_num_fn, funcname)
+		: nullptr;
 
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
@@ -614,12 +922,6 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	}
 	else
 	{
-		int numeric_target_count = 0;
-		for (int32_t i = 0; i < req->ntargets; i++)
-		{
-			if (req->targets[i].decode_kind == YAAP_JIT_DECODE_NUMERIC)
-				++numeric_target_count;
-		}
 		int bpchar_block_id = 0;
 		std::vector<LLVMBasicBlockRef> attcheck(req->last_att_index + 1);
 		std::vector<LLVMBasicBlockRef> attstart(req->last_att_index + 1);
@@ -776,13 +1078,17 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 				case YAAP_JIT_DECODE_NUMERIC:
 				{
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64, LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""), &v_row_idx, 1, "dest_num");
-					if (target.numeric_scale == layout->fast_numeric_scale &&
+					if (v_num_fast_s2_fn != nullptr &&
+						target.numeric_scale == layout->fast_numeric_scale &&
 						target.numeric_prec > 0 && target.numeric_prec <= 18)
 					{
 						LLVMValueRef args[] = {v_attdatap, v_dest};
 						LLVMValueRef v_call = l_call(b, num_fn_ty, v_num_fast_s2_fn, args, 2, "");
-						if (numeric_target_count <= 1)
+						if (numeric_fast_target_count <= 1)
+						{
+							l_func_alwaysinline(v_num_fast_s2_fn);
 							l_callsite_alwaysinline(v_call);
+						}
 					}
 					else
 					{
@@ -1042,35 +1348,74 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	return v_func;
 }
 
+/*
+ * Declares or retrieves an i64 checked arithmetic intrinsic:
+ *   { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+ */
+static LLVMValueRef
+get_or_declare_i64_ovf_intrinsic(LLVMModuleRef mod,
+								 LLVMContextRef lc,
+								 const char *intrinsic_name,
+								 LLVMTypeRef *out_fn_ty)
+{
+	LLVMTypeRef i1 = LLVMInt1TypeInContext(lc);
+	LLVMTypeRef i64 = LLVMInt64TypeInContext(lc);
+	LLVMTypeRef ret_elems[2] = {i64, i1};
+	LLVMTypeRef ret_ty = LLVMStructTypeInContext(lc, ret_elems, 2, 0);
+	LLVMTypeRef params[2] = {i64, i64};
+	LLVMTypeRef fn_ty = LLVMFunctionType(ret_ty, params, 2, 0);
+	*out_fn_ty = fn_ty;
+	LLVMValueRef fn = LLVMGetNamedFunction(mod, intrinsic_name);
+	if (fn == nullptr)
+		fn = LLVMAddFunction(mod, intrinsic_name, fn_ty);
+	return fn;
+}
+
+/*
+ * Position-Independent (PIC) Batch Micro-Kernel Builder:
+ *
+ * Emits a 100% position-independent YaapCompiledBatchKernelFn that reads all
+ * runtime parameters, column data/validity slices, and error capture slots via
+ * fixed byte offsets off argument pointers — ZERO hardcoded virtual addresses
+ * (`l_ptr_const` is never called) and ZERO exceptions/siglongjmp across JIT.
+ */
 static bool
 yaap_llvmjit_probe_available(char *err_buf, size_t err_buf_len)
 {
-	ensure_llvm_native_target_initialized();
-
-	LLVMOrcJITTargetMachineBuilderRef jtmb = nullptr;
-	std::string msg;
-	LLVMErrorRef err = LLVMOrcJITTargetMachineBuilderDetectHost(&jtmb);
-	if (consume_llvm_error(err, &msg))
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	std::string llvm_err;
+	if (!ensure_singleton_engine_locked(nullptr, &llvm_err))
 	{
-		write_err(err_buf, err_buf_len, msg.c_str());
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
-	LLVMOrcDisposeJITTargetMachineBuilder(jtmb);
 	return true;
 }
 
 static void
 yaap_llvmjit_release_context(void *raw_ctx)
 {
-	auto *handle = static_cast<YaapOrcJitHandle *>(raw_ctx);
+	auto *handle = static_cast<YaapOrcModuleHandle *>(raw_ctx);
 	if (handle == nullptr)
 		return;
-	if (handle->lljit != nullptr)
 	{
-		LLVMErrorRef err = LLVMOrcDisposeLLJIT(handle->lljit);
-		if (err != nullptr)
-			LLVMConsumeError(err);
-		handle->lljit = nullptr;
+		std::lock_guard<std::mutex> lock(g_engine_mu);
+		if (handle->rt != nullptr)
+		{
+			if (g_engine.initialized &&
+				g_engine.lljit != nullptr &&
+				handle->generation == g_engine.generation)
+			{
+				LLVMErrorRef err = LLVMOrcResourceTrackerRemove(handle->rt);
+				if (err != nullptr)
+					LLVMConsumeError(err);
+				if (g_engine.live_tracked_modules > 0)
+					--g_engine.live_tracked_modules;
+				++g_engine.evicted_modules;
+			}
+			LLVMOrcReleaseResourceTracker(handle->rt);
+			handle->rt = nullptr;
+		}
 	}
 	delete handle;
 }
@@ -1078,6 +1423,183 @@ yaap_llvmjit_release_context(void *raw_ctx)
 static void
 yaap_llvmjit_shutdown()
 {
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	if (g_engine.pass_tm_fast != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_fast);
+		g_engine.pass_tm_fast = nullptr;
+	}
+	if (g_engine.pass_tm_o1 != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_o1);
+		g_engine.pass_tm_o1 = nullptr;
+	}
+	if (g_engine.pass_tm_default != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_default);
+		g_engine.pass_tm_default = nullptr;
+	}
+	if (g_engine.pass_tm_aggressive != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_aggressive);
+		g_engine.pass_tm_aggressive = nullptr;
+	}
+	if (g_engine.lljit != nullptr)
+	{
+		LLVMErrorRef err = LLVMOrcDisposeLLJIT(g_engine.lljit);
+		if (err != nullptr)
+			LLVMConsumeError(err);
+		g_engine.lljit = nullptr;
+	}
+	g_engine.target = nullptr;
+	g_engine.initialized = false;
+	g_engine.live_tracked_modules = 0;
+	++g_engine.generation;
+}
+
+static void
+yaap_llvmjit_get_engine_stats(YaapJitEngineStats *out_stats)
+{
+	if (out_stats == nullptr)
+		return;
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	out_stats->lljit_init_count = g_engine.lljit_init_count;
+	out_stats->total_modules_compiled = g_engine.total_modules_compiled;
+	out_stats->live_tracked_modules = g_engine.live_tracked_modules;
+	out_stats->evicted_modules = g_engine.evicted_modules;
+}
+
+static bool
+optimize_and_link_module_locked(LLVMModuleRef mod,
+								LLVMOrcThreadSafeContextRef tsc,
+								uint8_t opt_tier,
+								const char *sym0_name,
+								uint64_t *out_sym0_addr,
+								const char *sym1_name,
+								uint64_t *out_sym1_addr,
+								YaapOrcModuleHandle **out_handle,
+								uint64_t *out_opt_ns,
+								uint64_t *out_codegen_ns,
+								std::string *out_err)
+{
+	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
+	const auto t_opt_start = std::chrono::steady_clock::now();
+
+	LLVMTargetMachineRef pass_tm = pass_target_machine_for_tier_locked(eff_tier);
+	if (pass_tm == nullptr)
+	{
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		if (out_err != nullptr)
+			*out_err = "persistent TargetMachine unavailable";
+		return false;
+	}
+
+	{
+		LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+		LLVMErrorRef pass_err = LLVMRunPasses(mod, pass_pipeline_for_tier(eff_tier), pass_tm, opts);
+		LLVMDisposePassBuilderOptions(opts);
+		if (consume_llvm_error(pass_err, out_err))
+		{
+			LLVMDisposeModule(mod);
+			LLVMOrcDisposeThreadSafeContext(tsc);
+			return false;
+		}
+	}
+
+	const auto t_opt_end = std::chrono::steady_clock::now();
+	*out_opt_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_opt_end - t_opt_start).count());
+
+	/*
+	 * Emit object code directly via our persistent singleton TargetMachine
+	 * rather than LLVMOrcLLJITAddLLVMIRModuleWithRT: LLJIT's default
+	 * ConcurrentIRCompiler calls JTMB.createTargetMachine() (~10.5 ms on
+	 * AArch64 LLVM 22) on every module! Emitting straight to an in-memory
+	 * object buffer reuses pass_tm in ~0.2-0.8 ms and lets us immediately
+	 * free LLVMModule + LLVMContext so cached kernels retain zero IR memory.
+	 */
+	LLVMMemoryBufferRef obj_buf = nullptr;
+	char *emit_err = nullptr;
+	if (LLVMTargetMachineEmitToMemoryBuffer(pass_tm, mod, LLVMObjectFile, &emit_err, &obj_buf) != 0 ||
+		obj_buf == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = (emit_err != nullptr) ? emit_err : "LLVMTargetMachineEmitToMemoryBuffer failed";
+		if (emit_err != nullptr)
+			LLVMDisposeMessage(emit_err);
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		return false;
+	}
+	if (emit_err != nullptr)
+		LLVMDisposeMessage(emit_err);
+
+	/* IR module & context are no longer needed once object buffer is emitted */
+	LLVMDisposeModule(mod);
+	LLVMOrcDisposeThreadSafeContext(tsc);
+
+	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(g_engine.lljit);
+	LLVMOrcResourceTrackerRef rt = LLVMOrcJITDylibCreateResourceTracker(main_jd);
+	if (rt == nullptr)
+	{
+		LLVMDisposeMemoryBuffer(obj_buf);
+		if (out_err != nullptr)
+			*out_err = "failed to allocate ORC ResourceTracker";
+		return false;
+	}
+
+	/* Ownership of obj_buf transfers unconditionally to LLJIT here */
+	if (consume_llvm_error(LLVMOrcLLJITAddObjectFileWithRT(g_engine.lljit, rt, obj_buf), out_err))
+	{
+		LLVMOrcReleaseResourceTracker(rt);
+		return false;
+	}
+
+	LLVMOrcExecutorAddress addr0 = 0;
+	if (consume_llvm_error(LLVMOrcLLJITLookup(g_engine.lljit, &addr0, sym0_name), out_err) ||
+		addr0 == 0)
+	{
+		LLVMErrorRef rm_err = LLVMOrcResourceTrackerRemove(rt);
+		if (rm_err != nullptr)
+			LLVMConsumeError(rm_err);
+		LLVMOrcReleaseResourceTracker(rt);
+		if (out_err != nullptr && out_err->empty())
+			*out_err = "primary JIT symbol lookup failed";
+		return false;
+	}
+	*out_sym0_addr = static_cast<uint64_t>(addr0);
+	maybe_append_perf_map_entry_locked(addr0, 0x400, sym0_name);
+
+	if (sym1_name != nullptr && out_sym1_addr != nullptr)
+	{
+		LLVMOrcExecutorAddress addr1 = 0;
+		if (consume_llvm_error(LLVMOrcLLJITLookup(g_engine.lljit, &addr1, sym1_name), out_err) ||
+			addr1 == 0)
+		{
+			LLVMErrorRef rm_err = LLVMOrcResourceTrackerRemove(rt);
+			if (rm_err != nullptr)
+				LLVMConsumeError(rm_err);
+			LLVMOrcReleaseResourceTracker(rt);
+			if (out_err != nullptr && out_err->empty())
+				*out_err = "secondary JIT symbol lookup failed";
+			return false;
+		}
+		*out_sym1_addr = static_cast<uint64_t>(addr1);
+		maybe_append_perf_map_entry_locked(addr1, 0x400, sym1_name);
+	}
+
+	const auto t_cg_end = std::chrono::steady_clock::now();
+	*out_codegen_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_cg_end - t_opt_end).count());
+
+	auto *handle = new YaapOrcModuleHandle();
+	handle->rt = rt;
+	handle->generation = g_engine.generation;
+	++g_engine.total_modules_compiled;
+	++g_engine.live_tracked_modules;
+	*out_handle = handle;
+	return true;
 }
 
 static bool
@@ -1097,185 +1619,125 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		return false;
 	}
 
+	std::memset(out, 0, sizeof(*out));
 	const auto t_start = std::chrono::steady_clock::now();
-	ensure_llvm_native_target_initialized();
 
+	std::lock_guard<std::mutex> lock(g_engine_mu);
 	std::string llvm_err;
-	LLVMOrcJITTargetMachineBuilderRef jtmb = nullptr;
-	if (consume_llvm_error(LLVMOrcJITTargetMachineBuilderDetectHost(&jtmb), &llvm_err))
+	uint64_t init_ns = 0;
+	if (!ensure_singleton_engine_locked(&init_ns, &llvm_err))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
 
-	LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
-	LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
-
-	LLVMOrcLLJITRef lljit = nullptr;
-	if (consume_llvm_error(LLVMOrcCreateLLJIT(&lljit, builder), &llvm_err))
+	const auto t_ir_start = std::chrono::steady_clock::now();
+	LLVMOrcThreadSafeContextRef tsc = nullptr;
+	LLVMContextRef lc = nullptr;
+	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
-		write_err(err_buf, err_buf_len, llvm_err.c_str());
-		return false;
-	}
-
-	LLVMOrcDefinitionGeneratorRef dg = nullptr;
-	LLVMErrorRef dg_err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
-		&dg, LLVMOrcLLJITGetGlobalPrefix(lljit), nullptr, nullptr);
-	if (dg_err == nullptr && dg != nullptr)
-		LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(lljit), dg);
-	else if (dg_err != nullptr)
-		LLVMConsumeError(dg_err);
-
-#if LLVM_VERSION_MAJOR >= 21
-	LLVMContextRef lc = LLVMContextCreate();
-	LLVMOrcThreadSafeContextRef tsc =
-		LLVMOrcCreateNewThreadSafeContextFromLLVMContext(lc);
-#else
-	LLVMOrcThreadSafeContextRef tsc = LLVMOrcCreateNewThreadSafeContext();
-	LLVMContextRef lc = LLVMOrcThreadSafeContextGetContext(tsc);
-#endif
-	if (tsc == nullptr || lc == nullptr)
-	{
-		if (tsc != nullptr)
-			LLVMOrcDisposeThreadSafeContext(tsc);
-#if LLVM_VERSION_MAJOR >= 21
-		else if (lc != nullptr)
-			LLVMContextDispose(lc);
-#endif
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
 
 	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_deform", lc);
-	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(lljit));
-	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(lljit));
+	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
+	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
 
 	LLVMTypeRef type_sizet = (req->layout->pointer_size == 8)
 		? LLVMInt64TypeInContext(lc)
 		: LLVMInt32TypeInContext(lc);
 	LLVMTypeRef type_heap_tuple_header = build_heap_tuple_header_llvm_type(lc, req->layout);
 
-	const uint64_t serial = g_deform_jit_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
 	char funcname[128];
+	char inner_funcname[144];
 	char batch_funcname[128];
 	std::snprintf(funcname, sizeof(funcname), "pg_yaap_deform_to_chunk_%llu",
+				  static_cast<unsigned long long>(serial));
+	std::snprintf(inner_funcname, sizeof(inner_funcname), "pg_yaap_deform_inner_%llu",
 				  static_cast<unsigned long long>(serial));
 	std::snprintf(batch_funcname, sizeof(batch_funcname), "pg_yaap_deform_batch_to_chunk_%llu",
 				  static_cast<unsigned long long>(serial));
 
-	LLVMValueRef v_scalar_fn = compile_deform_to_datachunk(mod, req, type_sizet, type_heap_tuple_header, funcname);
-	if (v_scalar_fn == nullptr)
+	const char *body_name = req->want_batch ? inner_funcname : funcname;
+	LLVMValueRef v_body_fn =
+		compile_deform_to_datachunk(mod, req, type_sizet, type_heap_tuple_header, body_name);
+	if (v_body_fn == nullptr)
 	{
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
 		write_err(err_buf, err_buf_len, "failed to build LLVM deform IR");
 		return false;
 	}
 
 	if (req->want_batch)
 	{
-		LLVMValueRef v_batch_fn = compile_deform_batch_wrapper(mod, type_heap_tuple_header, v_scalar_fn, batch_funcname);
+		/* Give v_body_fn internal linkage so after always-inlining into batch_fn,
+		 * LLVM drops the standalone body instead of running codegen on the giant
+		 * multi-column CFG a second time; export scalar_fn as a tiny 1-row stub. */
+		LLVMSetLinkage(v_body_fn, LLVMInternalLinkage);
+		LLVMValueRef v_batch_fn =
+			compile_deform_batch_wrapper(mod, type_heap_tuple_header, v_body_fn, batch_funcname);
 		if (v_batch_fn == nullptr)
 		{
 			LLVMDisposeModule(mod);
 			LLVMOrcDisposeThreadSafeContext(tsc);
-			LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-			if (d_err != nullptr)
-				LLVMConsumeError(d_err);
 			write_err(err_buf, err_buf_len, "failed to build LLVM deform batch wrapper IR");
 			return false;
 		}
+
+		LLVMBuilderRef sb = LLVMCreateBuilderInContext(lc);
+		LLVMTypeRef i8p = l_ptr(LLVMInt8TypeInContext(lc));
+		LLVMTypeRef i32 = LLVMInt32TypeInContext(lc);
+		LLVMTypeRef hdr_p = l_ptr(type_heap_tuple_header);
+		LLVMTypeRef s_params[5] = {hdr_p, l_ptr(i8p), l_ptr(i8p), i32, i8p};
+		LLVMTypeRef s_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), s_params, 5, 0);
+		LLVMValueRef v_scalar_stub = LLVMAddFunction(mod, funcname, s_sig);
+		LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(lc, v_scalar_stub, "entry");
+		LLVMPositionBuilderAtEnd(sb, bb);
+		LLVMValueRef one_hdr = LLVMBuildAlloca(sb, hdr_p, "one_hdr");
+		LLVMBuildStore(sb, LLVMGetParam(v_scalar_stub, 0), one_hdr);
+		LLVMTypeRef b_params[6] = {l_ptr(hdr_p), i32, l_ptr(i8p), l_ptr(i8p), i32, i8p};
+		LLVMTypeRef b_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), b_params, 6, 0);
+		LLVMValueRef b_args[6] = {
+			one_hdr,
+			LLVMConstInt(i32, 1, 0),
+			LLVMGetParam(v_scalar_stub, 1),
+			LLVMGetParam(v_scalar_stub, 2),
+			LLVMGetParam(v_scalar_stub, 3),
+			LLVMGetParam(v_scalar_stub, 4)
+		};
+		l_call(sb, b_sig, v_batch_fn, b_args, 6, "");
+		LLVMBuildRetVoid(sb);
+		LLVMDisposeBuilder(sb);
 	}
 
-	const char *triple = LLVMOrcLLJITGetTripleString(lljit);
-	LLVMTargetRef target = nullptr;
-	char *target_err = nullptr;
-	if (LLVMGetTargetFromTriple(triple, &target, &target_err) == 0 && target != nullptr)
-	{
-		char *cpu = LLVMGetHostCPUName();
-		char *features = LLVMGetHostCPUFeatures();
-		LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-			target, triple,
-			cpu != nullptr ? cpu : "",
-			features != nullptr ? features : "",
-			LLVMCodeGenLevelAggressive,
-			LLVMRelocDefault,
-			LLVMCodeModelDefault);
-		if (cpu != nullptr)
-			LLVMDisposeMessage(cpu);
-		if (features != nullptr)
-			LLVMDisposeMessage(features);
-		if (tm != nullptr)
-		{
-			LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-			LLVMErrorRef pass_err = LLVMRunPasses(mod, "default<O3>", tm, opts);
-			LLVMDisposePassBuilderOptions(opts);
-			LLVMDisposeTargetMachine(tm);
-			if (consume_llvm_error(pass_err, &llvm_err))
-			{
-				LLVMDisposeModule(mod);
-				LLVMOrcDisposeThreadSafeContext(tsc);
-				LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-				if (d_err != nullptr)
-					LLVMConsumeError(d_err);
-				write_err(err_buf, err_buf_len, llvm_err.c_str());
-				return false;
-			}
-		}
-	}
-	else if (target_err != nullptr)
-	{
-		LLVMDisposeMessage(target_err);
-	}
+	const auto t_ir_end = std::chrono::steady_clock::now();
+	const uint64_t ir_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_ir_end - t_ir_start).count());
 
-	LLVMOrcThreadSafeModuleRef tsm = LLVMOrcCreateNewThreadSafeModule(mod, tsc);
-	LLVMOrcDisposeThreadSafeContext(tsc);
+	uint64_t scalar_addr = 0;
+	uint64_t batch_addr = 0;
+	uint64_t opt_ns = 0;
+	uint64_t codegen_ns = 0;
+	YaapOrcModuleHandle *handle = nullptr;
 
-	if (consume_llvm_error(
-			LLVMOrcLLJITAddLLVMIRModule(lljit, LLVMOrcLLJITGetMainJITDylib(lljit), tsm),
-			&llvm_err))
+	if (!optimize_and_link_module_locked(mod,
+										 tsc,
+										 req->opt_tier,
+										 funcname,
+										 &scalar_addr,
+										 req->want_batch ? batch_funcname : nullptr,
+										 req->want_batch ? &batch_addr : nullptr,
+										 &handle,
+										 &opt_ns,
+										 &codegen_ns,
+										 &llvm_err))
 	{
-		LLVMOrcDisposeThreadSafeModule(tsm);
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
-
-	LLVMOrcExecutorAddress scalar_addr = 0;
-	if (consume_llvm_error(LLVMOrcLLJITLookup(lljit, &scalar_addr, funcname), &llvm_err) ||
-		scalar_addr == 0)
-	{
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
-		write_err(err_buf, err_buf_len, llvm_err.empty() ? "scalar JIT symbol lookup failed" : llvm_err.c_str());
-		return false;
-	}
-
-	LLVMOrcExecutorAddress batch_addr = 0;
-	if (req->want_batch)
-	{
-		if (consume_llvm_error(LLVMOrcLLJITLookup(lljit, &batch_addr, batch_funcname), &llvm_err) ||
-			batch_addr == 0)
-		{
-			LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-			if (d_err != nullptr)
-				LLVMConsumeError(d_err);
-			write_err(err_buf, err_buf_len, llvm_err.empty() ? "batch JIT symbol lookup failed" : llvm_err.c_str());
-			return false;
-		}
-	}
-
-	auto *handle = new YaapOrcJitHandle();
-	handle->lljit = lljit;
 
 	const auto t_end = std::chrono::steady_clock::now();
 	out->context = handle;
@@ -1283,6 +1745,138 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	out->batch_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(batch_addr));
 	out->compile_ns = static_cast<uint64_t>(
 		std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+	out->engine_init_ns = init_ns;
+	out->ir_build_ns = ir_ns;
+	out->opt_pass_ns = opt_ns;
+	out->codegen_link_ns = codegen_ns;
+	return true;
+}
+
+#include "vector/yaap_llvmjit_kernels.inc"
+
+static bool
+yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
+									  YaapPicMicroCompileResult *out,
+									  char *err_buf,
+									  size_t err_buf_len)
+{
+	if (req == nullptr || out == nullptr || req->insts == nullptr ||
+		req->num_insts == 0 || req->num_regs == 0)
+	{
+		write_err(err_buf, err_buf_len, "invalid PIC micro-kernel compile request");
+		return false;
+	}
+	if (req->abi_version != YAAP_JIT_RUNTIME_ABI_VERSION)
+	{
+		write_err(err_buf, err_buf_len, "YaapJitRuntimeContext ABI version mismatch");
+		return false;
+	}
+	for (uint32_t i = 0; i < req->num_insts; ++i)
+	{
+		const YaapMicroInstABI &inst = req->insts[i];
+		if (inst.dst_reg >= req->num_regs ||
+			inst.src0_reg >= req->num_regs ||
+			inst.src1_reg >= req->num_regs)
+		{
+			write_err(err_buf, err_buf_len, "micro-instruction register index exceeds num_regs");
+			return false;
+		}
+		if ((inst.op == YAAP_MICRO_LOAD_COL_I64 || inst.op == YAAP_MICRO_LOAD_COL_I32 ||
+		     inst.op == YAAP_MICRO_LOAD_COL_F64 || inst.op == YAAP_MICRO_LOAD_COL_U8) &&
+		    inst.imm_u32 >= req->num_in_cols)
+		{
+			write_err(err_buf, err_buf_len, "LOAD_COL column index exceeds num_in_cols");
+			return false;
+		}
+		if ((inst.op == YAAP_MICRO_STORE_COL_I64 || inst.op == YAAP_MICRO_STORE_COL_I32 ||
+		     inst.op == YAAP_MICRO_STORE_COL_F64 || inst.op == YAAP_MICRO_STORE_COL_U8) &&
+		    inst.imm_u32 >= req->num_out_cols)
+		{
+			write_err(err_buf, err_buf_len, "STORE_COL column index exceeds num_out_cols");
+			return false;
+		}
+	}
+
+	std::memset(out, 0, sizeof(*out));
+	const auto t_start = std::chrono::steady_clock::now();
+
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	std::string llvm_err;
+	uint64_t init_ns = 0;
+	if (!ensure_singleton_engine_locked(&init_ns, &llvm_err))
+	{
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
+		return false;
+	}
+
+	const auto t_ir_start = std::chrono::steady_clock::now();
+	LLVMOrcThreadSafeContextRef tsc = nullptr;
+	LLVMContextRef lc = nullptr;
+	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
+	{
+		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
+		return false;
+	}
+
+	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_pic_micro", lc);
+	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
+	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
+
+	const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+	char dense_name[128];
+	char general_name[128];
+	std::snprintf(dense_name, sizeof(dense_name), "pg_yaap_pic_micro_dense_%llu",
+				  static_cast<unsigned long long>(serial));
+	std::snprintf(general_name, sizeof(general_name), "pg_yaap_pic_micro_general_%llu",
+				  static_cast<unsigned long long>(serial));
+
+	if (build_pic_micro_kernel_v2_fn(mod, req, dense_name, /*dense_nonnull=*/true) == nullptr ||
+		build_pic_micro_kernel_v2_fn(mod, req, general_name, /*dense_nonnull=*/false) == nullptr)
+	{
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		write_err(err_buf, err_buf_len, "failed to build PIC micro-kernel IR");
+		return false;
+	}
+
+	const auto t_ir_end = std::chrono::steady_clock::now();
+	const uint64_t ir_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_ir_end - t_ir_start).count());
+
+	uint64_t dense_addr = 0;
+	uint64_t general_addr = 0;
+	uint64_t opt_ns = 0;
+	uint64_t codegen_ns = 0;
+	YaapOrcModuleHandle *handle = nullptr;
+
+	if (!optimize_and_link_module_locked(mod,
+										 tsc,
+										 req->opt_tier,
+										 dense_name,
+										 &dense_addr,
+										 general_name,
+										 &general_addr,
+										 &handle,
+										 &opt_ns,
+										 &codegen_ns,
+										 &llvm_err))
+	{
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
+		return false;
+	}
+
+	const auto t_end = std::chrono::steady_clock::now();
+	out->context = handle;
+	out->dense_nonnull_fn =
+		reinterpret_cast<YaapCompiledBatchKernelFn>(static_cast<uintptr_t>(dense_addr));
+	out->general_fn =
+		reinterpret_cast<YaapCompiledBatchKernelFn>(static_cast<uintptr_t>(general_addr));
+	out->compile_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+	out->engine_init_ns = init_ns;
+	out->ir_build_ns = ir_ns;
+	out->opt_pass_ns = opt_ns;
+	out->codegen_link_ns = codegen_ns;
 	return true;
 }
 
@@ -1305,5 +1899,9 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->compile_deform = yaap_llvmjit_compile_deform;
 	out_vtable->release_context = yaap_llvmjit_release_context;
 	out_vtable->shutdown = yaap_llvmjit_shutdown;
+	out_vtable->compile_pic_micro_kernel = yaap_llvmjit_compile_pic_micro_kernel;
+	out_vtable->get_engine_stats = yaap_llvmjit_get_engine_stats;
+	out_vtable->compile_agg_kernel = yaap_llvmjit_compile_agg_kernel;
+	out_vtable->compile_join_probe_kernel = yaap_llvmjit_compile_join_probe_kernel;
 	return true;
 }

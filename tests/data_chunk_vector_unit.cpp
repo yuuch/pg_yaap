@@ -1500,6 +1500,15 @@ TestDataChunk20Invariants()
 	assert(batch_arena.TryInt64Slot(sc130)[0] == -999);
 }
 
+
+#include "vector/yaap_jit_kernel_host.hpp"
+namespace pg_yaap {
+bool pg_yaap_jit_is_enabled() noexcept { return false; }
+bool pg_yaap_jit_should_compile_adaptive(uint32_t) noexcept { return false; }
+bool pg_yaap_get_or_compile_micro_kernel(const YaapPicMicroProgramRequest *, uint64_t, bool,
+    YaapCompiledBatchKernelFn *, YaapCompiledBatchKernelFn *, uint64_t *) { return false; }
+}
+
 int
 main()
 {

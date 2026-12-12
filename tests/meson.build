@@ -20,6 +20,20 @@ yaap_decimal_special_bench = executable('yaap_decimal_special_bench',
   cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
   install: false)
 
+if yaap_jit_enabled
+  yaap_jit_phase0_bench = executable('yaap_jit_phase0_bench',
+    files('yaap_jit_phase0_bench.cpp'),
+    include_directories: [yaap_core_inc, include_directories('../src/executor')],
+    link_with: yaap_core,
+    cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+    install: false)
+  test('pg_yaap_jit_phase0_unit',
+    yaap_jit_phase0_bench,
+    args: [yaap_llvmjit.full_path()],
+    depends: [yaap_llvmjit],
+    timeout: 45)
+endif
+
 # Execution trace unit tests exercise shared-memory per-worker buffers,
 # overflow accounting, abnormal exit handling, and Chrome Trace JSON export.
 execution_trace_unit_test = executable('execution_trace_unit_test',
@@ -100,3 +114,17 @@ test('pg_yaap_layer_deps',
   find_program('../scripts/check_layer_deps.sh'),
   workdir: meson.project_source_root(),
   timeout: 15)
+
+if yaap_jit_enabled
+  yaap_jit_all_phases_bench = executable('yaap_jit_all_phases_bench',
+    files('yaap_jit_all_phases_bench.cpp'),
+    include_directories: [yaap_core_inc, include_directories('../src/executor')],
+    link_with: yaap_core,
+    cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+    install: false)
+  test('pg_yaap_jit_all_phases_unit',
+    yaap_jit_all_phases_bench,
+    args: [yaap_llvmjit.full_path()],
+    depends: [yaap_llvmjit],
+    timeout: 45)
+endif

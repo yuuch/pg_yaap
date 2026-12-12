@@ -5,11 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "jit/yaap_jit_abi.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define YAAP_JIT_PROVIDER_ABI_VERSION 1u
+#define YAAP_JIT_PROVIDER_ABI_VERSION 2u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
@@ -110,6 +112,7 @@ typedef struct YaapJitCompileRequest {
 	int32_t ntargets;
 	int32_t last_att_index;
 	bool want_batch;
+	uint8_t opt_tier; /* YaapJitOptTier; default 1 = YAAP_JIT_OPT_LIGHT_O1 */
 } YaapJitCompileRequest;
 
 typedef struct YaapJitCompileResult {
@@ -117,7 +120,51 @@ typedef struct YaapJitCompileResult {
 	void *scalar_fn;
 	void *batch_fn;
 	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
 } YaapJitCompileResult;
+
+typedef struct YaapPicMicroCompileResult {
+	void *context;
+	YaapCompiledBatchKernelFn dense_nonnull_fn;
+	YaapCompiledBatchKernelFn general_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapPicMicroCompileResult;
+
+typedef struct YaapAggJitCompileResult {
+	void *context;
+	YaapCompiledAggGatherFn gather_fn;
+	YaapCompiledAggBatchPtrsFn batch_ptrs_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapAggJitCompileResult;
+
+typedef struct YaapJoinProbeJitCompileResult {
+	void *context;
+	YaapCompiledJoinHashBatchFn hash_batch_fn;
+	YaapCompiledJoinMatchKeyFn match_key_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapJoinProbeJitCompileResult;
+
+typedef struct YaapJitEngineStats {
+	uint64_t lljit_init_count;
+	uint64_t total_modules_compiled;
+	uint64_t live_tracked_modules;
+	uint64_t evicted_modules;
+} YaapJitEngineStats;
 
 typedef struct YaapJitProviderVTable {
 	uint32_t abi_version;
@@ -129,6 +176,22 @@ typedef struct YaapJitProviderVTable {
 						   size_t err_buf_len);
 	void (*release_context)(void *context);
 	void (*shutdown)(void);
+	/* Phase 0/1: PIC Expression & Filter+Projection micro-kernel */
+	bool (*compile_pic_micro_kernel)(const YaapPicMicroProgramRequest *req,
+									 YaapPicMicroCompileResult *out,
+									 char *err_buf,
+									 size_t err_buf_len);
+	void (*get_engine_stats)(YaapJitEngineStats *out_stats);
+	/* Phase 2: TupleDataLayout-specialized compiled aggregation */
+	bool (*compile_agg_kernel)(const YaapAggJitRequest *req,
+							   YaapAggJitCompileResult *out,
+							   char *err_buf,
+							   size_t err_buf_len);
+	/* Phase 3: Composite-key & residual-predicate Hash Join Probe */
+	bool (*compile_join_probe_kernel)(const YaapJoinProbeJitRequest *req,
+									  YaapJoinProbeJitCompileResult *out,
+									  char *err_buf,
+									  size_t err_buf_len);
 } YaapJitProviderVTable;
 
 typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
