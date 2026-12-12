@@ -1075,7 +1075,8 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			jreq.keys = state.jit_keys.data();
 			jreq.filters = nullptr;
 			if (!pg_yaap_get_or_compile_join_probe_kernel(
-					&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn))
+					&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn,
+					nullptr, &state.jit_probe_batch_fn))
 			{
 				if (should_compile)
 					state.jit_compile_failed = true;
@@ -1684,12 +1685,103 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	uint32_t head_arr[kBatch];
 
 	uint32_t chain_checks = 0;
+	const bool can_use_fused_jit_probe =
+		(state.fast_key_kind == 4 &&
+		 state.jit_probe_batch_fn != nullptr &&
+		 join_mode == HashJoinMatchMode::INNER &&
+		 !build_semi_or_anti &&
+		 !track_build_matches &&
+		 !use_simple_filter);
+	YaapJoinHashTableABI fused_ht{};
+	if (can_use_fused_jit_probe)
+	{
+		static_assert(sizeof(pg_atomic_uint32) == sizeof(uint32_t), "pg_atomic_uint32 layout");
+		static_assert(sizeof(HashJoinBatchRowRef) == sizeof(uint64_t), "HashJoinBatchRowRef layout");
+		fused_ht.bucket_offsets = bucket_offsets;
+		fused_ht.bucket_masks = bucket_masks;
+		fused_ht.batch_heads = reinterpret_cast<const uint32_t *>(batch_heads);
+		fused_ht.salts = salts;
+		fused_ht.links = links;
+		fused_ht.key_refs_u64 = reinterpret_cast<const uint64_t *>(key_refs);
+		fused_ht.segment_bases = reinterpret_cast<const uint8_t *const *>(segment_tdcs);
+		fused_ht.partition_mask = partition_mask;
+		fused_ht.partition_shift = static_cast<uint32_t>(build_partition_shift);
+		fused_ht.partition_mask32 = build_partition_mask;
+		fused_ht.batch_row_count = batch_row_count;
+		fused_ht.segment_count = segment_count;
+	}
+	bool fused_jit_active = can_use_fused_jit_probe;
+
 	while (cursor.probe_row_idx < in_logical)
 	{
 		if (PipelineCancelRequested(ctx))
 			return abort_probe();
 		const uint16_t base_idx = cursor.probe_row_idx;
 		const uint16_t n = std::min<uint16_t>(kBatch, static_cast<uint16_t>(in_logical - base_idx));
+
+		if (fused_jit_active)
+		{
+			for (uint16_t i = 0; i < n; ++i)
+				phys_arr[i] = no_sel ? static_cast<uint16_t>(base_idx + i) : in.sel_rows()[base_idx + i];
+			const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - (out.count + staged));
+			uint16_t match_probe[PIPELINE_DEFAULT_CHUNK_SIZE];
+			uint32_t match_build[PIPELINE_DEFAULT_CHUNK_SIZE];
+			uint16_t rows_consumed = 0;
+			uint32_t resume_build_idx = UINT32_MAX;
+			uint16_t resume_salt = 0;
+			const int32_t nmatch = state.jit_probe_batch_fn(
+				jit_probe_slices, phys_arr, n, &fused_ht, room,
+				match_probe, match_build, &rows_consumed, &resume_build_idx, &resume_salt);
+			if (nmatch >= 0)
+			{
+				for (int32_t m = 0; m < nmatch; ++m)
+				{
+					const uint32_t bidx = match_build[m];
+					const TupleDataCollection *rtdc = nullptr;
+					const uint8_t *rptr = nullptr;
+					if (need_row_ptr)
+					{
+						TupleDataCollection *rt = nullptr;
+						const HashJoinBatchRowRef *ref_arr = keys_same_as_rows ? key_refs : row_refs;
+						rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+							segment_count, batch_row_count, ref_arr, bidx, &rt);
+						rtdc = rt;
+					}
+					staged_probe[staged] = match_probe[m];
+					staged_rows[staged] = rptr;
+					staged_tdcs[staged] = rtdc;
+					++staged;
+				}
+				matched_rows += static_cast<uint32_t>(nmatch);
+				if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+				{
+					flush_staged();
+					cursor.probe_row_idx = static_cast<uint16_t>(base_idx + rows_consumed);
+					if (resume_build_idx == UINT32_MAX)
+					{
+						cursor.have_build_cursor = false;
+						cursor.probe_matched = false;
+						cursor.build_row_idx = UINT32_MAX;
+					}
+					else
+					{
+						cursor.have_build_cursor = true;
+						cursor.probe_matched = true;
+						cursor.build_row_idx = resume_build_idx;
+						cursor.probe_salt = resume_salt;
+					}
+					return true;
+				}
+				cursor.probe_row_idx = static_cast<uint16_t>(base_idx + rows_consumed);
+				continue;
+			}
+			if (nmatch == YAAP_JOIN_PROBE_ERR_PARTITION)
+				elog(ERROR, "pg_yaap: probe row belongs to a partition outside the resident hash batch");
+			if (nmatch == YAAP_JOIN_PROBE_ERR_BOUNDS)
+				elog(ERROR, "pg_yaap: batch hash join row reference out of bounds");
+			/* YAAP_JOIN_PROBE_FALLBACK (non-dense / nullable chunk): fall through cleanly */
+			fused_jit_active = false;
+		}
 
 		if (state.fast_key_kind == 4)
 		{

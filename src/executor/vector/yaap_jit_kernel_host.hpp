@@ -48,7 +48,8 @@ bool pg_yaap_get_or_compile_join_probe_kernel(
 	bool cache_only,
 	YaapCompiledJoinHashBatchFn *out_hash_fn,
 	YaapCompiledJoinMatchKeyFn *out_match_fn,
-	uint64_t *out_compile_ns = nullptr);
+	uint64_t *out_compile_ns = nullptr,
+	YaapCompiledJoinProbeBatchFn *out_probe_batch_fn = nullptr);
 
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;

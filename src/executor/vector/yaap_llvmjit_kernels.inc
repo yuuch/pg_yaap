@@ -1779,6 +1779,501 @@ build_join_match_key_fn(LLVMModuleRef mod,
 	return fn;
 }
 
+static LLVMValueRef
+build_join_probe_batch_fn(LLVMModuleRef mod,
+						  const YaapJoinProbeJitRequest *req,
+						  const char *funcname)
+{
+	LLVMContextRef lc = LLVMGetModuleContext(mod);
+	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
+
+	LLVMTypeRef i1 = LLVMInt1TypeInContext(lc);
+	LLVMTypeRef i8 = LLVMInt8TypeInContext(lc);
+	LLVMTypeRef i16 = LLVMInt16TypeInContext(lc);
+	LLVMTypeRef i32 = LLVMInt32TypeInContext(lc);
+	LLVMTypeRef i64 = LLVMInt64TypeInContext(lc);
+	LLVMTypeRef void_ty = LLVMVoidTypeInContext(lc);
+	LLVMTypeRef ptr_i8 = LLVMPointerType(i8, 0);
+	LLVMTypeRef ptr_i16 = LLVMPointerType(i16, 0);
+	LLVMTypeRef ptr_i32 = LLVMPointerType(i32, 0);
+	LLVMTypeRef ptr_i64 = LLVMPointerType(i64, 0);
+	LLVMTypeRef ptr_ptr_i8 = LLVMPointerType(ptr_i8, 0);
+
+	constexpr uint32_t kColSliceBytes = 32u;
+	constexpr uint32_t kColSliceOffData = 0u;
+	constexpr uint32_t kColSliceOffFlags = 24u;
+	constexpr uint16_t kFastWantMask =
+		YAAP_COL_SLICE_FLAG_CONSTANT | YAAP_COL_SLICE_FLAG_DICTIONARY | YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+	/* int32_t fn(probe_cols, phys_rows, count, ht, max_matches,
+	 *            out_probe_phys, out_build_idx, out_rows_consumed,
+	 *            out_resume_build_idx, out_resume_salt) */
+	LLVMTypeRef pt[10] = {
+		ptr_i8, ptr_i16, i16, ptr_i8, i16,
+		ptr_i16, ptr_i32, ptr_i16, ptr_i32, ptr_i16
+	};
+	LLVMTypeRef fn_sig = LLVMFunctionType(i32, pt, 10, 0);
+	LLVMValueRef fn = LLVMAddFunction(mod, funcname, fn_sig);
+
+	LLVMBasicBlockRef bb_entry = LLVMAppendBasicBlockInContext(lc, fn, "entry");
+	LLVMPositionBuilderAtEnd(b, bb_entry);
+
+	/* Residual payload filters fall back to hash_batch_fn + match_key_fn */
+	if (req->num_filters > 0)
+	{
+		LLVMBuildRet(b, LLVMConstInt(i32, static_cast<uint64_t>(YAAP_JOIN_PROBE_FALLBACK), 1));
+		LLVMDisposeBuilder(b);
+		return fn;
+	}
+
+	LLVMValueRef v_probe_cols = LLVMGetParam(fn, 0);
+	LLVMValueRef v_phys_rows = LLVMGetParam(fn, 1);
+	LLVMValueRef v_count16 = LLVMGetParam(fn, 2);
+	LLVMValueRef v_ht = LLVMGetParam(fn, 3);
+	LLVMValueRef v_max_matches16 = LLVMGetParam(fn, 4);
+	LLVMValueRef v_out_probe_phys = LLVMGetParam(fn, 5);
+	LLVMValueRef v_out_build_idx = LLVMGetParam(fn, 6);
+	LLVMValueRef v_out_rows_consumed = LLVMGetParam(fn, 7);
+	LLVMValueRef v_out_resume_idx = LLVMGetParam(fn, 8);
+	LLVMValueRef v_out_resume_salt = LLVMGetParam(fn, 9);
+
+	auto gep_byte_const = [&](LLVMValueRef base_i8p, uint32_t byte_off) {
+		LLVMValueRef idx = LLVMConstInt(i64, byte_off, 0);
+		return LLVMBuildGEP2(b, i8, base_i8p, &idx, 1, "");
+	};
+	auto load_ptr_at = [&](LLVMValueRef base_i8p, uint32_t byte_off, LLVMTypeRef dst_ptr_ty) {
+		LLVMValueRef p = LLVMBuildBitCast(b, gep_byte_const(base_i8p, byte_off), ptr_ptr_i8, "");
+		LLVMValueRef raw = LLVMBuildLoad2(b, ptr_i8, p, "");
+		return LLVMBuildBitCast(b, raw, dst_ptr_ty, "");
+	};
+	auto load_u32_at = [&](LLVMValueRef base_i8p, uint32_t byte_off) {
+		return LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, gep_byte_const(base_i8p, byte_off), ptr_i32, ""), "");
+	};
+	auto load_u64_at = [&](LLVMValueRef base_i8p, uint32_t byte_off) {
+		return LLVMBuildLoad2(b, i64, LLVMBuildBitCast(b, gep_byte_const(base_i8p, byte_off), ptr_i64, ""), "");
+	};
+	auto load_dense_hash_val = [&](LLVMValueRef data_i8p, LLVMValueRef row64, uint8_t col_kind) -> LLVMValueRef {
+		switch (static_cast<YaapJoinColKind>(col_kind))
+		{
+			case YAAP_JOIN_COL_UINT8:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, data_i8p, &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT16:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, LLVMBuildBitCast(b, data_i8p, ptr_i16, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT32:
+			case YAAP_JOIN_COL_UINT32:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT64:
+			default:
+				return LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, LLVMBuildBitCast(b, data_i8p, ptr_i64, ""), &row64, 1, ""), "");
+		}
+	};
+	auto load_probe_cmp_val = [&](LLVMValueRef data_i8p, LLVMValueRef row64, uint8_t col_kind) -> LLVMValueRef {
+		switch (static_cast<YaapJoinColKind>(col_kind))
+		{
+			case YAAP_JOIN_COL_UINT8:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, data_i8p, &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT16:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, LLVMBuildBitCast(b, data_i8p, ptr_i16, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT32:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_UINT32:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT64:
+			default:
+				return LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, LLVMBuildBitCast(b, data_i8p, ptr_i64, ""), &row64, 1, ""), "");
+		}
+	};
+	auto load_build_cmp_val = [&](LLVMValueRef row_i8p, uint32_t byte_off, uint8_t col_kind) -> LLVMValueRef {
+		LLVMValueRef ep = gep_byte_const(row_i8p, byte_off);
+		switch (static_cast<YaapJoinColKind>(col_kind))
+		{
+			case YAAP_JOIN_COL_UINT8:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, ep, ""), i64, "");
+			case YAAP_JOIN_COL_INT16:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i16, LLVMBuildBitCast(b, ep, ptr_i16, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT32:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, ep, ptr_i32, ""), ""), i64, "");
+			case YAAP_JOIN_COL_UINT32:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, ep, ptr_i32, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT64:
+			default:
+				return LLVMBuildLoad2(b, i64, LLVMBuildBitCast(b, ep, ptr_i64, ""), "");
+		}
+	};
+
+	/* Declare @llvm.prefetch.p0(ptr, i32 rw, i32 locality, i32 cache_type) */
+	LLVMTypeRef pf_pt[4] = {ptr_i8, i32, i32, i32};
+	LLVMTypeRef pf_ty = LLVMFunctionType(void_ty, pf_pt, 4, 0);
+	LLVMValueRef fn_prefetch = LLVMGetNamedFunction(mod, "llvm.prefetch.p0");
+	if (fn_prefetch == nullptr)
+		fn_prefetch = LLVMAddFunction(mod, "llvm.prefetch.p0", pf_ty);
+	auto emit_prefetch = [&](LLVMValueRef addr_i8p) {
+		LLVMValueRef args[4] = {
+			addr_i8p,
+			LLVMConstInt(i32, 0, 0), /* read */
+			LLVMConstInt(i32, 1, 0), /* low temporal locality */
+			LLVMConstInt(i32, 1, 0)  /* data cache */
+		};
+		LLVMBuildCall2(b, pf_ty, fn_prefetch, args, 4, "");
+	};
+
+	LLVMBasicBlockRef bb_fallback = LLVMAppendBasicBlockInContext(lc, fn, "ret.fallback");
+	LLVMBasicBlockRef bb_err_part = LLVMAppendBasicBlockInContext(lc, fn, "ret.err_part");
+	LLVMBasicBlockRef bb_err_bnds = LLVMAppendBasicBlockInContext(lc, fn, "ret.err_bnds");
+	LLVMBasicBlockRef bb_zero = LLVMAppendBasicBlockInContext(lc, fn, "ret.zero");
+	LLVMBasicBlockRef bb_check_fast = LLVMAppendBasicBlockInContext(lc, fn, "check.fast");
+
+	/* Stack scratch for 3-stage prefetch (max 64 rows, 512 bytes total in L1) */
+	LLVMValueRef v_bkt_arr = LLVMBuildAlloca(b, LLVMArrayType(i32, 64), "bkt_arr");
+	LLVMValueRef v_salt_arr = LLVMBuildAlloca(b, LLVMArrayType(i16, 64), "salt_arr");
+	LLVMValueRef v_head_arr = LLVMBuildAlloca(b, LLVMArrayType(i32, 64), "head_arr");
+	LLVMValueRef v_matches_slot = LLVMBuildAlloca(b, i32, "matches_slot");
+	LLVMBuildStore(b, LLVMConstInt(i32, 0, 0), v_matches_slot);
+	LLVMValueRef v_bkt_p = LLVMBuildBitCast(b, v_bkt_arr, ptr_i32, "");
+	LLVMValueRef v_salt_p = LLVMBuildBitCast(b, v_salt_arr, ptr_i16, "");
+	LLVMValueRef v_head_p = LLVMBuildBitCast(b, v_head_arr, ptr_i32, "");
+
+	LLVMValueRef v_count64 = LLVMBuildZExt(b, v_count16, i64, "count64");
+	LLVMValueRef v_max_matches32 = LLVMBuildZExt(b, v_max_matches16, i32, "max_matches32");
+
+	LLVMValueRef is_zero = LLVMBuildICmp(b, LLVMIntEQ, v_count16, LLVMConstInt(i16, 0, 0), "");
+	LLVMBasicBlockRef bb_chk64 = LLVMAppendBasicBlockInContext(lc, fn, "chk64");
+	LLVMBuildCondBr(b, is_zero, bb_zero, bb_chk64);
+
+	LLVMPositionBuilderAtEnd(b, bb_chk64);
+	LLVMValueRef too_big = LLVMBuildICmp(b, LLVMIntUGT, v_count16, LLVMConstInt(i16, 64, 0), "");
+	LLVMValueRef no_room = LLVMBuildICmp(b, LLVMIntEQ, v_max_matches16, LLVMConstInt(i16, 0, 0), "");
+	LLVMBuildCondBr(b, LLVMBuildOr(b, too_big, no_room, ""), bb_fallback, bb_check_fast);
+
+	LLVMPositionBuilderAtEnd(b, bb_check_fast);
+	std::vector<uint8_t> key_col_used(req->num_probe_cols, 0);
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		if (req->keys[k].probe_col_idx < req->num_probe_cols)
+			key_col_used[req->keys[k].probe_col_idx] = 1;
+	}
+	std::vector<LLVMValueRef> in_data(req->num_probe_cols, nullptr);
+	LLVMValueRef v_all_fast = LLVMConstInt(i1, 1, 0);
+	for (uint16_t c = 0; c < req->num_probe_cols; ++c)
+	{
+		if (!key_col_used[c])
+			continue;
+		const uint32_t base = static_cast<uint32_t>(c) * kColSliceBytes;
+		in_data[c] = load_ptr_at(v_probe_cols, base + kColSliceOffData, ptr_i8);
+		LLVMValueRef fl = LLVMBuildLoad2(
+			b, i16, LLVMBuildBitCast(b, gep_byte_const(v_probe_cols, base + kColSliceOffFlags), ptr_i16, ""), "");
+		LLVMValueRef is_fast_c = LLVMBuildICmp(
+			b, LLVMIntEQ,
+			LLVMBuildAnd(b, fl, LLVMConstInt(i16, kFastWantMask, 0), ""),
+			LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_ALL_VALID, 0), "");
+		v_all_fast = LLVMBuildAnd(b, v_all_fast, is_fast_c, "");
+	}
+
+	LLVMBasicBlockRef bb_s1_pre = LLVMAppendBasicBlockInContext(lc, fn, "s1.pre");
+	LLVMBuildCondBr(b, v_all_fast, bb_s1_pre, bb_fallback);
+
+	/* Load YaapJoinHashTableABI fields once into registers */
+	LLVMPositionBuilderAtEnd(b, bb_s1_pre);
+	LLVMValueRef v_bkt_offsets = load_ptr_at(v_ht, 0u, ptr_i32);
+	LLVMValueRef v_bkt_masks = load_ptr_at(v_ht, 8u, ptr_i32);
+	LLVMValueRef v_batch_heads = load_ptr_at(v_ht, 16u, ptr_i32);
+	LLVMValueRef v_salts = load_ptr_at(v_ht, 24u, ptr_i16);
+	LLVMValueRef v_links = load_ptr_at(v_ht, 32u, ptr_i32);
+	LLVMValueRef v_key_refs = load_ptr_at(v_ht, 40u, ptr_i64);
+	LLVMValueRef v_seg_bases = load_ptr_at(v_ht, 48u, ptr_ptr_i8);
+	LLVMValueRef v_part_mask64 = load_u64_at(v_ht, 56u);
+	LLVMValueRef v_part_shift64 = LLVMBuildZExt(b, load_u32_at(v_ht, 64u), i64, "pshift");
+	LLVMValueRef v_part_mask32 = load_u32_at(v_ht, 68u);
+	LLVMValueRef v_batch_row_count = load_u32_at(v_ht, 72u);
+	LLVMValueRef v_segment_count = load_u32_at(v_ht, 76u);
+
+	LLVMValueRef v_limit4 = LLVMBuildAnd(b, v_count64, LLVMConstInt(i64, ~3ULL, 0), "limit4");
+	LLVMValueRef v_nk = LLVMConstInt(i64, static_cast<uint64_t>(req->num_keys), 0);
+
+	/* Helper: map computed 64-bit hash -> bkt_arr[idx], salt_arr[idx], prefetch batch_heads[bkt] */
+	auto emit_hash_to_bucket = [&](LLVMValueRef idx64, LLVMValueRef h, const char *lbl) {
+		LLVMValueRef part32 = LLVMBuildAnd(
+			b, LLVMBuildTrunc(b, LLVMBuildLShr(b, h, v_part_shift64, ""), i32, ""), v_part_mask32, "");
+		LLVMValueRef part64 = LLVMBuildZExt(b, part32, i64, "");
+		LLVMValueRef bit = LLVMBuildAnd(
+			b, LLVMBuildLShr(b, v_part_mask64, part64, ""), LLVMConstInt(i64, 1, 0), "");
+		LLVMBasicBlockRef bb_ok = l_bb_append_v(fn, "%s.pok", lbl);
+		LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, bit, LLVMConstInt(i64, 0, 0), ""), bb_ok, bb_err_part);
+		LLVMPositionBuilderAtEnd(b, bb_ok);
+
+		LLVMValueRef boff = LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_bkt_offsets, &part64, 1, ""), "");
+		LLVMValueRef bmsk = LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_bkt_masks, &part64, 1, ""), "");
+		LLVMValueRef bkt32 = LLVMBuildAdd(b, boff, LLVMBuildAnd(b, LLVMBuildTrunc(b, h, i32, ""), bmsk, ""), "");
+		LLVMValueRef salt16 = LLVMBuildTrunc(b, LLVMBuildLShr(b, h, LLVMConstInt(i64, 48, 0), ""), i16, "");
+		LLVMBuildStore(b, bkt32, LLVMBuildGEP2(b, i32, v_bkt_p, &idx64, 1, ""));
+		LLVMBuildStore(b, salt16, LLVMBuildGEP2(b, i16, v_salt_p, &idx64, 1, ""));
+
+		LLVMValueRef bkt64 = LLVMBuildZExt(b, bkt32, i64, "");
+		LLVMValueRef head_ptr = LLVMBuildGEP2(b, i32, v_batch_heads, &bkt64, 1, "");
+		emit_prefetch(LLVMBuildBitCast(b, head_ptr, ptr_i8, ""));
+	};
+
+	/* ---- Stage 1: 4x ILP unrolled hash -> bucket + prefetch batch_heads ---- */
+	LLVMBasicBlockRef bb_s1_4_cond = LLVMAppendBasicBlockInContext(lc, fn, "s1.4.cond");
+	LLVMBasicBlockRef bb_s1_4_body = LLVMAppendBasicBlockInContext(lc, fn, "s1.4.body");
+	LLVMBasicBlockRef bb_s1_1_cond = LLVMAppendBasicBlockInContext(lc, fn, "s1.1.cond");
+	LLVMBasicBlockRef bb_s1_1_body = LLVMAppendBasicBlockInContext(lc, fn, "s1.1.body");
+	LLVMBasicBlockRef bb_s2_cond = LLVMAppendBasicBlockInContext(lc, fn, "s2.cond");
+
+	LLVMBuildBr(b, bb_s1_4_cond);
+
+	LLVMPositionBuilderAtEnd(b, bb_s1_4_cond);
+	LLVMValueRef v_i4 = LLVMBuildPhi(b, i64, "s1_i4");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i4, v_limit4, ""), bb_s1_4_body, bb_s1_1_cond);
+
+	LLVMPositionBuilderAtEnd(b, bb_s1_4_body);
+	{
+		LLVMValueRef idx4[4], r4[4], h4[4];
+		for (uint32_t lane = 0; lane < 4; ++lane)
+		{
+			idx4[lane] = (lane == 0) ? v_i4 : LLVMBuildAdd(b, v_i4, LLVMConstInt(i64, lane, 0), "");
+			r4[lane] = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, v_phys_rows, &idx4[lane], 1, ""), ""), i64, "");
+			h4[lane] = LLVMConstInt(i64, 0x9ae16a3b2f90404fULL, 0);
+		}
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+		{
+			const YaapJoinKeyColABI &kc = req->keys[k];
+			LLVMValueRef v_salt = LLVMConstInt(i64, 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1u), 0);
+			LLVMValueRef mixed[4];
+			for (uint32_t lane = 0; lane < 4; ++lane)
+			{
+				LLVMValueRef v = load_dense_hash_val(in_data[kc.probe_col_idx], r4[lane], kc.col_kind);
+				mixed[lane] = emit_mix64(b, lc, LLVMBuildAdd(b, v, v_salt, ""));
+			}
+			for (uint32_t lane = 0; lane < 4; ++lane)
+				h4[lane] = emit_mix64(b, lc, LLVMBuildXor(b, h4[lane], mixed[lane], ""));
+		}
+		for (uint32_t lane = 0; lane < 4; ++lane)
+		{
+			h4[lane] = emit_mix64(b, lc, LLVMBuildXor(b, h4[lane], v_nk, ""));
+			char lbl[24];
+			std::snprintf(lbl, sizeof(lbl), "s1_4_l%u", lane);
+			emit_hash_to_bucket(idx4[lane], h4[lane], lbl);
+		}
+		LLVMValueRef v_i4_next = LLVMBuildAdd(b, v_i4, LLVMConstInt(i64, 4, 0), "");
+		LLVMBasicBlockRef bb_s1_4_end = LLVMGetInsertBlock(b);
+		LLVMBuildBr(b, bb_s1_4_cond);
+		LLVMValueRef pvals[2] = {LLVMConstInt(i64, 0, 0), v_i4_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_s1_pre, bb_s1_4_end};
+		LLVMAddIncoming(v_i4, pvals, pbbs, 2);
+	}
+
+	/* Scalar tail for Stage 1 */
+	LLVMPositionBuilderAtEnd(b, bb_s1_1_cond);
+	LLVMValueRef v_i1 = LLVMBuildPhi(b, i64, "s1_i1");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i1, v_count64, ""), bb_s1_1_body, bb_s2_cond);
+
+	LLVMPositionBuilderAtEnd(b, bb_s1_1_body);
+	{
+		LLVMValueRef r = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, v_phys_rows, &v_i1, 1, ""), ""), i64, "");
+		LLVMValueRef h = LLVMConstInt(i64, 0x9ae16a3b2f90404fULL, 0);
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+		{
+			const YaapJoinKeyColABI &kc = req->keys[k];
+			LLVMValueRef v = load_dense_hash_val(in_data[kc.probe_col_idx], r, kc.col_kind);
+			LLVMValueRef lane = LLVMBuildAdd(b, v, LLVMConstInt(i64, 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1u), 0), "");
+			h = emit_mix64(b, lc, LLVMBuildXor(b, h, emit_mix64(b, lc, lane), ""));
+		}
+		h = emit_mix64(b, lc, LLVMBuildXor(b, h, v_nk, ""));
+		emit_hash_to_bucket(v_i1, h, "s1_1");
+		LLVMValueRef v_i1_next = LLVMBuildAdd(b, v_i1, LLVMConstInt(i64, 1, 0), "");
+		LLVMBasicBlockRef bb_s1_1_end = LLVMGetInsertBlock(b);
+		LLVMBuildBr(b, bb_s1_1_cond);
+		LLVMValueRef pvals[2] = {v_limit4, v_i1_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_s1_4_cond, bb_s1_1_end};
+		LLVMAddIncoming(v_i1, pvals, pbbs, 2);
+	}
+
+	/* ---- Stage 2: Load bucket heads + prefetch salts[cur] & links[cur] ---- */
+	LLVMBasicBlockRef bb_s2_body = LLVMAppendBasicBlockInContext(lc, fn, "s2.body");
+	LLVMBasicBlockRef bb_s2_pf = LLVMAppendBasicBlockInContext(lc, fn, "s2.pf");
+	LLVMBasicBlockRef bb_s2_latch = LLVMAppendBasicBlockInContext(lc, fn, "s2.latch");
+	LLVMBasicBlockRef bb_s3_cond = LLVMAppendBasicBlockInContext(lc, fn, "s3.cond");
+
+	LLVMPositionBuilderAtEnd(b, bb_s2_cond);
+	LLVMValueRef v_i2 = LLVMBuildPhi(b, i64, "s2_i");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i2, v_count64, ""), bb_s2_body, bb_s3_cond);
+
+	LLVMPositionBuilderAtEnd(b, bb_s2_body);
+	{
+		LLVMValueRef bkt64 = LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_bkt_p, &v_i2, 1, ""), ""), i64, "");
+		LLVMValueRef cur = LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_batch_heads, &bkt64, 1, ""), "");
+		LLVMBuildStore(b, cur, LLVMBuildGEP2(b, i32, v_head_p, &v_i2, 1, ""));
+		LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, cur, LLVMConstInt(i32, UINT32_MAX, 0), ""), bb_s2_pf, bb_s2_latch);
+
+		LLVMPositionBuilderAtEnd(b, bb_s2_pf);
+		LLVMValueRef cur64 = LLVMBuildZExt(b, cur, i64, "");
+		emit_prefetch(LLVMBuildBitCast(b, LLVMBuildGEP2(b, i16, v_salts, &cur64, 1, ""), ptr_i8, ""));
+		emit_prefetch(LLVMBuildBitCast(b, LLVMBuildGEP2(b, i32, v_links, &cur64, 1, ""), ptr_i8, ""));
+		LLVMBuildBr(b, bb_s2_latch);
+
+		LLVMPositionBuilderAtEnd(b, bb_s2_latch);
+		LLVMValueRef v_i2_next = LLVMBuildAdd(b, v_i2, LLVMConstInt(i64, 1, 0), "");
+		LLVMBuildBr(b, bb_s2_cond);
+		LLVMValueRef pvals[2] = {LLVMConstInt(i64, 0, 0), v_i2_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_s1_1_cond, bb_s2_latch};
+		LLVMAddIncoming(v_i2, pvals, pbbs, 2);
+	}
+
+	/* ---- Stage 3: Tight inline salt-filtered chain walk + composite key match ---- */
+	LLVMBasicBlockRef bb_s3_body = LLVMAppendBasicBlockInContext(lc, fn, "s3.body");
+	LLVMBasicBlockRef bb_s3_preload = LLVMAppendBasicBlockInContext(lc, fn, "s3.preload");
+	LLVMBasicBlockRef bb_s3_chain = LLVMAppendBasicBlockInContext(lc, fn, "s3.chain");
+	LLVMBasicBlockRef bb_s3_chain_inb = LLVMAppendBasicBlockInContext(lc, fn, "s3.chain.inb");
+	LLVMBasicBlockRef bb_s3_salt_ok = LLVMAppendBasicBlockInContext(lc, fn, "s3.salt.ok");
+	LLVMBasicBlockRef bb_s3_seg_ok = LLVMAppendBasicBlockInContext(lc, fn, "s3.seg.ok");
+	LLVMBasicBlockRef bb_s3_chain_next = LLVMAppendBasicBlockInContext(lc, fn, "s3.chain.next");
+	LLVMBasicBlockRef bb_s3_latch = LLVMAppendBasicBlockInContext(lc, fn, "s3.latch");
+	LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(lc, fn, "ret.done");
+
+	LLVMPositionBuilderAtEnd(b, bb_s3_cond);
+	LLVMValueRef v_i3 = LLVMBuildPhi(b, i64, "s3_i");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i3, v_count64, ""), bb_s3_body, bb_done);
+
+	LLVMPositionBuilderAtEnd(b, bb_s3_body);
+	LLVMValueRef v_cur0 = LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_head_p, &v_i3, 1, ""), "");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, v_cur0, LLVMConstInt(i32, UINT32_MAX, 0), ""), bb_s3_preload, bb_s3_latch);
+
+	/* Preload probe key values ONCE per non-empty bucket chain */
+	LLVMPositionBuilderAtEnd(b, bb_s3_preload);
+	LLVMValueRef v_phys16 = LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, v_phys_rows, &v_i3, 1, ""), "");
+	LLVMValueRef v_phys64 = LLVMBuildZExt(b, v_phys16, i64, "");
+	LLVMValueRef v_row_salt = LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, v_salt_p, &v_i3, 1, ""), "");
+	std::vector<LLVMValueRef> pv_arr(req->num_keys, nullptr);
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		const YaapJoinKeyColABI &kc = req->keys[k];
+		pv_arr[k] = load_probe_cmp_val(in_data[kc.probe_col_idx], v_phys64, kc.col_kind);
+	}
+	LLVMBuildBr(b, bb_s3_chain);
+
+	/* Chain loop header */
+	LLVMPositionBuilderAtEnd(b, bb_s3_chain);
+	LLVMValueRef v_cur = LLVMBuildPhi(b, i32, "cur");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_cur, v_batch_row_count, ""), bb_s3_chain_inb, bb_err_bnds);
+
+	LLVMPositionBuilderAtEnd(b, bb_s3_chain_inb);
+	LLVMValueRef v_cur64 = LLVMBuildZExt(b, v_cur, i64, "");
+	LLVMValueRef v_next_cur = LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, v_links, &v_cur64, 1, ""), "");
+	LLVMValueRef v_cand_salt = LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, v_salts, &v_cur64, 1, ""), "");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, v_cand_salt, v_row_salt, ""), bb_s3_salt_ok, bb_s3_chain_next);
+
+	LLVMPositionBuilderAtEnd(b, bb_s3_salt_ok);
+	LLVMValueRef v_ref64 = LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, v_key_refs, &v_cur64, 1, ""), "");
+	LLVMValueRef v_seg32 = LLVMBuildTrunc(b, v_ref64, i32, "");
+	LLVMValueRef v_off64 = LLVMBuildLShr(b, v_ref64, LLVMConstInt(i64, 32, 0), "");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_seg32, v_segment_count, ""), bb_s3_seg_ok, bb_err_bnds);
+
+	LLVMPositionBuilderAtEnd(b, bb_s3_seg_ok);
+	LLVMValueRef v_seg64 = LLVMBuildZExt(b, v_seg32, i64, "");
+	LLVMValueRef v_seg_base = LLVMBuildLoad2(b, ptr_i8, LLVMBuildGEP2(b, ptr_i8, v_seg_bases, &v_seg64, 1, ""), "");
+	LLVMValueRef v_kptr = LLVMBuildGEP2(b, i8, v_seg_base, &v_off64, 1, "");
+
+	/* Inline unrolled composite-key equality check */
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		const YaapJoinKeyColABI &kc = req->keys[k];
+		LLVMValueRef b_val = load_build_cmp_val(v_kptr, kc.build_key_offset, kc.col_kind);
+		LLVMBasicBlockRef bb_k_ok = l_bb_append_v(fn, "s3.k%u.ok", k);
+		LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, pv_arr[k], b_val, ""), bb_k_ok, bb_s3_chain_next);
+		LLVMPositionBuilderAtEnd(b, bb_k_ok);
+	}
+
+	/* Coalesced single-byte build-key validity check */
+	if (req->build_key_has_validity)
+	{
+		uint32_t max_byte = 0;
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+			max_byte = std::max<uint32_t>(max_byte, req->keys[k].build_key_col_idx >> 3);
+		std::vector<uint8_t> masks(max_byte + 1u, 0);
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+			masks[req->keys[k].build_key_col_idx >> 3] |= static_cast<uint8_t>(1u << (req->keys[k].build_key_col_idx & 7u));
+		for (uint32_t bi = 0; bi <= max_byte; ++bi)
+		{
+			if (masks[bi] == 0)
+				continue;
+			LLVMValueRef bbyte = LLVMBuildLoad2(b, i8, gep_byte_const(v_kptr, req->build_key_validity_offset + bi), "");
+			LLVMValueRef any_null = LLVMBuildICmp(
+				b, LLVMIntNE, LLVMBuildAnd(b, bbyte, LLVMConstInt(i8, masks[bi], 0), ""),
+				LLVMConstInt(i8, 0, 0), "");
+			LLVMBasicBlockRef bb_v_ok = l_bb_append_v(fn, "s3.val%u.ok", bi);
+			LLVMBuildCondBr(b, any_null, bb_s3_chain_next, bb_v_ok);
+			LLVMPositionBuilderAtEnd(b, bb_v_ok);
+		}
+	}
+
+	/* Emit matched pair (phys16, cur) */
+	LLVMValueRef v_cur_m = LLVMBuildLoad2(b, i32, v_matches_slot, "");
+	LLVMValueRef v_m64 = LLVMBuildZExt(b, v_cur_m, i64, "");
+	LLVMBuildStore(b, v_phys16, LLVMBuildGEP2(b, i16, v_out_probe_phys, &v_m64, 1, ""));
+	LLVMBuildStore(b, v_cur, LLVMBuildGEP2(b, i32, v_out_build_idx, &v_m64, 1, ""));
+	LLVMValueRef v_next_m = LLVMBuildAdd(b, v_cur_m, LLVMConstInt(i32, 1, 0), "");
+	LLVMBuildStore(b, v_next_m, v_matches_slot);
+	LLVMBasicBlockRef bb_s3_full = LLVMAppendBasicBlockInContext(lc, fn, "s3.full");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, v_next_m, v_max_matches32, ""), bb_s3_full, bb_s3_chain_next);
+
+	/* Buffer full: suspend cleanly with exact cursor state */
+	LLVMPositionBuilderAtEnd(b, bb_s3_full);
+	{
+		LLVMValueRef is_chain_end = LLVMBuildICmp(b, LLVMIntEQ, v_next_cur, LLVMConstInt(i32, UINT32_MAX, 0), "");
+		LLVMValueRef i_plus_1 = LLVMBuildAdd(b, v_i3, LLVMConstInt(i64, 1, 0), "");
+		LLVMValueRef rows_done = LLVMBuildSelect(b, is_chain_end, i_plus_1, v_i3, "");
+		LLVMBuildStore(b, LLVMBuildTrunc(b, rows_done, i16, ""), v_out_rows_consumed);
+		LLVMBuildStore(b, v_next_cur, v_out_resume_idx);
+		LLVMBuildStore(b, v_row_salt, v_out_resume_salt);
+		LLVMBuildRet(b, v_next_m);
+	}
+
+	/* Advance chain */
+	LLVMPositionBuilderAtEnd(b, bb_s3_chain_next);
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, v_next_cur, LLVMConstInt(i32, UINT32_MAX, 0), ""), bb_s3_chain, bb_s3_latch);
+	{
+		LLVMValueRef pvals[2] = {v_cur0, v_next_cur};
+		LLVMBasicBlockRef pbbs[2] = {bb_s3_preload, bb_s3_chain_next};
+		LLVMAddIncoming(v_cur, pvals, pbbs, 2);
+	}
+
+	/* Outer Stage 3 latch */
+	LLVMPositionBuilderAtEnd(b, bb_s3_latch);
+	LLVMValueRef v_i3_next = LLVMBuildAdd(b, v_i3, LLVMConstInt(i64, 1, 0), "");
+	LLVMBuildBr(b, bb_s3_cond);
+	{
+		LLVMValueRef pvals[2] = {LLVMConstInt(i64, 0, 0), v_i3_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_s2_cond, bb_s3_latch};
+		LLVMAddIncoming(v_i3, pvals, pbbs, 2);
+	}
+
+	/* Normal completion */
+	LLVMPositionBuilderAtEnd(b, bb_done);
+	LLVMBuildStore(b, v_count16, v_out_rows_consumed);
+	LLVMBuildStore(b, LLVMConstInt(i32, UINT32_MAX, 0), v_out_resume_idx);
+	LLVMBuildStore(b, LLVMConstInt(i16, 0, 0), v_out_resume_salt);
+	LLVMBuildRet(b, LLVMBuildLoad2(b, i32, v_matches_slot, ""));
+
+	LLVMPositionBuilderAtEnd(b, bb_zero);
+	LLVMBuildStore(b, LLVMConstInt(i16, 0, 0), v_out_rows_consumed);
+	LLVMBuildStore(b, LLVMConstInt(i32, UINT32_MAX, 0), v_out_resume_idx);
+	LLVMBuildStore(b, LLVMConstInt(i16, 0, 0), v_out_resume_salt);
+	LLVMBuildRet(b, LLVMConstInt(i32, 0, 0));
+
+	LLVMPositionBuilderAtEnd(b, bb_fallback);
+	LLVMBuildRet(b, LLVMConstInt(i32, static_cast<uint64_t>(YAAP_JOIN_PROBE_FALLBACK), 1));
+
+	LLVMPositionBuilderAtEnd(b, bb_err_part);
+	LLVMBuildRet(b, LLVMConstInt(i32, static_cast<uint64_t>(YAAP_JOIN_PROBE_ERR_PARTITION), 1));
+
+	LLVMPositionBuilderAtEnd(b, bb_err_bnds);
+	LLVMBuildRet(b, LLVMConstInt(i32, static_cast<uint64_t>(YAAP_JOIN_PROBE_ERR_BOUNDS), 1));
+
+	LLVMDisposeBuilder(b);
+	return fn;
+}
+
 static bool
 yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 									   YaapJoinProbeJitCompileResult *out,
@@ -1812,24 +2307,29 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_join_request(req) : 0ULL;
 	char hash_name[128];
 	char match_name[128];
+	char probe_name[128];
 	if (use_obj_cache)
 	{
 		std::snprintf(hash_name, sizeof(hash_name), "yaap_jp_%016llx_h",
 					  static_cast<unsigned long long>(key_hash));
 		std::snprintf(match_name, sizeof(match_name), "yaap_jp_%016llx_m",
 					  static_cast<unsigned long long>(key_hash));
-		uint64_t h_addr = 0, m_addr = 0, link_ns = 0;
+		std::snprintf(probe_name, sizeof(probe_name), "yaap_jp_%016llx_p",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t h_addr = 0, m_addr = 0, p_addr = 0, link_ns = 0;
 		YaapOrcModuleHandle *hit_handle = nullptr;
 		int hit = try_load_from_obj_cache_locked(
 			key_hash, YAAP_JIT_OBJ_JOIN_PROBE,
 			hash_name, &h_addr, match_name, &m_addr,
-			&hit_handle, &link_ns, &llvm_err);
+			&hit_handle, &link_ns, &llvm_err,
+			probe_name, &p_addr);
 		if (hit == 1)
 		{
 			const auto t_end = std::chrono::steady_clock::now();
 			out->context = hit_handle;
 			out->hash_batch_fn = reinterpret_cast<YaapCompiledJoinHashBatchFn>(static_cast<uintptr_t>(h_addr));
 			out->match_key_fn = reinterpret_cast<YaapCompiledJoinMatchKeyFn>(static_cast<uintptr_t>(m_addr));
+			out->probe_batch_fn = reinterpret_cast<YaapCompiledJoinProbeBatchFn>(static_cast<uintptr_t>(p_addr));
 			out->compile_ns = static_cast<uint64_t>(
 				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
 			out->engine_init_ns = init_ns;
@@ -1849,6 +2349,8 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 					  static_cast<unsigned long long>(serial));
 		std::snprintf(match_name, sizeof(match_name), "pg_yaap_join_match_%llu",
 					  static_cast<unsigned long long>(serial));
+		std::snprintf(probe_name, sizeof(probe_name), "pg_yaap_join_probe_%llu",
+					  static_cast<unsigned long long>(serial));
 	}
 
 	const auto t_ir_start = std::chrono::steady_clock::now();
@@ -1866,7 +2368,8 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
 
 	if (build_join_hash_batch_fn(mod, req, hash_name) == nullptr ||
-		build_join_match_key_fn(mod, req, match_name) == nullptr)
+		build_join_match_key_fn(mod, req, match_name) == nullptr ||
+		build_join_probe_batch_fn(mod, req, probe_name) == nullptr)
 	{
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
@@ -1880,6 +2383,7 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 
 	uint64_t hash_addr = 0;
 	uint64_t match_addr = 0;
+	uint64_t probe_addr = 0;
 	uint64_t opt_ns = 0;
 	uint64_t codegen_ns = 0;
 	YaapOrcModuleHandle *handle = nullptr;
@@ -1888,7 +2392,8 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 										 hash_name, &hash_addr,
 										 match_name, &match_addr,
 										 &handle, &opt_ns, &codegen_ns, &llvm_err,
-										 key_hash, use_obj_cache ? YAAP_JIT_OBJ_JOIN_PROBE : 0u))
+										 key_hash, use_obj_cache ? YAAP_JIT_OBJ_JOIN_PROBE : 0u,
+										 probe_name, &probe_addr))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
@@ -1898,6 +2403,7 @@ yaap_llvmjit_compile_join_probe_kernel(const YaapJoinProbeJitRequest *req,
 	out->context = handle;
 	out->hash_batch_fn = reinterpret_cast<YaapCompiledJoinHashBatchFn>(static_cast<uintptr_t>(hash_addr));
 	out->match_key_fn = reinterpret_cast<YaapCompiledJoinMatchKeyFn>(static_cast<uintptr_t>(match_addr));
+	out->probe_batch_fn = reinterpret_cast<YaapCompiledJoinProbeBatchFn>(static_cast<uintptr_t>(probe_addr));
 	out->compile_ns = static_cast<uint64_t>(
 		std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
 	out->engine_init_ns = init_ns;

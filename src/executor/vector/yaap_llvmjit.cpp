@@ -1492,7 +1492,9 @@ link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 						  const char *sym1_name,
 						  uint64_t *out_sym1_addr,
 						  YaapOrcModuleHandle **out_handle,
-						  std::string *out_err)
+						  std::string *out_err,
+						  const char *sym2_name = nullptr,
+						  uint64_t *out_sym2_addr = nullptr)
 {
 	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(g_engine.lljit);
 	LLVMOrcResourceTrackerRef rt = LLVMOrcJITDylibCreateResourceTracker(main_jd);
@@ -1544,6 +1546,24 @@ link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 		maybe_append_perf_map_entry_locked(addr1, 0x400, sym1_name);
 	}
 
+	if (sym2_name != nullptr && out_sym2_addr != nullptr)
+	{
+		LLVMOrcExecutorAddress addr2 = 0;
+		if (consume_llvm_error(LLVMOrcLLJITLookup(g_engine.lljit, &addr2, sym2_name), out_err) ||
+			addr2 == 0)
+		{
+			LLVMErrorRef rm_err = LLVMOrcResourceTrackerRemove(rt);
+			if (rm_err != nullptr)
+				LLVMConsumeError(rm_err);
+			LLVMOrcReleaseResourceTracker(rt);
+			if (out_err != nullptr && out_err->empty())
+				*out_err = "tertiary JIT symbol lookup failed";
+			return false;
+		}
+		*out_sym2_addr = static_cast<uint64_t>(addr2);
+		maybe_append_perf_map_entry_locked(addr2, 0x400, sym2_name);
+	}
+
 	auto *handle = new YaapOrcModuleHandle();
 	handle->rt = rt;
 	handle->generation = g_engine.generation;
@@ -1562,7 +1582,9 @@ try_load_from_obj_cache_locked(uint64_t key_hash,
 							   uint64_t *out_sym1_addr,
 							   YaapOrcModuleHandle **out_handle,
 							   uint64_t *out_link_ns,
-							   std::string *out_err)
+							   std::string *out_err,
+							   const char *sym2_name = nullptr,
+							   uint64_t *out_sym2_addr = nullptr)
 {
 	if (g_obj_cache_cbs.lookup == nullptr)
 		return 0;
@@ -1586,7 +1608,8 @@ try_load_from_obj_cache_locked(uint64_t key_hash,
 		return -1;
 	}
 	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
-								   sym1_name, out_sym1_addr, out_handle, out_err))
+								   sym1_name, out_sym1_addr, out_handle, out_err,
+								   sym2_name, out_sym2_addr))
 		return -1;
 
 	const auto t_link_end = std::chrono::steady_clock::now();
@@ -1616,7 +1639,9 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 								uint64_t *out_codegen_ns,
 								std::string *out_err,
 								uint64_t cache_key_hash = 0,
-								uint32_t cache_kind_tag = 0)
+								uint32_t cache_kind_tag = 0,
+								const char *sym2_name = nullptr,
+								uint64_t *out_sym2_addr = nullptr)
 {
 	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
 	const auto t_opt_start = std::chrono::steady_clock::now();
@@ -1692,7 +1717,8 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 	}
 
 	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
-								   sym1_name, out_sym1_addr, out_handle, out_err))
+								   sym1_name, out_sym1_addr, out_handle, out_err,
+								   sym2_name, out_sym2_addr))
 		return false;
 
 	const auto t_cg_end = std::chrono::steady_clock::now();

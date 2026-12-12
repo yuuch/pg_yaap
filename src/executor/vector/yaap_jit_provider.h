@@ -152,6 +152,7 @@ typedef struct YaapJoinProbeJitCompileResult {
 	void *context;
 	YaapCompiledJoinHashBatchFn hash_batch_fn;
 	YaapCompiledJoinMatchKeyFn match_key_fn;
+	YaapCompiledJoinProbeBatchFn probe_batch_fn;
 	uint64_t compile_ns;
 	uint64_t engine_init_ns;
 	uint64_t ir_build_ns;

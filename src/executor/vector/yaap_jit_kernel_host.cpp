@@ -115,6 +115,7 @@ struct JoinCacheEntry {
 	void *context = nullptr;
 	YaapCompiledJoinHashBatchFn hash_fn = nullptr;
 	YaapCompiledJoinMatchKeyFn match_fn = nullptr;
+	YaapCompiledJoinProbeBatchFn probe_batch_fn = nullptr;
 	uint64_t last_use_tick = 0;
 };
 
@@ -300,11 +301,13 @@ pg_yaap_get_or_compile_join_probe_kernel(
 	bool cache_only,
 	YaapCompiledJoinHashBatchFn *out_hash_fn,
 	YaapCompiledJoinMatchKeyFn *out_match_fn,
-	uint64_t *out_compile_ns)
+	uint64_t *out_compile_ns,
+	YaapCompiledJoinProbeBatchFn *out_probe_batch_fn)
 {
 	if (out_hash_fn != nullptr) *out_hash_fn = nullptr;
 	if (out_match_fn != nullptr) *out_match_fn = nullptr;
 	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (out_probe_batch_fn != nullptr) *out_probe_batch_fn = nullptr;
 	if (req == nullptr || req->keys == nullptr || req->num_keys == 0)
 		return false;
 
@@ -326,6 +329,7 @@ pg_yaap_get_or_compile_join_probe_kernel(
 			e.last_use_tick = ++g_kernel_cache_tick;
 			if (out_hash_fn != nullptr) *out_hash_fn = e.hash_fn;
 			if (out_match_fn != nullptr) *out_match_fn = e.match_fn;
+			if (out_probe_batch_fn != nullptr) *out_probe_batch_fn = e.probe_batch_fn;
 			return true;
 		}
 	}
@@ -353,10 +357,12 @@ pg_yaap_get_or_compile_join_probe_kernel(
 		res.context,
 		res.hash_batch_fn,
 		res.match_key_fn,
+		res.probe_batch_fn,
 		++g_kernel_cache_tick
 	});
 	if (out_hash_fn != nullptr) *out_hash_fn = res.hash_batch_fn;
 	if (out_match_fn != nullptr) *out_match_fn = res.match_key_fn;
+	if (out_probe_batch_fn != nullptr) *out_probe_batch_fn = res.probe_batch_fn;
 	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
 
 	if (pg_yaap_trace_hooks)

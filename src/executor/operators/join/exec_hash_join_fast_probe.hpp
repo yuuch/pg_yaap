@@ -45,6 +45,7 @@ struct HashJoinFastProbeState {
 	mutable uint32_t jit_observed_chunks = 0;
 	mutable YaapCompiledJoinHashBatchFn jit_hash_batch_fn = nullptr;
 	mutable YaapCompiledJoinMatchKeyFn jit_match_key_fn = nullptr;
+	mutable YaapCompiledJoinProbeBatchFn jit_probe_batch_fn = nullptr;
 	mutable bool jit_compile_failed = false;
 	uint16_t probe_chunk_slot = 0;
 	uint16_t probe_chunk_slot2 = 0;

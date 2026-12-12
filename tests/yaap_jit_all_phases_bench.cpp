@@ -642,6 +642,204 @@ RunPhase3TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
 	}
 
 	vt.release_context(res_t1.context);
+
+	/* ---- Phase 3B: Fused 3-Stage Batch Hash Table Probe (0 per-row calls) ---- */
+	{
+		YaapJoinProbeJitRequest req_fused{};
+		req_fused.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req_fused.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req_fused.build_key_has_validity = 1;
+		req_fused.build_row_has_validity = 0;
+		req_fused.build_key_validity_offset = 24;
+		req_fused.num_keys = 3;
+		req_fused.num_filters = 0;
+		req_fused.num_probe_cols = 3;
+		req_fused.keys = keys;
+		req_fused.filters = nullptr;
+
+		YaapJoinProbeJitCompileResult res_f{};
+		Check(vt.compile_join_probe_kernel(&req_fused, &res_f, err, sizeof(err)), "Phase 3B fused probe compile");
+		Check(res_f.probe_batch_fn != nullptr, "Phase 3B probe_batch_fn populated");
+
+		/* Build a real 1024-row resident partitioned hash table (row stride 32 bytes) */
+		constexpr uint32_t kBuildRows = 1024;
+		constexpr uint32_t kBuckets = 2048;
+		constexpr uint32_t kRowStride = 32;
+		std::vector<uint8_t> seg_buf(kBuildRows * kRowStride, 0);
+		std::vector<uint32_t> heads(kBuckets, UINT32_MAX);
+		std::vector<uint32_t> links(kBuildRows, UINT32_MAX);
+		std::vector<uint16_t> salts(kBuildRows, 0);
+		std::vector<uint64_t> key_refs(kBuildRows, 0);
+
+		for (uint32_t r = 0; r < kBuildRows; ++r)
+		{
+			/* Put every 4th probe row's exact key into the build table so ~25% match */
+			const uint16_t src = static_cast<uint16_t>((r * 4) % N);
+			int32_t k0 = (r < 16) ? p0[src] : static_cast<int32_t>(50000 + r);
+			int64_t k1 = (r < 16) ? p1[src] : static_cast<int64_t>(9000000000LL + r);
+			int16_t k2 = (r < 16) ? p2[src] : static_cast<int16_t>(r & 0x7FFF);
+			uint8_t *rp = seg_buf.data() + static_cast<size_t>(r) * kRowStride;
+			std::memcpy(rp + 0, &k0, 4);
+			std::memcpy(rp + 8, &k1, 8);
+			std::memcpy(rp + 16, &k2, 2);
+			rp[24] = 0; /* all 3 keys non-null */
+
+			uint64_t h = 0x9ae16a3b2f90404fULL;
+			h = RefHashCombine(h, static_cast<uint64_t>(static_cast<uint32_t>(k0)), 0);
+			h = RefHashCombine(h, static_cast<uint64_t>(k1), 1);
+			h = RefHashCombine(h, static_cast<uint64_t>(static_cast<uint16_t>(k2)), 2);
+			h = RefMix64(h ^ 3ULL);
+			const uint32_t bkt = static_cast<uint32_t>(h) & (kBuckets - 1u);
+			salts[r] = static_cast<uint16_t>(h >> 48);
+			links[r] = heads[bkt];
+			heads[bkt] = r;
+			key_refs[r] = (static_cast<uint64_t>(r * kRowStride) << 32) | 0ULL;
+		}
+		const uint8_t *seg_bases[1] = {seg_buf.data()};
+		const uint32_t bkt_offsets[1] = {0};
+		const uint32_t bkt_masks[1] = {kBuckets - 1u};
+		YaapJoinHashTableABI ht{};
+		ht.bucket_offsets = bkt_offsets;
+		ht.bucket_masks = bkt_masks;
+		ht.batch_heads = heads.data();
+		ht.salts = salts.data();
+		ht.links = links.data();
+		ht.key_refs_u64 = key_refs.data();
+		ht.segment_bases = seg_bases;
+		ht.partition_mask = 1ULL;
+		ht.partition_shift = 63u;
+		ht.partition_mask32 = 0u;
+		ht.batch_row_count = kBuildRows;
+		ht.segment_count = 1u;
+
+		/* Correctness parity check (full batch + mid-chain suspension at max_matches=5) */
+		uint16_t out_p[128]{};
+		uint32_t out_b[128]{};
+		uint16_t consumed = 0, res_salt = 0;
+		uint32_t res_idx = UINT32_MAX;
+		int32_t nm = res_f.probe_batch_fn(
+			probe_slices, phys.data(), N, &ht, 128,
+			out_p, out_b, &consumed, &res_idx, &res_salt);
+		Check(nm == 16 && consumed == N && res_idx == UINT32_MAX, "Phase 3B fused probe exact match count");
+
+		uint16_t out_p2[128]{};
+		uint32_t out_b2[128]{};
+		int32_t nm_part = res_f.probe_batch_fn(
+			probe_slices, phys.data(), N, &ht, 5,
+			out_p2, out_b2, &consumed, &res_idx, &res_salt);
+		Check(nm_part == 5 && consumed < N, "Phase 3B fused probe max_matches suspension");
+
+		if (bench_mode)
+		{
+			/* Generic C++ 3-stage probe reference (dynamic keys[]) */
+			struct GenericHtProbe {
+				__attribute__((noinline)) static int32_t Run(
+					const YaapColumnSliceABI *slices, const uint16_t *phys_arr, uint16_t n,
+					const YaapJoinKeyColABI *kdesc, uint16_t nk, const YaapJoinHashTableABI *htp,
+					uint16_t *op, uint32_t *ob)
+				{
+					uint32_t bkt_a[64];
+					uint16_t salt_a[64];
+					uint32_t head_a[64];
+					for (uint16_t i = 0; i < n; ++i)
+					{
+						const uint16_t r = phys_arr[i];
+						uint64_t h = 0x9ae16a3b2f90404fULL;
+						for (uint16_t k = 0; k < nk; ++k)
+						{
+							uint64_t v = 0;
+							const uint8_t *dp = slices[kdesc[k].probe_col_idx].data;
+							switch (kdesc[k].col_kind)
+							{
+								case YAAP_JOIN_COL_UINT8:  v = dp[r]; break;
+								case YAAP_JOIN_COL_INT16:  v = static_cast<uint16_t>(reinterpret_cast<const int16_t *>(dp)[r]); break;
+								case YAAP_JOIN_COL_INT32:  v = static_cast<uint32_t>(reinterpret_cast<const int32_t *>(dp)[r]); break;
+								case YAAP_JOIN_COL_UINT32: v = reinterpret_cast<const uint32_t *>(dp)[r]; break;
+								case YAAP_JOIN_COL_INT64:  v = static_cast<uint64_t>(reinterpret_cast<const int64_t *>(dp)[r]); break;
+								default: break;
+							}
+							h = RefHashCombine(h, v, k);
+						}
+						h = RefMix64(h ^ static_cast<uint64_t>(nk));
+						const uint32_t part = static_cast<uint32_t>(h >> htp->partition_shift) & htp->partition_mask32;
+						bkt_a[i] = htp->bucket_offsets[part] + (static_cast<uint32_t>(h) & htp->bucket_masks[part]);
+						salt_a[i] = static_cast<uint16_t>(h >> 48);
+						__builtin_prefetch(&htp->batch_heads[bkt_a[i]], 0, 1);
+					}
+					for (uint16_t i = 0; i < n; ++i)
+					{
+						const uint32_t c = htp->batch_heads[bkt_a[i]];
+						head_a[i] = c;
+						if (c != UINT32_MAX)
+						{
+							__builtin_prefetch(&htp->salts[c], 0, 1);
+							__builtin_prefetch(&htp->links[c], 0, 1);
+						}
+					}
+					int32_t m = 0;
+					for (uint16_t i = 0; i < n; ++i)
+					{
+						uint32_t cur = head_a[i];
+						const uint16_t s = salt_a[i];
+						const uint16_t r = phys_arr[i];
+						while (cur != UINT32_MAX)
+						{
+							const uint32_t next = htp->links[cur];
+							if (htp->salts[cur] == s)
+							{
+								const uint64_t ref = htp->key_refs_u64[cur];
+								const uint8_t *kp = htp->segment_bases[ref & 0xFFFFFFFFu] + (ref >> 32);
+								bool ok = true;
+								for (uint16_t k = 0; k < nk; ++k)
+								{
+									const uint8_t *dp = slices[kdesc[k].probe_col_idx].data;
+									const uint8_t *bp = kp + kdesc[k].build_key_offset;
+									switch (kdesc[k].col_kind)
+									{
+										case YAAP_JOIN_COL_INT16: { int16_t bv; std::memcpy(&bv, bp, 2); ok = (reinterpret_cast<const int16_t *>(dp)[r] == bv); break; }
+										case YAAP_JOIN_COL_INT32: { int32_t bv; std::memcpy(&bv, bp, 4); ok = (reinterpret_cast<const int32_t *>(dp)[r] == bv); break; }
+										case YAAP_JOIN_COL_INT64: { int64_t bv; std::memcpy(&bv, bp, 8); ok = (reinterpret_cast<const int64_t *>(dp)[r] == bv); break; }
+										default: ok = false; break;
+									}
+									if (!ok) break;
+								}
+								if (ok && (kp[24] & 0x07u) == 0)
+								{
+									op[m] = r;
+									ob[m] = cur;
+									++m;
+								}
+							}
+							cur = next;
+						}
+					}
+					return m;
+				}
+			};
+
+			constexpr int kIters = 100000;
+			uint64_t sink_f = 0;
+			const uint64_t tf0 = NowNs();
+			for (int it = 0; it < kIters; ++it)
+				sink_f += static_cast<uint64_t>(GenericHtProbe::Run(probe_slices, phys.data(), N, keys, 3, &ht, out_p, out_b));
+			const uint64_t ref_f_ns = NowNs() - tf0;
+
+			const uint64_t tf1 = NowNs();
+			for (int it = 0; it < kIters; ++it)
+				sink_f += static_cast<uint64_t>(res_f.probe_batch_fn(
+					probe_slices, phys.data(), N, &ht, 128, out_p, out_b, &consumed, &res_idx, &res_salt));
+			const uint64_t jit_f_ns = NowNs() - tf1;
+
+			const double rows = static_cast<double>(kIters) * N;
+			std::printf("[Phase 3B] Fused 3-Stage Batch Hash Table Probe (%.1fM rows, 25%% hit, sink=%llu):\n",
+						rows / 1e6, static_cast<unsigned long long>(sink_f & 0xFFFF));
+			std::printf("  Exec:    Generic C++ 3-stage = %.3f ns/row (%.1f Mrows/s)\n",
+						ref_f_ns / rows, rows / (ref_f_ns / 1e3));
+			std::printf("           JIT Fused 3-stage   = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+						jit_f_ns / rows, rows / (jit_f_ns / 1e3), static_cast<double>(ref_f_ns) / jit_f_ns);
+		}
+		vt.release_context(res_f.context);
+	}
 }
 
 }  // namespace

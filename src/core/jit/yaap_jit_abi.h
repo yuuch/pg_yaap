@@ -438,6 +438,52 @@ typedef uint32_t (*YaapCompiledJoinMatchKeyFn)(
 	const uint8_t *build_key_row,
 	const uint8_t *build_payload_row);
 
+/*
+ * Partitioned resident hash table descriptor for the fused 3-stage batch probe
+ * kernel (100% PIC, zero PG/TDC headers).
+ */
+typedef struct YaapJoinHashTableABI {
+	const uint32_t *bucket_offsets;        /* off 0  : [num_partitions] */
+	const uint32_t *bucket_masks;          /* off 8  : [num_partitions] */
+	const uint32_t *batch_heads;           /* off 16 : bucket heads (UINT32_MAX = empty) */
+	const uint16_t *salts;                 /* off 24 : [batch_row_count] */
+	const uint32_t *links;                 /* off 32 : [batch_row_count] */
+	const uint64_t *key_refs_u64;          /* off 40 : [batch_row_count] low32=seg, high32=off */
+	const uint8_t *const *segment_bases;   /* off 48 : [segment_count] TDC base pointers */
+	uint64_t partition_mask;               /* off 56 : resident partition bitmask */
+	uint32_t partition_shift;              /* off 64 */
+	uint32_t partition_mask32;             /* off 68 */
+	uint32_t batch_row_count;              /* off 72 */
+	uint32_t segment_count;                /* off 76 */
+} YaapJoinHashTableABI;
+
+enum {
+	YAAP_JOIN_PROBE_ERR_PARTITION = -1,
+	YAAP_JOIN_PROBE_ERR_BOUNDS    = -2,
+	YAAP_JOIN_PROBE_FALLBACK      = -3
+};
+
+/*
+ * Fused 3-Stage Batch Probe Kernel (INNER join fast path, 0 per-row indirect calls):
+ *   - 4x ILP composite-key hashing -> (part, bucket, salt) with software prefetching
+ *   - Bucket head fetch + salt-filtered chain walk + inline composite-key match
+ *   - Emits matching (probe_phys, build_row_idx) pairs up to max_matches
+ *   - Supports exact mid-chain suspension/resumption via out_rows_consumed /
+ *     out_resume_build_idx / out_resume_salt
+ * Returns >= 0 match count, or YAAP_JOIN_PROBE_ERR_* / YAAP_JOIN_PROBE_FALLBACK.
+ */
+typedef int32_t (*YaapCompiledJoinProbeBatchFn)(
+	const YaapColumnSliceABI *probe_cols,
+	const uint16_t *phys_rows,
+	uint16_t count,
+	const YaapJoinHashTableABI *ht,
+	uint16_t max_matches,
+	uint16_t *out_probe_phys,
+	uint32_t *out_build_idx,
+	uint16_t *out_rows_consumed,
+	uint32_t *out_resume_build_idx,
+	uint16_t *out_resume_salt);
+
 #ifdef __cplusplus
 }
 #endif
