@@ -349,6 +349,30 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
             active.push_back(mask);
         }
     }
+    auto ensure_pair_evaluated = [&](uint64_t a, uint64_t b) {
+        uint64_t u = a | b;
+        if (plans_.find(u) != plans_.end()) {
+            return;
+        }
+        auto& set_a = query_graph_manager_.GetSetManager().GetJoinRelation(a);
+        auto& set_b = query_graph_manager_.GetSetManager().GetJoinRelation(b);
+        bool ab = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_a, set_b).empty();
+        bool ba = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_b, set_a).empty();
+        if (!ab && !ba) {
+            return;
+        }
+        if (ab) {
+            TryEmitPair(a, b);
+        }
+        if (ba) {
+            TryEmitPair(b, a);
+        }
+    };
+    for (size_t i = 0; i < active.size(); ++i) {
+        for (size_t j = i + 1; j < active.size(); ++j) {
+            ensure_pair_evaluated(active[i], active[j]);
+        }
+    }
     while (active.size() > 1) {
         bool found = false;
         size_t best_i = 0;
@@ -357,23 +381,7 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
         uint64_t best_union = 0;
         for (size_t i = 0; i < active.size(); ++i) {
             for (size_t j = i + 1; j < active.size(); ++j) {
-                uint64_t a = active[i];
-                uint64_t b = active[j];
-                auto& set_a = query_graph_manager_.GetSetManager().GetJoinRelation(a);
-                auto& set_b = query_graph_manager_.GetSetManager().GetJoinRelation(b);
-                bool ab = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_a, set_b).empty();
-                bool ba = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_b, set_a).empty();
-                if (!ab && !ba) {
-                    continue;
-                }
-                uint64_t u = a | b;
-                plans_.erase(u);
-                if (ab) {
-                    TryEmitPair(a, b);
-                }
-                if (ba) {
-                    TryEmitPair(b, a);
-                }
+                uint64_t u = active[i] | active[j];
                 auto it = plans_.find(u);
                 if (it != plans_.end()) {
                     if (!found || it->second->cost < best_cost) {
@@ -391,6 +399,11 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
         }
         active[best_i] = best_union;
         active.erase(active.begin() + static_cast<std::ptrdiff_t>(best_j));
+        for (size_t k = 0; k < active.size(); ++k) {
+            if (k != best_i) {
+                ensure_pair_evaluated(active[best_i], active[k]);
+            }
+        }
     }
     return plans_.find(subset_mask_) != plans_.end();
 }

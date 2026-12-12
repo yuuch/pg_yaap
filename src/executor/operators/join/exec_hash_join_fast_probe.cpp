@@ -229,6 +229,12 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 		if ((left_no_dict || !left_chunk->has_any_dictionary_on_slot(in_slot)) && !left_chunk->is_constant(in_slot))
 		{
 			const T *const src = InBankColumn<T>(*left_chunk, in_slot);
+			if (unlikely(src == nullptr))
+			{
+				std::memset(dst, 0, batch_count * sizeof(T));
+				out.validity(out_slot).set_range_null(out_row_base, batch_count);
+				return;
+			}
 			if (!has_left_nulls)
 			{
 				if (auto *dst_vm = out.try_validity(out_slot))
@@ -708,6 +714,13 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 						: nullptr;
 					auto *dst_vm = has_left_nulls ? &out.validity(out_slot) : nullptr;
 					const VecStringRef *const src_col = left_flat ? left_chunk->try_string_col(in_slot) : nullptr;
+					if (unlikely(left_flat && src_col == nullptr))
+					{
+						for (uint16_t b = 0; b < batch_count; ++b)
+							dst[b] = VecStringRef::MakeEmpty();
+						out.validity(out_slot).set_range_null(out_row_base, batch_count);
+						break;
+					}
 					for (uint16_t b = 0; b < batch_count; ++b)
 					{
 						const uint16_t r = left_row_indices[b];

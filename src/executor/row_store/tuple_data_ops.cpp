@@ -484,8 +484,13 @@ GatherImpl(const TupleDataLayout *layout,
 			bool has_val = false;
 			bool is_special = false;
 			NumericWideInt widened = WideIntFromInt64(0);
+			const int extra_digits = std::max<int>(
+				0, static_cast<int>(agg.numeric_scale) - static_cast<int>(agg.input_numeric_scale));
+			int64_t scale_factor = 1;
+			for (int i = 0; i < extra_digits && i <= 18; ++i)
+				scale_factor *= 10;
 			if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeAvg(
-					row_ptr + agg.offset, kAvgNumericScaleFactor, has_val, is_special, widened))
+					row_ptr + agg.offset, scale_factor, has_val, is_special, widened))
 				ereport(ERROR,
 						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 						 errmsg("numeric value out of range for 128-bit decimal")));

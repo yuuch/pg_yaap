@@ -2428,11 +2428,16 @@ CompileWindowNode(const PhysicalWindow &window,
 			else
 			{
 				int8_t in_scale = 0;
-				if (pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs))
+				const bool is_dec_in = pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs);
+				if (is_dec_in)
 					(void) ColumnNumericScale(arg_cs, in_scale);
-				const uint8_t extra_scale = (in_scale <= 2) ? 4
-					: static_cast<uint8_t>(std::max<int>(0, 6 - in_scale));
-				const int32 out_scale = static_cast<int32>(in_scale) + static_cast<int32>(extra_scale);
+				int in_prec = is_dec_in ? static_cast<int>(arg_cs.logical_type.precision) : 0;
+				if (is_dec_in && in_prec <= 0)
+					in_prec = yaap::postgres::PgGetNumericPrecisionFromTypmod(arg_cs.typmod);
+				const int32 out_scale = static_cast<int32>(
+					yaap::core::ComputeAvgDecimalScale(in_prec, static_cast<int>(in_scale), is_dec_in));
+				const uint8_t extra_scale = static_cast<uint8_t>(
+					std::max<int32>(0, out_scale - static_cast<int32>(in_scale)));
 				desc.avg_extra_scale = extra_scale;
 				const yaap::core::LogicalType avg_lt =
 					yaap::core::LogicalType::Decimal(38, static_cast<int8_t>(out_scale));
@@ -2556,6 +2561,9 @@ CompileWindowNode(const PhysicalWindow &window,
 					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::OFFSET_FOLLOWING &&
 					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
 						return false;
+					if (wf.frame_end == pg_yaap::pipeline::WindowFrameBoundDesc::OFFSET_FOLLOWING &&
+					    wf.end_offset > (std::numeric_limits<int64_t>::max() / 2))
+						return false;
 					break;
 				case pg_yaap::pipeline::WindowFuncKind::LAG:
 					if (wf.filter_col_idx != UINT16_MAX || wf.lag_offset < 0 || wf.lag_offset > 1024)
@@ -2612,6 +2620,16 @@ CompileWindowNode(const PhysicalWindow &window,
 	}
 	else
 	{
+		/* When a window breaker consumes a multi-branch MetaPipeline
+		 * (such as UNION ALL), serialize branch completion order so ties
+		 * (unordered windows or constant/non-unique ORDER BY keys) preserve
+		 * branch sequence deterministically like PostgreSQL's Append -> WindowAgg. */
+		{
+			const std::vector<uint32_t> members =
+				lctx.builder->MetaPipelineMembers(child.pipeline_id);
+			for (size_t i = 1; i < members.size(); ++i)
+				lctx.builder->AddDependency(members[i], members[i - 1]);
+		}
 		pipeline::OpDescriptor win_desc{};
 		win_desc.kind = pipeline::OpKind::WINDOW;
 		win_desc.body.window.layout = input_layout_off;

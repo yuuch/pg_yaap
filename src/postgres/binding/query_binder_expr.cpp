@@ -31,6 +31,12 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	{
 		if (b != nullptr && b->return_type.id == yaap::core::LogicalTypeId::DECIMAL)
 		{
+			if (b->type == yaap::ExpressionType::BOUND_CONSTANT &&
+				static_cast<const yaap::BoundConstantExpression *>(b)->IsNull() &&
+				b->return_type.IsUnconstrainedDecimal())
+			{
+				continue;
+			}
 			if (!saw_dec)
 			{
 				max_scale = b->return_type.scale;
@@ -48,6 +54,179 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 		return base_ret;
 	const uint8_t out_prec = (max_scale > 6 || max_prec > 18) ? 38 : 18;
 	return LogicalType::Decimal(out_prec, max_scale);
+}
+
+inline bool
+PgNumericDatumFits128Bit(Datum raw_datum)
+{
+	const struct varlena *raw_vl =
+		reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_datum));
+	if (raw_vl == nullptr)
+		return true;
+	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
+		? InvokePgKernelCall([&]() {
+			  return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+		  })
+		: const_cast<struct varlena *>(raw_vl);
+	struct Guard {
+		const struct varlena *raw;
+		struct varlena *det;
+		~Guard()
+		{
+			if (det != nullptr && det != raw)
+				InvokePgKernelCall([p = det]() { pfree(p); });
+		}
+	} guard{raw_vl, packed};
+
+	if (PgNumericIsSpecial(packed))
+		return true;
+	const int dscale = PgNumericDscale(packed);
+	if (dscale < 0 || dscale > 18)
+		return false;
+	const int eff_scale = std::max(yaap::core::kDefaultNumericScale, dscale);
+	yaap::core::NumericWideInt wide_val = 0;
+	return TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
+}
+
+inline bool
+PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
+{
+	if (n == nullptr || depth > 16)
+		return false;
+	if (IsA(n, Const))
+		return true;
+	if (IsA(n, RelabelType))
+		return PgNodeIsImmutableConstTree(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg), depth + 1);
+	if (IsA(n, CoerceViaIO))
+	{
+		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
+		return PgNodeIsImmutableConstTree(reinterpret_cast<const ::Node *>(cio->arg), depth + 1) &&
+			   !InvokePgKernelCall([n]() { return contain_volatile_functions(const_cast<::Node *>(n)); });
+	}
+	if (IsA(n, FuncExpr))
+	{
+		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
+		if (fe->funcretset)
+			return false;
+		if (InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); }) != PROVOLATILE_IMMUTABLE)
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, fe->args)
+		{
+			if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(n, OpExpr))
+	{
+		const auto *oe = reinterpret_cast<const OpExpr *>(n);
+		if (oe->opretset)
+			return false;
+		Oid opfid = oe->opfuncid;
+		if (!OidIsValid(opfid))
+			opfid = InvokePgKernelCall([opno = oe->opno]() { return get_opcode(opno); });
+		if (!OidIsValid(opfid) ||
+			InvokePgKernelCall([opfid]() { return func_volatile(opfid); }) != PROVOLATILE_IMMUTABLE)
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, oe->args)
+		{
+			if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+inline bool
+PgArgListIsAllConsts(const ::List *args)
+{
+	if (args == nullptr)
+		return true;
+	const ListCell *lc = nullptr;
+	foreach(lc, args)
+	{
+		if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), 0))
+			return false;
+	}
+	return true;
+}
+
+inline void
+VerifyImmutableConstNumericFits128Bit(::Node *pg_expr, Oid func_oid, Oid result_type_oid, const ::List *args)
+{
+	if (result_type_oid != NUMERICOID || pg_expr == nullptr || !PgArgListIsAllConsts(args))
+		return;
+	const char provol = InvokePgKernelCall([&]() { return func_volatile(func_oid); });
+	if (provol != PROVOLATILE_IMMUTABLE)
+		return;
+
+	bool eval_ok = false;
+	bool fits_128 = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	::Node *volatile raw_expr = pg_expr;
+	PG_TRY();
+	{
+		::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
+		::Node *folded = eval_const_expressions(nullptr, copied);
+		if (folded != nullptr && IsA(folded, Const))
+		{
+			const Const *con = reinterpret_cast<const Const *>(folded);
+			if (!con->constisnull && con->consttype == NUMERICOID)
+				fits_128 = PgNumericDatumFits128Bit(con->constvalue);
+		}
+		eval_ok = true;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		eval_ok = false;
+	}
+	PG_END_TRY();
+
+	if (eval_ok && !fits_128)
+	{
+		throw yaap::UnsupportedQueryException(
+			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+	}
+}
+
+inline bool
+TryEvalStaticBoolWhen(const yaap::Expression *cond, bool &out_truth) noexcept
+{
+	if (cond == nullptr || cond->type != yaap::ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
+	if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+		return false;
+	if (c->IsNull())
+	{
+		out_truth = false;
+		return true;
+	}
+	if (c->return_type.id != LogicalTypeId::BOOLEAN)
+		return false;
+	if (c->val.HasInt64())
+	{
+		out_truth = (c->val.GetInt64() != 0);
+		return true;
+	}
+	const std::string &t = c->Text();
+	if (t == "true" || t == "TRUE" || t == "t" || t == "1")
+	{
+		out_truth = true;
+		return true;
+	}
+	if (t == "false" || t == "FALSE" || t == "f" || t == "0")
+	{
+		out_truth = false;
+		return true;
+	}
+	return false;
 }
 
 bool
@@ -654,6 +833,14 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 							uintptr_t datum_bits,
 							bool is_null)
 {
+	if (!is_null && static_cast<Oid>(type_oid) == NUMERICOID && typmod < VARHDRSZ)
+	{
+		if (!PgNumericDatumFits128Bit(static_cast<Datum>(datum_bits)))
+		{
+			throw yaap::UnsupportedQueryException(
+				"NUMERIC constant literal exceeds 128-bit fixed-point capacity");
+		}
+	}
 	yaap::core::Value val;
 	std::string err;
 	if (!yaap::postgres::PgEdgeCodec::DatumToValue(
@@ -892,6 +1079,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, func->funcid, func->funcresulttype, effective_args);
+
 		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
 		ListCell *lc;
 		foreach(lc, effective_args)
@@ -919,6 +1109,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
+
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, op->opfuncid, op->opresulttype, op->args);
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		std::vector<std::unique_ptr<yaap::Expression>> args;
@@ -1885,19 +2078,39 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		};
 		std::vector<RawWhen> raw_whens;
 		std::vector<const yaap::Expression *> branch_ptrs;
+		std::unique_ptr<yaap::Expression> else_expr;
+		bool matched_static_true = false;
 		ListCell *lc;
 		foreach(lc, case_expr->args)
 		{
 			CaseWhen *when = static_cast<CaseWhen *>(lfirst(lc));
 			auto cond_expr = BindExpression(reinterpret_cast<::Node *>(when->expr));
+			if (!cond_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr condition");
+			bool static_truth = false;
+			if (TryEvalStaticBoolWhen(cond_expr.get(), static_truth))
+			{
+				if (!static_truth)
+				{
+					/* Prune unreachable WHEN FALSE / WHEN NULL branch without
+					 * evaluating its THEN result (matching PostgreSQL eval_const_expressions). */
+					continue;
+				}
+				auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
+				if (!res_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
+				branch_ptrs.push_back(res_expr.get());
+				else_expr = std::move(res_expr);
+				matched_static_true = true;
+				break;
+			}
 			auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
-			if (!cond_expr || !res_expr)
+			if (!res_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
 			branch_ptrs.push_back(res_expr.get());
 			raw_whens.push_back(RawWhen{std::move(cond_expr), std::move(res_expr)});
 		}
-		std::unique_ptr<yaap::Expression> else_expr;
-		if (case_expr->defresult != nullptr)
+		if (!matched_static_true && case_expr->defresult != nullptr)
 		{
 			else_expr = BindExpression(reinterpret_cast<::Node *>(case_expr->defresult));
 			if (!else_expr)
@@ -1907,6 +2120,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		if (case_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
+
+		if (raw_whens.empty())
+		{
+			if (else_expr != nullptr)
+				return CastOrAdoptType(std::move(else_expr), ret_lt, type_registry_);
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
 
 		auto out = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
 		out->case_checks.reserve(raw_whens.size());
@@ -2070,8 +2290,19 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);
 			}
-			else if (aggregate->bound_agg.IsAvg() ||
-					 aggregate->bound_agg.IsStddevSamp() ||
+			else if (aggregate->bound_agg.IsAvg())
+			{
+				const bool is_dec_in =
+					(!aggregate->children.empty() && aggregate->children[0] &&
+					 aggregate->children[0]->return_type.id == LogicalTypeId::DECIMAL);
+				const int in_prec = is_dec_in
+					? static_cast<int>(aggregate->children[0]->return_type.precision)
+					: 0;
+				const int8_t avg_scale = yaap::core::ComputeAvgDecimalScale(
+					in_prec, static_cast<int>(in_scale), is_dec_in);
+				aggregate->return_type = LogicalType::Decimal(38, avg_scale);
+			}
+			else if (aggregate->bound_agg.IsStddevSamp() ||
 					 aggregate->bound_agg.IsStddevPop() ||
 					 aggregate->bound_agg.IsVarSamp() ||
 					 aggregate->bound_agg.IsVarPop())

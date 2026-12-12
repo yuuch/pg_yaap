@@ -60,6 +60,148 @@ MarkOuterJoinNullableRtes(const ::JoinExpr *jexpr, std::set<int> &nullable_rtis)
 		CollectRtIndexesInFromNode(jexpr->larg, nullable_rtis);
 }
 
+/*
+ * Plan A (Strategy 1) pre-execution check for bare NUMERIC columns (typmod < VARHDRSZ):
+ * inspect pg_statistic MCV and histogram boundary samples in syscache.
+ * - If any sample exceeds 128-bit fixed-point capacity (scale > 18 or
+ *   max_int_digits + eff_scale > 38 or fails TryFastNumericToScaledWideInt),
+ *   return false so QueryBinder throws UnsupportedQueryException and falls back
+ *   to PostgreSQL's native arbitrary-precision numeric planner before execution.
+ * - If all samples fit in 128-bit but require >3 fractional digits or exceed
+ *   64-bit DECIMAL(18, 3), upgrade the column's fixed-point representation to
+ *   128-bit Decimal(38, eff_scale).
+ */
+bool
+InspectBareNumericRelAttrStats(Oid relid,
+							   AttrNumber attnum,
+							   bool inh,
+							   bool &out_found_tuple,
+							   int &io_max_int_digits,
+							   int &io_max_scale,
+							   bool &io_needs_wide128)
+{
+	out_found_tuple = false;
+	if (!OidIsValid(relid) || attnum <= 0)
+		return true;
+
+	ScopedSysCacheTuple stat_tup = ScopedSysCacheTuple::Search3(
+		STATRELATTINH,
+		ObjectIdGetDatum(relid),
+		Int16GetDatum(attnum),
+		BoolGetDatum(inh));
+	if (!stat_tup.valid())
+		return true;
+	out_found_tuple = true;
+
+	auto inspect_datum = [&](Datum raw_d) -> bool {
+		const struct varlena *raw_vl =
+			reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_d));
+		if (raw_vl == nullptr)
+			return true;
+		struct varlena *packed = nullptr;
+		if (VARATT_IS_EXTENDED(raw_vl))
+		{
+			packed = InvokePgKernelCall([&]() {
+				return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+			});
+		}
+		else
+		{
+			packed = const_cast<struct varlena *>(raw_vl);
+		}
+		struct PackedGuard {
+			const struct varlena *raw;
+			struct varlena *det;
+			~PackedGuard()
+			{
+				if (det != nullptr && det != raw)
+					InvokePgKernelCall([d = det]() { pfree(d); });
+			}
+		} guard{raw_vl, packed};
+
+		if (PgNumericIsSpecial(packed))
+			return true;
+
+		const int dscale = PgNumericDscale(packed);
+		const int ndigits = PgNumericNDigits(packed);
+		const int weight = PgNumericWeight(packed);
+		const char *digits_bytes = PgNumericDigitsBytes(packed);
+
+		int actual_scale = std::max(0, dscale);
+		int int_digits = 0;
+		if (ndigits > 0)
+		{
+			if (weight >= 0)
+			{
+				const int16 d0 = PgNumericDigitAt(digits_bytes, 0);
+				const int lead = (d0 >= 1000) ? 4 : (d0 >= 100 ? 3 : (d0 >= 10 ? 2 : 1));
+				int_digits = lead + weight * kPgNumericDecDigits;
+			}
+			for (int i = std::max(0, weight + 1); i < ndigits; ++i)
+			{
+				const int16 dg = PgNumericDigitAt(digits_bytes, i);
+				if (dg <= 0)
+					continue;
+				int trim = 0;
+				if (dg % 1000 == 0) trim = 3;
+				else if (dg % 100 == 0) trim = 2;
+				else if (dg % 10 == 0) trim = 1;
+				const int pos_scale = (i - weight) * kPgNumericDecDigits - trim;
+				if (pos_scale > actual_scale)
+					actual_scale = pos_scale;
+			}
+		}
+
+		if (actual_scale > 18 || int_digits > 38)
+			return false;
+
+		const int cand_scale = std::max(
+			yaap::core::kDefaultNumericScale,
+			std::max(io_max_scale, actual_scale));
+		if (int_digits + cand_scale > 38)
+			return false;
+
+		yaap::core::NumericWideInt wide_val = 0;
+		if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed), cand_scale, &wide_val))
+			return false;
+
+		int64_t i64_val = 0;
+		if (actual_scale > yaap::core::kDefaultNumericScale ||
+			!TryFastNumericToScaledInt64(
+				PointerGetDatum(packed), yaap::core::kDefaultNumericScale, &i64_val))
+		{
+			io_needs_wide128 = true;
+		}
+		if (int_digits > io_max_int_digits)
+			io_max_int_digits = int_digits;
+		if (actual_scale > io_max_scale)
+			io_max_scale = actual_scale;
+		return true;
+	};
+
+	const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
+	for (int kind : kinds)
+	{
+		AttStatsSlot sslot{};
+		const bool has_slot = InvokePgKernelCall([&]() {
+			return get_attstatsslot(&sslot, stat_tup.get(), kind, InvalidOid, ATTSTATSSLOT_VALUES);
+		});
+		if (!has_slot)
+			continue;
+		struct SlotGuard {
+			AttStatsSlot *s;
+			~SlotGuard() { InvokePgKernelCall([p = s]() { free_attstatsslot(p); }); }
+		} slot_guard{&sslot};
+
+		for (int i = 0; i < sslot.nvalues; ++i)
+		{
+			if (!inspect_datum(sslot.values[i]))
+				return false;
+		}
+	}
+	return (io_max_int_digits + std::max(yaap::core::kDefaultNumericScale, io_max_scale)) <= 38;
+}
+
 }  // namespace
 
 std::unique_ptr<yaap::LogicalOperator>
@@ -298,7 +440,55 @@ QueryBinder::BindFromNode(::Node *pg_node)
 									static_cast<uint32_t>(attr->attcollation),
 									type_registry_,
 									res))
+							{
 								type_info.logical_type = res.logical_type;
+								if (type_info.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+									type_info.logical_type.IsUnconstrainedDecimal())
+								{
+									bool found_parent_stats = false;
+									int max_int_digits = 0;
+									int max_scale = yaap::core::kDefaultNumericScale;
+									bool needs_wide128 = false;
+									if (!InspectBareNumericRelAttrStats(
+											rte->relid, attr->attnum, is_multi_rel,
+											found_parent_stats, max_int_digits, max_scale, needs_wide128))
+									{
+										throw yaap::UnsupportedQueryException(
+											"Bare NUMERIC column exceeds 128-bit decimal bounds in pg_statistic");
+									}
+									if (is_multi_rel && !found_parent_stats)
+									{
+										for (const auto &leaf_spec : multi_rel_leaves)
+										{
+											if (idx < leaf_spec.parent_to_leaf_attno.size() &&
+												leaf_spec.parent_to_leaf_attno[idx] > 0)
+											{
+												bool found_leaf = false;
+												if (!InspectBareNumericRelAttrStats(
+														static_cast<Oid>(leaf_spec.relid),
+														leaf_spec.parent_to_leaf_attno[idx],
+														false,
+														found_leaf,
+														max_int_digits,
+														max_scale,
+														needs_wide128))
+												{
+													throw yaap::UnsupportedQueryException(
+														"Partitioned bare NUMERIC column exceeds 128-bit decimal bounds in pg_statistic");
+												}
+											}
+										}
+									}
+									if (needs_wide128)
+									{
+										const int8_t eff_scale = static_cast<int8_t>(
+											std::max(yaap::core::kDefaultNumericScale, max_scale));
+										LogicalType wide_lt = LogicalType::Decimal(38, eff_scale);
+										wide_lt.flags |= yaap::core::kFlagUnconstrainedDecimal;
+										type_info.logical_type = wide_lt;
+									}
+								}
+							}
 						}
 					}
 					get->output_types.push_back(type_info);

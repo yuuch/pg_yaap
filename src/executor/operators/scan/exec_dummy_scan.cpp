@@ -74,17 +74,49 @@ CopyEvaluatedValuesCell(const PipelineChunk &cell_chunk,
                         uint16_t dst_row)
 {
 	const uint16_t dst_slot = dst_col.chunk_slot;
-	if (cell_chunk.is_null(src_slot, 0))
-	{
-		out.set_null(dst_slot, dst_row);
-		return;
-	}
-
 	const yaap::core::PhysicalType eff_phys =
 		ColumnSchemaIsWideNumeric(dst_col)
 			? yaap::core::PhysicalType::INT128
 			: dst_col.storage_phys;
 	const bool is_dec = ColumnSchemaIsDecimal(dst_col);
+
+	if (cell_chunk.is_null(src_slot, 0))
+	{
+		switch (eff_phys)
+		{
+			case yaap::core::PhysicalType::INT8:
+				out.uint8_col(dst_slot)[dst_row] = 0;
+				break;
+			case yaap::core::PhysicalType::INT16:
+				out.int16_col(dst_slot)[dst_row] = 0;
+				break;
+			case yaap::core::PhysicalType::INT32:
+				out.int32_col(dst_slot)[dst_row] = 0;
+				break;
+			case yaap::core::PhysicalType::UINT32:
+				out.uint32_col(dst_slot)[dst_row] = 0;
+				break;
+			case yaap::core::PhysicalType::INT64:
+				out.int64_col(dst_slot)[dst_row] = 0;
+				break;
+			case yaap::core::PhysicalType::INT128:
+				out.int128_col(dst_slot)[dst_row] = NumericWideInt{};
+				break;
+			case yaap::core::PhysicalType::FLOAT32:
+				out.float32_col(dst_slot)[dst_row] = 0.0f;
+				break;
+			case yaap::core::PhysicalType::FLOAT64:
+				out.double_col(dst_slot)[dst_row] = 0.0;
+				break;
+			case yaap::core::PhysicalType::STRING:
+				out.string_col(dst_slot)[dst_row] = yaap::core::VecStringRef::MakeEmpty();
+				break;
+			default:
+				break;
+		}
+		out.set_null(dst_slot, dst_row);
+		return;
+	}
 
 	out.set_valid(dst_slot, dst_row);
 	switch (eff_phys)

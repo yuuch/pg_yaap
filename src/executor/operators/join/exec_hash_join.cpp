@@ -1485,7 +1485,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			lrfs.rows = lrows;
 		}
 	}
-	if (global.payload->build_key_range_tracked != 0 && local.build_key_layout != nullptr)
+	if (global.payload->build_key_range_tracked != 0 && local.build_key_layout != nullptr &&
+		local.build_key_layout->column_count > 0)
 	{
 		const auto &kcol = local.build_key_layout->columns[0];
 		const uint16_t slot = kcol.src_col_idx;
@@ -2254,16 +2255,19 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 			capacity <<= 1;
 		part.hash_table_capacity = capacity;
 		auto *buffer_state = ResolveBufferState(ctx);
-		const auto &key_col = global.build_key_layout->columns[0];
-		const bool integer_key = global.build_key_layout->column_count == 1 &&
-			(key_col.kind == TdcColumnKind::INT32 || key_col.kind == TdcColumnKind::INT64);
+		const bool integer_key = global.build_key_layout != nullptr &&
+			global.build_key_layout->column_count == 1 &&
+			(global.build_key_layout->columns[0].kind == TdcColumnKind::INT32 ||
+			 global.build_key_layout->columns[0].kind == TdcColumnKind::INT64);
+		const uint32_t key_col_width = integer_key ? global.build_key_layout->columns[0].width : 0u;
+		const uint32_t key_col_offset = integer_key ? global.build_key_layout->columns[0].offset : 0u;
 		/* Exact scalar keys replace the salt array, avoiding key-segment I/O
 		 * on probe. Bound the extra resident directory bytes for this join;
 		 * larger builds retain the ordinary spillable-key path. */
 		const bool nkm = null_keys_match_;
 		const bool cache_keys = !nkm && integer_key && buffer_state != nullptr &&
-			all_partition_rows * (key_col.width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
-		const uint32_t entry_bytes = cache_keys ? key_col.width : sizeof(uint16_t);
+			all_partition_rows * (key_col_width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
+		const uint32_t entry_bytes = cache_keys ? key_col_width : sizeof(uint16_t);
 		const uint64_t directory_bytes = static_cast<uint64_t>(capacity) * sizeof(uint32_t) +
 			static_cast<uint64_t>(part.row_count) * (sizeof(uint32_t) * 3u + entry_bytes);
 		if (buffer_state == nullptr)
@@ -2312,7 +2316,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		part.hash_links_dp = YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(part.row_count) * sizeof(uint32_t));
 		part.hash_key_values_dp = cache_keys ? YaapDsaAllocate(ctx.dsa,
-			static_cast<size_t>(part.row_count) * key_col.width) : InvalidDsaPointer;
+			static_cast<size_t>(part.row_count) * key_col_width) : InvalidDsaPointer;
 		part.hash_salts_dp = cache_keys ? InvalidDsaPointer : YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(part.row_count) * sizeof(uint16_t));
 		auto *heads = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, part.hash_table_dp));
@@ -2354,8 +2358,8 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 						if (HashJoinPartitionIndex(hash, payload) != partition_id)
 							elog(ERROR, "pg_yaap: build row assigned to the wrong radix partition");
 						if (cache_keys)
-							std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col.width,
-								key_row + key_col.offset, key_col.width);
+							std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col_width,
+								key_row + key_col_offset, key_col_width);
 						else
 							salts[row_idx] = HashJoinSalt(hash);
 						const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);

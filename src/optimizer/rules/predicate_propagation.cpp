@@ -14,7 +14,15 @@ bool CanPropagateNativeEquality(const BoundFunctionExpression* fn) {
         !fn->children[0] || !fn->children[1]) {
         return false;
     }
-    if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
+    const auto& t0 = fn->children[0]->return_type;
+    const auto& t1 = fn->children[1]->return_type;
+    const bool is_cross_width_int_eq =
+        t0.IsIntegral() && t1.IsIntegral() &&
+        t0.id != core::LogicalTypeId::BOOLEAN &&
+        t1.id != core::LogicalTypeId::BOOLEAN;
+    if (fn->bound_fn.IsValid() &&
+        fn->bound_fn.provider != core::FunctionProviderKind::NATIVE &&
+        !is_cross_width_int_eq) {
         return false;
     }
     if (fn->children[0]->return_type.TrimsTrailingSpaces() !=
@@ -119,18 +127,55 @@ bool PredicatePropagation::IsColumnConstantEquality(Expression* expression,
     if (!IsEqualityPredicate(expression)) {
         return false;
     }
+    auto unwrap_int_widening_const = [](Expression* expr) -> BoundConstantExpression* {
+        while (expr) {
+            if (expr->type == ExpressionType::BOUND_CONSTANT) {
+                return static_cast<BoundConstantExpression*>(expr);
+            }
+            if (expr->type == ExpressionType::BOUND_CAST) {
+                auto* cast = static_cast<BoundCastExpression*>(expr);
+                if (cast->child &&
+                    cast->child->return_type.IsIntegral() &&
+                    cast->return_type.IsIntegral() &&
+                    cast->child->return_type.id != core::LogicalTypeId::BOOLEAN &&
+                    cast->return_type.id != core::LogicalTypeId::BOOLEAN) {
+                    const auto src_id = cast->child->return_type.id;
+                    const auto dst_id = cast->return_type.id;
+                    const bool widening =
+                        (dst_id == core::LogicalTypeId::BIGINT) ||
+                        (dst_id == core::LogicalTypeId::INTEGER &&
+                         (src_id == core::LogicalTypeId::TINYINT ||
+                          src_id == core::LogicalTypeId::SMALLINT ||
+                          src_id == core::LogicalTypeId::INTEGER)) ||
+                        (dst_id == core::LogicalTypeId::SMALLINT &&
+                         (src_id == core::LogicalTypeId::TINYINT ||
+                          src_id == core::LogicalTypeId::SMALLINT));
+                    if (widening) {
+                        expr = cast->child.get();
+                        continue;
+                    }
+                }
+            }
+            return nullptr;
+        }
+        return nullptr;
+    };
     auto* function = static_cast<BoundFunctionExpression*>(expression);
     auto* left = function->children[0].get();
     auto* right = function->children[1].get();
-    if (left->type == ExpressionType::BOUND_COLUMN_REF && right->type == ExpressionType::BOUND_CONSTANT) {
-        binding = static_cast<BoundColumnRefExpression*>(left)->binding;
-        constant = static_cast<BoundConstantExpression*>(right);
-        return true;
+    if (left->type == ExpressionType::BOUND_COLUMN_REF) {
+        if (auto* c = unwrap_int_widening_const(right)) {
+            binding = static_cast<BoundColumnRefExpression*>(left)->binding;
+            constant = c;
+            return true;
+        }
     }
-    if (left->type == ExpressionType::BOUND_CONSTANT && right->type == ExpressionType::BOUND_COLUMN_REF) {
-        binding = static_cast<BoundColumnRefExpression*>(right)->binding;
-        constant = static_cast<BoundConstantExpression*>(left);
-        return true;
+    if (right->type == ExpressionType::BOUND_COLUMN_REF) {
+        if (auto* c = unwrap_int_widening_const(left)) {
+            binding = static_cast<BoundColumnRefExpression*>(right)->binding;
+            constant = c;
+            return true;
+        }
     }
     return false;
 }
@@ -858,7 +903,39 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
                 table_name,
                 column_name,
                 col_type);
-            auto constant = cls.constant->Clone();
+            std::unique_ptr<BoundConstantExpression> constant;
+            if (col_type == cls.constant->return_type) {
+                constant = cls.constant->Clone();
+            } else if (col_type.IsIntegral() && cls.constant->return_type.IsIntegral() &&
+                       col_type.id != core::LogicalTypeId::BOOLEAN &&
+                       cls.constant->return_type.id != core::LogicalTypeId::BOOLEAN &&
+                       !cls.constant->IsNull()) {
+                try {
+                    const std::string& txt = cls.constant->Text();
+                    size_t pos = 0;
+                    long long iv = std::stoll(txt, &pos, 10);
+                    if (pos != txt.size()) {
+                        continue;
+                    }
+                    if (col_type.id == core::LogicalTypeId::BIGINT) {
+                        constant = std::make_unique<BoundConstantExpression>(core::Value::Bigint(static_cast<int64_t>(iv)));
+                    } else if (col_type.id == core::LogicalTypeId::INTEGER &&
+                               iv >= std::numeric_limits<int32_t>::min() &&
+                               iv <= std::numeric_limits<int32_t>::max()) {
+                        constant = std::make_unique<BoundConstantExpression>(core::Value::Integer(static_cast<int32_t>(iv)));
+                    } else if (col_type.id == core::LogicalTypeId::SMALLINT &&
+                               iv >= std::numeric_limits<int16_t>::min() &&
+                               iv <= std::numeric_limits<int16_t>::max()) {
+                        constant = std::make_unique<BoundConstantExpression>(core::Value::Smallint(static_cast<int16_t>(iv)));
+                    } else {
+                        continue;
+                    }
+                } catch (...) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
             filters[binding_key.table_index].push_back(
                 MakeBoundComparison("=", std::move(column), std::move(constant)));
         }

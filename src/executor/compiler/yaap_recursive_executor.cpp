@@ -666,6 +666,65 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 	return true;
 }
 
+/* When the outer consumer of a recursive CTE is a direct constant LIMIT
+ * (+ optional constant OFFSET, without WITH TIES, filtering, reordering,
+ * aggregation, or multi-reference joins) over a single scan of `cte_table_idx`,
+ * PostgreSQL's lazy RecursiveUnion stops pulling once `limit + offset` rows
+ * have been produced. Bound eager recursive accumulation identically so
+ * infinite generators terminated by an outer LIMIT finish in bounded steps. */
+bool
+IsPurePassThroughProjection(const yaap::PhysicalOperator *op) noexcept
+{
+	if (op == nullptr || op->type != yaap::PhysicalOperatorType::PROJECTION)
+		return false;
+	const auto &proj = static_cast<const PhysicalProjection &>(*op);
+	for (const yaap::Expression *expr : proj.select_list)
+	{
+		if (expr == nullptr || expr->type != yaap::ExpressionType::BOUND_COLUMN_REF)
+			return false;
+	}
+	return true;
+}
+
+bool
+TryExtractDirectOuterCteRowCap(const yaap::PhysicalOperator *consumer,
+							   yaap::TableIndex cte_table_idx,
+							   uint64_t &out_row_cap) noexcept
+{
+	const yaap::PhysicalOperator *cur = consumer;
+	while (IsPurePassThroughProjection(cur) && cur->children.size() == 1)
+		cur = cur->children[0].get();
+	if (cur == nullptr || cur->type != yaap::PhysicalOperatorType::LIMIT ||
+		cur->children.size() != 1)
+		return false;
+	const auto &lim = static_cast<const yaap::PhysicalLimit &>(*cur);
+	if (lim.with_ties || yaap::core::IsNullLimitConstantExpr(lim.limit_count))
+		return false;
+	uint64_t count_val = 0;
+	if (!yaap::core::TryParseLimitConstantUInt64(lim.limit_count, count_val))
+		return false;
+	uint64_t offset_val = 0;
+	if (!yaap::core::IsNullLimitConstantExpr(lim.limit_offset))
+	{
+		if (!yaap::core::TryParseLimitConstantUInt64(lim.limit_offset, offset_val))
+			return false;
+	}
+	if (count_val > std::numeric_limits<uint64_t>::max() - offset_val)
+		return false;
+
+	const yaap::PhysicalOperator *below = lim.children[0].get();
+	while (IsPurePassThroughProjection(below) && below->children.size() == 1)
+		below = below->children[0].get();
+	if (below == nullptr || below->type != yaap::PhysicalOperatorType::CTE_SCAN)
+		return false;
+	const auto &cte_scan = static_cast<const PhysicalCTEScan &>(*below);
+	if (cte_scan.cte_index.index != cte_table_idx.index)
+		return false;
+
+	out_row_cap = count_val + offset_val;
+	return true;
+}
+
 bool
 ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rctx)
 {
@@ -727,6 +786,10 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 	const uint32_t est_groups = static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
 	LazyMaterializeWriter accum_writer(leader_ctx, *dsa_scan_layout, scan_layout_dp, accum_dp);
 	pipeline::LocalChunkPool chunk_pool;
+	uint64_t outer_row_cap = 0;
+	const bool has_outer_row_cap =
+		TryExtractDirectOuterCteRowCap(rec.children[2].get(), rec.table_index, outer_row_cap);
+	uint64_t accum_rows_emitted = 0;
 
 	auto stream_round = [&](dsa_pointer round_dp, auto &&on_chunk) {
 		const dsa_pointer src_scan_dp = pipeline::CreateMaterializeScan(dsa);
@@ -760,7 +823,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 			CHECK_FOR_INTERRUPTS();
 			auto *ws = static_cast<pipeline::MaterializeShared *>(dsa_get_address(dsa, working_dp));
 			const uint64_t r_rows = ws != nullptr ? pg_atomic_read_u64(&ws->total_rows) : 0;
-			if (r_rows == 0)
+			if (r_rows == 0 || (has_outer_row_cap && accum_rows_emitted >= outer_row_cap))
 			{
 				rctx.RetireSpoolNow(working_dp);
 				break;
@@ -779,6 +842,13 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 				pipeline::AppendMaterializeChainsCopy(dsa, accum_dp, working_dp);
 				rctx.MarkSpoolBorrowedSegments(working_dp);
 				working_segments_owned = false;
+			}
+			accum_rows_emitted += r_rows;
+			if (has_outer_row_cap && accum_rows_emitted >= outer_row_cap)
+			{
+				(void) working_segments_owned;
+				rctx.RetireSpoolNow(working_dp);
+				break;
 			}
 
 			rctx.external_ctes[rec.working_table_index.index] = ExternalCteSpool{
@@ -893,8 +963,9 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 				flush_novel();
 				working_writer.Finish();
 				rctx.RetireSpoolNow(raw_round_dp);
+				accum_rows_emitted += novel_count;
 
-				if (novel_count == 0)
+				if (novel_count == 0 || (has_outer_row_cap && accum_rows_emitted >= outer_row_cap))
 				{
 					rctx.RetireSpoolNow(next_working_dp);
 					break;

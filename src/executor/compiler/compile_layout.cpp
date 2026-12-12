@@ -106,6 +106,14 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	{
 		cs.typlen = -1;
 		cs.typbyval = false;
+		if (cs.typmod < static_cast<int32>(VARHDRSZ))
+		{
+			const int eff_p = (type.precision > 18 || type.physical_type == PhysicalType::INT128)
+				? 38
+				: (type.precision > 0 ? static_cast<int>(type.precision) : 18);
+			cs.typmod = MakeNumericTypmod(eff_p, static_cast<int>(type.scale));
+			cs.codec.pg_typmod = cs.typmod;
+		}
 	}
 	else if (PhysicalTypeUsesStringBank(type.physical_type) && !type.IsSingleByteChar())
 	{

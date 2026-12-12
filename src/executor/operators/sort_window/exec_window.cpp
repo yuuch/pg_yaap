@@ -2803,6 +2803,32 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				e_incl = run_end - 1;
 				break;
 		}
+		/* PostgreSQL's WinGetFuncArgInFrame / update_frametailpos compute ROWS
+		 * offsets in two's-complement int64: when currentpos + end_offset + 1
+		 * wraps negative (e.g. INT64_MAX FOLLOWING), LAST_VALUE sees
+		 * frametailpos <= 0 (NULL), and when currentpos + end_offset wraps
+		 * negative (currentpos >= 1 with INT64_MAX FOLLOWING), FIRST_VALUE and
+		 * NTH_VALUE reject abs_pos > currentpos + end_offset (NULL). */
+		if (YAAP_UNLIKELY(is_value_func &&
+		                  wf.frame_end == WindowFrameBoundDesc::OFFSET_FOLLOWING &&
+		                  static_cast<uint64_t>(rel_before) >=
+		                      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+		                          static_cast<uint64_t>(wf.end_offset)))
+		{
+			const int64_t wrapped_end = static_cast<int64_t>(
+				static_cast<uint64_t>(rel_before) + static_cast<uint64_t>(wf.end_offset));
+			if (wf.kind == WindowFuncKind::LAST_VALUE || wrapped_end < 0)
+				empty = true;
+		}
+		if (YAAP_UNLIKELY(is_value_func &&
+		                  wf.frame_start == WindowFrameBoundDesc::OFFSET_FOLLOWING &&
+		                  static_cast<uint64_t>(rel_before) >
+		                      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+		                          static_cast<uint64_t>(wf.start_offset)))
+		{
+			s = run_start;
+			empty = false;
+		}
 		if (empty || s > e_incl)
 			eval_range(run_start, run_start, i);
 		else
@@ -3710,13 +3736,22 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				pg_usleep(500L);
 			}
 
-			/* Pin all segments in this partition and collect row pointers */
-			uint32_t seq = 0;
-			dsa_pointer node_dp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
-			while (DsaPointerIsValid(node_dp))
+			/* Pin all segments in this partition and collect row pointers in FIFO
+			 * publication order (FinishLocalSink prepends onto chains_head in LIFO
+			 * order, which otherwise reverses UNION ALL / scan chunk order when the
+			 * window has no ORDER BY or equal sort keys). */
+			PgVector<const WindowChainNode *> chain_nodes;
+			for (dsa_pointer ndp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
+				 DsaPointerIsValid(ndp);)
 			{
-				const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, node_dp));
-				const dsa_pointer next_node = node->next;
+				const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
+				chain_nodes.push_back(node);
+				ndp = node->next;
+			}
+			uint32_t seq = 0;
+			for (auto it = chain_nodes.rbegin(); it != chain_nodes.rend(); ++it)
+			{
+				const WindowChainNode *node = *it;
 				const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
 				if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
 				{
@@ -3741,7 +3776,6 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 						seg_dp = next_seg;
 					}
 				}
-				node_dp = next_node;
 			}
 
 			if (local.rows.empty())
