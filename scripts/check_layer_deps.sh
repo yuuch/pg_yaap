@@ -8,13 +8,90 @@ if [[ -z "${RG_BIN}" ]]; then
   elif [[ -x /opt/homebrew/bin/rg ]]; then
     RG_BIN="/opt/homebrew/bin/rg"
   else
-    echo "check_layer_deps: ripgrep (rg) not found in PATH or /opt/homebrew/bin/rg" >&2
-    exit 1
+    RG_BIN="none"
   fi
+fi
+
+if [[ "${RG_BIN}" == "none" ]] && ! command -v python3 >/dev/null 2>&1; then
+  echo "check_layer_deps: neither ripgrep (rg) nor python3 found in PATH" >&2
+  exit 1
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
+
+run_python_fallback() {
+  local pattern="$1"
+  shift
+  python3 - "$pattern" "$@" <<'PY'
+import fnmatch
+import os
+import re
+import sys
+
+pattern = re.compile(sys.argv[1])
+args = sys.argv[2:]
+
+include_globs = []
+exclude_globs = []
+roots = []
+
+i = 0
+while i < len(args):
+    if args[i] == "--glob" and i + 1 < len(args):
+        g = args[i + 1]
+        i += 2
+        # Expand simple brace globs like *.{h,hpp,c,cpp}
+        if "{" in g and "}" in g:
+            prefix, rest = g.split("{", 1)
+            body, suffix = rest.split("}", 1)
+            expanded = [f"{prefix}{part}{suffix}" for part in body.split(",")]
+        else:
+            expanded = [g]
+        for item in expanded:
+            if item.startswith("!"):
+                exclude_globs.append(item[1:])
+            else:
+                include_globs.append(item)
+    else:
+        roots.append(args[i])
+        i += 1
+
+def matches_glob(rel_path: str, glob_pat: str) -> bool:
+    if glob_pat.endswith("/**"):
+        prefix = glob_pat[:-3].rstrip("/") + "/"
+        return rel_path.startswith(prefix)
+    if "/" not in glob_pat:
+        return fnmatch.fnmatch(os.path.basename(rel_path), glob_pat)
+    return fnmatch.fnmatch(rel_path, glob_pat)
+
+found = False
+for root in roots:
+    if not os.path.exists(root):
+        continue
+    if os.path.isfile(root):
+        candidates = [root]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                candidates.append(os.path.join(dirpath, fn))
+    for path in candidates:
+        rel = os.path.normpath(path).replace(os.sep, "/")
+        if include_globs and not any(matches_glob(rel, g) for g in include_globs):
+            continue
+        if any(matches_glob(rel, g) for g in exclude_globs):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if pattern.search(line):
+                    sys.stdout.write(f"{rel}:{lineno}:{line}")
+                    found = True
+
+sys.exit(0 if found else 1)
+PY
+}
 
 check_zero_matches() {
   local desc="$1"
@@ -23,14 +100,18 @@ check_zero_matches() {
 
   local output=""
   local rc=0
-  output="$("${RG_BIN}" -n -e "${pattern}" "$@" 2>&1)" || rc=$?
+  if [[ "${RG_BIN}" != "none" ]]; then
+    output="$("${RG_BIN}" -n -e "${pattern}" "$@" 2>&1)" || rc=$?
+  else
+    output="$(run_python_fallback "${pattern}" "$@" 2>&1)" || rc=$?
+  fi
 
   if [[ "${rc}" -eq 0 ]]; then
     echo "FAIL: ${desc}" >&2
     echo "${output}" >&2
     return 1
   elif [[ "${rc}" -ne 1 ]]; then
-    echo "ERROR running rg for ${desc} (exit ${rc}): ${output}" >&2
+    echo "ERROR running layer check for ${desc} (exit ${rc}): ${output}" >&2
     return 1
   fi
   return 0
