@@ -966,20 +966,22 @@ private:
 		}
 	}
 
-	/* Unguarded insertion sort: caller guarantees a[-1] <= every element in [0..n). */
+	/* Unguarded insertion sort: caller guarantees *(a - 1) <= every element in [0..n).
+	 * Use pointer decrement rather than unsigned `size_t j - 1` so probing the
+	 * sentinel at `sift == a` (`*(a - 1)`) never wraps unsigned index arithmetic. */
 	template <typename Entry, typename LessFn>
 	static void UnguardedInsertionSort(Entry *a, size_t n, LessFn &less)
 	{
 		for (size_t i = 1; i < n; ++i)
 		{
 			Entry key = a[i];
-			size_t j = i;
-			while (less(key, a[j - 1]))
+			Entry *sift = a + i;
+			while (less(key, *(sift - 1)))
 			{
-				a[j] = a[j - 1];
-				--j;
+				*sift = *(sift - 1);
+				--sift;
 			}
-			a[j] = key;
+			*sift = key;
 		}
 	}
 

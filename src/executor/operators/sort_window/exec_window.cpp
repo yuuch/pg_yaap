@@ -1103,7 +1103,8 @@ BuildFrameSlices(size_t f_lo,
  *  - WindowPrefixCount: O(N) build, O(1) query per slice (COUNT with FILTER / NULLs).
  *  - WindowPrefixIntSum: O(N) build, O(1) query per slice (exact integer SUM / AVG).
  *  - WindowDecimalSumSegTree: O(N) build, O(log N) query per slice (exact 192-bit DECIMAL SUM / AVG + NaN/Inf).
- *  - WindowFloatSegTree: O(N) build, O(log N) query per slice (FLOAT32/FLOAT64 SUM / AVG with overflow tracking).
+ *    (IEEE-754 FLOAT32/FLOAT64 SUM & AVG intentionally evaluate sequentially left-to-right to preserve
+ *     non-associative rounding and exact PostgreSQL float4pl/float8pl/float8_accum overflow behavior.)
  *  - WindowMinMaxSegTree: O(N) build, O(log N) query per slice (MIN/MAX across EXCLUDE / arbitrary slices).
  *  - WindowMonotonicDeque: O(N) amortized sliding MIN/MAX for monotonic NO_OTHERS frames.
  * All structures use PgVector (CurrentMemoryContext) with zero raw new/malloc.
@@ -1255,135 +1256,6 @@ struct WindowDecimalSumSegTree {
 			a >>= 1;
 			b >>= 1;
 		}
-	}
-};
-
-struct WindowFloatNode {
-	int64_t cnt = 0;
-	double sum = 0.0;
-	double sxx = 0.0;
-	float sum_f32 = 0.0f;
-	bool overflow = false;
-};
-
-struct WindowFloatSegTree {
-	size_t run_start = 0;
-	size_t n = 0;
-	bool is_f32_sum = false;
-	bool is_avg = false;
-	PgVector<WindowFloatNode> tree;
-
-	void Reset() noexcept { n = 0; }
-	bool Ready() const noexcept { return n > 0; }
-
-	WindowFloatNode Combine(const WindowFloatNode &a, const WindowFloatNode &b) const noexcept
-	{
-		if (a.cnt == 0)
-			return b;
-		if (b.cnt == 0)
-			return a;
-		WindowFloatNode res{};
-		res.cnt = a.cnt + b.cnt;
-		res.overflow = a.overflow || b.overflow;
-		if (is_f32_sum)
-		{
-			const float next = a.sum_f32 + b.sum_f32;
-			if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(a.sum_f32) && !std::isinf(b.sum_f32)))
-				res.overflow = true;
-			res.sum_f32 = next;
-			return res;
-		}
-		const double next = a.sum + b.sum;
-		if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(a.sum) && !std::isinf(b.sum)))
-			res.overflow = true;
-		res.sum = next;
-		if (is_avg)
-		{
-			const double na = static_cast<double>(a.cnt);
-			const double nb = static_cast<double>(b.cnt);
-			const double nt = static_cast<double>(res.cnt);
-			if (std::isnan(a.sxx) || std::isnan(b.sxx) || std::isinf(a.sum) || std::isinf(b.sum))
-			{
-				res.sxx = static_cast<double>(NAN);
-			}
-			else
-			{
-				const double delta = (b.sum / nb) - (a.sum / na);
-				const double sxx = a.sxx + b.sxx + (delta * delta) * ((na * nb) / nt);
-				if (YAAP_UNLIKELY(std::isinf(next) || std::isinf(sxx)))
-				{
-					if (!std::isinf(a.sum) && !std::isinf(b.sum))
-						res.overflow = true;
-					res.sxx = static_cast<double>(NAN);
-				}
-				else
-				{
-					res.sxx = sxx;
-				}
-			}
-		}
-		return res;
-	}
-
-	template <typename FilterFn>
-	void Build(const TupleDataLayout *layout,
-	           const WindowFuncDesc &wf,
-	           bool f32_sum,
-	           bool avg,
-	           const PgVector<WindowRowPtr> &rows,
-	           size_t start,
-	           size_t end,
-	           FilterFn &&row_passes_filter)
-	{
-		run_start = start;
-		n = end - start;
-		is_f32_sum = f32_sum;
-		is_avg = avg;
-		tree.assign(2 * n, WindowFloatNode{});
-		for (size_t i = 0; i < n; ++i)
-		{
-			const WindowRowPtr &r = rows[start + i];
-			if (!row_passes_filter(r.row))
-				continue;
-			bool is_null = false;
-			const double v = ReadRowAsDouble(layout, wf.arg_col_idx, r, is_null);
-			if (is_null)
-				continue;
-			WindowFloatNode &leaf = tree[n + i];
-			leaf.cnt = 1;
-			if (is_f32_sum)
-			{
-				leaf.sum_f32 = static_cast<float>(v);
-			}
-			else
-			{
-				leaf.sum = v;
-				if (is_avg)
-					leaf.sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
-			}
-		}
-		for (size_t i = n; --i > 0;)
-			tree[i] = Combine(tree[i << 1], tree[(i << 1) | 1]);
-	}
-
-	WindowFloatNode QuerySlice(size_t lo, size_t hi) const noexcept
-	{
-		WindowFloatNode res_l{};
-		WindowFloatNode res_r{};
-		if (lo >= hi)
-			return res_l;
-		size_t a = (lo - run_start) + n;
-		size_t b = (hi - run_start) + n;
-		while (a < b)
-		{
-			if (a & 1)
-				res_l = Combine(res_l, tree[a++]);
-			if (b & 1)
-				res_r = Combine(tree[--b], res_r);
-			a >>= 1;
-			b >>= 1;
-		}
-		return Combine(res_l, res_r);
 	}
 };
 
@@ -1542,7 +1414,6 @@ struct WindowAccelScratch {
 	WindowPrefixCount       prefix_cnt;
 	WindowPrefixIntSum      prefix_int;
 	WindowDecimalSumSegTree dec_seg;
-	WindowFloatSegTree      flt_seg;
 	WindowMinMaxSegTree     minmax_seg;
 	WindowMonotonicDeque    minmax_deque;
 
@@ -1551,7 +1422,6 @@ struct WindowAccelScratch {
 		prefix_cnt.Reset();
 		prefix_int.Reset();
 		dec_seg.Reset();
-		flt_seg.Reset();
 		minmax_seg.Reset();
 		minmax_deque.Reset();
 	}
@@ -1775,13 +1645,25 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		const NumericWideInt vb = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[b], nb);
 		return (va < vb) ? -1 : (va > vb ? 1 : 0);
 	};
-	auto is_strictly_better = [&](size_t cand, size_t cur) -> bool {
-		const int cmp = compare_minmax_rows(cand, cur);
-		return (wf.kind == WindowFuncKind::MIN) ? (cmp < 0) : (cmp > 0);
+	/* PostgreSQL MIN/MAX transition tie-breaking when cmp == 0:
+	 *  - bpchar_smaller / bpchar_larger: (cmp <= 0) ? arg1 : arg2 -> retains first/oldest row.
+	 *  - float4/8, text, interval, timetz smaller/larger: (cmp < 0) ? arg1 : arg2 -> overwrites with newer row. */
+	const bool minmax_ties_prefer_newer =
+		(wf.arg_col_idx < layout->column_count) &&
+		((layout->columns[wf.arg_col_idx].flags & kTdcColFlagTrimsTrailingSpaces) == 0);
+	auto minmax_should_replace = [&](int cmp) noexcept -> bool {
+		if (wf.kind == WindowFuncKind::MIN)
+			return minmax_ties_prefer_newer ? (cmp <= 0) : (cmp < 0);
+		return minmax_ties_prefer_newer ? (cmp >= 0) : (cmp > 0);
 	};
-	auto is_better_or_equal = [&](size_t cand, size_t cur) -> bool {
+	auto deque_pop_back = [&](size_t cand, size_t cur) -> bool {
+		return minmax_should_replace(compare_minmax_rows(cand, cur));
+	};
+	auto segtree_prefers_idx = [&](size_t cand, size_t cur) -> bool {
 		const int cmp = compare_minmax_rows(cand, cur);
-		return (wf.kind == WindowFuncKind::MIN) ? (cmp <= 0) : (cmp >= 0);
+		if (cmp != 0)
+			return (wf.kind == WindowFuncKind::MIN) ? (cmp < 0) : (cmp > 0);
+		return minmax_ties_prefer_newer ? (cand > cur) : (cand < cur);
 	};
 
 	/* Lazily built after Fast Path 1 & 2 return; reuse caller-owned PgVector buffers across runs. */
@@ -1789,7 +1671,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	auto &prefix_cnt_accel   = accel.prefix_cnt;
 	auto &prefix_int_accel   = accel.prefix_int;
 	auto &dec_seg_accel      = accel.dec_seg;
-	auto &flt_seg_accel      = accel.flt_seg;
 	auto &minmax_seg_accel   = accel.minmax_seg;
 	auto &minmax_deque_accel = accel.minmax_deque;
 
@@ -1892,7 +1773,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			if (minmax_deque_accel.enabled)
 			{
 				const size_t best_idx = minmax_deque_accel.Query(
-					f_lo, f_hi, layout, wf, rows, row_passes_filter, is_better_or_equal);
+					f_lo, f_hi, layout, wf, rows, row_passes_filter, deque_pop_back);
 				if (best_idx == WindowMonotonicDeque::kEmpty)
 					out.nulls[dst_idx] = 1;
 				else
@@ -1905,9 +1786,9 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				size_t best_idx = WindowMinMaxSegTree::kEmpty;
 				for (uint8_t s = 0; s < ns; ++s)
 				{
-					const size_t cand = minmax_seg_accel.QuerySlice(slices[s].lo, slices[s].hi, is_strictly_better);
+					const size_t cand = minmax_seg_accel.QuerySlice(slices[s].lo, slices[s].hi, segtree_prefers_idx);
 					if (cand != WindowMinMaxSegTree::kEmpty &&
-					    (best_idx == WindowMinMaxSegTree::kEmpty || is_strictly_better(cand, best_idx)))
+					    (best_idx == WindowMinMaxSegTree::kEmpty || segtree_prefers_idx(cand, best_idx)))
 						best_idx = cand;
 				}
 				if (best_idx == WindowMinMaxSegTree::kEmpty)
@@ -1939,8 +1820,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					{
 						const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_idx], true, false,
 							wf.arg_collation_oid);
-						if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
-							(wf.kind == WindowFuncKind::MAX && cmp > 0))
+						if (minmax_should_replace(cmp))
 							best_idx = k;
 					}
 				}
@@ -1965,33 +1845,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			const bool is_f32_sum =
 				(wf.kind == WindowFuncKind::SUM &&
 				 out_bank == yaap::core::PhysicalType::FLOAT32);
-			if (flt_seg_accel.Ready())
-			{
-				size_t total_rows = 0;
-				for (uint8_t s = 0; s < ns; ++s)
-					total_rows += (slices[s].hi - slices[s].lo);
-				if (total_rows >= 64)
-				{
-					WindowFloatNode acc{};
-					for (uint8_t s = 0; s < ns; ++s)
-						acc = flt_seg_accel.Combine(acc, flt_seg_accel.QuerySlice(slices[s].lo, slices[s].hi));
-					if (YAAP_UNLIKELY(acc.overflow))
-						throw_float_ovf();
-					if (acc.cnt == 0)
-						out.nulls[dst_idx] = 1;
-					else
-					{
-						if (is_f32_sum)
-							out.double_vals[dst_idx] = static_cast<double>(acc.sum_f32);
-						else if (wf.kind == WindowFuncKind::AVG)
-							out.double_vals[dst_idx] = acc.sum / static_cast<double>(acc.cnt);
-						else
-							out.double_vals[dst_idx] = acc.sum;
-						out.nulls[dst_idx] = 0;
-					}
-					return;
-				}
-			}
 			float acc_f32 = 0.0f;
 			double acc = 0.0;
 			double avg_n = 0.0;
@@ -2064,14 +1917,9 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					{
 						acc = v;
 					}
-					else if (wf.kind == WindowFuncKind::MIN)
+					else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
 					{
-						if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
-							acc = v;
-					}
-					else if (wf.kind == WindowFuncKind::MAX)
-					{
-						if (::yaap::core::kernels::CompareDoublePg(v, acc) > 0)
+						if (minmax_should_replace(::yaap::core::kernels::CompareDoublePg(v, acc)))
 							acc = v;
 					}
 					++cnt;
@@ -2263,8 +2111,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				{
 					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_str_idx], true, false,
 						wf.arg_collation_oid);
-					if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
-						(wf.kind == WindowFuncKind::MAX && cmp > 0))
+					if (minmax_should_replace(cmp))
 						best_str_idx = k;
 				}
 				++cnt;
@@ -2332,14 +2179,9 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				{
 					acc_d = v;
 				}
-				else if (wf.kind == WindowFuncKind::MIN)
+				else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
 				{
-					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) < 0)
-						acc_d = v;
-				}
-				else if (wf.kind == WindowFuncKind::MAX)
-				{
-					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) > 0)
+					if (minmax_should_replace(::yaap::core::kernels::CompareDoublePg(v, acc_d)))
 						acc_d = v;
 				}
 				++cnt;
@@ -2461,18 +2303,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				if (run_len >= 32)
 					dec_seg_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter);
 			}
-			else if (is_double_out)
-			{
-				if (run_len >= 64)
-				{
-					const bool is_f32_sum =
-						(wf.kind == WindowFuncKind::SUM &&
-						 out_bank == yaap::core::PhysicalType::FLOAT32);
-					flt_seg_accel.Build(layout, wf, is_f32_sum, wf.kind == WindowFuncKind::AVG,
-					                    rows, run_start, run_end, row_passes_filter);
-				}
-			}
-			else if (!is_string_out)
+			else if (!is_double_out && !is_string_out)
 			{
 				if (run_len >= 16)
 					prefix_int_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter);
@@ -2487,7 +2318,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else if (run_len >= 32)
 			{
-				minmax_seg_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter, is_strictly_better);
+				minmax_seg_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter, segtree_prefers_idx);
 			}
 		}
 	}
@@ -4004,6 +3835,8 @@ struct StreamingWinFuncState {
 	int64_t                    cnt = 0;
 	NumericWideInt             acc_i = 0;
 	double                     acc_d = 0.0;
+	double                     avg_sxx = 0.0;
+	float                      acc_f32 = 0.0f;
 	DecimalFrameSum            decimal_sum{};
 	bool                       has_str = false;
 	PgVector<char>             best_str;
@@ -4526,12 +4359,18 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 					const bool is_double_out =
 						(out_bank == yaap::core::PhysicalType::FLOAT32 ||
 						 out_bank == yaap::core::PhysicalType::FLOAT64);
+					const bool is_f32_sum =
+						(wf.kind == WindowFuncKind::SUM &&
+						 out_bank == yaap::core::PhysicalType::FLOAT32);
 					const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
 					const bool is_numeric_out =
 						(out_bank == yaap::core::PhysicalType::INT128 ||
 						 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
 					const bool is_decimal_sum =
 						is_numeric_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
+					const bool ties_prefer_newer =
+						(wf.arg_col_idx < layout_->column_count) &&
+						((layout_->columns[wf.arg_col_idx].flags & kTdcColFlagTrimsTrailingSpaces) == 0);
 
 					if (passes_filter)
 					{
@@ -4562,8 +4401,10 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 										fs.best_str.data(),
 										static_cast<uint32_t>(fs.best_str.size()),
 										cflags, wf.arg_collation_oid);
-									if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
-									    (wf.kind == WindowFuncKind::MAX && cmp > 0))
+									const bool replace = (wf.kind == WindowFuncKind::MIN)
+										? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
+										: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
+									if (replace)
 										fs.best_str.assign(p, p + len);
 								}
 								++fs.cnt;
@@ -4575,18 +4416,73 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 							const double v = ReadChunkAsDouble(layout_, wf.arg_col_idx, chunk, r, is_null);
 							if (!is_null)
 							{
-								if (fs.cnt == 0)
-									fs.acc_d = v;
-								else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
-									fs.acc_d += v;
-								else if (wf.kind == WindowFuncKind::MIN)
+								auto throw_float_ovf = []() {
+									YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+									                "value out of range: overflow");
+								};
+								if (is_f32_sum)
 								{
-									if (::yaap::core::kernels::CompareDoublePg(v, fs.acc_d) < 0)
-										fs.acc_d = v;
+									const float fv = static_cast<float>(v);
+									if (fs.cnt == 0)
+									{
+										fs.acc_f32 = fv;
+									}
+									else
+									{
+										const float next = fs.acc_f32 + fv;
+										if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_f32) && !std::isinf(fv)))
+											throw_float_ovf();
+										fs.acc_f32 = next;
+									}
 								}
-								else if (wf.kind == WindowFuncKind::MAX)
+								else if (wf.kind == WindowFuncKind::SUM)
 								{
-									if (::yaap::core::kernels::CompareDoublePg(v, fs.acc_d) > 0)
+									if (fs.cnt == 0)
+									{
+										fs.acc_d = v;
+									}
+									else
+									{
+										const double next = fs.acc_d + v;
+										if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_d) && !std::isinf(v)))
+											throw_float_ovf();
+										fs.acc_d = next;
+									}
+								}
+								else if (wf.kind == WindowFuncKind::AVG)
+								{
+									if (fs.cnt == 0)
+									{
+										fs.acc_d = v;
+										fs.avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
+									}
+									else
+									{
+										const double prev_n = static_cast<double>(fs.cnt);
+										const double avg_n = prev_n + 1.0;
+										const double prev_sx = fs.acc_d;
+										fs.acc_d = prev_sx + v;
+										const double tmp = v * avg_n - fs.acc_d;
+										fs.avg_sxx += (tmp * tmp) / (avg_n * prev_n);
+										if (YAAP_UNLIKELY(std::isinf(fs.acc_d) || std::isinf(fs.avg_sxx)))
+										{
+											if (!std::isinf(prev_sx) && !std::isinf(v))
+												throw_float_ovf();
+											fs.avg_sxx = static_cast<double>(NAN);
+										}
+									}
+								}
+								else if (fs.cnt == 0)
+								{
+									fs.acc_d = v;
+								}
+								else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
+								{
+									const int cmp = ::yaap::core::kernels::CompareDoublePg(v, fs.acc_d);
+									const bool replace = (wf.kind == WindowFuncKind::MIN)
+										? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
+										: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
+									if (replace)
 										fs.acc_d = v;
 								}
 								++fs.cnt;
@@ -4635,9 +4531,11 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 					}
 					else if (is_double_out)
 					{
-						const double res = (wf.kind == WindowFuncKind::AVG)
-							? (fs.acc_d / static_cast<double>(fs.cnt))
-							: fs.acc_d;
+						const double res = is_f32_sum
+							? static_cast<double>(fs.acc_f32)
+							: ((wf.kind == WindowFuncKind::AVG)
+								? (fs.acc_d / static_cast<double>(fs.cnt))
+								: fs.acc_d);
 						WriteStreamingWindowOutput(chunk, wf, r, false, 0, 0, res, nullptr, 0);
 					}
 					else if (is_decimal_sum)
