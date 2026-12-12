@@ -519,12 +519,12 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		join_mode == HashJoinMatchMode::BUILD_SEMI ||
 		join_mode == HashJoinMatchMode::BUILD_ANTI;
 
-	/* Try lowering multi-predicate / rich-type residual filters into JIT residual predicates */
+	/* Try lowering residual filters (including 1-predicate simple filters) into JIT residual predicates */
 	std::vector<YaapJoinResidualFilterABI> jit_residual_filters;
 	std::vector<uint16_t> jit_filter_probe_slots;
 	bool jit_filter_uses_dec = false;
 	bool can_jit_residual_filter = false;
-	if (has_filters && !allow_simple_filter && batch_mode_ok &&
+	if (has_filters && batch_mode_ok &&
 		residual_filter_prog != nullptr && filter_inputs != nullptr &&
 		n_filter_inputs > 0 && build_row_layout != nullptr)
 	{
@@ -658,7 +658,8 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	if (has_filters && !allow_simple_filter && !can_jit_residual_filter)
 		return;
 
-	if (!can_jit_residual_filter && probe_layout->column_count == 1)
+	const bool cpp_filter_ok = (!has_filters || allow_simple_filter);
+	if (cpp_filter_ok && probe_layout->column_count == 1)
 	{
 		const TdcColumnDesc &probe_col = probe_layout->columns[0];
 		const TdcColumnDesc &build_col = build_key_layout->columns[0];
@@ -666,18 +667,18 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			return;
 		if (probe_col.src_col_idx >= kDataChunkMaxSlots)
 			return;
-		if (probe_col.kind != TdcColumnKind::INT32 && probe_col.kind != TdcColumnKind::INT64)
-			return;
-
-		state.fast_key_kind = (probe_col.kind == TdcColumnKind::INT32) ? 1 : 2;
-		state.probe_key_is_int32 = (probe_col.kind == TdcColumnKind::INT32);
-		state.probe_chunk_slot = probe_col.src_col_idx;
-		state.build_key_offset = build_col.offset;
-		state.build_key_layout = build_key_layout;
-		state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
-		state.fast_batch_enabled = batch_mode_ok;
+		if (probe_col.kind == TdcColumnKind::INT32 || probe_col.kind == TdcColumnKind::INT64)
+		{
+			state.fast_key_kind = (probe_col.kind == TdcColumnKind::INT32) ? 1 : 2;
+			state.probe_key_is_int32 = (probe_col.kind == TdcColumnKind::INT32);
+			state.probe_chunk_slot = probe_col.src_col_idx;
+			state.build_key_offset = build_col.offset;
+			state.build_key_layout = build_key_layout;
+			state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
+			state.fast_batch_enabled = batch_mode_ok;
+		}
 	}
-	else if (!can_jit_residual_filter && probe_layout->column_count == 2 && batch_mode_ok)
+	else if (cpp_filter_ok && probe_layout->column_count == 2 && batch_mode_ok)
 	{
 		const TdcColumnDesc &p0 = probe_layout->columns[0];
 		const TdcColumnDesc &p1 = probe_layout->columns[1];
@@ -697,7 +698,11 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			state.fast_batch_enabled = true;
 		}
 	}
-	if (!state.fast_batch_enabled && batch_mode_ok &&
+
+	/* Always populate PIC JIT descriptors for all eligible 1..16-col fixed-width
+	 * joins so non-perfect-hash tables upgrade seamlessly to 4x-ILP 3-stage PIC JIT
+	 * after warmup (while preserving C++ fast_key_kind 1/2/3 for warmup & perfect_hash). */
+	if (batch_mode_ok && (!has_filters || can_jit_residual_filter) &&
 	    probe_layout->column_count >= 1u &&
 	    probe_layout->column_count <= 16)
 	{
@@ -750,7 +755,8 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		}
 		if (all_supported && !keys.empty())
 		{
-			state.fast_key_kind = 4;
+			if (state.fast_key_kind == 0)
+				state.fast_key_kind = 4;
 			state.build_key_layout = build_key_layout;
 			state.jit_filter_uses_decimal = can_jit_residual_filter && jit_filter_uses_dec;
 			state.jit_keys = std::move(keys);
@@ -1468,10 +1474,17 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
                           bool perfect_hash,
                           int64_t perfect_min_key,
                           uint32_t perfect_range,
-                          bool perfect_has_duplicates)
+                          bool perfect_has_duplicates,
+                          HashJoinRawMatchSink *raw_sink)
 {
 	if (!state.fast_batch_enabled)
 		return false;
+
+	const HashJoinMatchMode join_mode = state.join_mode;
+	const bool build_semi_or_anti =
+		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
+	const bool track_build_matches =
+		(join_mode == HashJoinMatchMode::RIGHT || build_semi_or_anti);
 
 	const bool build_has_validity_early =
 		(state.build_key_layout != nullptr && state.build_key_layout->validity_width > 0);
@@ -1479,55 +1492,89 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		(!state.jit_filters.empty() && state.build_row_layout != nullptr &&
 		 state.build_row_layout->validity_width > 0);
 	YaapColumnSliceABI jit_probe_slices[16];
-	if (state.fast_key_kind == 4)
+	bool jit_slices_ready = false;
+	const bool want_jit_probe =
+		(!perfect_hash || (state.fast_key_kind != 1 && state.fast_key_kind != 2)) &&
+		!state.jit_keys.empty();
+	if (want_jit_probe)
 	{
-		if (!pg_yaap_jit_is_enabled() || state.jit_compile_failed || state.jit_probe_slots.size() > 16)
-			return false;
-		if (state.jit_filter_uses_decimal && yaap::core::decimal_special::Seen())
-			return false;
-		++state.jit_observed_chunks;
-		if (state.jit_hash_batch_fn == nullptr || state.jit_match_key_fn == nullptr)
+		const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+		if (state.jit_epoch != cur_epoch)
 		{
-			const bool should_compile = pg_yaap_jit_should_compile_adaptive(state.jit_observed_chunks);
-			YaapJoinProbeJitRequest jreq{};
-			jreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
-			jreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
-			jreq.build_key_has_validity = build_has_validity_early ? 1u : 0u;
-			jreq.build_row_has_validity = build_row_has_validity_early ? 1u : 0u;
-			jreq.build_key_validity_offset = build_has_validity_early
-				? TupleDataLayoutValidityOffset(state.build_key_layout) : 0u;
-			jreq.build_row_validity_offset = build_row_has_validity_early
-				? TupleDataLayoutValidityOffset(state.build_row_layout) : 0u;
-			jreq.num_keys = static_cast<uint16_t>(state.jit_keys.size());
-			jreq.num_filters = static_cast<uint16_t>(state.jit_filters.size());
-			jreq.num_probe_cols = static_cast<uint16_t>(state.jit_probe_slots.size());
-			jreq.keys = state.jit_keys.data();
-			jreq.filters = state.jit_filters.empty() ? nullptr : state.jit_filters.data();
-			if (!pg_yaap_get_or_compile_join_probe_kernel(
-					&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn,
-					nullptr, &state.jit_probe_batch_fn))
+			state.jit_epoch = cur_epoch;
+			state.jit_hash_batch_fn = nullptr;
+			state.jit_match_key_fn = nullptr;
+			state.jit_probe_batch_fn = nullptr;
+			state.jit_compile_failed = false;
+		}
+		bool can_try_jit = pg_yaap_jit_is_enabled() &&
+			!state.jit_compile_failed &&
+			state.jit_probe_slots.size() <= 16 &&
+			!(state.jit_filter_uses_decimal && yaap::core::decimal_special::Seen());
+		if (can_try_jit)
+		{
+			++state.jit_observed_chunks;
+			if (state.jit_hash_batch_fn == nullptr || state.jit_match_key_fn == nullptr)
 			{
-				if (should_compile)
-					state.jit_compile_failed = true;
-				return false;
+				uint8_t pmode = YAAP_JOIN_PROBE_MODE_INNER;
+				if (join_mode == HashJoinMatchMode::SEMI)
+					pmode = YAAP_JOIN_PROBE_MODE_SEMI;
+				else if (join_mode == HashJoinMatchMode::LEFT)
+					pmode = YAAP_JOIN_PROBE_MODE_LEFT;
+				else if (build_semi_or_anti)
+					pmode = YAAP_JOIN_PROBE_MODE_BUILD_SEMI;
+
+				const bool should_compile = pg_yaap_jit_should_compile_adaptive(state.jit_observed_chunks);
+				YaapJoinProbeJitRequest jreq{};
+				jreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+				jreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+				jreq.build_key_has_validity = build_has_validity_early ? 1u : 0u;
+				jreq.build_row_has_validity = build_row_has_validity_early ? 1u : 0u;
+				jreq.probe_mode = pmode;
+				jreq.build_key_validity_offset = build_has_validity_early
+					? TupleDataLayoutValidityOffset(state.build_key_layout) : 0u;
+				jreq.build_row_validity_offset = build_row_has_validity_early
+					? TupleDataLayoutValidityOffset(state.build_row_layout) : 0u;
+				jreq.num_keys = static_cast<uint16_t>(state.jit_keys.size());
+				jreq.num_filters = static_cast<uint16_t>(state.jit_filters.size());
+				jreq.num_probe_cols = static_cast<uint16_t>(state.jit_probe_slots.size());
+				jreq.keys = state.jit_keys.data();
+				jreq.filters = state.jit_filters.empty() ? nullptr : state.jit_filters.data();
+				if (!pg_yaap_get_or_compile_join_probe_kernel(
+						&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn,
+						nullptr, &state.jit_probe_batch_fn))
+				{
+					if (should_compile)
+						state.jit_compile_failed = true;
+					can_try_jit = false;
+				}
+			}
+			if (can_try_jit && state.jit_hash_batch_fn != nullptr && state.jit_match_key_fn != nullptr)
+			{
+				bool dec_special_col = false;
+				for (size_t s = 0; s < state.jit_probe_slots.size(); ++s)
+				{
+					jit_probe_slices[s] = yaap::core::jit::BindReadColumnSlice(in, state.jit_probe_slots[s]);
+					if (state.jit_filter_uses_decimal &&
+						(jit_probe_slices[s].flags & YAAP_COL_SLICE_FLAG_DEC_MAY_SPECIAL) != 0)
+					{
+						dec_special_col = true;
+						break;
+					}
+				}
+				jit_slices_ready = !dec_special_col;
 			}
 		}
-		for (size_t s = 0; s < state.jit_probe_slots.size(); ++s)
-		{
-			jit_probe_slices[s] = yaap::core::jit::BindReadColumnSlice(in, state.jit_probe_slots[s]);
-			if (state.jit_filter_uses_decimal &&
-				(jit_probe_slices[s].flags & YAAP_COL_SLICE_FLAG_DEC_MAY_SPECIAL) != 0)
-				return false;
-		}
+		if (!jit_slices_ready && state.fast_key_kind == 4)
+			return false;
+	}
+	else if (state.fast_key_kind == 4)
+	{
+		return false;
 	}
 
 	const bool use_simple_filter = (simple_filter != nullptr && simple_filter->active);
-	const bool need_row_ptr = state.needs_build_row || use_simple_filter;
-	const HashJoinMatchMode join_mode = state.join_mode;
-	const bool build_semi_or_anti =
-		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
-	const bool track_build_matches =
-		(join_mode == HashJoinMatchMode::RIGHT || build_semi_or_anti);
+	const bool need_row_ptr = state.needs_build_row || use_simple_filter || (raw_sink != nullptr);
 
 	if (build_semi_or_anti && batch_row_count > 0 && matched_build_rows_counter != nullptr &&
 	    pg_atomic_read_u32(matched_build_rows_counter) >= batch_row_count)
@@ -1558,6 +1605,13 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		return true;
 	}
 
+	const uint16_t out_cap = (raw_sink != nullptr)
+		? raw_sink->capacity
+		: static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE);
+	auto cur_out_count = [&]() noexcept -> uint16_t {
+		return (raw_sink != nullptr) ? raw_sink->count : out.count;
+	};
+
 	uint16_t staged_probe[PIPELINE_DEFAULT_CHUNK_SIZE];
 	const uint8_t *staged_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 	const TupleDataCollection *staged_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -1565,7 +1619,10 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 
 	auto abort_probe = [&]() -> bool {
 		staged = 0;
-		out.count = 0;
+		if (raw_sink != nullptr)
+			raw_sink->count = 0;
+		else
+			out.count = 0;
 		cursor.active_probe = false;
 		cursor.current_input_drained = false;
 		cursor.have_build_cursor = false;
@@ -1578,6 +1635,18 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	auto flush_staged = [&]() {
 		if (staged == 0)
 			return;
+		if (raw_sink != nullptr)
+		{
+			const uint16_t base = raw_sink->count;
+			std::memcpy(raw_sink->probe_phys + base, staged_probe, staged * sizeof(uint16_t));
+			if (raw_sink->right_rows != nullptr)
+				std::memcpy(raw_sink->right_rows + base, staged_rows, staged * sizeof(const uint8_t *));
+			if (raw_sink->right_tdcs != nullptr)
+				std::memcpy(raw_sink->right_tdcs + base, staged_tdcs, staged * sizeof(const TupleDataCollection *));
+			raw_sink->count = static_cast<uint16_t>(base + staged);
+			staged = 0;
+			return;
+		}
 		CopyRowsByResolvedMappingBatch(in,
 			staged_probe,
 			staged_tdcs,
@@ -1677,7 +1746,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					staged_rows[staged] = rptr;
 					staged_tdcs[staged] = rtdc;
 					++staged;
-					if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+					if (cur_out_count() + staged >= out_cap)
 					{
 						flush_staged();
 						if (next_cur == UINT32_MAX)
@@ -1711,7 +1780,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			cursor.probe_matched = false;
 			cursor.build_row_idx = UINT32_MAX;
 			++cursor.probe_row_idx;
-			if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+			if (cur_out_count() + staged >= out_cap)
 			{
 				flush_staged();
 				return true;
@@ -1808,7 +1877,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 							staged_rows[staged] = nullptr;
 							staged_tdcs[staged] = nullptr;
 							++staged;
-							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							if (cur_out_count() + staged >= out_cap)
 							{
 								flush_staged();
 								cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -1837,7 +1906,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 							staged_rows[staged] = nullptr;
 							staged_tdcs[staged] = nullptr;
 							++staged;
-							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							if (cur_out_count() + staged >= out_cap)
 							{
 								flush_staged();
 								cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -1857,7 +1926,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 						staged_rows[staged] = rptr;
 						staged_tdcs[staged] = rtdc;
 						++staged;
-						if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						if (cur_out_count() + staged >= out_cap)
 						{
 							flush_staged();
 							cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -1912,7 +1981,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 							staged_rows[staged] = rptr;
 							staged_tdcs[staged] = rtdc;
 							++staged;
-							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							if (cur_out_count() + staged >= out_cap)
 							{
 								flush_staged();
 								if (next_cur == UINT32_MAX)
@@ -1942,7 +2011,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 						staged_rows[staged] = nullptr;
 						staged_tdcs[staged] = nullptr;
 						++staged;
-						if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						if (cur_out_count() + staged >= out_cap)
 						{
 							flush_staged();
 							cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -1960,7 +2029,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		if (cursor.probe_row_idx >= in_logical)
 		{
 			cursor.active_probe = false;
-			cursor.current_input_drained = out.count > 0;
+			cursor.current_input_drained = (cur_out_count() > 0);
 			cursor.build_row_idx = UINT32_MAX;
 			cursor.have_build_cursor = false;
 			cursor.probe_salt = 0;
@@ -2078,7 +2147,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 						staged_rows[staged] = rptr;
 						staged_tdcs[staged] = rtdc;
 						++staged;
-						if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						if (cur_out_count() + staged >= out_cap)
 						{
 							flush_staged();
 							if (next_cur == UINT32_MAX)
@@ -2114,7 +2183,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		cursor.probe_matched = false;
 		cursor.build_row_idx = UINT32_MAX;
 		++cursor.probe_row_idx;
-		if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+		if (cur_out_count() + staged >= out_cap)
 		{
 			flush_staged();
 			return true;
@@ -2132,17 +2201,16 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 
 	uint32_t chain_checks = 0;
 	const bool can_use_fused_jit_probe =
-		(state.fast_key_kind == 4 &&
-		 state.jit_probe_batch_fn != nullptr &&
-		 join_mode == HashJoinMatchMode::INNER &&
-		 !build_semi_or_anti &&
-		 !track_build_matches &&
-		 !use_simple_filter);
+		jit_slices_ready &&
+		state.jit_probe_batch_fn != nullptr &&
+		(!use_simple_filter || !state.jit_filters.empty());
 	YaapJoinHashTableABI fused_ht{};
 	if (can_use_fused_jit_probe)
 	{
 		static_assert(sizeof(pg_atomic_uint32) == sizeof(uint32_t), "pg_atomic_uint32 layout");
 		static_assert(sizeof(HashJoinBatchRowRef) == sizeof(uint64_t), "HashJoinBatchRowRef layout");
+		static_assert(offsetof(YaapJoinHashTableABI, row_refs_u64) == 80, "row_refs_u64 offset");
+		static_assert(offsetof(YaapJoinHashTableABI, skip_matched_bitmap) == 88, "skip_matched_bitmap offset");
 		fused_ht.bucket_offsets = bucket_offsets;
 		fused_ht.bucket_masks = bucket_masks;
 		fused_ht.batch_heads = reinterpret_cast<const uint32_t *>(batch_heads);
@@ -2155,6 +2223,9 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		fused_ht.partition_mask32 = build_partition_mask;
 		fused_ht.batch_row_count = batch_row_count;
 		fused_ht.segment_count = segment_count;
+		fused_ht.row_refs_u64 = reinterpret_cast<const uint64_t *>(keys_same_as_rows ? key_refs : row_refs);
+		fused_ht.skip_matched_bitmap = build_semi_or_anti
+			? reinterpret_cast<const uint32_t *>(matched_bitmap) : nullptr;
 	}
 	bool fused_jit_active = can_use_fused_jit_probe;
 
@@ -2169,7 +2240,9 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		{
 			for (uint16_t i = 0; i < n; ++i)
 				phys_arr[i] = no_sel ? static_cast<uint16_t>(base_idx + i) : in.sel_rows()[base_idx + i];
-			const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - (out.count + staged));
+			const uint16_t room = build_semi_or_anti
+				? static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE)
+				: static_cast<uint16_t>(out_cap - (cur_out_count() + staged));
 			uint16_t match_probe[PIPELINE_DEFAULT_CHUNK_SIZE];
 			uint32_t match_build[PIPELINE_DEFAULT_CHUNK_SIZE];
 			uint16_t rows_consumed = 0;
@@ -2180,9 +2253,76 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				match_probe, match_build, &rows_consumed, &resume_build_idx, &resume_salt);
 			if (nmatch >= 0)
 			{
+				if (build_semi_or_anti)
+				{
+					for (int32_t m = 0; m < nmatch; ++m)
+					{
+						++matched_rows;
+						mark_build_matched(match_build[m]);
+					}
+					cursor.probe_row_idx = static_cast<uint16_t>(base_idx + rows_consumed);
+					if (unlikely(resume_build_idx != UINT32_MAX && cursor.probe_row_idx < in_logical))
+					{
+						const uint16_t r_phys = in.physical_row(cursor.probe_row_idx);
+						uint32_t cur = resume_build_idx;
+						while (cur != UINT32_MAX)
+						{
+							if (PipelineCancelRequestedEvery(ctx, ++chain_checks, 1023u))
+								return abort_probe();
+							if (is_build_matched(cur))
+							{
+								cur = links[cur];
+								continue;
+							}
+							const uint32_t next_cur = links[cur];
+							if (salts[cur] == resume_salt)
+							{
+								TupleDataCollection *ktdc = nullptr;
+								const uint8_t *kptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+									segment_count, batch_row_count, key_refs, cur, &ktdc);
+								const uint8_t *rptr = nullptr;
+								if (!state.jit_filters.empty())
+								{
+									if (keys_same_as_rows) rptr = kptr;
+									else
+									{
+										TupleDataCollection *rt = nullptr;
+										rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+											segment_count, batch_row_count, row_refs, cur, &rt);
+									}
+								}
+								if (state.jit_match_key_fn(jit_probe_slices, r_phys, kptr, rptr) != 0)
+								{
+									++matched_rows;
+									mark_build_matched(cur);
+								}
+							}
+							cur = next_cur;
+						}
+						++cursor.probe_row_idx;
+					}
+					if (batch_row_count > 0 && matched_build_rows_counter != nullptr &&
+						pg_atomic_read_u32(matched_build_rows_counter) >= batch_row_count)
+					{
+						cursor.probe_row_idx = in_logical;
+						break;
+					}
+					continue;
+				}
+
 				for (int32_t m = 0; m < nmatch; ++m)
 				{
 					const uint32_t bidx = match_build[m];
+					if (bidx == UINT32_MAX)
+					{
+						staged_probe[staged] = match_probe[m];
+						staged_rows[staged] = nullptr;
+						staged_tdcs[staged] = nullptr;
+						++staged;
+						continue;
+					}
+					++matched_rows;
+					mark_build_matched(bidx);
 					const TupleDataCollection *rtdc = nullptr;
 					const uint8_t *rptr = nullptr;
 					if (need_row_ptr)
@@ -2198,8 +2338,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					staged_tdcs[staged] = rtdc;
 					++staged;
 				}
-				matched_rows += static_cast<uint32_t>(nmatch);
-				if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+				if (cur_out_count() + staged >= out_cap)
 				{
 					flush_staged();
 					cursor.probe_row_idx = static_cast<uint16_t>(base_idx + rows_consumed);
@@ -2343,7 +2482,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					staged_rows[staged] = nullptr;
 					staged_tdcs[staged] = nullptr;
 					++staged;
-					if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+					if (cur_out_count() + staged >= out_cap)
 					{
 						flush_staged();
 						cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -2427,7 +2566,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 							staged_rows[staged] = rptr;
 							staged_tdcs[staged] = rtdc;
 							++staged;
-							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							if (cur_out_count() + staged >= out_cap)
 							{
 								flush_staged();
 								if (next_cur == UINT32_MAX)
@@ -2460,7 +2599,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				staged_rows[staged] = nullptr;
 				staged_tdcs[staged] = nullptr;
 				++staged;
-				if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+				if (cur_out_count() + staged >= out_cap)
 				{
 					flush_staged();
 					cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
@@ -2479,7 +2618,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	if (cursor.probe_row_idx >= in_logical)
 	{
 		cursor.active_probe = false;
-		cursor.current_input_drained = out.count > 0;
+		cursor.current_input_drained = (cur_out_count() > 0);
 		cursor.build_row_idx = UINT32_MAX;
 		cursor.have_build_cursor = false;
 		cursor.probe_salt = 0;

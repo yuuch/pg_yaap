@@ -1654,6 +1654,22 @@ int CompareChunkRowToTdcRowExact(const TupleDataLayout *layout,
                                  const uint8_t *stored_row,
                                  const uint16_t *chunk_slots = nullptr);
 
+/* Step 4C: Vectorized PIC JIT Top-N 8-byte prefix screening + encoding.
+ * Returns true if compiled kernel executed and populated out_row_indices / out_w0
+ * with *out_surviving_count surviving physical row indices (w0 <= bound_w0). */
+bool TryJitTopNFilterEncode(const PrefixSortPlan &plan,
+                            const TupleDataLayout *layout,
+                            const PipelineChunk &in,
+                            const uint16_t *chunk_slots,
+                            uint64_t bound_w0,
+                            uint16_t *out_row_indices,
+                            uint64_t *out_w0,
+                            uint32_t *out_surviving_count,
+                            uint64_t &io_epoch,
+                            uint64_t &io_observed_rows,
+                            const void *&io_cached_fn,
+                            bool &io_ineligible);
+
 /* Sort `indices[0..count)` referencing rows in `tdc` using adaptive PrefixSort. */
 void PrefixSortTdcIndices(const TupleDataLayout *layout,
                           const SortKeyDesc *sort_keys,

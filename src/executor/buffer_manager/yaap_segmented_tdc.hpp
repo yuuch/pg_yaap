@@ -92,6 +92,21 @@ bool YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 									YaapSegmentedRowHandle *handle,
 									TupleDataCollection **row_store, uint8_t **row);
 
+/* Reserve up to `want_rows` contiguous zero-heap row slots on the worker-local
+ * WRITABLE_LOCAL active segment without per-row spinlocks. */
+uint32_t YaapSegmentedTdcReserveZeroHeapBatch(dsa_area *dsa,
+											  YaapBufferSharedState *state,
+											  YaapSegmentedTdc *tdc,
+											  uint32_t want_rows,
+											  YaapSegmentedRowHandle *out_first_handle,
+											  TupleDataCollection **out_store,
+											  uint8_t **out_first_row);
+
+void YaapSegmentedTdcRollbackReservedTail(YaapSegmentedTdc *tdc,
+										  TupleDataCollection *store,
+										  uint32_t new_store_row_count,
+										  uint32_t rollback_rows) noexcept;
+
 TupleDataCollection *YaapSegmentedTdcResolveStore(dsa_area *dsa,
 											 const YaapSegmentedRowHandle &handle,
 											 dsa_pointer arena_dp);

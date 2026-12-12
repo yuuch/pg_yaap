@@ -56,6 +56,10 @@ public:
 	PgVector<TopNHeapEntry> heap;
 	uint64_t                live_string_bytes = 0;
 	uint64_t                dead_string_bytes = 0;
+	uint64_t                jit_epoch = 0;
+	uint64_t                jit_observed_rows = 0;
+	const void             *jit_topn_fn = nullptr;
+	bool                    jit_topn_ineligible = false;
 	bool                    heap_built = false;
 };
 

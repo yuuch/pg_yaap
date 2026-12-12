@@ -66,6 +66,21 @@ private:
 	ExecHashJoin *join_;
 };
 
+/* Step 4B: Pairwise Multi-Table Resident Hash Join Probe Chain Fusion.
+ * Probes join0 -> join1 without intermediate full DataChunk materialization,
+ * gathering surviving LEFT + RIGHT_0 + RIGHT_1 columns once into out1. */
+bool TryExecuteFusedJoinProbePair(ExecCtx &ctx,
+                                  ExecHashJoinProbe &probe0,
+                                  OperatorState &op_state0,
+                                  ExecHashJoinProbe &probe1,
+                                  OperatorState &op_state1,
+                                  PipelineChunk &in,
+                                  PipelineChunk &mid_scratch,
+                                  PipelineChunk &out1,
+                                  uint64_t *out_op0_rows,
+                                  bool *out_drained,
+                                  OperatorResultType *out_result);
+
 /* Role 3 (Genuine Child Source Pipeline Operator):
  * Compiler-generated child source pipeline in the same MetaPipeline as the
  * probe pipeline(s). Drives unmatched initial-batch scans and external/deferred

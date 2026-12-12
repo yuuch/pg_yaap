@@ -435,12 +435,19 @@ typedef struct YaapJoinResidualFilterABI {
 	uint32_t build_col_offset; /* Byte offset inside build_payload_row */
 } YaapJoinResidualFilterABI;
 
+typedef enum YaapJoinProbeMode {
+	YAAP_JOIN_PROBE_MODE_INNER      = 0,
+	YAAP_JOIN_PROBE_MODE_SEMI       = 1,
+	YAAP_JOIN_PROBE_MODE_LEFT       = 2,
+	YAAP_JOIN_PROBE_MODE_BUILD_SEMI = 3
+} YaapJoinProbeMode;
+
 typedef struct YaapJoinProbeJitRequest {
 	uint32_t                         abi_version; /* YAAP_JIT_RUNTIME_ABI_VERSION */
 	uint8_t                          opt_tier;    /* YaapJitOptTier */
 	uint8_t                          build_key_has_validity;
 	uint8_t                          build_row_has_validity;
-	uint8_t                          _pad;
+	uint8_t                          probe_mode;  /* YaapJoinProbeMode */
 	uint32_t                         build_key_validity_offset;
 	uint32_t                         build_row_validity_offset;
 	uint16_t                         num_keys;
@@ -490,6 +497,8 @@ typedef struct YaapJoinHashTableABI {
 	uint32_t partition_mask32;             /* off 68 */
 	uint32_t batch_row_count;              /* off 72 */
 	uint32_t segment_count;                /* off 76 */
+	const uint64_t *row_refs_u64;          /* off 80 : [batch_row_count] low32=seg, high32=off */
+	const uint32_t *skip_matched_bitmap;   /* off 88 : optional matched_bitmap for BUILD_SEMI/ANTI */
 } YaapJoinHashTableABI;
 
 enum {
@@ -743,6 +752,88 @@ typedef uint32_t (*YaapCompiledJoinRightGatherFn)(
 	uint16_t out_row_base,
 	uint16_t batch_count,
 	uint16_t *out_ext_str_rows);
+
+/* ============================================================================
+ * Step 4C: Prefix-Sort & Top-N Register-Direct Big-Endian Encoder & Tiebreak ABI
+ * ============================================================================ */
+
+typedef struct YaapPrefixKeyABI {
+	uint8_t  col_kind;      /* YaapTdcColKind 0..8 */
+	uint8_t  col_flags;     /* Bitmask of YaapTdcGroupColFlags */
+	uint8_t  asc;           /* 1 = ASC, 0 = DESC */
+	uint8_t  nulls_first;   /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t  has_null;      /* 1 = emit 1-byte null tag at prefix_offset */
+	uint8_t  prefix_offset; /* Byte offset within [0, 24) */
+	uint8_t  value_bytes;   /* Value byte count within [0, 24] */
+	uint8_t  _pad;
+	uint16_t in_col_idx;    /* Index into in_cols[] (TopNFilterEncode) */
+	uint16_t null_bit_idx;  /* Column index in TDC row validity bitmap */
+	uint32_t row_offset;    /* Byte offset inside TDC row */
+} YaapPrefixKeyABI;
+
+typedef struct YaapSortCmpKeyABI {
+	uint8_t  col_kind;      /* YaapTdcColKind 0..8 (C-collation for STRING_REF) */
+	uint8_t  col_flags;     /* Bitmask of YaapTdcGroupColFlags */
+	uint8_t  asc;           /* 1 = ASC, 0 = DESC */
+	uint8_t  nulls_first;   /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t  has_null;      /* 1 = check TDC row validity bitmap */
+	uint8_t  _pad;
+	uint16_t null_bit_idx;  /* Column index in TDC row validity bitmap */
+	uint32_t row_offset;    /* Byte offset inside TDC row */
+} YaapSortCmpKeyABI;
+
+typedef struct YaapPrefixSortJitRequest {
+	uint32_t                 abi_version;         /* YAAP_JIT_RUNTIME_ABI_VERSION */
+	uint8_t                  opt_tier;            /* YaapJitOptTier */
+	uint8_t                  n_words;             /* 1, 2, or 3 (PrefixSortEntry<NWords>) */
+	uint8_t                  row_has_validity;    /* layout->validity_width > 0 */
+	uint8_t                  emit_topn_filter;    /* 1 => compile topn_filter_encode_fn */
+	uint8_t                  emit_prefix_encode;  /* 1 => compile prefix_encode_rows_fn */
+	uint8_t                  emit_row_cmp;        /* 1 => compile sort_row_cmp_fn */
+	uint16_t                 num_in_cols;
+	uint32_t                 row_width;
+	uint32_t                 row_validity_offset;
+	uint16_t                 num_prefix_keys;
+	uint16_t                 num_cmp_keys;
+	const YaapPrefixKeyABI  *prefix_keys;
+	const YaapSortCmpKeyABI *cmp_keys;
+} YaapPrefixSortJitRequest;
+
+/*
+ * Vectorized Top-N Chunk Screening + 8-Byte Prefix Encoder:
+ * Encodes 8-byte big-endian `w0` directly from `in_cols` across `[0..logical_count)`,
+ * prunes rows with `w0 > bound_w0`, and writes surviving physical row indices
+ * and `w0` prefixes densely into `out_row_indices` and `out_w0`.
+ */
+typedef uint32_t (*YaapCompiledTopNFilterEncodeFn)(
+	const YaapColumnSliceABI *in_cols,
+	const uint16_t *sel_in,
+	uint16_t logical_count,
+	uint64_t bound_w0,
+	uint16_t *out_row_indices,
+	uint64_t *out_w0);
+
+/*
+ * Batch TDC / Raw-Row Prefix Encoder into PrefixSortEntry<1|2|3>:
+ * Prefetches 16 rows ahead and packs `n_words` big-endian prefix words plus
+ * SortRowRef{0, idx} into `out_entries`. If `indices == NULL`, uses `idx = i`.
+ */
+typedef void (*YaapCompiledPrefixEncodeRowsFn)(
+	const uint8_t *rows_base,
+	const char *heap_base,
+	const uint32_t *indices,
+	uint32_t count,
+	void *out_entries);
+
+/*
+ * Unrolled Exact Tie-Break Comparator for two TDC / Raw rows:
+ * Returns < 0 if lhs < rhs, > 0 if lhs > rhs, 0 if equal.
+ */
+typedef int32_t (*YaapCompiledSortRowCmpFn)(
+	const uint8_t *lhs_row,
+	const char *lhs_heap,
+	const uint8_t *rhs_row,
+	const char *rhs_heap);
 
 #ifdef __cplusplus
 }

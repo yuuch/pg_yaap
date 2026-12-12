@@ -766,6 +766,141 @@ ExecHashJoin::SetProbeBatch(OperatorState &state, dsa_pointer batch_dp)
 	probe.batch_dp = batch_dp;
 }
 
+const HashJoinFastProbeState *
+ExecHashJoin::PrepareBatchFastProbe(ExecCtx &ctx,
+                                    OperatorState &state,
+                                    HashJoinProbeCursorState **out_cursor)
+{
+	auto &op_state = static_cast<HashJoinOperatorState &>(state);
+	if (out_cursor != nullptr)
+		*out_cursor = &op_state.cursor;
+	if (null_keys_match_ ||
+		(join_mode_ != HashJoinMatchMode::INNER && join_mode_ != HashJoinMatchMode::SEMI))
+		return nullptr;
+	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
+	if (payload == nullptr || !payload->finalized ||
+		pg_atomic_read_u32(&payload->release_state) != 0 ||
+		!DsaPointerIsValid(op_state.batch_dp))
+		return nullptr;
+	RefreshCachedBatchView(ctx.dsa, op_state, join_mode_);
+	if (op_state.cached_batch == nullptr)
+		return nullptr;
+	InitializeHashJoinOutputState(ctx, *this, op_state, join_mode_);
+	const bool has_join_filter = !filter_program_.Empty();
+	if (!op_state.fast_probe.fast_batch_enabled ||
+		(has_join_filter && !op_state.simple_spec.valid && op_state.fast_probe.jit_filters.empty()))
+		return nullptr;
+	return &op_state.fast_probe;
+}
+
+bool
+ExecHashJoin::ProbeBatchRaw(ExecCtx &ctx,
+                            PipelineChunk &in,
+                            OperatorState &state,
+                            HashJoinRawMatchSink &raw_sink,
+                            uint32_t &matched_rows)
+{
+	auto &op_state = static_cast<HashJoinOperatorState &>(state);
+	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
+	const HashJoinBatch *batch = op_state.cached_batch;
+	if (payload == nullptr || batch == nullptr || null_keys_match_)
+		return false;
+
+	if (in.has_any_dictionary() || in.has_any_constant())
+	{
+		if (left_key_layout_ != nullptr)
+		{
+			for (uint16_t k = 0; k < left_key_layout_->column_count; ++k)
+			{
+				const uint16_t ks = left_key_layout_->columns[k].src_col_idx;
+				if (ks < kDataChunkMaxSlots)
+				{
+					if (in.has_any_dictionary_on_slot(ks))
+						in.materialize_dictionary_slot(ks, in.count);
+					if (in.is_constant(ks))
+						in.materialize_constant_slot(ks, in.count);
+				}
+			}
+		}
+		if (!filter_program_.Empty() && filter_inputs_ != nullptr)
+		{
+			for (uint16_t fi = 0; fi < n_filter_inputs_; ++fi)
+			{
+				if (filter_inputs_[fi].side != HashJoinOutputSide::LEFT)
+					continue;
+				const uint16_t fs = filter_inputs_[fi].input_chunk_slot;
+				if (fs < kDataChunkMaxSlots)
+				{
+					if (in.has_any_dictionary_on_slot(fs))
+						in.materialize_dictionary_slot(fs, in.count);
+					if (in.is_constant(fs))
+						in.materialize_constant_slot(fs, in.count);
+				}
+			}
+		}
+	}
+
+	HashJoinSimpleBatchFilter simple_batch_filter{};
+	if (op_state.simple_spec.valid)
+	{
+		simple_batch_filter.active = true;
+		simple_batch_filter.is_int64 = op_state.simple_spec.is_int64;
+		simple_batch_filter.build_layout = right_payload_layout_;
+		if (op_state.simple_spec.left.input.side == HashJoinOutputSide::LEFT)
+		{
+			simple_batch_filter.probe_slot = op_state.simple_spec.left.input.input_chunk_slot;
+			simple_batch_filter.build_col_offset = op_state.simple_spec.right.right_col->offset;
+			simple_batch_filter.build_col_idx = op_state.simple_spec.right.right_col_idx;
+			simple_batch_filter.cmp_op = op_state.simple_spec.cmp_op;
+		}
+		else
+		{
+			simple_batch_filter.probe_slot = op_state.simple_spec.right.input.input_chunk_slot;
+			simple_batch_filter.build_col_offset = op_state.simple_spec.left.right_col->offset;
+			simple_batch_filter.build_col_idx = op_state.simple_spec.left.right_col_idx;
+			switch (op_state.simple_spec.cmp_op)
+			{
+				case yaap::core::CmpKind::LT: simple_batch_filter.cmp_op = yaap::core::CmpKind::GT; break;
+				case yaap::core::CmpKind::LE: simple_batch_filter.cmp_op = yaap::core::CmpKind::GE; break;
+				case yaap::core::CmpKind::GT: simple_batch_filter.cmp_op = yaap::core::CmpKind::LT; break;
+				case yaap::core::CmpKind::GE: simple_batch_filter.cmp_op = yaap::core::CmpKind::LE; break;
+				default:                      simple_batch_filter.cmp_op = op_state.simple_spec.cmp_op; break;
+			}
+		}
+	}
+
+	PipelineChunk dummy_out;
+	return TryFastBatchHashJoinProbe(
+		ctx,
+		op_state.fast_probe,
+		batch->row_count,
+		batch->partition_mask,
+		batch->bucket_offsets,
+		batch->bucket_masks,
+		payload->partition_shift,
+		payload->build_partition_count == 1 ? 0u : payload->partition_mask,
+		op_state.cached_batch_heads,
+		op_state.cached_links,
+		op_state.cached_salts,
+		op_state.cached_key_refs,
+		op_state.cached_row_refs,
+		op_state.cached_matched_bitmap,
+		const_cast<pg_atomic_uint32 *>(&batch->matched_build_rows),
+		op_state.cached_segment_tdcs.data(),
+		op_state.cached_segment_caps.data(),
+		static_cast<uint32_t>(op_state.cached_segment_tdcs.size()),
+		in,
+		dummy_out,
+		op_state.cursor,
+		matched_rows,
+		simple_batch_filter.active ? &simple_batch_filter : nullptr,
+		batch->perfect_hash_enabled != 0,
+		batch->perfect_min_key,
+		batch->perfect_range,
+		pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch->perfect_has_duplicates)) != 0,
+		&raw_sink);
+}
+
 void
 ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id)
 {
@@ -880,24 +1015,24 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	for (uint32_t next = partition_id + 1; next < payload->build_partition_count && next < 64; ++next)
 		if ((batch->partition_mask >> next) & 1u) { row_end = batch->partition_offsets[next]; break; }
 	auto ingest_chain = [&](ChainCursor keys, ChainCursor rows, uint32_t chain_rows) {
-		for (uint32_t local_idx = 0; local_idx < chain_rows; ++local_idx, ++row_idx) {
-			if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
-			if (row_idx >= row_end || row_idx >= batch->row_count)
-				elog(ERROR, "pg_yaap: batch hash join global row out of bounds");
-			buffer::YaapSegmentRowRef key_ref, row_ref;
-			if (!next_ref(keys, &key_ref))
-				elog(ERROR, "pg_yaap: batch hash join key chain ended early");
-			const HashJoinBatchRowRef kref = compact(&key_ref, key_cache);
-			if (key_refs != nullptr)
-				key_refs[row_idx] = kref;
-			if (separate_rows) {
-				if (!next_ref(rows, &row_ref))
-					elog(ERROR, "pg_yaap: batch hash join payload chain ended early");
-				row_refs[row_idx] = compact(&row_ref, row_cache);
-			}
-			TupleDataCollection *key_store = key_cache.tdc;
-			const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + kref.row_offset;
-			if (batch->perfect_hash_enabled != 0) {
+		if (batch->perfect_hash_enabled != 0) {
+			for (uint32_t local_idx = 0; local_idx < chain_rows; ++local_idx, ++row_idx) {
+				if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+				if (row_idx >= row_end || row_idx >= batch->row_count)
+					elog(ERROR, "pg_yaap: batch hash join global row out of bounds");
+				buffer::YaapSegmentRowRef key_ref, row_ref;
+				if (!next_ref(keys, &key_ref))
+					elog(ERROR, "pg_yaap: batch hash join key chain ended early");
+				const HashJoinBatchRowRef kref = compact(&key_ref, key_cache);
+				if (key_refs != nullptr)
+					key_refs[row_idx] = kref;
+				if (separate_rows) {
+					if (!next_ref(rows, &row_ref))
+						elog(ERROR, "pg_yaap: batch hash join payload chain ended early");
+					row_refs[row_idx] = compact(&row_ref, row_cache);
+				}
+				TupleDataCollection *key_store = key_cache.tdc;
+				const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + kref.row_offset;
 				if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, key, 0)) {
 					links[row_idx] = UINT32_MAX;
 					continue;
@@ -919,20 +1054,55 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 				links[row_idx] = previous;
 				if (previous != UINT32_MAX)
 					pg_atomic_write_u32(&batch->perfect_has_duplicates, 1u);
-				continue;
 			}
-			uint64_t hash = 0;
-			if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash)) hash = HashGroupRow(layout, key_store, key);
-			if (HashJoinPartitionIndex(hash, payload) != partition_id)
-				elog(ERROR, "pg_yaap: batch hash join row assigned to wrong radix partition");
-			salts[row_idx] = HashJoinSalt(hash);
-			const uint32_t bucket = batch->bucket_offsets[partition_id] +
-				(static_cast<uint32_t>(hash) & batch->bucket_masks[partition_id]);
-			/* One builder owns this entire range. Probe starts after built_workers
-			 * publication, so no read-modify-write operation is needed. */
-			const uint32_t previous = pg_atomic_read_u32(&heads[bucket]);
-			pg_atomic_write_u32(&heads[bucket], row_idx);
-			links[row_idx] = previous;
+		} else {
+			const uint32_t boff = batch->bucket_offsets[partition_id];
+			const uint32_t bmask = batch->bucket_masks[partition_id];
+			uint32_t st_rows[64];
+			uint32_t st_bkts[64];
+			uint16_t st_salts[64];
+			uint32_t local_idx = 0;
+			while (local_idx < chain_rows) {
+				if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+				const uint32_t blk = std::min<uint32_t>(64u, chain_rows - local_idx);
+				for (uint32_t j = 0; j < blk; ++j, ++local_idx, ++row_idx) {
+					if (unlikely(row_idx >= row_end || row_idx >= batch->row_count))
+						elog(ERROR, "pg_yaap: batch hash join global row out of bounds");
+					buffer::YaapSegmentRowRef key_ref, row_ref;
+					if (unlikely(!next_ref(keys, &key_ref)))
+						elog(ERROR, "pg_yaap: batch hash join key chain ended early");
+					const HashJoinBatchRowRef kref = compact(&key_ref, key_cache);
+					if (key_refs != nullptr)
+						key_refs[row_idx] = kref;
+					if (separate_rows) {
+						if (unlikely(!next_ref(rows, &row_ref)))
+							elog(ERROR, "pg_yaap: batch hash join payload chain ended early");
+						row_refs[row_idx] = compact(&row_ref, row_cache);
+					}
+					TupleDataCollection *key_store = key_cache.tdc;
+					const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + kref.row_offset;
+					uint64_t hash = 0;
+					if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash))
+						hash = HashGroupRow(layout, key_store, key);
+					if (unlikely(HashJoinPartitionIndex(hash, payload) != partition_id))
+						elog(ERROR, "pg_yaap: batch hash join row assigned to wrong radix partition");
+					const uint32_t bkt = boff + (static_cast<uint32_t>(hash) & bmask);
+					st_rows[j] = row_idx;
+					st_bkts[j] = bkt;
+					st_salts[j] = HashJoinSalt(hash);
+					__builtin_prefetch(&heads[bkt], 1, 1);
+				}
+				/* One builder owns this entire range. Probe starts after built_workers
+				 * publication, so no read-modify-write operation is needed. */
+				for (uint32_t j = 0; j < blk; ++j) {
+					const uint32_t r = st_rows[j];
+					const uint32_t bkt = st_bkts[j];
+					salts[r] = st_salts[j];
+					const uint32_t previous = pg_atomic_read_u32(&heads[bkt]);
+					pg_atomic_write_u32(&heads[bkt], r);
+					links[r] = previous;
+				}
+			}
 		}
 		buffer::YaapSegmentRowRef extra;
 		if (next_ref(keys, &extra) || (separate_rows && next_ref(rows, &extra)))

@@ -16,6 +16,9 @@ namespace pg_yaap {
 namespace pipeline {
 
 struct OpDescriptor;
+struct HashJoinFastProbeState;
+struct HashJoinProbeCursorState;
+struct HashJoinRawMatchSink;
 
 class HashJoinGlobalSinkState final : public GlobalSinkState {
 public:
@@ -146,6 +149,14 @@ public:
 	                             uint32_t task_index,
 	                             uint32_t partition_id) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	const HashJoinFastProbeState *PrepareBatchFastProbe(ExecCtx &ctx,
+	                                                    OperatorState &state,
+	                                                    HashJoinProbeCursorState **out_cursor);
+	bool ProbeBatchRaw(ExecCtx &ctx,
+	                   PipelineChunk &in,
+	                   OperatorState &state,
+	                   HashJoinRawMatchSink &raw_sink,
+	                   uint32_t &matched_rows);
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
 	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);

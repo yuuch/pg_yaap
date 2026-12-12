@@ -18,6 +18,7 @@ extern "C" {
 #include "runtime/runtime_dsm.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
 #include "operators/filter_proj/exec_projection.hpp"
+#include "operators/join/exec_hash_join_probe.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -512,6 +513,59 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 					cur_idx += 2;
 					continue;
 				}
+			}
+		}
+
+		/* Step 4B: Multi-table Resident Hash Join Probe Chain Fusion (op0 -> op1). */
+		if (op->type() == ExecOperatorType::HASH_JOIN_PROBE &&
+		    cur_idx + 1 < n_ops &&
+		    pipeline.ops[cur_idx + 1]->type() == ExecOperatorType::HASH_JOIN_PROBE)
+		{
+			Assert(cur_idx + 1 < run.run_op_outputs.size() &&
+			       run.run_op_outputs[cur_idx].IsValid() &&
+			       run.run_op_outputs[cur_idx + 1].IsValid());
+			auto *probe0 = static_cast<ExecHashJoinProbe *>(op);
+			auto *probe1 = static_cast<ExecHashJoinProbe *>(pipeline.ops[cur_idx + 1]);
+			PipelineChunk *mid_scratch = run.run_op_outputs[cur_idx].chunk;
+			PipelineChunk *out1 = run.run_op_outputs[cur_idx + 1].chunk;
+			Assert(mid_scratch != nullptr && out1 != nullptr &&
+			       mid_scratch != cur_chunk && out1 != cur_chunk);
+			run.stage_inputs[cur_idx] = cur_chunk;
+
+			uint64_t op0_rows = 0;
+			bool pair_drained = true;
+			OperatorResultType pair_res = OperatorResultType::NEED_MORE_INPUT;
+			instr_time start{};
+			if (timing)
+				INSTR_TIME_SET_CURRENT(start);
+			if (TryExecuteFusedJoinProbePair(
+					ctx, *probe0, *run.local_ops[cur_idx],
+					*probe1, *run.local_ops[cur_idx + 1],
+					*cur_chunk, *mid_scratch, *out1,
+					&op0_rows, &pair_drained, &pair_res))
+			{
+				if (inst)
+				{
+					const uint64_t out1_rows =
+						(pair_res == OperatorResultType::HAVE_MORE_OUTPUT) ? out1->logical_count() : 0;
+					RecordOpStatsLocal(ctx, run, probe0, op0_rows, timing, start);
+					RecordOpStatsLocal(ctx, run, probe1, out1_rows, false, start);
+				}
+				if (pair_res == OperatorResultType::BLOCKED)
+					RaiseBlockedForbidden();
+				if (pair_res == OperatorResultType::FINISHED)
+					return PushResult::FINISHED;
+				if (pair_res == OperatorResultType::NEED_MORE_INPUT)
+				{
+					if (!backtrack())
+						return PushResult::NEED_MORE_INPUT;
+					continue;
+				}
+				if (!pair_drained)
+					run.in_process_ops.push_back(cur_idx);
+				cur_chunk = out1;
+				cur_idx += 2;
+				continue;
 			}
 		}
 

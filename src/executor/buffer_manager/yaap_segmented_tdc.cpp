@@ -376,6 +376,80 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 	return true;
 }
 
+uint32_t
+YaapSegmentedTdcReserveZeroHeapBatch(dsa_area *dsa,
+									 YaapBufferSharedState *state,
+									 YaapSegmentedTdc *tdc,
+									 uint32_t want_rows,
+									 YaapSegmentedRowHandle *out_first_handle,
+									 TupleDataCollection **out_store,
+									 uint8_t **out_first_row)
+{
+	if (want_rows == 0 || dsa == nullptr || state == nullptr || tdc == nullptr ||
+		out_first_handle == nullptr || out_first_row == nullptr)
+		return 0;
+
+	if (tdc->active.IsValid())
+	{
+		auto *active_segment = Resolve(dsa, tdc->arena_dp, tdc->active);
+		if (active_segment != nullptr &&
+			pg_atomic_read_u32(&active_segment->state) ==
+				static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
+		{
+			auto *store = static_cast<TupleDataCollection *>(
+				dsa_get_address(dsa, active_segment->payload_dp));
+			if (store != nullptr)
+			{
+				const uint32_t cur = pg_atomic_read_u32(&store->row_count);
+				if (cur < store->row_capacity)
+				{
+					const uint32_t take = std::min<uint32_t>(want_rows, store->row_capacity - cur);
+					pg_atomic_write_u32(&store->row_count, cur + take);
+					tdc->row_count += take;
+					*out_first_handle = YaapSegmentedRowHandle{tdc->active, cur};
+					if (out_store != nullptr)
+						*out_store = store;
+					*out_first_row = TupleDataCollectionGetRow(store, cur);
+					return take;
+				}
+			}
+		}
+	}
+
+	TupleDataCollection *store = nullptr;
+	if (!YaapSegmentedTdcAppendWithHeap(dsa, state, tdc, 0, out_first_handle, &store, out_first_row) ||
+		store == nullptr)
+		return 0;
+
+	uint32_t total = 1u;
+	if (want_rows > 1u)
+	{
+		const uint32_t cur = pg_atomic_read_u32(&store->row_count);
+		if (cur < store->row_capacity)
+		{
+			const uint32_t extra = std::min<uint32_t>(want_rows - 1u, store->row_capacity - cur);
+			pg_atomic_write_u32(&store->row_count, cur + extra);
+			tdc->row_count += extra;
+			total += extra;
+		}
+	}
+	if (out_store != nullptr)
+		*out_store = store;
+	return total;
+}
+
+void
+YaapSegmentedTdcRollbackReservedTail(YaapSegmentedTdc *tdc,
+									 TupleDataCollection *store,
+									 uint32_t new_store_row_count,
+									 uint32_t rollback_rows) noexcept
+{
+	if (rollback_rows == 0 || tdc == nullptr || store == nullptr)
+		return;
+	pg_atomic_write_u32(&store->row_count, new_store_row_count);
+	tdc->row_count = (tdc->row_count >= rollback_rows) ? (tdc->row_count - rollback_rows) : 0;
+}
+
 TupleDataCollection *
 YaapSegmentedTdcResolveStore(dsa_area *dsa, const YaapSegmentedRowHandle &handle,
 							 dsa_pointer arena_dp)

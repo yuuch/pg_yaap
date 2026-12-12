@@ -78,6 +78,15 @@ bool pg_yaap_get_or_compile_join_right_gather_kernel(
 	YaapCompiledJoinRightGatherFn *out_gather_fn,
 	uint64_t *out_compile_ns = nullptr);
 
+/* Step 4C: Lookup or compile a Prefix-Sort / Top-N encoder + tie-break kernel. */
+bool pg_yaap_get_or_compile_prefix_sort_kernel(
+	const YaapPrefixSortJitRequest *req,
+	bool cache_only,
+	YaapCompiledTopNFilterEncodeFn *out_topn_filter_fn,
+	YaapCompiledPrefixEncodeRowsFn *out_prefix_encode_fn,
+	YaapCompiledSortRowCmpFn *out_sort_row_cmp_fn,
+	uint64_t *out_compile_ns = nullptr);
+
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;
 

@@ -10,8 +10,11 @@ extern "C" {
 
 #include "common/memory.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "jit/yaap_jit_abi.h"
+#include "jit/yaap_jit_abi_bridge.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
+#include "vector/yaap_jit_kernel_host.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -294,6 +297,122 @@ CompareChunkRowToTdcRowExact(const TupleDataLayout *layout,
 
 namespace {
 
+static constexpr uint16_t kMaxJitPrefixSortInCols = PrefixSortPlan::kMaxEncodedKeys;
+static constexpr uint16_t kMaxJitSortCmpKeys = 16;
+
+static bool
+BuildJitPrefixKeys(const PrefixSortPlan &plan,
+                   const TupleDataLayout *layout,
+                   const uint16_t *chunk_slots,
+                   bool for_topn_chunk,
+                   YaapPrefixKeyABI *out_keys,
+                   uint16_t &out_num_keys,
+                   uint16_t *out_in_slots,
+                   uint16_t &out_num_in_cols) noexcept
+{
+	out_num_keys = 0;
+	out_num_in_cols = 0;
+	if (layout == nullptr)
+		return false;
+
+	const uint8_t max_bytes = for_topn_chunk ? 8u : static_cast<uint8_t>(plan.n_words * 8u);
+	for (uint16_t i = 0; i < plan.n_encoded_keys; ++i)
+	{
+		const PrefixSortKeyPlan &kp = plan.keys[i];
+		if (kp.prefix_offset >= max_bytes)
+			break;
+		if (kp.col_idx >= layout->column_count || kp.non_c_collation)
+			return false;
+		if ((kp.col_flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0)
+			return false;
+		const TdcColumnDesc &col = layout->columns[kp.col_idx];
+		if (static_cast<uint8_t>(col.kind) > YAAP_TDC_COL_STRING_REF)
+			return false;
+
+		uint16_t mapped_in = 0;
+		if (for_topn_chunk)
+		{
+			const uint16_t slot = (chunk_slots != nullptr)
+				? chunk_slots[kp.col_idx]
+				: col.src_col_idx;
+			if (slot >= kDataChunkMaxSlots)
+				return false;
+			mapped_in = UINT16_MAX;
+			for (uint16_t c = 0; c < out_num_in_cols; ++c)
+			{
+				if (out_in_slots[c] == slot)
+				{
+					mapped_in = c;
+					break;
+				}
+			}
+			if (mapped_in == UINT16_MAX)
+			{
+				if (out_num_in_cols >= kMaxJitPrefixSortInCols)
+					return false;
+				mapped_in = out_num_in_cols++;
+				out_in_slots[mapped_in] = slot;
+			}
+		}
+
+		YaapPrefixKeyABI &jk = out_keys[out_num_keys++];
+		jk.col_kind = static_cast<uint8_t>(col.kind);
+		jk.col_flags = ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+			? YAAP_TDC_COL_FLAG_TRIM_SPACES : YAAP_TDC_COL_FLAG_NONE;
+		jk.asc = kp.asc ? 1u : 0u;
+		jk.nulls_first = kp.nulls_first ? 1u : 0u;
+		jk.has_null = kp.has_null ? 1u : 0u;
+		jk.prefix_offset = kp.prefix_offset;
+		jk.value_bytes = kp.value_bytes;
+		jk._pad = 0;
+		jk.in_col_idx = mapped_in;
+		jk.null_bit_idx = kp.col_idx;
+		jk.row_offset = col.offset;
+	}
+	return out_num_keys > 0;
+}
+
+static bool
+BuildJitSortCmpKeys(const PrefixSortPlan &plan,
+                    const TupleDataLayout *layout,
+                    const SortKeyDesc *sort_keys,
+                    uint16_t n_sort_keys,
+                    YaapSortCmpKeyABI *out_cmp_keys,
+                    uint16_t &out_num_cmp_keys) noexcept
+{
+	out_num_cmp_keys = 0;
+	if (plan.is_fully_normalized || plan.tiebreak_start_key >= n_sort_keys || layout == nullptr)
+		return false;
+	if (static_cast<uint32_t>(n_sort_keys - plan.tiebreak_start_key) > kMaxJitSortCmpKeys)
+		return false;
+
+	for (uint16_t k = plan.tiebreak_start_key; k < n_sort_keys; ++k)
+	{
+		const SortKeyDesc &sk = sort_keys[k];
+		if (sk.col_idx >= layout->column_count)
+			return false;
+		const TdcColumnDesc &col = layout->columns[sk.col_idx];
+		if (static_cast<uint8_t>(col.kind) > YAAP_TDC_COL_STRING_REF)
+			return false;
+		if ((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0)
+			return false;
+		if (col.kind == TdcColumnKind::STRING_REF && OidIsValid(sk.collation_oid))
+			return false;
+
+		YaapSortCmpKeyABI &ck = out_cmp_keys[out_num_cmp_keys++];
+		ck.col_kind = static_cast<uint8_t>(col.kind);
+		ck.col_flags = ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+			? YAAP_TDC_COL_FLAG_TRIM_SPACES : YAAP_TDC_COL_FLAG_NONE;
+		ck.asc = sk.asc ? 1u : 0u;
+		ck.nulls_first = sk.nulls_first ? 1u : 0u;
+		ck.has_null = (layout->validity_width > 0) ? 1u : 0u;
+		ck._pad = 0;
+		ck.null_bit_idx = sk.col_idx;
+		ck.row_offset = col.offset;
+	}
+	return out_num_cmp_keys > 0;
+}
+
 template <typename RowAccessor>
 static PrefixSortPlan
 BuildAdaptivePlanByScan(const TupleDataLayout *layout,
@@ -375,32 +494,211 @@ BuildAdaptivePlanByScan(const TupleDataLayout *layout,
 	                             has_null, max_str_len, has_nul_byte, 3);
 }
 
-template <size_t NWords, typename RowAccessor, typename TiebreakLess>
+template <size_t NWords>
 static void
-RunPrefixSortIndicesImpl(const PrefixSortPlan &plan,
-                         const TupleDataLayout *layout,
-                         uint32_t *indices,
-                         uint32_t count,
-                         RowAccessor &&get_row,
-                         TiebreakLess &&tiebreak_less)
+RunPrefixSortContiguousRows(const PrefixSortPlan &plan,
+                            const TupleDataLayout *layout,
+                            const SortKeyDesc *sort_keys,
+                            uint16_t n_sort_keys,
+                            const uint8_t *rows_base,
+                            const char *heap_base,
+                            uint32_t *indices,
+                            uint32_t count,
+                            bool stable_by_row_idx)
 {
 	PgVector<PrefixSortEntry<NWords>> entries;
 	entries.resize(count);
-	for (uint32_t i = 0; i < count; ++i)
+
+	YaapCompiledPrefixEncodeRowsFn jit_encode_fn = nullptr;
+	YaapCompiledSortRowCmpFn jit_cmp_fn = nullptr;
+	if (pg_yaap_jit_is_enabled())
 	{
-		const uint32_t idx = indices[i];
-		const auto [row, heap] = get_row(idx);
-		plan.EncodeTdcRow<NWords>(layout, heap, row, entries[i].words);
-		entries[i].ref = SortRowRef{0u, idx};
+		YaapPrefixKeyABI pkeys[PrefixSortPlan::kMaxEncodedKeys]{};
+		uint16_t num_pkeys = 0;
+		uint16_t unused_num_in = 0;
+		const bool can_enc = BuildJitPrefixKeys(
+			plan, layout, nullptr, /*for_topn_chunk=*/false,
+			pkeys, num_pkeys, nullptr, unused_num_in);
+
+		YaapSortCmpKeyABI ckeys[kMaxJitSortCmpKeys]{};
+		uint16_t num_ckeys = 0;
+		const bool can_cmp = BuildJitSortCmpKeys(
+			plan, layout, sort_keys, n_sort_keys, ckeys, num_ckeys);
+
+		if (can_enc || can_cmp)
+		{
+			const uint32_t equiv_chunks = (count >= 1024u) ? kAdaptiveJitChunkThreshold : 1u;
+			const bool should_compile = pg_yaap_jit_should_compile_adaptive(equiv_chunks);
+
+			YaapPrefixSortJitRequest req{};
+			req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+			req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+			req.n_words = static_cast<uint8_t>(NWords);
+			req.row_has_validity = (layout->validity_width > 0) ? 1u : 0u;
+			req.emit_topn_filter = 0;
+			req.emit_prefix_encode = can_enc ? 1u : 0u;
+			req.emit_row_cmp = can_cmp ? 1u : 0u;
+			req.num_in_cols = 0;
+			req.row_width = layout->row_width;
+			req.row_validity_offset = req.row_has_validity
+				? TupleDataLayoutValidityOffset(layout) : 0u;
+			req.num_prefix_keys = can_enc ? num_pkeys : 0u;
+			req.num_cmp_keys = can_cmp ? num_ckeys : 0u;
+			req.prefix_keys = (can_enc && num_pkeys > 0) ? pkeys : nullptr;
+			req.cmp_keys = (can_cmp && num_ckeys > 0) ? ckeys : nullptr;
+
+			(void) pg_yaap_get_or_compile_prefix_sort_kernel(
+				&req, /*cache_only=*/!should_compile,
+				nullptr, &jit_encode_fn, &jit_cmp_fn);
+		}
 	}
 
-	PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, tiebreak_less);
+	const size_t row_w = layout->row_width;
+	if (jit_encode_fn != nullptr)
+	{
+		jit_encode_fn(rows_base, heap_base, indices, count, entries.data());
+	}
+	else
+	{
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const uint32_t idx = indices[i];
+			const uint8_t *row = rows_base + static_cast<size_t>(idx) * row_w;
+			plan.EncodeTdcRow<NWords>(layout, heap_base, row, entries[i].words);
+			entries[i].ref = SortRowRef{0u, idx};
+		}
+	}
+
+	if (jit_cmp_fn != nullptr)
+	{
+		if (stable_by_row_idx)
+		{
+			auto jit_tiebreak_stable = [&](const SortRowRef &a, const SortRowRef &b) {
+				const int32_t c = jit_cmp_fn(
+					rows_base + static_cast<size_t>(a.row_in_seg) * row_w, heap_base,
+					rows_base + static_cast<size_t>(b.row_in_seg) * row_w, heap_base);
+				return (c != 0) ? (c < 0) : (a.row_in_seg < b.row_in_seg);
+			};
+			PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, jit_tiebreak_stable);
+		}
+		else
+		{
+			auto jit_tiebreak = [&](const SortRowRef &a, const SortRowRef &b) {
+				return jit_cmp_fn(
+					rows_base + static_cast<size_t>(a.row_in_seg) * row_w, heap_base,
+					rows_base + static_cast<size_t>(b.row_in_seg) * row_w, heap_base) < 0;
+			};
+			PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, jit_tiebreak);
+		}
+	}
+	else if (stable_by_row_idx)
+	{
+		auto cpp_tiebreak_stable = [&](const SortRowRef &a, const SortRowRef &b) {
+			const int c = CompareRawRowsExact(
+				layout, sort_keys, n_sort_keys, plan.tiebreak_start_key,
+				rows_base + static_cast<size_t>(a.row_in_seg) * row_w, heap_base,
+				rows_base + static_cast<size_t>(b.row_in_seg) * row_w, heap_base);
+			return (c != 0) ? (c < 0) : (a.row_in_seg < b.row_in_seg);
+		};
+		PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, cpp_tiebreak_stable);
+	}
+	else
+	{
+		auto cpp_tiebreak = [&](const SortRowRef &a, const SortRowRef &b) {
+			return CompareRawRowsExact(
+				layout, sort_keys, n_sort_keys, plan.tiebreak_start_key,
+				rows_base + static_cast<size_t>(a.row_in_seg) * row_w, heap_base,
+				rows_base + static_cast<size_t>(b.row_in_seg) * row_w, heap_base) < 0;
+		};
+		PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, cpp_tiebreak);
+	}
 
 	for (uint32_t i = 0; i < count; ++i)
 		indices[i] = entries[i].ref.row_in_seg;
 }
 
 }  // namespace
+
+bool
+TryJitTopNFilterEncode(const PrefixSortPlan &plan,
+                       const TupleDataLayout *layout,
+                       const PipelineChunk &in,
+                       const uint16_t *chunk_slots,
+                       uint64_t bound_w0,
+                       uint16_t *out_row_indices,
+                       uint64_t *out_w0,
+                       uint32_t *out_surviving_count,
+                       uint64_t &io_epoch,
+                       uint64_t &io_observed_rows,
+                       const void *&io_cached_fn,
+                       bool &io_ineligible)
+{
+	if (!pg_yaap_jit_is_enabled() || io_ineligible || in.count == 0 || layout == nullptr)
+		return false;
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	if (io_epoch != cur_epoch)
+	{
+		io_epoch = cur_epoch;
+		io_cached_fn = nullptr;
+	}
+
+	YaapPrefixKeyABI pkeys[PrefixSortPlan::kMaxEncodedKeys]{};
+	uint16_t in_slots[kMaxJitPrefixSortInCols]{};
+	uint16_t num_pkeys = 0;
+	uint16_t num_in_cols = 0;
+	if (!BuildJitPrefixKeys(plan, layout, chunk_slots, /*for_topn_chunk=*/true,
+	                        pkeys, num_pkeys, in_slots, num_in_cols))
+	{
+		io_ineligible = true;
+		return false;
+	}
+
+	auto fn = reinterpret_cast<YaapCompiledTopNFilterEncodeFn>(
+		const_cast<void *>(io_cached_fn));
+	if (fn == nullptr)
+	{
+		io_observed_rows += in.count;
+		const uint32_t equiv_chunks = static_cast<uint32_t>(
+			(io_observed_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE);
+		const bool should_compile = pg_yaap_jit_should_compile_adaptive(equiv_chunks);
+
+		YaapPrefixSortJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.n_words = 1u;
+		req.row_has_validity = (layout->validity_width > 0) ? 1u : 0u;
+		req.emit_topn_filter = 1u;
+		req.emit_prefix_encode = 0u;
+		req.emit_row_cmp = 0u;
+		req.num_in_cols = num_in_cols;
+		req.row_width = layout->row_width;
+		req.row_validity_offset = req.row_has_validity
+			? TupleDataLayoutValidityOffset(layout) : 0u;
+		req.num_prefix_keys = num_pkeys;
+		req.num_cmp_keys = 0;
+		req.prefix_keys = pkeys;
+		req.cmp_keys = nullptr;
+
+		if (!pg_yaap_get_or_compile_prefix_sort_kernel(
+				&req, /*cache_only=*/!should_compile, &fn, nullptr, nullptr) ||
+			fn == nullptr)
+		{
+			if (should_compile)
+				io_ineligible = true;
+			return false;
+		}
+		io_cached_fn = reinterpret_cast<const void *>(fn);
+	}
+
+	YaapColumnSliceABI in_slices[kMaxJitPrefixSortInCols];
+	for (uint16_t c = 0; c < num_in_cols; ++c)
+		in_slices[c] = yaap::core::jit::BindReadColumnSlice(in, in_slots[c]);
+
+	*out_surviving_count = fn(
+		in_slices, nullptr, in.count, bound_w0, out_row_indices, out_w0);
+	return true;
+}
 
 void
 PrefixSortTdcIndices(const TupleDataLayout *layout,
@@ -413,29 +711,20 @@ PrefixSortTdcIndices(const TupleDataLayout *layout,
 	if (count <= 1 || n_sort_keys == 0 || layout == nullptr || tdc == nullptr)
 		return;
 
+	const uint8_t *rows_base = &tdc->rows[0];
 	const char *heap = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc));
 	auto get_row_by_pos = [&](size_t pos) noexcept -> std::pair<const uint8_t *, const char *> {
 		return {TupleDataCollectionGetRowConst(tdc, indices[pos]), heap};
 	};
-	auto get_row_by_idx = [&](uint32_t idx) noexcept -> std::pair<const uint8_t *, const char *> {
-		return {TupleDataCollectionGetRowConst(tdc, idx), heap};
-	};
 
 	const PrefixSortPlan plan = BuildAdaptivePlanByScan(layout, sort_keys, n_sort_keys, count, get_row_by_pos);
 
-	auto tiebreak = [&](const SortRowRef &a, const SortRowRef &b) {
-		return CompareRawRowsExact(
-			layout, sort_keys, n_sort_keys, plan.tiebreak_start_key,
-			TupleDataCollectionGetRowConst(tdc, a.row_in_seg), heap,
-			TupleDataCollectionGetRowConst(tdc, b.row_in_seg), heap) < 0;
-	};
-
 	if (plan.n_words == 1)
-		RunPrefixSortIndicesImpl<1>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<1>(plan, layout, sort_keys, n_sort_keys, rows_base, heap, indices, count, false);
 	else if (plan.n_words == 2)
-		RunPrefixSortIndicesImpl<2>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<2>(plan, layout, sort_keys, n_sort_keys, rows_base, heap, indices, count, false);
 	else
-		RunPrefixSortIndicesImpl<3>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<3>(plan, layout, sort_keys, n_sort_keys, rows_base, heap, indices, count, false);
 }
 
 void
@@ -454,28 +743,15 @@ PrefixSortRawRowIndices(const TupleDataLayout *layout,
 	auto get_row_by_pos = [&](size_t pos) noexcept -> std::pair<const uint8_t *, const char *> {
 		return {rows_base + static_cast<size_t>(indices[pos]) * row_w, heap_base};
 	};
-	auto get_row_by_idx = [&](uint32_t idx) noexcept -> std::pair<const uint8_t *, const char *> {
-		return {rows_base + static_cast<size_t>(idx) * row_w, heap_base};
-	};
 
 	const PrefixSortPlan plan = BuildAdaptivePlanByScan(layout, sort_keys, n_sort_keys, count, get_row_by_pos);
 
-	auto tiebreak = [&](const SortRowRef &a, const SortRowRef &b) {
-		const int c = CompareRawRowsExact(
-			layout, sort_keys, n_sort_keys, plan.tiebreak_start_key,
-			rows_base + static_cast<size_t>(a.row_in_seg) * row_w, heap_base,
-			rows_base + static_cast<size_t>(b.row_in_seg) * row_w, heap_base);
-		if (c != 0)
-			return c < 0;
-		return a.row_in_seg < b.row_in_seg;
-	};
-
 	if (plan.n_words == 1)
-		RunPrefixSortIndicesImpl<1>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<1>(plan, layout, sort_keys, n_sort_keys, rows_base, heap_base, indices, count, true);
 	else if (plan.n_words == 2)
-		RunPrefixSortIndicesImpl<2>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<2>(plan, layout, sort_keys, n_sort_keys, rows_base, heap_base, indices, count, true);
 	else
-		RunPrefixSortIndicesImpl<3>(plan, layout, indices, count, get_row_by_idx, tiebreak);
+		RunPrefixSortContiguousRows<3>(plan, layout, sort_keys, n_sort_keys, rows_base, heap_base, indices, count, true);
 }
 
 void

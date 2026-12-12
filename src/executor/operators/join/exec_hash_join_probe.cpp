@@ -1,6 +1,8 @@
 #include "common/dsa_allocation.hpp"
+#include "operators/join/exec_hash_join_fast_probe.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "vector/yaap_jit_kernel_host.hpp"
 
 extern "C" {
 #include "miscadmin.h"
@@ -522,11 +524,93 @@ uint64_t BatchFootprint(const BatchPlan &plan) {
 
 uint64_t ChooseBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build,
                      uint64_t candidates, uint64_t limit) {
-	uint64_t mask = 0;
-	for (uint32_t part = 0; part < build->build_partition_count; ++part) {
+	if (candidates == 0 || build == nullptr || build->build_partition_count == 0)
+		return 0;
+
+	struct PartitionSummary {
+		uint64_t rows = 0;
+		uint64_t buckets = 0;
+		uint64_t segment_bytes = 0;
+		uint32_t segments = 0;
+		uint32_t map_count = 0;
+	};
+	PartitionSummary psum[64]{};
+	const uint32_t pcount = std::min<uint32_t>(64u, build->build_partition_count);
+	for (uint32_t part = 0; part < pcount; ++part) {
 		if (((candidates >> part) & 1u) == 0) continue;
+		const uint64_t rows = BuildPartitionRows(ctx, build, part);
+		psum[part].rows = rows;
+		uint64_t buckets = 16;
+		if (rows <= UINT32_MAX / 2u) {
+			while (buckets < rows * 2u) buckets <<= 1;
+		} else {
+			buckets = UINT64_C(1) << 33;
+		}
+		psum[part].buckets = buckets;
+		BuildSegments(ctx, join, build, part, false, [&](buffer::YaapSharedSegmentDesc *segment) {
+			++psum[part].segments;
+			psum[part].segment_bytes += segment->capacity;
+			psum[part].map_count = std::max(psum[part].map_count, segment->segment_id + 1u);
+		});
+	}
+
+	const bool tracks_matches = HashJoinTracksBuildMatches(join.join_mode());
+	auto eval_footprint = [&](uint64_t mask) -> uint64_t {
+		uint64_t rows = 0;
+		uint64_t capacity64 = 0;
+		uint64_t segment_bytes = 0;
+		uint32_t segments = 0;
+		uint32_t map_count = 0;
+		for (uint32_t part = 0; part < pcount; ++part) {
+			if (((mask >> part) & 1u) == 0) continue;
+			rows += psum[part].rows;
+			if (rows > UINT32_MAX / 2u) return UINT64_MAX;
+			capacity64 += psum[part].buckets;
+			if (capacity64 > UINT32_MAX) return UINT64_MAX;
+			segments += psum[part].segments;
+			segment_bytes += psum[part].segment_bytes;
+			map_count = std::max(map_count, psum[part].map_count);
+		}
+		uint32_t capacity = static_cast<uint32_t>(capacity64);
+		int64_t pmin = 0;
+		uint32_t prange = 0;
+		const bool perfect_hash = CanUsePerfectHashBatch(join, build, mask, rows, pmin, prange);
+		if (perfect_hash) capacity = prange;
+		capacity = std::max(1u, capacity);
+		const uint64_t entries = std::max<uint64_t>(1u, rows);
+		const uint32_t matched_words = tracks_matches ? static_cast<uint32_t>((entries + 31u) / 32u) : 0u;
+		const uint64_t hash_table_bytes = static_cast<uint64_t>(capacity) * sizeof(pg_atomic_uint32);
+		const uint64_t hash_links_bytes = entries * sizeof(uint32_t);
+		const uint64_t hash_salts_bytes = perfect_hash ? 0u : entries * sizeof(uint16_t);
+		const uint64_t row_refs_bytes = entries * sizeof(HashJoinBatchRowRef);
+		const uint64_t ref_array_count = (build->build_rows_use_keys || perfect_hash) ? 1u : 2u;
+		const uint64_t matched_bytes = static_cast<uint64_t>(matched_words) * sizeof(pg_atomic_uint32);
+		const uint64_t segments_bytes = static_cast<uint64_t>(segments) * sizeof(HashJoinBatchSegment);
+		const uint64_t map_bytes = static_cast<uint64_t>(map_count) * sizeof(uint32_t);
+		if (hash_table_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			hash_links_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			hash_salts_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			row_refs_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			matched_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			segments_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
+			map_bytes > kYaapMaxSafeDsaSingleAllocBytes)
+			return UINT64_MAX;
+		const uint64_t dir_bytes = hash_table_bytes + hash_links_bytes + hash_salts_bytes +
+			ref_array_count * row_refs_bytes + matched_bytes + segments_bytes + map_bytes;
+		return segment_bytes + dir_bytes;
+	};
+
+	const uint64_t valid_candidates = (pcount == 64u)
+		? candidates
+		: (candidates & ((UINT64_C(1) << pcount) - 1u));
+	if (eval_footprint(valid_candidates) <= limit)
+		return valid_candidates;
+
+	uint64_t mask = 0;
+	for (uint32_t part = 0; part < pcount; ++part) {
+		if (((valid_candidates >> part) & 1u) == 0) continue;
 		const uint64_t candidate = mask | (UINT64_C(1) << part);
-		if (BatchFootprint(DescribeBatch(ctx, join, build, candidate)) <= limit) mask = candidate;
+		if (eval_footprint(candidate) <= limit) mask = candidate;
 	}
 	return mask;
 }
@@ -567,8 +651,8 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 	if (plan.matched_word_count > 0) {
 		auto *matched_words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa,
 			batch->matched_bitmap_dp));
-		for (uint32_t i = 0; i < plan.matched_word_count; ++i)
-			pg_atomic_init_u32(&matched_words[i], 0);
+		static_assert(sizeof(pg_atomic_uint32) == sizeof(uint32_t));
+		std::memset(matched_words, 0, static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
 	}
 	const size_t entries = std::max<uint32_t>(1, batch->row_count);
 	batch->hash_table_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
@@ -590,8 +674,7 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 	if (plan.map_count)
 		batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
 	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	for (uint32_t i = 0; i < plan.capacity; ++i)
-		pg_atomic_init_u32(&heads[i], UINT32_MAX);
+	std::memset(heads, 0xFF, static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
 	auto *segments = plan.segments
 		? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
 		: nullptr;
@@ -797,8 +880,7 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 		batch->matched_bitmap_dp = YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
 		auto *matched_words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp));
-		for (uint32_t i = 0; i < plan.matched_word_count; ++i)
-			pg_atomic_init_u32(&matched_words[i], 0);
+		std::memset(matched_words, 0, static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
 	}
 	std::memcpy(batch->partition_offsets, plan.offsets, sizeof(plan.offsets));
 	std::memcpy(batch->bucket_offsets, plan.bucket_offsets, sizeof(plan.bucket_offsets));
@@ -819,8 +901,7 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 	if (plan.map_count)
 		batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
 	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	for (uint32_t i = 0; i < plan.capacity; ++i)
-		pg_atomic_init_u32(&heads[i], UINT32_MAX);
+	std::memset(heads, 0xFF, static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
 	auto *segments = plan.segments
 		? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
 		: nullptr;
@@ -1557,6 +1638,19 @@ void PublishLocalDeferredProbeChains(ExecCtx &ctx,
 		local.spill_store->Close();
 }
 
+struct FusedJoinProbePairPlan {
+	ExecHashJoin *paired_join1 = nullptr;
+	bool checked = false;
+	bool eligible = false;
+	bool mid_active = false;
+	PgVector<HashJoinResolvedOutputColumn> mid_required_cols;
+	PgVector<HashJoinResolvedOutputColumn> fused_left_and_r0_cols;
+	PgVector<HashJoinResolvedOutputColumn> fused_r1_cols;
+	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> mid_left_phys{};
+	std::array<const uint8_t *, PIPELINE_DEFAULT_CHUNK_SIZE> mid_r0_rows{};
+	std::array<const TupleDataCollection *, PIPELINE_DEFAULT_CHUNK_SIZE> mid_r0_tdcs{};
+};
+
 /* Process-private state; only the POD ProbePayload is shared across workers. */
 struct HybridProbeState final : OperatorState {
 	ProbePayload *payload;
@@ -1565,6 +1659,7 @@ struct HybridProbeState final : OperatorState {
 	ProbeWriterLocal writer_local;
 	std::unique_ptr<OperatorState> stream_join;
 	std::unique_ptr<PipelineChunk> stream_chunk;
+	std::unique_ptr<FusedJoinProbePairPlan> fused_pair;
 	PipelineChunk *stream_input = nullptr;
 	uint64_t chunk_charged_bytes = 0;
 	bool have_stream_input = false;
@@ -2027,6 +2122,366 @@ OperatorResultType ExecHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChunk &
 void ExecHashJoinProbe::ReleaseAtQueryEnd(ExecCtx &ctx) {
 	ReleaseHashJoinProbePayloadAtQueryEnd(ctx, *join_);
 	join_->ReleaseBuildPayloadAtQueryEnd(ctx);
+}
+
+bool
+TryExecuteFusedJoinProbePair(ExecCtx &ctx,
+                             ExecHashJoinProbe &probe0,
+                             OperatorState &op_state0,
+                             ExecHashJoinProbe &probe1,
+                             OperatorState &op_state1,
+                             PipelineChunk &in,
+                             PipelineChunk &mid_scratch,
+                             PipelineChunk &out1,
+                             uint64_t *out_op0_rows,
+                             bool *out_drained,
+                             OperatorResultType *out_result)
+{
+	auto &state0 = static_cast<HybridProbeState &>(op_state0);
+	auto &state1 = static_cast<HybridProbeState &>(op_state1);
+	auto *p0 = state0.payload;
+	auto *p1 = state1.payload;
+	if (p0 == nullptr || p1 == nullptr ||
+		state0.stream_join == nullptr || state1.stream_join == nullptr)
+		return false;
+
+	if (!HybridLive(ctx, p0) || !HybridLive(ctx, p1))
+	{
+		if (state0.fused_pair)
+			state0.fused_pair->mid_active = false;
+		state0.have_stream_input = false;
+		state1.have_stream_input = false;
+		*out_op0_rows = 0;
+		*out_drained = true;
+		*out_result = OperatorResultType::FINISHED;
+		return true;
+	}
+
+	const uint64_t all0 = p0->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p0->partitions) - 1u;
+	const uint64_t all1 = p1->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p1->partitions) - 1u;
+	if (p0->initial_mask != all0 || p1->initial_mask != all1 ||
+		!DsaPointerIsValid(p0->initial_batch_dp) || !DsaPointerIsValid(p1->initial_batch_dp))
+		return false;
+
+	ExecHashJoin &join0 = probe0.join();
+	ExecHashJoin &join1 = probe1.join();
+	HashJoinProbeCursorState *cursor0 = nullptr;
+	HashJoinProbeCursorState *cursor1 = nullptr;
+	const HashJoinFastProbeState *fp0 = join0.PrepareBatchFastProbe(ctx, *state0.stream_join, &cursor0);
+	const HashJoinFastProbeState *fp1 = join1.PrepareBatchFastProbe(ctx, *state1.stream_join, &cursor1);
+	if (fp0 == nullptr || fp1 == nullptr || cursor0 == nullptr || cursor1 == nullptr)
+		return false;
+
+	if (!state0.fused_pair || state0.fused_pair->paired_join1 != &join1)
+	{
+		state0.fused_pair = std::make_unique<FusedJoinProbePairPlan>();
+		state0.fused_pair->paired_join1 = &join1;
+	}
+	FusedJoinProbePairPlan &fp = *state0.fused_pair;
+
+	if (!fp.checked)
+	{
+		fp.checked = true;
+		fp.eligible = false;
+
+		auto find_res0_by_out_slot = [&](uint16_t slot) -> const HashJoinResolvedOutputColumn * {
+			for (uint16_t i = 0; i < fp0->output_column_count; ++i)
+			{
+				const auto &c0 = fp0->resolved_output_columns[i];
+				if (c0.is_valid() && c0.output_chunk_slot == slot &&
+					(c0.side == HashJoinOutputSide::LEFT || c0.side == HashJoinOutputSide::RIGHT))
+					return &c0;
+			}
+			return nullptr;
+		};
+
+		bool plan_ok = true;
+		uint16_t req_mid_slots[8]{};
+		uint16_t n_req_mid = 0;
+		auto add_req_mid_slot = [&](uint16_t slot) -> bool {
+			if (slot >= kDataChunkMaxSlots)
+				return false;
+			for (uint16_t i = 0; i < n_req_mid; ++i)
+			{
+				if (req_mid_slots[i] == slot)
+					return true;
+			}
+			if (n_req_mid >= 4u)
+				return false;
+			req_mid_slots[n_req_mid++] = slot;
+			return true;
+		};
+
+		const TupleDataLayout *lk1 = join1.left_key_layout();
+		if (lk1 == nullptr || lk1->column_count == 0)
+		{
+			plan_ok = false;
+		}
+		else
+		{
+			for (uint16_t k = 0; k < lk1->column_count; ++k)
+			{
+				if (lk1->columns[k].kind == TdcColumnKind::STRING_REF ||
+					!add_req_mid_slot(lk1->columns[k].src_col_idx))
+				{
+					plan_ok = false;
+					break;
+				}
+			}
+		}
+
+		if (plan_ok && !join1.filter_program().Empty() && join1.filter_inputs() != nullptr)
+		{
+			const auto *fi1 = join1.filter_inputs();
+			for (uint16_t f = 0; f < join1.n_filter_inputs(); ++f)
+			{
+				if (fi1[f].side != HashJoinOutputSide::LEFT)
+					continue;
+				if (yaap::core::CanonicalBankType(fi1[f].storage_phys) == yaap::core::PhysicalType::STRING ||
+					!add_req_mid_slot(fi1[f].input_chunk_slot))
+				{
+					plan_ok = false;
+					break;
+				}
+			}
+		}
+
+		if (plan_ok && n_req_mid > 0)
+		{
+			fp.mid_required_cols.reserve(n_req_mid);
+			for (uint16_t i = 0; i < n_req_mid; ++i)
+			{
+				const auto *c0 = find_res0_by_out_slot(req_mid_slots[i]);
+				if (c0 == nullptr ||
+					yaap::core::CanonicalBankType(c0->storage_phys) == yaap::core::PhysicalType::STRING)
+				{
+					plan_ok = false;
+					break;
+				}
+				fp.mid_required_cols.push_back(*c0);
+			}
+		}
+		else
+		{
+			plan_ok = false;
+		}
+
+		if (plan_ok)
+		{
+			for (uint16_t i = 0; i < fp1->output_column_count; ++i)
+			{
+				const auto &c1 = fp1->resolved_output_columns[i];
+				if (!c1.is_valid() || c1.side == HashJoinOutputSide::MARK)
+				{
+					plan_ok = false;
+					break;
+				}
+				if (c1.side == HashJoinOutputSide::RIGHT)
+				{
+					fp.fused_r1_cols.push_back(c1);
+				}
+				else
+				{
+					const auto *c0 = find_res0_by_out_slot(c1.input_chunk_slot);
+					if (c0 == nullptr ||
+						yaap::core::CanonicalBankType(c0->storage_phys) !=
+							yaap::core::CanonicalBankType(c1.storage_phys))
+					{
+						plan_ok = false;
+						break;
+					}
+					HashJoinResolvedOutputColumn mapped = *c0;
+					mapped.output_chunk_slot = c1.output_chunk_slot;
+					mapped.storage_phys = c1.storage_phys;
+					mapped.flags = c1.flags;
+					fp.fused_left_and_r0_cols.push_back(mapped);
+				}
+			}
+		}
+
+		if (!plan_ok)
+		{
+			fp.mid_required_cols.clear();
+			fp.fused_left_and_r0_cols.clear();
+			fp.fused_r1_cols.clear();
+		}
+		fp.eligible = plan_ok;
+	}
+
+	if (!fp.eligible)
+		return false;
+
+	/* Before starting a fresh chunk, ensure neither stage will bail out mid-chunk
+	 * due to cold warmup on a JIT-only (fast_key_kind == 4) composite key. */
+	if (!fp.mid_active && !cursor0->active_probe)
+	{
+		if (state0.have_stream_input || state1.have_stream_input)
+			return false;
+		auto jit_only_ready = [](const HashJoinFastProbeState *s) -> bool {
+			if ((s->jit_filter_uses_decimal && yaap::core::decimal_special::Seen()))
+				return s->fast_key_kind != 4;
+			if (s->fast_key_kind != 4)
+				return true;
+			if (!pg_yaap_jit_is_enabled() || s->jit_compile_failed)
+				return false;
+			if (s->jit_hash_batch_fn != nullptr && s->jit_match_key_fn != nullptr)
+				return true;
+			return pg_yaap_jit_should_compile_adaptive(s->jit_observed_chunks + 1u);
+		};
+		if (!jit_only_ready(fp0) || !jit_only_ready(fp1))
+			return false;
+
+		if (in.logical_count() == 0)
+		{
+			out1.reset();
+			*out_op0_rows = 0;
+			*out_drained = true;
+			*out_result = OperatorResultType::NEED_MORE_INPUT;
+			return true;
+		}
+	}
+
+	out1.reset();
+	uint64_t op0_emitted = 0;
+	uint16_t m1_mid_idx[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const uint8_t *m1_r1_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const TupleDataCollection *m1_r1_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint16_t final_in_phys[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const uint8_t *final_r0_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const TupleDataCollection *final_r0_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+
+	for (;;)
+	{
+		if (PipelineCancelRequested(ctx))
+		{
+			fp.mid_active = false;
+			cursor0->active_probe = false;
+			cursor0->current_input_drained = false;
+			cursor1->active_probe = false;
+			cursor1->current_input_drained = false;
+			state0.have_stream_input = false;
+			state1.have_stream_input = false;
+			out1.count = 0;
+			*out_op0_rows = op0_emitted;
+			*out_drained = true;
+			*out_result = OperatorResultType::FINISHED;
+			return true;
+		}
+
+		if (!fp.mid_active)
+		{
+			HashJoinRawMatchSink raw0{};
+			raw0.probe_phys = fp.mid_left_phys.data();
+			raw0.right_rows = fp.mid_r0_rows.data();
+			raw0.right_tdcs = fp.mid_r0_tdcs.data();
+			raw0.count = 0;
+			raw0.capacity = PIPELINE_DEFAULT_CHUNK_SIZE;
+
+			uint32_t m0_cnt = 0;
+			if (!join0.ProbeBatchRaw(ctx, in, *state0.stream_join, raw0, m0_cnt))
+			{
+				if (out1.count == 0 && op0_emitted == 0 && !cursor0->active_probe)
+					return false;
+				elog(ERROR, "pg_yaap: fused hash join stage 0 unexpected fallback mid-chunk");
+			}
+			cursor0->current_input_drained = false;
+			op0_emitted += raw0.count;
+
+			if (raw0.count == 0)
+			{
+				/* Stage 0 produced 0 matches; input chunk is drained. */
+				break;
+			}
+
+			mid_scratch.reset();
+			CopyRowsByResolvedMappingBatch(
+				in,
+				fp.mid_left_phys.data(),
+				fp.mid_r0_tdcs.data(),
+				fp.mid_r0_rows.data(),
+				fp.mid_required_cols.data(),
+				static_cast<uint16_t>(fp.mid_required_cols.size()),
+				mid_scratch,
+				0,
+				raw0.count);
+			mid_scratch.count = raw0.count;
+			cursor1->active_probe = false;
+			cursor1->current_input_drained = false;
+			cursor1->have_build_cursor = false;
+			cursor1->build_row_idx = UINT32_MAX;
+			fp.mid_active = true;
+		}
+
+		while (fp.mid_active && out1.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out1.string_budget_reached())
+		{
+			const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out1.count);
+			HashJoinRawMatchSink raw1{};
+			raw1.probe_phys = m1_mid_idx;
+			raw1.right_rows = m1_r1_rows;
+			raw1.right_tdcs = m1_r1_tdcs;
+			raw1.count = 0;
+			raw1.capacity = room;
+
+			uint32_t m1_cnt = 0;
+			if (!join1.ProbeBatchRaw(ctx, mid_scratch, *state1.stream_join, raw1, m1_cnt))
+				elog(ERROR, "pg_yaap: fused hash join stage 1 unexpected fallback mid-chunk");
+			cursor1->current_input_drained = false;
+
+			if (raw1.count > 0)
+			{
+				for (uint16_t b = 0; b < raw1.count; ++b)
+				{
+					const uint16_t mid_i = m1_mid_idx[b];
+					final_in_phys[b] = fp.mid_left_phys[mid_i];
+					final_r0_rows[b] = fp.mid_r0_rows[mid_i];
+					final_r0_tdcs[b] = fp.mid_r0_tdcs[mid_i];
+				}
+				if (!fp.fused_left_and_r0_cols.empty())
+				{
+					CopyRowsByResolvedMappingBatch(
+						in,
+						final_in_phys,
+						final_r0_tdcs,
+						final_r0_rows,
+						fp.fused_left_and_r0_cols.data(),
+						static_cast<uint16_t>(fp.fused_left_and_r0_cols.size()),
+						out1,
+						out1.count,
+						raw1.count);
+				}
+				if (!fp.fused_r1_cols.empty())
+				{
+					CopyUnmatchedBuildRowsBatch(
+						m1_r1_tdcs,
+						m1_r1_rows,
+						fp.fused_r1_cols.data(),
+						static_cast<uint16_t>(fp.fused_r1_cols.size()),
+						out1,
+						out1.count,
+						raw1.count);
+				}
+				out1.count = static_cast<uint16_t>(out1.count + raw1.count);
+			}
+
+			if (!cursor1->active_probe)
+				fp.mid_active = false;
+		}
+
+		if (out1.count >= PIPELINE_DEFAULT_CHUNK_SIZE || out1.string_budget_reached())
+			break;
+		if (!cursor0->active_probe && !fp.mid_active)
+			break;
+	}
+
+	const bool all_drained = (!fp.mid_active && !cursor0->active_probe);
+	state0.have_stream_input = !all_drained;
+	state1.have_stream_input = fp.mid_active;
+	*out_op0_rows = op0_emitted;
+	*out_drained = all_drained;
+	*out_result = (out1.count > 0)
+		? OperatorResultType::HAVE_MORE_OUTPUT
+		: OperatorResultType::NEED_MORE_INPUT;
+	return true;
 }
 
 /* ----------------------------------------------------------------

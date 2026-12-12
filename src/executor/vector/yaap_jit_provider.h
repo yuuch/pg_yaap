@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define YAAP_JIT_PROVIDER_ABI_VERSION 4u
+#define YAAP_JIT_PROVIDER_ABI_VERSION 5u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
@@ -193,6 +193,18 @@ typedef struct YaapJoinRightGatherCompileResult {
 	uint64_t codegen_link_ns;
 } YaapJoinRightGatherCompileResult;
 
+typedef struct YaapPrefixSortCompileResult {
+	void *context;
+	YaapCompiledTopNFilterEncodeFn topn_filter_encode_fn;
+	YaapCompiledPrefixEncodeRowsFn prefix_encode_rows_fn;
+	YaapCompiledSortRowCmpFn sort_row_cmp_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapPrefixSortCompileResult;
+
 typedef enum YaapJitObjKind {
 	YAAP_JIT_OBJ_DEFORM       = 1,
 	YAAP_JIT_OBJ_MICRO_KERNEL = 2,
@@ -200,7 +212,8 @@ typedef enum YaapJitObjKind {
 	YAAP_JIT_OBJ_JOIN_PROBE   = 4,
 	YAAP_JIT_OBJ_FUSED_PREAGG = 5,
 	YAAP_JIT_OBJ_TDC_GROUP    = 6,
-	YAAP_JIT_OBJ_JOIN_GATHER  = 7
+	YAAP_JIT_OBJ_JOIN_GATHER  = 7,
+	YAAP_JIT_OBJ_PREFIX_SORT  = 8
 } YaapJitObjKind;
 
 typedef struct YaapJitObjCacheCallbacks {
@@ -278,6 +291,11 @@ typedef struct YaapJitProviderVTable {
 											 YaapJoinRightGatherCompileResult *out,
 											 char *err_buf,
 											 size_t err_buf_len);
+	/* Step 4C: Prefix-Sort & Top-N register-direct big-endian encoder + tiebreak */
+	bool (*compile_prefix_sort_kernel)(const YaapPrefixSortJitRequest *req,
+									   YaapPrefixSortCompileResult *out,
+									   char *err_buf,
+									   size_t err_buf_len);
 } YaapJitProviderVTable;
 
 typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
@@ -370,6 +388,7 @@ yaap_jit_hash_join_request(const YaapJoinProbeJitRequest *req)
 	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
 	h = yaap_jit_fnv1a_u64(h, req->build_key_has_validity);
 	h = yaap_jit_fnv1a_u64(h, req->build_row_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->probe_mode);
 	h = yaap_jit_fnv1a_u64(h, req->build_key_validity_offset);
 	h = yaap_jit_fnv1a_u64(h, req->build_row_validity_offset);
 	h = yaap_jit_fnv1a_u64(h, req->num_keys);
@@ -440,6 +459,32 @@ yaap_jit_hash_join_right_gather_request(const YaapJoinRightGatherJitRequest *req
 	h = yaap_jit_fnv1a_u64(h, req->num_cols);
 	if (req->cols != NULL && req->num_cols > 0)
 		h = yaap_jit_fnv1a_bytes(h, req->cols, (size_t) req->num_cols * sizeof(*req->cols));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_prefix_sort_request(const YaapPrefixSortJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_PREFIX_SORT);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->n_words);
+	h = yaap_jit_fnv1a_u64(h, req->row_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->emit_topn_filter);
+	h = yaap_jit_fnv1a_u64(h, req->emit_prefix_encode);
+	h = yaap_jit_fnv1a_u64(h, req->emit_row_cmp);
+	h = yaap_jit_fnv1a_u64(h, req->num_in_cols);
+	h = yaap_jit_fnv1a_u64(h, req->row_width);
+	h = yaap_jit_fnv1a_u64(h, req->row_validity_offset);
+	h = yaap_jit_fnv1a_u64(h, req->num_prefix_keys);
+	h = yaap_jit_fnv1a_u64(h, req->num_cmp_keys);
+	if (req->prefix_keys != NULL && req->num_prefix_keys > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->prefix_keys,
+								 (size_t) req->num_prefix_keys * sizeof(*req->prefix_keys));
+	if (req->cmp_keys != NULL && req->num_cmp_keys > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->cmp_keys,
+								 (size_t) req->num_cmp_keys * sizeof(*req->cmp_keys));
 	return h == 0 ? 1ULL : h;
 }
 

@@ -82,6 +82,7 @@ struct JoinCacheKey {
 	uint8_t  opt_tier = 0;
 	uint8_t  build_key_has_validity = 0;
 	uint8_t  build_row_has_validity = 0;
+	uint8_t  probe_mode = 0;
 	uint32_t build_key_validity_offset = 0;
 	uint32_t build_row_validity_offset = 0;
 	uint16_t num_probe_cols = 0;
@@ -93,6 +94,7 @@ struct JoinCacheKey {
 		if (opt_tier != o.opt_tier ||
 			build_key_has_validity != o.build_key_has_validity ||
 			build_row_has_validity != o.build_row_has_validity ||
+			probe_mode != o.probe_mode ||
 			build_key_validity_offset != o.build_key_validity_offset ||
 			build_row_validity_offset != o.build_row_validity_offset ||
 			num_probe_cols != o.num_probe_cols ||
@@ -177,12 +179,37 @@ struct JoinGatherCacheEntry {
 	uint64_t last_use_tick = 0;
 };
 
+struct PrefixSortCacheKey {
+	uint64_t key_hash = 0;
+	uint8_t  opt_tier = 0;
+	uint8_t  n_words = 0;
+	uint8_t  row_has_validity = 0;
+	uint8_t  emit_topn_filter = 0;
+	uint8_t  emit_prefix_encode = 0;
+	uint8_t  emit_row_cmp = 0;
+	uint16_t num_in_cols = 0;
+	uint32_t row_width = 0;
+	uint32_t row_validity_offset = 0;
+	std::vector<YaapPrefixKeyABI> prefix_keys;
+	std::vector<YaapSortCmpKeyABI> cmp_keys;
+};
+
+struct PrefixSortCacheEntry {
+	PrefixSortCacheKey key;
+	void *context = nullptr;
+	YaapCompiledTopNFilterEncodeFn topn_filter_fn = nullptr;
+	YaapCompiledPrefixEncodeRowsFn prefix_encode_fn = nullptr;
+	YaapCompiledSortRowCmpFn sort_row_cmp_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
 static std::vector<MicroCacheEntry>       g_micro_cache;
 static std::vector<AggCacheEntry>         g_agg_cache;
 static std::vector<JoinCacheEntry>        g_join_cache;
 static std::vector<FusedPreAggCacheEntry> g_fused_preagg_cache;
 static std::vector<TdcGroupCacheEntry>    g_tdc_group_cache;
 static std::vector<JoinGatherCacheEntry>  g_join_gather_cache;
+static std::vector<PrefixSortCacheEntry>  g_prefix_sort_cache;
 static uint64_t g_kernel_cache_tick = 0;
 static uint64_t g_kernel_cache_epoch = 1;
 
@@ -397,6 +424,7 @@ pg_yaap_get_or_compile_join_probe_kernel(
 		if (e.key.opt_tier == req->opt_tier &&
 			e.key.build_key_has_validity == req->build_key_has_validity &&
 			e.key.build_row_has_validity == req->build_row_has_validity &&
+			e.key.probe_mode == req->probe_mode &&
 			e.key.build_key_validity_offset == req->build_key_validity_offset &&
 			e.key.build_row_validity_offset == req->build_row_validity_offset &&
 			e.key.num_probe_cols == req->num_probe_cols &&
@@ -424,6 +452,7 @@ pg_yaap_get_or_compile_join_probe_kernel(
 	key.opt_tier = req->opt_tier;
 	key.build_key_has_validity = req->build_key_has_validity;
 	key.build_row_has_validity = req->build_row_has_validity;
+	key.probe_mode = req->probe_mode;
 	key.build_key_validity_offset = req->build_key_validity_offset;
 	key.build_row_validity_offset = req->build_row_validity_offset;
 	key.num_probe_cols = req->num_probe_cols;
@@ -725,6 +754,109 @@ pg_yaap_get_or_compile_join_right_gather_kernel(
 	return true;
 }
 
+bool
+pg_yaap_get_or_compile_prefix_sort_kernel(
+	const YaapPrefixSortJitRequest *req,
+	bool cache_only,
+	YaapCompiledTopNFilterEncodeFn *out_topn_filter_fn,
+	YaapCompiledPrefixEncodeRowsFn *out_prefix_encode_fn,
+	YaapCompiledSortRowCmpFn *out_sort_row_cmp_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_topn_filter_fn != nullptr) *out_topn_filter_fn = nullptr;
+	if (out_prefix_encode_fn != nullptr) *out_prefix_encode_fn = nullptr;
+	if (out_sort_row_cmp_fn != nullptr) *out_sort_row_cmp_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr ||
+		(req->emit_topn_filter == 0 && req->emit_prefix_encode == 0 && req->emit_row_cmp == 0))
+		return false;
+
+	const uint64_t kh = yaap_jit_hash_prefix_sort_request(req);
+	const size_t n_pk = (req->prefix_keys != nullptr) ? req->num_prefix_keys : 0u;
+	const size_t n_ck = (req->cmp_keys != nullptr) ? req->num_cmp_keys : 0u;
+	for (auto &e : g_prefix_sort_cache)
+	{
+		if (e.key.key_hash == kh &&
+			e.key.opt_tier == req->opt_tier &&
+			e.key.n_words == req->n_words &&
+			e.key.row_has_validity == req->row_has_validity &&
+			e.key.emit_topn_filter == req->emit_topn_filter &&
+			e.key.emit_prefix_encode == req->emit_prefix_encode &&
+			e.key.emit_row_cmp == req->emit_row_cmp &&
+			e.key.num_in_cols == req->num_in_cols &&
+			e.key.row_width == req->row_width &&
+			e.key.row_validity_offset == req->row_validity_offset &&
+			e.key.prefix_keys.size() == n_pk &&
+			e.key.cmp_keys.size() == n_ck &&
+			(n_pk == 0 ||
+			 std::memcmp(e.key.prefix_keys.data(), req->prefix_keys,
+						 n_pk * sizeof(YaapPrefixKeyABI)) == 0) &&
+			(n_ck == 0 ||
+			 std::memcmp(e.key.cmp_keys.data(), req->cmp_keys,
+						 n_ck * sizeof(YaapSortCmpKeyABI)) == 0))
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_topn_filter_fn != nullptr) *out_topn_filter_fn = e.topn_filter_fn;
+			if (out_prefix_encode_fn != nullptr) *out_prefix_encode_fn = e.prefix_encode_fn;
+			if (out_sort_row_cmp_fn != nullptr) *out_sort_row_cmp_fn = e.sort_row_cmp_fn;
+			return true;
+		}
+	}
+	if (cache_only &&
+	    (!pg_yaap_is_jit_provider_loaded() ||
+	     !pg_yaap_jit_shm_cache_has_ready(kh, YAAP_JIT_OBJ_PREFIX_SORT)))
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_prefix_sort_kernel == nullptr)
+		return false;
+
+	YaapPrefixSortCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_prefix_sort_kernel(req, &res, err_buf, sizeof(err_buf)))
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	PrefixSortCacheKey key;
+	key.key_hash = kh;
+	key.opt_tier = req->opt_tier;
+	key.n_words = req->n_words;
+	key.row_has_validity = req->row_has_validity;
+	key.emit_topn_filter = req->emit_topn_filter;
+	key.emit_prefix_encode = req->emit_prefix_encode;
+	key.emit_row_cmp = req->emit_row_cmp;
+	key.num_in_cols = req->num_in_cols;
+	key.row_width = req->row_width;
+	key.row_validity_offset = req->row_validity_offset;
+	if (n_pk > 0)
+		key.prefix_keys.assign(req->prefix_keys, req->prefix_keys + n_pk);
+	if (n_ck > 0)
+		key.cmp_keys.assign(req->cmp_keys, req->cmp_keys + n_ck);
+
+	EvictLruIfFull(g_prefix_sort_cache, vt);
+	g_prefix_sort_cache.push_back(PrefixSortCacheEntry{
+		std::move(key),
+		res.context,
+		res.topn_filter_encode_fn,
+		res.prefix_encode_rows_fn,
+		res.sort_row_cmp_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_topn_filter_fn != nullptr) *out_topn_filter_fn = res.topn_filter_encode_fn;
+	if (out_prefix_encode_fn != nullptr) *out_prefix_encode_fn = res.prefix_encode_rows_fn;
+	if (out_sort_row_cmp_fn != nullptr) *out_sort_row_cmp_fn = res.sort_row_cmp_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: prefix sort JIT compiled pid=%d words=%u pkeys=%u ckeys=%u compile_ms=%.3f",
+			 MyProcPid, req->n_words, req->num_prefix_keys, req->num_cmp_keys,
+			 static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
 void
 pg_yaap_clear_compiled_kernel_caches() noexcept
 {
@@ -745,6 +877,7 @@ pg_yaap_clear_compiled_kernel_caches() noexcept
 	release_all(g_fused_preagg_cache);
 	release_all(g_tdc_group_cache);
 	release_all(g_join_gather_cache);
+	release_all(g_prefix_sort_cache);
 	++g_kernel_cache_epoch;
 }
 

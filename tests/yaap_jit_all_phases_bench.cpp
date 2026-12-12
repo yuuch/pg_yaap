@@ -2514,6 +2514,314 @@ TestStep3DeformTdcAndJoinGatherSuite(const YaapJitProviderVTable &vt, bool bench
 	}
 }
 
+/* ============================================================================
+ * Step 4 Suite:
+ *   1. Step 4C: Prefix-Sort & Top-N PIC JIT (TopNFilterEncode, PrefixEncodeRows<2>,
+ *      SortRowCmp across FLOAT64 NaN/-0.0, STRING_REF inline/heap TRIM_SPACES,
+ *      NULLS FIRST/LAST, and PIC .o cache round-trip + microbenchmark)
+ *   2. Step 4B: Universal 3-Stage 4x-ILP Join Probe across SEMI / LEFT / BUILD_SEMI
+ *      with Q21-style inline residual filter (l2.l_suppkey <> l1.l_suppkey)
+ *      and skip_matched_bitmap pre-filtering
+ * ============================================================================ */
+static void
+TestStep4PrefixSortAndUniversalJoinSuite(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	Check(vt.compile_prefix_sort_kernel != nullptr, "Step 4C compile_prefix_sort_kernel hook populated");
+	char err[256] = {0};
+
+	/* ---- 1. Step 4C: Prefix-Sort & Top-N PIC JIT + .o Cache Round-Trip ---- */
+	{
+		MemObjCache cache;
+		YaapJitObjCacheCallbacks cbs{&cache, MemObjCacheLookup, MemObjCacheStore, nullptr, nullptr};
+		vt.set_object_cache_callbacks(&cbs);
+
+		/* TDC row layout (40 bytes):
+		 *   col 0 @0  : FLOAT64 (revenue DESC NULLS LAST) -> prefix [0..9): 1B null + 8B f64
+		 *   col 1 @8  : STRING_REF (BPCHAR ASC NULLS FIRST, TRIM_SPACES) -> prefix [9..16): 1B null + 6B str
+		 *   col 2 @24 : INT64 (tiebreak ASC NULLS LAST)
+		 *   validity  @32 (1 byte)
+		 */
+		YaapPrefixKeyABI pkeys[2] = {
+			{YAAP_TDC_COL_FLOAT64,    YAAP_TDC_COL_FLAG_NONE,        /*asc=*/0, /*nulls_first=*/0, /*has_null=*/1, /*prefix_off=*/0, /*val_bytes=*/8, 0, /*in_col=*/0, /*null_bit=*/0, /*row_off=*/0},
+			{YAAP_TDC_COL_STRING_REF, YAAP_TDC_COL_FLAG_TRIM_SPACES, /*asc=*/1, /*nulls_first=*/1, /*has_null=*/1, /*prefix_off=*/9, /*val_bytes=*/6, 0, /*in_col=*/1, /*null_bit=*/1, /*row_off=*/8}
+		};
+		/* Top-N 1-word (8B) prefix request on col 0 (FLOAT64 DESC NULLS LAST: 1B null + 7B f64) */
+		YaapPrefixKeyABI topn_pkey = {
+			YAAP_TDC_COL_FLOAT64, YAAP_TDC_COL_FLAG_NONE, /*asc=*/0, /*nulls_first=*/0, /*has_null=*/1, /*prefix_off=*/0, /*val_bytes=*/7, 0, /*in_col=*/0, /*null_bit=*/0, /*row_off=*/0
+		};
+		YaapSortCmpKeyABI ckeys[3] = {
+			{YAAP_TDC_COL_FLOAT64,    YAAP_TDC_COL_FLAG_NONE,        /*asc=*/0, /*nulls_first=*/0, /*has_null=*/1, 0, /*null_bit=*/0, /*row_off=*/0},
+			{YAAP_TDC_COL_STRING_REF, YAAP_TDC_COL_FLAG_TRIM_SPACES, /*asc=*/1, /*nulls_first=*/1, /*has_null=*/1, 0, /*null_bit=*/1, /*row_off=*/8},
+			{YAAP_TDC_COL_INT64,      YAAP_TDC_COL_FLAG_NONE,        /*asc=*/1, /*nulls_first=*/0, /*has_null=*/1, 0, /*null_bit=*/2, /*row_off=*/24}
+		};
+
+		YaapPrefixSortJitRequest req2{};
+		req2.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req2.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req2.n_words = 2;
+		req2.row_has_validity = 1;
+		req2.emit_topn_filter = 0;
+		req2.emit_prefix_encode = 1;
+		req2.emit_row_cmp = 1;
+		req2.num_in_cols = 2;
+		req2.row_width = 40;
+		req2.row_validity_offset = 32;
+		req2.num_prefix_keys = 2;
+		req2.num_cmp_keys = 3;
+		req2.prefix_keys = pkeys;
+		req2.cmp_keys = ckeys;
+
+		YaapPrefixSortCompileResult cold{}, warm{};
+		Check(vt.compile_prefix_sort_kernel(&req2, &cold, err, sizeof(err)), "Step 4C PrefixSort<2> cold compile");
+		Check(cache.stores == 1 && cache.hits == 0, "Step 4C PrefixSort<2> .o stored");
+		vt.release_context(cold.context);
+
+		Check(vt.compile_prefix_sort_kernel(&req2, &warm, err, sizeof(err)), "Step 4C PrefixSort<2> warm .o reload");
+		Check(cache.hits == 1 && warm.ir_build_ns == 0 &&
+			  warm.prefix_encode_rows_fn != nullptr && warm.sort_row_cmp_fn != nullptr,
+			  "Step 4C PrefixSort<2> warm .o reload skipped LLVM CodeGen");
+
+		/* Build 6 TDC rows + string heap to verify DESC FLOAT64 (NaN > +Inf > 100.0 > +0.0 == -0.0 > -50.0 > NULL)
+		 * and ASC BPCHAR TRIM_SPACES + >12B heap tie-break + INT64 tie-break! */
+		const char *heap_str_a = "LONG_PREFIX_SHARED_AAA   ";
+		const char *heap_str_b = "LONG_PREFIX_SHARED_BBB";
+		char heap_buf[128]{};
+		std::memcpy(heap_buf + 0, heap_str_a, 25);
+		std::memcpy(heap_buf + 32, heap_str_b, 22);
+
+		struct TestSortEntry2 {
+			uint64_t prefix[2];
+			uint32_t block_idx;
+			uint32_t row_idx;
+		};
+		static_assert(sizeof(TestSortEntry2) == 24, "PrefixSortEntry<2> layout parity");
+
+		alignas(8) uint8_t rows[6 * 40]{};
+		auto set_row = [&](int idx, double f64, bool f_null, TdcStringRef sref, bool s_null, int64_t i64) {
+			uint8_t *rp = rows + idx * 40;
+			std::memcpy(rp + 0, &f64, 8);
+			std::memcpy(rp + 8, &sref, 16);
+			std::memcpy(rp + 24, &i64, 8);
+			rp[32] = static_cast<uint8_t>((f_null ? 1u : 0u) | (s_null ? 2u : 0u));
+		};
+		/* Expected sorted order (FLOAT64 DESC NULLS LAST, STRING ASC NULLS FIRST TRIM_SPACES, INT64 ASC):
+		 *  rank 0 -> row 3: f64 = NaN,   s = "BETA"
+		 *  rank 1 -> row 1: f64 = 100.0, s = NULL (NULLS FIRST!)
+		 *  rank 2 -> row 4: f64 = 100.0, s = "LONG_PREFIX_SHARED_AAA   " (heap >12B, trims spaces)
+		 *  rank 3 -> row 2: f64 = 100.0, s = "LONG_PREFIX_SHARED_BBB"    (heap >12B, > AAA on tie-break!)
+		 *  rank 4 -> row 5: f64 = -0.0,  s = "MAIL",     i64 = 10  (-0.0 == +0.0, "MAIL" == "MAIL   ", i64 10 < 20!)
+		 *  rank 5 -> row 0: f64 = +0.0,  s = "MAIL   ",  i64 = 20
+		 */
+		set_row(0, +0.0,            false, TdcStringRef::MakeInline("MAIL   ", 7), false, 20);
+		set_row(1, 100.0,           false, TdcStringRef::MakeInline("", 0),        true,  99);
+		set_row(2, 100.0,           false, TdcStringRef::MakeHeap(heap_str_b, 22, 32), false, 1);
+		set_row(3, std::nan("7"),   false, TdcStringRef::MakeInline("BETA", 4),    false, 1);
+		set_row(4, 100.0,           false, TdcStringRef::MakeHeap(heap_str_a, 25, 0),  false, 5);
+		set_row(5, -0.0,            false, TdcStringRef::MakeInline("MAIL", 4),    false, 10);
+
+		TestSortEntry2 entries[6]{};
+		warm.prefix_encode_rows_fn(rows, heap_buf, nullptr, 6, entries);
+
+		std::sort(entries, entries + 6, [&](const TestSortEntry2 &a, const TestSortEntry2 &b) {
+			if (a.prefix[0] != b.prefix[0]) return a.prefix[0] < b.prefix[0];
+			if (a.prefix[1] != b.prefix[1]) return a.prefix[1] < b.prefix[1];
+			return warm.sort_row_cmp_fn(rows + a.row_idx * 40, heap_buf,
+										rows + b.row_idx * 40, heap_buf) < 0;
+		});
+		const uint32_t expected_order[6] = {3, 1, 4, 2, 5, 0};
+		for (int i = 0; i < 6; ++i)
+			Check(entries[i].row_idx == expected_order[i],
+				  "Step 4C PrefixEncodeRows<2> + SortRowCmp exact total order (NaN, NULLS FIRST, >12B heap, -0.0/+0.0, BPCHAR trim)");
+
+		/* Also verify TopNFilterEncode (1-word 8B prefix screening) */
+		YaapPrefixSortJitRequest req_topn{};
+		req_topn.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req_topn.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req_topn.n_words = 1;
+		req_topn.emit_topn_filter = 1;
+		req_topn.num_in_cols = 1;
+		req_topn.num_prefix_keys = 1;
+		req_topn.prefix_keys = &topn_pkey;
+
+		YaapPrefixSortCompileResult topn_res{};
+		Check(vt.compile_prefix_sort_kernel(&req_topn, &topn_res, err, sizeof(err)) &&
+			  topn_res.topn_filter_encode_fn != nullptr,
+			  "Step 4C TopNFilterEncode compile");
+
+		double topn_vals[5] = {10.0, 500.0, -25.0, 250.0, 999.0};
+		uint64_t topn_vm[1] = {~(uint64_t{1} << 4)}; /* row 4 (999.0) is NULL -> DESC NULLS LAST => worst prefix! */
+		YaapColumnSliceABI topn_slice = {
+			reinterpret_cast<uint8_t *>(topn_vals), topn_vm, nullptr, YAAP_COL_SLICE_FLAG_FLAT, 0, 0
+		};
+		uint16_t out_idx[5]{};
+		uint64_t out_w0[5]{};
+		/* Unbounded pass (UINT64_MAX): all 5 rows survive; row 1 (500.0) < row 3 (250.0) < row 0 (10.0) < row 2 (-25.0) < row 4 (NULL) */
+		uint32_t surv = topn_res.topn_filter_encode_fn(&topn_slice, nullptr, 5, UINT64_MAX, out_idx, out_w0);
+		Check(surv == 5 && out_w0[1] < out_w0[3] && out_w0[3] < out_w0[0] && out_w0[0] < out_w0[2] && out_w0[2] < out_w0[4],
+			  "Step 4C TopNFilterEncode monotonic big-endian DESC NULLS LAST prefix ordering");
+		/* Now set bound_w0 = out_w0[3] (250.0): only row 1 (500.0) and row 3 (250.0) should survive! */
+		const uint64_t bound_250 = out_w0[3];
+		surv = topn_res.topn_filter_encode_fn(&topn_slice, nullptr, 5, bound_250, out_idx, out_w0);
+		Check(surv == 2 && out_idx[0] == 1 && out_idx[1] == 3,
+			  "Step 4C TopNFilterEncode pruned rows worse than heap bound (incl NULLS LAST)");
+
+		if (bench_mode)
+		{
+			constexpr uint16_t N = 2048;
+			std::vector<double> bv(N);
+			for (uint16_t i = 0; i < N; ++i) bv[i] = static_cast<double>((i * 97) % 10000);
+			YaapColumnSliceABI bslice = {reinterpret_cast<uint8_t *>(bv.data()), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0};
+			/* Top-10 bound ~ top 1% */
+			std::vector<uint16_t> bidx(N);
+			std::vector<uint64_t> bw0(N);
+			topn_res.topn_filter_encode_fn(&bslice, nullptr, N, UINT64_MAX, bidx.data(), bw0.data());
+			std::vector<uint64_t> sorted_w0(bw0);
+			std::sort(sorted_w0.begin(), sorted_w0.end());
+			const uint64_t tight_bound = sorted_w0[20];
+
+			constexpr int kIters = 5000;
+			uint64_t kept_sum = 0;
+			const uint64_t t0 = NowNs();
+			for (int it = 0; it < kIters; ++it)
+				kept_sum += topn_res.topn_filter_encode_fn(&bslice, nullptr, N, tight_bound, bidx.data(), bw0.data());
+			const uint64_t dt = NowNs() - t0;
+			const double total_rows = static_cast<double>(kIters) * N;
+			std::printf("[Step 4C] TopNFilterEncode FLOAT64 DESC (~1%% survivor rate, %.1fM rows, kept=%llu): %.3f ns/row (%.1f Mrows/s)\n",
+						total_rows / 1e6, static_cast<unsigned long long>(kept_sum),
+						dt / total_rows, total_rows / (dt / 1e3));
+		}
+
+		vt.release_context(topn_res.context);
+		vt.release_context(warm.context);
+		vt.set_object_cache_callbacks(nullptr);
+	}
+
+	/* ---- 2. Step 4B: Universal 3-Stage Join Probe (SEMI / LEFT / BUILD_SEMI + Residual Filter) ---- */
+	{
+		/* Build table: 3 rows with key = l_orderkey (INT32 @0) and payload = l_suppkey (INT32 @0):
+		 *   build 0: orderkey=100, suppkey=10
+		 *   build 1: orderkey=100, suppkey=20
+		 *   build 2: orderkey=200, suppkey=30
+		 * Residual filter (Q21-like): probe.l_suppkey (col 1) <> build.l_suppkey (@0)
+		 */
+		int32_t b_keys[3] = {100, 100, 200};
+		int32_t b_pay[3]  = { 10,  20,  30};
+		const uint8_t *seg_bases[2] = {
+			reinterpret_cast<const uint8_t *>(b_keys),
+			reinterpret_cast<const uint8_t *>(b_pay)
+		};
+		uint64_t key_refs[3] = {(uint64_t{0} << 32) | 0u, (uint64_t{4} << 32) | 0u, (uint64_t{8} << 32) | 0u};
+		uint64_t row_refs[3] = {(uint64_t{0} << 32) | 1u, (uint64_t{4} << 32) | 1u, (uint64_t{8} << 32) | 1u};
+
+		const uint64_t h100 = RefMix64(RefHashCombine(0x9ae16a3b2f90404fULL, 100u, 0) ^ 1ULL);
+		const uint64_t h200 = RefMix64(RefHashCombine(0x9ae16a3b2f90404fULL, 200u, 0) ^ 1ULL);
+		uint32_t bucket_offsets[1] = {0};
+		uint32_t bucket_masks[1]   = {7};
+		uint32_t heads[8];
+		std::memset(heads, 0xFF, sizeof(heads));
+		uint16_t salts[3] = {
+			static_cast<uint16_t>(h100 >> 48),
+			static_cast<uint16_t>(h100 >> 48),
+			static_cast<uint16_t>(h200 >> 48)
+		};
+		uint32_t links[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+		/* Chain build 0 -> build 1 into bucket(h100), build 2 into bucket(h200) */
+		const uint32_t bkt100 = static_cast<uint32_t>(h100) & 7u;
+		const uint32_t bkt200 = static_cast<uint32_t>(h200) & 7u;
+		heads[bkt100] = 0;
+		links[0] = 1;
+		links[1] = UINT32_MAX;
+		if (bkt200 == bkt100) { links[1] = 2; } else { heads[bkt200] = 2; }
+
+		YaapJoinHashTableABI ht{};
+		ht.bucket_offsets = bucket_offsets;
+		ht.bucket_masks = bucket_masks;
+		ht.batch_heads = heads;
+		ht.salts = salts;
+		ht.links = links;
+		ht.key_refs_u64 = key_refs;
+		ht.segment_bases = seg_bases;
+		ht.partition_mask = 1ULL;
+		ht.partition_shift = 63;
+		ht.partition_mask32 = 0;
+		ht.batch_row_count = 3;
+		ht.segment_count = 2;
+		ht.row_refs_u64 = row_refs;
+
+		YaapJoinKeyColABI jkey = {YAAP_JOIN_COL_INT32, 0, 0, 0, 0, 0};
+		YaapJoinResidualFilterABI jflt = {YAAP_MICRO_CMP_NE, YAAP_JOIN_COL_INT32, 1, 0, 0, 0};
+
+		/* Probe rows (4 rows, all-valid dense fast path):
+		 *   row 0: orderkey=100, suppkey=10 -> build 0 fails (10==10), build 1 matches (10<>20)!
+		 *   row 1: orderkey=200, suppkey=30 -> build 2 fails (30==30) -> NO match!
+		 *   row 2: orderkey=100, suppkey=99 -> BOTH build 0 (99<>10) and build 1 (99<>20) match!
+		 *   row 3: orderkey=999, suppkey=10 -> bucket miss -> NO match!
+		 */
+		int32_t p_okey[4] = {100, 200, 100, 999};
+		int32_t p_skey[4] = { 10,  30,  99,  10};
+		YaapColumnSliceABI pcols[2] = {
+			{reinterpret_cast<uint8_t *>(p_okey), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(p_skey), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0}
+		};
+		uint16_t phys4[4] = {0, 1, 2, 3};
+
+		auto compile_mode = [&](uint8_t mode) {
+			YaapJoinProbeJitRequest req{};
+			req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+			req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+			req.probe_mode = mode;
+			req.num_keys = 1;
+			req.num_filters = 1;
+			req.num_probe_cols = 2;
+			req.keys = &jkey;
+			req.filters = &jflt;
+			YaapJoinProbeJitCompileResult res{};
+			Check(vt.compile_join_probe_kernel(&req, &res, err, sizeof(err)) &&
+				  res.probe_batch_fn != nullptr,
+				  "Step 4B universal probe_batch_fn compile");
+			return res;
+		};
+
+		/* Test SEMI mode: row 0 matches (build 1), row 1 misses, row 2 matches ONCE (short-circuits!), row 3 misses */
+		{
+			auto res = compile_mode(YAAP_JOIN_PROBE_MODE_SEMI);
+			uint16_t out_p[8]{}; uint32_t out_b[8]{}; uint16_t consumed = 0, rsalt = 0; uint32_t rbuild = UINT32_MAX;
+			int32_t n = res.probe_batch_fn(pcols, phys4, 4, &ht, 8, out_p, out_b, &consumed, &rbuild, &rsalt);
+			Check(n == 2 && consumed == 4 && out_p[0] == 0 && out_b[0] == 1 && out_p[1] == 2 && out_b[1] == 0,
+				  "Step 4B SEMI probe_batch_fn with Q21 residual <> filter short-circuited accurately");
+			vt.release_context(res.context);
+		}
+
+		/* Test LEFT mode: row 0 -> (0,1), row 1 -> (1,UINT32_MAX), row 2 -> (2,0),(2,1), row 3 (NULL) -> (3,UINT32_MAX) */
+		{
+			auto res = compile_mode(YAAP_JOIN_PROBE_MODE_LEFT);
+			uint16_t out_p[8]{}; uint32_t out_b[8]{}; uint16_t consumed = 0, rsalt = 0; uint32_t rbuild = UINT32_MAX;
+			int32_t n = res.probe_batch_fn(pcols, phys4, 4, &ht, 8, out_p, out_b, &consumed, &rbuild, &rsalt);
+			Check(n == 5 && consumed == 4 &&
+				  out_p[0] == 0 && out_b[0] == 1 &&
+				  out_p[1] == 1 && out_b[1] == UINT32_MAX &&
+				  out_p[2] == 2 && out_b[2] == 0 &&
+				  out_p[3] == 2 && out_b[3] == 1 &&
+				  out_p[4] == 3 && out_b[4] == UINT32_MAX,
+				  "Step 4B LEFT probe_batch_fn emitted exact matched + UINT32_MAX unmatched rows");
+			vt.release_context(res.context);
+		}
+
+		/* Test BUILD_SEMI mode with skip_matched_bitmap (build row 1 pre-marked as already matched!) */
+		{
+			uint32_t skip_bm[1] = {(1u << 1)}; /* build 1 already matched */
+			ht.skip_matched_bitmap = skip_bm;
+			auto res = compile_mode(YAAP_JOIN_PROBE_MODE_BUILD_SEMI);
+			uint16_t out_p[8]{}; uint32_t out_b[8]{}; uint16_t consumed = 0, rsalt = 0; uint32_t rbuild = UINT32_MAX;
+			int32_t n = res.probe_batch_fn(pcols, phys4, 4, &ht, 8, out_p, out_b, &consumed, &rbuild, &rsalt);
+			/* Row 0 skipped build 1 (already matched) and rejected build 0 (10==10); Row 2 skipped build 1 and emitted build 0! */
+			Check(n == 1 && consumed == 4 && out_p[0] == 2 && out_b[0] == 0,
+				  "Step 4B BUILD_SEMI probe_batch_fn skipped pre-matched build bits in skip_matched_bitmap");
+			vt.release_context(res.context);
+		}
+	}
+}
+
 }  // namespace
 
 int
@@ -2549,6 +2857,7 @@ main(int argc, char **argv)
 	TestStep1HardeningSuite(vt);
 	TestStep2FusedPreAggSuite(vt, bench_mode);
 	TestStep3DeformTdcAndJoinGatherSuite(vt, bench_mode);
+	TestStep4PrefixSortAndUniversalJoinSuite(vt, bench_mode);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

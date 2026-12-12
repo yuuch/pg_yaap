@@ -786,13 +786,35 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	const uint16_t *chunk_slots = global.chunk_slots.empty() ? nullptr : global.chunk_slots.data();
 	uint64_t cached_global_bound = pg_atomic_read_u64(&global.payload->global_worst_w0);
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	uint16_t jit_surviving_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint64_t jit_surviving_w0[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint32_t jit_surviving_count = 0;
+	const uint64_t eff_screen_bound = (local.heap_built && !local.heap.empty())
+		? std::min<uint64_t>(cached_global_bound, local.heap[0].prefix_w0)
+		: cached_global_bound;
+	const bool used_jit_screen = !in.has_selection && TryJitTopNFilterEncode(
+		plan, global.layout, in, chunk_slots, eff_screen_bound,
+		jit_surviving_rows, jit_surviving_w0, &jit_surviving_count,
+		local.jit_epoch, local.jit_observed_rows, local.jit_topn_fn, local.jit_topn_ineligible);
+	if (used_jit_screen && jit_surviving_count == 0)
+		return SinkResultType::NEED_MORE_INPUT;
+
+	const uint32_t iter_limit = used_jit_screen
+		? jit_surviving_count
+		: static_cast<uint32_t>(in.count);
+
+	for (uint32_t iter_idx = 0; iter_idx < iter_limit; ++iter_idx)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = used_jit_screen
+			? jit_surviving_rows[iter_idx]
+			: static_cast<uint16_t>(iter_idx);
+		if (PipelineCancelRequestedEvery(ctx, iter_idx))
 			return SinkResultType::FINISHED;
 
 		/* Step 1: 8-byte zero-copy prefix encode + cross-process atomic bound prune. */
-		const uint64_t w0 = plan.EncodeChunkRowPrefix8(global.layout, in, row_idx, chunk_slots);
+		const uint64_t w0 = used_jit_screen
+			? jit_surviving_w0[iter_idx]
+			: plan.EncodeChunkRowPrefix8(global.layout, in, row_idx, chunk_slots);
 		if (w0 > cached_global_bound)
 			continue;
 

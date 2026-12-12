@@ -1802,7 +1802,8 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
 				CombineTdcIntoGlobal(ctx, global, global_part,
-					static_cast<const TupleDataCollection *>(lease.data), partition_id);
+					static_cast<const TupleDataCollection *>(lease.data), partition_id,
+					!local_part.bypass_local_aht);
 			});
 		}
 		PG_CATCH();

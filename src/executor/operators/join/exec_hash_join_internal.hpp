@@ -29,6 +29,7 @@ extern "C" {
 #include "operators/join/exec_hash_join_fast_probe.hpp"
 #include "operators/scan/exec_seq_scan.hpp"
 #include "row_store/tuple_data_collection.hpp"
+#include "row_store/tuple_data_jit.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "buffer_manager/yaap_segment_row_refs.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
@@ -254,32 +255,67 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 	                    const uint8_t *row_ptr,
 	                    uint64_t &out_hash)
 {
-	if (layout == nullptr || row_ptr == nullptr || layout->column_count != 1)
+	(void) tdc;
+	if (layout == nullptr || row_ptr == nullptr)
 		return false;
-	if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0))
-		return false;
-	const TdcColumnDesc &col = layout->columns[0];
-	switch (col.kind)
+	if (layout->column_count == 1)
 	{
-		case TdcColumnKind::INT32:
-		{
-			int32_t v;
-			std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-			out_hash = HashSingleGroupInt32Value(v);
-			return true;
-		}
-		case TdcColumnKind::INT64:
-		{
-			int64_t v;
-			std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-			out_hash = HashSingleGroupInt64Value(v);
-			return true;
-		}
-		case TdcColumnKind::INT128:
-		case TdcColumnKind::FLOAT64:
-		case TdcColumnKind::STRING_REF:
-		default:
+		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0))
 			return false;
+		const TdcColumnDesc &col = layout->columns[0];
+		switch (col.kind)
+		{
+			case TdcColumnKind::UINT8:
+			{
+				uint8_t v = row_ptr[col.offset];
+				out_hash = HashSingleGroupInt64Value(static_cast<int64_t>(v));
+				return true;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				out_hash = HashSingleGroupInt32Value(static_cast<int32_t>(static_cast<uint16_t>(v)));
+				return true;
+			}
+			case TdcColumnKind::INT32:
+			{
+				int32_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				out_hash = HashSingleGroupInt32Value(v);
+				return true;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				out_hash = HashSingleGroupInt32Value(static_cast<int32_t>(v));
+				return true;
+			}
+			case TdcColumnKind::INT64:
+			{
+				int64_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				out_hash = HashSingleGroupInt64Value(v);
+				return true;
+			}
+			default:
+				return false;
+		}
+	}
+	if (layout->column_count == 2 &&
+		layout->columns[0].kind == TdcColumnKind::INT32 &&
+		layout->columns[1].kind == TdcColumnKind::INT32)
+	{
+		if (layout->validity_width > 0 &&
+			(TupleDataLayoutColumnIsNull(layout, row_ptr, 0) ||
+			 TupleDataLayoutColumnIsNull(layout, row_ptr, 1)))
+			return false;
+		int32_t v0, v1;
+		std::memcpy(&v0, row_ptr + layout->columns[0].offset, sizeof(v0));
+		std::memcpy(&v1, row_ptr + layout->columns[1].offset, sizeof(v1));
+		out_hash = HashPairGroupInt32Values(v0, v1);
+		return true;
 	}
 	return false;
 }

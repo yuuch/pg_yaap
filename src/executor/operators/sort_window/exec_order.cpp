@@ -16,6 +16,7 @@ extern "C" {
 #include "common/pipeline_types.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/prefix_sort.hpp"
+#include "row_store/tuple_data_jit.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
@@ -1387,10 +1388,43 @@ ExecOrder::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	const TupleDataLayout *layout = global.payload_layout;
 	const size_t row_w = layout->row_width;
 
+	LocalTdcGroupJitSlot *jit_slot = (!in.has_selection && pg_yaap_jit_is_enabled())
+		? ResolveTdcGroupJitSlot(layout, in.count)
+		: nullptr;
+	YaapColumnSliceABI in_slices[kMaxTdcGroupJitCols];
+	const bool use_jit_scatter = (jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr);
+	if (use_jit_scatter)
+	{
+		for (uint16_t c = 0; c < jit_slot->num_in_cols; ++c)
+			in_slices[c] = yaap::core::jit::BindReadColumnSlice(in, jit_slot->in_slots[c]);
+		const size_t want_cap = local.row_bytes.size() + static_cast<size_t>(in.count) * row_w;
+		if (local.row_bytes.capacity() < want_cap && want_cap <= local.flush_bytes_threshold + row_w * 64u)
+			local.row_bytes.reserve(want_cap);
+	}
+
 	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
 	{
 		if (PipelineCancelRequestedEvery(ctx, row_idx))
 			return SinkResultType::FINISHED;
+
+		if (use_jit_scatter)
+		{
+			if (local.row_count > 0 &&
+			    (local.row_count >= kLocalRunMaxRows ||
+			     local.row_bytes.size() + local.str_heap.size() + row_w >= local.flush_bytes_threshold ||
+			     (local.row_count >= 4096u && (row_idx & 63u) == 0u && RuntimeOverSoftMemoryLimit(ctx))))
+			{
+				FlushLocalRunToShared(ctx, global, local);
+			}
+			const size_t base = local.row_bytes.size();
+			local.row_bytes.resize(base + row_w);
+			if (jit_slot->scatter_init_fn(in_slices, row_idx, local.row_bytes.data() + base) > 0)
+			{
+				++local.row_count;
+				continue;
+			}
+			local.row_bytes.resize(base);
+		}
 
 		const uint32_t row_str_bytes =
 			TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, row_idx);

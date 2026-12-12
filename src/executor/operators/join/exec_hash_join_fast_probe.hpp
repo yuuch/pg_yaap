@@ -44,6 +44,7 @@ struct HashJoinFastProbeState {
 	std::vector<YaapJoinKeyColABI> jit_keys;
 	std::vector<YaapJoinResidualFilterABI> jit_filters;
 	std::vector<uint16_t> jit_probe_slots;
+	mutable uint64_t jit_epoch = 0;
 	mutable uint32_t jit_observed_chunks = 0;
 	mutable YaapCompiledJoinHashBatchFn jit_hash_batch_fn = nullptr;
 	mutable YaapCompiledJoinMatchKeyFn jit_match_key_fn = nullptr;
@@ -81,6 +82,15 @@ struct HashJoinSimpleBatchFilter {
 	uint16_t build_col_offset = 0;
 	uint16_t build_col_idx = UINT16_MAX;
 	const TupleDataLayout *build_layout = nullptr;
+};
+
+/* Optional zero-materialization raw match sink for multi-join probe chain fusion. */
+struct HashJoinRawMatchSink {
+	uint16_t *probe_phys = nullptr;
+	const uint8_t **right_rows = nullptr;
+	const TupleDataCollection **right_tdcs = nullptr;
+	uint16_t count = 0;
+	uint16_t capacity = PIPELINE_DEFAULT_CHUNK_SIZE;
 };
 
 void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
@@ -160,7 +170,8 @@ bool TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			       bool perfect_hash = false,
 			       int64_t perfect_min_key = 0,
 			       uint32_t perfect_range = 0,
-			       bool perfect_has_duplicates = true);
+			       bool perfect_has_duplicates = true,
+			       HashJoinRawMatchSink *raw_sink = nullptr);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

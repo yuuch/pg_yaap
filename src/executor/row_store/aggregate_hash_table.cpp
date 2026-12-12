@@ -1286,6 +1286,32 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
 	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
 	const bool has_strings = LayoutHasStringCols(layout);
+	bool has_list_agg = false;
+	const TdcAggregateDesc *const aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (aggs[a].kind == TdcAggKind::LIST_AGG)
+		{
+			has_list_agg = true;
+			break;
+		}
+	}
+	const bool fast_fixed_copy = (!has_strings && !has_list_agg);
+	const uint32_t row_width = layout->row_width;
+	const bool fast_single_int_key =
+		(!has_strings && layout->column_count == 1 &&
+		 (layout->columns[0].kind == TdcColumnKind::INT32 ||
+		  layout->columns[0].kind == TdcColumnKind::INT64));
+	const uint16_t key0_off = fast_single_int_key ? layout->columns[0].offset : 0u;
+	const uint16_t key0_bytes = fast_single_int_key
+		? (layout->columns[0].kind == TdcColumnKind::INT64 ? 8u : 4u)
+		: 0u;
+	const bool has_validity = (layout->validity_width > 0);
+	const uint32_t val_off = has_validity ? TupleDataLayoutValidityOffset(layout) : 0u;
+	const bool fast_single_agg = (layout->aggregate_count == 1);
+	const TdcAggKind agg0_kind = fast_single_agg ? aggs[0].kind : TdcAggKind::COUNT_STAR;
+	const uint16_t agg0_off = fast_single_agg ? aggs[0].offset : 0u;
+
 	auto *row_refs_table = static_cast<buffer::YaapSegmentRowRefTable *>(
 		dsa_get_address(dsa, aht->row_refs_dp));
 	if (row_refs_table == nullptr)
@@ -1317,6 +1343,8 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 
 	for (uint32_t i = 0; i < count; ++i)
 	{
+		if (i + 8u < count)
+			__builtin_prefetch(TupleDataCollectionGetRowConst(src_tdc, start_row + i + 8u), 0, 1);
 		const uint8_t *src_row = TupleDataCollectionGetRowConst(src_tdc, start_row + i);
 		const uint64_t hash = hashes[i];
 		const uint16_t tag = AggregateHashTableSalt(hash);
@@ -1365,7 +1393,10 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 						hit_stores[1] = nullptr;
 					}
 
-					CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
+					if (fast_fixed_copy)
+						std::memcpy(canonical_row, src_row, row_width);
+					else
+						CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
 					const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
 						buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
 					if (ref_id != global_row_index)
@@ -1386,6 +1417,10 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 									aht->capacity)));
 			continue;
 		}
+
+		const uint8_t src_null = (fast_single_int_key && has_validity)
+			? static_cast<uint8_t>(src_row[val_off] & 1u)
+			: 0u;
 
 		for (uint32_t g = 0; g < max_groups; ++g)
 		{
@@ -1435,9 +1470,70 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 				if (store != nullptr && ref->row_index < pg_atomic_read_u32(&store->row_count))
 				{
 					uint8_t *existing_row = TupleDataCollectionGetRow(store, ref->row_index);
-					if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
+					bool key_matched = false;
+					if (fast_single_int_key)
 					{
-						CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+						if (!has_validity)
+						{
+							key_matched = (std::memcmp(existing_row + key0_off,
+								src_row + key0_off, key0_bytes) == 0);
+						}
+						else
+						{
+							const uint8_t dst_null = static_cast<uint8_t>(existing_row[val_off] & 1u);
+							key_matched = (dst_null == src_null) &&
+								(src_null != 0u || std::memcmp(existing_row + key0_off,
+									src_row + key0_off, key0_bytes) == 0);
+						}
+					}
+					else
+					{
+						key_matched = MatchGroupRow(layout, store, existing_row, src_tdc, src_row);
+					}
+					if (key_matched)
+					{
+						if (fast_single_agg)
+						{
+							switch (agg0_kind)
+							{
+								case TdcAggKind::SUM_NUMERIC:
+								case TdcAggKind::AVG_NUMERIC:
+									yaap::core::agg_kernels::DecimalSumStateOps::Combine(
+										existing_row + agg0_off, src_row + agg0_off);
+									break;
+								case TdcAggKind::COUNT_STAR:
+								case TdcAggKind::COUNT_NONNULL:
+								case TdcAggKind::COUNT_DISTINCT_NONNULL:
+								{
+									int64_t dv, sv;
+									std::memcpy(&dv, existing_row + agg0_off, sizeof(dv));
+									std::memcpy(&sv, src_row + agg0_off, sizeof(sv));
+									dv += sv;
+									std::memcpy(existing_row + agg0_off, &dv, sizeof(dv));
+									break;
+								}
+								case TdcAggKind::SUM_INT64:
+								{
+									int64_t ds, ss, dc, sc;
+									std::memcpy(&ds, existing_row + agg0_off, sizeof(ds));
+									std::memcpy(&ss, src_row + agg0_off, sizeof(ss));
+									std::memcpy(&dc, existing_row + agg0_off + 8, sizeof(dc));
+									std::memcpy(&sc, src_row + agg0_off + 8, sizeof(sc));
+									ds += ss;
+									dc += sc;
+									std::memcpy(existing_row + agg0_off, &ds, sizeof(ds));
+									std::memcpy(existing_row + agg0_off + 8, &dc, sizeof(dc));
+									break;
+								}
+								default:
+									CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+									break;
+							}
+						}
+						else if (layout->aggregate_count > 0)
+						{
+							CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+						}
 						done = true;
 						break;
 					}
@@ -1485,7 +1581,10 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					hit_stores[1] = nullptr;
 				}
 
-				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
+				if (fast_fixed_copy)
+					std::memcpy(canonical_row, src_row, row_width);
+				else
+					CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
 				const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
 					buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
 				if (ref_id != global_row_index)

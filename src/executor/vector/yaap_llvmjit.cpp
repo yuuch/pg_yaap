@@ -2625,5 +2625,6 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->compile_fused_preagg_kernel = yaap_llvmjit_compile_fused_preagg_kernel;
 	out_vtable->compile_tdc_group_kernel = yaap_llvmjit_compile_tdc_group_kernel;
 	out_vtable->compile_join_right_gather_kernel = yaap_llvmjit_compile_join_right_gather_kernel;
+	out_vtable->compile_prefix_sort_kernel = yaap_llvmjit_compile_prefix_sort_kernel;
 	return true;
 }

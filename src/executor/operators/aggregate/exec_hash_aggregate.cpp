@@ -1069,6 +1069,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		{
 			state->local_aht_bypassed = true;
 			state->local_aht_checked = true;
+			state->l1_preagg_bypassed = true;
 			if (auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
 				slabs != nullptr && slot < global.payload->local_state_slot_count)
 			{
@@ -1529,11 +1530,6 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 		return;
 	if (local.local_insert_count * 10u < local.local_probe_count * 9u)
 		return;
-	for (uint32_t p = 0; p < local.partition_count; ++p)
-	{
-		if (local.local_partitions[p].segment_backed)
-			return;
-	}
 	local.local_aht_bypassed = true;
 	local.l1_preagg_bypassed = true;
 	local.InvalidateL1PreAggTable();
@@ -1863,26 +1859,69 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			if (state == nullptr)
 				elog(ERROR, "pg_yaap: local segmented hash aggregate buffer state missing");
 			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
-			for (uint16_t i = 0; i < probe_count; ++i)
+			if (part.bypass_local_aht)
 			{
-				const uint16_t r = part_rows[i];
-				TupleDataCollection *row_store = nullptr;
-				uint8_t *row = nullptr;
-				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
-				if (aht == nullptr)
-					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
-				if (AggregateHashTableNeedsResizeForCount(
-					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
+				const uint32_t val_off = (local.layout->validity_width > 0)
+					? TupleDataLayoutValidityOffset(local.layout)
+					: 0u;
+				const uint32_t row_width = local.layout->row_width;
+				uint16_t done = 0;
+				while (done < probe_count)
 				{
-					GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
-					aht = ResolveAht(ctx.dsa, part.aht_dp);
+					buffer::YaapSegmentedRowHandle first_handle{};
+					TupleDataCollection *row_store = nullptr;
+					uint8_t *dst_base = nullptr;
+					const uint32_t take32 = buffer::YaapSegmentedTdcReserveZeroHeapBatch(
+						ctx.dsa, state, &writer,
+						static_cast<uint32_t>(probe_count - done),
+						&first_handle, &row_store, &dst_base);
+					if (take32 == 0 || row_store == nullptr || dst_base == nullptr)
+						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+									 errmsg("pg_yaap: segmented local bypass aggregate row reserve failed")));
+					const uint16_t take = static_cast<uint16_t>(take32);
+					std::memset(dst_base, 0, static_cast<size_t>(take) * row_width);
+					for (uint16_t i = 0; i < take; ++i)
+					{
+						const uint16_t r = part_rows[done + i];
+						uint8_t *row_ptr = dst_base + static_cast<size_t>(i) * row_width;
+						if (key_has_nulls && run_key_nulls[r] != 0)
+							row_ptr[val_off] |= 1u;
+						else
+							std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
+						ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+					}
+					part.segment_row_count += take;
+					done = static_cast<uint16_t>(done + take);
 				}
-				const bool inserted = AggregateHashTableFindOrInsertSegmented(
-					aht, ctx.dsa, part.segment_arena_dp,
-					state, &writer, &part.segment_row_count, local.layout, in, r,
-					hashes[r], &row_store, &row);
-				(void) inserted;
-				ApplyPreAggDelta(agg, row, run_sum128[r], run_sum64[r], run_cnt[r]);
+			}
+			else
+			{
+				for (uint16_t i = 0; i < probe_count; ++i)
+				{
+					const uint16_t r = part_rows[i];
+					TupleDataCollection *row_store = nullptr;
+					uint8_t *row = nullptr;
+					auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
+					if (aht == nullptr)
+						elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
+					if (AggregateHashTableNeedsResizeForCount(
+						aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
+					{
+						GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
+						aht = ResolveAht(ctx.dsa, part.aht_dp);
+					}
+					const bool inserted = AggregateHashTableFindOrInsertSegmented(
+						aht, ctx.dsa, part.segment_arena_dp,
+						state, &writer, &part.segment_row_count, local.layout, in, r,
+						hashes[r], &row_store, &row);
+					if (!local.local_aht_checked)
+					{
+						++local.local_probe_count;
+						if (inserted)
+							++local.local_insert_count;
+					}
+					ApplyPreAggDelta(agg, row, run_sum128[r], run_sum64[r], run_cnt[r]);
+				}
 			}
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
@@ -2013,7 +2052,8 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 		}
 	}
 
-	MaybeEnableLocalAhtBypass(ctx, local, 16384u);
+	if (local.partition_count > 0 && !local.local_partitions[0].segment_backed)
+		MaybeEnableLocalAhtBypass(ctx, local, 16384u);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)
@@ -2281,38 +2321,87 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			if (state == nullptr)
 				elog(ERROR, "pg_yaap: local segmented hash aggregate buffer state missing");
 			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
-			const bool decimal_special_input = DecimalAggInputMayHaveSpecial(local.layout, in);
-			for (uint16_t i = 0; i < probe_count; ++i)
+			const bool has_aggs = local.layout->aggregate_count > 0;
+			const bool decimal_special_input = has_aggs && DecimalAggInputMayHaveSpecial(local.layout, in);
+			if (part.bypass_local_aht)
 			{
-				const uint16_t row_idx = part_rows[i];
-				TupleDataCollection *row_store = nullptr;
-				uint8_t *row = nullptr;
-				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
-				if (aht == nullptr)
-					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
-				if (AggregateHashTableNeedsResizeForCount(
-					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
+				const uint32_t row_width = local.layout->row_width;
+				uint16_t done = 0;
+				while (done < probe_count)
 				{
-					GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
-					aht = ResolveAht(ctx.dsa, part.aht_dp);
+					buffer::YaapSegmentedRowHandle first_handle{};
+					TupleDataCollection *row_store = nullptr;
+					uint8_t *dst_base = nullptr;
+					const uint32_t take32 = buffer::YaapSegmentedTdcReserveZeroHeapBatch(
+						ctx.dsa, state, &writer,
+						static_cast<uint32_t>(probe_count - done),
+						&first_handle, &row_store, &dst_base);
+					if (take32 == 0 || row_store == nullptr || dst_base == nullptr)
+						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+									 errmsg("pg_yaap: segmented local bypass aggregate row reserve failed")));
+					const uint16_t take = static_cast<uint16_t>(take32);
+					std::memset(dst_base, 0, static_cast<size_t>(take) * row_width);
+					for (uint16_t i = 0; i < take; ++i)
+					{
+						const uint16_t row_idx = part_rows[done + i];
+						uint8_t *cand_row = dst_base + static_cast<size_t>(i) * row_width;
+						ScatterGroupOnly(local.layout, row_store, cand_row, in, row_idx);
+						if (has_aggs)
+						{
+							if (decimal_special_input)
+								UpdateAggregatesSpecial(local.layout, cand_row, in, row_idx,
+									row_store, ctx.dsa, state);
+							else
+								UpdateAggregates(local.layout, cand_row, in, row_idx,
+									row_store, ctx.dsa, state);
+						}
+					}
+					part.segment_row_count += take;
+					done = static_cast<uint16_t>(done + take);
 				}
-				const bool inserted = AggregateHashTableFindOrInsertSegmented(
-					aht, ctx.dsa, part.segment_arena_dp,
-					state, &writer, &part.segment_row_count, local.layout, in, row_idx,
-					hashes[row_idx], &row_store, &row);
-				(void) inserted;
-				if (local.active_miss_tag_hashes != nullptr && !local.l1_preagg_table.empty())
+			}
+			else
+			{
+				for (uint16_t i = 0; i < probe_count; ++i)
 				{
-					const uint64_t th = local.active_miss_tag_hashes[row_idx];
-					if (th != 0)
-						local.l1_preagg_table[th & HashAggLocalSinkState::kL1PreAggMask] = {th, row};
+					const uint16_t row_idx = part_rows[i];
+					TupleDataCollection *row_store = nullptr;
+					uint8_t *row = nullptr;
+					auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
+					if (aht == nullptr)
+						elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
+					if (AggregateHashTableNeedsResizeForCount(
+						aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
+					{
+						GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
+						aht = ResolveAht(ctx.dsa, part.aht_dp);
+					}
+					const bool inserted = AggregateHashTableFindOrInsertSegmented(
+						aht, ctx.dsa, part.segment_arena_dp,
+						state, &writer, &part.segment_row_count, local.layout, in, row_idx,
+						hashes[row_idx], &row_store, &row);
+					if (!local.local_aht_checked)
+					{
+						++local.local_probe_count;
+						if (inserted)
+							++local.local_insert_count;
+					}
+					if (local.active_miss_tag_hashes != nullptr && !local.l1_preagg_table.empty())
+					{
+						const uint64_t th = local.active_miss_tag_hashes[row_idx];
+						if (th != 0)
+							local.l1_preagg_table[th & HashAggLocalSinkState::kL1PreAggMask] = {th, row};
+					}
+					if (has_aggs)
+					{
+						if (decimal_special_input)
+							UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store, ctx.dsa,
+								state);
+						else
+							UpdateAggregates(local.layout, row, in, row_idx, row_store, ctx.dsa,
+								state);
+					}
 				}
-				if (decimal_special_input)
-					UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store, ctx.dsa,
-						ResolveBufferState(ctx));
-				else
-					UpdateAggregates(local.layout, row, in, row_idx, row_store, ctx.dsa,
-						ResolveBufferState(ctx));
 			}
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
@@ -2494,7 +2583,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		}
 	}
 
-	MaybeEnableLocalAhtBypass(ctx, local, 131072u);
+	MaybeEnableLocalAhtBypass(ctx, local, 32768u);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)
@@ -2519,13 +2608,21 @@ ExecHashAggregate::TrySinkFusedFilterProjection(ExecCtx &ctx,
 		return false;
 
 	const bool single_state = IsSingleStateAggregate(local.layout);
-	/* Only enable the 512-slot L1 Pre-Agg cache when estimated group cardinality
-	 * can plausibly benefit from a 512-entry L1 directory (<= 2048 groups);
-	 * high-cardinality GROUP BY (e.g. millions of orderkeys) goes straight to
-	 * Phase 1 Filter+Proj + partitioned radix HashAggregate without L1 misses. */
-	if (!single_state &&
-		(local.local_aht_bypassed || local.l1_preagg_bypassed || local.max_groups > 2048u))
-		return false;
+	/* Allow up to 131,072 planner-estimated groups so multi-join low-cardinality
+	 * aggregations whose group count is overestimated by the planner (e.g. Q09
+	 * 175 groups, Q07 4 groups) still fuse [Filter?] -> [Projection] -> L1 Pre-Agg,
+	 * while gating out true medium/high-cardinality streams as soon as warmup
+	 * probes observe >50% new group insertions. */
+	if (!single_state)
+	{
+		if (local.local_probe_count >= 2048u &&
+			local.local_insert_count * 2u > local.local_probe_count)
+		{
+			local.l1_preagg_bypassed = true;
+		}
+		if (local.local_aht_bypassed || local.l1_preagg_bypassed || local.max_groups > 131072u)
+			return false;
+	}
 
 	if (!local.fused_preagg_cache)
 		local.fused_preagg_cache = std::make_unique<FusedPreAggPlanCache>();

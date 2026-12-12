@@ -1390,25 +1390,38 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 	if (in.has_any_constant())
 		in.materialize_constants();
 	bool chunk_has_null_key = false;
-	for (uint16_t key_idx = 0; key_idx < local.build_key_layout->column_count; ++key_idx)
+	if (pg_atomic_read_u32(&global.payload->build_has_null_key) == 0)
 	{
-		const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
-		if (slot >= kDataChunkMaxSlots)
-			elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
-		for (uint16_t s = 0; s < logical_n; ++s)
+		for (uint16_t key_idx = 0; key_idx < local.build_key_layout->column_count; ++key_idx)
 		{
-			const uint16_t row_idx = in.physical_row(s);
-			if (in.is_null(slot, row_idx))
+			const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
+			if (slot >= kDataChunkMaxSlots)
+				elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
+			if (!in.has_selection)
 			{
-				chunk_has_null_key = true;
-				break;
+				const auto *vm = in.try_validity(slot);
+				if (vm != nullptr && vm->has_any_null(in.count))
+				{
+					chunk_has_null_key = true;
+					break;
+				}
+				continue;
 			}
+			for (uint16_t s = 0; s < logical_n; ++s)
+			{
+				const uint16_t row_idx = in.physical_row(s);
+				if (in.is_null(slot, row_idx))
+				{
+					chunk_has_null_key = true;
+					break;
+				}
+			}
+			if (chunk_has_null_key)
+				break;
 		}
 		if (chunk_has_null_key)
-			break;
+			(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
 	}
-	if (chunk_has_null_key)
-		(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
 	if (global.n_runtime_filters > 0 && local.build_key_layout != nullptr)
 	{
 		for (uint8_t rfi = 0;
@@ -1448,6 +1461,32 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				}
 			};
 			auto insert_rf_col = [&](const auto *vals, auto &&getter) {
+				if (!encoded && !has_nulls && !in.has_selection && vals != nullptr)
+				{
+					if (words != nullptr)
+					{
+						for (uint16_t s = 0; s < logical_n; ++s)
+						{
+							if (s + 8u < logical_n)
+							{
+								const uint64_t ph = RuntimeFilterHashKey(static_cast<int64_t>(vals[s + 8u]));
+								__builtin_prefetch(&words[static_cast<uint32_t>(ph >> 32) & wmask], 0, 1);
+							}
+							insert_rf(static_cast<int64_t>(vals[s]));
+						}
+					}
+					else
+					{
+						for (uint16_t s = 0; s < logical_n; ++s)
+						{
+							const int64_t v = static_cast<int64_t>(vals[s]);
+							if (v < lmin) lmin = v;
+							if (v > lmax) lmax = v;
+						}
+						lrows += logical_n;
+					}
+					return;
+				}
 				for (uint16_t s = 0; s < logical_n; ++s)
 				{
 					const uint16_t r = in.physical_row(s);
@@ -1674,40 +1713,265 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					}
 				}
 			};
+			if (PipelineCancelRequested(ctx))
+				return SinkResultType::FINISHED;
+
+			const uint32_t pcount = global.payload->build_partition_count;
+			if (pcount > 64u)
+				elog(ERROR, "pg_yaap: hash join partition count %u exceeds 64", pcount);
+
 			uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
 			HashGroupBatchLogical(local.build_key_layout, in, batch_hashes);
+
+			/* Single-pass counting sort by radix partition_id so each partition's
+			 * YaapSegmentedTdc active tail is reserved & scattered contiguously. */
+			uint16_t part_counts[64]{};
+			uint8_t row_parts[PIPELINE_DEFAULT_CHUNK_SIZE];
+			const uint32_t pshift = global.payload->partition_shift;
+			const uint32_t pmask = global.payload->partition_mask;
 			for (uint16_t s = 0; s < logical_n; ++s)
 			{
-				const uint16_t row_idx = in.physical_row(s);
-				if (PipelineCancelRequestedEvery(ctx, s))
-					return SinkResultType::FINISHED;
-				const uint64_t hash = batch_hashes[s];
-				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
-				if (partition_id >= global.payload->build_partition_count)
-					elog(ERROR, "pg_yaap: hash join local radix partition out of range");
+				const uint32_t pid = static_cast<uint32_t>(batch_hashes[s] >> pshift) & pmask;
+				row_parts[s] = static_cast<uint8_t>(pid);
+				++part_counts[pid];
+			}
+			uint16_t part_offsets[65]{};
+			uint16_t part_cursors[64]{};
+			uint16_t acc = 0;
+			for (uint32_t pid = 0; pid < pcount; ++pid)
+			{
+				part_offsets[pid] = acc;
+				part_cursors[pid] = acc;
+				acc = static_cast<uint16_t>(acc + part_counts[pid]);
+			}
+			part_offsets[pcount] = acc;
+			uint16_t grouped_phys_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+			if (!in.has_selection)
+			{
+				for (uint16_t s = 0; s < logical_n; ++s)
+					grouped_phys_rows[part_cursors[row_parts[s]]++] = s;
+			}
+			else
+			{
+				const uint16_t *sel = in.sel_rows();
+				for (uint16_t s = 0; s < logical_n; ++s)
+					grouped_phys_rows[part_cursors[row_parts[s]]++] = sel[s];
+			}
+
+			const bool jit_on = pg_yaap_jit_is_enabled();
+			LocalTdcGroupJitSlot *key_jit = jit_on
+				? ResolveTdcGroupJitSlot(local.build_key_layout, logical_n) : nullptr;
+			LocalTdcGroupJitSlot *row_jit = (jit_on && !global.payload->build_rows_use_keys)
+				? ResolveTdcGroupJitSlot(local.build_layout, logical_n) : nullptr;
+			YaapColumnSliceABI key_slices[kMaxTdcGroupJitCols];
+			YaapColumnSliceABI row_slices[kMaxTdcGroupJitCols];
+			if (key_jit != nullptr && key_jit->scatter_init_fn != nullptr)
+			{
+				for (uint16_t c = 0; c < key_jit->num_in_cols; ++c)
+					key_slices[c] = yaap::core::jit::BindReadColumnSlice(in, key_jit->in_slots[c]);
+			}
+			if (row_jit != nullptr && row_jit->scatter_init_fn != nullptr)
+			{
+				for (uint16_t c = 0; c < row_jit->num_in_cols; ++c)
+					row_slices[c] = yaap::core::jit::BindReadColumnSlice(in, row_jit->in_slots[c]);
+			}
+
+			auto scatter_batch_into_writer = [&](buffer::YaapSegmentedTdc &writer,
+												 const TupleDataLayout *layout,
+												 LocalTdcGroupJitSlot *jit_slot,
+												 const YaapColumnSliceABI *slices,
+												 const uint16_t *phys_list,
+												 uint16_t cnt,
+												 dsa_pointer refs_dp,
+												 const char *kind_lbl)
+			{
+				const bool has_strings = TdcLayoutHasAnyString(layout);
+				const size_t row_w = layout->row_width;
+				const bool is_1col_fixed = !has_strings &&
+					layout->column_count == 1 &&
+					layout->aggregate_count == 0 &&
+					layout->columns[0].src_col_idx < kDataChunkMaxSlots;
+				const uint16_t col0_slot = is_1col_fixed ? layout->columns[0].src_col_idx : 0u;
+				const uint32_t col0_off = is_1col_fixed ? layout->columns[0].offset : 0u;
+				const uint32_t col0_width = is_1col_fixed ? layout->columns[0].width : 0u;
+				const bool layout_has_val = (layout->validity_width > 0);
+				const uint32_t val_off = layout_has_val ? TupleDataLayoutValidityOffset(layout) : 0u;
+				const auto *col0_vec = is_1col_fixed ? in.try_col(col0_slot) : nullptr;
+				const uint8_t *col0_raw = (col0_vec != nullptr && col0_vec->is_active() && col0_vec->is_flat())
+					? static_cast<const uint8_t *>(col0_vec->raw_data()) : nullptr;
+				const auto *col0_vm = is_1col_fixed ? in.try_validity(col0_slot) : nullptr;
+				const bool col0_has_nulls = layout_has_val && col0_vm != nullptr && !col0_vm->all_valid;
+
+				auto append_refs_range = [&](const buffer::YaapSegmentHandle &seg, uint32_t first_idx, uint32_t n)
+				{
+					if (!DsaPointerIsValid(refs_dp) || n == 0)
+						return;
+					for (uint32_t k = 0; k < n; ++k)
+					{
+						auto *rt = static_cast<buffer::YaapSegmentRowRefTable *>(
+							dsa_get_address(ctx.dsa, refs_dp));
+						if (buffer::YaapSegmentRowRefAppend(ctx.dsa, rt,
+								buffer::YaapSegmentRowRef{seg, first_idx + k}) ==
+							buffer::YAAP_INVALID_SEGMENT_ROW_REF)
+							ereport(ERROR, (errmsg("pg_yaap: local radix build-%s reference append failed", kind_lbl)));
+					}
+				};
+
+				uint16_t done = 0;
+				while (done < cnt)
+				{
+					const uint16_t rem = static_cast<uint16_t>(cnt - done);
+					if (!has_strings || (jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr))
+					{
+						ensure_headroom_for_append(writer, 0u, kind_lbl);
+						buffer::YaapSegmentedRowHandle first_h{};
+						TupleDataCollection *store = nullptr;
+						uint8_t *first_row = nullptr;
+						const uint32_t take = buffer::YaapSegmentedTdcReserveZeroHeapBatch(
+							ctx.dsa, buffer_state, &writer, rem, &first_h, &store, &first_row);
+						if (take == 0)
+							ereport(ERROR, (errmsg("pg_yaap: local radix build-%s batch append failed", kind_lbl)));
+
+						if (jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr)
+						{
+							uint32_t ok = 0;
+							bool rolled_back = false;
+							for (; ok < take; ++ok)
+							{
+								const uint16_t r_idx = phys_list[done + ok];
+								uint8_t *dst = first_row + static_cast<size_t>(ok) * row_w;
+								if (jit_slot->scatter_init_fn(slices, r_idx, dst) > 0)
+									continue;
+								const uint32_t req_h = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, r_idx);
+								if (TupleDataCollectionHasSpaceForAppend(store, req_h))
+								{
+									std::memset(dst, 0, row_w);
+									ScatterGroupOnly(layout, store, dst, in, r_idx);
+									continue;
+								}
+								buffer::YaapSegmentedTdcRollbackReservedTail(
+									&writer, store, first_h.row_index + ok, take - ok);
+								append_refs_range(first_h.segment, first_h.row_index, ok);
+								done = static_cast<uint16_t>(done + ok);
+								ensure_headroom_for_append(writer, req_h, kind_lbl);
+								buffer::YaapSegmentedRowHandle sh{};
+								TupleDataCollection *ss = nullptr;
+								uint8_t *sr = nullptr;
+								if (!buffer::YaapSegmentedTdcAppendWithHeap(
+										ctx.dsa, buffer_state, &writer, req_h, &sh, &ss, &sr))
+									ereport(ERROR, (errmsg("pg_yaap: local radix build-%s append failed", kind_lbl)));
+								std::memset(sr, 0, row_w);
+								ScatterGroupOnly(layout, ss, sr, in, r_idx);
+								append_refs_range(sh.segment, sh.row_index, 1u);
+								++done;
+								rolled_back = true;
+								break;
+							}
+							if (!rolled_back)
+							{
+								append_refs_range(first_h.segment, first_h.row_index, take);
+								done = static_cast<uint16_t>(done + take);
+							}
+							continue;
+						}
+
+						if (is_1col_fixed && col0_raw != nullptr &&
+							(col0_width == 1u || col0_width == 2u || col0_width == 4u ||
+							 col0_width == 8u || col0_width == 16u))
+						{
+							std::memset(first_row, 0, static_cast<size_t>(take) * row_w);
+							if (!col0_has_nulls)
+							{
+								if (col0_width == 4u)
+								{
+									const auto *src32 = reinterpret_cast<const uint32_t *>(col0_raw);
+									for (uint32_t k = 0; k < take; ++k)
+									{
+										const uint32_t v = src32[phys_list[done + k]];
+										std::memcpy(first_row + static_cast<size_t>(k) * row_w + col0_off, &v, 4u);
+									}
+								}
+								else if (col0_width == 8u)
+								{
+									const auto *src64 = reinterpret_cast<const uint64_t *>(col0_raw);
+									for (uint32_t k = 0; k < take; ++k)
+									{
+										const uint64_t v = src64[phys_list[done + k]];
+										std::memcpy(first_row + static_cast<size_t>(k) * row_w + col0_off, &v, 8u);
+									}
+								}
+								else
+								{
+									for (uint32_t k = 0; k < take; ++k)
+									{
+										const size_t sr = static_cast<size_t>(phys_list[done + k]) * col0_width;
+										std::memcpy(first_row + static_cast<size_t>(k) * row_w + col0_off,
+											col0_raw + sr, col0_width);
+									}
+								}
+							}
+							else
+							{
+								for (uint32_t k = 0; k < take; ++k)
+								{
+									const uint16_t r_idx = phys_list[done + k];
+									uint8_t *dst = first_row + static_cast<size_t>(k) * row_w;
+									if (col0_vm->row_is_null(r_idx))
+										dst[val_off] |= 1u;
+									else
+										std::memcpy(dst + col0_off,
+											col0_raw + static_cast<size_t>(r_idx) * col0_width, col0_width);
+								}
+							}
+						}
+						else
+						{
+							std::memset(first_row, 0, static_cast<size_t>(take) * row_w);
+							for (uint32_t k = 0; k < take; ++k)
+								ScatterGroupOnly(layout, store,
+									first_row + static_cast<size_t>(k) * row_w,
+									in, phys_list[done + k]);
+						}
+						append_refs_range(first_h.segment, first_h.row_index, take);
+						done = static_cast<uint16_t>(done + take);
+						continue;
+					}
+
+					/* Fallback for string-bearing layouts when JIT is disabled */
+					const uint16_t r_idx = phys_list[done];
+					const uint32_t req_h = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, r_idx);
+					ensure_headroom_for_append(writer, req_h, kind_lbl);
+					buffer::YaapSegmentedRowHandle sh{};
+					TupleDataCollection *ss = nullptr;
+					uint8_t *sr = nullptr;
+					if (!buffer::YaapSegmentedTdcAppendWithHeap(
+							ctx.dsa, buffer_state, &writer, req_h, &sh, &ss, &sr))
+						ereport(ERROR, (errmsg("pg_yaap: local radix build-%s append failed", kind_lbl)));
+					std::memset(sr, 0, row_w);
+					ScatterGroupOnly(layout, ss, sr, in, r_idx);
+					append_refs_range(sh.segment, sh.row_index, 1u);
+					++done;
+				}
+			};
+
+			for (uint32_t partition_id = 0; partition_id < pcount; ++partition_id)
+			{
+				const uint16_t p_cnt = part_counts[partition_id];
+				if (p_cnt == 0)
+					continue;
+				const uint16_t *p_rows = grouped_phys_rows + part_offsets[partition_id];
 				auto &part = local_partitions[partition_id];
 				if (!global.payload->partition_probe_mode && !DsaPointerIsValid(part.build_key_refs_dp))
 					part.build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u);
 				auto &key_writer = local.partition_key_segmented[partition_id];
 				initialize_writer(key_writer, local.build_key_layout,
 					global.build_key_layout_dp, "hash join local radix key writer");
-				const uint32_t key_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
-					local.build_key_layout, in, row_idx);
-				ensure_headroom_for_append(key_writer, key_heap, "key");
-				buffer::YaapSegmentedRowHandle key_handle;
-				TupleDataCollection *key_store = nullptr;
-				uint8_t *key_row = nullptr;
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
-					&key_writer, key_heap, &key_handle, &key_store, &key_row))
-					ereport(ERROR, (errmsg("pg_yaap: local radix build-key append failed")));
-				std::memset(key_row, 0, local.build_key_layout->row_width);
-				ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
-				if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
-					static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
-						part.build_key_refs_dp)),
-					buffer::YaapSegmentRowRef{key_handle.segment, key_handle.row_index}) ==
-					buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-					ereport(ERROR, (errmsg("pg_yaap: local radix build-key reference append failed")));
+				const dsa_pointer krefs_dp = global.payload->partition_probe_mode
+					? InvalidDsaPointer : part.build_key_refs_dp;
+				scatter_batch_into_writer(
+					key_writer, local.build_key_layout, key_jit, key_slices,
+					p_rows, p_cnt, krefs_dp, "key");
+
 				if (global.payload->build_rows_use_keys)
 				{
 					part.build_row_refs_dp = part.build_key_refs_dp;
@@ -1719,25 +1983,13 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					auto &row_writer = local.partition_row_segmented[partition_id];
 					initialize_writer(row_writer, local.build_layout,
 						global.build_layout_dp, "hash join local radix payload writer");
-					const uint32_t row_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
-						local.build_layout, in, row_idx);
-					ensure_headroom_for_append(row_writer, row_heap, "row");
-					buffer::YaapSegmentedRowHandle row_handle;
-					TupleDataCollection *row_store = nullptr;
-					uint8_t *row = nullptr;
-					if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
-						&row_writer, row_heap, &row_handle, &row_store, &row))
-						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload append failed")));
-					std::memset(row, 0, local.build_layout->row_width);
-					ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
-					if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
-						static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
-							part.build_row_refs_dp)),
-						buffer::YaapSegmentRowRef{row_handle.segment, row_handle.row_index}) ==
-						buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload reference append failed")));
+					const dsa_pointer rrefs_dp = global.payload->partition_probe_mode
+						? InvalidDsaPointer : part.build_row_refs_dp;
+					scatter_batch_into_writer(
+						row_writer, local.build_layout, row_jit, row_slices,
+						p_rows, p_cnt, rrefs_dp, "payload");
 				}
-				++part.row_count;
+				part.row_count += p_cnt;
 			}
 			local.build_input_rows += logical_n;
 			return SinkResultType::NEED_MORE_INPUT;
