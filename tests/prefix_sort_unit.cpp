@@ -1089,6 +1089,60 @@ TestEncodeSingleScalarPrefix8Parity()
 	}
 }
 
+static void
+TestTupleDataKeyLayoutIsPrefixOfPayload()
+{
+	/* Build a 4-column join build payload layout:
+	 *   col 0: INT32 (key 0)
+	 *   col 1: INT64 (key 1)
+	 *   col 2: STRING_REF (non-key payload)
+	 *   col 3: FLOAT64 (non-key payload)
+	 */
+	TupleDataLayoutSpec pay_spec{};
+	TupleDataLayoutInit(&pay_spec);
+	TupleDataLayoutAppendColumn(&pay_spec, TdcColumnKind::INT32, 0, InvalidOid, 0);
+	TupleDataLayoutAppendColumn(&pay_spec, TdcColumnKind::INT64, 1, InvalidOid, 0);
+	TupleDataLayoutAppendColumn(&pay_spec, TdcColumnKind::STRING_REF, 2, InvalidOid, 0, kTdcColFlagTrimsTrailingSpaces);
+	TupleDataLayoutAppendColumn(&pay_spec, TdcColumnKind::FLOAT64, 3, InvalidOid, 0);
+	TupleDataLayoutEnableValidity(&pay_spec);
+	TupleDataLayoutSeal(&pay_spec);
+
+	TupleDataLayoutSpec key_spec{};
+	TupleDataLayoutInit(&key_spec);
+	TupleDataLayoutAppendColumn(&key_spec, TdcColumnKind::INT32, 0, InvalidOid, 0);
+	TupleDataLayoutAppendColumn(&key_spec, TdcColumnKind::INT64, 1, InvalidOid, 0);
+	TupleDataLayoutEnableValidity(&key_spec);
+	TupleDataLayoutSeal(&key_spec);
+
+	/* Before unifying row_width/validity_width, key_spec has narrower row_width -> false */
+	std::vector<uint8_t> pay_buf(TupleDataLayoutSerializedBytes(pay_spec), 0);
+	TupleDataLayoutSerializeTo(pay_spec, pay_buf.data(), static_cast<uint32_t>(pay_buf.size()));
+	const auto *pay_layout = reinterpret_cast<const TupleDataLayout *>(pay_buf.data());
+
+	std::vector<uint8_t> key_narrow_buf(TupleDataLayoutSerializedBytes(key_spec), 0);
+	TupleDataLayoutSerializeTo(key_spec, key_narrow_buf.data(), static_cast<uint32_t>(key_narrow_buf.size()));
+	const auto *key_narrow = reinterpret_cast<const TupleDataLayout *>(key_narrow_buf.data());
+	assert(!TupleDataKeyLayoutIsPrefixOfPayload(key_narrow, pay_layout));
+
+	/* Unify row_width and validity_width as compile_join.cpp does */
+	key_spec.row_width = pay_spec.row_width;
+	key_spec.validity_width = pay_spec.validity_width;
+	std::vector<uint8_t> key_uni_buf(TupleDataLayoutSerializedBytes(key_spec), 0);
+	TupleDataLayoutSerializeTo(key_spec, key_uni_buf.data(), static_cast<uint32_t>(key_uni_buf.size()));
+	const auto *key_uni = reinterpret_cast<const TupleDataLayout *>(key_uni_buf.data());
+
+	assert(TupleDataKeyLayoutIsPrefixOfPayload(key_uni, pay_layout));
+	assert(TupleDataLayoutValidityOffset(key_uni) == TupleDataLayoutValidityOffset(pay_layout));
+
+	/* Mismatched column flags or kind in prefix must be rejected */
+	TupleDataLayoutSpec bad_spec = key_spec;
+	bad_spec.columns[0].flags = kTdcColFlagTrimsTrailingSpaces;
+	std::vector<uint8_t> bad_buf(TupleDataLayoutSerializedBytes(bad_spec), 0);
+	TupleDataLayoutSerializeTo(bad_spec, bad_buf.data(), static_cast<uint32_t>(bad_buf.size()));
+	const auto *bad_layout = reinterpret_cast<const TupleDataLayout *>(bad_buf.data());
+	assert(!TupleDataKeyLayoutIsPrefixOfPayload(bad_layout, pay_layout));
+}
+
 int
 main()
 {
@@ -1100,6 +1154,7 @@ main()
 	TestFuzzMultiColumn();
 	TestPrefixLoserTreeAndRankSplit();
 	TestEncodeSingleScalarPrefix8Parity();
+	TestTupleDataKeyLayoutIsPrefixOfPayload();
 	std::puts("prefix_sort_unit: ALL PASSED");
 	return 0;
 }

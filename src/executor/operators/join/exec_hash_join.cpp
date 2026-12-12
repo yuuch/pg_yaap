@@ -22,7 +22,8 @@ static uint32_t
 HashJoinChoosePartitionCount(const ExecCtx &ctx,
 							 uint32_t workers,
 							 uint64_t estimated_rows = 0,
-							 dsa_pointer arena_dp = InvalidDsaPointer)
+							 dsa_pointer arena_dp = InvalidDsaPointer,
+							 bool build_rows_use_keys = false)
 {
 	if (workers <= 1)
 		return 1;
@@ -43,10 +44,8 @@ HashJoinChoosePartitionCount(const ExecCtx &ctx,
 		partitions <<= 1;
 	partitions = std::min<uint32_t>(32u, std::max<uint32_t>(2u, partitions));
 
-	/* A producer may hold a key and payload tail for every radix partition.
-	 * These are fixed-size shared segments even when few rows were inserted.
-	 * Bound that initial working set across all execution processes, leaving
-	 * space for aggregate/output breakers and finalize/probe directories. */
+	/* A producer may hold a key and (when not unified) payload tail for every
+	 * radix partition. Bound that initial working set across execution processes. */
 	if (ctx.control != nullptr && DsaPointerIsValid(ctx.control->buffer_state_root))
 	{
 		auto *budget = static_cast<buffer::YaapBufferSharedState *>(
@@ -56,8 +55,9 @@ HashJoinChoosePartitionCount(const ExecCtx &ctx,
 		auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, eff_arena_dp);
 		if (budget != nullptr && arena != nullptr)
 		{
+			const uint64_t writers = build_rows_use_keys ? 1u : 2u;
 			const uint64_t tail_bytes = static_cast<uint64_t>(workers) *
-				2u * arena->segment_size;
+				writers * arena->segment_size;
 			while (partitions > 2u && tail_bytes * partitions > budget->hard_limit / 2u)
 				partitions >>= 1;
 		}
@@ -270,7 +270,8 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 						  const TupleDataLayout *key_layout,
 						  const TupleDataLayout *row_layout,
 						  dsa_pointer arena_dp = InvalidDsaPointer,
-						  uint64_t estimated_rows = 0)
+						  uint64_t estimated_rows = 0,
+						  bool build_rows_use_keys = false)
 {
 	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
 		return 0;
@@ -296,9 +297,11 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 	uint32_t rows = (arena->segment_size - header_bytes) / bytes_per_row;
 	/* With a small query budget, partial partition tails must fill early
 	 * enough for the existing build spill policy to reclaim them. */
+	const uint64_t writers = build_rows_use_keys ? 1u : 2u;
 	const uint64_t tail_bytes = static_cast<uint64_t>(EffectiveWorkerCount(ctx)) *
-		HashJoinChoosePartitionCount(ctx, EffectiveWorkerCount(ctx), estimated_rows, effective_arena_dp) *
-		2u * arena->segment_size;
+		HashJoinChoosePartitionCount(ctx, EffectiveWorkerCount(ctx), estimated_rows,
+			effective_arena_dp, build_rows_use_keys) *
+		writers * arena->segment_size;
 	if (rows == 0)
 		return 0;
 	if (buffer_state->hard_limit < tail_bytes * 4u)
@@ -444,7 +447,7 @@ CanUseDirectSegmentedHashJoin(const ExecCtx &ctx,
 		global.build_layout->row_width == 0)
 		return false;
 	return DirectHashJoinSegmentRows(ctx, global.build_key_layout, global.build_layout,
-		arena_dp, estimated_rows) != 0;
+		arena_dp, estimated_rows, global.payload->build_rows_use_keys) != 0;
 }
 
 static bool
@@ -478,26 +481,6 @@ TdcNeedsGrowForStoredRow(const TupleDataLayout *layout,
 		TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row));
 }
 
-
-static bool
-LayoutsEqual(const TupleDataLayout *lhs, const TupleDataLayout *rhs)
-{
-	if (lhs == rhs)
-		return true;
-	if (lhs == nullptr || rhs == nullptr)
-		return false;
-	if (lhs->column_count != rhs->column_count ||
-		lhs->aggregate_count != rhs->aggregate_count ||
-		lhs->row_width != rhs->row_width ||
-		lhs->validity_width != rhs->validity_width)
-		return false;
-	return std::memcmp(lhs->columns,
-		rhs->columns,
-		sizeof(TdcColumnDesc) * lhs->column_count) == 0 &&
-		std::memcmp(lhs->aggregates(),
-			rhs->aggregates(),
-			sizeof(TdcAggregateDesc) * lhs->aggregate_count) == 0;
-}
 
 static void
 GrowJoinTdc(ExecCtx &ctx,
@@ -615,13 +598,18 @@ EnsureJoinGlobalCapacity(ExecCtx &ctx,
 	                   const uint8_t *src_row,
 	                   const TupleDataCollection *src_row_tdc)
 {
+	const TupleDataLayout *store_key_layout =
+		HashJoinStoredKeyLayout(global.build_key_layout, global.build_layout);
+	const dsa_pointer store_key_layout_dp =
+		HashJoinStoredKeyLayoutDp(global.build_key_layout, global.build_layout,
+			global.build_key_layout_dp, global.build_layout_dp);
 	global.build_keys = ResolveTdc(ctx.dsa, global.payload->build_keys_dp);
 	global.build_rows = global.payload->build_rows_use_keys
 		? global.build_keys
 		: ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join global build rows missing before grow");
-	while (TdcNeedsGrowForStoredRow(global.build_key_layout,
+	while (TdcNeedsGrowForStoredRow(store_key_layout,
 			global.build_keys,
 			src_key_tdc,
 			src_key_row) ||
@@ -631,15 +619,15 @@ EnsureJoinGlobalCapacity(ExecCtx &ctx,
 			src_row_tdc,
 			src_row)))
 	{
-		if (TdcNeedsGrowForStoredRow(global.build_key_layout,
+		if (TdcNeedsGrowForStoredRow(store_key_layout,
 				global.build_keys,
 				src_key_tdc,
 				src_key_row))
 			GrowJoinTdc(ctx,
-				global.build_key_layout,
-				global.build_key_layout_dp,
+				store_key_layout,
+				store_key_layout_dp,
 				&global.payload->build_keys_dp,
-				TupleDataCollectionRequiredHeapBytesForRow(global.build_key_layout,
+				TupleDataCollectionRequiredHeapBytesForRow(store_key_layout,
 					src_key_tdc,
 					src_key_row));
 		if (!global.payload->build_rows_use_keys &&
@@ -994,12 +982,31 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.payload = payload;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	const uint32_t eff_max_rows = max_rows_;
-	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
-		build_key_layout, build_layout, eff_max_rows);
 	const HashJoinMatchMode join_mode = join_mode_;
 	const bool has_partition_probe = has_partition_probe_;
+	const HashJoinOutputColumnDesc *output_columns = output_columns_;
+	const uint16_t output_column_count = output_column_count_;
+	const uint16_t n_filter_inputs = n_filter_inputs_;
+	const bool payload_rows_unused =
+		(join_mode == HashJoinMatchMode::ANTI ||
+		 join_mode == HashJoinMatchMode::SEMI) &&
+		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
+		n_filter_inputs == 0 &&
+		filter_program_.Empty();
+	const bool prefix_unified_keys =
+		TupleDataKeyLayoutIsPrefixOfPayload(build_key_layout, build_layout);
+	payload->build_rows_use_keys =
+		prefix_unified_keys ||
+		payload_rows_unused;
+	const TupleDataLayout *store_key_layout =
+		prefix_unified_keys ? build_layout : build_key_layout;
+	const dsa_pointer store_key_layout_dp =
+		prefix_unified_keys ? build_layout_dp : build_key_layout_dp;
+	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
+		store_key_layout, build_layout, eff_max_rows);
 	payload->build_partition_count = HashJoinChoosePartitionCount(
-		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
+		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp,
+		payload->build_rows_use_keys);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
 		payload->build_partition_count < 2)
 		payload->build_partition_count = 2;
@@ -1013,18 +1020,6 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
 	pg_atomic_init_u32(&payload->finalize_partitions_done, 0);
 	payload->combined = false;
-	const HashJoinOutputColumnDesc *output_columns = output_columns_;
-	const uint16_t output_column_count = output_column_count_;
-	const uint16_t n_filter_inputs = n_filter_inputs_;
-	const bool payload_rows_unused =
-		(join_mode == HashJoinMatchMode::ANTI ||
-		 join_mode == HashJoinMatchMode::SEMI) &&
-		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
-		n_filter_inputs == 0 &&
-		filter_program_.Empty();
-	payload->build_rows_use_keys =
-		LayoutsEqual(build_key_layout, build_layout) ||
-		payload_rows_unused;
 	payload->finalized = false;
 	pg_atomic_init_u32(&payload->release_state, 0);
 	pg_atomic_init_u32(&payload->build_has_null_key, 0);
@@ -1049,7 +1044,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		(initial_rows + payload->local_state_slot_count - 1) / payload->local_state_slot_count;
 	const uint64_t initial_global_rows = per_worker_rows * payload->local_state_slot_count;
 	const uint32_t global_row_capacity = static_cast<uint32_t>(std::max<uint64_t>(1024u, initial_global_rows));
-	const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_key_layout,
+	const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(store_key_layout,
 		global_row_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_layout,
 		global_row_capacity);
@@ -1091,16 +1086,17 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			part.row_count = 0;
 			if (payload->direct_segmented_build)
 				continue;
+			const uint32_t part_key_heap =
+				TupleDataCollectionDefaultHeapCapacity(store_key_layout, partition_capacity);
 			part.build_keys_dp = TupleDataCollectionAllocate(ctx.dsa, partition_capacity,
-				build_key_layout->row_width,
-				TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
+				store_key_layout->row_width, part_key_heap);
 			part.build_rows_dp = payload->build_rows_use_keys ? part.build_keys_dp :
 				TupleDataCollectionAllocate(ctx.dsa, partition_capacity, build_layout->row_width,
 					TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
 			auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
 			auto *rows = payload->build_rows_use_keys ? keys : ResolveTdc(ctx.dsa, part.build_rows_dp);
-			TupleDataCollectionInit(keys, partition_capacity, build_key_layout->row_width,
-				build_key_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
+			TupleDataCollectionInit(keys, partition_capacity, store_key_layout->row_width,
+				store_key_layout_dp, part_key_heap);
 			if (!payload->build_rows_use_keys)
 				TupleDataCollectionInit(rows, partition_capacity, build_layout->row_width,
 					build_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
@@ -1109,7 +1105,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	else if (!payload->direct_segmented_build)
 	{
 		payload->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
-			global_row_capacity, build_key_layout->row_width, key_heap_capacity);
+			global_row_capacity, store_key_layout->row_width, key_heap_capacity);
 		if (payload->build_rows_use_keys)
 			payload->build_rows_dp = payload->build_keys_dp;
 		else
@@ -1119,7 +1115,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		auto *build_rows = payload->build_rows_use_keys
 			? build_keys : ResolveTdc(ctx.dsa, payload->build_rows_dp);
 		TupleDataCollectionInit(build_keys, global_row_capacity,
-			build_key_layout->row_width, build_key_layout_dp, key_heap_capacity);
+			store_key_layout->row_width, store_key_layout_dp, key_heap_capacity);
 		if (!payload->build_rows_use_keys)
 			TupleDataCollectionInit(build_rows, global_row_capacity,
 				build_layout->row_width, build_layout_dp, heap_capacity);
@@ -1191,12 +1187,18 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto state = std::make_unique<HashJoinLocalSinkState>();
 	state->build_key_layout = global.build_key_layout;
 	state->build_layout = global.build_layout;
+	const bool prefix_unified_keys =
+		TupleDataKeyLayoutIsPrefixOfPayload(state->build_key_layout, state->build_layout);
+	const TupleDataLayout *store_key_layout =
+		prefix_unified_keys ? state->build_layout : state->build_key_layout;
+	const dsa_pointer store_key_layout_dp =
+		prefix_unified_keys ? global.build_layout_dp : global.build_key_layout_dp;
 	const uint32_t initial_rows = HashJoinInitialRows(max_rows_);
 	uint32_t local_capacity = initial_rows;
 	if (global.local_state_slot_count > 0)
 		local_capacity = (initial_rows + global.local_state_slot_count - 1) / global.local_state_slot_count;
 	local_capacity = std::max<uint32_t>(1024u, local_capacity);
-	const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
+	const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(store_key_layout,
 		local_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_capacity);
@@ -1262,10 +1264,11 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 				EvictOneHashJoinSegment(ctx, buffer::YaapSegmentHandle{}, 0))
 			;
 		const uint32_t segment_rows = DirectHashJoinSegmentRows(ctx,
-			state->build_key_layout, state->build_layout, arena_dp, max_rows_);
+			store_key_layout, state->build_layout, arena_dp, max_rows_,
+			global.payload->build_rows_use_keys);
 		if (segment_rows == 0)
 			elog(ERROR, "pg_yaap: direct segmented hash join row capacity unavailable");
-		const uint32_t key_heap = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
+		const uint32_t key_heap = TupleDataCollectionDefaultHeapCapacity(store_key_layout,
 			segment_rows);
 		const auto key_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
 			arena_dp, ExecutionTaskSlot(ctx),
@@ -1276,10 +1279,10 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->build_keys_dp = key_segment->payload_dp;
 		state->build_keys = ResolveTdc(ctx.dsa, state->build_keys_dp);
 		TupleDataCollectionInit(state->build_keys, segment_rows,
-			state->build_key_layout->row_width, global.build_key_layout_dp, key_heap);
-		buffer::YaapSegmentedTdcInit(&state->key_segmented, arena_dp, global.build_key_layout_dp,
+			store_key_layout->row_width, store_key_layout_dp, key_heap);
+		buffer::YaapSegmentedTdcInit(&state->key_segmented, arena_dp, store_key_layout_dp,
 			ExecutionTaskSlot(ctx),
-				state->build_key_layout->row_width, segment_rows, key_heap,
+				store_key_layout->row_width, segment_rows, key_heap,
 				0, "hash join local key writer", false);
 		state->key_segmented.owner_tag = global.payload->owner_tag;
 		state->key_segmented.first = key_handle;
@@ -1326,7 +1329,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	else
 	{
 	state->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
-		local_capacity, state->build_key_layout->row_width, key_heap_capacity);
+		local_capacity, store_key_layout->row_width, key_heap_capacity);
 	if (global.payload->build_rows_use_keys)
 		state->build_rows_dp = state->build_keys_dp;
 	else
@@ -1338,8 +1341,8 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		: ResolveTdc(ctx.dsa, state->build_rows_dp);
 	TupleDataCollectionInit(state->build_keys,
 		local_capacity,
-		state->build_key_layout->row_width,
-		global.build_key_layout_dp,
+		store_key_layout->row_width,
+		store_key_layout_dp,
 		key_heap_capacity);
 	if (!global.payload->build_rows_use_keys)
 		TupleDataCollectionInit(state->build_rows,
@@ -1382,6 +1385,12 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 		(local.build_keys == nullptr || local.build_rows == nullptr)) ||
 		local.build_key_layout == nullptr || local.build_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join local build rows not initialized");
+	const bool prefix_unified_keys =
+		TupleDataKeyLayoutIsPrefixOfPayload(local.build_key_layout, local.build_layout);
+	const TupleDataLayout *store_key_layout =
+		prefix_unified_keys ? local.build_layout : local.build_key_layout;
+	const dsa_pointer store_key_layout_dp =
+		prefix_unified_keys ? global.build_layout_dp : global.build_key_layout_dp;
 	const uint16_t logical_n = in.logical_count();
 	if (logical_n == 0)
 		return SinkResultType::NEED_MORE_INPUT;
@@ -1629,8 +1638,9 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			}
 
 			const uint32_t segment_rows = DirectHashJoinSegmentRows(ctx,
-				local.build_key_layout, local.build_layout,
-				global.payload->segment_arena_dp, max_rows_);
+				store_key_layout, local.build_layout,
+				global.payload->segment_arena_dp, max_rows_,
+				global.payload->build_rows_use_keys);
 			if (segment_rows == 0)
 				elog(ERROR, "pg_yaap: partitioned segmented hash join row capacity unavailable");
 			auto initialize_writer = [&](buffer::YaapSegmentedTdc &writer,
@@ -1760,7 +1770,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 
 			const bool jit_on = pg_yaap_jit_is_enabled();
 			LocalTdcGroupJitSlot *key_jit = jit_on
-				? ResolveTdcGroupJitSlot(local.build_key_layout, logical_n) : nullptr;
+				? ResolveTdcGroupJitSlot(store_key_layout, logical_n) : nullptr;
 			LocalTdcGroupJitSlot *row_jit = (jit_on && !global.payload->build_rows_use_keys)
 				? ResolveTdcGroupJitSlot(local.build_layout, logical_n) : nullptr;
 			YaapColumnSliceABI key_slices[kMaxTdcGroupJitCols];
@@ -1775,10 +1785,13 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				for (uint16_t c = 0; c < row_jit->num_in_cols; ++c)
 					row_slices[c] = yaap::core::jit::BindReadColumnSlice(in, row_jit->in_slots[c]);
 			}
+			bool allow_key_jit_scatter = (key_jit != nullptr && key_jit->scatter_init_fn != nullptr);
+			bool allow_row_jit_scatter = (row_jit != nullptr && row_jit->scatter_init_fn != nullptr);
 
 			auto scatter_batch_into_writer = [&](buffer::YaapSegmentedTdc &writer,
 												 const TupleDataLayout *layout,
 												 LocalTdcGroupJitSlot *jit_slot,
+												 bool &allow_jit_scatter,
 												 const YaapColumnSliceABI *slices,
 												 const uint16_t *phys_list,
 												 uint16_t cnt,
@@ -1817,11 +1830,12 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					}
 				};
 
+				uint32_t jit_fail_streak = 0;
 				uint16_t done = 0;
 				while (done < cnt)
 				{
 					const uint16_t rem = static_cast<uint16_t>(cnt - done);
-					if (!has_strings || (jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr))
+					if (!has_strings || (allow_jit_scatter && jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr))
 					{
 						ensure_headroom_for_append(writer, 0u, kind_lbl);
 						buffer::YaapSegmentedRowHandle first_h{};
@@ -1832,7 +1846,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 						if (take == 0)
 							ereport(ERROR, (errmsg("pg_yaap: local radix build-%s batch append failed", kind_lbl)));
 
-						if (jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr)
+						if (allow_jit_scatter && jit_slot != nullptr && jit_slot->scatter_init_fn != nullptr)
 						{
 							uint32_t ok = 0;
 							bool rolled_back = false;
@@ -1840,8 +1854,13 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 							{
 								const uint16_t r_idx = phys_list[done + ok];
 								uint8_t *dst = first_row + static_cast<size_t>(ok) * row_w;
-								if (jit_slot->scatter_init_fn(slices, r_idx, dst) > 0)
+								if (allow_jit_scatter && jit_slot->scatter_init_fn(slices, r_idx, dst) > 0)
+								{
+									jit_fail_streak = 0;
 									continue;
+								}
+								if (++jit_fail_streak >= 8u)
+									allow_jit_scatter = false;
 								const uint32_t req_h = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, r_idx);
 								if (TupleDataCollectionHasSpaceForAppend(store, req_h))
 								{
@@ -1964,12 +1983,12 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				if (!global.payload->partition_probe_mode && !DsaPointerIsValid(part.build_key_refs_dp))
 					part.build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u);
 				auto &key_writer = local.partition_key_segmented[partition_id];
-				initialize_writer(key_writer, local.build_key_layout,
-					global.build_key_layout_dp, "hash join local radix key writer");
+				initialize_writer(key_writer, store_key_layout,
+					store_key_layout_dp, "hash join local radix key writer");
 				const dsa_pointer krefs_dp = global.payload->partition_probe_mode
 					? InvalidDsaPointer : part.build_key_refs_dp;
 				scatter_batch_into_writer(
-					key_writer, local.build_key_layout, key_jit, key_slices,
+					key_writer, store_key_layout, key_jit, allow_key_jit_scatter, key_slices,
 					p_rows, p_cnt, krefs_dp, "key");
 
 				if (global.payload->build_rows_use_keys)
@@ -1986,7 +2005,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					const dsa_pointer rrefs_dp = global.payload->partition_probe_mode
 						? InvalidDsaPointer : part.build_row_refs_dp;
 					scatter_batch_into_writer(
-						row_writer, local.build_layout, row_jit, row_slices,
+						row_writer, local.build_layout, row_jit, allow_row_jit_scatter, row_slices,
 						p_rows, p_cnt, rrefs_dp, "payload");
 				}
 				part.row_count += p_cnt;
@@ -2028,7 +2047,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			TupleDataCollection *key_store = nullptr;
 			uint8_t *key_row = nullptr;
 				const uint32_t key_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
-					local.build_key_layout, in, row_idx);
+					store_key_layout, in, row_idx);
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
 				&local.key_segmented,
 					key_heap, &key_handle, &key_store, &key_row))
@@ -2051,8 +2070,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
 						(unsigned long long) buffer_state->hard_limit)));
 				}
-			std::memset(key_row, 0, local.build_key_layout->row_width);
-			ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
+			std::memset(key_row, 0, store_key_layout->row_width);
+			ScatterGroupOnly(store_key_layout, key_store, key_row, in, row_idx);
 				auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 					local.key_segmented.arena_dp, key_handle.segment);
 			if (key_segment == nullptr || buffer::YaapSegmentRowRefAppend(ctx.dsa,
@@ -2102,8 +2121,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			return SinkResultType::FINISHED;
 		EnsureJoinLocalCapacity(ctx,
 			global.payload,
-			global.build_key_layout_dp,
-			local.build_key_layout,
+			store_key_layout_dp,
+			store_key_layout,
 			global.build_layout_dp,
 			local.build_layout,
 			local,
@@ -2121,7 +2140,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			elog(ERROR, "pg_yaap: hash join local build row capacity exceeded");
 		if (global.payload->build_rows_use_keys)
 			row_ptr = key_row_ptr;
-		ScatterGroupOnly(local.build_key_layout, local.build_keys, key_row_ptr, in, row_idx);
+		ScatterGroupOnly(store_key_layout, local.build_keys, key_row_ptr, in, row_idx);
 		if (!global.payload->build_rows_use_keys)
 			ScatterGroupOnly(local.build_layout, local.build_rows, row_ptr, in, row_idx);
 	}
@@ -2239,6 +2258,11 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	}
 	if (global.payload != nullptr && global.payload->build_partition_count > 1)
 	{
+		const TupleDataLayout *store_key_layout =
+			HashJoinStoredKeyLayout(global.build_key_layout, global.build_layout);
+		const dsa_pointer store_key_layout_dp =
+			HashJoinStoredKeyLayoutDp(global.build_key_layout, global.build_layout,
+				global.build_key_layout_dp, global.build_layout_dp);
 		/* The leader's optional Run contribution is combined inline during
 		 * Finalize, after all partition-owner tasks have completed. */
 		if (input.partition_id == UINT32_MAX)
@@ -2259,7 +2283,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					hash = HashGroupRow(global.build_key_layout, leader_local.build_keys, src_key);
 				HashJoinPartition &part = parts[HashJoinPartitionIndex(hash, global.payload)];
 				EnsureJoinPartitionCapacity(ctx, global.payload, part,
-					global.build_key_layout, global.build_key_layout_dp, global.build_layout,
+					store_key_layout, store_key_layout_dp, global.build_layout,
 					global.build_layout_dp, leader_local.build_keys, src_key,
 					leader_local.build_rows, src_row);
 				auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
@@ -2271,7 +2295,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					elog(ERROR, "pg_yaap: hash join leader partition append failed");
 				if (global.payload->build_rows_use_keys)
 					dst_row = dst_key;
-				CopyBuildRow(global.build_key_layout, leader_local.build_keys, src_key, keys, dst_key);
+				CopyBuildRow(store_key_layout, leader_local.build_keys, src_key, keys, dst_key);
 				if (!global.payload->build_rows_use_keys)
 					CopyBuildRow(global.build_layout, leader_local.build_rows, src_row, rows, dst_row);
 			}
@@ -2302,7 +2326,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					continue;
 				const uint8_t *src_row = TupleDataCollectionGetRowConst(local_rows, row_idx);
 				EnsureJoinPartitionCapacity(ctx, global.payload, part,
-					global.build_key_layout, global.build_key_layout_dp,
+					store_key_layout, store_key_layout_dp,
 					global.build_layout, global.build_layout_dp,
 					local_keys, src_key, local_rows, src_row);
 				auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
@@ -2315,7 +2339,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					elog(ERROR, "pg_yaap: hash join partition append failed");
 				if (global.payload->build_rows_use_keys)
 					dst_row = dst_key;
-				CopyBuildRow(global.build_key_layout, local_keys, src_key, keys, dst_key);
+				CopyBuildRow(store_key_layout, local_keys, src_key, keys, dst_key);
 				if (!global.payload->build_rows_use_keys)
 					CopyBuildRow(global.build_layout, local_rows, src_row, rows, dst_row);
 			}
@@ -2387,7 +2411,9 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	}
 
-	if (TdcLayoutHasAnyString(global.build_key_layout))
+	const TupleDataLayout *store_key_layout =
+		HashJoinStoredKeyLayout(global.build_key_layout, global.build_layout);
+	if (TdcLayoutHasAnyString(store_key_layout))
 	{
 		const uint32_t local_row_count = pg_atomic_read_u32(&local.build_keys->row_count);
 		if (local_row_count != pg_atomic_read_u32(&local.build_rows->row_count))
@@ -2415,13 +2441,18 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						uint8_t *dst_key_row = nullptr;
 						uint8_t *dst_row = nullptr;
 						const uint32_t key_appended = TupleDataCollectionAppendRow(global.build_keys, &dst_key_row);
-						const uint32_t appended = TupleDataCollectionAppendRow(global.build_rows, &dst_row);
+						const uint32_t appended = global.payload->build_rows_use_keys
+							? key_appended
+							: TupleDataCollectionAppendRow(global.build_rows, &dst_row);
 						if (key_appended == TDC_INVALID_ROW_INDEX)
 							elog(ERROR, "pg_yaap: hash join global build key row capacity exceeded during combine");
 						if (appended == TDC_INVALID_ROW_INDEX)
 							elog(ERROR, "pg_yaap: hash join global build row capacity exceeded during combine");
-						CopyBuildRow(global.build_key_layout, local.build_keys, src_key_row, global.build_keys, dst_key_row);
-						CopyBuildRow(global.build_layout, local.build_rows, src_row, global.build_rows, dst_row);
+						if (global.payload->build_rows_use_keys)
+							dst_row = dst_key_row;
+						CopyBuildRow(store_key_layout, local.build_keys, src_key_row, global.build_keys, dst_key_row);
+						if (!global.payload->build_rows_use_keys)
+							CopyBuildRow(global.build_layout, local.build_rows, src_row, global.build_rows, dst_row);
 					}
 				});
 			}

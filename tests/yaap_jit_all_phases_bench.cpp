@@ -2822,6 +2822,213 @@ TestStep4PrefixSortAndUniversalJoinSuite(const YaapJitProviderVTable &vt, bool b
 	}
 }
 
+/* ============================================================================
+ * Step 5 Suite:
+ *   1. Step 5A: Write-once DecimalSumStateOps::WriteFinite parity on unzeroed
+ *      dirty bypass memory (positive, negative, 128-bit wide values + Combine)
+ *   2. Step 5B: Unified Key+Payload Single-Stream Hash Join Build->Probe->Gather
+ *      (TdcGroup ScatterInit -> JoinProbe probe_batch_fn -> JoinRightGather
+ *       on a single shared 48-byte row buffer with unified validity offset)
+ * ============================================================================ */
+static void
+TestStep5WriteOnceBypassAndUnifiedJoinSuite(const YaapJitProviderVTable &vt)
+{
+	char err[256] = {0};
+
+	/* ---- 1. Step 5A: DecimalSumStateOps::WriteFinite on dirty unzeroed memory ---- */
+	{
+		const NumericWideInt samples[5] = {
+			WideIntFromInt64(0),
+			WideIntFromInt64(123456789012345LL),
+			WideIntFromInt64(-987654321098765LL),
+			MakeWideIntBits(0xFEDCBA9876543210ULL, 0x0000000000001234ULL),
+			-MakeWideIntBits(0x1122334455667788ULL, 0x0000000000000077ULL)
+		};
+
+		alignas(8) uint8_t accum_write[32]{};
+		alignas(8) uint8_t accum_ref[32]{};
+
+		for (int i = 0; i < 5; ++i)
+		{
+			alignas(8) uint8_t dirty_state[32];
+			alignas(8) uint8_t zero_state[32]{};
+			std::memset(dirty_state, 0xA5, sizeof(dirty_state));
+
+			agg_kernels::DecimalSumStateOps::WriteFinite(dirty_state, samples[i], 1);
+			agg_kernels::DecimalSumStateOps::AddFinite(zero_state, samples[i], 1);
+
+			Check(std::memcmp(dirty_state, zero_state, 32) == 0,
+				  "Step 5A DecimalSumStateOps::WriteFinite on dirty memory matches zero+AddFinite 1:1");
+
+			agg_kernels::DecimalSumStateOps::Combine(accum_write, dirty_state);
+			agg_kernels::DecimalSumStateOps::Combine(accum_ref, zero_state);
+		}
+		Check(std::memcmp(accum_write, accum_ref, 32) == 0,
+			  "Step 5A Combined DecimalSumStateOps::WriteFinite states match reference");
+	}
+
+	/* ---- 2. Step 5B: Unified Single-Stream Key+Payload Scatter -> Probe -> Gather ---- */
+	{
+		/* Unified 48B build row layout:
+		 *   col 0 @0  : INT32      (key 0)
+		 *   col 1 @8  : INT64      (key 1)
+		 *   col 2 @16 : FLOAT64    (non-key payload + residual filter)
+		 *   col 3 @24 : STRING_REF (non-key payload <=12B inline)
+		 *   validity  @40 (1 byte; shared by key_layout and payload_layout!)
+		 */
+		YaapTdcGroupColABI scols[4] = {
+			{YAAP_TDC_COL_INT32,      YAAP_TDC_COL_FLAG_NONE, 0, 0, 0,  0},
+			{YAAP_TDC_COL_INT64,      YAAP_TDC_COL_FLAG_NONE, 1, 1, 0,  8},
+			{YAAP_TDC_COL_FLOAT64,    YAAP_TDC_COL_FLAG_NONE, 2, 2, 0, 16},
+			{YAAP_TDC_COL_STRING_REF, YAAP_TDC_COL_FLAG_NONE, 3, 3, 0, 24}
+		};
+		YaapTdcGroupJitRequest sreq{};
+		sreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		sreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		sreq.row_has_validity = 1;
+		sreq.can_scatter_init = 1;
+		sreq.row_width = 48;
+		sreq.row_validity_offset = 40;
+		sreq.num_cols = 4;
+		sreq.num_in_cols = 4;
+		sreq.cols = scols;
+
+		YaapTdcGroupCompileResult sres{};
+		Check(vt.compile_tdc_group_kernel(&sreq, &sres, err, sizeof(err)) &&
+			  sres.scatter_init_fn != nullptr,
+			  "Step 5B unified 4-col build scatter_init_fn compile");
+
+		int32_t bk0[2] = {77, 88};
+		int64_t bk1[2] = {5000LL, 6000LL};
+		double  bp2[2] = {12.5, 99.0};
+		YaapStringView bp3[2] = {
+			YaapStringView::MakeInline("UNIFIED_A", 9),
+			YaapStringView::MakeInline("UNIFIED_B", 9)
+		};
+		uint64_t vm_bp3[1] = {0x1ULL}; /* row 1 col 3 (STRING_REF) is NULL -> bit 3 set at validity @40 */
+		YaapColumnSliceABI bslices[4] = {
+			{reinterpret_cast<uint8_t *>(bk0), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(bk1), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(bp2), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(bp3), vm_bp3,  nullptr, YAAP_COL_SLICE_FLAG_FLAT,      0, 0}
+		};
+
+		/* Single unzeroed segment buffer holding both keys AND payload */
+		alignas(8) uint8_t unified_seg[2 * 48];
+		std::memset(unified_seg, 0xEE, sizeof(unified_seg));
+		Check(sres.scatter_init_fn(bslices, 0, unified_seg + 0) == 1 &&
+			  sres.scatter_init_fn(bslices, 1, unified_seg + 48) == 1,
+			  "Step 5B scatter_init_fn wrote unified key+payload rows into unzeroed segment");
+
+		/* Compile JoinProbe against unified build_key_validity_offset == build_row_validity_offset == 40 */
+		YaapJoinKeyColABI jkeys[2] = {
+			{YAAP_JOIN_COL_INT32, 0, 0, 0, 0, 0},
+			{YAAP_JOIN_COL_INT64, 0, 1, 1, 0, 8}
+		};
+		YaapJoinResidualFilterABI jflt = {
+			YAAP_MICRO_CMP_LT, YAAP_JOIN_COL_FLOAT64, 2, 2, 0, 16
+		};
+		YaapJoinProbeJitRequest preq{};
+		preq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		preq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		preq.probe_mode = YAAP_JOIN_PROBE_MODE_INNER;
+		preq.build_key_has_validity = 1;
+		preq.build_row_has_validity = 1;
+		preq.build_key_validity_offset = 40;
+		preq.build_row_validity_offset = 40;
+		preq.num_keys = 2;
+		preq.num_filters = 1;
+		preq.num_probe_cols = 3;
+		preq.keys = jkeys;
+		preq.filters = &jflt;
+
+		YaapJoinProbeJitCompileResult pres{};
+		Check(vt.compile_join_probe_kernel(&preq, &pres, err, sizeof(err)) &&
+			  pres.probe_batch_fn != nullptr,
+			  "Step 5B unified JoinProbe compile");
+
+		const uint64_t h0 = RefMix64(RefHashCombine(RefHashCombine(0x9ae16a3b2f90404fULL, 77u, 0), 5000ULL, 1) ^ 2ULL);
+		const uint64_t h1 = RefMix64(RefHashCombine(RefHashCombine(0x9ae16a3b2f90404fULL, 88u, 0), 6000ULL, 1) ^ 2ULL);
+		uint32_t boff[1] = {0}, bmask[1] = {7}, heads[8];
+		std::memset(heads, 0xFF, sizeof(heads));
+		uint16_t salts[2] = {static_cast<uint16_t>(h0 >> 48), static_cast<uint16_t>(h1 >> 48)};
+		uint32_t links[2] = {UINT32_MAX, UINT32_MAX};
+		heads[static_cast<uint32_t>(h0) & 7u] = 0;
+		if ((static_cast<uint32_t>(h1) & 7u) == (static_cast<uint32_t>(h0) & 7u))
+			links[0] = 1;
+		else
+			heads[static_cast<uint32_t>(h1) & 7u] = 1;
+
+		/* key_refs_u64 and row_refs_u64 are IDENTICAL (single stream!) */
+		uint64_t unified_refs[2] = {(uint64_t{0} << 32) | 0u, (uint64_t{48} << 32) | 0u};
+		const uint8_t *seg_bases[1] = {unified_seg};
+		YaapJoinHashTableABI ht{};
+		ht.bucket_offsets = boff;
+		ht.bucket_masks = bmask;
+		ht.batch_heads = heads;
+		ht.salts = salts;
+		ht.links = links;
+		ht.key_refs_u64 = unified_refs;
+		ht.row_refs_u64 = unified_refs;
+		ht.segment_bases = seg_bases;
+		ht.partition_mask = 1ULL;
+		ht.partition_shift = 63;
+		ht.partition_mask32 = 0;
+		ht.batch_row_count = 2;
+		ht.segment_count = 1;
+
+		int32_t pk0[2] = {77, 88};
+		int64_t pk1[2] = {5000LL, 6000LL};
+		double  pf2[2] = {5.0, 50.0}; /* both < build (12.5 and 99.0), AND row 1 has bit 3 NULL which must NOT poison key bits 0,1 or filter bit 2! */
+		YaapColumnSliceABI pslices[3] = {
+			{reinterpret_cast<uint8_t *>(pk0), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(pk1), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(pf2), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0}
+		};
+		uint16_t phys2[2] = {0, 1}, out_p[4]{}, consumed = 0, rsalt = 0;
+		uint32_t out_b[4]{}, rbuild = UINT32_MAX;
+		int32_t nm = pres.probe_batch_fn(pslices, phys2, 2, &ht, 4, out_p, out_b, &consumed, &rbuild, &rsalt);
+		Check(nm == 2 && out_b[0] == 0 && out_b[1] == 1,
+			  "Step 5B unified key+payload probe matched both rows without false NULL rejection from non-key validity bits");
+
+		/* Gather non-key payload columns (col 2 FLOAT64 @16, col 3 STRING_REF @24) from the exact same unified rows */
+		YaapJoinRightGatherColABI gcols[2] = {
+			{YAAP_TDC_COL_FLOAT64,    1, (1u << 2), 0, 0, 0, 16, 40},
+			{YAAP_TDC_COL_STRING_REF, 1, (1u << 3), 0, 1, 0, 24, 40}
+		};
+		YaapJoinRightGatherJitRequest greq{};
+		greq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		greq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		greq.num_cols = 2;
+		greq.cols = gcols;
+		YaapJoinRightGatherCompileResult gres{};
+		Check(vt.compile_join_right_gather_kernel(&greq, &gres, err, sizeof(err)), "Step 5B JoinRightGather compile");
+
+		const uint8_t *matched_ptrs[2] = {
+			unified_seg + (unified_refs[out_b[0]] >> 32),
+			unified_seg + (unified_refs[out_b[1]] >> 32)
+		};
+		double out_f64[2]{};
+		YaapStringView out_sv[2]{};
+		EvalValidityMask gvm[2];
+		YaapColumnSliceABI gouts[2] = {
+			{reinterpret_cast<uint8_t *>(out_f64), gvm[0].words, nullptr, 0, 0, 0},
+			{reinterpret_cast<uint8_t *>(out_sv),  gvm[1].words, nullptr, 0, 0, 0}
+		};
+		uint16_t ext_rows[2]{};
+		Check(gres.gather_fn(matched_ptrs, gouts, 0, 2, ext_rows) == 0,
+			  "Step 5B unified JoinRightGather zero external strings");
+		Check(out_f64[0] == 12.5 && out_f64[1] == 99.0 &&
+			  gvm[1].row_is_valid(0) && !gvm[1].row_is_valid(1) &&
+			  out_sv[0].size() == 9 && std::memcmp(out_sv[0].data(), "UNIFIED_A", 9) == 0,
+			  "Step 5B unified JoinRightGather exact payload values & validity bits");
+
+		vt.release_context(gres.context);
+		vt.release_context(pres.context);
+		vt.release_context(sres.context);
+	}
+}
+
 }  // namespace
 
 int
@@ -2858,6 +3065,7 @@ main(int argc, char **argv)
 	TestStep2FusedPreAggSuite(vt, bench_mode);
 	TestStep3DeformTdcAndJoinGatherSuite(vt, bench_mode);
 	TestStep4PrefixSortAndUniversalJoinSuite(vt, bench_mode);
+	TestStep5WriteOnceBypassAndUnifiedJoinSuite(vt);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

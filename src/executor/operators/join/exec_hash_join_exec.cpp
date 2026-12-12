@@ -1015,7 +1015,165 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	for (uint32_t next = partition_id + 1; next < payload->build_partition_count && next < 64; ++next)
 		if ((batch->partition_mask >> next) & 1u) { row_end = batch->partition_offsets[next]; break; }
 	auto ingest_chain = [&](ChainCursor keys, ChainCursor rows, uint32_t chain_rows) {
-		if (batch->perfect_hash_enabled != 0) {
+		auto resolve_key_segment_slice = [&](uint32_t want_rows,
+		                                     uint32_t &out_ordinal,
+		                                     TupleDataCollection *&out_tdc,
+		                                     uint32_t &out_off,
+		                                     uint32_t &out_take) -> bool {
+			while (keys.row == keys.count) {
+				if (!DsaPointerIsValid(keys.next_dp)) return false;
+				if (++keys.visited > batch->segment_count)
+					elog(ERROR, "pg_yaap: batch hash join chain contains a cycle");
+				keys.segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(ctx.dsa, keys.next_dp));
+				const auto *segment = keys.segment;
+				if (segment->segment_id >= batch->segment_map_count)
+					elog(ERROR, "pg_yaap: batch hash join chain segment missing");
+				const uint32_t ordinal = segment_map[segment->segment_id];
+				if (ordinal >= batch->segment_count || segments[ordinal].descriptor_dp != keys.next_dp ||
+					!DsaPointerIsValid(segments[ordinal].payload_dp) ||
+					segment->payload_dp != segments[ordinal].payload_dp ||
+					segment->capacity < offsetof(TupleDataCollection, rows))
+					elog(ERROR, "pg_yaap: batch hash join chain is not pinned");
+				auto *tdc = static_cast<TupleDataCollection *>(
+					dsa_get_address(ctx.dsa, segments[ordinal].payload_dp));
+				const uint32_t cnt = pg_atomic_read_u32(&tdc->row_count);
+				if (cnt > tdc->row_capacity)
+					elog(ERROR, "pg_yaap: batch hash join chain row count out of bounds");
+				const uint64_t end_off = offsetof(TupleDataCollection, rows) +
+					static_cast<uint64_t>(cnt) * tdc->row_width;
+				if (end_off > UINT32_MAX || end_off > segments[ordinal].capacity)
+					elog(ERROR, "pg_yaap: batch hash join compact row offset out of bounds");
+				key_cache.ordinal = ordinal;
+				key_cache.tdc = tdc;
+				keys.count = cnt;
+				keys.row = 0;
+				keys.next_dp = segment->chain_next_dp;
+			}
+			out_ordinal = key_cache.ordinal;
+			out_tdc = key_cache.tdc;
+			out_off = static_cast<uint32_t>(offsetof(TupleDataCollection, rows) +
+				static_cast<uint64_t>(keys.row) * out_tdc->row_width);
+			out_take = std::min<uint32_t>(want_rows, keys.count - keys.row);
+			keys.row += out_take;
+			return true;
+		};
+
+		if (!separate_rows && batch->perfect_hash_enabled != 0) {
+			const bool has_val = (layout->validity_width > 0);
+			const uint32_t val_off = has_val ? TupleDataLayoutValidityOffset(layout) : 0u;
+			const bool is_i32 = (layout->columns[0].kind == TdcColumnKind::INT32);
+			const uint32_t k0_off = layout->columns[0].offset;
+			const uint64_t pmin_u = static_cast<uint64_t>(batch->perfect_min_key);
+			const uint32_t prange = batch->perfect_range;
+			uint32_t local_idx = 0;
+			uint32_t dup_seen = 0;
+			while (local_idx < chain_rows) {
+				if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+				uint32_t ordinal = 0, cur_off = 0, seg_take = 0;
+				TupleDataCollection *key_store = nullptr;
+				if (unlikely(!resolve_key_segment_slice(chain_rows - local_idx, ordinal, key_store, cur_off, seg_take)))
+					elog(ERROR, "pg_yaap: batch hash join key chain ended early");
+				if (unlikely(row_idx + seg_take > row_end || row_idx + seg_take > batch->row_count))
+					elog(ERROR, "pg_yaap: batch hash join global row out of bounds");
+				const uint32_t row_w = key_store->row_width;
+				const uint8_t *base_ptr = reinterpret_cast<const uint8_t *>(key_store);
+				for (uint32_t s = 0; s < seg_take; ++s, ++local_idx, ++row_idx, cur_off += row_w) {
+					if (key_refs != nullptr)
+						key_refs[row_idx] = HashJoinBatchRowRef{ordinal, cur_off};
+					const uint8_t *key = base_ptr + cur_off;
+					if (has_val && (key[val_off] & 1u) != 0) {
+						links[row_idx] = UINT32_MAX;
+						continue;
+					}
+					int64_t kv = 0;
+					if (is_i32) {
+						int32_t v = 0;
+						std::memcpy(&v, key + k0_off, sizeof(v));
+						kv = v;
+					} else {
+						std::memcpy(&kv, key + k0_off, sizeof(kv));
+					}
+					const uint64_t off = static_cast<uint64_t>(kv) - pmin_u;
+					if (unlikely(off >= prange))
+						elog(ERROR, "pg_yaap: perfect hash join build key out of range");
+					const uint32_t previous = pg_atomic_read_u32(&heads[off]);
+					pg_atomic_write_u32(&heads[off], row_idx);
+					links[row_idx] = previous;
+					dup_seen |= static_cast<uint32_t>(previous != UINT32_MAX);
+				}
+			}
+			if (dup_seen != 0)
+				pg_atomic_write_u32(&batch->perfect_has_duplicates, 1u);
+		} else if (!separate_rows && batch->perfect_hash_enabled == 0) {
+			const uint32_t boff = batch->bucket_offsets[partition_id];
+			const uint32_t bmask = batch->bucket_masks[partition_id];
+			const bool has_val = (layout->validity_width > 0);
+			const uint32_t val_off = has_val ? TupleDataLayoutValidityOffset(layout) : 0u;
+			const bool is_1col_i32 = (layout->column_count == 1 && layout->columns[0].kind == TdcColumnKind::INT32);
+			const bool is_1col_i64 = (layout->column_count == 1 && layout->columns[0].kind == TdcColumnKind::INT64);
+			const bool is_2col_i32 = (layout->column_count == 2 &&
+				layout->columns[0].kind == TdcColumnKind::INT32 &&
+				layout->columns[1].kind == TdcColumnKind::INT32);
+			const uint32_t k0_off = layout->column_count >= 1 ? layout->columns[0].offset : 0u;
+			const uint32_t k1_off = layout->column_count >= 2 ? layout->columns[1].offset : 0u;
+			uint32_t st_rows[64];
+			uint32_t st_bkts[64];
+			uint16_t st_salts[64];
+			uint32_t local_idx = 0;
+			while (local_idx < chain_rows) {
+				if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+				uint32_t ordinal = 0, cur_off = 0, seg_take = 0;
+				TupleDataCollection *key_store = nullptr;
+				if (unlikely(!resolve_key_segment_slice(chain_rows - local_idx, ordinal, key_store, cur_off, seg_take)))
+					elog(ERROR, "pg_yaap: batch hash join key chain ended early");
+				if (unlikely(row_idx + seg_take > row_end || row_idx + seg_take > batch->row_count))
+					elog(ERROR, "pg_yaap: batch hash join global row out of bounds");
+				const uint32_t row_w = key_store->row_width;
+				const uint8_t *base_ptr = reinterpret_cast<const uint8_t *>(key_store);
+				uint32_t done = 0;
+				while (done < seg_take) {
+					const uint32_t blk = std::min<uint32_t>(64u, seg_take - done);
+					for (uint32_t j = 0; j < blk; ++j, ++done, ++local_idx, ++row_idx, cur_off += row_w) {
+						if (key_refs != nullptr)
+							key_refs[row_idx] = HashJoinBatchRowRef{ordinal, cur_off};
+						const uint8_t *key = base_ptr + cur_off;
+						uint64_t hash = 0;
+						if (is_1col_i32 && (!has_val || (key[val_off] & 1u) == 0)) {
+							int32_t v;
+							std::memcpy(&v, key + k0_off, sizeof(v));
+							hash = HashSingleGroupInt32Value(v);
+						} else if (is_1col_i64 && (!has_val || (key[val_off] & 1u) == 0)) {
+							int64_t v;
+							std::memcpy(&v, key + k0_off, sizeof(v));
+							hash = HashSingleGroupInt64Value(v);
+						} else if (is_2col_i32 && (!has_val || (key[val_off] & 3u) == 0)) {
+							int32_t v0, v1;
+							std::memcpy(&v0, key + k0_off, sizeof(v0));
+							std::memcpy(&v1, key + k1_off, sizeof(v1));
+							hash = HashPairGroupInt32Values(v0, v1);
+						} else if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash)) {
+							hash = HashGroupRow(layout, key_store, key);
+						}
+						if (unlikely(HashJoinPartitionIndex(hash, payload) != partition_id))
+							elog(ERROR, "pg_yaap: batch hash join row assigned to wrong radix partition");
+						const uint32_t bkt = boff + (static_cast<uint32_t>(hash) & bmask);
+						st_rows[j] = row_idx;
+						st_bkts[j] = bkt;
+						st_salts[j] = HashJoinSalt(hash);
+						__builtin_prefetch(&heads[bkt], 1, 1);
+					}
+					for (uint32_t j = 0; j < blk; ++j) {
+						const uint32_t r = st_rows[j];
+						const uint32_t bkt = st_bkts[j];
+						salts[r] = st_salts[j];
+						const uint32_t previous = pg_atomic_read_u32(&heads[bkt]);
+						pg_atomic_write_u32(&heads[bkt], r);
+						links[r] = previous;
+					}
+				}
+			}
+		} else if (batch->perfect_hash_enabled != 0) {
 			for (uint32_t local_idx = 0; local_idx < chain_rows; ++local_idx, ++row_idx) {
 				if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
 				if (row_idx >= row_end || row_idx >= batch->row_count)

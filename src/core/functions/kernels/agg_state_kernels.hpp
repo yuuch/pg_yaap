@@ -499,6 +499,18 @@ struct DecimalSumStateOps {
 	}
 
 	static inline void
+	WriteFinite(uint8_t *state, NumericWideInt val, int64_t count) noexcept
+	{
+		if (count <= 0)
+		{
+			std::memset(state, 0, kStateSize);
+			return;
+		}
+		WriteAccum192(state, DecimalAccum192::FromWide(val));
+		detail::WriteI64(state + 24, count & kCountMask);
+	}
+
+	static inline void
 	WriteSingle(uint8_t *state, NumericWideInt val, bool is_null) noexcept
 	{
 		if (is_null)

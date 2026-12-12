@@ -963,6 +963,12 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 
 	const TupleDataLayout *build_key_layout = join.right_key_layout();
 	const TupleDataLayout *build_row_layout = join.right_payload_layout();
+	const bool prefix_unified_keys =
+		TupleDataKeyLayoutIsPrefixOfPayload(build_key_layout, build_row_layout);
+	const TupleDataLayout *store_key_layout =
+		prefix_unified_keys ? build_row_layout : build_key_layout;
+	const dsa_pointer store_key_layout_dp =
+		prefix_unified_keys ? join.right_payload_layout_dp() : join.right_key_layout_dp();
 	const auto *probe_layout = static_cast<const TupleDataLayout *>(
 		dsa_get_address(ctx.dsa, p->layout_dp));
 	const TupleDataLayout *probe_key_layout = join.left_key_layout();
@@ -981,7 +987,7 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 		return std::max<uint32_t>(1, rows);
 	};
 
-	const uint32_t build_key_seg_rows = compute_segment_rows(build_key_layout, build_arena->segment_size);
+	const uint32_t build_key_seg_rows = compute_segment_rows(store_key_layout, build_arena->segment_size);
 	const uint32_t build_row_seg_rows = build->build_rows_use_keys ? build_key_seg_rows
 		: compute_segment_rows(build_row_layout, build_arena->segment_size);
 	const uint32_t probe_seg_rows = compute_segment_rows(probe_layout, probe_arena->segment_size);
@@ -1112,11 +1118,11 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 			const uint32_t sub = RepartitionSubBucket(hash, new_depth);
 			TupleDataCollection *dst_ktdc = nullptr;
 			uint8_t *dst_krow = nullptr;
-			const uint32_t kheap = RequiredHeapBytesForTdcRow(build_key_layout, krow);
-			append_with_spill(key_writers, sub, build->segment_arena_dp, join.right_key_layout_dp(),
-				build_key_layout, build_key_seg_rows, kheap, "hash join repartition build keys",
+			const uint32_t kheap = RequiredHeapBytesForTdcRow(store_key_layout, krow);
+			append_with_spill(key_writers, sub, build->segment_arena_dp, store_key_layout_dp,
+				store_key_layout, build_key_seg_rows, kheap, "hash join repartition build keys",
 				&dst_ktdc, &dst_krow);
-			CopyTdcRow(build_key_layout, kr.tdc, krow, dst_ktdc, dst_krow);
+			CopyTdcRow(store_key_layout, kr.tdc, krow, dst_ktdc, dst_krow);
 			if (!build->build_rows_use_keys) {
 				TupleDataCollection *dst_rtdc = nullptr;
 				uint8_t *dst_rrow = nullptr;

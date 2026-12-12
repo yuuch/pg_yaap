@@ -1130,13 +1130,30 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			 join_filter_program.steps.size(),
 			 residuals.size());
 
+	bool build_keys_unique = !build_keys.empty();
+	for (size_t i = 0; build_keys_unique && i < build_keys.size(); ++i)
+	{
+		for (size_t j = i + 1; j < build_keys.size(); ++j)
+		{
+			if (build_keys[i] == build_keys[j])
+			{
+				build_keys_unique = false;
+				break;
+			}
+		}
+	}
+	if (build_keys_unique)
+	{
+		for (const ColumnRef &kref : build_keys)
+			build_payload_refs.push_back(kref);
+	}
 	for (const ColumnRef &candidate : build_cols)
 	{
 		for (const ColumnRef &requested_ref : requested_output_cols)
 		{
 			if (candidate == requested_ref)
 			{
-				build_payload_refs.push_back(candidate);
+				AppendUniqueColumnRef(candidate, build_payload_refs);
 				break;
 			}
 		}
@@ -1160,6 +1177,18 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer hash join rejected: build payload schema derivation failed");
 		return false;
+	}
+	if (build_keys_unique &&
+		build_payload_layout.row_width <= 96u &&
+		build_payload_layout.columns.size() >= build_key_layout.columns.size() &&
+		build_key_layout.aggregates.empty() &&
+		build_payload_layout.aggregates.empty() &&
+		std::memcmp(build_key_layout.columns.data(),
+			build_payload_layout.columns.data(),
+			sizeof(pipeline::TdcColumnDesc) * build_key_layout.columns.size()) == 0)
+	{
+		build_key_layout.row_width = build_payload_layout.row_width;
+		build_key_layout.validity_width = build_payload_layout.validity_width;
 	}
 	(void) build_payload_schema;
 

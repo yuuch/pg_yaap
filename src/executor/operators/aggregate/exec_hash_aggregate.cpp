@@ -851,11 +851,18 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		max_groups = 1;
 	const bool has_any_distinct = HasAnyDistinctAgg(layout);
 	const bool single_count_distinct_fast = IsSingleCountDistinctFastPath(layout);
-	const uint32_t max_parts = (max_groups >= 200000u || has_any_distinct ||
-		(max_groups >= 32768u && TdcLayoutHasAnyString(layout))) ? 64u : 32u;
-	const uint32_t min_parts = (!has_any_distinct &&
-		(max_groups >= 200000u ||
-		 (max_groups >= 32768u && TdcLayoutHasAnyString(layout)))) ? 64u : 1u;
+	const bool high_card_fixed = (!has_any_distinct &&
+		max_groups >= 350000u &&
+		!TdcLayoutHasAnyString(layout) &&
+		!TdcLayoutHasListAgg(layout) &&
+		workers >= 4u);
+	const uint32_t max_parts = high_card_fixed ? 128u :
+		((max_groups >= 200000u || has_any_distinct ||
+		  (max_groups >= 32768u && TdcLayoutHasAnyString(layout))) ? 64u : 32u);
+	const uint32_t min_parts = high_card_fixed ? 128u :
+		((!has_any_distinct &&
+		  (max_groups >= 200000u ||
+		   (max_groups >= 32768u && TdcLayoutHasAnyString(layout)))) ? 64u : 1u);
 	const bool ungrouped_shared_distinct =
 		(layout->column_count == 0 && has_any_distinct && !single_count_distinct_fast);
 	const uint32_t partition_count =
@@ -911,7 +918,7 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		if (capped > global_aht_init_rows)
 			global_aht_init_rows = capped;
 	}
-	const bool prefer_large_arena = max_groups >= 200000u;
+	const bool prefer_large_arena = (max_groups >= 200000u && partition_count <= 64u);
 
 	for (uint32_t part_idx = 0; part_idx < partition_count; ++part_idx)
 	{
@@ -923,7 +930,8 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 			AggregateHashTable *aht = nullptr;
 			AllocAhtForTdc(ctx, part.tdc_dp, global_aht_init_rows,
 					   &part.aht_dp, &aht);
-			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows);
+			if (TdcLayoutHasAnyString(layout) || TdcLayoutHasListAgg(layout))
+				AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows);
 			continue;
 		}
 		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
@@ -1050,8 +1058,14 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		(static_cast<uint64_t>(state->max_groups) + workers - 1u) / workers);
 	if (local_distinct_mode && state->layout->column_count == 0)
 		local_groups = std::max<uint32_t>(local_groups, 524288u);
-	const uint32_t initial_local_partition_rows = InitialPartitionRows(ctx, local_layout,
+	uint32_t initial_local_partition_rows = InitialPartitionRows(ctx, local_layout,
 		local_groups, state->partition_count, workers);
+	if (state->partition_count > 1u &&
+		initial_local_partition_rows < kMinLocalSegmentBackedRows &&
+		!(local_distinct_mode && state->layout->column_count == 0))
+	{
+		initial_local_partition_rows = std::min<uint32_t>(initial_local_partition_rows, 256u);
+	}
 	state->initial_partition_rows = initial_local_partition_rows;
 
 	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
@@ -1070,19 +1084,19 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			state->local_aht_bypassed = true;
 			state->local_aht_checked = true;
 			state->l1_preagg_bypassed = true;
-			if (auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
-				slabs != nullptr && slot < global.payload->local_state_slot_count)
+			uint64_t existing_bytes = 0;
+			for (uint32_t p = 0; p < state->partition_count; ++p)
 			{
-				uint64_t existing_bytes = 0;
-				for (dsa_pointer sdp = slabs[slot]; DsaPointerIsValid(sdp);)
+				for (dsa_pointer bdp = state->local_partitions[p].bypass_head_dp;
+					 DsaPointerIsValid(bdp);)
 				{
-					existing_bytes += kHashAggBypassSlabBytes;
-					auto *hdr = static_cast<HashAggBypassSlabHeader *>(
-						dsa_get_address(ctx.dsa, sdp));
-					sdp = hdr != nullptr ? hdr->next_slab_dp : InvalidDsaPointer;
+					existing_bytes += kHashAggBypassBlockBytes;
+					auto *blk = static_cast<const HashAggBypassBlock *>(
+						dsa_get_address(ctx.dsa, bdp));
+					bdp = blk != nullptr ? blk->next_dp : InvalidDsaPointer;
 				}
-				state->bypass_slab_bytes = existing_bytes;
 			}
+			state->bypass_slab_bytes = existing_bytes;
 		}
 		for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
 		{
@@ -1262,7 +1276,7 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 	std::array<AggregateHashTableBatchProbeInput, PIPELINE_DEFAULT_CHUNK_SIZE> probe_inputs;
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> probe_results;
 
-	constexpr uint32_t kInlinePartitionCap = 64;
+	constexpr uint32_t kInlinePartitionCap = 128;
 	std::array<uint16_t, kInlinePartitionCap> part_counts{};
 	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
@@ -1456,6 +1470,55 @@ ApplyPreAggDelta(const TdcAggregateDesc &agg,
 	}
 }
 
+template <typename KeyT>
+static inline void
+WritePreAggBypassRow(const TupleDataLayout *layout,
+                     const TdcColumnDesc &col0,
+                     const TdcAggregateDesc &agg,
+                     uint32_t val_off,
+                     bool is_null_key,
+                     KeyT key,
+                     NumericWideInt sum128,
+                     int64_t sum64,
+                     int64_t cnt,
+                     uint8_t *row_ptr) noexcept
+{
+	/* Write all 8-byte aligned slots once without a pre-pass memset or RMW read. */
+	uint64_t key_word = 0;
+	if (!is_null_key)
+		std::memcpy(&key_word, &key, sizeof(KeyT));
+	std::memcpy(row_ptr + col0.offset, &key_word, sizeof(uint64_t));
+	if (layout->validity_width > 0)
+	{
+		const uint64_t val_word = is_null_key ? UINT64_C(1) : UINT64_C(0);
+		std::memcpy(row_ptr + val_off, &val_word, sizeof(uint64_t));
+	}
+	switch (agg.kind)
+	{
+		case TdcAggKind::SUM_NUMERIC:
+		case TdcAggKind::AVG_NUMERIC:
+			yaap::core::agg_kernels::DecimalSumStateOps::WriteFinite(
+				row_ptr + agg.offset, sum128, cnt);
+			break;
+		case TdcAggKind::SUM_INT64:
+			std::memcpy(row_ptr + agg.offset, &sum64, sizeof(int64_t));
+			std::memcpy(row_ptr + agg.offset + 8, &cnt, sizeof(int64_t));
+			break;
+		case TdcAggKind::COUNT_STAR:
+		case TdcAggKind::COUNT_NONNULL:
+			std::memcpy(row_ptr + agg.offset, &cnt, sizeof(int64_t));
+			break;
+		default:
+			std::memset(row_ptr, 0, layout->row_width);
+			if (is_null_key)
+				row_ptr[val_off] |= 1u;
+			else
+				std::memcpy(row_ptr + col0.offset, &key, sizeof(KeyT));
+			ApplyPreAggDelta(agg, row_ptr, sum128, sum64, cnt);
+			break;
+	}
+}
+
 template <typename KeyT, typename InitFn, typename AccumFn, typename StoreFn>
 static uint16_t
 CollapseConsecutiveIntRuns(uint16_t n,
@@ -1561,73 +1624,47 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 			return tail;
 	}
 
-	if (local.bypass_slab_base == nullptr ||
-		local.bypass_slab_offset + kHashAggBypassBlockBytes > local.bypass_slab_capacity)
+	auto *budget = ResolveBufferState(ctx);
+	auto flush_worker_bypass_blocks = [&]() {
+		for (uint32_t p = 0; p < local.partition_count; ++p)
+			FlushBypassPartitionToSpill(ctx, global, local, p);
+		local.bypass_slab_bytes = 0;
+	};
+	if (budget != nullptr && budget->hard_limit > 0)
 	{
-		const uint32_t slot = ExecutionTaskSlot(ctx);
-		auto *budget = ResolveBufferState(ctx);
-		auto flush_and_release_worker_slabs = [&]() {
-			for (uint32_t p = 0; p < local.partition_count; ++p)
-				FlushBypassPartitionToSpill(ctx, global, local, p);
-			ReleaseWorkerBypassSlabs(ctx, global.payload, slot);
-			local.bypass_slab_dp = InvalidDsaPointer;
-			local.bypass_slab_base = nullptr;
-			local.bypass_slab_offset = 0;
-			local.bypass_slab_capacity = 0;
-			local.bypass_slab_bytes = 0;
-		};
-		if (budget != nullptr && budget->hard_limit > 0)
+		const uint32_t workers = std::max<uint32_t>(1u, global.payload->local_state_slot_count);
+		const uint64_t worker_budget = std::max<uint64_t>(
+			static_cast<uint64_t>(kHashAggBypassSlabBytes) * 2u,
+			(budget->hard_limit / 2u) / workers);
+		if (local.bypass_slab_bytes + kHashAggBypassBlockBytes > worker_budget)
+			flush_worker_bypass_blocks();
+	}
+	if (budget != nullptr)
+	{
+		if (!buffer::YaapBufferTryChargeExternalBytes(budget, kHashAggBypassBlockBytes))
 		{
-			const uint32_t workers = std::max<uint32_t>(1u, global.payload->local_state_slot_count);
-			const uint64_t worker_budget = std::max<uint64_t>(
-				static_cast<uint64_t>(kHashAggBypassSlabBytes) * 2u,
-				(budget->hard_limit / 2u) / workers);
-			if (local.bypass_slab_bytes + kHashAggBypassSlabBytes > worker_budget)
-				flush_and_release_worker_slabs();
+			if (local.bypass_slab_bytes > 0)
+				flush_worker_bypass_blocks();
+			buffer::YaapBufferChargeExternalBytes(budget, kHashAggBypassBlockBytes,
+				"hash aggregate bypass block");
 		}
-		if (budget != nullptr)
-		{
-			if (!buffer::YaapBufferTryChargeExternalBytes(budget, kHashAggBypassSlabBytes))
-			{
-				if (local.bypass_slab_bytes > 0)
-					flush_and_release_worker_slabs();
-				buffer::YaapBufferChargeExternalBytes(budget, kHashAggBypassSlabBytes,
-					"hash aggregate bypass slab");
-			}
-		}
-
-		volatile dsa_pointer new_slab_dp = InvalidDsaPointer;
-		PG_TRY();
-		{
-			new_slab_dp = YaapDsaAllocate(ctx.dsa, kHashAggBypassSlabBytes, 0);
-		}
-		PG_CATCH();
-		{
-			if (budget != nullptr)
-				buffer::YaapBufferReleaseExternalBytes(budget, kHashAggBypassSlabBytes);
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
-		auto *new_slab_base = static_cast<uint8_t *>(dsa_get_address(ctx.dsa, new_slab_dp));
-		auto *hdr = reinterpret_cast<HashAggBypassSlabHeader *>(new_slab_base);
-		auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
-		hdr->next_slab_dp = (slabs != nullptr && slot < global.payload->local_state_slot_count)
-			? slabs[slot]
-			: InvalidDsaPointer;
-		hdr->_pad = 0;
-		if (slabs != nullptr && slot < global.payload->local_state_slot_count)
-			slabs[slot] = new_slab_dp;
-		local.bypass_slab_dp = new_slab_dp;
-		local.bypass_slab_base = new_slab_base;
-		local.bypass_slab_offset = static_cast<uint32_t>(sizeof(HashAggBypassSlabHeader));
-		local.bypass_slab_capacity = kHashAggBypassSlabBytes;
-		local.bypass_slab_bytes += kHashAggBypassSlabBytes;
 	}
 
-	const uint32_t block_off = local.bypass_slab_offset;
-	local.bypass_slab_offset += kHashAggBypassBlockBytes;
-	const dsa_pointer block_dp = local.bypass_slab_dp + block_off;
-	auto *block = reinterpret_cast<HashAggBypassBlock *>(local.bypass_slab_base + block_off);
+	volatile dsa_pointer block_dp = InvalidDsaPointer;
+	PG_TRY();
+	{
+		block_dp = YaapDsaAllocate(ctx.dsa, kHashAggBypassBlockBytes, 0);
+	}
+	PG_CATCH();
+	{
+		if (budget != nullptr)
+			buffer::YaapBufferReleaseExternalBytes(budget, kHashAggBypassBlockBytes);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	local.bypass_slab_bytes += kHashAggBypassBlockBytes;
+
+	auto *block = static_cast<HashAggBypassBlock *>(dsa_get_address(ctx.dsa, block_dp));
 	block->next_dp = InvalidDsaPointer;
 	block->_pad = 0;
 	const uint32_t header_bytes =
@@ -1754,16 +1791,19 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	}
 
 
-	if constexpr (std::is_same_v<KeyT, int32_t>)
-		std::memcpy(in.int32_col(key_slot), run_keys.data(), sizeof(int32_t) * run_n);
-	else
-		std::memcpy(in.int64_col(key_slot), run_keys.data(), sizeof(int64_t) * run_n);
-	if (key_has_nulls)
-		in.validity(key_slot).from_null_bytes(run_key_nulls.data(), run_n);
-	else
-		in.col(key_slot).ResetValidityAllValid();
-	in.count = run_n;
-	in.has_selection = false;
+	if (!local.local_aht_bypassed)
+	{
+		if constexpr (std::is_same_v<KeyT, int32_t>)
+			std::memcpy(in.int32_col(key_slot), run_keys.data(), sizeof(int32_t) * run_n);
+		else
+			std::memcpy(in.int64_col(key_slot), run_keys.data(), sizeof(int64_t) * run_n);
+		if (key_has_nulls)
+			in.validity(key_slot).from_null_bytes(run_key_nulls.data(), run_n);
+		else
+			in.col(key_slot).ResetValidityAllValid();
+		in.count = run_n;
+		in.has_selection = false;
+	}
 
 	if (PipelineCancelRequested(ctx))
 		return SinkResultType::FINISHED;
@@ -1774,7 +1814,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	std::array<AggregateHashTableBatchProbeInput, PIPELINE_DEFAULT_CHUNK_SIZE> probe_inputs;
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> probe_results;
 
-	constexpr uint32_t kInlinePartitionCap = 64;
+	constexpr uint32_t kInlinePartitionCap = 128;
 	std::array<uint16_t, kInlinePartitionCap> part_counts{};
 	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
@@ -1789,6 +1829,9 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			return HashSingleGroupInt64Value(v);
 	};
 
+	const uint64_t preagg_null_hash = key_has_nulls
+		? HashSingleGroupInt64Value(static_cast<int64_t>(UINT64CONST(0x9e3779b97f4a7c15)))
+		: 0;
 	if (!key_has_nulls)
 	{
 		for (uint16_t r = 0; r < run_n; ++r)
@@ -1807,7 +1850,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 		{
 			const uint64_t h = (run_key_nulls[r] == 0)
 				? hash_key(run_keys[r])
-				: HashGroup(local.layout, in, r);
+				: (local.local_aht_bypassed ? preagg_null_hash : HashGroup(local.layout, in, r));
 			hashes[r] = h;
 			const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
 			partitions[r] = p;
@@ -1879,16 +1922,14 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 									 errmsg("pg_yaap: segmented local bypass aggregate row reserve failed")));
 					const uint16_t take = static_cast<uint16_t>(take32);
-					std::memset(dst_base, 0, static_cast<size_t>(take) * row_width);
 					for (uint16_t i = 0; i < take; ++i)
 					{
 						const uint16_t r = part_rows[done + i];
 						uint8_t *row_ptr = dst_base + static_cast<size_t>(i) * row_width;
-						if (key_has_nulls && run_key_nulls[r] != 0)
-							row_ptr[val_off] |= 1u;
-						else
-							std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
-						ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+						WritePreAggBypassRow<KeyT>(
+							local.layout, col0, agg, val_off,
+							key_has_nulls && run_key_nulls[r] != 0,
+							run_keys[r], run_sum128[r], run_sum64[r], run_cnt[r], row_ptr);
 					}
 					part.segment_row_count += take;
 					done = static_cast<uint16_t>(done + take);
@@ -1962,16 +2003,14 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 					std::min<uint32_t>(avail, probe_count - done));
 				const uint32_t row_width = btdc->row_width;
 				uint8_t *dst_base = btdc->rows + static_cast<size_t>(row_count) * row_width;
-				std::memset(dst_base, 0, static_cast<size_t>(take) * row_width);
 				for (uint16_t i = 0; i < take; ++i)
 				{
 					const uint16_t r = part_rows[done + i];
 					uint8_t *row_ptr = dst_base + static_cast<size_t>(i) * row_width;
-					if (key_has_nulls && run_key_nulls[r] != 0)
-						row_ptr[val_off] |= 1u;
-					else
-						std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
-					ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+					WritePreAggBypassRow<KeyT>(
+						local.layout, col0, agg, val_off,
+						key_has_nulls && run_key_nulls[r] != 0,
+						run_keys[r], run_sum128[r], run_sum64[r], run_cnt[r], row_ptr);
 				}
 				pg_atomic_write_u32(&btdc->row_count, row_count + take);
 				done += take;
@@ -2053,7 +2092,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	}
 
 	if (local.partition_count > 0 && !local.local_partitions[0].segment_backed)
-		MaybeEnableLocalAhtBypass(ctx, local, 16384u);
+		MaybeEnableLocalAhtBypass(ctx, local, 4096u);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)
@@ -2165,7 +2204,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> update_canonical_rows;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> update_row_indices;
 
-	constexpr uint32_t kInlinePartitionCap = 64;
+	constexpr uint32_t kInlinePartitionCap = 128;
 	std::array<uint16_t, kInlinePartitionCap> part_counts{};
 	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
@@ -2583,7 +2622,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		}
 	}
 
-	MaybeEnableLocalAhtBypass(ctx, local, 32768u);
+	MaybeEnableLocalAhtBypass(ctx, local, 4096u);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)

@@ -1606,5 +1606,354 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 	}
 }
 
+void
+AggregateHashTableRehashDirectPacked(AggregateHashTable *aht,
+                                     TupleDataCollection *const *seg_stores,
+                                     uint32_t seg_count,
+                                     const TupleDataLayout *layout)
+{
+	Assert(aht != nullptr && seg_stores != nullptr && layout != nullptr);
+
+	std::memset(AggregateHashTableFingerprints(aht),
+	            0xFF,
+	            (static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
+
+	const bool fast_single_key =
+		(layout->column_count == 1 &&
+		 (layout->columns[0].kind == TdcColumnKind::INT32 ||
+		  layout->columns[0].kind == TdcColumnKind::INT64));
+	const uint16_t k0_off = fast_single_key ? layout->columns[0].offset : 0u;
+	const bool is_i64 = fast_single_key && (layout->columns[0].kind == TdcColumnKind::INT64);
+	const bool has_val = (layout->validity_width > 0);
+	const uint64_t null_key_hash = (fast_single_key && has_val)
+		? HashSingleGroupInt64Value(static_cast<int64_t>(UINT64CONST(0x9e3779b97f4a7c15)))
+		: 0;
+
+	for (uint32_t s = 0; s < seg_count; ++s)
+	{
+		const TupleDataCollection *store = seg_stores[s];
+		if (store == nullptr)
+			continue;
+		const uint32_t cnt = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
+		if (cnt > 65536u)
+			ereport(ERROR, (errmsg("pg_yaap: direct packed segmented AHT row_count %u exceeds 65536", cnt)));
+		for (uint32_t r = 0; r < cnt; ++r)
+		{
+			const uint8_t *row = TupleDataCollectionGetRowConst(store, r);
+			uint64_t hash = 0;
+			if (fast_single_key)
+			{
+				if (has_val && TupleDataLayoutColumnIsNull(layout, row, 0))
+					hash = null_key_hash;
+				else if (is_i64)
+				{
+					int64_t v;
+					std::memcpy(&v, row + k0_off, sizeof(v));
+					hash = HashSingleGroupInt64Value(v);
+				}
+				else
+				{
+					int32_t v;
+					std::memcpy(&v, row + k0_off, sizeof(v));
+					hash = HashSingleGroupInt32Value(v);
+				}
+			}
+			else
+			{
+				hash = HashGroupRow(layout, store, row);
+			}
+			const uint32_t packed = (s << 16) | r;
+			if (unlikely(!InsertUniqueSlot(aht, hash, packed)))
+				ereport(ERROR, (errmsg("pg_yaap: direct packed segmented AHT rehash failed")));
+		}
+	}
+}
+
+void
+AggregateHashTableCombineBatchDirectPacked(AggregateHashTable *aht,
+                                           dsa_area *dsa,
+                                           dsa_pointer arena_dp,
+                                           buffer::YaapBufferSharedState *buffer_state,
+                                           buffer::YaapSegmentedTdc *segmented_tdc,
+                                           TupleDataCollection **seg_stores,
+                                           buffer::YaapSharedSegmentReadLease *seg_leases,
+                                           uint32_t *seg_count,
+                                           uint32_t max_segs,
+                                           uint32_t *row_count,
+                                           const TupleDataLayout *layout,
+                                           const TupleDataCollection *src_tdc,
+                                           uint32_t start_row,
+                                           uint32_t count,
+                                           const uint64_t *hashes,
+                                           bool src_rows_known_unique)
+{
+	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
+		segmented_tdc == nullptr || seg_stores == nullptr || seg_leases == nullptr ||
+		seg_count == nullptr || *seg_count == 0 || *seg_count > max_segs ||
+		row_count == nullptr || layout == nullptr || src_tdc == nullptr || hashes == nullptr)
+		ereport(ERROR, (errmsg("pg_yaap: invalid direct packed segmented combine state")));
+
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	const uint32_t row_width = layout->row_width;
+	const TdcAggregateDesc *const aggs = layout->aggregates();
+	const bool fast_single_int_key =
+		(layout->column_count == 1 &&
+		 (layout->columns[0].kind == TdcColumnKind::INT32 ||
+		  layout->columns[0].kind == TdcColumnKind::INT64));
+	const uint16_t key0_off = fast_single_int_key ? layout->columns[0].offset : 0u;
+	const uint16_t key0_bytes = fast_single_int_key
+		? (layout->columns[0].kind == TdcColumnKind::INT64 ? 8u : 4u)
+		: 0u;
+	const bool has_validity = (layout->validity_width > 0);
+	const uint32_t val_off = has_validity ? TupleDataLayoutValidityOffset(layout) : 0u;
+	const bool fast_single_agg = (layout->aggregate_count == 1);
+	const TdcAggKind agg0_kind = fast_single_agg ? aggs[0].kind : TdcAggKind::COUNT_STAR;
+	const uint16_t agg0_off = fast_single_agg ? aggs[0].offset : 0u;
+
+	for (uint32_t p = 0; p < count; ++p)
+		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hashes[p]) & mask);
+
+	auto copy_row_fast = [row_width](uint8_t *__restrict dst, const uint8_t *__restrict src) noexcept {
+		if (row_width == 48u)
+		{
+			uint64_t w0, w1, w2, w3, w4, w5;
+			std::memcpy(&w0, src + 0, 8);
+			std::memcpy(&w1, src + 8, 8);
+			std::memcpy(&w2, src + 16, 8);
+			std::memcpy(&w3, src + 24, 8);
+			std::memcpy(&w4, src + 32, 8);
+			std::memcpy(&w5, src + 40, 8);
+			std::memcpy(dst + 0, &w0, 8);
+			std::memcpy(dst + 8, &w1, 8);
+			std::memcpy(dst + 16, &w2, 8);
+			std::memcpy(dst + 24, &w3, 8);
+			std::memcpy(dst + 32, &w4, 8);
+			std::memcpy(dst + 40, &w5, 8);
+		}
+		else if (row_width == 24u)
+		{
+			uint64_t w0, w1, w2;
+			std::memcpy(&w0, src + 0, 8);
+			std::memcpy(&w1, src + 8, 8);
+			std::memcpy(&w2, src + 16, 8);
+			std::memcpy(dst + 0, &w0, 8);
+			std::memcpy(dst + 8, &w1, 8);
+			std::memcpy(dst + 16, &w2, 8);
+		}
+		else
+		{
+			std::memcpy(dst, src, row_width);
+		}
+	};
+
+	uint32_t active_seg_ord = *seg_count - 1u;
+	TupleDataCollection *active_store = seg_stores[active_seg_ord];
+	uint32_t active_cur_rows = pg_atomic_read_u32(&active_store->row_count);
+	uint32_t active_row_cap = active_store->row_capacity;
+	if (active_row_cap > 65536u)
+		ereport(ERROR, (errmsg("pg_yaap: direct packed segment row_capacity %u exceeds 65536", active_row_cap)));
+	uint8_t *active_rows_base = active_store->rows;
+
+	auto claim_canonical_row = [&](uint32_t &out_packed) -> uint8_t * {
+		if (likely(active_cur_rows < active_row_cap))
+		{
+			const uint32_t r = active_cur_rows++;
+			++segmented_tdc->row_count;
+			out_packed = (active_seg_ord << 16) | r;
+			return active_rows_base + static_cast<size_t>(r) * row_width;
+		}
+		pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+		if (*seg_count >= max_segs || *seg_count >= 65535u)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pg_yaap: direct packed segmented combine exceeded segment limit")));
+		const buffer::YaapSegmentHandle prev_handle = segmented_tdc->active;
+		buffer::YaapSegmentedTdcSealPublish(dsa, segmented_tdc);
+		if (!buffer::YaapSharedSegmentAcquireRead(dsa, arena_dp, prev_handle, &seg_leases[active_seg_ord]))
+			ereport(ERROR, (errmsg("pg_yaap: direct packed combine failed to pin sealed segment")));
+
+		buffer::YaapSegmentedRowHandle handle{};
+		TupleDataCollection *new_store = nullptr;
+		uint8_t *first_row = nullptr;
+		if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
+			0u, &handle, &new_store, &first_row) || new_store == nullptr ||
+			new_store->row_capacity > 65536u)
+		{
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pg_yaap: direct packed segmented combine row append failed")));
+		}
+		active_seg_ord = (*seg_count)++;
+		seg_stores[active_seg_ord] = new_store;
+		active_store = new_store;
+		active_rows_base = new_store->rows;
+		active_row_cap = new_store->row_capacity;
+		active_cur_rows = 1u;
+		out_packed = (active_seg_ord << 16) | 0u;
+		return first_row;
+	};
+
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		const uint8_t *src_row = TupleDataCollectionGetRowConst(src_tdc, start_row + i);
+		const uint64_t hash = hashes[i];
+		const uint16_t tag = AggregateHashTableSalt(hash);
+		uint32_t pos = static_cast<uint32_t>(hash) & mask;
+		uint32_t jump = 0;
+		bool done = false;
+
+		if (src_rows_known_unique)
+		{
+			for (uint32_t g = 0; g < max_groups; ++g)
+			{
+				const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+				if (em != 0)
+				{
+					const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+					uint32_t packed = 0;
+					uint8_t *canonical_row = claim_canonical_row(packed);
+					copy_row_fast(canonical_row, src_row);
+					AggregateHashTableSetSlot(aht, slot, tag, packed);
+					++*row_count;
+					done = true;
+					break;
+				}
+				jump += AHT_GROUP_WIDTH;
+				pos = (pos + jump) & mask;
+			}
+			if (unlikely(!done))
+			{
+				pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							 errmsg("pg_yaap: direct packed segmented AHT full (capacity=%u)",
+									aht->capacity)));
+			}
+			continue;
+		}
+
+		const uint8_t src_null = (fast_single_int_key && has_validity)
+			? static_cast<uint8_t>(src_row[val_off] & 1u)
+			: 0u;
+
+		for (uint32_t g = 0; g < max_groups; ++g)
+		{
+			uint64_t m = 0;
+			uint64_t em = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+			const uint16x8_t v = vld1q_u16(fps + pos);
+			m = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vceqq_u16(v, vdupq_n_u16(tag)))), 0) &
+				UINT64CONST(0x8080808080808080);
+			em = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vceqq_u16(v, vdupq_n_u16(AHT_EMPTY_FP)))), 0) &
+				UINT64CONST(0x8080808080808080);
+#else
+			m = AhtSwiss16MatchMask(fps + pos, tag);
+			em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+#endif
+			while (m != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t packed = idxs[slot];
+				TupleDataCollection *store = seg_stores[packed >> 16];
+				uint8_t *existing_row = store->rows +
+					static_cast<size_t>(packed & 0xFFFFu) * row_width;
+				bool key_matched = false;
+				if (fast_single_int_key)
+				{
+					if (!has_validity)
+					{
+						key_matched = (std::memcmp(existing_row + key0_off,
+							src_row + key0_off, key0_bytes) == 0);
+					}
+					else
+					{
+						const uint8_t dst_null = static_cast<uint8_t>(existing_row[val_off] & 1u);
+						key_matched = (dst_null == src_null) &&
+							(src_null != 0u || std::memcmp(existing_row + key0_off,
+								src_row + key0_off, key0_bytes) == 0);
+					}
+				}
+				else
+				{
+					key_matched = MatchGroupRow(layout, store, existing_row, src_tdc, src_row);
+				}
+				if (key_matched)
+				{
+					if (fast_single_agg)
+					{
+						switch (agg0_kind)
+						{
+							case TdcAggKind::SUM_NUMERIC:
+							case TdcAggKind::AVG_NUMERIC:
+								yaap::core::agg_kernels::DecimalSumStateOps::Combine(
+									existing_row + agg0_off, src_row + agg0_off);
+								break;
+							case TdcAggKind::COUNT_STAR:
+							case TdcAggKind::COUNT_NONNULL:
+							case TdcAggKind::COUNT_DISTINCT_NONNULL:
+							{
+								int64_t dv, sv;
+								std::memcpy(&dv, existing_row + agg0_off, sizeof(dv));
+								std::memcpy(&sv, src_row + agg0_off, sizeof(sv));
+								dv += sv;
+								std::memcpy(existing_row + agg0_off, &dv, sizeof(dv));
+								break;
+							}
+							case TdcAggKind::SUM_INT64:
+							{
+								int64_t ds, ss, dc, sc;
+								std::memcpy(&ds, existing_row + agg0_off, sizeof(ds));
+								std::memcpy(&ss, src_row + agg0_off, sizeof(ss));
+								std::memcpy(&dc, existing_row + agg0_off + 8, sizeof(dc));
+								std::memcpy(&sc, src_row + agg0_off + 8, sizeof(sc));
+								ds += ss;
+								dc += sc;
+								std::memcpy(existing_row + agg0_off, &ds, sizeof(ds));
+								std::memcpy(existing_row + agg0_off + 8, &dc, sizeof(dc));
+								break;
+							}
+							default:
+								pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+								CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+								break;
+						}
+					}
+					else if (layout->aggregate_count > 0)
+					{
+						pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+						CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+					}
+					done = true;
+					break;
+				}
+				m &= m - 1u;
+			}
+			if (done)
+				break;
+			if (em != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+				uint32_t packed = 0;
+				uint8_t *canonical_row = claim_canonical_row(packed);
+				copy_row_fast(canonical_row, src_row);
+				AggregateHashTableSetSlot(aht, slot, tag, packed);
+				++*row_count;
+				done = true;
+				break;
+			}
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
+		}
+		if (unlikely(!done))
+		{
+			pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pg_yaap: direct packed segmented AHT full (capacity=%u)",
+								aht->capacity)));
+		}
+	}
+	pg_atomic_write_u32(&active_store->row_count, active_cur_rows);
+}
+
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

@@ -249,6 +249,26 @@ OutputColumnsReferenceRight(const HashJoinOutputColumnDesc *output_columns,
 	return false;
 }
 
+inline const TupleDataLayout *
+HashJoinStoredKeyLayout(const TupleDataLayout *key_layout,
+                        const TupleDataLayout *row_layout) noexcept
+{
+	return TupleDataKeyLayoutIsPrefixOfPayload(key_layout, row_layout)
+		? row_layout
+		: key_layout;
+}
+
+inline dsa_pointer
+HashJoinStoredKeyLayoutDp(const TupleDataLayout *key_layout,
+                          const TupleDataLayout *row_layout,
+                          dsa_pointer key_layout_dp,
+                          dsa_pointer row_layout_dp) noexcept
+{
+	return TupleDataKeyLayoutIsPrefixOfPayload(key_layout, row_layout)
+		? row_layout_dp
+		: key_layout_dp;
+}
+
 inline bool
 TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 	                    const TupleDataCollection *tdc,

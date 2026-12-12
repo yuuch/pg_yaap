@@ -1,4 +1,5 @@
 #include "operators/join/exec_hash_join_combine.hpp"
+#include "operators/join/exec_hash_join_internal.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -246,9 +247,14 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 
 		/* combine_prepare_state elects exactly one preparer; followers wait
 		 * for state 2 below. No allocation needs the payload spinlock. */
+		const TupleDataLayout *store_key_layout =
+			hash_join_detail::HashJoinStoredKeyLayout(global.build_key_layout, global.build_layout);
+		const dsa_pointer store_key_layout_dp =
+			hash_join_detail::HashJoinStoredKeyLayoutDp(global.build_key_layout, global.build_layout,
+				global.build_key_layout_dp, global.build_layout_dp);
 		EnsureEmptyJoinGlobalCapacity(ctx,
-			global.build_key_layout,
-			global.build_key_layout_dp,
+			store_key_layout,
+			store_key_layout_dp,
 			&payload->build_keys_dp,
 			static_cast<uint32_t>(total_rows),
 			static_cast<uint32_t>(total_key_heap));
@@ -397,7 +403,9 @@ ExecuteHashJoinCombine(ExecCtx &ctx,
 		elog(ERROR, "pg_yaap: hash join combine registry slot missing");
 	HashJoinLocalBuildRegistryEntry &entry = registry[ExecutionTaskSlot(ctx)];
 
-	CopyLocalTdcIntoGlobal(global.build_key_layout,
+	const TupleDataLayout *store_key_layout =
+		hash_join_detail::HashJoinStoredKeyLayout(global.build_key_layout, global.build_layout);
+	CopyLocalTdcIntoGlobal(store_key_layout,
 		local.build_keys,
 		global.build_keys,
 		entry.global_row_offset,

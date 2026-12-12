@@ -34,6 +34,7 @@ extern "C" {
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace pg_yaap {
@@ -441,6 +442,33 @@ TdcLayoutHasAnyString(const TupleDataLayout *layout) noexcept
 }
 
 uint16_t TupleDataLayoutColumnWidth(TdcColumnKind kind);
+
+/*
+ * Returns true when `key_layout` describes the exact leading key-column prefix
+ * of `row_layout` with identical row stride and validity bitmap geometry, so a
+ * single stored `row_layout` tuple is simultaneously valid as a `key_layout`
+ * tuple (for key hashing, key null tests, and C++/PIC JIT key matching) and as
+ * a `row_layout` tuple (for payload output gather and residual filters).
+ */
+static inline bool
+TupleDataKeyLayoutIsPrefixOfPayload(const TupleDataLayout *key_layout,
+                                    const TupleDataLayout *row_layout) noexcept
+{
+	if (key_layout == row_layout)
+		return true;
+	if (key_layout == nullptr || row_layout == nullptr)
+		return false;
+	if (key_layout->column_count == 0 ||
+		key_layout->column_count > row_layout->column_count ||
+		key_layout->aggregate_count != 0 ||
+		row_layout->aggregate_count != 0 ||
+		key_layout->row_width != row_layout->row_width ||
+		key_layout->validity_width != row_layout->validity_width)
+		return false;
+	return std::memcmp(key_layout->columns,
+		row_layout->columns,
+		sizeof(TdcColumnDesc) * key_layout->column_count) == 0;
+}
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

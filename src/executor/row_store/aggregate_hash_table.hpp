@@ -466,5 +466,27 @@ void AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
                                                 const uint64_t *hashes,
                                                 bool src_rows_known_unique = false);
 
+void AggregateHashTableRehashDirectPacked(AggregateHashTable *aht,
+                                          TupleDataCollection *const *seg_stores,
+                                          uint32_t seg_count,
+                                          const TupleDataLayout *layout);
+
+void AggregateHashTableCombineBatchDirectPacked(AggregateHashTable *aht,
+                                                dsa_area *dsa,
+                                                dsa_pointer arena_dp,
+                                                buffer::YaapBufferSharedState *buffer_state,
+                                                buffer::YaapSegmentedTdc *segmented_tdc,
+                                                TupleDataCollection **seg_stores,
+                                                buffer::YaapSharedSegmentReadLease *seg_leases,
+                                                uint32_t *seg_count,
+                                                uint32_t max_segs,
+                                                uint32_t *row_count,
+                                                const TupleDataLayout *layout,
+                                                const TupleDataCollection *src_tdc,
+                                                uint32_t start_row,
+                                                uint32_t count,
+                                                const uint64_t *hashes,
+                                                bool src_rows_known_unique = false);
+
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */
