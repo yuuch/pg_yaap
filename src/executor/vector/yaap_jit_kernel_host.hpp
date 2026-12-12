@@ -62,6 +62,22 @@ bool pg_yaap_get_or_compile_fused_preagg_kernel(
 	YaapCompiledFusedPreAggFn *out_general_fn,
 	uint64_t *out_compile_ns = nullptr);
 
+/* Step 3B: Lookup or compile a TupleDataLayout multi-column Group Hash / Match / Scatter-Init kernel. */
+bool pg_yaap_get_or_compile_tdc_group_kernel(
+	const YaapTdcGroupJitRequest *req,
+	bool cache_only,
+	YaapCompiledTdcHashBatchFn *out_hash_batch_fn,
+	YaapCompiledTdcMatchFn *out_match_fn,
+	YaapCompiledTdcScatterInitFn *out_scatter_init_fn,
+	uint64_t *out_compile_ns = nullptr);
+
+/* Step 3C: Lookup or compile a row-major prefetched Hash Join right-payload batch gather kernel. */
+bool pg_yaap_get_or_compile_join_right_gather_kernel(
+	const YaapJoinRightGatherJitRequest *req,
+	bool cache_only,
+	YaapCompiledJoinRightGatherFn *out_gather_fn,
+	uint64_t *out_compile_ns = nullptr);
+
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;
 

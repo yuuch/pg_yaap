@@ -612,6 +612,138 @@ typedef int32_t (*YaapCompiledFusedPreAggFn)(
 	uint16_t count,
 	YaapFusedPreAggRuntimeArgsABI *agg_args);
 
+/* ============================================================================
+ * Step 3: TupleDataLayout Multi-Column Hash / Match / Scatter-Init &
+ *         Row-Major Prefetched Hash Join Right-Payload Gather PIC ABI
+ * ============================================================================ */
+
+/* Matches TdcColumnKind ordinals 0..8 1:1. */
+typedef enum YaapTdcColKind {
+	YAAP_TDC_COL_UINT8      = 0,
+	YAAP_TDC_COL_INT16      = 1,
+	YAAP_TDC_COL_INT32      = 2,
+	YAAP_TDC_COL_UINT32     = 3,
+	YAAP_TDC_COL_INT64      = 4,
+	YAAP_TDC_COL_INT128     = 5,
+	YAAP_TDC_COL_FLOAT32    = 6,
+	YAAP_TDC_COL_FLOAT64    = 7,
+	YAAP_TDC_COL_STRING_REF = 8
+} YaapTdcColKind;
+
+typedef enum YaapTdcGroupColFlags {
+	YAAP_TDC_COL_FLAG_NONE        = 0u,
+	YAAP_TDC_COL_FLAG_TRIM_SPACES = (1u << 0)
+} YaapTdcGroupColFlags;
+
+typedef struct YaapTdcGroupColABI {
+	uint8_t  col_kind;     /* YaapTdcColKind 0..8 */
+	uint8_t  col_flags;    /* Bitmask of YaapTdcGroupColFlags */
+	uint16_t in_col_idx;   /* Index into in_cols[] passed to kernel */
+	uint16_t null_bit_idx; /* Column index in TDC row validity bitmap */
+	uint16_t _pad2;
+	uint32_t row_offset;   /* Byte offset inside TDC row */
+} YaapTdcGroupColABI;
+
+/* Non-zero 64-bit aggregate state initializer applied after zeroing row_width. */
+typedef struct YaapTdcAggInitABI {
+	uint32_t byte_offset;
+	uint32_t _pad;
+	uint64_t init_u64;
+} YaapTdcAggInitABI;
+
+typedef struct YaapTdcGroupJitRequest {
+	uint32_t                  abi_version;         /* YAAP_JIT_RUNTIME_ABI_VERSION */
+	uint8_t                   opt_tier;            /* YaapJitOptTier */
+	uint8_t                   row_has_validity;    /* layout->validity_width > 0 */
+	uint8_t                   can_scatter_init;    /* 1 => emit scatter_init_fn */
+	uint8_t                   _pad;
+	uint32_t                  row_width;
+	uint32_t                  row_validity_offset;
+	uint16_t                  num_cols;            /* layout->column_count (1..16) */
+	uint16_t                  num_in_cols;
+	uint16_t                  num_agg_inits;
+	uint16_t                  _pad2;
+	const YaapTdcGroupColABI *cols;
+	const YaapTdcAggInitABI  *agg_inits;
+} YaapTdcGroupJitRequest;
+
+/*
+ * Single-pass multi-column HashGroup batch kernel (100% bit-identical to C++
+ * HashGroup / HashGroupRow across all 9 TdcColumnKinds including STRING_REF).
+ * If `out_physical != 0`, stores into `out_hashes[phys_row]` (and optional
+ * `out_parts[phys_row]` + `++io_part_counts[p]`); otherwise stores densely
+ * into `out_hashes[0..logical_count)`.
+ */
+typedef void (*YaapCompiledTdcHashBatchFn)(
+	const YaapColumnSliceABI *in_cols,
+	const uint16_t *sel_in,
+	uint16_t logical_count,
+	uint64_t *out_hashes,
+	uint32_t *out_parts,
+	uint16_t *io_part_counts,
+	uint8_t partition_shift,
+	uint32_t partition_mask,
+	uint8_t out_physical);
+
+/*
+ * Unrolled multi-column MatchGroup kernel:
+ *   returns  1 if `row_ptr` matches `in_cols` at `phys_row`,
+ *            0 on mismatch,
+ *           -1 if a >12B external STRING_REF matched length + 4B prefix and
+ *              needs host heap payload memcmp.
+ */
+typedef int32_t (*YaapCompiledTdcMatchFn)(
+	const YaapColumnSliceABI *in_cols,
+	uint16_t phys_row,
+	const uint8_t *row_ptr);
+
+/*
+ * Unrolled multi-column ScatterGroupOnly kernel:
+ *   zeroes `dst_row_ptr[0..row_width)`, scatters all group columns + validity
+ *   bits, and applies non-zero aggregate initializers.
+ *   returns  1 on complete inline scatter,
+ *           -1 (without modifying `dst_row_ptr`) if any non-null STRING_REF
+ *              has len > 12 requiring host TDC heap allocation.
+ */
+typedef int32_t (*YaapCompiledTdcScatterInitFn)(
+	const YaapColumnSliceABI *in_cols,
+	uint16_t phys_row,
+	uint8_t *dst_row_ptr);
+
+typedef struct YaapJoinRightGatherColABI {
+	uint8_t  col_kind;       /* YaapTdcColKind 0..8 */
+	uint8_t  has_null_bit;   /* 1 => check right_row[null_byte_off] & null_bit_mask */
+	uint8_t  null_bit_mask;  /* (1u << (right_col_idx & 7u)) */
+	uint8_t  _pad;
+	uint16_t out_col_idx;    /* Index into out_cols[] passed to kernel */
+	uint16_t _pad2;
+	uint32_t right_offset;   /* Byte offset inside build_payload_row */
+	uint32_t null_byte_off;  /* right_validity_offset + (right_col_idx >> 3) */
+} YaapJoinRightGatherColABI;
+
+typedef struct YaapJoinRightGatherJitRequest {
+	uint32_t                         abi_version; /* YAAP_JIT_RUNTIME_ABI_VERSION */
+	uint8_t                          opt_tier;    /* YaapJitOptTier */
+	uint8_t                          _pad[3];
+	uint16_t                         num_cols;
+	uint16_t                         _pad2;
+	const YaapJoinRightGatherColABI *cols;
+} YaapJoinRightGatherJitRequest;
+
+/*
+ * Single-pass row-major prefetched gather of RIGHT-side build payload columns
+ * into `out_cols[0..num_cols)` at `[out_row_base .. out_row_base + batch_count)`.
+ * Inline <= 12B TdcStringRef values are copied directly as 16B YaapStringView
+ * without dereferencing TDC pointers; returns count of batch indices written
+ * to `out_ext_str_rows` that contain at least one non-null > 12B heap string.
+ */
+typedef uint32_t (*YaapCompiledJoinRightGatherFn)(
+	const uint8_t *const *right_rows,
+	YaapColumnSliceABI *out_cols,
+	uint16_t out_row_base,
+	uint16_t batch_count,
+	uint16_t *out_ext_str_rows);
+
 #ifdef __cplusplus
 }
 #endif

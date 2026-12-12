@@ -462,7 +462,7 @@ BuildAggJitPlan(const TupleDataLayout *layout,
                 uint16_t *out_in_slots,
                 uint16_t &out_num_in_cols) noexcept
 {
-	if (layout == nullptr || layout->aggregate_count < 2 || layout->aggregate_count > kAggDeltaMaxAggs)
+	if (layout == nullptr || layout->aggregate_count < 1 || layout->aggregate_count > kAggDeltaMaxAggs)
 		return false;
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	out_num_in_cols = 0;
@@ -561,7 +561,7 @@ ComputeAggLayoutFastSig(const TupleDataLayout *layout) noexcept
 static LocalAggLayoutJitSlot *
 ResolveLocalAggJitSlot(const TupleDataLayout *layout, uint16_t batch_rows) noexcept
 {
-	if (layout == nullptr || layout->aggregate_count < 2 || layout->aggregate_count > kAggDeltaMaxAggs)
+	if (layout == nullptr || layout->aggregate_count < 1 || layout->aggregate_count > kAggDeltaMaxAggs)
 		return nullptr;
 	static constexpr uint32_t kCacheSlots = 32;
 	static LocalAggLayoutJitSlot cache[kCacheSlots]{};

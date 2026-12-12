@@ -477,6 +477,159 @@ l_func_alwaysinline(LLVMValueRef fn_val)
 	LLVMAddAttributeAtIndex(fn_val, LLVMAttributeFunctionIndex, attr);
 }
 
+static inline void
+l_param_add_enum_attr(LLVMValueRef fn_val, unsigned param_0based, const char *name, size_t len)
+{
+	unsigned id = LLVMGetEnumAttributeKindForName(name, len);
+	if (id == 0)
+		return;
+	LLVMAttributeRef attr =
+		LLVMCreateEnumAttribute(LLVMGetTypeContext(LLVMTypeOf(fn_val)), id, 0);
+	LLVMAddAttributeAtIndex(fn_val, static_cast<LLVMAttributeIndex>(param_0based + 1u), attr);
+}
+
+static inline void
+l_mark_invariant_load(LLVMContextRef lc, LLVMValueRef load_inst)
+{
+	unsigned md_kind = LLVMGetMDKindIDInContext(lc, "invariant.load", 14);
+	LLVMMetadataRef empty_md = LLVMMDNodeInContext2(lc, nullptr, 0);
+	LLVMSetMetadata(load_inst, md_kind, LLVMMetadataAsValue(lc, empty_md));
+}
+
+static LLVMValueRef
+build_inline_stringref_store_helper(LLVMModuleRef mod,
+									LLVMContextRef lc,
+									LLVMTypeRef str_fn_ty,
+									LLVMValueRef v_str_fallback_fn,
+									const char *parent_funcname)
+{
+	LLVMTypeRef i8 = LLVMInt8TypeInContext(lc);
+	LLVMTypeRef i32 = LLVMInt32TypeInContext(lc);
+	LLVMTypeRef i64 = LLVMInt64TypeInContext(lc);
+	LLVMTypeRef ptr_i32 = l_ptr(i32);
+	LLVMTypeRef ptr_i64 = l_ptr(i64);
+	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
+
+	char helper_name[144];
+	std::snprintf(helper_name, sizeof(helper_name), "%s_str_inl12_fast", parent_funcname);
+	LLVMValueRef v_func = LLVMAddFunction(mod, helper_name, str_fn_ty);
+	LLVMSetLinkage(v_func, LLVMInternalLinkage);
+	LLVMValueRef v_ptr = LLVMGetParam(v_func, 0);
+	LLVMValueRef v_dst = LLVMGetParam(v_func, 1);
+	LLVMValueRef v_chunk = LLVMGetParam(v_func, 2);
+
+	LLVMBasicBlockRef bb_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
+	LLVMBasicBlockRef bb_fast = LLVMAppendBasicBlockInContext(lc, v_func, "fast");
+	LLVMBasicBlockRef bb_empty = LLVMAppendBasicBlockInContext(lc, v_func, "empty");
+	LLVMBasicBlockRef bb_nonempty = LLVMAppendBasicBlockInContext(lc, v_func, "nonempty");
+	LLVMBasicBlockRef bb_8_12 = LLVMAppendBasicBlockInContext(lc, v_func, "len_8_12");
+	LLVMBasicBlockRef bb_1_7 = LLVMAppendBasicBlockInContext(lc, v_func, "len_1_7");
+	LLVMBasicBlockRef bb_4_7 = LLVMAppendBasicBlockInContext(lc, v_func, "len_4_7");
+	LLVMBasicBlockRef bb_1_3 = LLVMAppendBasicBlockInContext(lc, v_func, "len_1_3");
+	LLVMBasicBlockRef bb_fallback = LLVMAppendBasicBlockInContext(lc, v_func, "fallback");
+
+	auto store_words = [&](LLVMValueRef w0, LLVMValueRef w1) {
+		LLVMValueRef d64 = LLVMBuildBitCast(b, v_dst, ptr_i64, "");
+		LLVMValueRef st0 = LLVMBuildStore(b, w0, d64);
+		LLVMSetAlignment(st0, 8);
+		LLVMValueRef idx1 = LLVMConstInt(i32, 1, 0);
+		LLVMValueRef st1 = LLVMBuildStore(b, w1, LLVMBuildGEP2(b, i64, d64, &idx1, 1, ""));
+		LLVMSetAlignment(st1, 8);
+	};
+
+	LLVMPositionBuilderAtEnd(b, bb_entry);
+	LLVMValueRef b0 = LLVMBuildLoad2(b, i8, v_ptr, "hdr8");
+	LLVMValueRef is_1b = LLVMBuildAnd(
+		b,
+		LLVMBuildICmp(b, LLVMIntEQ, LLVMBuildAnd(b, b0, LLVMConstInt(i8, 0x01, 0), ""), LLVMConstInt(i8, 0x01, 0), ""),
+		LLVMBuildICmp(b, LLVMIntNE, b0, LLVMConstInt(i8, 0x01, 0), ""),
+		"is_1b");
+	LLVMValueRef total_len8 = LLVMBuildAnd(b, LLVMBuildLShr(b, b0, LLVMConstInt(i8, 1, 0), ""),
+										   LLVMConstInt(i8, 0x7F, 0), "tot_len");
+	LLVMValueRef fits12 = LLVMBuildICmp(b, LLVMIntULE, total_len8, LLVMConstInt(i8, 13, 0), "fits12");
+	LLVMBuildCondBr(b, LLVMBuildAnd(b, is_1b, fits12, ""), bb_fast, bb_fallback);
+
+	LLVMPositionBuilderAtEnd(b, bb_fast);
+	LLVMValueRef len32 = LLVMBuildSub(b, LLVMBuildZExt(b, total_len8, i32, ""), LLVMConstInt(i32, 1, 0), "len32");
+	LLVMValueRef len64 = LLVMBuildZExt(b, len32, i64, "len64");
+	LLVMValueRef off1 = LLVMConstInt(i32, 1, 0);
+	LLVMValueRef payload = LLVMBuildGEP2(b, i8, v_ptr, &off1, 1, "payload");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, len32, LLVMConstInt(i32, 0, 0), ""), bb_empty, bb_nonempty);
+
+	LLVMPositionBuilderAtEnd(b, bb_empty);
+	store_words(LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, 0, 0));
+	LLVMBuildRetVoid(b);
+
+	LLVMPositionBuilderAtEnd(b, bb_nonempty);
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, len32, LLVMConstInt(i32, 8, 0), ""), bb_8_12, bb_1_7);
+
+	LLVMPositionBuilderAtEnd(b, bb_8_12);
+	{
+		LLVMValueRef p32 = LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, payload, ptr_i32, ""), "p32");
+		LLVMSetAlignment(p32, 1);
+		LLVMValueRef off_t = LLVMBuildSub(b, len32, LLVMConstInt(i32, 8, 0), "");
+		LLVMValueRef t_ptr = LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, payload, &off_t, 1, ""), ptr_i64, "");
+		LLVMValueRef t64 = LLVMBuildLoad2(b, i64, t_ptr, "t64");
+		LLVMSetAlignment(t64, 1);
+		LLVMValueRef sh64 = LLVMBuildZExt(
+			b, LLVMBuildShl(b, LLVMBuildSub(b, LLVMConstInt(i32, 12, 0), len32, ""), LLVMConstInt(i32, 3, 0), ""), i64, "");
+		LLVMValueRef w0 = LLVMBuildOr(b, len64, LLVMBuildShl(b, LLVMBuildZExt(b, p32, i64, ""), LLVMConstInt(i64, 32, 0), ""), "");
+		LLVMValueRef w1 = LLVMBuildLShr(b, t64, sh64, "");
+		store_words(w0, w1);
+		LLVMBuildRetVoid(b);
+	}
+
+	LLVMPositionBuilderAtEnd(b, bb_1_7);
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, len32, LLVMConstInt(i32, 4, 0), ""), bb_4_7, bb_1_3);
+
+	LLVMPositionBuilderAtEnd(b, bb_4_7);
+	{
+		LLVMValueRef p32 = LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, payload, ptr_i32, ""), "p32");
+		LLVMSetAlignment(p32, 1);
+		LLVMValueRef off_t = LLVMBuildSub(b, len32, LLVMConstInt(i32, 4, 0), "");
+		LLVMValueRef t_ptr = LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, payload, &off_t, 1, ""), ptr_i32, "");
+		LLVMValueRef t32 = LLVMBuildLoad2(b, i32, t_ptr, "t32");
+		LLVMSetAlignment(t32, 1);
+		LLVMValueRef sh64 = LLVMBuildZExt(
+			b, LLVMBuildShl(b, LLVMBuildSub(b, LLVMConstInt(i32, 8, 0), len32, ""), LLVMConstInt(i32, 3, 0), ""), i64, "");
+		LLVMValueRef w0 = LLVMBuildOr(b, len64, LLVMBuildShl(b, LLVMBuildZExt(b, p32, i64, ""), LLVMConstInt(i64, 32, 0), ""), "");
+		LLVMValueRef w1 = LLVMBuildLShr(b, LLVMBuildZExt(b, t32, i64, ""), sh64, "");
+		store_words(w0, w1);
+		LLVMBuildRetVoid(b);
+	}
+
+	LLVMPositionBuilderAtEnd(b, bb_1_3);
+	{
+		LLVMValueRef c0 = LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, payload, ""), i32, "");
+		LLVMValueRef idx_mid = LLVMBuildLShr(b, len32, LLVMConstInt(i32, 1, 0), "");
+		LLVMValueRef idx_last = LLVMBuildSub(b, len32, LLVMConstInt(i32, 1, 0), "");
+		LLVMValueRef cmid = LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, payload, &idx_mid, 1, ""), ""), i32, "");
+		LLVMValueRef clast = LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, payload, &idx_last, 1, ""), ""), i32, "");
+		LLVMValueRef raw_p32 = LLVMBuildOr(
+			b, c0,
+			LLVMBuildOr(b,
+						LLVMBuildShl(b, cmid, LLVMConstInt(i32, 8, 0), ""),
+						LLVMBuildShl(b, clast, LLVMConstInt(i32, 16, 0), ""), ""), "");
+		LLVMValueRef mask32 = LLVMBuildSub(
+			b, LLVMBuildShl(b, LLVMConstInt(i32, 1, 0), LLVMBuildShl(b, len32, LLVMConstInt(i32, 3, 0), ""), ""),
+			LLVMConstInt(i32, 1, 0), "");
+		LLVMValueRef p32 = LLVMBuildAnd(b, raw_p32, mask32, "");
+		LLVMValueRef w0 = LLVMBuildOr(b, len64, LLVMBuildShl(b, LLVMBuildZExt(b, p32, i64, ""), LLVMConstInt(i64, 32, 0), ""), "");
+		store_words(w0, LLVMConstInt(i64, 0, 0));
+		LLVMBuildRetVoid(b);
+	}
+
+	LLVMPositionBuilderAtEnd(b, bb_fallback);
+	{
+		LLVMValueRef args[3] = {v_ptr, v_dst, v_chunk};
+		l_call(b, str_fn_ty, v_str_fallback_fn, args, 3, "");
+		LLVMBuildRetVoid(b);
+	}
+
+	LLVMDisposeBuilder(b);
+	return v_func;
+}
+
 static LLVMTypeRef
 build_heap_tuple_header_llvm_type(LLVMContextRef lc, const YaapJitLayoutInfo *layout)
 {
@@ -934,6 +1087,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMValueRef v_varsize_any_fn = l_declare_ext_fn(mod, "yaap_df_hlp_varsize_any", varsize_any_ty);
 
 	int numeric_fast_target_count = 0;
+	int inline_str_target_count = 0;
 	for (int32_t i = 0; i < req->ntargets; i++)
 	{
 		if (req->targets[i].decode_kind == YAAP_JIT_DECODE_NUMERIC &&
@@ -943,12 +1097,24 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 		{
 			++numeric_fast_target_count;
 		}
+		else if (!layout->big_endian &&
+				 (req->targets[i].decode_kind == YAAP_JIT_DECODE_STRING_REF ||
+				  req->targets[i].decode_kind == YAAP_JIT_DECODE_VARLENA_RAW))
+		{
+			++inline_str_target_count;
+		}
 	}
 	/* Only materialize the 19-BB numeric scale-2 IR helper when the table scan
 	 * actually decodes a qualifying NUMERIC(p<=18, 2) target column! */
 	LLVMValueRef v_num_fast_s2_fn = (numeric_fast_target_count > 0)
 		? build_numeric_scale2_fast_store_helper(mod, lc, layout, num_fn_ty, v_num_fn, funcname)
 		: nullptr;
+	LLVMValueRef v_str_inl12_fn = (inline_str_target_count > 0)
+		? build_inline_stringref_store_helper(mod, lc, str_fn_ty, v_str_fn, funcname)
+		: nullptr;
+
+	l_param_add_enum_attr(v_func, 1, "noalias", 7);
+	l_param_add_enum_attr(v_func, 2, "noalias", 7);
 
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
@@ -996,6 +1162,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, 0);
 			LLVMValueRef v_vm_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_validity, &v_dst_idx, 1, "");
 			LLVMValueRef v_vm_ptr = LLVMBuildLoad2(b, l_ptr(type_i8), v_vm_ptr_ptr, "");
+			l_mark_invariant_load(lc, v_vm_ptr);
 
 			LLVMValueRef v_word_idx = LLVMBuildLShr(b, v_row_idx, LLVMConstInt(type_i32, 6, 0), "");
 			LLVMValueRef v_bit_idx32 = LLVMBuildAnd(b, v_row_idx, LLVMConstInt(type_i32, 63, 0), "");
@@ -1018,6 +1185,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, 0);
 			LLVMValueRef v_data_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_data, &v_dst_idx, 1, "");
 			LLVMValueRef v_data_array = LLVMBuildLoad2(b, l_ptr(type_i8), v_data_ptr_ptr, "");
+			l_mark_invariant_load(lc, v_data_array);
 
 			switch (static_cast<YaapJitDecodeKind>(target.decode_kind))
 			{
@@ -1172,7 +1340,19 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
 					LLVMValueRef v_owner_chunk_i8 = LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
 					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8};
-					l_call(b, str_fn_ty, target.decode_kind == YAAP_JIT_DECODE_NAME ? v_name_fn : v_str_fn, args, 3, "");
+					if (target.decode_kind != YAAP_JIT_DECODE_NAME && v_str_inl12_fn != nullptr)
+					{
+						LLVMValueRef v_call = l_call(b, str_fn_ty, v_str_inl12_fn, args, 3, "");
+						if (inline_str_target_count <= 2)
+						{
+							l_func_alwaysinline(v_str_inl12_fn);
+							l_callsite_alwaysinline(v_call);
+						}
+					}
+					else
+					{
+						l_call(b, str_fn_ty, target.decode_kind == YAAP_JIT_DECODE_NAME ? v_name_fn : v_str_fn, args, 3, "");
+					}
 					break;
 				}
 				case YAAP_JIT_DECODE_FIXED_BYTES:
@@ -1271,44 +1451,92 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 				for (int32_t i = current_target_idx; i < target_end_idx; i++)
 					store_target_notnull(req->targets[i], v_attdatap);
 
-				LLVMValueRef v_new_off;
-				if (att.attlen > 0)
+				if (att_index < req->last_att_index)
 				{
-					v_new_off = LLVMBuildAdd(b, v_off, l_sizet_const(type_sizet, static_cast<size_t>(att.attlen)), "next_off");
-					LLVMBuildStore(b, v_new_off, v_offp);
-				}
-				else
-				{
-					LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
-					LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
-					LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
+					LLVMValueRef v_new_off;
+					if (att.attlen > 0)
+					{
+						v_new_off = LLVMBuildAdd(b, v_off, l_sizet_const(type_sizet, static_cast<size_t>(att.attlen)), "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
+					else if (!layout->big_endian)
+					{
+						LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
+						LLVMBasicBlockRef bb_check4b = l_bb_append_v(v_func, "att.%d.var4bchk", att_index);
+						LLVMBasicBlockRef bb_4b = l_bb_append_v(v_func, "att.%d.var4b", att_index);
+						LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
+						LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
 
-					LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
-					LLVMValueRef v_has_1b_tag = LLVMBuildICmp(b, LLVMIntEQ,
-															  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
-															  LLVMConstInt(type_i8, 0x01, 0), "is_1b_hdr");
-					LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
-					LLVMValueRef v_is_short = LLVMBuildAnd(b, v_has_1b_tag, v_not_1b_e, "is_short_1b");
-					LLVMBuildCondBr(b, v_is_short, bb_short, bb_long);
+						LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
+						LLVMValueRef v_low_bit1 = LLVMBuildICmp(
+							b, LLVMIntEQ,
+							LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
+							LLVMConstInt(type_i8, 0x01, 0), "is_1b_tag");
+						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
+						LLVMBuildCondBr(b, LLVMBuildAnd(b, v_low_bit1, v_not_1b_e, ""), bb_short, bb_check4b);
 
-					LLVMPositionBuilderAtEnd(b, bb_short);
-					LLVMValueRef v_short_len = LLVMBuildAnd(b,
-						LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
-						LLVMConstInt(type_i8, 0x7F, 0), "short_len");
-					LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
-					LLVMBuildBr(b, bb_merge);
+						LLVMPositionBuilderAtEnd(b, bb_short);
+						LLVMValueRef v_short_len = LLVMBuildAnd(
+							b, LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
+							LLVMConstInt(type_i8, 0x7F, 0), "short_len");
+						LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
+						LLVMBuildBr(b, bb_merge);
 
-					LLVMPositionBuilderAtEnd(b, bb_long);
-					LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
-					LLVMBuildBr(b, bb_merge);
+						LLVMPositionBuilderAtEnd(b, bb_check4b);
+						LLVMBuildCondBr(b, v_low_bit1, bb_long, bb_4b);
 
-					LLVMPositionBuilderAtEnd(b, bb_merge);
-					LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
-					LLVMValueRef incby_vals[2] = { v_short_incby, v_long_incby };
-					LLVMBasicBlockRef incby_bbs[2] = { bb_short, bb_long };
-					LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 2);
-					v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
-					LLVMBuildStore(b, v_new_off, v_offp);
+						LLVMPositionBuilderAtEnd(b, bb_4b);
+						LLVMValueRef v_hdr32 = LLVMBuildLoad2(b, type_i32, LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i32), ""), "hdr32");
+						LLVMSetAlignment(v_hdr32, 1);
+						LLVMValueRef v_4b_incby = LLVMBuildZExt(
+							b, LLVMBuildLShr(b, v_hdr32, LLVMConstInt(type_i32, 2, 0), ""), type_sizet, "incby_4b");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_long);
+						LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_merge);
+						LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
+						LLVMValueRef incby_vals[3] = { v_short_incby, v_4b_incby, v_long_incby };
+						LLVMBasicBlockRef incby_bbs[3] = { bb_short, bb_4b, bb_long };
+						LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 3);
+						v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
+					else
+					{
+						LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
+						LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
+						LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
+
+						LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
+						LLVMValueRef v_has_1b_tag = LLVMBuildICmp(b, LLVMIntEQ,
+																  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
+																  LLVMConstInt(type_i8, 0x01, 0), "is_1b_hdr");
+						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
+						LLVMValueRef v_is_short = LLVMBuildAnd(b, v_has_1b_tag, v_not_1b_e, "is_short_1b");
+						LLVMBuildCondBr(b, v_is_short, bb_short, bb_long);
+
+						LLVMPositionBuilderAtEnd(b, bb_short);
+						LLVMValueRef v_short_len = LLVMBuildAnd(b,
+							LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
+							LLVMConstInt(type_i8, 0x7F, 0), "short_len");
+						LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_long);
+						LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_merge);
+						LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
+						LLVMValueRef incby_vals[2] = { v_short_incby, v_long_incby };
+						LLVMBasicBlockRef incby_bbs[2] = { bb_short, bb_long };
+						LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 2);
+						v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
 				}
 			}
 			LLVMBuildBr(b, b_next);
@@ -1359,6 +1587,9 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	};
 	LLVMTypeRef func_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), param_types, 6, 0);
 	LLVMValueRef v_func = LLVMAddFunction(mod, batch_funcname, func_sig);
+	l_param_add_enum_attr(v_func, 0, "noalias", 7);
+	l_param_add_enum_attr(v_func, 2, "noalias", 7);
+	l_param_add_enum_attr(v_func, 3, "noalias", 7);
 	LLVMValueRef v_tuphdrs = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_n = LLVMGetParam(v_func, 1);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 2);
@@ -1366,9 +1597,17 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	LLVMValueRef v_base_row_idx = LLVMGetParam(v_func, 4);
 	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 5);
 
+	LLVMTypeRef pf_pt[4] = {l_ptr(type_i8), type_i32, type_i32, type_i32};
+	LLVMTypeRef pf_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), pf_pt, 4, 0);
+	LLVMValueRef fn_prefetch = LLVMGetNamedFunction(mod, "llvm.prefetch.p0");
+	if (fn_prefetch == nullptr)
+		fn_prefetch = LLVMAddFunction(mod, "llvm.prefetch.p0", pf_ty);
+
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_cond = LLVMAppendBasicBlockInContext(lc, v_func, "loop.cond");
 	LLVMBasicBlockRef b_body = LLVMAppendBasicBlockInContext(lc, v_func, "loop.body");
+	LLVMBasicBlockRef b_pf = LLVMAppendBasicBlockInContext(lc, v_func, "loop.pf");
+	LLVMBasicBlockRef b_call = LLVMAppendBasicBlockInContext(lc, v_func, "loop.call");
 	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
 
 	LLVMPositionBuilderAtEnd(b, b_entry);
@@ -1382,8 +1621,26 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	LLVMBuildCondBr(b, v_more, b_body, b_out);
 
 	LLVMPositionBuilderAtEnd(b, b_body);
+	LLVMValueRef v_pf_idx = LLVMBuildAdd(b, v_idx, LLVMConstInt(type_i32, 4, 0), "pf_idx");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_pf_idx, v_n, ""), b_pf, b_call);
+
+	LLVMPositionBuilderAtEnd(b, b_pf);
+	{
+		LLVMValueRef v_pf_hdr = LLVMBuildLoad2(b, type_hdr_ptr, LLVMBuildGEP2(b, type_hdr_ptr, v_tuphdrs, &v_pf_idx, 1, ""), "");
+		LLVMValueRef pf_args[4] = {
+			LLVMBuildBitCast(b, v_pf_hdr, l_ptr(type_i8), ""),
+			LLVMConstInt(type_i32, 0, 0),
+			LLVMConstInt(type_i32, 3, 0),
+			LLVMConstInt(type_i32, 1, 0)
+		};
+		LLVMBuildCall2(b, pf_ty, fn_prefetch, pf_args, 4, "");
+		LLVMBuildBr(b, b_call);
+	}
+
+	LLVMPositionBuilderAtEnd(b, b_call);
 	LLVMValueRef v_hdr_ptr = LLVMBuildGEP2(b, type_hdr_ptr, v_tuphdrs, &v_idx, 1, "hdr_ptr");
 	LLVMValueRef v_tuphdr = LLVMBuildLoad2(b, type_hdr_ptr, v_hdr_ptr, "tuphdr");
+	l_mark_invariant_load(lc, v_tuphdr);
 	LLVMValueRef v_row_idx = LLVMBuildAdd(b, v_base_row_idx, v_idx, "row_idx");
 	LLVMValueRef args[5] = {v_tuphdr, v_col_data, v_col_validity, v_row_idx, v_owner_chunk};
 	LLVMValueRef v_call = l_call(b, scalar_sig, v_scalar_fn, args, 5, "");
@@ -2366,5 +2623,7 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->compile_join_probe_kernel = yaap_llvmjit_compile_join_probe_kernel;
 	out_vtable->set_object_cache_callbacks = yaap_llvmjit_set_object_cache_callbacks;
 	out_vtable->compile_fused_preagg_kernel = yaap_llvmjit_compile_fused_preagg_kernel;
+	out_vtable->compile_tdc_group_kernel = yaap_llvmjit_compile_tdc_group_kernel;
+	out_vtable->compile_join_right_gather_kernel = yaap_llvmjit_compile_join_right_gather_kernel;
 	return true;
 }

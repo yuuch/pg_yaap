@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define YAAP_JIT_PROVIDER_ABI_VERSION 3u
+#define YAAP_JIT_PROVIDER_ABI_VERSION 4u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
@@ -171,12 +171,36 @@ typedef struct YaapFusedPreAggCompileResult {
 	uint64_t codegen_link_ns;
 } YaapFusedPreAggCompileResult;
 
+typedef struct YaapTdcGroupCompileResult {
+	void *context;
+	YaapCompiledTdcHashBatchFn hash_batch_fn;
+	YaapCompiledTdcMatchFn match_fn;
+	YaapCompiledTdcScatterInitFn scatter_init_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapTdcGroupCompileResult;
+
+typedef struct YaapJoinRightGatherCompileResult {
+	void *context;
+	YaapCompiledJoinRightGatherFn gather_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapJoinRightGatherCompileResult;
+
 typedef enum YaapJitObjKind {
 	YAAP_JIT_OBJ_DEFORM       = 1,
 	YAAP_JIT_OBJ_MICRO_KERNEL = 2,
 	YAAP_JIT_OBJ_AGG          = 3,
 	YAAP_JIT_OBJ_JOIN_PROBE   = 4,
-	YAAP_JIT_OBJ_FUSED_PREAGG = 5
+	YAAP_JIT_OBJ_FUSED_PREAGG = 5,
+	YAAP_JIT_OBJ_TDC_GROUP    = 6,
+	YAAP_JIT_OBJ_JOIN_GATHER  = 7
 } YaapJitObjKind;
 
 typedef struct YaapJitObjCacheCallbacks {
@@ -244,6 +268,16 @@ typedef struct YaapJitProviderVTable {
 										YaapFusedPreAggCompileResult *out,
 										char *err_buf,
 										size_t err_buf_len);
+	/* Step 3B: TupleDataLayout multi-column Group Hash / Match / Scatter-Init */
+	bool (*compile_tdc_group_kernel)(const YaapTdcGroupJitRequest *req,
+									 YaapTdcGroupCompileResult *out,
+									 char *err_buf,
+									 size_t err_buf_len);
+	/* Step 3C: Row-major prefetched Hash Join right-payload batch gather */
+	bool (*compile_join_right_gather_kernel)(const YaapJoinRightGatherJitRequest *req,
+											 YaapJoinRightGatherCompileResult *out,
+											 char *err_buf,
+											 size_t err_buf_len);
 } YaapJitProviderVTable;
 
 typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
@@ -372,6 +406,40 @@ yaap_jit_hash_fused_preagg_request(const YaapFusedPreAggJitRequest *req)
 		h = yaap_jit_fnv1a_bytes(h, req->group_keys, (size_t) req->num_group_keys * sizeof(*req->group_keys));
 	if (req->aggs != NULL && req->num_aggs > 0)
 		h = yaap_jit_fnv1a_bytes(h, req->aggs, (size_t) req->num_aggs * sizeof(*req->aggs));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_tdc_group_request(const YaapTdcGroupJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_TDC_GROUP);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->row_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->can_scatter_init);
+	h = yaap_jit_fnv1a_u64(h, req->row_width);
+	h = yaap_jit_fnv1a_u64(h, req->row_validity_offset);
+	h = yaap_jit_fnv1a_u64(h, req->num_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_in_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_agg_inits);
+	if (req->cols != NULL && req->num_cols > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->cols, (size_t) req->num_cols * sizeof(*req->cols));
+	if (req->agg_inits != NULL && req->num_agg_inits > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->agg_inits, (size_t) req->num_agg_inits * sizeof(*req->agg_inits));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_join_right_gather_request(const YaapJoinRightGatherJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_JOIN_GATHER);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->num_cols);
+	if (req->cols != NULL && req->num_cols > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->cols, (size_t) req->num_cols * sizeof(*req->cols));
 	return h == 0 ? 1ULL : h;
 }
 

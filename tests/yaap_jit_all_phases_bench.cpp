@@ -997,14 +997,18 @@ static void DummyStrOwnedA(const char *p, void *dst, void *)
 {
 	++g_deform_helper_a_calls;
 	const uint32_t len = static_cast<uint32_t>(static_cast<uint8_t>(p[0]) >> 1) - 1u;
-	YaapStringView sv = YaapStringView::MakeInline(p + 1, len);
+	YaapStringView sv = (len <= 12)
+		? YaapStringView::MakeInline(p + 1, len)
+		: YaapStringView::MakeExternal(p + 1, len);
 	std::memcpy(dst, &sv, sizeof(sv));
 }
 static void DummyStrOwnedB(const char *p, void *dst, void *)
 {
 	++g_deform_helper_b_calls;
 	const uint32_t len = static_cast<uint32_t>(static_cast<uint8_t>(p[0]) >> 1) - 1u;
-	YaapStringView sv = YaapStringView::MakeInline(p + 1, len);
+	YaapStringView sv = (len <= 12)
+		? YaapStringView::MakeInline(p + 1, len)
+		: YaapStringView::MakeExternal(p + 1, len);
 	std::memcpy(dst, &sv, sizeof(sv));
 }
 static void DummyNameOwned(const char *, void *, void *) {}
@@ -1485,10 +1489,21 @@ TestStep1HardeningSuite(const YaapJitProviderVTable &vt)
 		using ScalarDeformFn = void (*)(const void *, uint8_t **, uint8_t **, int32_t, void *);
 		reinterpret_cast<ScalarDeformFn>(warm.scalar_fn)(tup, col_data, col_val, 0, nullptr);
 
-		Check(g_deform_helper_a_calls == 0 && g_deform_helper_b_calls == 1,
-			  "Step 1 Reloaded PIC Deform .o resolved external helper symbols to helpers_b (zero baked pointers!)");
+		Check(g_deform_helper_a_calls == 0 && g_deform_helper_b_calls == 0,
+			  "Step 3A Inline <=12B German-String Deform executed with ZERO C helper calls");
 		Check(out_c0[0] == 12345 && out_c1[0].size() == 5 && std::memcmp(out_c1[0].data(), "HELLO", 5) == 0,
-			  "Step 1 Reloaded PIC Deform .o decoded exact tuple payload");
+			  "Step 1/3A Reloaded PIC Deform .o decoded exact <=12B tuple payload inline");
+
+		/* Now test >12B short varlena ("HELLO-WORLD-123", 15B) to verify external helper relocation to helpers_b */
+		alignas(8) uint8_t tup_long[48]{};
+		std::memcpy(tup_long, tup, 28);
+		tup_long[28] = static_cast<uint8_t>((16u << 1) | 1u); /* 1 hdr + 15 payload = 16B */
+		std::memcpy(tup_long + 29, "HELLO-WORLD-123", 15);
+		reinterpret_cast<ScalarDeformFn>(warm.scalar_fn)(tup_long, col_data, col_val, 0, nullptr);
+		Check(g_deform_helper_a_calls == 0 && g_deform_helper_b_calls == 1,
+			  "Step 1 Reloaded PIC Deform .o resolved >12B external helper symbol to helpers_b");
+		Check(out_c1[0].size() == 15 && std::memcmp(out_c1[0].data(), "HELLO-WORLD-123", 15) == 0,
+			  "Step 1 Reloaded PIC Deform .o decoded >12B tuple payload");
 
 		vt.release_context(warm.context);
 		vt.set_object_cache_callbacks(nullptr);
@@ -1998,6 +2013,507 @@ TestStep2FusedPreAggSuite(const YaapJitProviderVTable &vt, bool bench_mode)
 	}
 }
 
+/* ============================================================================
+ * Step 3 Suite:
+ *   1. Step 3A: Inline 0..12B German-String Deform + 4B varlena walk (zero varsize_any)
+ *   2. Step 3B: Bit-identical 9-kind TdcGroup HashBatch + Match + ScatterInit + .o reload
+ *   3. Step 3C: Single-pass row-major JoinRightGather + FLOAT64 (-0.0/NaN) Join Probe
+ * ============================================================================ */
+static uint64_t g_varsize_any_calls = 0;
+static size_t CountingVarsizeAny(const void *p)
+{
+	++g_varsize_any_calls;
+	const uint8_t b0 = *static_cast<const uint8_t *>(p);
+	if ((b0 & 1u) != 0)
+		return static_cast<size_t>(b0 >> 1);
+	uint32_t h32 = 0;
+	std::memcpy(&h32, p, 4);
+	return static_cast<size_t>(h32 >> 2);
+}
+
+static uint64_t
+RefHashStringBytes(const char *ptr, uint32_t len, bool trim_spaces) noexcept
+{
+	if (trim_spaces)
+	{
+		while (len > 0 && ptr[len - 1] == ' ')
+			--len;
+	}
+	const uint64_t len_tag = static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL;
+	if (len == 0)
+		return RefMix64(0);
+	if (len <= 8)
+	{
+		uint64_t w = 0;
+		std::memcpy(&w, ptr, len);
+		return RefMix64(w ^ len_tag);
+	}
+	uint64_t h = 0x9ae16a3b2f90404fULL ^ len_tag;
+	uint32_t pos = 0;
+	while (pos + 8 <= len)
+	{
+		uint64_t w = 0;
+		std::memcpy(&w, ptr + pos, 8);
+		h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+		h ^= h >> 29;
+		pos += 8;
+	}
+	if (pos < len)
+	{
+		uint64_t tail = 0;
+		std::memcpy(&tail, ptr + pos, len - pos);
+		h = (h ^ tail) * 0xbf58476d1ce4e5b9ULL;
+		h ^= h >> 29;
+	}
+	return RefMix64(h);
+}
+
+static void
+TestStep3DeformTdcAndJoinGatherSuite(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	Check(vt.compile_tdc_group_kernel != nullptr &&
+		  vt.compile_join_right_gather_kernel != nullptr,
+		  "Step 3 VTable hooks populated");
+	char err[256] = {0};
+
+	/* ---- 1. Step 3A: All 0..12B inline lengths + 4B varlena advance (0 varsize_any calls!) ---- */
+	{
+		const YaapJitRuntimeHelpers helpers = {
+			DummyNumFastA, DummyNumScaled, DummyNum128Scaled, DummyStrOwnedA,
+			DummyNameOwned, DummyFixedBytes, DummyBpchar1, CountingVarsizeAny
+		};
+		const YaapJitLayoutInfo layout = {
+			sizeof(void *), 12, 18, 20, 22, 23, 0x0001u, 0x07FFu, 256, 2, false
+		};
+		/* att 0: skipped 4B-header varlena, att 1: target short varlena, att 2: target int32 */
+		const YaapJitAttMeta atts[3] = {
+			{-1, 4, 0, 0},
+			{-1, 4, 0, 0},
+			{ 4, 4, 0, 0}
+		};
+		const YaapJitTargetMeta targets[2] = {
+			{1, 0, YAAP_JIT_DECODE_STRING_REF, 0, 0, 0, 0},
+			{2, 1, YAAP_JIT_DECODE_INT32,      0, 0, 0, 0}
+		};
+		YaapJitCompileRequest req{
+			YAAP_JIT_PROVIDER_ABI_VERSION, &layout, &helpers,
+			atts, 3, targets, 2, 2, true, YAAP_JIT_OPT_LIGHT_O1
+		};
+		YaapJitCompileResult res{};
+		Check(vt.compile_deform(&req, &res, err, sizeof(err)), "Step 3A Deform batch compile");
+
+		const char *alphabet = "ABCDEFGHIJKL";
+		alignas(8) uint8_t tuples[13][64]{};
+		const void *tup_ptrs[13]{};
+		for (uint32_t len = 0; len <= 12; ++len)
+		{
+			uint8_t *t = tuples[len];
+			uint16_t im2 = 3u, im = 0u;
+			std::memcpy(t + 18, &im2, 2);
+			std::memcpy(t + 20, &im, 2);
+			t[22] = 24u;
+			/* att 0 at off 24: 4-byte uncompressed varlena header (total size = 12 bytes -> hdr32 = 12 << 2) */
+			uint32_t hdr4b = (12u << 2);
+			std::memcpy(t + 24, &hdr4b, 4);
+			std::memcpy(t + 28, "SKIP4B!!", 8);
+			/* att 1 at off 36: 1-byte short varlena of length `len` (total = len + 1) */
+			t[36] = static_cast<uint8_t>(((len + 1u) << 1) | 1u);
+			if (len > 0)
+				std::memcpy(t + 37, alphabet, len);
+			/* att 2: int4 aligned after 36 + (len + 1) */
+			uint32_t off2 = (36u + len + 1u + 3u) & ~3u;
+			int32_t v2 = static_cast<int32_t>(1000 + len);
+			std::memcpy(t + off2, &v2, 4);
+			tup_ptrs[len] = t;
+		}
+
+		YaapStringView out_str[13]{};
+		int32_t out_i32[13]{};
+		alignas(8) uint8_t vm0[264]{}, vm1[264]{};
+		std::memset(vm0, 0xFF, 256); vm0[256] = 1;
+		std::memset(vm1, 0xFF, 256); vm1[256] = 1;
+		uint8_t *col_data[2] = {reinterpret_cast<uint8_t *>(out_str), reinterpret_cast<uint8_t *>(out_i32)};
+		uint8_t *col_val[2] = {vm0, vm1};
+
+		g_deform_helper_a_calls = 0;
+		g_varsize_any_calls = 0;
+		using BatchDeformFn = void (*)(const void *const *, int32_t, uint8_t **, uint8_t **, int32_t, void *);
+		reinterpret_cast<BatchDeformFn>(res.batch_fn)(tup_ptrs, 13, col_data, col_val, 0, nullptr);
+
+		Check(g_deform_helper_a_calls == 0 && g_varsize_any_calls == 0,
+			  "Step 3A 0..12B inline German-String + 4B varlena skip made ZERO C helper calls!");
+		for (uint32_t len = 0; len <= 12; ++len)
+		{
+			YaapStringView exp = YaapStringView::MakeInline(alphabet, len);
+			Check(out_str[len].word0() == exp.word0() && out_str[len].word1() == exp.word1(),
+				  "Step 3A exact 16B zero-padded YaapStringView parity across lengths 0..12");
+			Check(out_i32[len] == static_cast<int32_t>(1000 + len),
+				  "Step 3A exact post-varlena INT32 attribute offset & value parity");
+		}
+		vt.release_context(res.context);
+	}
+
+	/* ---- 2. Step 3B: All 9 YaapTdcColKinds Bit-Identical Hash + Match + ScatterInit + .o Cache ---- */
+	{
+		MemObjCache cache;
+		YaapJitObjCacheCallbacks cbs{&cache, MemObjCacheLookup, MemObjCacheStore, nullptr, nullptr};
+		vt.set_object_cache_callbacks(&cbs);
+
+		/* 9 group columns covering every YaapTdcColKind 0..8 (col 8 = BPCHAR trim_spaces, plus col 9 = raw VARCHAR) */
+		YaapTdcGroupColABI gcols[10] = {
+			{YAAP_TDC_COL_UINT8,      YAAP_TDC_COL_FLAG_NONE,        0, 0, 0,   0},
+			{YAAP_TDC_COL_INT16,      YAAP_TDC_COL_FLAG_NONE,        1, 1, 0,   2},
+			{YAAP_TDC_COL_INT32,      YAAP_TDC_COL_FLAG_NONE,        2, 2, 0,   4},
+			{YAAP_TDC_COL_UINT32,     YAAP_TDC_COL_FLAG_NONE,        3, 3, 0,   8},
+			{YAAP_TDC_COL_INT64,      YAAP_TDC_COL_FLAG_NONE,        4, 4, 0,  16},
+			{YAAP_TDC_COL_INT128,     YAAP_TDC_COL_FLAG_NONE,        5, 5, 0,  24},
+			{YAAP_TDC_COL_FLOAT32,    YAAP_TDC_COL_FLAG_NONE,        6, 6, 0,  40},
+			{YAAP_TDC_COL_FLOAT64,    YAAP_TDC_COL_FLAG_NONE,        7, 7, 0,  48},
+			{YAAP_TDC_COL_STRING_REF, YAAP_TDC_COL_FLAG_TRIM_SPACES, 8, 8, 0,  56},
+			{YAAP_TDC_COL_STRING_REF, YAAP_TDC_COL_FLAG_NONE,        9, 9, 0,  72}
+		};
+		/* Agg sentinels at 88 (MIN_NUMERIC=INT64_MAX), 96 (MAX_NUMERIC=INT64_MIN), 104..119 (MIN_STRING);
+		 * validity bitmap (2 bytes for 10 cols) at 120..121; row_width = 128. */
+		YaapTdcAggInitABI ainits[3] = {
+			{ 88, 0, static_cast<uint64_t>(INT64_MAX)},
+			{ 96, 0, static_cast<uint64_t>(INT64_MIN)},
+			{112, 0, static_cast<uint64_t>(TdcStringRef::kUninitializedAggTag) << 32}
+		};
+		YaapTdcGroupJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.row_has_validity = 1;
+		req.can_scatter_init = 1;
+		req.row_width = 128;
+		req.row_validity_offset = 120;
+		req.num_cols = 10;
+		req.num_in_cols = 10;
+		req.num_agg_inits = 3;
+		req.cols = gcols;
+		req.agg_inits = ainits;
+
+		YaapTdcGroupCompileResult cold{}, warm{};
+		Check(vt.compile_tdc_group_kernel(&req, &cold, err, sizeof(err)), "Step 3B TdcGroup cold compile");
+		Check(cache.stores == 1 && cache.hits == 0, "Step 3B TdcGroup .o stored");
+		vt.release_context(cold.context);
+
+		Check(vt.compile_tdc_group_kernel(&req, &warm, err, sizeof(err)), "Step 3B TdcGroup warm .o reload");
+		Check(cache.hits == 1 && warm.ir_build_ns == 0 && warm.scatter_init_fn != nullptr,
+			  "Step 3B TdcGroup warm .o reload succeeded");
+
+		auto mk_sv = [](const char *s) -> YaapStringView {
+			const uint32_t l = static_cast<uint32_t>(std::strlen(s));
+			return (l <= 12) ? YaapStringView::MakeInline(s, l) : YaapStringView::MakeExternal(s, l);
+		};
+
+		/* 4 test rows covering:
+		 *  row 0: standard inline values + -0.0f / -0.0 + BPCHAR "MAIL      " (10B) + VARCHAR "SHORT"
+		 *  row 1: wide 128-bit (> INT64_MAX) + quiet/signaling NaNs + BPCHAR "MAIL  " (6B, matches row 0 BPCHAR!) + >12B VARCHAR
+		 *  row 2: NULL on col 4 (INT64) and col 9 (VARCHAR) + negative INT16/INT32 + empty string ""
+		 *  row 3: +0.0f / +0.0 + 11B inline VARCHAR "ELEVEN_BYTE"
+		 */
+		const float nan_f1 = std::nanf("1"), nan_f2 = -std::nanf("2");
+		const double nan_d1 = std::nan("1"), nan_d2 = -std::nan("2");
+		uint8_t c0[4] = {0xAB, 0x01, 0xFF, 0xAB};
+		int16_t c1[4] = {-12345, 30000, -1, -12345};
+		int32_t c2[4] = {-987654321, 42, -77, -987654321};
+		uint32_t c3[4] = {0xDEADBEEFu, 7u, 0u, 0xDEADBEEFu};
+		int64_t c4[4] = {-999999999999LL, 123456789LL, 777LL /*NULL*/, -999999999999LL};
+		NumericWideInt c5[4] = {
+			WideIntFromInt64(-5555555LL),
+			MakeWideIntBits(0x123456789ABCDEF0ULL, 0x0000000000000042ULL),
+			MakeWideIntBits(0xCAFEBABE00000001ULL, static_cast<uint64_t>(-5LL)),
+			WideIntFromInt64(-5555555LL)
+		};
+		float c6[4] = {-0.0f, nan_f1, 3.25f, +0.0f};
+		double c7[4] = {-0.0, nan_d1, -128.5, +0.0};
+		YaapStringView c8[4] = {
+			mk_sv("MAIL      "),
+			mk_sv("FRANCE                   "), /* 25B BPCHAR with trailing spaces */
+			mk_sv("   "),                        /* trims to "" (len=0) */
+			mk_sv("MAIL")                        /* 4B exact: must hash & match identical to row 0 "MAIL      "! */
+		};
+		YaapStringView c9[4] = {
+			mk_sv("SHORT"),
+			mk_sv("EXTERNAL_LONG_VARCHAR_PAYLOAD_12345"),
+			mk_sv("IGNORED_NULL"),
+			mk_sv("SHORT")
+		};
+		/* Row 0 and Row 3 have identical logical values across ALL 10 columns (-0.0 == +0.0, "MAIL      " == "MAIL")! */
+		uint64_t vm4[1] = {~(uint64_t{1} << 2)}; /* row 2 NULL on col 4 */
+		uint64_t vm9[1] = {~(uint64_t{1} << 2)}; /* row 2 NULL on col 9 */
+
+		YaapColumnSliceABI slices[10]{};
+		auto bind_flat = [&](int idx, void *ptr, uint64_t *vm) {
+			slices[idx].data = reinterpret_cast<uint8_t *>(ptr);
+			slices[idx].validity_words = vm;
+			slices[idx].flags = (vm == nullptr) ? YAAP_COL_SLICE_FLAG_ALL_VALID : YAAP_COL_SLICE_FLAG_FLAT;
+		};
+		bind_flat(0, c0, nullptr); bind_flat(1, c1, nullptr);
+		bind_flat(2, c2, nullptr); bind_flat(3, c3, nullptr);
+		bind_flat(4, c4, vm4);     bind_flat(5, c5, nullptr);
+		bind_flat(6, c6, nullptr); bind_flat(7, c7, nullptr);
+		bind_flat(8, c8, nullptr); bind_flat(9, c9, vm9);
+
+		/* Compute exact reference hashes */
+		uint64_t ref_h[4]{};
+		for (int r = 0; r < 4; ++r)
+		{
+			uint64_t h = 0x9ae16a3b2f90404fULL;
+			h = RefHashCombine(h, static_cast<uint64_t>(c0[r]), 0);
+			h = RefHashCombine(h, static_cast<uint16_t>(c1[r]), 1);
+			h = RefHashCombine(h, static_cast<uint32_t>(c2[r]), 2);
+			h = RefHashCombine(h, static_cast<uint64_t>(c3[r]), 3);
+			h = RefHashCombine(h, (r == 2) ? 0x9e3779b97f4a7c15ULL : static_cast<uint64_t>(c4[r]), 4);
+			const uint64_t w5 = WideIntFitsInt64(c5[r])
+				? static_cast<uint64_t>(static_cast<int64_t>(WideIntLow64(c5[r])))
+				: RefMix64(WideIntLow64(c5[r]) ^ RefMix64(static_cast<uint64_t>(WideIntHigh64(c5[r]))));
+			h = RefHashCombine(h, w5, 5);
+			uint32_t b32 = 0; std::memcpy(&b32, &c6[r], 4);
+			const uint64_t hf32 = std::isnan(c6[r]) ? 0x7fc00000ULL : (((b32 & 0x7FFFFFFFu) == 0) ? 0ULL : b32);
+			h = RefHashCombine(h, hf32, 6);
+			uint64_t b64 = 0; std::memcpy(&b64, &c7[r], 8);
+			const uint64_t hf64 = std::isnan(c7[r]) ? 0x7ff8000000000000ULL : (((b64 & 0x7FFFFFFFFFFFFFFFULL) == 0) ? 0ULL : b64);
+			h = RefHashCombine(h, hf64, 7);
+			h = RefHashCombine(h, RefHashStringBytes(c8[r].data(), c8[r].size(), /*trim=*/true), 8);
+			h = RefHashCombine(h, (r == 2) ? 0x9e3779b97f4a7c15ULL
+										   : RefHashStringBytes(c9[r].data(), c9[r].size(), /*trim=*/false), 9);
+			ref_h[r] = RefMix64(h ^ 10ULL);
+		}
+		Check(ref_h[0] == ref_h[3], "Step 3B reference sanity: row 0 (-0.0, 'MAIL      ') == row 3 (+0.0, 'MAIL')");
+
+		uint64_t jit_h_dense[4]{};
+		warm.hash_batch_fn(slices, nullptr, 4, jit_h_dense, nullptr, nullptr, 0, 0, 0);
+		for (int r = 0; r < 4; ++r)
+			Check(jit_h_dense[r] == ref_h[r], "Step 3B 10-col all-9-kinds bit-identical hash parity");
+
+		/* Test physical selection + inline radix partitioning */
+		const uint16_t sel[3] = {3, 1, 2};
+		uint64_t jit_h_phys[4]{};
+		uint32_t jit_parts[4]{};
+		uint16_t part_cnts[8]{};
+		warm.hash_batch_fn(slices, sel, 3, jit_h_phys, jit_parts, part_cnts, 61, 7u, /*out_physical=*/1);
+		uint16_t sum_cnts = 0;
+		for (int p = 0; p < 8; ++p) sum_cnts += part_cnts[p];
+		Check(sum_cnts == 3 &&
+			  jit_h_phys[3] == ref_h[3] && jit_h_phys[1] == ref_h[1] && jit_h_phys[2] == ref_h[2] &&
+			  jit_parts[1] == (static_cast<uint32_t>(ref_h[1] >> 61) & 7u),
+			  "Step 3B selection + single-pass radix partition scatter parity");
+
+		/* Test scatter_init_fn + match_fn */
+		alignas(8) uint8_t row0_buf[128], row2_buf[128], row1_untouched[128];
+		std::memset(row0_buf, 0xCC, 128);
+		std::memset(row2_buf, 0xCC, 128);
+		std::memset(row1_untouched, 0xAA, 128);
+
+		Check(warm.scatter_init_fn(slices, 0, row0_buf) == 1, "Step 3B scatter_init_fn row 0 inline success");
+		Check(warm.scatter_init_fn(slices, 2, row2_buf) == 1, "Step 3B scatter_init_fn row 2 nullable inline success");
+		/* Row 1 has >12B strings -> must return -1 WITHOUT modifying row1_untouched! */
+		Check(warm.scatter_init_fn(slices, 1, row1_untouched) == -1, "Step 3B scatter_init_fn >12B bailout (-1)");
+		for (int b = 0; b < 128; ++b)
+			Check(row1_untouched[b] == 0xAA, "Step 3B scatter_init_fn >12B bailout left dst_row_ptr untouched");
+
+		/* Verify aggregate sentinels & validity bits in row0_buf and row2_buf */
+		int64_t s_min = 0, s_max = 0;
+		TdcStringRef s_str{};
+		std::memcpy(&s_min, row0_buf + 88, 8);
+		std::memcpy(&s_max, row0_buf + 96, 8);
+		std::memcpy(&s_str, row0_buf + 104, 16);
+		Check(s_min == INT64_MAX && s_max == INT64_MIN && IsUninitializedTdcStringAgg(s_str),
+			  "Step 3B scatter_init_fn initialized MIN/MAX numeric & string aggregate sentinels");
+		Check(row0_buf[120] == 0 && row0_buf[121] == 0, "Step 3B row 0 validity bits all valid");
+		Check(row2_buf[120] == (1u << 4) && row2_buf[121] == (1u << (9 - 8)),
+			  "Step 3B row 2 validity bits marked col 4 and col 9 NULL");
+
+		/* Match row0_buf against row 0 (exact) and row 3 (-0.0 == +0.0 & BPCHAR 'MAIL      ' == 'MAIL')! */
+		Check(warm.match_fn(slices, 0, row0_buf) == 1, "Step 3B match_fn row 0 == row0_buf");
+		Check(warm.match_fn(slices, 3, row0_buf) == 1, "Step 3B match_fn row 3 (+0.0, 'MAIL') == row0_buf (-0.0, 'MAIL      ')");
+		Check(warm.match_fn(slices, 2, row0_buf) == 0, "Step 3B match_fn row 2 != row0_buf");
+		Check(warm.match_fn(slices, 2, row2_buf) == 1, "Step 3B match_fn NULL == NULL on row 2");
+
+		/* Construct row1_buf with different signaling NaNs (nan_f2, nan_d2) and >12B TdcStringRef to test NaN==NaN & -1 return */
+		alignas(8) uint8_t row1_buf[128]{};
+		std::memcpy(row1_buf + 0,  &c0[1], 1);
+		std::memcpy(row1_buf + 2,  &c1[1], 2);
+		std::memcpy(row1_buf + 4,  &c2[1], 4);
+		std::memcpy(row1_buf + 8,  &c3[1], 4);
+		std::memcpy(row1_buf + 16, &c4[1], 8);
+		std::memcpy(row1_buf + 24, &c5[1], 16);
+		std::memcpy(row1_buf + 40, &nan_f2, 4); /* different NaN payload! */
+		std::memcpy(row1_buf + 48, &nan_d2, 8); /* different NaN payload! */
+		TdcStringRef r1_s8 = TdcStringRef::MakeHeap("FRANCE                   ", 25, 100);
+		TdcStringRef r1_s9 = TdcStringRef::MakeHeap("EXTERNAL_LONG_VARCHAR_PAYLOAD_12345", 35, 200);
+		std::memcpy(row1_buf + 56, &r1_s8, 16);
+		std::memcpy(row1_buf + 72, &r1_s9, 16);
+		Check(warm.match_fn(slices, 1, row1_buf) == -1,
+			  "Step 3B match_fn matched NaN==NaN + wide INT128 + >12B prefix/len and requested host heap check (-1)");
+		/* Mutate prefix of >12B string in row1_buf -> match_fn must reject inline with 0! */
+		row1_buf[72 + 4] = 'Z';
+		Check(warm.match_fn(slices, 1, row1_buf) == 0,
+			  "Step 3B match_fn rejected >12B 4-byte prefix mismatch inline (0)");
+
+		vt.release_context(warm.context);
+		vt.set_object_cache_callbacks(nullptr);
+	}
+
+	/* ---- 3. Step 3C: Single-Pass Row-Major JoinRightGather + FLOAT64 Join Probe ---- */
+	{
+		MemObjCache cache;
+		YaapJitObjCacheCallbacks cbs{&cache, MemObjCacheLookup, MemObjCacheStore, nullptr, nullptr};
+		vt.set_object_cache_callbacks(&cbs);
+
+		/* Build row layout (48B):
+		 *   off 0:  INT32
+		 *   off 8:  FLOAT64
+		 *   off 16: STRING_REF (<=12B inline OR >12B heap)
+		 *   off 32: INT128
+		 *   off 48: validity byte 0
+		 */
+		YaapJoinRightGatherColABI gcols[4] = {
+			{YAAP_TDC_COL_INT32,      1, (1u << 0), 0, 0, 0,  0, 48},
+			{YAAP_TDC_COL_FLOAT64,    1, (1u << 1), 0, 1, 0,  8, 48},
+			{YAAP_TDC_COL_STRING_REF, 1, (1u << 2), 0, 2, 0, 16, 48},
+			{YAAP_TDC_COL_INT128,     1, (1u << 3), 0, 3, 0, 32, 48}
+		};
+		YaapJoinRightGatherJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.num_cols = 4;
+		req.cols = gcols;
+
+		YaapJoinRightGatherCompileResult cold{}, warm{};
+		Check(vt.compile_join_right_gather_kernel(&req, &cold, err, sizeof(err)), "Step 3C JoinRightGather cold compile");
+		Check(cache.stores == 1 && cache.hits == 0, "Step 3C JoinRightGather .o stored");
+		vt.release_context(cold.context);
+
+		Check(vt.compile_join_right_gather_kernel(&req, &warm, err, sizeof(err)), "Step 3C JoinRightGather warm .o reload");
+		Check(cache.hits == 1 && warm.ir_build_ns == 0 && warm.gather_fn != nullptr,
+			  "Step 3C JoinRightGather warm .o reload succeeded");
+
+		alignas(8) uint8_t brow0[56]{}, brow1[56]{}, brow2[56]{};
+		/* brow0: all valid, inline 8B string "GERMANY!" */
+		int32_t b0_i32 = 42; double b0_f64 = 99.5;
+		TdcStringRef b0_str = TdcStringRef::MakeInline("GERMANY!", 8);
+		NumericWideInt b0_w = MakeWideIntBits(0x1122334455667788ULL, 5ULL);
+		std::memcpy(brow0 + 0, &b0_i32, 4); std::memcpy(brow0 + 8, &b0_f64, 8);
+		std::memcpy(brow0 + 16, &b0_str, 16); std::memcpy(brow0 + 32, &b0_w, 16);
+		brow0[48] = 0u;
+
+		/* brow1: >12B heap string (len=20, offset=64), col 0 NULL (bit 0 set) */
+		int32_t b1_i32 = 999; double b1_f64 = -12.25;
+		TdcStringRef b1_str = TdcStringRef::MakeHeap("LONG_BUILD_HEAP_STR!", 20, 64);
+		NumericWideInt b1_w = WideIntFromInt64(-777);
+		std::memcpy(brow1 + 0, &b1_i32, 4); std::memcpy(brow1 + 8, &b1_f64, 8);
+		std::memcpy(brow1 + 16, &b1_str, 16); std::memcpy(brow1 + 32, &b1_w, 16);
+		brow1[48] = (1u << 0);
+
+		/* brow2: >12B string bytes in slot BUT marked NULL (bit 2 set) -> must NOT appear in out_ext_str_rows! */
+		std::memcpy(brow2, brow1, 56);
+		brow2[48] = (1u << 2);
+
+		/* Batch of 4 rows written starting at out_row_base = 2:
+		 *   b=0: brow0 (inline string)
+		 *   b=1: nullptr (unmatched LEFT JOIN row -> all 4 cols NULL!)
+		 *   b=2: brow1 (col 0 NULL, col 2 >12B heap string -> ext_str_rows = [2]!)
+		 *   b=3: brow2 (col 2 NULL -> NOT in ext_str_rows!)
+		 */
+		const uint8_t *right_rows[4] = {brow0, nullptr, brow1, brow2};
+
+		int32_t out_c0[8]{};
+		double out_c1[8]{};
+		YaapStringView out_c2[8]{};
+		NumericWideInt out_c3[8]{};
+		EvalValidityMask vm[4]; /* starts with all_valid == true! */
+
+		YaapColumnSliceABI outs[4]{};
+		outs[0].data = reinterpret_cast<uint8_t *>(out_c0); outs[0].validity_words = vm[0].words;
+		outs[1].data = reinterpret_cast<uint8_t *>(out_c1); outs[1].validity_words = vm[1].words;
+		outs[2].data = reinterpret_cast<uint8_t *>(out_c2); outs[2].validity_words = vm[2].words;
+		outs[3].data = reinterpret_cast<uint8_t *>(out_c3); outs[3].validity_words = vm[3].words;
+
+		uint16_t ext_rows[4]{};
+		const uint32_t ext_cnt = warm.gather_fn(right_rows, outs, /*out_row_base=*/2, /*batch_count=*/4, ext_rows);
+
+		Check(ext_cnt == 1 && ext_rows[0] == 2,
+			  "Step 3C JoinRightGather recorded ONLY non-null >12B heap string row (b=2)");
+		Check(!vm[0].all_valid && !vm[1].all_valid && !vm[2].all_valid && !vm[3].all_valid,
+			  "Step 3C JoinRightGather cleared EvalValidityMask::all_valid at offset 256 on NULL writes");
+		Check(vm[0].row_is_valid(2) && !vm[0].row_is_valid(3) && !vm[0].row_is_valid(4) && vm[0].row_is_valid(5),
+			  "Step 3C col 0 exact validity mask (b=1 nullptr and b=2 col0 null)");
+		Check(vm[2].row_is_valid(2) && !vm[2].row_is_valid(3) && vm[2].row_is_valid(4) && !vm[2].row_is_valid(5),
+			  "Step 3C col 2 exact validity mask (b=1 nullptr and b=3 col2 null)");
+		Check(out_c0[2] == 42 && out_c1[2] == 99.5 && out_c3[2] == b0_w &&
+			  out_c2[2].size() == 8 && std::memcmp(out_c2[2].data(), "GERMANY!", 8) == 0,
+			  "Step 3C zero-TDC-deref inline 16B TdcStringRef -> YaapStringView & scalar gather parity");
+		Check(out_c1[4] == -12.25 && out_c3[4] == b1_w,
+			  "Step 3C row b=2 non-null columns gathered accurately");
+
+		if (bench_mode)
+		{
+			constexpr uint16_t B = 2048;
+			std::vector<uint8_t> arena(256 * 64, 0);
+			std::vector<const uint8_t *> rptrs(B);
+			for (uint16_t i = 0; i < B; ++i)
+			{
+				uint8_t *rp = arena.data() + ((i * 73u) & 255u) * 64u;
+				std::memcpy(rp, brow0, 56);
+				rptrs[i] = rp;
+			}
+			std::vector<int32_t> bc0(B);
+			std::vector<double> bc1(B);
+			std::vector<YaapStringView> bc2(B);
+			std::vector<NumericWideInt> bc3(B);
+			EvalValidityMask bvm[4];
+			YaapColumnSliceABI bouts[4]{};
+			bouts[0].data = reinterpret_cast<uint8_t *>(bc0.data()); bouts[0].validity_words = bvm[0].words;
+			bouts[1].data = reinterpret_cast<uint8_t *>(bc1.data()); bouts[1].validity_words = bvm[1].words;
+			bouts[2].data = reinterpret_cast<uint8_t *>(bc2.data()); bouts[2].validity_words = bvm[2].words;
+			bouts[3].data = reinterpret_cast<uint8_t *>(bc3.data()); bouts[3].validity_words = bvm[3].words;
+			std::vector<uint16_t> bext(B);
+
+			constexpr int kIters = 2000;
+			const uint64_t t0 = NowNs();
+			for (int it = 0; it < kIters; ++it)
+				warm.gather_fn(rptrs.data(), bouts, 0, B, bext.data());
+			const uint64_t jit_ns = NowNs() - t0;
+			const double rows = static_cast<double>(kIters) * B;
+			std::printf("[Step 3C] Single-Pass Prefetched JoinRightGather (4 cols incl STRING_REF+INT128, %.1fM rows): %.3f ns/row (%.1f Mrows/s)\n",
+						rows / 1e6, jit_ns / rows, rows / (jit_ns / 1e3));
+		}
+
+		vt.release_context(warm.context);
+		vt.set_object_cache_callbacks(nullptr);
+
+		/* Also verify FLOAT64 (-0.0 == +0.0 and NaN == NaN) in JoinProbe kernel */
+		YaapJoinKeyColABI fkey = {YAAP_JOIN_COL_FLOAT64, 0, 0, 0, 0, 0};
+		YaapJoinProbeJitRequest jreq{};
+		jreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		jreq.num_keys = 1;
+		jreq.num_probe_cols = 1;
+		jreq.keys = &fkey;
+		YaapJoinProbeJitCompileResult jres{};
+		Check(vt.compile_join_probe_kernel(&jreq, &jres, err, sizeof(err)), "Step 3C FLOAT64 JoinProbe compile");
+
+		double p_f64[3] = {-0.0, std::nan("1"), 42.5};
+		uint16_t phys3[3] = {0, 1, 2};
+		uint64_t jhashes[3]{};
+		uint8_t jvalid[3]{};
+		YaapColumnSliceABI pslice = {reinterpret_cast<uint8_t *>(p_f64), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0};
+		jres.hash_batch_fn(&pslice, phys3, 3, jhashes, jvalid);
+
+		double pos_zero = +0.0, neg_nan = -std::nan("99");
+		Check(jhashes[0] == RefMix64(RefHashCombine(0x9ae16a3b2f90404fULL, 0ULL, 0) ^ 1ULL) &&
+			  jhashes[1] == RefMix64(RefHashCombine(0x9ae16a3b2f90404fULL, 0x7ff8000000000000ULL, 0) ^ 1ULL),
+			  "Step 3C FLOAT64 JoinProbe canonical -0.0 and NaN hash parity");
+		Check(jres.match_key_fn(&pslice, 0, reinterpret_cast<const uint8_t *>(&pos_zero), nullptr) == 1 &&
+			  jres.match_key_fn(&pslice, 1, reinterpret_cast<const uint8_t *>(&neg_nan), nullptr) == 1 &&
+			  jres.match_key_fn(&pslice, 2, reinterpret_cast<const uint8_t *>(&neg_nan), nullptr) == 0,
+			  "Step 3C FLOAT64 JoinProbe PG equality (-0.0 == +0.0, NaN == NaN, 42.5 != NaN)");
+		vt.release_context(jres.context);
+	}
+}
+
 }  // namespace
 
 int
@@ -2032,6 +2548,7 @@ main(int argc, char **argv)
 	TestPhase5PicObjectCache(vt, bench_mode);
 	TestStep1HardeningSuite(vt);
 	TestStep2FusedPreAggSuite(vt, bench_mode);
+	TestStep3DeformTdcAndJoinGatherSuite(vt, bench_mode);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

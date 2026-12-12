@@ -280,6 +280,8 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 		auto *dst_vm = out.try_validity(out_slot);
 		for (uint16_t b = 0; b < batch_count; ++b)
 		{
+			if (b + 16u < batch_count)
+				__builtin_prefetch(right_rows[b + 16u], 0, 3);
 			const uint8_t *const rrow = right_rows[b];
 			const uint16_t out_r = static_cast<uint16_t>(out_row_base + b);
 			if (rrow == nullptr || (has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)))
@@ -696,7 +698,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		}
 	}
 	if (!state.fast_batch_enabled && batch_mode_ok &&
-	    probe_layout->column_count >= (can_jit_residual_filter ? 1u : 2u) &&
+	    probe_layout->column_count >= 1u &&
 	    probe_layout->column_count <= 16)
 	{
 		bool all_supported = true;
@@ -726,7 +728,8 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			    pc.kind != TdcColumnKind::INT16 &&
 			    pc.kind != TdcColumnKind::INT32 &&
 			    pc.kind != TdcColumnKind::UINT32 &&
-			    pc.kind != TdcColumnKind::INT64)
+			    pc.kind != TdcColumnKind::INT64 &&
+			    pc.kind != TdcColumnKind::FLOAT64)
 			{
 				all_supported = false;
 				break;
@@ -759,6 +762,193 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	}
 }
 
+static constexpr uint16_t kMaxJoinRightGatherJitCols = 32;
+
+struct LocalJoinRightGatherJitSlot {
+	uint64_t                            epoch = 0;
+	const HashJoinResolvedOutputColumn *resolved_ptr = nullptr;
+	uint16_t                            output_col_count = 0;
+	uint16_t                            num_right_cols = 0;
+	uint16_t                            num_str_cols = 0;
+	uint64_t                            sig_hash = 0;
+	uint64_t                            observed_rows = 0;
+	bool                                eligible = false;
+	bool                                compile_failed = false;
+	YaapCompiledJoinRightGatherFn       gather_fn = nullptr;
+	uint16_t                            out_slots[kMaxJoinRightGatherJitCols]{};
+	yaap::core::PhysicalType            out_phys[kMaxJoinRightGatherJitCols]{};
+	uint16_t                            str_out_slots[kMaxJoinRightGatherJitCols]{};
+	uint32_t                            str_right_offsets[kMaxJoinRightGatherJitCols]{};
+	uint8_t                             str_has_null_bit[kMaxJoinRightGatherJitCols]{};
+	uint8_t                             str_null_bit_mask[kMaxJoinRightGatherJitCols]{};
+	uint32_t                            str_null_byte_off[kMaxJoinRightGatherJitCols]{};
+	YaapJoinRightGatherColABI           cols[kMaxJoinRightGatherJitCols]{};
+};
+
+static uint64_t
+ComputeJoinRightGatherFastSig(const HashJoinResolvedOutputColumn *resolved_columns,
+                              uint16_t output_column_count) noexcept
+{
+	uint64_t h = 14695981039346656037ULL;
+	h ^= output_column_count;
+	h *= 1099511628211ULL;
+	for (uint16_t i = 0; i < output_column_count; ++i)
+	{
+		const HashJoinResolvedOutputColumn &d = resolved_columns[i];
+		if (!d.is_valid() || d.side != HashJoinOutputSide::RIGHT)
+			continue;
+		const uint32_t roff = (d.right_col != nullptr) ? d.right_col->offset : UINT32_MAX;
+		const uint32_t vw = (d.right_layout != nullptr) ? d.right_layout->validity_width : 0u;
+		const uint32_t voff = (vw > 0) ? TupleDataLayoutValidityOffset(d.right_layout) : 0u;
+		const uint64_t packed =
+			static_cast<uint64_t>(d.output_chunk_slot) |
+			(static_cast<uint64_t>(d.storage_phys) << 16) |
+			(static_cast<uint64_t>(d.right_col_idx) << 24) |
+			(static_cast<uint64_t>(roff) << 40);
+		h ^= packed ^ (static_cast<uint64_t>(voff) << 8);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static bool
+BuildJoinRightGatherJitPlan(const HashJoinResolvedOutputColumn *resolved_columns,
+                            uint16_t output_column_count,
+                            LocalJoinRightGatherJitSlot &slot) noexcept
+{
+	slot.num_right_cols = 0;
+	slot.num_str_cols = 0;
+	for (uint16_t i = 0; i < output_column_count; ++i)
+	{
+		const HashJoinResolvedOutputColumn &d = resolved_columns[i];
+		if (!d.is_valid() || d.side != HashJoinOutputSide::RIGHT)
+			continue;
+		if (d.right_col == nullptr || slot.num_right_cols >= kMaxJoinRightGatherJitCols)
+			return false;
+
+		const yaap::core::PhysicalType bank = yaap::core::CanonicalBankType(d.storage_phys);
+		YaapTdcColKind ck = YAAP_TDC_COL_INT64;
+		switch (bank)
+		{
+			case yaap::core::PhysicalType::INT8:    ck = YAAP_TDC_COL_UINT8;      break;
+			case yaap::core::PhysicalType::INT16:   ck = YAAP_TDC_COL_INT16;      break;
+			case yaap::core::PhysicalType::INT32:   ck = YAAP_TDC_COL_INT32;      break;
+			case yaap::core::PhysicalType::UINT32:  ck = YAAP_TDC_COL_UINT32;     break;
+			case yaap::core::PhysicalType::INT64:   ck = YAAP_TDC_COL_INT64;      break;
+			case yaap::core::PhysicalType::INT128:  ck = YAAP_TDC_COL_INT128;     break;
+			case yaap::core::PhysicalType::FLOAT32: ck = YAAP_TDC_COL_FLOAT32;    break;
+			case yaap::core::PhysicalType::FLOAT64: ck = YAAP_TDC_COL_FLOAT64;    break;
+			case yaap::core::PhysicalType::STRING:  ck = YAAP_TDC_COL_STRING_REF; break;
+			default: return false;
+		}
+		if (d.right_col->kind != static_cast<TdcColumnKind>(ck))
+			return false;
+
+		const uint16_t r_idx = slot.num_right_cols++;
+		const bool has_null = (d.right_layout != nullptr &&
+							   d.right_layout->validity_width > 0 &&
+							   d.right_col_idx != UINT16_MAX);
+		const uint32_t null_byte_off = has_null
+			? (TupleDataLayoutValidityOffset(d.right_layout) + (d.right_col_idx >> 3))
+			: 0u;
+		const uint8_t null_bit_mask = has_null
+			? static_cast<uint8_t>(1u << (d.right_col_idx & 7u))
+			: 0u;
+
+		slot.out_slots[r_idx] = d.output_chunk_slot;
+		slot.out_phys[r_idx] = bank;
+		YaapJoinRightGatherColABI &gc = slot.cols[r_idx];
+		gc.col_kind = static_cast<uint8_t>(ck);
+		gc.has_null_bit = has_null ? 1u : 0u;
+		gc.null_bit_mask = null_bit_mask;
+		gc._pad = 0;
+		gc.out_col_idx = r_idx;
+		gc._pad2 = 0;
+		gc.right_offset = d.right_col->offset;
+		gc.null_byte_off = null_byte_off;
+
+		if (ck == YAAP_TDC_COL_STRING_REF)
+		{
+			const uint16_t s_idx = slot.num_str_cols++;
+			slot.str_out_slots[s_idx] = d.output_chunk_slot;
+			slot.str_right_offsets[s_idx] = d.right_col->offset;
+			slot.str_has_null_bit[s_idx] = has_null ? 1u : 0u;
+			slot.str_null_bit_mask[s_idx] = null_bit_mask;
+			slot.str_null_byte_off[s_idx] = null_byte_off;
+		}
+	}
+	return slot.num_right_cols > 0;
+}
+
+static LocalJoinRightGatherJitSlot *
+ResolveJoinRightGatherJitSlot(const HashJoinResolvedOutputColumn *resolved_columns,
+                              uint16_t output_column_count,
+                              uint16_t batch_rows) noexcept
+{
+	if (resolved_columns == nullptr || output_column_count == 0)
+		return nullptr;
+
+	static constexpr uint32_t kCacheSlots = 32;
+	static LocalJoinRightGatherJitSlot cache[kCacheSlots]{};
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	const uintptr_t raw = reinterpret_cast<uintptr_t>(resolved_columns);
+	const uint32_t idx0 = static_cast<uint32_t>((raw >> 5) ^ (raw >> 13)) & (kCacheSlots - 1u);
+	const uint32_t idx1 = (idx0 + 1u) & (kCacheSlots - 1u);
+	const uint64_t sig = ComputeJoinRightGatherFastSig(resolved_columns, output_column_count);
+
+	auto matches = [&](const LocalJoinRightGatherJitSlot &s) noexcept {
+		return s.epoch == cur_epoch &&
+			   s.resolved_ptr == resolved_columns &&
+			   s.output_col_count == output_column_count &&
+			   s.sig_hash == sig;
+	};
+
+	LocalJoinRightGatherJitSlot *slot = nullptr;
+	if (matches(cache[idx0]))
+		slot = &cache[idx0];
+	else if (matches(cache[idx1]))
+		slot = &cache[idx1];
+	else
+	{
+		slot = (cache[idx0].epoch != cur_epoch || cache[idx0].observed_rows <= cache[idx1].observed_rows)
+			? &cache[idx0] : &cache[idx1];
+		*slot = LocalJoinRightGatherJitSlot{};
+		slot->epoch = cur_epoch;
+		slot->resolved_ptr = resolved_columns;
+		slot->output_col_count = output_column_count;
+		slot->sig_hash = sig;
+		slot->eligible = BuildJoinRightGatherJitPlan(resolved_columns, output_column_count, *slot);
+	}
+
+	if (!slot->eligible || slot->compile_failed)
+		return nullptr;
+
+	slot->observed_rows += batch_rows;
+	if (slot->gather_fn == nullptr)
+	{
+		const uint32_t equiv_chunks = static_cast<uint32_t>(
+			(slot->observed_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE);
+		const bool should_compile = pg_yaap_jit_should_compile_adaptive(equiv_chunks);
+
+		YaapJoinRightGatherJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.num_cols = slot->num_right_cols;
+		req.cols = slot->cols;
+
+		if (!pg_yaap_get_or_compile_join_right_gather_kernel(
+				&req, !should_compile, &slot->gather_fn) ||
+			slot->gather_fn == nullptr)
+		{
+			if (should_compile)
+				slot->compile_failed = true;
+			return nullptr;
+		}
+	}
+	return slot;
+}
+
 static void
 CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 				    const uint16_t *left_row_indices,
@@ -774,6 +964,14 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 		return;
 	const bool left_no_dict = (left_chunk == nullptr) || !left_chunk->has_any_dictionary();
 	const bool check_out_encoded = (out_row_base > 0) && (out.has_any_dictionary() || out.has_any_constant());
+
+	LocalJoinRightGatherJitSlot *jit_right_slot =
+		(right_rows != nullptr && pg_yaap_jit_is_enabled())
+			? ResolveJoinRightGatherJitSlot(resolved_columns, output_column_count, batch_count)
+			: nullptr;
+	const bool use_jit_right_gather =
+		(jit_right_slot != nullptr && jit_right_slot->gather_fn != nullptr);
+
 	using yaap::core::PhysicalType;
 	for (uint16_t col = 0; col < output_column_count; ++col)
 	{
@@ -790,6 +988,8 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 			out.validity(desc.output_chunk_slot).set_range_null(out_row_base, batch_count);
 			continue;
 		}
+		if (use_jit_right_gather && desc.side == HashJoinOutputSide::RIGHT)
+			continue;
 		if (desc.side == HashJoinOutputSide::MARK)
 		{
 			std::memset(out.uint8_col(desc.output_chunk_slot) + out_row_base, 0, batch_count);
@@ -945,6 +1145,8 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 					auto *dst_vm = out.try_validity(out_slot);
 					for (uint16_t b = 0; b < batch_count; ++b)
 					{
+						if (b + 16u < batch_count)
+							__builtin_prefetch(right_rows[b + 16u], 0, 3);
 						const uint8_t *const rrow = right_rows[b];
 						const uint16_t out_r = static_cast<uint16_t>(out_row_base + b);
 						if (rrow == nullptr || (has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)))
@@ -958,15 +1160,22 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 						{
 							TdcStringRef ref;
 							std::memcpy(&ref, rrow + roff, sizeof(ref));
-							const TupleDataCollection *const rtdc =
-								right_tdcs != nullptr ? right_tdcs[b] : nullptr;
-							const char *ptr = TdcStringRefDataPtr(ref,
-								rtdc != nullptr
-									? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
-									: nullptr);
-							if (ptr == nullptr && ref.len != 0)
-								elog(ERROR, "pg_yaap: hash join output string missing backing storage");
-							dst[b] = out.store_column_string_bytes(out_slot, ptr, ref.len);
+							if (ref.is_inline())
+							{
+								std::memcpy(&dst[b], &ref, sizeof(VecStringRef));
+							}
+							else
+							{
+								const TupleDataCollection *const rtdc =
+									right_tdcs != nullptr ? right_tdcs[b] : nullptr;
+								const char *ptr = TdcStringRefDataPtr(ref,
+									rtdc != nullptr
+										? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
+										: nullptr);
+								if (ptr == nullptr && ref.len != 0)
+									elog(ERROR, "pg_yaap: hash join output string missing backing storage");
+								dst[b] = out.store_column_string_bytes(out_slot, ptr, ref.len);
+							}
 							if (unlikely(dst_vm != nullptr))
 								dst_vm->set_valid(out_r);
 						}
@@ -977,6 +1186,66 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 			default:
 				elog(ERROR, "pg_yaap: unsupported storage_phys=%u in CopyRowsByResolvedMappingBatch",
 				     static_cast<unsigned>(desc.storage_phys));
+		}
+	}
+
+	if (use_jit_right_gather)
+	{
+		YaapColumnSliceABI out_slices[kMaxJoinRightGatherJitCols]{};
+		for (uint16_t c = 0; c < jit_right_slot->num_right_cols; ++c)
+		{
+			const uint16_t out_slot = jit_right_slot->out_slots[c];
+			const yaap::core::PhysicalType bank = jit_right_slot->out_phys[c];
+			auto &col_vec = out.ensure_column(out_slot, bank, 0);
+			out_slices[c].data = static_cast<uint8_t *>(
+				col_vec.EnsureWritableFlatBytes(bank, 0, false));
+			auto &vm = col_vec.EnsureWritableValidity(0);
+			if (out_row_base == 0)
+				vm.set_all_valid();
+			else
+				vm.set_range_valid(out_row_base, batch_count);
+			out_slices[c].validity_words = vm.words;
+			out_slices[c].flags = YAAP_COL_SLICE_FLAG_FLAT;
+			out_slices[c].phys_type = static_cast<uint16_t>(bank);
+		}
+
+		uint16_t ext_str_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+		const uint32_t ext_cnt = jit_right_slot->gather_fn(
+			right_rows, out_slices, out_row_base, batch_count, ext_str_rows);
+
+		if (ext_cnt > 0 && jit_right_slot->num_str_cols > 0)
+		{
+			for (uint32_t k = 0; k < ext_cnt; ++k)
+			{
+				const uint16_t b = ext_str_rows[k];
+				const uint8_t *const rrow = right_rows[b];
+				if (unlikely(rrow == nullptr))
+					continue;
+				const TupleDataCollection *const rtdc =
+					right_tdcs != nullptr ? right_tdcs[b] : nullptr;
+				const char *const heap_base = rtdc != nullptr
+					? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
+					: nullptr;
+				const uint16_t out_r = static_cast<uint16_t>(out_row_base + b);
+
+				for (uint16_t sc = 0; sc < jit_right_slot->num_str_cols; ++sc)
+				{
+					if (jit_right_slot->str_has_null_bit[sc] != 0 &&
+						(rrow[jit_right_slot->str_null_byte_off[sc]] &
+						 jit_right_slot->str_null_bit_mask[sc]) != 0)
+						continue;
+					TdcStringRef ref;
+					std::memcpy(&ref, rrow + jit_right_slot->str_right_offsets[sc], sizeof(ref));
+					if (ref.is_inline())
+						continue;
+					const char *ptr = TdcStringRefDataPtr(ref, heap_base);
+					if (ptr == nullptr)
+						elog(ERROR, "pg_yaap: hash join output string missing backing storage");
+					const uint16_t out_slot = jit_right_slot->str_out_slots[sc];
+					out.string_col(out_slot)[out_r] =
+						out.store_column_string_bytes(out_slot, ptr, ref.len);
+				}
+			}
 		}
 	}
 }

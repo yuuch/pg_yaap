@@ -132,6 +132,13 @@ void HashGroupBatchLogical(const TupleDataLayout *layout,
 void HashGroupBatchPhysical(const TupleDataLayout *layout,
                             const PipelineChunk &chunk,
                             uint64_t *out_hashes);
+void HashGroupAndPartitionBatchPhysical(const TupleDataLayout *layout,
+                                        const PipelineChunk &chunk,
+                                        uint64_t *out_hashes,
+                                        uint32_t *out_partitions,
+                                        uint16_t *io_part_counts,
+                                        uint8_t partition_shift,
+                                        uint32_t partition_mask);
 
 uint64_t HashSingleGroupInt32Value(int32_t value);
 uint64_t HashSingleGroupInt64Value(int64_t value);

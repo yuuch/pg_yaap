@@ -1,4 +1,5 @@
 #include "row_store/tuple_data_ops_internal.hpp"
+#include "row_store/tuple_data_jit.hpp"
 #include "types/temporal_compare.hpp"
 #include "util/simd_dispatch.hpp"
 
@@ -504,6 +505,21 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	const uint16_t logical_n = chunk.logical_count();
 	if (logical_n == 0)
 		return;
+
+	if (pg_yaap_jit_is_enabled())
+	{
+		if (LocalTdcGroupJitSlot *slot = ResolveTdcGroupJitSlot(layout, logical_n);
+			slot != nullptr && slot->hash_batch_fn != nullptr)
+		{
+			YaapColumnSliceABI in_slices[kMaxTdcGroupJitCols];
+			for (uint16_t c = 0; c < slot->num_in_cols; ++c)
+				in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, slot->in_slots[c]);
+			const uint16_t *sel = chunk.has_selection ? chunk.sel_rows() : nullptr;
+			slot->hash_batch_fn(in_slices, sel, logical_n, out_hashes,
+								nullptr, nullptr, 0, 0, /*out_physical=*/0);
+			return;
+		}
+	}
 
 	const uint16_t ncols = layout->column_count;
 	const bool check_nulls = (layout->validity_width > 0);
@@ -1105,6 +1121,220 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 		out_hashes[s] = Mix64(out_hashes[s] ^ count_tag);
 }
 
+static bool
+BuildTdcGroupJitPlan(const TupleDataLayout *layout,
+                     LocalTdcGroupJitSlot &slot) noexcept
+{
+	if (layout == nullptr || layout->column_count == 0 ||
+		layout->column_count > kMaxTdcGroupJitCols)
+		return false;
+
+	if (layout->column_count == 1)
+	{
+		const TdcColumnKind k0 = layout->columns[0].kind;
+		if (k0 != TdcColumnKind::STRING_REF &&
+			k0 != TdcColumnKind::INT128 &&
+			k0 != TdcColumnKind::FLOAT32 &&
+			k0 != TdcColumnKind::FLOAT64)
+			return false;
+	}
+
+	slot.num_in_cols = 0;
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		const TdcColumnDesc &col = layout->columns[i];
+		if (col.src_col_idx >= kDataChunkMaxSlots)
+			return false;
+		if ((col.flags & kTdcColFlagIsInterval) != 0)
+			return false;
+		if (static_cast<uint8_t>(col.kind) > YAAP_TDC_COL_STRING_REF)
+			return false;
+
+		uint16_t mapped = UINT16_MAX;
+		for (uint16_t c = 0; c < slot.num_in_cols; ++c)
+		{
+			if (slot.in_slots[c] == col.src_col_idx)
+			{
+				mapped = c;
+				break;
+			}
+		}
+		if (mapped == UINT16_MAX)
+		{
+			mapped = slot.num_in_cols++;
+			slot.in_slots[mapped] = col.src_col_idx;
+		}
+
+		YaapTdcGroupColABI &gc = slot.cols[i];
+		gc.col_kind = static_cast<uint8_t>(col.kind);
+		gc.col_flags = ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+			? YAAP_TDC_COL_FLAG_TRIM_SPACES : YAAP_TDC_COL_FLAG_NONE;
+		gc.in_col_idx = mapped;
+		gc.null_bit_idx = i;
+		gc._pad2 = 0;
+		gc.row_offset = col.offset;
+	}
+
+	slot.row_has_validity = (layout->validity_width > 0) ? 1u : 0u;
+	slot.can_scatter_init = 1u;
+	slot.num_agg_inits = 0;
+	const TdcAggregateDesc *aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggregateDesc &agg = aggs[a];
+		if (agg.kind == TdcAggKind::GENERIC_CALLBACK ||
+			agg.kind == TdcAggKind::LIST_AGG)
+		{
+			slot.can_scatter_init = 0u;
+			slot.num_agg_inits = 0;
+			break;
+		}
+		if (agg.kind == TdcAggKind::MIN_NUMERIC || agg.kind == TdcAggKind::MAX_NUMERIC)
+		{
+			if (slot.num_agg_inits >= kMaxTdcGroupJitAggInits)
+			{
+				slot.can_scatter_init = 0u;
+				slot.num_agg_inits = 0;
+				break;
+			}
+			YaapTdcAggInitABI &ai = slot.agg_inits[slot.num_agg_inits++];
+			ai.byte_offset = agg.offset;
+			ai._pad = 0;
+			ai.init_u64 = (agg.kind == TdcAggKind::MAX_NUMERIC)
+				? static_cast<uint64_t>(INT64_MIN)
+				: static_cast<uint64_t>(INT64_MAX);
+		}
+		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
+		{
+			if (slot.num_agg_inits >= kMaxTdcGroupJitAggInits)
+			{
+				slot.can_scatter_init = 0u;
+				slot.num_agg_inits = 0;
+				break;
+			}
+			YaapTdcAggInitABI &ai = slot.agg_inits[slot.num_agg_inits++];
+			ai.byte_offset = agg.offset + 8u;
+			ai._pad = 0;
+			ai.init_u64 = static_cast<uint64_t>(TdcStringRef::kUninitializedAggTag) << 32;
+		}
+	}
+	return true;
+}
+
+static uint64_t
+ComputeTdcGroupLayoutFastSig(const TupleDataLayout *layout) noexcept
+{
+	uint64_t h = 14695981039346656037ULL;
+	h ^= layout->row_width;
+	h *= 1099511628211ULL;
+	h ^= (static_cast<uint64_t>(layout->column_count) << 16) |
+		 (static_cast<uint64_t>(layout->aggregate_count) << 32) |
+		 static_cast<uint64_t>(layout->validity_width);
+	h *= 1099511628211ULL;
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		const TdcColumnDesc &c = layout->columns[i];
+		const uint64_t packed =
+			static_cast<uint64_t>(c.kind) |
+			(static_cast<uint64_t>(c.flags) << 8) |
+			(static_cast<uint64_t>(c.src_col_idx) << 16) |
+			(static_cast<uint64_t>(c.offset) << 32);
+		h ^= packed;
+		h *= 1099511628211ULL;
+	}
+	const TdcAggregateDesc *aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const uint64_t packed =
+			static_cast<uint64_t>(aggs[a].kind) |
+			(static_cast<uint64_t>(aggs[a].offset) << 16);
+		h ^= packed;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+LocalTdcGroupJitSlot *
+ResolveTdcGroupJitSlot(const TupleDataLayout *layout, uint16_t batch_rows) noexcept
+{
+	if (layout == nullptr || layout->column_count == 0 ||
+		layout->column_count > kMaxTdcGroupJitCols)
+		return nullptr;
+
+	static constexpr uint32_t kCacheSlots = 32;
+	static LocalTdcGroupJitSlot cache[kCacheSlots]{};
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	const uintptr_t raw = reinterpret_cast<uintptr_t>(layout);
+	const uint32_t idx0 = static_cast<uint32_t>((raw >> 5) ^ (raw >> 13)) & (kCacheSlots - 1u);
+	const uint32_t idx1 = (idx0 + 1u) & (kCacheSlots - 1u);
+	const uint64_t sig = ComputeTdcGroupLayoutFastSig(layout);
+
+	auto matches = [&](const LocalTdcGroupJitSlot &s) noexcept {
+		return s.epoch == cur_epoch &&
+			   s.layout_ptr == layout &&
+			   s.row_width == layout->row_width &&
+			   s.col_count == layout->column_count &&
+			   s.agg_count == layout->aggregate_count &&
+			   s.sig_hash == sig;
+	};
+
+	LocalTdcGroupJitSlot *slot = nullptr;
+	if (matches(cache[idx0]))
+		slot = &cache[idx0];
+	else if (matches(cache[idx1]))
+		slot = &cache[idx1];
+	else
+	{
+		slot = (cache[idx0].epoch != cur_epoch || cache[idx0].observed_rows <= cache[idx1].observed_rows)
+			? &cache[idx0] : &cache[idx1];
+		*slot = LocalTdcGroupJitSlot{};
+		slot->epoch = cur_epoch;
+		slot->layout_ptr = layout;
+		slot->row_width = layout->row_width;
+		slot->col_count = layout->column_count;
+		slot->agg_count = layout->aggregate_count;
+		slot->sig_hash = sig;
+		slot->eligible = BuildTdcGroupJitPlan(layout, *slot);
+	}
+
+	if (!slot->eligible || slot->compile_failed)
+		return nullptr;
+
+	slot->observed_rows += batch_rows;
+	if (slot->hash_batch_fn == nullptr || slot->match_fn == nullptr)
+	{
+		const uint32_t equiv_chunks = static_cast<uint32_t>(
+			(slot->observed_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE);
+		const bool should_compile = pg_yaap_jit_should_compile_adaptive(equiv_chunks);
+
+		YaapTdcGroupJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.row_has_validity = slot->row_has_validity;
+		req.can_scatter_init = slot->can_scatter_init;
+		req.row_width = slot->row_width;
+		req.row_validity_offset = slot->row_has_validity
+			? TupleDataLayoutValidityOffset(layout) : 0u;
+		req.num_cols = slot->col_count;
+		req.num_in_cols = slot->num_in_cols;
+		req.num_agg_inits = slot->num_agg_inits;
+		req.cols = slot->cols;
+		req.agg_inits = slot->num_agg_inits > 0 ? slot->agg_inits : nullptr;
+
+		if (!pg_yaap_get_or_compile_tdc_group_kernel(
+				&req, !should_compile,
+				&slot->hash_batch_fn, &slot->match_fn, &slot->scatter_init_fn) ||
+			slot->hash_batch_fn == nullptr || slot->match_fn == nullptr)
+		{
+			if (should_compile)
+				slot->compile_failed = true;
+			return nullptr;
+		}
+	}
+	return slot;
+}
+
 void
 HashGroupBatchPhysical(const TupleDataLayout *layout,
                        const PipelineChunk &chunk,
@@ -1118,11 +1348,79 @@ HashGroupBatchPhysical(const TupleDataLayout *layout,
 		HashGroupBatchLogical(layout, chunk, out_hashes);
 		return;
 	}
+	if (pg_yaap_jit_is_enabled())
+	{
+		if (LocalTdcGroupJitSlot *slot = ResolveTdcGroupJitSlot(layout, logical_n);
+			slot != nullptr && slot->hash_batch_fn != nullptr)
+		{
+			YaapColumnSliceABI in_slices[kMaxTdcGroupJitCols];
+			for (uint16_t c = 0; c < slot->num_in_cols; ++c)
+				in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, slot->in_slots[c]);
+			slot->hash_batch_fn(in_slices, chunk.sel_rows(), logical_n, out_hashes,
+								nullptr, nullptr, 0, 0, /*out_physical=*/1);
+			return;
+		}
+	}
 	uint64_t logical_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
 	HashGroupBatchLogical(layout, chunk, logical_hashes);
 	const uint16_t *__restrict sel = chunk.sel_rows();
 	for (uint16_t s = 0; s < logical_n; ++s)
 		out_hashes[sel[s]] = logical_hashes[s];
+}
+
+void
+HashGroupAndPartitionBatchPhysical(const TupleDataLayout *layout,
+                                   const PipelineChunk &chunk,
+                                   uint64_t *__restrict out_hashes,
+                                   uint32_t *__restrict out_partitions,
+                                   uint16_t *__restrict io_part_counts,
+                                   uint8_t partition_shift,
+                                   uint32_t partition_mask)
+{
+	const uint16_t logical_n = chunk.logical_count();
+	if (logical_n == 0)
+		return;
+
+	if (pg_yaap_jit_is_enabled())
+	{
+		if (LocalTdcGroupJitSlot *slot = ResolveTdcGroupJitSlot(layout, logical_n);
+			slot != nullptr && slot->hash_batch_fn != nullptr)
+		{
+			YaapColumnSliceABI in_slices[kMaxTdcGroupJitCols];
+			for (uint16_t c = 0; c < slot->num_in_cols; ++c)
+				in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, slot->in_slots[c]);
+			const uint16_t *sel = chunk.has_selection ? chunk.sel_rows() : nullptr;
+			const bool emit_parts_inline = (out_partitions != nullptr && io_part_counts != nullptr);
+			slot->hash_batch_fn(in_slices, sel, logical_n, out_hashes,
+								emit_parts_inline ? out_partitions : nullptr,
+								emit_parts_inline ? io_part_counts : nullptr,
+								partition_shift, partition_mask, /*out_physical=*/1);
+			if (out_partitions != nullptr && !emit_parts_inline)
+			{
+				for (uint16_t s = 0; s < logical_n; ++s)
+				{
+					const uint16_t row_idx = chunk.physical_row(s);
+					out_partitions[row_idx] =
+						static_cast<uint32_t>(out_hashes[row_idx] >> partition_shift) & partition_mask;
+				}
+			}
+			return;
+		}
+	}
+
+	HashGroupBatchPhysical(layout, chunk, out_hashes);
+	if (out_partitions != nullptr)
+	{
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = chunk.physical_row(s);
+			const uint32_t p =
+				static_cast<uint32_t>(out_hashes[row_idx] >> partition_shift) & partition_mask;
+			out_partitions[row_idx] = p;
+			if (io_part_counts != nullptr)
+				++io_part_counts[p];
+		}
+	}
 }
 
 uint64_t

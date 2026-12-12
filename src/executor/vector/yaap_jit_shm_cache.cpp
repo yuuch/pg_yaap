@@ -15,7 +15,7 @@ extern "C" {
 namespace {
 
 static constexpr uint32_t kShmCacheMagic = 0x594A4954u; /* 'YJIT' */
-static constexpr uint32_t kShmCacheVersion = 3u;
+static constexpr uint32_t kShmCacheVersion = 4u;
 static constexpr uint32_t kShmCacheMaxSlots = 256u;
 static constexpr size_t   kShmCacheTotalBytes = 16u * 1024u * 1024u;
 static constexpr char     kShmCacheStructName[] = "yaap_jit_pic_obj_cache";

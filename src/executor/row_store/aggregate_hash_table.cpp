@@ -16,6 +16,7 @@ extern "C" {
 #include <cstring>
 
 #include "row_store/tuple_data_ops.hpp"
+#include "row_store/tuple_data_jit.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -559,24 +560,29 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 	if (segment_dsa == nullptr &&
 		!DsaPointerIsValid(aht->row_refs_dp) &&
 		layout->column_count == 1 &&
-		layout->columns[0].kind == TdcColumnKind::INT32 &&
+		(layout->columns[0].kind == TdcColumnKind::INT32 ||
+		 layout->columns[0].kind == TdcColumnKind::INT64) &&
 		!chunk.has_any_dictionary_on_slot(layout->columns[0].src_col_idx) &&
 		!chunk.is_constant(layout->columns[0].src_col_idx))
 	{
-		bool has_sentinel_agg = false;
+		bool has_unsupported_init_agg = false;
+		bool needs_agg_init = false;
 		const TdcAggregateDesc *aggs = layout->aggregates();
 		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 		{
 			const TdcAggKind ak = aggs[a].kind;
-			if (ak == TdcAggKind::MIN_NUMERIC || ak == TdcAggKind::MAX_NUMERIC ||
-				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING ||
-				ak == TdcAggKind::GENERIC_CALLBACK)
+			if (ak == TdcAggKind::GENERIC_CALLBACK || ak == TdcAggKind::LIST_AGG)
 			{
-				has_sentinel_agg = true;
+				has_unsupported_init_agg = true;
 				break;
 			}
+			if (ak == TdcAggKind::MIN_NUMERIC || ak == TdcAggKind::MAX_NUMERIC ||
+				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING)
+			{
+				needs_agg_init = true;
+			}
 		}
-		if (!has_sentinel_agg)
+		if (!has_unsupported_init_agg)
 		{
 			const TdcColumnDesc &col = layout->columns[0];
 			const uint32_t val_width = layout->validity_width;
@@ -598,7 +604,6 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			}
 			if (!any_null)
 			{
-				const int32_t *__restrict key_col = chunk.try_int32_col(col.src_col_idx);
 				const uint32_t key_off = col.offset;
 				const uint32_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
 				constexpr uint16_t kPrefetchDist = 8;
@@ -613,82 +618,201 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				const uint32_t row_width = tdc->row_width;
 				uint8_t *const rows_base = tdc->rows;
 
-				for (uint16_t i = 0; i < count; ++i)
-				{
-					if (i + kPrefetchDist < count)
-						AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
-					const uint16_t row_idx = inputs[i].row_idx;
-					const uint64_t hash = inputs[i].hash;
-					const int32_t key = key_col[row_idx];
-					const uint16_t tag = AggregateHashTableSalt(hash);
-					uint32_t pos = static_cast<uint32_t>(hash) & mask;
-					uint32_t jump = 0;
-					bool found = false;
-
-					for (uint32_t g = 0; g < max_groups; ++g)
+				auto run_single_int_loop = [&](const auto *__restrict key_col) {
+					using KeyT = std::decay_t<decltype(*key_col)>;
+					for (uint16_t i = 0; i < count; ++i)
 					{
-						uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
-						while (m != 0)
+						if (i + kPrefetchDist < count)
+							AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
+						const uint16_t row_idx = inputs[i].row_idx;
+						const uint64_t hash = inputs[i].hash;
+						const KeyT key = key_col[row_idx];
+						const uint16_t tag = AggregateHashTableSalt(hash);
+						uint32_t pos = static_cast<uint32_t>(hash) & mask;
+						uint32_t jump = 0;
+						bool found = false;
+
+						for (uint32_t g = 0; g < max_groups; ++g)
 						{
-							const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
-							const uint32_t existing = idxs[slot];
-							const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
-							int32_t existing_key;
-							std::memcpy(&existing_key, erow + key_off, sizeof(existing_key));
-							if (existing_key == key && (val_width == 0 || (erow[val_off] & 1u) == 0))
+							uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+							while (m != 0)
 							{
+								const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+								const uint32_t existing = idxs[slot];
+								const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
+								KeyT existing_key;
+								std::memcpy(&existing_key, erow + key_off, sizeof(existing_key));
+								if (existing_key == key && (val_width == 0 || (erow[val_off] & 1u) == 0))
+								{
+									results[i].row_idx = row_idx;
+									results[i].canonical_row_idx = existing;
+									results[i].inserted = false;
+									found = true;
+									break;
+								}
+								m &= m - 1u;
+							}
+							if (found)
+								break;
+							const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+							if (em != 0)
+							{
+								if (unlikely(row_count >= row_cap))
+								{
+									pg_atomic_write_u32(&tdc->row_count, row_count);
+									SpinLockRelease(&tdc->mutex);
+									SpinLockRelease(&aht->mutex);
+									elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
+								}
+								const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+								const uint32_t cand = row_count++;
+								uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
+								std::memcpy(dst + key_off, &key, sizeof(key));
+								if (val_width > 0)
+									std::memset(dst + val_off, 0, val_width);
+								if (unlikely(needs_agg_init))
+									InitAggregateRowStates(layout, dst);
+								AggregateHashTableSetSlot(aht, slot, tag, cand);
 								results[i].row_idx = row_idx;
-								results[i].canonical_row_idx = existing;
-								results[i].inserted = false;
+								results[i].canonical_row_idx = cand;
+								results[i].inserted = true;
 								found = true;
 								break;
 							}
-							m &= m - 1u;
+							jump += AHT_GROUP_WIDTH;
+							pos = (pos + jump) & mask;
 						}
-						if (found)
-							break;
-						const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
-						if (em != 0)
+						if (unlikely(!found))
 						{
-							if (unlikely(row_count >= row_cap))
-							{
-								pg_atomic_write_u32(&tdc->row_count, row_count);
-								SpinLockRelease(&tdc->mutex);
-								SpinLockRelease(&aht->mutex);
-								elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
-							}
-							const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
-							const uint32_t cand = row_count++;
-							uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
-							std::memcpy(dst + key_off, &key, sizeof(key));
-							if (val_width > 0)
-								std::memset(dst + val_off, 0, val_width);
-							AggregateHashTableSetSlot(aht, slot, tag, cand);
-							results[i].row_idx = row_idx;
-							results[i].canonical_row_idx = cand;
-							results[i].inserted = true;
-							found = true;
-							break;
+							pg_atomic_write_u32(&tdc->row_count, row_count);
+							SpinLockRelease(&tdc->mutex);
+							SpinLockRelease(&aht->mutex);
+							ereport(ERROR,
+							        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
+							                capacity)));
 						}
-						jump += AHT_GROUP_WIDTH;
-						pos = (pos + jump) & mask;
 					}
-					if (unlikely(!found))
-					{
-						pg_atomic_write_u32(&tdc->row_count, row_count);
-						SpinLockRelease(&tdc->mutex);
-						SpinLockRelease(&aht->mutex);
-						ereport(ERROR,
-						        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
-						                capacity)));
-					}
-				}
+				};
+
+				if (col.kind == TdcColumnKind::INT32)
+					run_single_int_loop(chunk.try_int32_col(col.src_col_idx));
+				else
+					run_single_int_loop(chunk.try_int64_col(col.src_col_idx));
+
 				pg_atomic_write_u32(&tdc->row_count, row_count);
 				SpinLockRelease(&tdc->mutex);
 				SpinLockRelease(&aht->mutex);
 				return;
 			}
+		}
+	}
+
+	/* Step 3B: Multi-column & STRING_REF/INT128/FLOAT PIC JIT Swiss16 probe/insert fast path */
+	if (segment_dsa == nullptr && !DsaPointerIsValid(aht->row_refs_dp) && pg_yaap_jit_is_enabled())
+	{
+		if (LocalTdcGroupJitSlot *jit_slot = ResolveTdcGroupJitSlot(layout, 0);
+			jit_slot != nullptr && jit_slot->match_fn != nullptr)
+		{
+			YaapColumnSliceABI in_slices[kMaxTdcGroupJitCols];
+			for (uint16_t c = 0; c < jit_slot->num_in_cols; ++c)
+				in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, jit_slot->in_slots[c]);
+
+			const YaapCompiledTdcMatchFn match_fn = jit_slot->match_fn;
+			const YaapCompiledTdcScatterInitFn scatter_fn = jit_slot->scatter_init_fn;
+
+			constexpr uint16_t kPrefetchDist = 8;
+			const uint16_t pre = count < kPrefetchDist ? count : kPrefetchDist;
+			for (uint16_t p = 0; p < pre; ++p)
+				AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
+
+			SpinLockAcquire(&aht->mutex);
+			SpinLockAcquire(&tdc->mutex);
+			uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+			const uint32_t row_cap = tdc->row_capacity;
+			const uint32_t row_width = tdc->row_width;
+			uint8_t *const rows_base = tdc->rows;
+
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				if (i + kPrefetchDist < count)
+					AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
+				const uint16_t input_row_idx = inputs[i].row_idx;
+				const uint64_t hash = inputs[i].hash;
+				const uint16_t tag = AggregateHashTableSalt(hash);
+				uint32_t pos = static_cast<uint32_t>(hash) & mask;
+				uint32_t jump = 0;
+				bool resolved = false;
+
+				for (uint32_t g = 0; g < max_groups; ++g)
+				{
+					uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+					while (m != 0)
+					{
+						const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+						const uint32_t existing = idxs[slot];
+						const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
+						const int32_t mr = match_fn(in_slices, input_row_idx, erow);
+						if (mr > 0 || (mr < 0 && MatchGroup(layout, tdc, erow, chunk, input_row_idx)))
+						{
+							results[i].row_idx = input_row_idx;
+							results[i].canonical_row_idx = existing;
+							results[i].inserted = false;
+							resolved = true;
+							break;
+						}
+						m &= m - 1u;
+					}
+					if (resolved)
+						break;
+					const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+					if (em != 0)
+					{
+						if (unlikely(row_count >= row_cap))
+						{
+							pg_atomic_write_u32(&tdc->row_count, row_count);
+							SpinLockRelease(&tdc->mutex);
+							SpinLockRelease(&aht->mutex);
+							elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
+						}
+						const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+						const uint32_t cand = row_count++;
+						uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
+						if (scatter_fn == nullptr || scatter_fn(in_slices, input_row_idx, dst) <= 0)
+						{
+							/* Release tdc->mutex around host ScatterGroupOnly so >12B
+							 * TupleDataCollectionStoreStringBytes can allocate safely. */
+							pg_atomic_write_u32(&tdc->row_count, row_count);
+							SpinLockRelease(&tdc->mutex);
+							ScatterGroupOnly(layout, tdc, dst, chunk, input_row_idx);
+							SpinLockAcquire(&tdc->mutex);
+							row_count = pg_atomic_read_u32(&tdc->row_count);
+						}
+						AggregateHashTableSetSlot(aht, slot, tag, cand);
+						results[i].row_idx = input_row_idx;
+						results[i].canonical_row_idx = cand;
+						results[i].inserted = true;
+						resolved = true;
+						break;
+					}
+					jump += AHT_GROUP_WIDTH;
+					pos = (pos + jump) & mask;
+				}
+				if (unlikely(!resolved))
+				{
+					pg_atomic_write_u32(&tdc->row_count, row_count);
+					SpinLockRelease(&tdc->mutex);
+					SpinLockRelease(&aht->mutex);
+					ereport(ERROR,
+					        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
+					                capacity)));
+				}
+			}
+			pg_atomic_write_u32(&tdc->row_count, row_count);
+			SpinLockRelease(&tdc->mutex);
+			SpinLockRelease(&aht->mutex);
+			return;
 		}
 	}
 

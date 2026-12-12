@@ -339,15 +339,11 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_results;
 
 	const uint16_t logical_n = in.logical_count();
-	HashGroupBatchPhysical(local.layout, in, hashes.data());
-	for (uint16_t s = 0; s < logical_n; ++s)
-	{
-		const uint16_t row_idx = in.physical_row(s);
-		if (PipelineCancelRequestedEvery(ctx, s))
-			return SinkResultType::FINISHED;
-		partitions[row_idx] = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
-			local.partition_mask;
-	}
+	if (PipelineCancelRequested(ctx))
+		return SinkResultType::FINISHED;
+	HashGroupAndPartitionBatchPhysical(local.layout, in, hashes.data(),
+		partitions.data(), nullptr,
+		static_cast<uint8_t>(local.partition_shift), local.partition_mask);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 	{
@@ -2216,17 +2212,24 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 	}
 	else
 	{
-		HashGroupBatchPhysical(local.layout, in, hashes.data());
-		for (uint16_t s = 0; s < logical_n; ++s)
+		if (PipelineCancelRequested(ctx))
+			return SinkResultType::FINISHED;
+		HashGroupAndPartitionBatchPhysical(
+			local.layout, in, hashes.data(),
+			partitions.data(),
+			use_radix_scatter ? part_counts.data() : nullptr,
+			static_cast<uint8_t>(local.partition_shift),
+			local.partition_mask);
+		if (!use_radix_scatter)
 		{
-			const uint16_t row_idx = in.physical_row(s);
-			if (PipelineCancelRequestedEvery(ctx, s))
-				return SinkResultType::FINISHED;
-			const uint32_t p = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
-				local.partition_mask;
-			partitions[row_idx] = p;
-			if (use_radix_scatter)
-				++part_counts[p];
+			/* partitions[row_idx] was populated only when io_part_counts != nullptr in JIT,
+			 * so ensure non-radix (>64 partitions) path always fills partitions[]. */
+			for (uint16_t s = 0; s < logical_n; ++s)
+			{
+				const uint16_t row_idx = in.physical_row(s);
+				partitions[row_idx] = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
+					local.partition_mask;
+			}
 		}
 	}
 

@@ -143,10 +143,46 @@ struct FusedPreAggCacheEntry {
 	uint64_t last_use_tick = 0;
 };
 
+struct TdcGroupCacheKey {
+	uint64_t key_hash = 0;
+	uint8_t  opt_tier = 0;
+	uint8_t  row_has_validity = 0;
+	uint8_t  can_scatter_init = 0;
+	uint32_t row_width = 0;
+	uint32_t row_validity_offset = 0;
+	uint16_t num_in_cols = 0;
+	std::vector<YaapTdcGroupColABI> cols;
+	std::vector<YaapTdcAggInitABI> agg_inits;
+};
+
+struct TdcGroupCacheEntry {
+	TdcGroupCacheKey key;
+	void *context = nullptr;
+	YaapCompiledTdcHashBatchFn hash_batch_fn = nullptr;
+	YaapCompiledTdcMatchFn match_fn = nullptr;
+	YaapCompiledTdcScatterInitFn scatter_init_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+struct JoinGatherCacheKey {
+	uint64_t key_hash = 0;
+	uint8_t  opt_tier = 0;
+	std::vector<YaapJoinRightGatherColABI> cols;
+};
+
+struct JoinGatherCacheEntry {
+	JoinGatherCacheKey key;
+	void *context = nullptr;
+	YaapCompiledJoinRightGatherFn gather_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
 static std::vector<MicroCacheEntry>       g_micro_cache;
 static std::vector<AggCacheEntry>         g_agg_cache;
 static std::vector<JoinCacheEntry>        g_join_cache;
 static std::vector<FusedPreAggCacheEntry> g_fused_preagg_cache;
+static std::vector<TdcGroupCacheEntry>    g_tdc_group_cache;
+static std::vector<JoinGatherCacheEntry>  g_join_gather_cache;
 static uint64_t g_kernel_cache_tick = 0;
 static uint64_t g_kernel_cache_epoch = 1;
 
@@ -529,6 +565,166 @@ pg_yaap_get_or_compile_fused_preagg_kernel(
 	return true;
 }
 
+bool
+pg_yaap_get_or_compile_tdc_group_kernel(
+	const YaapTdcGroupJitRequest *req,
+	bool cache_only,
+	YaapCompiledTdcHashBatchFn *out_hash_batch_fn,
+	YaapCompiledTdcMatchFn *out_match_fn,
+	YaapCompiledTdcScatterInitFn *out_scatter_init_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_hash_batch_fn != nullptr) *out_hash_batch_fn = nullptr;
+	if (out_match_fn != nullptr) *out_match_fn = nullptr;
+	if (out_scatter_init_fn != nullptr) *out_scatter_init_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr || req->cols == nullptr || req->num_cols == 0)
+		return false;
+
+	const uint64_t kh = yaap_jit_hash_tdc_group_request(req);
+	const size_t n_ai = (req->agg_inits != nullptr) ? req->num_agg_inits : 0u;
+	for (auto &e : g_tdc_group_cache)
+	{
+		if (e.key.key_hash == kh &&
+			e.key.opt_tier == req->opt_tier &&
+			e.key.row_has_validity == req->row_has_validity &&
+			e.key.can_scatter_init == req->can_scatter_init &&
+			e.key.row_width == req->row_width &&
+			e.key.row_validity_offset == req->row_validity_offset &&
+			e.key.num_in_cols == req->num_in_cols &&
+			e.key.cols.size() == req->num_cols &&
+			e.key.agg_inits.size() == n_ai &&
+			std::memcmp(e.key.cols.data(), req->cols,
+						req->num_cols * sizeof(YaapTdcGroupColABI)) == 0 &&
+			(n_ai == 0 ||
+			 std::memcmp(e.key.agg_inits.data(), req->agg_inits,
+						 n_ai * sizeof(YaapTdcAggInitABI)) == 0))
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_hash_batch_fn != nullptr) *out_hash_batch_fn = e.hash_batch_fn;
+			if (out_match_fn != nullptr) *out_match_fn = e.match_fn;
+			if (out_scatter_init_fn != nullptr) *out_scatter_init_fn = e.scatter_init_fn;
+			return true;
+		}
+	}
+	if (cache_only &&
+	    (!pg_yaap_is_jit_provider_loaded() ||
+	     !pg_yaap_jit_shm_cache_has_ready(kh, YAAP_JIT_OBJ_TDC_GROUP)))
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_tdc_group_kernel == nullptr)
+		return false;
+
+	YaapTdcGroupCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_tdc_group_kernel(req, &res, err_buf, sizeof(err_buf)) ||
+		res.hash_batch_fn == nullptr || res.match_fn == nullptr)
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	TdcGroupCacheKey key;
+	key.key_hash = kh;
+	key.opt_tier = req->opt_tier;
+	key.row_has_validity = req->row_has_validity;
+	key.can_scatter_init = req->can_scatter_init;
+	key.row_width = req->row_width;
+	key.row_validity_offset = req->row_validity_offset;
+	key.num_in_cols = req->num_in_cols;
+	key.cols.assign(req->cols, req->cols + req->num_cols);
+	if (n_ai > 0)
+		key.agg_inits.assign(req->agg_inits, req->agg_inits + n_ai);
+
+	EvictLruIfFull(g_tdc_group_cache, vt);
+	g_tdc_group_cache.push_back(TdcGroupCacheEntry{
+		std::move(key),
+		res.context,
+		res.hash_batch_fn,
+		res.match_fn,
+		res.scatter_init_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_hash_batch_fn != nullptr) *out_hash_batch_fn = res.hash_batch_fn;
+	if (out_match_fn != nullptr) *out_match_fn = res.match_fn;
+	if (out_scatter_init_fn != nullptr) *out_scatter_init_fn = res.scatter_init_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: tdc group JIT compiled pid=%d cols=%u agg_inits=%u compile_ms=%.3f",
+			 MyProcPid, req->num_cols, req->num_agg_inits,
+			 static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
+bool
+pg_yaap_get_or_compile_join_right_gather_kernel(
+	const YaapJoinRightGatherJitRequest *req,
+	bool cache_only,
+	YaapCompiledJoinRightGatherFn *out_gather_fn,
+	uint64_t *out_compile_ns)
+{
+	if (out_gather_fn != nullptr) *out_gather_fn = nullptr;
+	if (out_compile_ns != nullptr) *out_compile_ns = 0;
+	if (req == nullptr || req->cols == nullptr || req->num_cols == 0)
+		return false;
+
+	const uint64_t kh = yaap_jit_hash_join_right_gather_request(req);
+	for (auto &e : g_join_gather_cache)
+	{
+		if (e.key.key_hash == kh &&
+			e.key.opt_tier == req->opt_tier &&
+			e.key.cols.size() == req->num_cols &&
+			std::memcmp(e.key.cols.data(), req->cols,
+						req->num_cols * sizeof(YaapJoinRightGatherColABI)) == 0)
+		{
+			e.last_use_tick = ++g_kernel_cache_tick;
+			if (out_gather_fn != nullptr) *out_gather_fn = e.gather_fn;
+			return true;
+		}
+	}
+	if (cache_only &&
+	    (!pg_yaap_is_jit_provider_loaded() ||
+	     !pg_yaap_jit_shm_cache_has_ready(kh, YAAP_JIT_OBJ_JOIN_GATHER)))
+		return false;
+
+	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
+	if (vt == nullptr || vt->compile_join_right_gather_kernel == nullptr)
+		return false;
+
+	YaapJoinRightGatherCompileResult res{};
+	char err_buf[256] = {0};
+	if (!vt->compile_join_right_gather_kernel(req, &res, err_buf, sizeof(err_buf)) ||
+		res.gather_fn == nullptr)
+	{
+		if (res.context != nullptr && vt->release_context != nullptr)
+			vt->release_context(res.context);
+		return false;
+	}
+
+	JoinGatherCacheKey key;
+	key.key_hash = kh;
+	key.opt_tier = req->opt_tier;
+	key.cols.assign(req->cols, req->cols + req->num_cols);
+
+	EvictLruIfFull(g_join_gather_cache, vt);
+	g_join_gather_cache.push_back(JoinGatherCacheEntry{
+		std::move(key),
+		res.context,
+		res.gather_fn,
+		++g_kernel_cache_tick
+	});
+	if (out_gather_fn != nullptr) *out_gather_fn = res.gather_fn;
+	if (out_compile_ns != nullptr) *out_compile_ns = res.compile_ns;
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: join right gather JIT compiled pid=%d cols=%u compile_ms=%.3f",
+			 MyProcPid, req->num_cols, static_cast<double>(res.compile_ns) / 1e6);
+	return true;
+}
+
 void
 pg_yaap_clear_compiled_kernel_caches() noexcept
 {
@@ -547,6 +743,8 @@ pg_yaap_clear_compiled_kernel_caches() noexcept
 	release_all(g_agg_cache);
 	release_all(g_join_cache);
 	release_all(g_fused_preagg_cache);
+	release_all(g_tdc_group_cache);
+	release_all(g_join_gather_cache);
 	++g_kernel_cache_epoch;
 }
 
