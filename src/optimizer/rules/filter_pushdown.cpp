@@ -1006,10 +1006,11 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
-            /* Preserve NULL-bearing conditions on null-aware MARK joins (e.g.
-             * CAST(NULL AS INT) NOT IN (SELECT id FROM t)) so the join retains
-             * its key equality and distinguishes empty vs non-empty build sides. */
-            if (j->join_type != JOIN_MARK && !j->null_aware_mark) {
+            /* Only fold constant-NULL conditions on plain INNER joins.
+             * Non-inner joins (ANTI/SEMI/MARK/OUTER, e.g. CAST(NULL AS INT) NOT IN
+             * (SELECT id FROM t) lowered to JOIN_ANTI with IS NOT FALSE(NULL = id))
+             * must preserve their RHS table references and null-aware semantics. */
+            if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
                 for (auto& e : j->conditions) {
                     FoldConstantNullExpr(e);
                 }

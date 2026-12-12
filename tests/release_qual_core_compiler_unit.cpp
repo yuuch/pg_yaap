@@ -775,27 +775,31 @@ TestOptimizerRewriteInvariants()
 		assert(!static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[2].get())->IsNull());
 	}
 
-	/* 6. Null-aware JOIN_MARK must preserve NULL = rhs condition (for NULL NOT IN (SELECT ...)). */
+	/* 6. Non-inner joins (JOIN_MARK and JOIN_ANTI for NULL NOT IN (SELECT ...))
+	 *    must preserve their NULL-bearing join conditions (e.g. IS NOT FALSE(NULL = id)). */
 	{
 		auto left = make_get(1, "outer_t", 1);
 		auto right = make_get(2, "inner_t", 1);
-		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-		join->null_aware_mark = true;
-		join->conditions.push_back(yaap::MakeBoundComparison(
+		auto eq_null = yaap::MakeBoundComparison(
 			"=",
 			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())),
 			std::make_unique<yaap::BoundColumnRefExpression>(
 				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
-				"inner_t", "inner_t_c0", LogicalType::Integer())));
+				"inner_t", "inner_t_c0", LogicalType::Integer()));
+		auto is_not_false = make_fn("is_not_false", LogicalType::Boolean());
+		is_not_false->children.push_back(std::move(eq_null));
+
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_ANTI);
+		join->conditions.push_back(std::move(is_not_false));
 		join->children.push_back(std::move(left));
 		join->children.push_back(std::move(right));
 
 		yaap::FilterPushdown fp;
 		auto out = fp.Optimize(std::move(join));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
-		const auto *mj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
-		assert(mj->conditions.size() == 1);
-		assert(mj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+		const auto *aj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
+		assert(aj->conditions.size() == 1);
+		assert(aj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
 	}
 
 	/* 7. Filter conjunct cost ordering: cheaper predicate runs before heavy arithmetic chain. */
