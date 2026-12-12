@@ -218,3 +218,11 @@ jobs:
           name: pg-yaap-sanitizer-report
           path: build/rq_sanitizers
           retention-days: 14
+
+  # 4. External Corpus Differential Testing (RisingWave + DataFusion + DuckDB + SQLite)
+  slt-differential:
+    if: inputs.profile != 'smoke'
+    uses: ./.github/workflows/slt-differential.yml
+    with:
+      profile: ${{ inputs.profile == 'pr' && 'core' || 'full' }}
+

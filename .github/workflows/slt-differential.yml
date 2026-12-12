@@ -1,0 +1,162 @@
+name: SLT Differential Testing
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: 'Corpus profile: core (7 shards: RW+DF+DuckDB+SQLite Core) or full (14 shards: adds SQLite index/random)'
+        required: false
+        default: 'full'
+        type: string
+      runner_tag:
+        description: 'Release tag in yuuch/sqllogictest-rs to fetch prebuilt sqllogictest binary from'
+        required: false
+        default: 'v0.29.1-diff.1'
+        type: string
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Corpus profile'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - core
+          - full
+      runner_tag:
+        description: 'Release tag in yuuch/sqllogictest-rs to fetch prebuilt sqllogictest binary from'
+        required: false
+        default: 'v0.29.1-diff.1'
+        type: string
+
+concurrency:
+  group: slt-diff-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  slt-prepare:
+    name: Prepare pg_yaap & SLT Runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      shards: ${{ steps.set-matrix.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine shard matrix
+        id: set-matrix
+        run: |
+          PROFILE="${{ inputs.profile || 'full' }}"
+          if [ "$PROFILE" = "core" ]; then
+            echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core","sqlite_index_0","sqlite_index_1","sqlite_random_0","sqlite_random_1","sqlite_random_2","sqlite_random_3","sqlite_random_4"]' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install PostgreSQL 18 & build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
+            clang llvm-dev libclang-dev pkg-config
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+
+      - name: Build pg_yaap (Release + Debug Symbols + JIT)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          meson setup build-slt \
+            -Dbuildtype=release \
+            -Ddebug=true \
+            -Djit=enabled \
+            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+          ninja -C build-slt
+          mkdir -p slt-bundle
+          cp build-slt/pg_yaap.so slt-bundle/pg_yaap.so
+
+      - name: Fetch prebuilt sqllogictest runner (with source-build fallback)
+        env:
+          RUNNER_TAG: ${{ inputs.runner_tag || 'v0.29.1-diff.1' }}
+        run: |
+          URL="https://github.com/yuuch/sqllogictest-rs/releases/download/${RUNNER_TAG}/sqllogictest-linux-x86_64.tar.gz"
+          echo "Attempting download from ${URL}..."
+          if curl -fsSL "$URL" -o /tmp/sqllogictest.tar.gz; then
+            tar -xzf /tmp/sqllogictest.tar.gz -C slt-bundle
+            chmod +x slt-bundle/sqllogictest
+            echo "Downloaded prebuilt sqllogictest binary (${RUNNER_TAG})."
+          else
+            echo "Prebuilt binary not found for ${RUNNER_TAG}; falling back to building from yuuch/sqllogictest-rs..."
+            git clone --depth 1 https://github.com/yuuch/sqllogictest-rs.git /tmp/sqllogictest-rs
+            cargo build --manifest-path /tmp/sqllogictest-rs/Cargo.toml --release --bin sqllogictest
+            cp /tmp/sqllogictest-rs/target/release/sqllogictest slt-bundle/sqllogictest
+            chmod +x slt-bundle/sqllogictest
+          fi
+          ./slt-bundle/sqllogictest --version
+
+      - name: Upload SLT bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slt-diff-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: slt-bundle
+          retention-days: 1
+
+  slt-diff-shard:
+    name: SLT Diff (${{ matrix.shard }})
+    needs: slt-prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.slt-prepare.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SLT bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: slt-diff-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: slt-bundle
+
+      - name: Install PostgreSQL 18 runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Execute SLT Differential Shard
+        run: |
+          chmod +x slt-bundle/sqllogictest scripts/run_slt_diff_shard.sh
+          ./scripts/run_slt_diff_shard.sh \
+            --shard "${{ matrix.shard }}" \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --yaap-lib "$PWD/slt-bundle/pg_yaap.so" \
+            --runner-bin "$PWD/slt-bundle/sqllogictest" \
+            --work-dir /tmp/slt_diff_work \
+            --jobs 4 \
+            --timeout-ms 10000
+
+      - name: Upload Failure Reproducers & PG Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slt-diff-failures-${{ matrix.shard }}
+          path: /tmp/slt_diff_work/out_${{ matrix.shard }}
+          retention-days: 3
