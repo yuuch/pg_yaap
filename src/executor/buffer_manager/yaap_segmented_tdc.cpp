@@ -476,6 +476,33 @@ YaapSegmentedTdcSealPublish(dsa_area *dsa, YaapSegmentedTdc *tdc)
 	SealActive(dsa, tdc);
 }
 
+bool
+YaapSegmentedTdcSealPublishAndAcquireRead(dsa_area *dsa,
+										  YaapSegmentedTdc *tdc,
+										  YaapSharedSegmentReadLease *lease)
+{
+	if (dsa == nullptr || tdc == nullptr || lease == nullptr || !tdc->active.IsValid())
+		return false;
+	auto *segment = Resolve(dsa, tdc->arena_dp, tdc->active);
+	if (segment == nullptr)
+		return false;
+	if (pg_atomic_read_u32(&segment->state) !=
+		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
+		return YaapSharedSegmentAcquireRead(dsa, tdc->arena_dp, tdc->active, lease);
+	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
+	if (store == nullptr)
+		return false;
+	const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+	const uint64_t used = offsetof(TupleDataCollection, rows) +
+		static_cast<uint64_t>(heap_used > 0 ? store->row_capacity :
+			pg_atomic_read_u32(&store->row_count)) * store->row_width + heap_used;
+	if (used > segment->capacity)
+		ereport(ERROR, (errmsg("pg_yaap: segmented TDC used bytes exceed segment capacity")));
+	segment->used = static_cast<uint32_t>(used);
+	YaapSharedSegmentSeal(segment);
+	return YaapSharedSegmentPublishAndAcquireRead(dsa, segment, lease);
+}
+
 void
 YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 							YaapSegmentedTdc *tdc)

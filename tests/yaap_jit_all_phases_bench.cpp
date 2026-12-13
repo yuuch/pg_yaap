@@ -3029,6 +3029,190 @@ TestStep5WriteOnceBypassAndUnifiedJoinSuite(const YaapJitProviderVTable &vt)
 	}
 }
 
+/* ============================================================================
+ * Code-Review Hardening Regression Suite:
+ *   1. P0 Regression: LoweredExprJitPlan::may_produce_null detection for
+ *      CASE WHEN without ELSE (YAAP_MICRO_CONST_NULL) on flat all-valid inputs,
+ *      verifying implicit ELSE NULL rows clear output validity bits instead of
+ *      silently emitting 0 via dense_nonnull_fn.
+ *   2. P2 Regression: yaap_jit_hash_deform_request deterministically ignores
+ *      dirty compiler alignment padding bytes in YaapJitLayoutInfo,
+ *      YaapJitAttMeta, and YaapJitTargetMeta.
+ * ============================================================================ */
+static void
+TestReviewHardeningRegressionSuite(const YaapJitProviderVTable &vt)
+{
+	char err[256] = {0};
+
+	/* ---- 1. P0 Regression: CASE WHEN (no ELSE) on flat non-null inputs ---- */
+	{
+		ExprProgram prog;
+		/* Build: out_slot 2 = CASE WHEN col0 (INT64) > 25 THEN col1 (INT64) END */
+		const LogicalType i64_ty = LogicalType::Bigint();
+		const LogicalType bool_ty = LogicalType::Boolean();
+		const uint16_t s_c25  = kExprScratchSlotBase + 0;
+		const uint16_t s_cond = kExprScratchSlotBase + 1;
+
+		BoundFunction bf;
+		bf.provider = FunctionProviderKind::NATIVE;
+		bf.native_kernel_id = NativeKernelId::kCmpI64;
+		bf.kernel_hash = static_cast<uint64_t>(NativeKernelId::kCmpI64) + 1u;
+		bf.signature.return_type = bool_ty;
+		const uint16_t cmp_fb_idx = prog.AddFuncBinding(bf);
+
+		SerializedExprStep st{};
+		st.kind = StepKind::MASK_CASE_BEGIN;
+		st.out = MakeStepOperand(2, i64_ty);
+		prog.AppendStep(st);
+
+		st = {};
+		st.kind = StepKind::CONST_INT64;
+		st.imm_u64 = 25ULL;
+		st.out = MakeStepOperand(s_c25, i64_ty);
+		prog.AppendStep(st);
+
+		st = {};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = cmp_fb_idx;
+		st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, i64_ty);
+		st.inline_args[1] = MakeStepOperand(s_c25, i64_ty);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GT);
+		st.out = MakeStepOperand(s_cond, bool_ty);
+		prog.AppendStep(st);
+
+		st = {};
+		st.kind = StepKind::MASK_CASE_THEN;
+		st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(s_cond, bool_ty);
+		st.out = MakeStepOperand(2, i64_ty);
+		prog.AppendStep(st);
+
+		st = {};
+		st.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
+		st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(1, i64_ty);
+		st.out = MakeStepOperand(2, i64_ty);
+		prog.AppendStep(st);
+
+		st = {};
+		st.kind = StepKind::MASK_CASE_END;
+		st.out = MakeStepOperand(2, i64_ty);
+		prog.AppendStep(st);
+
+		prog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(prog.steps.size()), 2, 0, 0});
+
+		LoweredExprJitPlan plan = LowerExprProgramForJit(prog, /*is_select=*/false);
+		Check(plan.eligible && plan.may_produce_null,
+			  "P0 Regression: LoweredExprJitPlan marks CASE WHEN without ELSE as may_produce_null");
+
+		const YaapPicMicroProgramRequest req = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult res{};
+		Check(vt.compile_pic_micro_kernel(&req, &res, err, sizeof(err)) &&
+			  res.general_fn != nullptr,
+			  "P0 Regression: CASE WHEN without ELSE micro-kernel compile");
+
+		DataChunk<kDefaultChunkCapacity> chunk;
+		chunk.count = 4;
+		int64_t *col0 = chunk.int64_col(0);
+		int64_t *col1 = chunk.int64_col(1);
+		col0[0] = 10; col0[1] = 30; col0[2] = 25; col0[3] = 99;
+		col1[0] = 1000; col1[1] = 2000; col1[2] = 3000; col1[3] = 4000;
+
+		/* Even though all inputs are FLAT | ALL_VALID, plan.may_produce_null forces
+		 * general_fn + BindWriteFlatColumnSlice(..., with_writable_validity=true)
+		 * so rows 0 and 2 become NULL (with EvalValidityMask::all_valid == false), NOT 0! */
+		const bool all_dense_nonnull = !chunk.has_selection && !plan.may_produce_null;
+		Check(!all_dense_nonnull, "P0 Regression: all_dense_nonnull disabled when plan.may_produce_null");
+
+		YaapColumnSliceABI in_slices[2] = {
+			BindReadColumnSlice(chunk, 0),
+			BindReadColumnSlice(chunk, 1)
+		};
+		YaapColumnSliceABI out_slice = BindWriteFlatColumnSlice(
+			chunk, 2, PhysicalType::INT64, /*with_writable_validity=*/!all_dense_nonnull);
+		YaapJitErrorSlotABI err_slot{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &err_slot;
+		uint16_t out_cnt = 0;
+		const int32_t exec_st = res.general_fn(&jctx, in_slices, &out_slice, nullptr, nullptr, 4, &out_cnt);
+		EvalValidityMask *out_vm = const_cast<EvalValidityMask *>(chunk.try_col(2)->try_validity());
+		Check(out_vm != nullptr, "P0 Regression: output column has writable validity mask");
+		out_vm->recompute_all_valid(chunk.count);
+
+		const int64_t *out2 = chunk.try_int64_col(2);
+		Check(exec_st == YAAP_JIT_STATUS_OK && out_cnt == 4 && out2 != nullptr,
+			  "P0 Regression: general_fn succeeded on 4 rows");
+		Check(!out_vm->is_all_valid() &&
+			  chunk.is_null(2, 0) && !chunk.is_null(2, 1) &&
+			  chunk.is_null(2, 2) && !chunk.is_null(2, 3) &&
+			  out2[1] == 2000 && out2[3] == 4000,
+			  "P0 Regression: implicit ELSE NULL rows marked NULL instead of 0");
+
+		vt.release_context(res.context);
+	}
+
+	/* ---- 2. P2 Regression: Padding-immune deform request hashing ---- */
+	{
+		alignas(8) uint8_t raw_la[sizeof(YaapJitLayoutInfo)], raw_lb[sizeof(YaapJitLayoutInfo)];
+		alignas(8) uint8_t raw_aa[sizeof(YaapJitAttMeta) * 2], raw_ab[sizeof(YaapJitAttMeta) * 2];
+		alignas(8) uint8_t raw_ta[sizeof(YaapJitTargetMeta)], raw_tb[sizeof(YaapJitTargetMeta)];
+		std::memset(raw_la, 0x00, sizeof(raw_la)); std::memset(raw_lb, 0xFF, sizeof(raw_lb));
+		std::memset(raw_aa, 0xA5, sizeof(raw_aa)); std::memset(raw_ab, 0x5A, sizeof(raw_ab));
+		std::memset(raw_ta, 0x11, sizeof(raw_ta)); std::memset(raw_tb, 0xEE, sizeof(raw_tb));
+
+		auto init_layout = [](YaapJitLayoutInfo *l) {
+			l->pointer_size = 8;
+			l->heap_hdr_ctid_offset = 12;
+			l->heap_hdr_infomask2_offset = 18;
+			l->heap_hdr_infomask_offset = 20;
+			l->heap_hdr_hoff_offset = 22;
+			l->heap_hdr_bits_offset = 23;
+			l->heap_hasnull_mask = 1;
+			l->heap_natts_mask = 0x07FF;
+			l->validity_all_valid_offset = 256;
+			l->fast_numeric_scale = 2;
+			l->big_endian = false;
+		};
+		auto init_atts = [](YaapJitAttMeta *a) {
+			a[0].attlen = 4;  a[0].attalignby = 4; a[0].nullable = 0; a[0].attisdropped = 0;
+			a[1].attlen = -1; a[1].attalignby = 4; a[1].nullable = 1; a[1].attisdropped = 0;
+		};
+		auto init_target = [](YaapJitTargetMeta *t) {
+			t->att_index = 1;
+			t->dst_col = 0;
+			t->decode_kind = YAAP_JIT_DECODE_NUMERIC;
+			/* intentionally leave t->_pad dirty! */
+			t->fixed_byte_len = 0;
+			t->numeric_prec = 15;
+			t->numeric_scale = 2;
+		};
+
+		auto *la = reinterpret_cast<YaapJitLayoutInfo *>(raw_la);
+		auto *lb = reinterpret_cast<YaapJitLayoutInfo *>(raw_lb);
+		auto *aa = reinterpret_cast<YaapJitAttMeta *>(raw_aa);
+		auto *ab = reinterpret_cast<YaapJitAttMeta *>(raw_ab);
+		auto *ta = reinterpret_cast<YaapJitTargetMeta *>(raw_ta);
+		auto *tb = reinterpret_cast<YaapJitTargetMeta *>(raw_tb);
+		init_layout(la); init_layout(lb);
+		init_atts(aa);   init_atts(ab);
+		init_target(ta); init_target(tb);
+
+		YaapJitCompileRequest req_a{}, req_b{};
+		req_a.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
+		req_a.layout = la; req_a.atts = aa; req_a.natts = 2;
+		req_a.targets = ta; req_a.ntargets = 1; req_a.last_att_index = 1;
+		req_a.want_batch = true; req_a.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+
+		req_b = req_a;
+		req_b.layout = lb; req_b.atts = ab; req_b.targets = tb;
+
+		Check(yaap_jit_hash_deform_request(&req_a) == yaap_jit_hash_deform_request(&req_b),
+			  "P2 Regression: yaap_jit_hash_deform_request immune to dirty struct padding bytes");
+	}
+}
+
 }  // namespace
 
 int
@@ -3066,6 +3250,7 @@ main(int argc, char **argv)
 	TestStep3DeformTdcAndJoinGatherSuite(vt, bench_mode);
 	TestStep4PrefixSortAndUniversalJoinSuite(vt, bench_mode);
 	TestStep5WriteOnceBypassAndUnifiedJoinSuite(vt);
+	TestReviewHardeningRegressionSuite(vt);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

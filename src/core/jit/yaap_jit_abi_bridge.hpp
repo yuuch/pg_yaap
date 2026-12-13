@@ -83,6 +83,31 @@ static_assert(static_cast<int32_t>(CoreErrorCode::INVALID_TEXT_REPRESENTATION) =
 static_assert(static_cast<int32_t>(CoreErrorCode::INVALID_ESCAPE_SEQUENCE) ==
 			  YAAP_JIT_STATUS_INVALID_ESCAPE_SEQUENCE);
 
+/* Guarantee zero implicit compiler padding across all ABI descriptor structs
+ * hashed or memcmp'd by sizeof() for cross-process PIC .o cache keys. */
+static_assert(std::has_unique_object_representations_v<YaapMicroInstABI>,
+			  "YaapMicroInstABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapAggJitDescABI>,
+			  "YaapAggJitDescABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapJoinKeyColABI>,
+			  "YaapJoinKeyColABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapJoinResidualFilterABI>,
+			  "YaapJoinResidualFilterABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapFusedGroupKeyABI>,
+			  "YaapFusedGroupKeyABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapFusedAggSlotABI>,
+			  "YaapFusedAggSlotABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapTdcGroupColABI>,
+			  "YaapTdcGroupColABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapTdcAggInitABI>,
+			  "YaapTdcAggInitABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapJoinRightGatherColABI>,
+			  "YaapJoinRightGatherColABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapPrefixKeyABI>,
+			  "YaapPrefixKeyABI must not contain implicit padding bytes");
+static_assert(std::has_unique_object_representations_v<YaapSortCmpKeyABI>,
+			  "YaapSortCmpKeyABI must not contain implicit padding bytes");
+
 /* ---- Zero-Copy Binding Helpers ---- */
 
 inline YaapColumnSliceABI
@@ -151,6 +176,12 @@ BindWriteFlatColumnSlice(DataChunk<kDefaultChunkCapacity> &chunk,
 	{
 		EvalValidityMask &vm = col.EnsureWritableValidity(0);
 		vm.set_all_valid();
+		/* Keep all 32 words pre-filled to ~0ULL while marking all_valid
+		 * conservatively false (EvalValidityMask Invariant #3): general_fn
+		 * clears bits directly in vm.words without touching byte offset 256,
+		 * and recompute_all_valid(count) promotes all_valid back to true iff
+		 * zero NULL bits were written. */
+		vm.all_valid = false;
 		out.validity_words = vm.words;
 		out.flags = YAAP_COL_SLICE_FLAG_FLAT;
 	}

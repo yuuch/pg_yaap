@@ -174,19 +174,27 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 			}
 			const TimestampTz now = GetCurrentTimestamp();
 			if (s.state == kSlotCompiling && s.compiler_pid != MyProcPid &&
-				(now - s.compile_start_us) <= kStaleCompileUs && now < wait_deadline)
+				(now - s.compile_start_us) <= kStaleCompileUs)
 			{
-				if (!counted_wait)
+				if (now < wait_deadline)
 				{
-					++g_shm_hdr->single_flight_waits;
-					counted_wait = true;
+					if (!counted_wait)
+					{
+						++g_shm_hdr->single_flight_waits;
+						counted_wait = true;
+					}
+					LWLockRelease(g_shm_lock);
+					CHECK_FOR_INTERRUPTS();
+					pg_usleep(500L);
+					continue;
 				}
+				/* Wait budget expired while original compiler is still healthy:
+				 * fall back to local compilation without hijacking compiler_pid. */
+				++g_shm_hdr->misses;
 				LWLockRelease(g_shm_lock);
-				CHECK_FOR_INTERRUPTS();
-				pg_usleep(500L);
-				continue;
+				return 0;
 			}
-			/* Take over stale slot or re-claim our own */
+			/* Take over genuinely stale slot (> kStaleCompileUs) or re-claim our own */
 			s.state = kSlotCompiling;
 			s.compiler_pid = MyProcPid;
 			s.compile_start_us = now;
@@ -255,6 +263,15 @@ shm_cache_store_cb(void * /*user_ctx*/,
 	const uint32_t aligned_len = align8(ulen);
 
 	LWLockAcquire(g_shm_lock, LW_EXCLUSIVE);
+
+	/* If another worker already published this exact PIC .o while we compiled
+	 * locally after a single-flight wait timeout, avoid duplicate ring writes. */
+	const int existing_idx = find_slot_locked(g_shm_hdr, key_hash, kind_tag);
+	if (existing_idx >= 0 && g_shm_hdr->slots[existing_idx].state == kSlotReady)
+	{
+		LWLockRelease(g_shm_lock);
+		return;
+	}
 
 	/* Wrap write cursor when reaching end of slab, and evict ONLY ready slots
 	 * whose byte range overlaps [off, off + aligned_len) (no full-cache cliff). */

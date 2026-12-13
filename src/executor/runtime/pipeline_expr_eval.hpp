@@ -22,6 +22,7 @@ struct ExprEvalScratchState {
 	yaap::core::ExprScratchBank bank;
 
 	/* Phase 1 + Phase 4: Adaptive PIC Expression JIT state */
+	uint64_t jit_epoch = 0;
 	bool jit_analyzed = false;
 	bool jit_compile_failed = false;
 	uint32_t jit_observed_chunks = 0;
@@ -30,6 +31,7 @@ struct ExprEvalScratchState {
 	YaapCompiledBatchKernelFn jit_general_fn = nullptr;
 
 	/* Phase 1: Fused Filter -> Projection micro-kernel cache */
+	uint64_t jit_fused_epoch = 0;
 	bool jit_fused_analyzed = false;
 	bool jit_fused_failed = false;
 	uint32_t jit_fused_observed_chunks = 0;

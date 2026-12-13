@@ -2207,41 +2207,9 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 		}
 	}
 	const uint64_t freed_bytes = FreePartitionBypassBlocks(ctx, local_part);
-	local.bypass_slab_bytes = (local.bypass_slab_bytes > freed_bytes)
-		? (local.bypass_slab_bytes - freed_bytes)
+	local.bypass_live_bytes = (local.bypass_live_bytes > freed_bytes)
+		? (local.bypass_live_bytes - freed_bytes)
 		: 0;
-}
-
-void
-ReleaseWorkerBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload, uint32_t slot)
-{
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_bypass_slabs_dp) ||
-		slot >= payload->local_state_slot_count)
-		return;
-	auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, payload);
-	if (slabs == nullptr)
-		return;
-	dsa_pointer slab_dp = slabs[slot];
-	slabs[slot] = InvalidDsaPointer;
-	auto *buf_state = ResolveBufferState(ctx);
-	while (DsaPointerIsValid(slab_dp))
-	{
-		auto *hdr = static_cast<HashAggBypassSlabHeader *>(dsa_get_address(ctx.dsa, slab_dp));
-		const dsa_pointer next_dp = hdr != nullptr ? hdr->next_slab_dp : InvalidDsaPointer;
-		dsa_free(ctx.dsa, slab_dp);
-		if (buf_state != nullptr)
-			buffer::YaapBufferReleaseExternalBytes(buf_state, kHashAggBypassSlabBytes);
-		slab_dp = next_dp;
-	}
-}
-
-void
-ReleaseLocalBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload)
-{
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_bypass_slabs_dp))
-		return;
-	for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
-		ReleaseWorkerBypassSlabs(ctx, payload, slot);
 }
 
 }  /* namespace hash_agg_detail */
@@ -2292,12 +2260,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			PG_END_TRY();
 			LWLockRelease(&part.mutex);
 		}
-		ReleaseWorkerBypassSlabs(ctx, global.payload, ExecutionTaskSlot(ctx));
-		local.bypass_slab_dp = InvalidDsaPointer;
-		local.bypass_slab_base = nullptr;
-		local.bypass_slab_offset = 0;
-		local.bypass_slab_capacity = 0;
-		local.bypass_slab_bytes = 0;
+		local.bypass_live_bytes = 0;
 		return SinkCombineResultType::FINISHED;
 	}
 	if (input.partition_id >= global.partition_count)
@@ -2570,7 +2533,6 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					global.payload->publication_dp);
 			global.payload->publication_dp = InvalidDsaPointer;
 		}
-		ReleaseLocalBypassSlabs(ctx, global.payload);
 		ReleaseLocalPartitionArrays(ctx, global.payload);
 	}
 

@@ -117,6 +117,10 @@ const uint8_t *YaapSegmentedTdcResolveRow(dsa_area *dsa,
 
 void YaapSegmentedTdcSealPublish(dsa_area *dsa, YaapSegmentedTdc *tdc);
 
+bool YaapSegmentedTdcSealPublishAndAcquireRead(dsa_area *dsa,
+											   YaapSegmentedTdc *tdc,
+											   YaapSharedSegmentReadLease *lease);
+
 void YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 							 YaapSegmentedTdc *tdc);
 

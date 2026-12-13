@@ -235,16 +235,8 @@ uint64_t ProjectedLocalGrowBytes(const TupleDataLayout *layout,
 void GrowLocalTdc(ExecCtx &ctx, const TupleDataLayout *layout,
     dsa_pointer layout_dp, HashAggPartition &part,
     uint32_t required_heap_bytes, uint32_t incoming_rows = 1u);
-inline constexpr uint32_t kHashAggBypassSlabBytes = 4u * 1024u * 1024u;
+inline constexpr uint64_t kHashAggMinWorkerBypassBudgetBytes = 8u * 1024u * 1024u;
 inline constexpr uint32_t kHashAggBypassBlockBytes = 65520u;
-
-inline dsa_pointer *
-ResolveLocalBypassSlabs(dsa_area *dsa, HashAggSharedPayload *payload)
-{
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_bypass_slabs_dp))
-		return nullptr;
-	return static_cast<dsa_pointer *>(dsa_get_address(dsa, payload->local_bypass_slabs_dp));
-}
 
 void FlushLocalPartitionToGlobal(ExecCtx &ctx,
     HashAggGlobalSinkState &global,
@@ -255,8 +247,6 @@ void FlushBypassPartitionToSpill(ExecCtx &ctx,
     HashAggGlobalSinkState &global,
     HashAggLocalSinkState &local,
     uint32_t part_idx);
-void ReleaseWorkerBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload, uint32_t slot);
-void ReleaseLocalBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload);
 
 }  /* namespace hash_agg_detail */
 }  /* namespace pipeline */

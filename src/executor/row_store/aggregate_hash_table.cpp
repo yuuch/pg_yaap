@@ -1769,9 +1769,7 @@ AggregateHashTableCombineBatchDirectPacked(AggregateHashTable *aht,
 		if (*seg_count >= max_segs || *seg_count >= 65535u)
 			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("pg_yaap: direct packed segmented combine exceeded segment limit")));
-		const buffer::YaapSegmentHandle prev_handle = segmented_tdc->active;
-		buffer::YaapSegmentedTdcSealPublish(dsa, segmented_tdc);
-		if (!buffer::YaapSharedSegmentAcquireRead(dsa, arena_dp, prev_handle, &seg_leases[active_seg_ord]))
+		if (!buffer::YaapSegmentedTdcSealPublishAndAcquireRead(dsa, segmented_tdc, &seg_leases[active_seg_ord]))
 			ereport(ERROR, (errmsg("pg_yaap: direct packed combine failed to pin sealed segment")));
 
 		buffer::YaapSegmentedRowHandle handle{};

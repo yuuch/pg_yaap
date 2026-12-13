@@ -92,11 +92,7 @@ public:
 	uint64_t             local_insert_count = 0;
 	bool                 local_aht_checked = false;
 	bool                 local_aht_bypassed = false;
-	dsa_pointer          bypass_slab_dp = InvalidDsaPointer;
-	uint8_t             *bypass_slab_base = nullptr;
-	uint32_t             bypass_slab_offset = 0;
-	uint32_t             bypass_slab_capacity = 0;
-	uint64_t             bypass_slab_bytes = 0;
+	uint64_t             bypass_live_bytes = 0;
 	PgVector<YaapPreAggL1SlotABI> l1_preagg_table;
 	const uint64_t      *active_miss_tag_hashes = nullptr;
 	uint64_t             l1_preagg_observed_rows = 0;

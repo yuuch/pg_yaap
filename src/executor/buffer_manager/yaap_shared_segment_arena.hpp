@@ -230,6 +230,9 @@ void *YaapSharedSegmentWritableAddress(dsa_area *dsa,
 void YaapSharedSegmentSetUsed(YaapSharedSegmentDesc *segment, uint32_t used);
 void YaapSharedSegmentSeal(YaapSharedSegmentDesc *segment);
 void YaapSharedSegmentPublish(YaapSharedSegmentDesc *segment);
+bool YaapSharedSegmentPublishAndAcquireRead(dsa_area *dsa,
+											YaapSharedSegmentDesc *segment,
+											YaapSharedSegmentReadLease *lease);
 
 bool YaapSharedSegmentAcquireRead(dsa_area *dsa,
 									 dsa_pointer arena_dp,

@@ -214,20 +214,30 @@ static uint64_t g_kernel_cache_tick = 0;
 static uint64_t g_kernel_cache_epoch = 1;
 
 template <typename EntryT>
-static void
-EvictLruIfFull(std::vector<EntryT> &cache, const YaapJitProviderVTable *vt)
+static bool
+TrimCacheToLimitAtQueryEnd(std::vector<EntryT> &cache, const YaapJitProviderVTable *vt) noexcept
 {
-	if (cache.size() < kMaxKernelCacheEntries)
-		return;
-	auto it = std::min_element(cache.begin(), cache.end(),
-		[](const EntryT &a, const EntryT &b) { return a.last_use_tick < b.last_use_tick; });
-	if (it != cache.end())
+	if (cache.size() <= kMaxKernelCacheEntries)
+		return false;
+	std::sort(cache.begin(), cache.end(),
+		[](const EntryT &a, const EntryT &b) { return a.last_use_tick > b.last_use_tick; });
+	while (cache.size() > kMaxKernelCacheEntries)
 	{
-		if (it->context != nullptr && vt != nullptr && vt->release_context != nullptr)
-			vt->release_context(it->context);
-		*it = std::move(cache.back());
+		if (cache.back().context != nullptr && vt != nullptr && vt->release_context != nullptr)
+			vt->release_context(cache.back().context);
 		cache.pop_back();
 	}
+	return true;
+}
+
+template <typename EntryT>
+static void
+EvictLruIfFull(std::vector<EntryT> & /*cache*/, const YaapJitProviderVTable * /*vt*/) noexcept
+{
+	/* Never unmap executable ORC ResourceTrackers mid-query while active
+	 * operators or static Local*JitSlot caches hold raw function pointers.
+	 * Excess entries are trimmed back to kMaxKernelCacheEntries at query end
+	 * via pg_yaap_trim_compiled_kernel_caches(). */
 }
 
 }  // namespace
@@ -879,6 +889,23 @@ pg_yaap_clear_compiled_kernel_caches() noexcept
 	release_all(g_join_gather_cache);
 	release_all(g_prefix_sort_cache);
 	++g_kernel_cache_epoch;
+}
+
+void
+pg_yaap_trim_compiled_kernel_caches() noexcept
+{
+	const YaapJitProviderVTable *vt =
+		pg_yaap_is_jit_provider_loaded() ? pg_yaap_get_loaded_jit_provider() : nullptr;
+	bool any_evicted = false;
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_micro_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_agg_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_join_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_fused_preagg_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_tdc_group_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_join_gather_cache, vt);
+	any_evicted |= TrimCacheToLimitAtQueryEnd(g_prefix_sort_cache, vt);
+	if (any_evicted)
+		++g_kernel_cache_epoch;
 }
 
 uint64_t

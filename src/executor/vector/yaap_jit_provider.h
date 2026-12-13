@@ -337,13 +337,51 @@ yaap_jit_hash_deform_request(const YaapJitCompileRequest *req)
 	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->ntargets);
 	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->last_att_index);
 	if (req->layout != NULL)
-		h = yaap_jit_fnv1a_bytes(h, req->layout, sizeof(*req->layout));
+	{
+		/* Hash explicit logical fields rather than sizeof(*req->layout) so
+		 * compiler alignment padding bytes can never perturb key_hash. */
+		h = yaap_jit_fnv1a_u64(h, (uint64_t) req->layout->pointer_size);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hdr_ctid_offset);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hdr_infomask2_offset);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hdr_infomask_offset);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hdr_hoff_offset);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hdr_bits_offset);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_hasnull_mask);
+		h = yaap_jit_fnv1a_u64(h, req->layout->heap_natts_mask);
+		h = yaap_jit_fnv1a_u64(h, req->layout->validity_all_valid_offset);
+		h = yaap_jit_fnv1a_u64(h, (uint64_t) (uint32_t) req->layout->fast_numeric_scale);
+		h = yaap_jit_fnv1a_u64(h, req->layout->big_endian ? 1ULL : 0ULL);
+	}
 	/* Deform .o is 100% PIC (external symbol relocations resolved per-process
 	 * via ORC JITLink), so helper virtual addresses are NOT part of key_hash. */
 	if (req->atts != NULL && req->natts > 0)
-		h = yaap_jit_fnv1a_bytes(h, req->atts, (size_t) req->natts * sizeof(*req->atts));
+	{
+		for (int32_t i = 0; i < req->natts; ++i)
+		{
+			const uint64_t packed_att =
+				((uint64_t) (uint16_t) req->atts[i].attlen) |
+				((uint64_t) req->atts[i].attalignby << 16) |
+				((uint64_t) req->atts[i].nullable << 24) |
+				((uint64_t) req->atts[i].attisdropped << 32);
+			h = yaap_jit_fnv1a_u64(h, packed_att);
+		}
+	}
 	if (req->targets != NULL && req->ntargets > 0)
-		h = yaap_jit_fnv1a_bytes(h, req->targets, (size_t) req->ntargets * sizeof(*req->targets));
+	{
+		for (int32_t i = 0; i < req->ntargets; ++i)
+		{
+			const uint64_t packed_t0 =
+				((uint64_t) (uint16_t) req->targets[i].att_index) |
+				((uint64_t) req->targets[i].dst_col << 16) |
+				((uint64_t) req->targets[i].decode_kind << 32) |
+				((uint64_t) req->targets[i].fixed_byte_len << 40);
+			const uint64_t packed_t1 =
+				((uint64_t) (uint32_t) req->targets[i].numeric_prec) |
+				((uint64_t) (uint32_t) req->targets[i].numeric_scale << 32);
+			h = yaap_jit_fnv1a_u64(h, packed_t0);
+			h = yaap_jit_fnv1a_u64(h, packed_t1);
+		}
+	}
 	return h == 0 ? 1ULL : h;
 }
 

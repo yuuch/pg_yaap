@@ -1505,6 +1505,7 @@ TestDataChunk20Invariants()
 namespace pg_yaap {
 bool pg_yaap_jit_is_enabled() noexcept { return false; }
 bool pg_yaap_jit_should_compile_adaptive(uint32_t) noexcept { return false; }
+uint64_t pg_yaap_jit_kernel_cache_epoch() noexcept { return 1; }
 bool pg_yaap_get_or_compile_micro_kernel(const YaapPicMicroProgramRequest *, uint64_t, bool,
     YaapCompiledBatchKernelFn *, YaapCompiledBatchKernelFn *, uint64_t *) { return false; }
 }

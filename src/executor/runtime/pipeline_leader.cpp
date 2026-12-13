@@ -1052,6 +1052,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		cleanup.control = nullptr;
 		yaap::core::decimal_special::Detach();
 		DestroyRuntimeDsm(state);
+		pg_yaap_proc_exit_release_jit_contexts(0, (Datum) 0);
 		state->plan_mode = PG_YAAP_PLAN_NONE;
 		return true;
 		});

@@ -857,6 +857,31 @@ YaapSharedSegmentPublish(YaapSharedSegmentDesc *segment)
 }
 
 bool
+YaapSharedSegmentPublishAndAcquireRead(dsa_area *dsa,
+									   YaapSharedSegmentDesc *segment,
+									   YaapSharedSegmentReadLease *lease)
+{
+	if (dsa == nullptr || segment == nullptr || lease == nullptr ||
+		pg_atomic_read_u32(&segment->state) !=
+			static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
+		return false;
+	*lease = YaapSharedSegmentReadLease{};
+	void *payload = dsa_get_address(dsa, segment->payload_dp);
+	if (payload == nullptr)
+		return false;
+	/* Pin readers = 1 while still SEALED_LOCAL so concurrent arena eviction can
+	 * never observe a transient PUBLISHED && readers == 0 window. */
+	pg_atomic_write_u32(&segment->readers, 1);
+	lease->handle = HandleFor(segment);
+	lease->data = payload;
+	lease->used = segment->used;
+	pg_memory_barrier();
+	pg_atomic_write_u32(&segment->state,
+						static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
+	return true;
+}
+
+bool
 YaapSharedSegmentAcquireRead(dsa_area *dsa, dsa_pointer arena_dp,
 							 const YaapSegmentHandle &handle,
 							 YaapSharedSegmentReadLease *lease)

@@ -302,15 +302,7 @@ BuildFusedPreAggPlan(const TupleDataLayout *layout,
 		}
 	}
 
-	bool may_null = false;
-	for (const YaapMicroInstABI &inst : plan.insts)
-	{
-		if (inst.op == YAAP_MICRO_CONST_NULL)
-		{
-			may_null = true;
-			break;
-		}
-	}
+	const bool may_null = plan.may_produce_null;
 
 	st.mode = static_cast<uint8_t>(mode);
 	st.row_has_validity = check_nulls ? 1u : 0u;

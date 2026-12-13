@@ -221,12 +221,20 @@ struct DeformJitCacheKey {
 			return false;
 		for (size_t i = 0; i < atts.size(); ++i)
 		{
-			if (std::memcmp(&atts[i], &other.atts[i], sizeof(YaapJitAttMeta)) != 0)
+			if (atts[i].attlen != other.atts[i].attlen ||
+				atts[i].attalignby != other.atts[i].attalignby ||
+				atts[i].nullable != other.atts[i].nullable ||
+				atts[i].attisdropped != other.atts[i].attisdropped)
 				return false;
 		}
 		for (size_t i = 0; i < targets.size(); ++i)
 		{
-			if (std::memcmp(&targets[i], &other.targets[i], sizeof(YaapJitTargetMeta)) != 0)
+			if (targets[i].att_index != other.targets[i].att_index ||
+				targets[i].dst_col != other.targets[i].dst_col ||
+				targets[i].decode_kind != other.targets[i].decode_kind ||
+				targets[i].fixed_byte_len != other.targets[i].fixed_byte_len ||
+				targets[i].numeric_prec != other.targets[i].numeric_prec ||
+				targets[i].numeric_scale != other.targets[i].numeric_scale)
 				return false;
 		}
 		return true;
@@ -677,7 +685,17 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 
 	YaapJitCompileResult res{};
 	char err_buf[512] = {0};
-	if (!g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf)) ||
+	const bool restore_obj_cache = (!use_cache && g_provider.vtable.set_object_cache_callbacks != nullptr);
+	if (restore_obj_cache)
+		g_provider.vtable.set_object_cache_callbacks(nullptr);
+	const bool compiled_ok = g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf));
+	if (restore_obj_cache)
+	{
+		YaapJitObjCacheCallbacks shm_cbs{};
+		if (pg_yaap_jit_shm_cache_get_callbacks(&shm_cbs))
+			g_provider.vtable.set_object_cache_callbacks(&shm_cbs);
+	}
+	if (!compiled_ok ||
 		res.scalar_fn == nullptr ||
 		(want_batch && res.batch_fn == nullptr))
 	{
@@ -701,22 +719,9 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 
 	if (use_cache)
 	{
-		if (g_deform_jit_cache.size() >= kMaxDeformJitCacheEntries)
-		{
-			auto lru_it = std::min_element(
-				g_deform_jit_cache.begin(),
-				g_deform_jit_cache.end(),
-				[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
-					return a.last_use_tick < b.last_use_tick;
-				});
-			if (lru_it != g_deform_jit_cache.end())
-			{
-				if (lru_it->context != nullptr)
-					release_provider_context(lru_it->context);
-				*lru_it = std::move(g_deform_jit_cache.back());
-				g_deform_jit_cache.pop_back();
-			}
-		}
+		/* Defer LRU trimming beyond kMaxDeformJitCacheEntries to query end
+		 * (pg_yaap_proc_exit_release_jit_contexts) so active scan deformers
+		 * never have executable memory unmapped mid-query. */
 		g_deform_jit_cache.push_back(DeformJitCacheEntry{
 			std::move(cache_key),
 			res.context,
@@ -786,6 +791,22 @@ pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
 		pg_yaap::g_live_noncached_contexts.pop_back();
 		pg_yaap::release_provider_context(ctx);
 	}
+	if (pg_yaap::g_deform_jit_cache.size() > pg_yaap::kMaxDeformJitCacheEntries)
+	{
+		std::sort(pg_yaap::g_deform_jit_cache.begin(),
+				  pg_yaap::g_deform_jit_cache.end(),
+				  [](const pg_yaap::DeformJitCacheEntry &a,
+					 const pg_yaap::DeformJitCacheEntry &b) {
+					  return a.last_use_tick > b.last_use_tick;
+				  });
+		while (pg_yaap::g_deform_jit_cache.size() > pg_yaap::kMaxDeformJitCacheEntries)
+		{
+			if (pg_yaap::g_deform_jit_cache.back().context != nullptr)
+				pg_yaap::release_provider_context(pg_yaap::g_deform_jit_cache.back().context);
+			pg_yaap::g_deform_jit_cache.pop_back();
+		}
+	}
+	pg_yaap::pg_yaap_trim_compiled_kernel_caches();
 }
 
 extern "C" bool

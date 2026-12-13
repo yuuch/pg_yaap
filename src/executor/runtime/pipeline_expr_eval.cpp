@@ -66,7 +66,7 @@ TryExecuteExprJit(ExecCtx &ctx,
 				  uint16_t *out_rows,
 				  uint16_t *out_count)
 {
-	if (!pg_yaap_jit_is_enabled() || scratch.jit_compile_failed)
+	if (!pg_yaap_jit_is_enabled())
 		return false;
 
 	if (!scratch.jit_analyzed)
@@ -80,6 +80,17 @@ TryExecuteExprJit(ExecCtx &ctx,
 
 	/* Guard against special Decimal values (NaN / +-Infinity) */
 	if (scratch.jit_plan.uses_decimal && yaap::core::decimal_special::Seen())
+		return false;
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	if (scratch.jit_epoch != cur_epoch)
+	{
+		scratch.jit_epoch = cur_epoch;
+		scratch.jit_dense_fn = nullptr;
+		scratch.jit_general_fn = nullptr;
+		scratch.jit_compile_failed = false;
+	}
+	if (scratch.jit_compile_failed)
 		return false;
 
 	++scratch.jit_observed_chunks;
@@ -115,7 +126,7 @@ TryExecuteExprJit(ExecCtx &ctx,
 		in_slices = in_slices_heap.data();
 	}
 
-	bool all_dense_nonnull = !chunk.has_selection;
+	bool all_dense_nonnull = !chunk.has_selection && !plan.may_produce_null;
 	for (uint16_t i = 0; i < n_in; ++i)
 	{
 		in_slices[i] = yaap::core::jit::BindReadColumnSlice(chunk, plan.in_chunk_slots[i]);
@@ -258,12 +269,14 @@ ExprEvalScratchState::Destroy() noexcept
 		MemoryContextDelete(scratch_mcxt);
 		scratch_mcxt = nullptr;
 	}
+	jit_epoch = 0;
 	jit_analyzed = false;
 	jit_compile_failed = false;
 	jit_observed_chunks = 0;
 	jit_plan = yaap::core::jit::LoweredExprJitPlan{};
 	jit_dense_fn = nullptr;
 	jit_general_fn = nullptr;
+	jit_fused_epoch = 0;
 	jit_fused_analyzed = false;
 	jit_fused_failed = false;
 	jit_fused_observed_chunks = 0;
@@ -426,7 +439,7 @@ TryEvalFusedFilterProjectionJit(ExecCtx &ctx,
 								const yaap::core::ExprProgram &proj_program,
 								uint16_t *out_rows)
 {
-	if (!pg_yaap_jit_is_enabled() || filter_scratch.jit_fused_failed ||
+	if (!pg_yaap_jit_is_enabled() ||
 		chunk.logical_count() == 0 || out_rows == nullptr)
 		return -1;
 
@@ -439,6 +452,17 @@ TryEvalFusedFilterProjectionJit(ExecCtx &ctx,
 	if (!filter_scratch.jit_fused_plan.eligible)
 		return -1;
 	if (filter_scratch.jit_fused_plan.uses_decimal && yaap::core::decimal_special::Seen())
+		return -1;
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	if (filter_scratch.jit_fused_epoch != cur_epoch)
+	{
+		filter_scratch.jit_fused_epoch = cur_epoch;
+		filter_scratch.jit_fused_dense_fn = nullptr;
+		filter_scratch.jit_fused_general_fn = nullptr;
+		filter_scratch.jit_fused_failed = false;
+	}
+	if (filter_scratch.jit_fused_failed)
 		return -1;
 
 	++filter_scratch.jit_fused_observed_chunks;
@@ -470,7 +494,7 @@ TryEvalFusedFilterProjectionJit(ExecCtx &ctx,
 	YaapColumnSliceABI *in_slices = in_slices_stack;
 	if (n_in > 32) { in_slices_heap.resize(n_in); in_slices = in_slices_heap.data(); }
 
-	bool all_dense_nonnull = !chunk.has_selection;
+	bool all_dense_nonnull = !chunk.has_selection && !plan.may_produce_null;
 	for (uint16_t i = 0; i < n_in; ++i)
 	{
 		in_slices[i] = yaap::core::jit::BindReadColumnSlice(chunk, plan.in_chunk_slots[i]);

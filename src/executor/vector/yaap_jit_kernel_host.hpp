@@ -90,7 +90,12 @@ bool pg_yaap_get_or_compile_prefix_sort_kernel(
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;
 
-/* Monotonic epoch bumped whenever compiled kernel caches are cleared. */
+/* Trims per-family LRU kernel caches back down to kMaxKernelCacheEntries (256)
+ * strictly at query boundaries when no operator holds active raw function pointers,
+ * bumping pg_yaap_jit_kernel_cache_epoch() iff any cached kernel was evicted. */
+void pg_yaap_trim_compiled_kernel_caches() noexcept;
+
+/* Monotonic epoch bumped whenever compiled kernel caches are cleared or LRU-trimmed. */
 uint64_t pg_yaap_jit_kernel_cache_epoch() noexcept;
 
 }  // namespace pg_yaap

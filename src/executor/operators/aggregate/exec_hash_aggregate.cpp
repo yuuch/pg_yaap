@@ -887,19 +887,14 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		static_cast<size_t>(partition_count) * sizeof(HashAggPartition));
 	payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
-	payload->local_bypass_slabs_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
 	payload->publication_dp = InvalidDsaPointer;
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
 	pg_atomic_init_u32(&payload->distinct_saw_input, 0);
 	HashAggPartition *partitions = ResolvePartitions(ctx.dsa, payload);
 	auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
-	auto *bypass_slabs = ResolveLocalBypassSlabs(ctx.dsa, payload);
 	for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 	{
 		registry[slot] = InvalidDsaPointer;
-		if (bypass_slabs != nullptr)
-			bypass_slabs[slot] = InvalidDsaPointer;
 	}
 
 	uint32_t global_aht_init_rows = initial_global_partition_rows;
@@ -1096,7 +1091,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 					bdp = blk != nullptr ? blk->next_dp : InvalidDsaPointer;
 				}
 			}
-			state->bypass_slab_bytes = existing_bytes;
+			state->bypass_live_bytes = existing_bytes;
 		}
 		for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
 		{
@@ -1628,22 +1623,22 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 	auto flush_worker_bypass_blocks = [&]() {
 		for (uint32_t p = 0; p < local.partition_count; ++p)
 			FlushBypassPartitionToSpill(ctx, global, local, p);
-		local.bypass_slab_bytes = 0;
+		local.bypass_live_bytes = 0;
 	};
 	if (budget != nullptr && budget->hard_limit > 0)
 	{
 		const uint32_t workers = std::max<uint32_t>(1u, global.payload->local_state_slot_count);
 		const uint64_t worker_budget = std::max<uint64_t>(
-			static_cast<uint64_t>(kHashAggBypassSlabBytes) * 2u,
+			kHashAggMinWorkerBypassBudgetBytes,
 			(budget->hard_limit / 2u) / workers);
-		if (local.bypass_slab_bytes + kHashAggBypassBlockBytes > worker_budget)
+		if (local.bypass_live_bytes + kHashAggBypassBlockBytes > worker_budget)
 			flush_worker_bypass_blocks();
 	}
 	if (budget != nullptr)
 	{
 		if (!buffer::YaapBufferTryChargeExternalBytes(budget, kHashAggBypassBlockBytes))
 		{
-			if (local.bypass_slab_bytes > 0)
+			if (local.bypass_live_bytes > 0)
 				flush_worker_bypass_blocks();
 			buffer::YaapBufferChargeExternalBytes(budget, kHashAggBypassBlockBytes,
 				"hash aggregate bypass block");
@@ -1662,7 +1657,7 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	local.bypass_slab_bytes += kHashAggBypassBlockBytes;
+	local.bypass_live_bytes += kHashAggBypassBlockBytes;
 
 	auto *block = static_cast<HashAggBypassBlock *>(dsa_get_address(ctx.dsa, block_dp));
 	block->next_dp = InvalidDsaPointer;
@@ -3123,13 +3118,6 @@ ExecHashAggregate::ReleaseHashAggSharedResources(ExecCtx &ctx)
 		}
 		dsa_free(ctx.dsa, payload->local_partitions_registry_dp);
 		payload->local_partitions_registry_dp = InvalidDsaPointer;
-	}
-
-	ReleaseLocalBypassSlabs(ctx, payload);
-	if (DsaPointerIsValid(payload->local_bypass_slabs_dp))
-	{
-		dsa_free(ctx.dsa, payload->local_bypass_slabs_dp);
-		payload->local_bypass_slabs_dp = InvalidDsaPointer;
 	}
 
 	if (DsaPointerIsValid(payload->publication_dp))

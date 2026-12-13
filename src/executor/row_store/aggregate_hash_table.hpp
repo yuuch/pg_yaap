@@ -70,13 +70,6 @@ struct HashAggSpilledBatch
 	bool        rows_unique;
 };
 
-struct HashAggBypassSlabHeader
-{
-	dsa_pointer next_slab_dp;
-	uint64_t    _pad;
-};
-static_assert(sizeof(HashAggBypassSlabHeader) == 16, "HashAggBypassSlabHeader must be 16 bytes");
-
 struct HashAggBypassBlock
 {
 	dsa_pointer         next_dp;
@@ -125,7 +118,6 @@ struct HashAggSharedPayload
 	dsa_pointer distinct_layout_dps_dp;     /* dsa_pointer[distinct_agg_count] */
 	dsa_pointer distinct_partitions_dps_dp; /* dsa_pointer[distinct_agg_count] */
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
-	dsa_pointer local_bypass_slabs_dp;        /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 distinct_saw_input;

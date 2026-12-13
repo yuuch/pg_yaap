@@ -32,6 +32,7 @@ struct LoweredExprJitPlan {
 	bool                          compact_output = false;
 	bool                          has_filter = false;
 	bool                          uses_decimal = false;
+	bool                          may_produce_null = false;
 	uint16_t                      num_regs = 0;
 	uint64_t                      structural_hash = 0;
 	std::vector<uint16_t>         in_chunk_slots;
@@ -897,6 +898,15 @@ struct LoweringBuilder {
 			return LoweredExprJitPlan{};
 		plan.compact_output = compact_output;
 		plan.num_regs = next_reg;
+		plan.may_produce_null = false;
+		for (const YaapMicroInstABI &inst : plan.insts)
+		{
+			if (inst.op == YAAP_MICRO_CONST_NULL)
+			{
+				plan.may_produce_null = true;
+				break;
+			}
+		}
 		plan.eligible = (plan.num_regs > 0 && !plan.insts.empty());
 		if (plan.eligible)
 			plan.structural_hash = ComputeMicroPlanHash(plan);
