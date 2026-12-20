@@ -179,6 +179,152 @@ VerifyNoUnloweredExpressions(const std::vector<Expression *> &expressions,
 
 }  // namespace
 
+bool
+IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
+{
+	return op.type == PhysicalOperatorType::PROJECTION &&
+		   static_cast<const PhysicalProjection &>(op).is_onetime_gate;
+}
+
+bool
+IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
+{
+	const PhysicalOperator *cur = op;
+	while (cur != nullptr)
+	{
+		switch (cur->type)
+		{
+			case PhysicalOperatorType::DUMMY_SCAN:
+				return true;
+			case PhysicalOperatorType::PROJECTION:
+				if (static_cast<const PhysicalProjection *>(cur)->is_onetime_gate)
+					return true;
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case PhysicalOperatorType::FILTER:
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case PhysicalOperatorType::CROSS_PRODUCT:
+				return cur->children.size() == 2 &&
+					   cur->children[0] != nullptr &&
+					   cur->children[1] != nullptr &&
+					   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
+					   IsPhysicalDummyGateSubtree(cur->children[1].get());
+			case PhysicalOperatorType::HASH_JOIN:
+			{
+				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
+				if (cur->children.size() != 2 || cur->children[0] == nullptr)
+					return false;
+				if (hj->join_type == JOIN_INNER)
+				{
+					return cur->children[1] != nullptr &&
+						   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
+						   IsPhysicalDummyGateSubtree(cur->children[1].get());
+				}
+				if (hj->join_type == JOIN_SEMI ||
+					hj->join_type == JOIN_ANTI ||
+					hj->join_type == JOIN_MARK ||
+					hj->join_type == JOIN_SINGLE)
+				{
+					cur = cur->children[0].get();
+					continue;
+				}
+				return false;
+			}
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
+bool
+PhysicalExprListHasPlanTimeFalseOrNull(const std::vector<Expression *> &exprs) noexcept
+{
+	for (const Expression *e : exprs)
+	{
+		if (e == nullptr || e->type != ExpressionType::BOUND_CONSTANT)
+			continue;
+		const auto *c = static_cast<const BoundConstantExpression *>(e);
+		if (c->IsFromRuntimeContradiction() || (c->IsRuntimeDerived() && !c->IsFromNotNullTest()))
+			continue;
+		if (c->IsNull())
+			return true;
+		if (c->return_type.id == core::LogicalTypeId::BOOLEAN &&
+			((c->val.HasInt64() && c->val.GetInt64() == 0) ||
+			 c->Text() == "false" || c->Text() == "FALSE" || c->Text() == "f" || c->Text() == "0"))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IsPhysicalPlanTimePullUpEmpty(const PhysicalOperator &op) noexcept
+{
+	switch (op.type)
+	{
+		case PhysicalOperatorType::LIMIT:
+		case PhysicalOperatorType::WINDOW:
+		case PhysicalOperatorType::DISTINCT:
+		case PhysicalOperatorType::HASH_GROUP_BY:
+		case PhysicalOperatorType::SET_OPERATION:
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+		case PhysicalOperatorType::RECURSIVE_CTE:
+			return false;
+		case PhysicalOperatorType::VALUES_SCAN:
+			return static_cast<const PhysicalValuesScan &>(op).rows.empty();
+		case PhysicalOperatorType::TABLE_SCAN:
+			return PhysicalExprListHasPlanTimeFalseOrNull(
+				static_cast<const PhysicalTableScan &>(op).filters);
+		case PhysicalOperatorType::FILTER:
+		{
+			const auto &flt = static_cast<const PhysicalFilter &>(op);
+			if (PhysicalExprListHasPlanTimeFalseOrNull(flt.expressions))
+				return true;
+			return flt.children.size() == 1 && flt.children[0] != nullptr &&
+				   IsPhysicalPlanTimePullUpEmpty(*flt.children[0]);
+		}
+		case PhysicalOperatorType::PROJECTION:
+		case PhysicalOperatorType::ORDER_BY:
+		case PhysicalOperatorType::EXPAND_ROWS:
+			return op.children.size() == 1 && op.children[0] != nullptr &&
+				   IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			return op.children.size() == 2 && op.children[0] != nullptr && op.children[1] != nullptr &&
+				   (IsPhysicalPlanTimePullUpEmpty(*op.children[0]) ||
+					IsPhysicalPlanTimePullUpEmpty(*op.children[1]));
+		case PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &hj = static_cast<const PhysicalHashJoin &>(op);
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
+				return false;
+			if (hj.join_type == JOIN_INNER &&
+				PhysicalExprListHasPlanTimeFalseOrNull(hj.conditions))
+				return true;
+			const bool l_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
+			const bool r_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[1]);
+			if (hj.join_type == JOIN_INNER || hj.join_type == JOIN_SEMI)
+				return l_empty || r_empty;
+			if (hj.join_type == JOIN_LEFT || hj.join_type == JOIN_ANTI ||
+				hj.join_type == JOIN_MARK || hj.join_type == JOIN_SINGLE)
+				return l_empty;
+			if (hj.join_type == JOIN_RIGHT)
+				return r_empty;
+			if (hj.join_type == JOIN_FULL)
+				return l_empty && r_empty;
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
 void
 ValidatePhysicalPlan(const PhysicalOperator &op)
 {

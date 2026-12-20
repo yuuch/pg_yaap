@@ -783,45 +783,17 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 	if (!plan) {
 		return;
 	}
-	bool local_filter_or_cond_may_throw = false;
-	if (plan->type == LogicalOperatorType::LOGICAL_FILTER) {
-		for (const auto &e : static_cast<const LogicalFilter *>(plan.get())->expressions) {
-			if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
-				local_filter_or_cond_may_throw = true;
-				break;
-			}
-		}
-	} else if (plan->type == LogicalOperatorType::LOGICAL_LIMIT) {
-		const auto *lim = static_cast<const LogicalLimit *>(plan.get());
-		if ((lim->limit_count && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get())) ||
-			(lim->limit_offset && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get()))) {
-			local_filter_or_cond_may_throw = true;
-		}
-	} else if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			   plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			   plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-		for (const auto &c : static_cast<const LogicalComparisonJoin *>(plan.get())->conditions) {
-			if (c && !IsGuaranteedNonThrowingOptimizerExpr(c.get())) {
-				local_filter_or_cond_may_throw = true;
-				break;
-			}
-		}
-	}
-	const bool base_anc_throwing = ancestor_has_throwing || local_filter_or_cond_may_throw;
+	const bool base_anc_throwing =
+		ancestor_has_throwing || OperatorLocalConditionMayThrow(plan.get());
 
 	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 		 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
 		plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
 		const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
-		const bool left_gets_right_throwing =
-			(j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) && !j->dependent &&
-			!IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true);
-		const bool right_gets_left_throwing =
-			!IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
 		PrepareDependentJoinsForDecorrelationImpl(
 			plan->children[0], ancestor_outer_tables, throwing_pred_bindings, replacements, changed,
-			base_anc_throwing || left_gets_right_throwing);
+			ChildAncestorMayThrow(plan.get(), 0, base_anc_throwing));
 		std::set<size_t> child_outer_tables = ancestor_outer_tables;
 		if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 			plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
@@ -830,17 +802,15 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		}
 		PrepareDependentJoinsForDecorrelationImpl(
 			plan->children[1], child_outer_tables, throwing_pred_bindings, replacements, changed,
-			base_anc_throwing || right_gets_left_throwing);
+			ChildAncestorMayThrow(plan.get(), 1, base_anc_throwing));
 	} else if (plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
 			   plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
-		const bool left_may_throw = !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
-		const bool right_may_throw = !IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true);
 		PrepareDependentJoinsForDecorrelationImpl(
 			plan->children[0], ancestor_outer_tables, throwing_pred_bindings, replacements, changed,
-			base_anc_throwing || right_may_throw);
+			ChildAncestorMayThrow(plan.get(), 0, base_anc_throwing));
 		PrepareDependentJoinsForDecorrelationImpl(
 			plan->children[1], ancestor_outer_tables, throwing_pred_bindings, replacements, changed,
-			base_anc_throwing || left_may_throw);
+			ChildAncestorMayThrow(plan.get(), 1, base_anc_throwing));
 	} else {
 		for (auto &ch : plan->children) {
 			PrepareDependentJoinsForDecorrelationImpl(

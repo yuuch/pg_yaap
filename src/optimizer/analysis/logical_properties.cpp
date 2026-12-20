@@ -82,6 +82,16 @@ WindowClausesMayThrow(const LogicalWindow &window) noexcept
 }
 
 bool
+WindowHasRangeOffset(const WindowExprNode &we) noexcept
+{
+	return (we.frame_mode == WindowFrameMode::RANGE) &&
+		   (we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
+			we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
+			we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
+			we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
+}
+
+bool
 WindowExprMayThrow(const WindowExprNode &we) noexcept
 {
 	const bool kind_safe =
@@ -98,13 +108,7 @@ WindowExprMayThrow(const WindowExprNode &we) noexcept
 		we.kind == WindowFunctionKind::LAST_VALUE ||
 		we.kind == WindowFunctionKind::LAG ||
 		we.kind == WindowFunctionKind::LEAD;
-	const bool has_range_offset =
-		(we.frame_mode == WindowFrameMode::RANGE) &&
-		(we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
-		 we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
-		 we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
-		 we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
-	if (!kind_safe || has_range_offset ||
+	if (!kind_safe || WindowHasRangeOffset(we) ||
 		!IsGuaranteedNonThrowingOptimizerExpr(we.filter_expr.get()))
 	{
 		return true;
@@ -166,6 +170,101 @@ ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *
 		}
 	}
 	return false;
+}
+
+bool
+OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
+{
+	if (!op)
+		return false;
+	if (op->type == LogicalOperatorType::LOGICAL_FILTER)
+	{
+		for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
+		{
+			if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+				return true;
+		}
+		return false;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_LIMIT)
+	{
+		const auto *lim = static_cast<const LogicalLimit *>(op);
+		return (lim->limit_count && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get())) ||
+			   (lim->limit_offset && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get()));
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	{
+		for (const auto &c : static_cast<const LogicalComparisonJoin *>(op)->conditions)
+		{
+			if (c && !IsGuaranteedNonThrowingOptimizerExpr(c.get()))
+				return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+bool
+ChildAncestorMayThrow(const LogicalOperator *op,
+					  size_t child_idx,
+					  bool base_anc_throwing) noexcept
+{
+	if (base_anc_throwing)
+		return true;
+	if (!op || op->children.size() != 2 || !op->children[0] || !op->children[1])
+		return false;
+	if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	{
+		const auto *j = static_cast<const LogicalComparisonJoin *>(op);
+		if (child_idx == 0)
+		{
+			return (j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
+				   !j->dependent &&
+				   !IsSubplanGuaranteedNonThrowing(op->children[1].get(), true);
+		}
+		if (child_idx == 1)
+			return !IsSubplanGuaranteedNonThrowing(op->children[0].get(), true);
+		return false;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
+	{
+		const size_t other = (child_idx == 0) ? 1 : 0;
+		return !IsSubplanGuaranteedNonThrowing(op->children[other].get(), true);
+	}
+	return false;
+}
+
+bool
+ShouldHoldRuntimeFoldedThrowingFilter(const Expression *expr,
+									  bool sibling_may_gate,
+									  bool strict_non_throwing) noexcept
+{
+	if (!sibling_may_gate || !expr)
+		return false;
+	const bool may_throw = strict_non_throwing
+		? !IsGuaranteedNonThrowingOptimizerExpr(expr)
+		: ExprMayThrow(expr);
+	return may_throw && ExprHasNonNotNullRuntimeDerivedConst(expr);
+}
+
+bool
+IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
+{
+	if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		op->children.size() != 2 || !op->children[0] || !op->children[1])
+	{
+		return false;
+	}
+	const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
+	return sj->join_type == JOIN_SINGLE &&
+		   !sj->dependent &&
+		   !sj->has_mark_index &&
+		   sj->conditions.empty() &&
+		   !SubtreeContainsDelimGet(sj->children[1].get());
 }
 
 bool
@@ -412,7 +511,7 @@ IsOnetimeGateOperator(const LogicalOperator *op) noexcept
 }
 
 bool
-IsDummyRootedGateSubtree(const LogicalOperator *op) noexcept
+IsDummyRootedGateSubtree(const LogicalOperator *op, bool include_row_gates_and_joins) noexcept
 {
 	if (!op)
 		return false;
@@ -431,16 +530,58 @@ IsDummyRootedGateSubtree(const LogicalOperator *op) noexcept
 					return false;
 				cur = cur->children[0].get();
 				continue;
+			case LogicalOperatorType::LOGICAL_LIMIT:
+			case LogicalOperatorType::LOGICAL_ORDER:
+			case LogicalOperatorType::LOGICAL_DISTINCT:
+			case LogicalOperatorType::LOGICAL_WINDOW:
+			case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+				if (!include_row_gates_and_joins || cur->children.size() != 1 || !cur->children[0])
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+				if (!include_row_gates_and_joins ||
+					static_cast<const LogicalAggregate *>(cur)->groups.empty() ||
+					cur->children.size() != 1 || !cur->children[0])
+				{
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
+			case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+				if (!include_row_gates_and_joins || cur->children.size() != 2)
+					return false;
+				return IsDummyRootedGateSubtree(cur->children[0].get(), true) ||
+					   IsDummyRootedGateSubtree(cur->children[1].get(), true);
 			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 			case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 			case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 				const auto *j = static_cast<const LogicalComparisonJoin *>(cur);
+				if (cur->children.size() != 2)
+					return false;
 				if ((j->join_type == JOIN_SINGLE || j->join_type == JOIN_SEMI ||
 					 j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK) &&
-					cur->children.size() == 2 && cur->children[0])
+					cur->children[0])
 				{
+					if (include_row_gates_and_joins && j->join_type == JOIN_SEMI)
+					{
+						return IsDummyRootedGateSubtree(cur->children[0].get(), true) ||
+							   IsDummyRootedGateSubtree(cur->children[1].get(), true);
+					}
 					cur = cur->children[0].get();
 					continue;
+				}
+				if (include_row_gates_and_joins)
+				{
+					if (j->join_type == JOIN_INNER)
+					{
+						return IsDummyRootedGateSubtree(cur->children[0].get(), true) ||
+							   IsDummyRootedGateSubtree(cur->children[1].get(), true);
+					}
+					if (j->join_type == JOIN_LEFT)
+						return IsDummyRootedGateSubtree(cur->children[0].get(), true);
+					if (j->join_type == JOIN_RIGHT)
+						return IsDummyRootedGateSubtree(cur->children[1].get(), true);
 				}
 				return false;
 			}

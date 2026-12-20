@@ -788,56 +788,11 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 		return nullptr;
 	}
 
-	bool local_filter_or_cond_may_throw = false;
-	if (plan->type == LogicalOperatorType::LOGICAL_FILTER) {
-		for (const auto &e : static_cast<const LogicalFilter *>(plan.get())->expressions) {
-			if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
-				local_filter_or_cond_may_throw = true;
-				break;
-			}
-		}
-	} else if (plan->type == LogicalOperatorType::LOGICAL_LIMIT) {
-		const auto *lim = static_cast<const LogicalLimit *>(plan.get());
-		if ((lim->limit_count && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get())) ||
-			(lim->limit_offset && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get()))) {
-			local_filter_or_cond_may_throw = true;
-		}
-	} else if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			   plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			   plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-		for (const auto &c : static_cast<const LogicalComparisonJoin *>(plan.get())->conditions) {
-			if (c && !IsGuaranteedNonThrowingOptimizerExpr(c.get())) {
-				local_filter_or_cond_may_throw = true;
-				break;
-			}
-		}
-	}
-	const bool base_anc_throwing = ancestor_has_throwing || local_filter_or_cond_may_throw;
+	const bool base_anc_throwing =
+		ancestor_has_throwing || OperatorLocalConditionMayThrow(plan.get());
 
 	auto child_anc_throwing = [&](size_t child_idx) -> bool {
-		if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-			plan->children.size() == 2) {
-			const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
-			if (child_idx == 0) {
-				const bool right_throws =
-					(j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
-					!j->dependent &&
-					!IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true);
-				return base_anc_throwing || right_throws;
-			}
-			if (child_idx == 1) {
-				return base_anc_throwing ||
-					   !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
-			}
-		} else if (plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-				   plan->children.size() == 2) {
-			const size_t other = (child_idx == 0) ? 1 : 0;
-			return base_anc_throwing ||
-				   !IsSubplanGuaranteedNonThrowing(plan->children[other].get(), true);
-		}
-		return base_anc_throwing;
+		return ChildAncestorMayThrow(plan.get(), child_idx, base_anc_throwing);
 	};
 
 	bool left_already_rewritten = false;

@@ -1,5 +1,6 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 #include "expression/expression.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -580,8 +581,14 @@ TryCompileRangeJoinNode(const std::vector<Expression *> &residuals,
 	return true;
 }
 
-static bool
-IsPhysicalDummyRootedGate(const PhysicalOperator &op);
+using yaap::IsPhysicalExplicitOnetimeGate;
+using yaap::IsPhysicalPlanTimePullUpEmpty;
+
+static inline bool
+IsPhysicalDummyRootedGate(const PhysicalOperator &op) noexcept
+{
+	return yaap::IsPhysicalDummyGateSubtree(&op);
+}
 
 static bool
 IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op);
@@ -1512,26 +1519,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			lctx.builder->RegisterDummyGateChannel(hj_ch_id, build_pid);
 		if (!swap_sides && hj_build_is_gate)
 		{
-			const uint32_t b_first = right_first_pid;
-			const uint32_t b_end = right_end_pid;
-			const uint32_t p_first = left_first_pid;
-			const uint32_t p_end = left_end_pid;
-			const auto &probe_gates = lctx.builder->Pipeline(probe_pid).gate_channels;
-			for (const auto &dg : lctx.builder->DummyGateChannels())
-			{
-				if (dg.build_pipeline_id < p_first || dg.build_pipeline_id >= p_end)
-					continue;
-				if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
-					continue;
-				for (uint32_t bpid = b_first; bpid < b_end; ++bpid)
-				{
-					if (bpid == dg.build_pipeline_id ||
-						lctx.builder->DependsOnMeta(dg.build_pipeline_id, bpid))
-						continue;
-					lctx.builder->AddDependency(bpid, dg.build_pipeline_id);
-					lctx.builder->AddGateChannel(bpid, dg.channel_id);
-				}
-			}
+			lctx.builder->WireInnerToOuterGateDependencies(
+				probe_pid, left_first_pid, left_end_pid, right_first_pid, right_end_pid);
 		}
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
@@ -1602,149 +1591,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		}
 	}
 	return true;
-}
-
-static bool
-IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
-{
-	return op.type == yaap::PhysicalOperatorType::PROJECTION &&
-		   static_cast<const PhysicalProjection &>(op).is_onetime_gate;
-}
-
-static bool
-PhysicalExprListHasPlanTimeFalseOrNull(const std::vector<Expression *> &exprs) noexcept
-{
-	for (const Expression *e : exprs)
-	{
-		if (e == nullptr || e->type != ExpressionType::BOUND_CONSTANT)
-			continue;
-		const auto *c = static_cast<const BoundConstantExpression *>(e);
-		if (c->IsFromRuntimeContradiction() || (c->IsRuntimeDerived() && !c->IsFromNotNullTest()))
-			continue;
-		if (c->IsNull())
-			return true;
-		if (c->return_type.id == yaap::core::LogicalTypeId::BOOLEAN &&
-			((c->val.HasInt64() && c->val.GetInt64() == 0) ||
-			 c->Text() == "false" || c->Text() == "FALSE" || c->Text() == "f" || c->Text() == "0"))
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
-IsPhysicalPlanTimePullUpEmpty(const PhysicalOperator &op) noexcept
-{
-	switch (op.type)
-	{
-		case yaap::PhysicalOperatorType::LIMIT:
-		case yaap::PhysicalOperatorType::WINDOW:
-		case yaap::PhysicalOperatorType::DISTINCT:
-		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
-		case yaap::PhysicalOperatorType::SET_OPERATION:
-		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
-		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
-			return false;
-		case yaap::PhysicalOperatorType::VALUES_SCAN:
-			return static_cast<const PhysicalValuesScan &>(op).rows.empty();
-		case yaap::PhysicalOperatorType::TABLE_SCAN:
-			return PhysicalExprListHasPlanTimeFalseOrNull(
-				static_cast<const PhysicalTableScan &>(op).filters);
-		case yaap::PhysicalOperatorType::FILTER:
-		{
-			const auto &flt = static_cast<const PhysicalFilter &>(op);
-			if (PhysicalExprListHasPlanTimeFalseOrNull(flt.expressions))
-				return true;
-			return flt.children.size() == 1 && flt.children[0] != nullptr &&
-				   IsPhysicalPlanTimePullUpEmpty(*flt.children[0]);
-		}
-		case yaap::PhysicalOperatorType::PROJECTION:
-		case yaap::PhysicalOperatorType::ORDER_BY:
-		case yaap::PhysicalOperatorType::EXPAND_ROWS:
-			return op.children.size() == 1 && op.children[0] != nullptr &&
-				   IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
-		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-			return op.children.size() == 2 && op.children[0] != nullptr && op.children[1] != nullptr &&
-				   (IsPhysicalPlanTimePullUpEmpty(*op.children[0]) ||
-					IsPhysicalPlanTimePullUpEmpty(*op.children[1]));
-		case yaap::PhysicalOperatorType::HASH_JOIN:
-		{
-			const auto &hj = static_cast<const PhysicalHashJoin &>(op);
-			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
-				return false;
-			if (hj.join_type == yaap::JOIN_INNER &&
-				PhysicalExprListHasPlanTimeFalseOrNull(hj.conditions))
-				return true;
-			const bool l_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
-			const bool r_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[1]);
-			if (hj.join_type == yaap::JOIN_INNER || hj.join_type == yaap::JOIN_SEMI)
-				return l_empty || r_empty;
-			if (hj.join_type == yaap::JOIN_LEFT || hj.join_type == yaap::JOIN_ANTI ||
-				hj.join_type == yaap::JOIN_MARK || hj.join_type == yaap::JOIN_SINGLE)
-				return l_empty;
-			if (hj.join_type == yaap::JOIN_RIGHT)
-				return r_empty;
-			if (hj.join_type == yaap::JOIN_FULL)
-				return l_empty && r_empty;
-			return false;
-		}
-		default:
-			return false;
-	}
-}
-
-static bool
-IsPhysicalDummyRootedGate(const PhysicalOperator &op)
-{
-	if (IsPhysicalExplicitOnetimeGate(op))
-		return true;
-	const PhysicalOperator *cur = &op;
-	while (cur != nullptr)
-	{
-		switch (cur->type)
-		{
-			case yaap::PhysicalOperatorType::DUMMY_SCAN:
-				return true;
-			case yaap::PhysicalOperatorType::FILTER:
-			case yaap::PhysicalOperatorType::PROJECTION:
-				if (cur->children.size() != 1 || cur->children[0] == nullptr)
-					return false;
-				cur = cur->children[0].get();
-				continue;
-			case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-				return cur->children.size() == 2 &&
-					   cur->children[0] != nullptr &&
-					   cur->children[1] != nullptr &&
-					   IsPhysicalDummyRootedGate(*cur->children[0]) &&
-					   IsPhysicalDummyRootedGate(*cur->children[1]);
-			case yaap::PhysicalOperatorType::HASH_JOIN:
-			{
-				const auto &hj = static_cast<const PhysicalHashJoin &>(*cur);
-				if (cur->children.size() == 2 && cur->children[0] != nullptr)
-				{
-					if (hj.join_type == yaap::JOIN_INNER)
-					{
-						return cur->children[1] != nullptr &&
-							   IsPhysicalDummyRootedGate(*cur->children[0]) &&
-							   IsPhysicalDummyRootedGate(*cur->children[1]);
-					}
-					if (hj.join_type == yaap::JOIN_SEMI ||
-						hj.join_type == yaap::JOIN_SINGLE ||
-						hj.join_type == yaap::JOIN_ANTI ||
-						hj.join_type == yaap::JOIN_MARK)
-					{
-						cur = cur->children[0].get();
-						continue;
-					}
-				}
-				return false;
-			}
-			default:
-				return false;
-		}
-	}
-	return false;
 }
 
 static bool
@@ -2037,22 +1883,8 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		/* Preserve inner-to-outer One-Time Filter evaluation order (e.g. pulled-up
 		 * subquery gate `Gate1` before outer query gate `Gate2`) while still letting
 		 * both `Gate1` and `Gate2` short-circuit the probe scan before scanning rows. */
-		const auto &probe_gates = lctx.builder->Pipeline(probe_child.pipeline_id).gate_channels;
-		for (const auto &dg : lctx.builder->DummyGateChannels())
-		{
-			if (dg.build_pipeline_id < probe_first_pid || dg.build_pipeline_id >= probe_end_pid)
-				continue;
-			if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
-				continue;
-			for (uint32_t bpid = build_first_pid; bpid < build_end_pid; ++bpid)
-			{
-				if (bpid == dg.build_pipeline_id ||
-					lctx.builder->DependsOnMeta(dg.build_pipeline_id, bpid))
-					continue;
-				lctx.builder->AddDependency(bpid, dg.build_pipeline_id);
-				lctx.builder->AddGateChannel(bpid, dg.channel_id);
-			}
-		}
+		lctx.builder->WireInnerToOuterGateDependencies(
+			probe_child.pipeline_id, probe_first_pid, probe_end_pid, build_first_pid, build_end_pid);
 	}
 	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
 	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)

@@ -16,6 +16,22 @@ namespace yaap {
 
 namespace {
 
+bool
+IsMarkerPolarityWrapperName(const std::string &name, bool &flip) noexcept
+{
+	if (name == "is_true" || name == "is_not_false")
+	{
+		flip = false;
+		return true;
+	}
+	if (name == "is_false" || name == "is_not_true")
+	{
+		flip = true;
+		return true;
+	}
+	return false;
+}
+
 LogicalOperator *
 SkipTransparentOperators(LogicalOperator *input)
 {
@@ -258,22 +274,9 @@ PushExistsStyleMarkFilterIntoProjection(
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
 	}
 
-	auto is_uncorr_single_link = [](const LogicalOperator *op) -> bool {
-		if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			op->children.size() != 2 || !op->children[0] || !op->children[1])
-		{
-			return false;
-		}
-		const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
-		return sj->join_type == JOIN_SINGLE &&
-			   !sj->dependent &&
-			   !sj->has_mark_index &&
-			   sj->conditions.empty() &&
-			   !SubtreeContainsDelimGet(sj->children[1].get());
-	};
 	const LogicalOperator *cursor = projection->children[0].get();
 	bool has_single_chain = false;
-	while (is_uncorr_single_link(cursor))
+	while (IsUncorrelatedSingleJoinLink(cursor))
 	{
 		has_single_chain = true;
 		cursor = cursor->children[0].get();
@@ -503,18 +506,15 @@ NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan, bool *cha
 					safe_left.reserve(push_left_filters.size());
 					for (auto &lf : push_left_filters)
 					{
-						const bool may_throw = !IsGuaranteedNonThrowingOptimizerExpr(lf.get());
-						if (may_throw &&
-							(hold_throwing_for_single ||
-							 (hold_runtime_folded_throwing &&
-							  ExprHasNonNotNullRuntimeDerivedConst(lf.get()))))
-						{
+						const bool hold =
+							(hold_throwing_for_single &&
+							 !IsGuaranteedNonThrowingOptimizerExpr(lf.get())) ||
+							ShouldHoldRuntimeFoldedThrowingFilter(
+								lf.get(), hold_runtime_folded_throwing, /*strict_non_throwing=*/true);
+						if (hold)
 							remaining_filters.push_back(std::move(lf));
-						}
 						else
-						{
 							safe_left.push_back(std::move(lf));
-						}
 					}
 					push_left_filters = std::move(safe_left);
 				}
@@ -652,11 +652,10 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 					else if (expression->type == ExpressionType::BOUND_FUNCTION)
 					{
 						auto *fn = static_cast<BoundFunctionExpression *>(expression.get());
+						bool dummy_flip = false;
 						if (fn->children.size() == 1 && fn->children[0] &&
 							fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
-							(fn->function_name == "is_true" || fn->function_name == "is_false" ||
-							 fn->function_name == "is_not_true" ||
-							 fn->function_name == "is_not_false"))
+							IsMarkerPolarityWrapperName(fn->function_name, dummy_flip))
 						{
 							is_standalone_mark_test = true;
 						}
@@ -818,14 +817,12 @@ ExtractMarkerFilterPolarity(Expression *expression, TableIndex mark_index, bool 
 		return false;
 	}
 
-	if (function->function_name == "is_true" || function->function_name == "is_not_false")
-		return true;
-	if (function->function_name == "is_false" || function->function_name == "is_not_true")
-	{
+	bool flip = false;
+	if (!IsMarkerPolarityWrapperName(function->function_name, flip))
+		return false;
+	if (flip)
 		positive = !positive;
-		return true;
-	}
-	return false;
+	return true;
 }
 
 void

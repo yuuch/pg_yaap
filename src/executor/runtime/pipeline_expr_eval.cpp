@@ -157,6 +157,23 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 	}
 }
 
+namespace {
+
+[[noreturn]] void
+RaiseExprEvalError(int host_sqlstate, CoreErrorCode err_code, const char *err_buf)
+{
+	const int final_sqlstate =
+		host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
+	if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
+		std::strncmp(err_buf, "pg_yaap:", 8) != 0)
+	{
+		YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
+	}
+	YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
+}
+
+}  // namespace
+
 void
 EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState &scratch)
 {
@@ -228,16 +245,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: unexpected expression evaluation exception");
 	}
 	if (!ok)
-	{
-		const int final_sqlstate =
-			host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
-		if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
-			std::strncmp(err_buf, "pg_yaap:", 8) != 0)
-		{
-			YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
-		}
-		YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
-	}
+		RaiseExprEvalError(host_sqlstate, err_code, err_buf);
 }
 
 uint16_t
@@ -299,16 +307,7 @@ EvalExprProgramSelect(ExecCtx &ctx,
 		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: unexpected filter evaluation exception");
 	}
 	if (!ok)
-	{
-		const int final_sqlstate =
-			host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
-		if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
-			std::strncmp(err_buf, "pg_yaap:", 8) != 0)
-		{
-			YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
-		}
-		YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
-	}
+		RaiseExprEvalError(host_sqlstate, err_code, err_buf);
 	return out_count;
 }
 

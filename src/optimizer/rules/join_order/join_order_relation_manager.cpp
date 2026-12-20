@@ -21,56 +21,10 @@ JoinOrderOptimizer::Pass() const
 
 namespace {
 
-bool
+inline bool
 SubtreeGatedByDummyOrOnetimeGate(const LogicalOperator *op) noexcept
 {
-	if (!op) {
-		return false;
-	}
-	if (IsOnetimeGateOperator(op) || IsDummyRootedGateSubtree(op)) {
-		return true;
-	}
-	switch (op->type) {
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_ORDER:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-		case LogicalOperatorType::LOGICAL_WINDOW:
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			return op->children.size() == 1 &&
-				   SubtreeGatedByDummyOrOnetimeGate(op->children[0].get());
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-			return !static_cast<const LogicalAggregate *>(op)->groups.empty() &&
-				   op->children.size() == 1 &&
-				   SubtreeGatedByDummyOrOnetimeGate(op->children[0].get());
-		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-			return op->children.size() == 2 &&
-				   (SubtreeGatedByDummyOrOnetimeGate(op->children[0].get()) ||
-					SubtreeGatedByDummyOrOnetimeGate(op->children[1].get()));
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			if (op->children.size() != 2) {
-				return false;
-			}
-			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
-			if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
-				return SubtreeGatedByDummyOrOnetimeGate(op->children[0].get()) ||
-					   SubtreeGatedByDummyOrOnetimeGate(op->children[1].get());
-			}
-			if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
-				j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE) {
-				return SubtreeGatedByDummyOrOnetimeGate(op->children[0].get());
-			}
-			if (j->join_type == JOIN_RIGHT) {
-				return SubtreeGatedByDummyOrOnetimeGate(op->children[1].get());
-			}
-			return false;
-		}
-		default:
-			return false;
-	}
+	return IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true);
 }
 
 bool

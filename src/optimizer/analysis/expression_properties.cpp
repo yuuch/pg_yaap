@@ -855,113 +855,70 @@ ExprUsesHostAdapterFunction(const Expression *expr) noexcept
 	}
 }
 
-bool
-ExprHasRuntimeDerivedConst(const Expression *expr) noexcept
+uint8_t
+GetExprConstProvenance(const Expression *expr) noexcept
 {
 	if (!expr)
-		return false;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_CONSTANT:
-			return static_cast<const BoundConstantExpression *>(expr)->IsRuntimeDerived();
-		case ExpressionType::BOUND_CAST:
-			return ExprHasRuntimeDerivedConst(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			for (const auto &c : fn->children)
-			{
-				if (ExprHasRuntimeDerivedConst(c.get()))
-					return true;
-			}
-			return ExprHasRuntimeDerivedConst(fn->filter_expr.get());
-		}
-		case ExpressionType::BOUND_CONJUNCTION:
-			for (const auto &c : static_cast<const BoundConjunctionExpression *>(expr)->children)
-			{
-				if (ExprHasRuntimeDerivedConst(c.get()))
-					return true;
-			}
-			return false;
-		case ExpressionType::BOUND_CASE: {
-			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
-			for (const auto &chk : cs->case_checks)
-			{
-				if (ExprHasRuntimeDerivedConst(chk.when_expr.get()) ||
-					ExprHasRuntimeDerivedConst(chk.then_expr.get()))
-				{
-					return true;
-				}
-			}
-			return ExprHasRuntimeDerivedConst(cs->else_expr.get());
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
-			for (const auto &c : agg->children)
-			{
-				if (ExprHasRuntimeDerivedConst(c.get()))
-					return true;
-			}
-			return ExprHasRuntimeDerivedConst(agg->filter_expr.get());
-		}
-		default:
-			return false;
-	}
-}
-
-bool
-ExprHasNonNotNullRuntimeDerivedConst(const Expression *expr) noexcept
-{
-	if (!expr)
-		return false;
+		return kConstProvNone;
 	switch (expr->type)
 	{
 		case ExpressionType::BOUND_CONSTANT: {
 			const auto *c = static_cast<const BoundConstantExpression *>(expr);
-			return c->IsRuntimeDerived() && !c->IsFromNotNullTest();
+			if (!c->IsRuntimeDerived())
+				return kConstProvNone;
+			return c->IsFromNotNullTest()
+				? kConstProvRuntimeDerived
+				: static_cast<uint8_t>(kConstProvRuntimeDerived | kConstProvNonNotNullRuntime);
 		}
 		case ExpressionType::BOUND_CAST:
-			return ExprHasNonNotNullRuntimeDerivedConst(
+			return GetExprConstProvenance(
 				static_cast<const BoundCastExpression *>(expr)->child.get());
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			uint8_t flags = GetExprConstProvenance(fn->filter_expr.get());
 			for (const auto &c : fn->children)
 			{
-				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
-					return true;
+				flags |= GetExprConstProvenance(c.get());
+				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
+					return flags;
 			}
-			return ExprHasNonNotNullRuntimeDerivedConst(fn->filter_expr.get());
+			return flags;
 		}
-		case ExpressionType::BOUND_CONJUNCTION:
+		case ExpressionType::BOUND_CONJUNCTION: {
+			uint8_t flags = kConstProvNone;
 			for (const auto &c : static_cast<const BoundConjunctionExpression *>(expr)->children)
 			{
-				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
-					return true;
+				flags |= GetExprConstProvenance(c.get());
+				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
+					return flags;
 			}
-			return false;
+			return flags;
+		}
 		case ExpressionType::BOUND_CASE: {
 			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			uint8_t flags = GetExprConstProvenance(cs->else_expr.get());
 			for (const auto &chk : cs->case_checks)
 			{
-				if (ExprHasNonNotNullRuntimeDerivedConst(chk.when_expr.get()) ||
-					ExprHasNonNotNullRuntimeDerivedConst(chk.then_expr.get()))
-				{
-					return true;
-				}
+				flags |= GetExprConstProvenance(chk.when_expr.get());
+				flags |= GetExprConstProvenance(chk.then_expr.get());
+				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
+					return flags;
 			}
-			return ExprHasNonNotNullRuntimeDerivedConst(cs->else_expr.get());
+			return flags;
 		}
 		case ExpressionType::BOUND_AGGREGATE: {
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			uint8_t flags = GetExprConstProvenance(agg->filter_expr.get());
 			for (const auto &c : agg->children)
 			{
-				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
-					return true;
+				flags |= GetExprConstProvenance(c.get());
+				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
+					return flags;
 			}
-			return ExprHasNonNotNullRuntimeDerivedConst(agg->filter_expr.get());
+			return flags;
 		}
 		default:
-			return false;
+			return kConstProvNone;
 	}
 }
 

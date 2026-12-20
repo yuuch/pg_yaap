@@ -41,11 +41,19 @@ struct LogicalProperties {
 	bool contains_recursive_cte = false;
 };
 
+bool WindowHasRangeOffset(const WindowExprNode &we) noexcept;
 bool WindowClausesMayThrow(const LogicalWindow &window) noexcept;
 bool WindowExprMayThrow(const WindowExprNode &we) noexcept;
 bool LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
 									 const LogicalWindow &win) noexcept;
 bool ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child);
+bool OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept;
+bool ChildAncestorMayThrow(const LogicalOperator *op,
+						   size_t child_idx,
+						   bool base_anc_throwing) noexcept;
+bool ShouldHoldRuntimeFoldedThrowingFilter(const Expression *expr,
+										   bool sibling_may_gate,
+										   bool strict_non_throwing = false) noexcept;
 
 bool IsSubplanProvablyAtMostOneRow(const LogicalOperator *op);
 
@@ -55,9 +63,11 @@ bool IsSubtreeStaticallyEmpty(const LogicalOperator *op,
 bool IsSubtreePullUpEmpty(const LogicalOperator *op, bool plan_time_only = false);
 
 bool SubtreeBlocksSubqueryPullup(const LogicalOperator *op) noexcept;
+bool IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept;
 
 bool IsOnetimeGateOperator(const LogicalOperator *op) noexcept;
-bool IsDummyRootedGateSubtree(const LogicalOperator *op) noexcept;
+bool IsDummyRootedGateSubtree(const LogicalOperator *op,
+							  bool include_row_gates_and_joins = false) noexcept;
 
 bool IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 									bool allow_single_join_if_at_most_one = false,

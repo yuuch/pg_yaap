@@ -43,8 +43,25 @@ bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 bool ExprContainsNoExecAcl(const Expression *expr) noexcept;
 bool ExprListHasNoExecAcl(const std::vector<std::unique_ptr<Expression>> &exprs) noexcept;
 bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
-bool ExprHasRuntimeDerivedConst(const Expression *expr) noexcept;
-bool ExprHasNonNotNullRuntimeDerivedConst(const Expression *expr) noexcept;
+enum ConstProvenanceFlags : uint8_t {
+	kConstProvNone                  = 0,
+	kConstProvRuntimeDerived        = 1u << 0,
+	kConstProvNonNotNullRuntime     = 1u << 1,
+};
+
+uint8_t GetExprConstProvenance(const Expression *expr) noexcept;
+
+inline bool
+ExprHasRuntimeDerivedConst(const Expression *expr) noexcept
+{
+	return (GetExprConstProvenance(expr) & kConstProvRuntimeDerived) != 0;
+}
+
+inline bool
+ExprHasNonNotNullRuntimeDerivedConst(const Expression *expr) noexcept
+{
+	return (GetExprConstProvenance(expr) & kConstProvNonNotNullRuntime) != 0;
+}
 
 enum class NullEvalState : uint8_t {
 	ALWAYS_NULL = 0,

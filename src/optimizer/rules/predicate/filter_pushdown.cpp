@@ -587,7 +587,7 @@ FilterPushdown::PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_pla
 			safe.reserve(side_filters.size());
 			for (auto &f : side_filters)
 			{
-				if (ExprMayThrow(f.get()) && ExprHasNonNotNullRuntimeDerivedConst(f.get()))
+				if (ShouldHoldRuntimeFoldedThrowingFilter(f.get(), sibling_may_gate))
 					keep_filters.push_back(std::move(f));
 				else
 					safe.push_back(std::move(f));
@@ -670,24 +670,10 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
 	}
 
-	auto is_uncorr_single_link = [](const LogicalOperator *op) -> bool {
-		if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			op->children.size() != 2 || !op->children[0] || !op->children[1])
-		{
-			return false;
-		}
-		const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
-		return sj->join_type == JOIN_SINGLE &&
-			   !sj->dependent &&
-			   !sj->has_mark_index &&
-			   sj->conditions.empty() &&
-			   !SubtreeContainsDelimGet(sj->children[1].get());
-	};
-
 	std::set<size_t> chain_single_tables;
 	const LogicalOperator *cursor = projection->children[0].get();
 	bool has_single_chain = false;
-	while (is_uncorr_single_link(cursor))
+	while (IsUncorrelatedSingleJoinLink(cursor))
 	{
 		has_single_chain = true;
 		CollectOutputTables(cursor->children[1].get(), chain_single_tables);
@@ -1286,7 +1272,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				safe.reserve(side_filters.size());
 				for (auto &f : side_filters)
 				{
-					if (ExprMayThrow(f.get()) && ExprHasNonNotNullRuntimeDerivedConst(f.get()))
+					if (ShouldHoldRuntimeFoldedThrowingFilter(f.get(), sibling_may_gate))
 						keep_filters.push_back(std::move(f));
 					else
 						safe.push_back(std::move(f));
@@ -1410,24 +1396,11 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 			join->conditions.empty() &&
 			join->children.size() == 2 && join->children[0] && join->children[1])
 		{
-			auto is_uncorr_single_link = [](const LogicalOperator *op) -> bool {
-				if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-					op->children.size() != 2 || !op->children[0] || !op->children[1])
-				{
-					return false;
-				}
-				const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
-				return sj->join_type == JOIN_SINGLE &&
-					   !sj->dependent &&
-					   !sj->has_mark_index &&
-					   sj->conditions.empty() &&
-					   !SubtreeContainsDelimGet(sj->children[1].get());
-			};
 			std::vector<LogicalOperator *> single_chain;
 			std::set<size_t> chain_single_tables;
 			bool chain_all_safe = true;
 			LogicalOperator *cursor = join_plan.get();
-			while (is_uncorr_single_link(cursor))
+			while (IsUncorrelatedSingleJoinLink(cursor))
 			{
 				single_chain.push_back(cursor);
 				CollectOutputTables(cursor->children[1].get(), chain_single_tables);
@@ -1532,7 +1505,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 						std::vector<std::unique_ptr<LogicalOperator>> extracted_singles;
 						std::set<size_t> extracted_single_tables;
 						std::unique_ptr<LogicalOperator> *slot = &join_plan;
-						while (*slot && is_uncorr_single_link(slot->get()))
+						while (*slot && IsUncorrelatedSingleJoinLink(slot->get()))
 						{
 							std::set<size_t> s_out;
 							CollectOutputTables((*slot)->children[1].get(), s_out);
