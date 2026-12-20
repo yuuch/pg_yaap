@@ -284,6 +284,23 @@ public:
 			gc.push_back(cid);
 	}
 
+	struct DummyGateChannelEntry {
+		pipeline::SharedChannelId channel_id = pipeline::kInvalidRuntimeId;
+		uint32_t build_pipeline_id = kInvalidDraftPipeline;
+	};
+
+	void RegisterDummyGateChannel(pipeline::SharedChannelId cid, uint32_t build_pid)
+	{
+		if (cid == pipeline::kInvalidRuntimeId || build_pid >= pipelines_.size())
+			return;
+		dummy_gate_channels_.push_back(DummyGateChannelEntry{cid, build_pid});
+	}
+
+	const std::vector<DummyGateChannelEntry> &DummyGateChannels() const noexcept
+	{
+		return dummy_gate_channels_;
+	}
+
 	uint32_t EmitLeafSource(
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
@@ -782,6 +799,7 @@ private:
 	std::vector<DraftMetaPipeline>           meta_pipelines_;
 	std::vector<pipeline::SharedChannelSpec> channels_;
 	std::vector<pipeline::RuntimeFilterSpec> runtime_filters_;
+	std::vector<DummyGateChannelEntry>       dummy_gate_channels_;
 	pipeline::OperatorId                     next_operator_id_ = 0;
 };
 

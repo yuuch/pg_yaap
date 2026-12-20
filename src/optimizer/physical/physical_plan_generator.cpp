@@ -28,7 +28,60 @@ std::string ExprColumnName(Expression *expr, const std::string &fallback) {
 	return (col != nullptr && !col->column_name.empty()) ? col->column_name : fallback;
 }
 
+bool IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept {
+	const PhysicalOperator *cur = op;
+	while (cur != nullptr) {
+		switch (cur->type) {
+			case PhysicalOperatorType::DUMMY_SCAN:
+				return true;
+			case PhysicalOperatorType::PROJECTION:
+				if (static_cast<const PhysicalProjection *>(cur)->is_onetime_gate)
+					return true;
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case PhysicalOperatorType::FILTER:
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case PhysicalOperatorType::CROSS_PRODUCT:
+				return cur->children.size() == 2 &&
+					   cur->children[0] != nullptr &&
+					   cur->children[1] != nullptr &&
+					   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
+					   IsPhysicalDummyGateSubtree(cur->children[1].get());
+			case PhysicalOperatorType::HASH_JOIN: {
+				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
+				if (cur->children.size() != 2 || cur->children[0] == nullptr)
+					return false;
+				if (hj->join_type == JOIN_INNER) {
+					return cur->children[1] != nullptr &&
+						   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
+						   IsPhysicalDummyGateSubtree(cur->children[1].get());
+				}
+				if (hj->join_type == JOIN_SEMI ||
+					hj->join_type == JOIN_ANTI ||
+					hj->join_type == JOIN_MARK ||
+					hj->join_type == JOIN_SINGLE) {
+					cur = cur->children[0].get();
+					continue;
+				}
+				return false;
+			}
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
 bool ChooseHashJoinBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) {
+	const bool left_gate = IsPhysicalDummyGateSubtree(&left);
+	const bool right_gate = IsPhysicalDummyGateSubtree(&right);
+	if (left_gate != right_gate)
+		return left_gate;
 	if (left.estimated_cardinality != right.estimated_cardinality)
 		return left.estimated_cardinality < right.estimated_cardinality;
 	return left.outputs.size() < right.outputs.size();
@@ -665,12 +718,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
 	}
 	auto left = CreatePlan(*op.children[0]);
 	auto right = CreatePlan(*op.children[1]);
-	auto is_onetime_gate = [](const PhysicalOperator *p) noexcept {
-		return p != nullptr &&
-			   p->type == PhysicalOperatorType::PROJECTION &&
-			   static_cast<const PhysicalProjection *>(p)->is_onetime_gate;
-	};
-	if (!is_onetime_gate(left.get()) && !is_onetime_gate(right.get()) &&
+	if (!IsPhysicalDummyGateSubtree(left.get()) && !IsPhysicalDummyGateSubtree(right.get()) &&
 		(IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get()))) {
 		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), op.estimated_cardinality);
 	}

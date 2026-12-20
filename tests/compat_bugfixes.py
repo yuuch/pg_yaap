@@ -4035,6 +4035,7 @@ def main():
         test_sqlsmith_run_49844975630_fixes()
         test_sqlsmith_run_50097_50099_fixes()
         test_sqlsmith_run_50274457533_fixes()
+        test_sqlsmith_run_50510291486_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4857,6 +4858,351 @@ GRANT SELECT ON ALL TABLES IN SCHEMA {SCHEMA} TO {unpriv_role};
         )
     finally:
         run_sql(f'DROP ROLE IF EXISTS {unpriv_role};')
+
+
+def test_sqlsmith_run_50510291486_fixes():
+    """Regression coverage for Nightly SQLsmith Run #50510291486 & Issues #135-#144."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r50510_one (
+  val smallint NOT NULL
+);
+INSERT INTO r50510_one VALUES (7);
+
+CREATE TABLE r50510_ext (
+  id int PRIMARY KEY,
+  i2 smallint,
+  f8 float8,
+  b bool,
+  dt date,
+  ts timestamp,
+  utf8_s text,
+  bad_flags text,
+  bad_spc text
+);
+INSERT INTO r50510_ext VALUES
+  (1, 7,  1.5,  true,  '2026-01-10', '2026-01-10 08:00:00', '中文_utf8', 'bad_range_flags', 'no_such_spc_50510_a'),
+  (2, 12, 2.25, false, '2026-02-15', '2026-02-15 09:30:00', '中文_utf8', 'bad_range_flags', 'no_such_spc_50510_b'),
+  (3, 7,  0.5,  true,  '2026-03-20', '2026-03-20 11:45:00', '中文_utf8', 'bad_range_flags', 'no_such_spc_50510_c');
+
+CREATE TABLE r50510_outer (
+  id int PRIMARY KEY,
+  k smallint,
+  grp int NOT NULL,
+  v int,
+  b bool NOT NULL,
+  s text NOT NULL,
+  ship_dt date NOT NULL
+);
+INSERT INTO r50510_outer VALUES
+  (1, 7,    1, 10, true,  'alpha', '2026-01-05'),
+  (2, NULL, 2, NULL, false, 'beta',  '2026-01-12'),
+  (3, 99,   1, 30, true,  'gamma', '2026-02-01'),
+  (4, 7,    3, 40, false, 'delta', '2026-03-01');
+
+CREATE TABLE r50510_inner (
+  id int PRIMARY KEY,
+  grp int NOT NULL,
+  val int NOT NULL,
+  payload text NOT NULL
+);
+INSERT INTO r50510_inner
+SELECT g, (g % 4) + 1, g * 10, 'p_' || g
+FROM generate_series(1, 32) g;
+
+ANALYZE r50510_one;
+ANALYZE r50510_ext;
+ANALYZE r50510_outer;
+ANALYZE r50510_inner;
+""")
+    force_strict = "SET pg_yaap.routing_mode = 'force';\nSET pg_yaap.numeric_mode = 'strict';\n"
+
+    # 1. Subgroup A1 (#137 1752ae5c6f5b, #140 caf4baa5f8d5, #143 63df5fc4c714):
+    #    ExtractDecorrelatedEquality rejects 0-table vs mixed outer+inner equalities so inner
+    #    column bindings are properly materialized instead of lifted unrewritten above Projection.
+    assert_parity(
+        'r50510_issue137_lateral_equality_0table_vs_outer_case',
+        'SELECT ref_0.id FROM r50510_outer AS ref_0, '
+        'LATERAL ('
+        '  SELECT 1 AS c2 '
+        '  WHERE (SELECT val FROM r50510_one) = '
+        '        CASE WHEN ref_0.k IS NULL THEN NULL '
+        '             ELSE (SELECT i2 FROM r50510_ext ORDER BY id LIMIT 1) END'
+        ') AS subq_0 ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_issue140_exists_mixed_outer_inner_eq_now_multirow_sublink',
+        'SELECT NULL AS c2 FROM r50510_outer AS sample_0 '
+        'WHERE EXISTS ('
+        '  SELECT FROM r50510_inner AS ref_0 '
+        '  WHERE pg_catalog.make_timestamptz(2026, sample_0.id, ref_0.grp, 1, 1, '
+        '          (SELECT f8 FROM r50510_ext)) = pg_catalog.now()'
+        ');',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue143_exists_bpchar_mixed_outer_inner_eq_null_sublink',
+        'SELECT ref_0.id FROM r50510_outer AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT FROM r50510_inner AS sample_0 '
+        '  WHERE pg_catalog.bpchar((SELECT NULL), sample_0.grp, ref_0.b) = (SELECT NULL)'
+        ') ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # 2. Subgroup A2 (#136 4c6f98e9c9db, #141 d5ddd1ffc597, #142 1a93505dc487,
+    #    #144 bd3cae2ee304, cddfb58a3f05, dd85e7e77cba):
+    #    PruneRequiredColumns forwards parent required passthrough columns across
+    #    LOGICAL_MATERIALIZED_CTE (from CSE scalar aggregate deduplication) and stacked LOGICAL_WINDOWs.
+    assert_parity(
+        'r50510_issue136_141_144_cse_materialized_cte_window_passthrough_projection',
+        'SELECT '
+        '  ref_0.id, '
+        '  pg_catalog.daterange('
+        '    (SELECT pg_catalog.min(dt) FROM r50510_ext), '
+        '    pg_catalog.min((SELECT pg_catalog.min(dt) FROM r50510_ext)) OVER (ORDER BY ref_0.v)'
+        '  ) AS c1, '
+        '  CASE WHEN pg_catalog.max(CAST(NULL AS float4)) OVER () >= '
+        '            CASE WHEN (SELECT pg_catalog.bit_and(i2) FROM r50510_ext) <> '
+        '                      (SELECT pg_catalog.bit_and(i2) FROM r50510_ext) '
+        '                 THEN NULL ELSE CAST(NULL AS float4) END '
+        '       THEN NULL ELSE ref_0.s END AS c2, '
+        '  pg_catalog.bpchar((SELECT NULL), ref_0.id, '
+        '    COALESCE((SELECT pg_catalog.bool_and(b) FROM r50510_ext), '
+        '             (SELECT pg_catalog.bool_and(b) FROM r50510_ext))) <> '
+        '  pg_catalog.max(CAST((SELECT s FROM r50510_outer ORDER BY id LIMIT 1) AS bpchar)) '
+        '    OVER (ORDER BY ref_0.grp) AS c3 '
+        'FROM r50510_outer AS ref_0 ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue142_dd85e7_stacked_windows_over_cse_materialized_cte',
+        'SELECT '
+        '  ref_0.id, '
+        '  pg_catalog.min((SELECT pg_catalog.min(ts) FROM r50510_ext)) '
+        '    OVER (PARTITION BY ref_0.grp ORDER BY ref_0.grp, ref_0.id) AS w1, '
+        '  pg_catalog.max((SELECT pg_catalog.min(ts) FROM r50510_ext)) '
+        '    OVER (PARTITION BY ref_0.id ORDER BY ref_0.s) AS w2, '
+        '  pg_catalog.max(CAST(NULL AS timestamp)) '
+        '    OVER (PARTITION BY ref_0.s, ref_0.id ORDER BY ref_0.id) AS w3 '
+        'FROM r50510_outer AS ref_0 ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # 3. Subgroup A3 (#135 b2cd0fedca4a, #138 657a1f22888a) & Issue #139 (3b4851230f50):
+    #    - DisableMarkJoinConversionForConsumedMarkers preserves JOIN_MARK markers referenced
+    #      by sibling subtrees / branch guards (including before NormalizeExistsStyleMarkFilters);
+    #    - FilterPushdown JOIN_SINGLE gate extraction keeps mixed extracted+base filters above cp.
+    assert_error(
+        'r50510_issue138_branch_guarded_mark_join_equi_preserved_on_folded_case',
+        'SELECT NULL AS c2 FROM r50510_outer AS sample_0 '
+        'WHERE (SELECT ts FROM r50510_ext) >= pg_catalog.datetimetz_pl('
+        '  sample_0.ship_dt, '
+        '  CASE WHEN EXISTS (SELECT) THEN NULL '
+        '       ELSE COALESCE('
+        '         CASE WHEN CAST(NULL AS circle) <= CAST(NULL AS circle) AND sample_0.s IS NOT NULL '
+        '              THEN CAST(NULL AS timetz) ELSE CAST(NULL AS timetz) END, '
+        '         CASE WHEN EXISTS ('
+        '           SELECT DISTINCT s3.grp, s3.val, sample_0.s '
+        '           FROM r50510_inner AS s3 '
+        '           WHERE sample_0.s = s3.payload '
+        '           LIMIT 10'
+        '         ) THEN CAST(NULL AS timetz) ELSE CAST(NULL AS timetz) END'
+        '       ) END'
+        ');',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_issue138_branch_guarded_mark_join_tablesample_delegates_cleanly',
+        'SELECT NULL AS c2 FROM r50510_outer AS sample_0 '
+        'WHERE (SELECT ts FROM r50510_ext) >= pg_catalog.datetimetz_pl('
+        '  sample_0.ship_dt, '
+        '  CASE WHEN EXISTS (SELECT) THEN NULL '
+        '       ELSE COALESCE('
+        '         CASE WHEN CAST(NULL AS circle) <= CAST(NULL AS circle) AND sample_0.s IS NOT NULL '
+        '              THEN CAST(NULL AS timetz) ELSE CAST(NULL AS timetz) END, '
+        '         CASE WHEN EXISTS ('
+        '           SELECT DISTINCT s3.grp, s3.val, sample_0.s '
+        '           FROM r50510_inner AS s3 TABLESAMPLE system(50) REPEATABLE(7) '
+        '           WHERE sample_0.s ~~ (SELECT payload FROM r50510_inner ORDER BY id LIMIT 1) '
+        '           LIMIT 10'
+        '         ) THEN CAST(NULL AS timetz) ELSE CAST(NULL AS timetz) END'
+        '       ) END'
+        ');',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=False,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_delegates_cleanly',
+        'SELECT sub.id FROM ('
+        '  SELECT r.id, r.v, '
+        '    CASE WHEN (SELECT val FROM r50510_one) <> (SELECT i2 FROM r50510_ext WHERE id = 2) '
+        '           OR (r.k IS NULL '
+        '               AND EXISTS (SELECT 1 FROM r50510_inner WHERE FALSE LIMIT 5) '
+        '               AND CAST(NULL AS xid) = CAST(NULL AS xid) '
+        '               AND EXISTS (SELECT p.payload FROM r50510_inner p '
+        '                           WHERE (SELECT val FROM r50510_one) > (SELECT i2 FROM r50510_ext WHERE id = 2))) '
+        '         THEN r.v ELSE 80 END AS dead_c15 '
+        '  FROM r50510_outer r WHERE r.id IS NOT NULL'
+        ') sub '
+        'WHERE (EXISTS (SELECT) '
+        '   AND EXISTS (SELECT WHERE (SELECT i2 FROM r50510_ext ORDER BY id LIMIT 1) <= '
+        '                            (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
+        '   OR NULL '
+        'ORDER BY sub.id;',
+        expect_yaap=False,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue135_138_chained_equi_mark_joins_in_dead_col_and_or_null_yaap',
+        'SELECT sub.id FROM ('
+        '  SELECT r.id, r.v, '
+        '    CASE WHEN (SELECT val FROM r50510_one) <> (SELECT i2 FROM r50510_ext WHERE id = 2) '
+        '           OR (r.k IS NULL '
+        '               AND EXISTS (SELECT 1 FROM r50510_inner p1 WHERE p1.id = r.id) '
+        '               AND EXISTS (SELECT p2.payload FROM r50510_inner p2 '
+        '                           WHERE p2.id = r.id '
+        '                             AND (SELECT val FROM r50510_one) > (SELECT i2 FROM r50510_ext WHERE id = 2))) '
+        '         THEN r.v ELSE 80 END AS dead_c15 '
+        '  FROM r50510_outer r WHERE r.id IS NOT NULL'
+        ') sub '
+        'WHERE (EXISTS (SELECT 1 FROM r50510_inner i1 WHERE i1.id = sub.id) '
+        '   AND EXISTS (SELECT 1 FROM r50510_inner i2 '
+        '               WHERE i2.id = sub.id '
+        '                 AND (SELECT i2 FROM r50510_ext ORDER BY id LIMIT 1) <= '
+        '                     (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
+        '   OR NULL '
+        'ORDER BY sub.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue135_lateral_hoisted_single_mixed_disjunct_above_gate_cp',
+        'SELECT NULL AS c3 '
+        'FROM r50510_outer AS ref_0, '
+        '     LATERAL (SELECT (SELECT NULL::int) AS c0 FROM (SELECT ref_0.k) AS sub) AS subq_1 '
+        'WHERE (subq_1.c0 IS NULL OR ref_0.v IS NULL) AND subq_1.c0 IS NOT NULL;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_issue139_case_when_exists_then_multirow_scalar_sublink',
+        'SELECT CASE WHEN EXISTS (SELECT) THEN (SELECT id FROM r50510_ext) ELSE NULL END;',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=None,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue139_stacked_windows_case_exists_scalar_sublink_pre_projections',
+        'SELECT '
+        '  ref_0.id, '
+        '  pg_catalog.max(CAST((SELECT ship_dt FROM r50510_outer ORDER BY id LIMIT 1) AS date)) '
+        '    OVER (PARTITION BY ref_0.grp ORDER BY ref_0.k) AS w1, '
+        '  pg_catalog.max(CAST(CASE WHEN EXISTS ('
+        '      SELECT s0.grp, ref_0.k FROM r50510_inner AS s0 '
+        '      WHERE s0.id = ref_0.id '
+        '        AND EXISTS (SELECT 1 FROM r50510_inner AS s1 WHERE s1.grp = s0.grp)'
+        '    ) THEN (SELECT pg_catalog.max(ship_dt) FROM r50510_outer) '
+        '      ELSE CAST(NULL AS date) END AS date)) '
+        '    OVER (PARTITION BY ref_0.k ORDER BY ref_0.grp, ref_0.v, ref_0.id) AS w2 '
+        'FROM r50510_outer AS ref_0 '
+        'WHERE EXISTS (SELECT 1 FROM r50510_inner AS i WHERE i.grp = ref_0.grp) '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # 4. Category B1-B3 (0b7869327ab1, 58a3de8bcba5, 48d2df1b8cd5):
+    #    - 0b7869327ab1: TRUE = FALSE (and COALESCE non-null short-circuit) folds to plan-time FALSE
+    #      so CASE/NULLIF plan-time NULL short-circuits throwing daterange sibling;
+    #    - 58a3de8bcba5: inner pulled-up One-Time Filter runs before outer false One-Time Filter,
+    #      and outer One-Time Filter runs before LIMIT-barrier empty subquery;
+    #    - 48d2df1b8cd5: JoinOrderOptimizer preserves CROSS_PRODUCT gating order when one side is gated.
+    assert_parity(
+        'r50510_0b7869_bool_const_eq_folds_case_nullif_to_plan_false',
+        'SELECT NULL AS c5 FROM r50510_outer AS ref_0 '
+        'WHERE CAST(NULLIF('
+        '        CASE WHEN TRUE = CAST(COALESCE(FALSE, (SELECT b FROM r50510_ext LIMIT 1)) AS bool) '
+        '             THEN CAST(NULL AS box) '
+        '             ELSE pg_catalog.box_mul(CAST(NULL AS box), CAST(NULL AS point)) END, '
+        '        CAST(NULL AS box)) AS box) <= '
+        '      CASE WHEN ref_0.s < ref_0.s THEN NULL ELSE CAST(NULL AS box) END '
+        '  AND pg_catalog.daterange(NULL, NULL, '
+        '        CAST((SELECT pg_catalog.max(bad_flags) FROM r50510_ext) AS text)) IS NOT NULL;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_58a3de_inner_pulled_up_gate_runs_before_outer_false_gate',
+        'SELECT NULL AS c0 FROM ('
+        '  SELECT (SELECT NULL) AS c1 FROM r50510_inner AS ref_0 '
+        '  WHERE pg_catalog.pg_client_encoding() ~~* '
+        '        pg_catalog.to_ascii((SELECT utf8_s FROM r50510_ext WHERE id = 1))'
+        ') AS subq_0 '
+        'WHERE (SELECT id FROM r50510_ext OFFSET 10) IS NOT NULL;',
+        'encoding conversion from UTF8 to ASCII not supported',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_58a3de_outer_onetime_gate_runs_before_limit_barrier_empty_subquery',
+        'SELECT NULL AS c0 '
+        'FROM (SELECT NULL::int AS c0 FROM (SELECT WHERE NULL) AS subq_0 LIMIT ALL) AS subq_1 '
+        'WHERE (SELECT NULL) !~~* (SELECT utf8_s FROM r50510_ext) '
+        '  AND subq_1.c0 IS NOT NULL;',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r50510_48d2df_cross_product_left_throwing_gate_runs_before_right_tablespace_priv',
+        'SELECT NULL AS c3 '
+        'FROM (SELECT FROM r50510_inner AS ref_0 WHERE (SELECT b FROM r50510_ext) LIMIT ALL) AS subq_0, '
+        '     LATERAL (SELECT e.bad_spc AS c0 FROM r50510_ext AS e) AS subq_1 '
+        'WHERE (SELECT b FROM r50510_ext WHERE id = 1) < '
+        '      pg_catalog.has_tablespace_privilege(subq_1.c0, subq_1.c0);',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_48d2df_cross_product_left_false_gate_short_circuits_right_tablespace_priv',
+        'SELECT NULL AS c3 '
+        'FROM (SELECT ref_0.id AS c1 FROM r50510_inner AS ref_0 '
+        '      WHERE FALSE >= (SELECT b FROM r50510_ext OFFSET 10) LIMIT 10) AS subq_0, '
+        '     LATERAL (SELECT e.bad_spc AS c0, subq_0.c1 AS c4 FROM r50510_ext AS e LIMIT 10) AS subq_1 '
+        'WHERE (SELECT b FROM r50510_ext WHERE id = 1) < '
+        '      pg_catalog.has_tablespace_privilege(subq_1.c0, subq_1.c0);',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
 
 
 if __name__ == '__main__':

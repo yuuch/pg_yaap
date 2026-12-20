@@ -1508,6 +1508,31 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		probe_source_op != nullptr &&
 		(swap_sides || hj_build_is_gate || hj_probe_non_throwing || hj_uncorrelated_zero_key_gate))
 	{
+		if (hj_build_is_gate)
+			lctx.builder->RegisterDummyGateChannel(hj_ch_id, build_pid);
+		if (!swap_sides && hj_build_is_gate)
+		{
+			const uint32_t b_first = right_first_pid;
+			const uint32_t b_end = right_end_pid;
+			const uint32_t p_first = left_first_pid;
+			const uint32_t p_end = left_end_pid;
+			const auto &probe_gates = lctx.builder->Pipeline(probe_pid).gate_channels;
+			for (const auto &dg : lctx.builder->DummyGateChannels())
+			{
+				if (dg.build_pipeline_id < p_first || dg.build_pipeline_id >= p_end)
+					continue;
+				if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
+					continue;
+				for (uint32_t bpid = b_first; bpid < b_end; ++bpid)
+				{
+					if (bpid == dg.build_pipeline_id ||
+						lctx.builder->DependsOnMeta(dg.build_pipeline_id, bpid))
+						continue;
+					lctx.builder->AddDependency(bpid, dg.build_pipeline_id);
+					lctx.builder->AddGateChannel(bpid, dg.channel_id);
+				}
+			}
+		}
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
 		 * attaching `hj_ch_id` adds zero extra build-to-build serialization. */
@@ -1691,20 +1716,21 @@ IsPhysicalDummyRootedGate(const PhysicalOperator &op)
 				return cur->children.size() == 2 &&
 					   cur->children[0] != nullptr &&
 					   cur->children[1] != nullptr &&
-					   (IsPhysicalDummyRootedGate(*cur->children[0]) ||
-						IsPhysicalDummyRootedGate(*cur->children[1]));
+					   IsPhysicalDummyRootedGate(*cur->children[0]) &&
+					   IsPhysicalDummyRootedGate(*cur->children[1]);
 			case yaap::PhysicalOperatorType::HASH_JOIN:
 			{
 				const auto &hj = static_cast<const PhysicalHashJoin &>(*cur);
 				if (cur->children.size() == 2 && cur->children[0] != nullptr)
 				{
-					if (hj.join_type == yaap::JOIN_INNER || hj.join_type == yaap::JOIN_SEMI)
+					if (hj.join_type == yaap::JOIN_INNER)
 					{
-						return IsPhysicalDummyRootedGate(*cur->children[0]) ||
-							   (cur->children[1] != nullptr &&
-								IsPhysicalDummyRootedGate(*cur->children[1]));
+						return cur->children[1] != nullptr &&
+							   IsPhysicalDummyRootedGate(*cur->children[0]) &&
+							   IsPhysicalDummyRootedGate(*cur->children[1]);
 					}
-					if (hj.join_type == yaap::JOIN_SINGLE ||
+					if (hj.join_type == yaap::JOIN_SEMI ||
+						hj.join_type == yaap::JOIN_SINGLE ||
 						hj.join_type == yaap::JOIN_ANTI ||
 						hj.join_type == yaap::JOIN_MARK)
 					{
@@ -1922,6 +1948,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	/* Compile the build/gating side FIRST, then compile the probe side so every
 	 * pipeline created inside the probe subtree can depend on and short-circuit
 	 * when the build side finalizes with 0 rows. */
+	const uint32_t build_first_pid = lctx.builder->NumPipelines();
 	CompiledStream build_child;
 	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
@@ -1929,7 +1956,8 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 			elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
 		return false;
 	}
-	const uint32_t probe_first_pid = lctx.builder->NumPipelines();
+	const uint32_t build_end_pid = lctx.builder->NumPipelines();
+	const uint32_t probe_first_pid = build_end_pid;
 	CompiledStream probe_child;
 	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())
 	{
@@ -2002,6 +2030,30 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	const bool build_is_gate = swap_sides ? left_is_gate : right_is_gate;
 	const bool probe_non_throwing = swap_sides ? right_prejoin_safe : left_prejoin_safe;
 	lctx.builder->SetSinkPrebuilt(build_child.pipeline_id, cp_desc);
+	if (build_is_gate)
+		lctx.builder->RegisterDummyGateChannel(cp_ch_id, build_child.pipeline_id);
+	if (!swap_sides && build_is_gate)
+	{
+		/* Preserve inner-to-outer One-Time Filter evaluation order (e.g. pulled-up
+		 * subquery gate `Gate1` before outer query gate `Gate2`) while still letting
+		 * both `Gate1` and `Gate2` short-circuit the probe scan before scanning rows. */
+		const auto &probe_gates = lctx.builder->Pipeline(probe_child.pipeline_id).gate_channels;
+		for (const auto &dg : lctx.builder->DummyGateChannels())
+		{
+			if (dg.build_pipeline_id < probe_first_pid || dg.build_pipeline_id >= probe_end_pid)
+				continue;
+			if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
+				continue;
+			for (uint32_t bpid = build_first_pid; bpid < build_end_pid; ++bpid)
+			{
+				if (bpid == dg.build_pipeline_id ||
+					lctx.builder->DependsOnMeta(dg.build_pipeline_id, bpid))
+					continue;
+				lctx.builder->AddDependency(bpid, dg.build_pipeline_id);
+				lctx.builder->AddGateChannel(bpid, dg.channel_id);
+			}
+		}
+	}
 	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
 	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
 	{

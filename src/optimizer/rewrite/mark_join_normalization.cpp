@@ -586,6 +586,19 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 
 	switch (plan->type)
 	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			for (const auto &filter : static_cast<LogicalGet *>(plan)->filters)
+				CollectReferencedTables(filter.get(), table_bindings);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			for (const auto &row : static_cast<LogicalValues *>(plan)->rows)
+			{
+				for (const auto &expr : row)
+					CollectReferencedTables(expr.get(), table_bindings);
+			}
+			break;
+		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
@@ -597,6 +610,20 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 			}
 			for (auto &condition : join->conditions)
 				CollectReferencedTables(condition.get(), table_bindings);
+			if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+				plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			{
+				for (const auto &b : static_cast<LogicalDependentJoin *>(plan)->correlated_columns)
+					table_bindings.insert(b.table_index.index);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DELIM_GET: {
+			const auto *delim = static_cast<LogicalDelimGet *>(plan);
+			for (const auto &b : delim->correlated_columns)
+				table_bindings.insert(b.table_index.index);
+			for (const auto &b : delim->outer_bindings)
+				table_bindings.insert(b.table_index.index);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_FILTER: {
@@ -642,20 +669,37 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 		}
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			auto *projection = static_cast<LogicalProjection *>(plan);
-			std::set<size_t> new_bindings;
 			for (auto &expression : projection->expressions)
-				CollectReferencedTables(expression.get(), new_bindings);
-			table_bindings = std::move(new_bindings);
+				CollectReferencedTables(expression.get(), table_bindings);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			auto *aggregate = static_cast<LogicalAggregate *>(plan);
-			std::set<size_t> new_bindings;
 			for (auto &expression : aggregate->groups)
-				CollectReferencedTables(expression.get(), new_bindings);
+				CollectReferencedTables(expression.get(), table_bindings);
 			for (auto &expression : aggregate->expressions)
-				CollectReferencedTables(expression.get(), new_bindings);
-			table_bindings = std::move(new_bindings);
+				CollectReferencedTables(expression.get(), table_bindings);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			for (const auto &expr : static_cast<LogicalDistinct *>(plan)->expressions)
+				CollectReferencedTables(expr.get(), table_bindings);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER: {
+			for (const auto &order : static_cast<LogicalOrder *>(plan)->orders)
+				CollectReferencedTables(order.expression.get(), table_bindings);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto *lim = static_cast<LogicalLimit *>(plan);
+			CollectReferencedTables(lim->limit_count.get(), table_bindings);
+			CollectReferencedTables(lim->limit_offset.get(), table_bindings);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+			CollectReferencedTables(
+				static_cast<LogicalExpandRows *>(plan)->repeat_count.get(), table_bindings);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -673,14 +717,51 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 			}
 			break;
 		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			for (const auto &b : static_cast<LogicalMaterializedCTE *>(plan)->output_bindings)
+				table_bindings.insert(b.table_index.index);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto *rec = static_cast<LogicalRecursiveCTE *>(plan);
+			for (const auto &b : rec->output_bindings)
+				table_bindings.insert(b.table_index.index);
+			for (const auto &b : rec->recursive_output_bindings)
+				table_bindings.insert(b.table_index.index);
+			break;
+		}
 		default:
 			break;
 	}
 
-	for (auto &child : plan->children)
+	if (plan->children.size() <= 1)
 	{
+		for (auto &child : plan->children)
+		{
+			DisableMarkJoinConversionForConsumedMarkers(
+				child.get(), table_bindings, allow_standalone_filter_marks);
+		}
+		return;
+	}
+
+	std::vector<std::set<size_t>> child_ref_tables(plan->children.size());
+	for (size_t i = 0; i < plan->children.size(); ++i)
+	{
+		std::set<BindingKey> bks;
+		CollectSubtreeBindings(plan->children[i].get(), bks);
+		for (const auto &bk : bks)
+			child_ref_tables[i].insert(bk.first);
+	}
+	for (size_t i = 0; i < plan->children.size(); ++i)
+	{
+		std::set<size_t> child_bindings = table_bindings;
+		for (size_t j = 0; j < plan->children.size(); ++j)
+		{
+			if (j != i)
+				child_bindings.insert(child_ref_tables[j].begin(), child_ref_tables[j].end());
+		}
 		DisableMarkJoinConversionForConsumedMarkers(
-			child.get(), table_bindings, allow_standalone_filter_marks);
+			plan->children[i].get(), std::move(child_bindings), allow_standalone_filter_marks);
 	}
 }
 
@@ -840,6 +921,7 @@ NormalizeExistsStyleMarkJoins(std::unique_ptr<LogicalOperator> plan, bool *chang
 {
 	if (!plan)
 		return nullptr;
+	DisableMarkJoinConversionForConsumedMarkers(plan.get(), {}, true);
 	plan = NormalizeExistsStyleMarkFilters(std::move(plan), changed);
 	DisableMarkJoinConversionForConsumedMarkers(plan.get(), {}, false);
 	return SimplifyExistsStyleMarkJoinsRecursively(std::move(plan), changed);

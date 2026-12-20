@@ -3069,6 +3069,36 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
+		/* Fold constant boolean comparisons and date/int arithmetic cleanly at bind time */
+		if (args.size() == 2 &&
+			args[0]->type == yaap::ExpressionType::BOUND_CONSTANT &&
+			args[1]->type == yaap::ExpressionType::BOUND_CONSTANT &&
+			op->opresulttype == BOOLOID &&
+			op->opfuncid < FirstNormalObjectId &&
+			(op_name == "=" || op_name == "<>" || op_name == "!=" ||
+			 op_name == "<" || op_name == "<=" || op_name == ">" || op_name == ">="))
+		{
+			const auto *lhs = static_cast<const yaap::BoundConstantExpression *>(args[0].get());
+			const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(args[1].get());
+			bool cn0 = false, b0 = false, cn1 = false, b1 = false;
+			if (!lhs->IsRuntimeDerived() && !rhs->IsRuntimeDerived() &&
+				lhs->return_type.id == LogicalTypeId::BOOLEAN &&
+				rhs->return_type.id == LogicalTypeId::BOOLEAN &&
+				TryEvalStaticBool3Val(lhs, cn0, b0) &&
+				TryEvalStaticBool3Val(rhs, cn1, b1) &&
+				!cn0 && !cn1)
+			{
+				bool cmp_res = false;
+				if (op_name == "=") cmp_res = (b0 == b1);
+				else if (op_name == "<>" || op_name == "!=") cmp_res = (b0 != b1);
+				else if (op_name == "<") cmp_res = (!b0 && b1);
+				else if (op_name == "<=") cmp_res = (!b0 || b1);
+				else if (op_name == ">") cmp_res = (b0 && !b1);
+				else cmp_res = (b0 || !b1);
+				return MakeTypedBoolConst(cmp_res);
+			}
+		}
+
 		/* Fold constant date +/- interval and date +/- int expressions cleanly at bind time */
 		if (args.size() == 2 &&
 			args[0]->type == yaap::ExpressionType::BOUND_CONSTANT &&

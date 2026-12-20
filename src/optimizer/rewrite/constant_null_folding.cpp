@@ -766,6 +766,40 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					}
 				}
 			}
+			if (IsStrictComparisonName(fn->function_name) &&
+				fn->return_type.id == core::LogicalTypeId::BOOLEAN &&
+				fn->children.size() == 2 &&
+				fn->children[0] && fn->children[1] &&
+				fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+				fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
+				(!fn->bound_fn.IsValid() ||
+				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
+				IsNonVolatileFunction(fn) &&
+				!(fn->bound_fn.IsValid() &&
+				  (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0))
+			{
+				const auto *c0 = static_cast<const BoundConstantExpression *>(fn->children[0].get());
+				const auto *c1 = static_cast<const BoundConstantExpression *>(fn->children[1].get());
+				bool b0 = false, b1 = false;
+				if (!c0->IsNull() && !c1->IsNull() &&
+					c0->return_type.id == core::LogicalTypeId::BOOLEAN &&
+					c1->return_type.id == core::LogicalTypeId::BOOLEAN &&
+					TryGetBoolConstantValue(c0, b0) &&
+					TryGetBoolConstantValue(c1, b1))
+				{
+					bool cmp_res = false;
+					if (fn->function_name == "=") cmp_res = (b0 == b1);
+					else if (fn->function_name == "<>" || fn->function_name == "!=") cmp_res = (b0 != b1);
+					else if (fn->function_name == "<") cmp_res = (!b0 && b1);
+					else if (fn->function_name == "<=") cmp_res = (!b0 || b1);
+					else if (fn->function_name == ">") cmp_res = (b0 && !b1);
+					else cmp_res = (b0 || !b1);
+					expr = MakeFoldedConst(
+						core::Value::Boolean(cmp_res),
+						c0->IsRuntimeDerived() || c1->IsRuntimeDerived());
+					return;
+				}
+			}
 			if (fn->function_name == "=" &&
 				fn->return_type.id == core::LogicalTypeId::BOOLEAN &&
 				fn->children.size() == 2 &&
