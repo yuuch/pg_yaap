@@ -103,6 +103,13 @@ struct BoundExprDesc {
 
 static_assert(std::is_trivially_copyable_v<BoundExprDesc>);
 
+enum : uint8_t {
+	kExprSliceNone                 = 0,
+	kExprSliceNeedsPerRow          = 1u << 0,
+	kExprSliceNeedsNativeErrReplay = 1u << 1,
+	kExprSliceAny                  = kExprSliceNeedsPerRow | kExprSliceNeedsNativeErrReplay,
+};
+
 struct ResolvedFuncTarget {
 	KernelFn native_fn = nullptr;
 	const HostScalarFunction *host_fn = nullptr;
@@ -150,6 +157,19 @@ struct ExprProgram {
 	/* Process-local resolved targets (never serialized across DSM/DSA). */
 	CoreHostVector<ResolvedFuncTarget> resolved_funcs;
 	CoreHostVector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
+	/* Per-expression slice/error-replay flags precomputed once in ResolveBindings(). */
+	CoreHostVector<uint8_t> resolved_expr_flags;
+
+	uint8_t ComputeRangeSliceFlags(uint16_t first_step, uint16_t n_steps) const;
+	uint8_t GetExprSliceFlags(size_t expr_idx) const
+	{
+		if (expr_idx < resolved_expr_flags.size())
+			return resolved_expr_flags[expr_idx];
+		const auto ev = ExprsView();
+		if (expr_idx < ev.size())
+			return ComputeRangeSliceFlags(ev[expr_idx].first_step_idx, ev[expr_idx].n_steps);
+		return kExprSliceNone;
+	}
 
 	inline ExprProgramSpan<BoundExprDesc> ExprsView() const noexcept
 	{

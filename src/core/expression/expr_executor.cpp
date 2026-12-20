@@ -688,80 +688,13 @@ SelectFromBoolSlot(const EvalCtx &ctx,
 	return 0;
 }
 
-static bool
-RangeMayNeedPerRowSlicing(const EvalCtx &ctx,
-						  const EvalBatch &batch,
-						  const ExprProgram &program,
-						  uint16_t first_step,
-						  uint16_t n_steps) noexcept
-{
-	if (n_steps <= 1 || batch.ActiveCount(ctx) <= 1 || ctx.active_count_override == 1)
-		return false;
-	const auto steps = program.StepsView();
-	if (static_cast<size_t>(first_step) + n_steps > steps.size())
-		return false;
-	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
-	uint16_t throwing_call_steps = 0;
-	bool clobbers_external_input = false;
-	uint16_t ext_in_slots[32];
-	uint16_t n_ext_in = 0;
-	uint16_t written_slots[32];
-	uint16_t n_written = 0;
-	auto slot_in_list = [](const uint16_t *arr, uint16_t len, uint16_t s) noexcept {
-		for (uint16_t k = 0; k < len; ++k)
-		{
-			if (arr[k] == s)
-				return true;
-		}
-		return false;
-	};
-	const auto fb = program.FuncBindingsView();
-	for (uint16_t idx = first_step; idx < end_step; ++idx)
-	{
-		const SerializedExprStep &st = steps[idx];
-		if (!clobbers_external_input)
-		{
-			for (uint8_t a = 0; a < st.n_args; ++a)
-			{
-				const uint16_t aslot = program.GetArg(st, a).slot;
-				if (!IsExprScratchSlot(aslot) &&
-					!slot_in_list(written_slots, n_written, aslot) &&
-					!slot_in_list(ext_in_slots, n_ext_in, aslot))
-				{
-					if (n_ext_in < 32)
-						ext_in_slots[n_ext_in++] = aslot;
-					else
-						clobbers_external_input = true;
-				}
-			}
-			const uint16_t oslot = st.out.slot;
-			if (!IsExprScratchSlot(oslot))
-			{
-				if (slot_in_list(ext_in_slots, n_ext_in, oslot))
-					clobbers_external_input = true;
-				else if (!slot_in_list(written_slots, n_written, oslot))
-				{
-					if (n_written < 32)
-						written_slots[n_written++] = oslot;
-					else
-						clobbers_external_input = true;
-				}
-			}
-		}
-		if (st.kind != StepKind::CALL_SCALAR)
-			continue;
-		if (st.func_binding_idx >= program.resolved_funcs.size())
-			break;
-		const ResolvedFuncTarget &tgt = program.resolved_funcs[st.func_binding_idx];
-		const bool may_throw =
-			(tgt.host_fn != nullptr) ||
-			(st.func_binding_idx < fb.size() &&
-			 fb[st.func_binding_idx].properties.can_throw_on_active_row);
-		if (may_throw)
-			++throwing_call_steps;
-	}
-	return clobbers_external_input || throwing_call_steps >= 2;
-}
+static void
+ExecuteRangeImpl(EvalCtx &ctx,
+				 EvalBatch &batch,
+				 const ExprProgram &program,
+				 uint16_t first_step,
+				 uint16_t n_steps,
+				 uint8_t precomputed_slice_flags);
 
 }  // namespace
 
@@ -796,6 +729,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
 			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 
+		const uint8_t slice_flags = program.GetExprSliceFlags(i);
 		const bool is_last = (i + 1 == n_exprs);
 		const bool out_aliases_input =
 			(out_sel == ctx.active_rows_override) ||
@@ -813,16 +747,16 @@ ExprExecutor::Select(EvalCtx &ctx,
 				if (last_step.func_binding_idx >= program.resolved_funcs.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
 				const ResolvedFuncTarget &target = program.resolved_funcs[last_step.func_binding_idx];
-				if (target.select_fn != nullptr &&
-					!RangeMayNeedPerRowSlicing(ctx, batch, program, expr.first_step_idx, expr.n_steps))
+				if (target.select_fn != nullptr && (slice_flags & kExprSliceAny) == 0)
 				{
 					if (expr.n_steps > 1)
 					{
-						ExecuteRange(ctx,
-									 batch,
-									 program,
-									 expr.first_step_idx,
-									 static_cast<uint16_t>(expr.n_steps - 1));
+						ExecuteRangeImpl(ctx,
+										 batch,
+										 program,
+										 expr.first_step_idx,
+										 static_cast<uint16_t>(expr.n_steps - 1),
+										 kExprSliceNone);
 					}
 					const uint16_t new_count =
 						target.select_fn(ctx, batch, last_step, program, dst_sel);
@@ -839,7 +773,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 					continue;
 				}
 			}
-			ExecuteRange(ctx, batch, program, expr.first_step_idx, expr.n_steps);
+			ExecuteRangeImpl(ctx, batch, program, expr.first_step_idx, expr.n_steps, slice_flags);
 		}
 
 		const StepOperand *last_out_op = (expr.n_steps > 0)
@@ -893,13 +827,15 @@ ExprExecutor::Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program
 
 	const auto exprs = program.ExprsView();
 	const auto steps = program.StepsView();
-	for (const BoundExprDesc &expr : exprs)
+	for (size_t i = 0; i < exprs.size(); ++i)
 	{
+		const BoundExprDesc &expr = exprs[i];
 		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
 			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 		if (expr.n_steps == 0)
 			continue;
-		ExecuteRange(ctx, batch, program, expr.first_step_idx, expr.n_steps);
+		ExecuteRangeImpl(
+			ctx, batch, program, expr.first_step_idx, expr.n_steps, program.GetExprSliceFlags(i));
 	}
 }
 
@@ -909,6 +845,20 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 						   const ExprProgram &program,
 						   uint16_t first_step,
 						   uint16_t n_steps)
+{
+	ExecuteRangeImpl(
+		ctx, batch, program, first_step, n_steps, program.ComputeRangeSliceFlags(first_step, n_steps));
+}
+
+namespace {
+
+void
+ExecuteRangeImpl(EvalCtx &ctx,
+				 EvalBatch &batch,
+				 const ExprProgram &program,
+				 uint16_t first_step,
+				 uint16_t n_steps,
+				 uint8_t precomputed_slice_flags)
 {
 	const uint16_t active_n = batch.ActiveCount(ctx);
 	if (n_steps == 0 || active_n == 0 || batch.arena == nullptr)
@@ -1026,7 +976,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			ctx.active_rows_override = &rows[i];
 			ctx.active_count_override = 1;
 			ctx.partial_selection = true;
-			ExecuteRange(ctx, batch, program, first_step, n_steps);
+			ExecuteRangeImpl(ctx, batch, program, first_step, n_steps, kExprSliceNone);
 
 			const ColumnVector &cur_out = slice_arena.Col(final_out.slot);
 			if (cur_out.dec_may_have_special())
@@ -1081,77 +1031,13 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	};
 	if (active_n > 1 && ctx.active_count_override != 1)
 	{
-		uint16_t throwing_call_steps = 0;
-		uint16_t host_call_steps = 0;
-		bool clobbers_external_input = false;
-		uint16_t ext_in_slots[32];
-		uint16_t n_ext_in = 0;
-		uint16_t written_slots[32];
-		uint16_t n_written = 0;
-		auto slot_in_list = [](const uint16_t *arr, uint16_t len, uint16_t s) noexcept {
-			for (uint16_t k = 0; k < len; ++k)
-			{
-				if (arr[k] == s)
-					return true;
-			}
-			return false;
-		};
-		const auto fb = program.FuncBindingsView();
-		for (uint16_t idx = first_step; idx < end_step; ++idx)
+		if ((precomputed_slice_flags & kExprSliceNeedsPerRow) != 0)
 		{
-			const SerializedExprStep &st = steps[idx];
-			if (!clobbers_external_input)
-			{
-				for (uint8_t a = 0; a < st.n_args; ++a)
-				{
-					const uint16_t aslot = program.GetArg(st, a).slot;
-					if (!IsExprScratchSlot(aslot) &&
-						!slot_in_list(written_slots, n_written, aslot) &&
-						!slot_in_list(ext_in_slots, n_ext_in, aslot))
-					{
-						if (n_ext_in < 32)
-							ext_in_slots[n_ext_in++] = aslot;
-						else
-							clobbers_external_input = true;
-					}
-				}
-				const uint16_t oslot = st.out.slot;
-				if (!IsExprScratchSlot(oslot))
-				{
-					if (slot_in_list(ext_in_slots, n_ext_in, oslot))
-						clobbers_external_input = true;
-					else if (!slot_in_list(written_slots, n_written, oslot))
-					{
-						if (n_written < 32)
-							written_slots[n_written++] = oslot;
-						else
-							clobbers_external_input = true;
-					}
-				}
-			}
-			if (st.kind != StepKind::CALL_SCALAR)
-				continue;
-			if (st.func_binding_idx >= program.resolved_funcs.size())
-				break;
-			const ResolvedFuncTarget &tgt = program.resolved_funcs[st.func_binding_idx];
-			if (tgt.host_fn != nullptr)
-				++host_call_steps;
-			const bool may_throw =
-				(tgt.host_fn != nullptr) ||
-				(st.func_binding_idx < fb.size() &&
-				 fb[st.func_binding_idx].properties.can_throw_on_active_row);
-			if (may_throw)
-				++throwing_call_steps;
+			run_sliced_per_row();
+			return;
 		}
-		if (throwing_call_steps >= 2)
-		{
-			if (host_call_steps >= 1 || clobbers_external_input)
-			{
-				run_sliced_per_row();
-				return;
-			}
-			need_native_error_order_replay = true;
-		}
+		need_native_error_order_replay =
+			(precomputed_slice_flags & kExprSliceNeedsNativeErrReplay) != 0;
 	}
 
 	try
@@ -1874,5 +1760,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		throw;
 	}
 }
+
+}  // namespace
 
 }  // namespace yaap::core
