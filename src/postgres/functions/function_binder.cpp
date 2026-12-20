@@ -1460,15 +1460,53 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	}
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
 	bool mark_unconstrained_host_numeric = false;
-	if (static_cast<Oid>(result_type_oid) == NUMERICOID && host_result_typmod < VARHDRSZ)
+	const bool is_builtin_pg_func = (static_cast<Oid>(func_oid) < FirstNormalObjectId);
+	if (is_builtin_pg_func &&
+		static_cast<Oid>(result_type_oid) == NUMERICOID &&
+		host_result_typmod < VARHDRSZ)
 	{
-		if (fname == "exp" || fname == "numeric_exp" ||
-			fname == "factorial" || fname == "numeric_fac")
+		enum class BuiltinNumericKind {
+			None,
+			SuperExponential,
+			Power,
+			ScaleZero,
+			GcdLcm,
+			RoundOrTrunc2Arg,
+			Scale16,
+		};
+		auto classify_numeric_fn = [](const std::string &n, size_t nargs) -> BuiltinNumericKind {
+			if (n == "exp" || n == "numeric_exp" || n == "factorial" || n == "numeric_fac")
+				return BuiltinNumericKind::SuperExponential;
+			if (n == "power" || n == "pow" || n == "numeric_power")
+				return BuiltinNumericKind::Power;
+			if (n == "sign" || n == "numeric_sign" ||
+				n == "scale" || n == "numeric_scale" ||
+				n == "min_scale" || n == "numeric_min_scale" ||
+				n == "width_bucket" ||
+				n == "div" || n == "numeric_div_trunc" ||
+				((n == "trunc" || n == "numeric_trunc") && nargs == 1))
+				return BuiltinNumericKind::ScaleZero;
+			if (n == "gcd" || n == "numeric_gcd" || n == "lcm" || n == "numeric_lcm")
+				return BuiltinNumericKind::GcdLcm;
+			if ((n == "trunc" || n == "numeric_trunc" ||
+				 n == "round" || n == "numeric_round") && nargs == 2)
+				return BuiltinNumericKind::RoundOrTrunc2Arg;
+			if (n == "ln" || n == "numeric_ln" ||
+				n == "log" || n == "numeric_log" ||
+				n == "log10" || n == "numeric_log10" ||
+				n == "sqrt" || n == "numeric_sqrt" ||
+				n == "cbrt" || n == "radians" || n == "degrees" || n == "pi")
+				return BuiltinNumericKind::Scale16;
+			return BuiltinNumericKind::None;
+		};
+
+		const BuiltinNumericKind num_kind = classify_numeric_fn(fname, children.size());
+		if (num_kind == BuiltinNumericKind::SuperExponential)
 		{
 			throw yaap::UnsupportedQueryException(
 				"Unsupported query shape: unbounded super-exponential NUMERIC function '" + fname + "'");
 		}
-		if (fname == "power" || fname == "pow" || fname == "numeric_power")
+		if (num_kind == BuiltinNumericKind::Power)
 		{
 			auto unwrap_lossless_const = [](const yaap::Expression *e) -> const yaap::BoundConstantExpression * {
 				while (e && e->type == yaap::ExpressionType::BOUND_CAST)
@@ -1548,19 +1586,15 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				throw yaap::UnsupportedQueryException(
 					"Unsupported query shape: non-constant NUMERIC '" + fname + "' may exceed 128-bit precision/scale");
 			}
+			host_result_typmod = PgMakeNumericTypmod(38, 16);
+			mark_unconstrained_host_numeric = true;
 		}
-		if (fname == "sign" || fname == "numeric_sign" ||
-			fname == "scale" || fname == "numeric_scale" ||
-			fname == "min_scale" || fname == "numeric_min_scale" ||
-			fname == "width_bucket" ||
-			fname == "div" || fname == "numeric_div_trunc" ||
-			((fname == "trunc" || fname == "numeric_trunc") && children.size() == 1))
+		else if (num_kind == BuiltinNumericKind::ScaleZero)
 		{
 			host_result_typmod = PgMakeNumericTypmod(38, 0);
 			mark_unconstrained_host_numeric = true;
 		}
-		else if (fname == "gcd" || fname == "numeric_gcd" ||
-				 fname == "lcm" || fname == "numeric_lcm")
+		else if (num_kind == BuiltinNumericKind::GcdLcm)
 		{
 			int max_scale = 0;
 			for (const auto &t : arg_types)
@@ -1571,9 +1605,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
 			mark_unconstrained_host_numeric = true;
 		}
-		else if ((fname == "trunc" || fname == "numeric_trunc" ||
-				  fname == "round" || fname == "numeric_round") &&
-				 children.size() == 2)
+		else if (num_kind == BuiltinNumericKind::RoundOrTrunc2Arg)
 		{
 			int64_t digits = 0;
 			if (TryExtractConstInt64(children[1].get(), digits))
@@ -1583,13 +1615,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				mark_unconstrained_host_numeric = true;
 			}
 		}
-		else if (fname == "ln" || fname == "numeric_ln" ||
-				 fname == "log" || fname == "numeric_log" ||
-				 fname == "log10" || fname == "numeric_log10" ||
-				 fname == "sqrt" || fname == "numeric_sqrt" ||
-				 fname == "cbrt" ||
-				 fname == "power" || fname == "pow" || fname == "numeric_power" ||
-				 fname == "radians" || fname == "degrees" || fname == "pi")
+		else if (num_kind == BuiltinNumericKind::Scale16)
 		{
 			host_result_typmod = PgMakeNumericTypmod(38, 16);
 			mark_unconstrained_host_numeric = true;
