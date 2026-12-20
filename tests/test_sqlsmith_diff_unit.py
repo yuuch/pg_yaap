@@ -898,5 +898,65 @@ class TestSqlsmithRun50097And50099Fixes(unittest.TestCase):
             self.assertTrue(props.has_volatile_hint, fn)
 
 
+class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
+    def _make_harness(self, pg_res: SessionResult, yaap_res: SessionResult) -> SqlsmithHarness:
+        class FakeCluster:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+        class FakeSession:
+            def __init__(self, exec_res: SessionResult, exp_res: Optional[SessionResult] = None) -> None:
+                self.exec_res = exec_res
+                self.exp_res = exp_res
+
+            def execute(self, _sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+                if explain and self.exp_res is not None:
+                    return self.exp_res
+                return self.exec_res
+
+        exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        h = SqlsmithHarness.__new__(SqlsmithHarness)
+        h.cluster = FakeCluster()
+        h.pg_session = FakeSession(pg_res)
+        h.yaap_session = FakeSession(yaap_res, exp)
+        h.timeout_ms = 5000
+        h.numeric_mode = "strict"
+        return h
+
+    def test_54000_program_limit_vs_data_error_eval_order_parity(self) -> None:
+        # 70d25a3c144f: row 1 passes WHERE and raises 22000/42601 in int4range under PG
+        # volcano execution, while vectorized batch WHERE hits 54000 on row 2 rpad(s, INT_MAX).
+        sql = "SELECT pg_catalog.int4range(ref_0.id, ref_0.i4) FROM rq.type_extremes ref_0 WHERE pg_catalog.rpad(ref_0.s, ref_0.i4) !~ pg_catalog.version()"
+        for pg_code, pg_msg in (
+            ("22000", "range lower bound must be less than or equal to range upper bound"),
+            ("42601", "invalid range bound flags"),
+        ):
+            h = self._make_harness(
+                pg_res=SessionResult(ok=False, sqlstate=pg_code, error_msg=pg_msg),
+                yaap_res=SessionResult(ok=False, sqlstate="54000", error_msg="requested length too large"),
+            )
+            out = h.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+            self.assertEqual(out.category, STATUS_PASS)
+            self.assertIsNone(out.bug_status)
+
+        # Symmetric MaxAllocSize XX000 on YAAP vs 22000 on PG (and role name "yaap_fuzz" in error message).
+        h_sym = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22000", error_msg="range lower bound must be less than or equal"),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="invalid memory alloc request size 2147483647"),
+        )
+        out_sym = h_sym.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+        self.assertEqual(out_sym.category, STATUS_PASS)
+        self.assertIsNone(out_sym.bug_status)
+
+        h_role = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            yaap_res=SessionResult(ok=False, sqlstate="42804", error_msg='role "yaap_fuzz" datatype mismatch'),
+        )
+        out_role = h_role.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+        self.assertEqual(out_role.category, STATUS_PASS)
+        self.assertIsNone(out_role.bug_status)
+
+
 if __name__ == "__main__":
     unittest.main()

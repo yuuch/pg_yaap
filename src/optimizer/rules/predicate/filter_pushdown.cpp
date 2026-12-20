@@ -1480,8 +1480,11 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				}
 				if (!single_only_filters.empty())
 				{
+					std::set<size_t> inner_tables;
+					CollectOutputTables(inner_op, inner_tables);
 					bool expanded = true;
-					while (expanded)
+					bool conflict_with_inner = false;
+					while (expanded && !conflict_with_inner)
 					{
 						expanded = false;
 						for (LogicalOperator *s_op : single_chain)
@@ -1497,95 +1500,134 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 									break;
 								}
 							}
-							if (!selected)
-								continue;
-							for (size_t t : chain_single_tables)
+							if (selected)
 							{
-								if (!needed_single_tables.count(t) &&
-									SubtreeReferencesAnyTable(
-										s_op->children[1].get(), std::set<size_t>{t}))
+								for (size_t t : chain_single_tables)
 								{
-									needed_single_tables.insert(t);
-									expanded = true;
+									if (!needed_single_tables.count(t) &&
+										SubtreeReferencesAnyTable(
+											s_op->children[1].get(), std::set<size_t>{t}))
+									{
+										needed_single_tables.insert(t);
+										expanded = true;
+									}
 								}
 							}
-						}
-					}
-
-					std::vector<std::unique_ptr<LogicalOperator>> extracted_singles;
-					std::unique_ptr<LogicalOperator> *slot = &join_plan;
-					while (*slot && is_uncorr_single_link(slot->get()))
-					{
-						std::set<size_t> s_out;
-						CollectOutputTables((*slot)->children[1].get(), s_out);
-						bool extract_this = false;
-						for (size_t t : s_out)
-						{
-							if (needed_single_tables.count(t))
+							else if (SubtreeReferencesAnyTable(
+										 s_op->children[1].get(), needed_single_tables))
 							{
-								extract_this = true;
-								break;
+								if (SubtreeReferencesAnyTable(s_op->children[1].get(), inner_tables))
+								{
+									conflict_with_inner = true;
+									break;
+								}
+								needed_single_tables.insert(s_out.begin(), s_out.end());
+								expanded = true;
 							}
 						}
-						if (extract_this)
-						{
-							auto shell = std::move(*slot);
-							*slot = std::move(shell->children[0]);
-							extracted_singles.push_back(std::move(shell));
-						}
-						else
-						{
-							slot = &(*slot)->children[0];
-						}
 					}
 
-					std::unique_ptr<LogicalOperator> gate_plan =
-						std::make_unique<LogicalDummyScan>(AllocTableIndex());
-					gate_plan->estimated_cardinality = 1;
-					for (auto it = extracted_singles.rbegin(); it != extracted_singles.rend(); ++it)
+					if (!conflict_with_inner)
 					{
-						(*it)->children[0] = std::move(gate_plan);
-						(*it)->estimated_cardinality = 1;
-						gate_plan = std::move(*it);
-					}
-					gate_plan = Rewrite(
-						MakeFilterNode(std::move(gate_plan), std::move(single_only_filters)));
-
-					std::unique_ptr<LogicalOperator> base_plan =
-						non_single_filters.empty()
-							? std::move(join_plan)
-							: Rewrite(
-								  MakeFilterNode(std::move(join_plan), std::move(non_single_filters)));
-
-					const bool plan_pullup_empty =
-						IsSubtreePullUpEmpty(base_plan.get(), /*plan_time_only=*/true);
-					if (IsSubtreePullUpEmpty(base_plan.get(), false) &&
-						IsSubplanGuaranteedNonThrowing(base_plan.get(),
-													   /*allow_single_join_if_at_most_one=*/true))
-					{
-						ForceSubtreeScansEmpty(base_plan.get(),
-											   /*preserve_limit_barrier=*/false,
-											   /*clear_onetime_gates=*/plan_pullup_empty,
-											   /*from_runtime_contradiction=*/!plan_pullup_empty);
-						if (plan_pullup_empty ||
-							IsSubplanGuaranteedNonThrowing(gate_plan.get(),
-														   /*allow_single_join_if_at_most_one=*/true))
+						std::vector<std::unique_ptr<LogicalOperator>> extracted_singles;
+						std::set<size_t> extracted_single_tables;
+						std::unique_ptr<LogicalOperator> *slot = &join_plan;
+						while (*slot && is_uncorr_single_link(slot->get()))
 						{
-							ForceSubtreeScansEmpty(gate_plan.get(),
-												   /*preserve_limit_barrier=*/false,
-												   /*clear_onetime_gates=*/plan_pullup_empty,
-												   /*from_runtime_contradiction=*/!plan_pullup_empty);
-							gate_plan->estimated_cardinality = 0;
+							std::set<size_t> s_out;
+							CollectOutputTables((*slot)->children[1].get(), s_out);
+							bool extract_this = false;
+							for (size_t t : s_out)
+							{
+								if (needed_single_tables.count(t))
+								{
+									extract_this = true;
+									break;
+								}
+							}
+							if (extract_this)
+							{
+								extracted_single_tables.insert(s_out.begin(), s_out.end());
+								auto shell = std::move(*slot);
+								*slot = std::move(shell->children[0]);
+								extracted_singles.push_back(std::move(shell));
+							}
+							else
+							{
+								slot = &(*slot)->children[0];
+							}
 						}
-					}
 
-					auto cp = std::make_unique<LogicalCrossProduct>();
-					cp->estimated_cardinality = (gate_plan->estimated_cardinality == 0)
-													? 0
-													: base_plan->estimated_cardinality;
-					cp->children.push_back(std::move(base_plan));
-					cp->children.push_back(std::move(gate_plan));
-					return cp;
+						std::vector<std::unique_ptr<Expression>> base_only_filters;
+						std::vector<std::unique_ptr<Expression>> post_cp_filters;
+						base_only_filters.reserve(non_single_filters.size());
+						for (auto &nf : non_single_filters)
+						{
+							if (ExpressionReferencesAnyAllowedTable(
+									nf.get(), extracted_single_tables))
+							{
+								post_cp_filters.push_back(std::move(nf));
+							}
+							else
+							{
+								base_only_filters.push_back(std::move(nf));
+							}
+						}
+
+						std::unique_ptr<LogicalOperator> gate_plan =
+							std::make_unique<LogicalDummyScan>(AllocTableIndex());
+						gate_plan->estimated_cardinality = 1;
+						for (auto it = extracted_singles.rbegin(); it != extracted_singles.rend(); ++it)
+						{
+							(*it)->children[0] = std::move(gate_plan);
+							(*it)->estimated_cardinality = 1;
+							gate_plan = std::move(*it);
+						}
+						gate_plan = Rewrite(
+							MakeFilterNode(std::move(gate_plan), std::move(single_only_filters)));
+
+						std::unique_ptr<LogicalOperator> base_plan =
+							base_only_filters.empty()
+								? std::move(join_plan)
+								: Rewrite(MakeFilterNode(
+									  std::move(join_plan), std::move(base_only_filters)));
+
+						const bool plan_pullup_empty =
+							IsSubtreePullUpEmpty(base_plan.get(), /*plan_time_only=*/true);
+						if (IsSubtreePullUpEmpty(base_plan.get(), false) &&
+							IsSubplanGuaranteedNonThrowing(
+								base_plan.get(), /*allow_single_join_if_at_most_one=*/true))
+						{
+							ForceSubtreeScansEmpty(
+								base_plan.get(),
+								/*preserve_limit_barrier=*/false,
+								/*clear_onetime_gates=*/plan_pullup_empty,
+								/*from_runtime_contradiction=*/!plan_pullup_empty);
+							if (plan_pullup_empty ||
+								IsSubplanGuaranteedNonThrowing(
+									gate_plan.get(), /*allow_single_join_if_at_most_one=*/true))
+							{
+								ForceSubtreeScansEmpty(
+									gate_plan.get(),
+									/*preserve_limit_barrier=*/false,
+									/*clear_onetime_gates=*/plan_pullup_empty,
+									/*from_runtime_contradiction=*/!plan_pullup_empty);
+								gate_plan->estimated_cardinality = 0;
+							}
+						}
+
+						auto cp = std::make_unique<LogicalCrossProduct>();
+						cp->estimated_cardinality = (gate_plan->estimated_cardinality == 0)
+														? 0
+														: base_plan->estimated_cardinality;
+						cp->children.push_back(std::move(base_plan));
+						cp->children.push_back(std::move(gate_plan));
+						if (post_cp_filters.empty())
+							return cp;
+						return MakeFilterNode(std::move(cp), std::move(post_cp_filters));
+					}
+					for (auto &sf : single_only_filters)
+						non_single_filters.push_back(std::move(sf));
 				}
 				keep_filters = std::move(non_single_filters);
 			}

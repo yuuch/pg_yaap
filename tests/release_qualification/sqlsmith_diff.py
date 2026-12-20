@@ -249,10 +249,14 @@ _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
 )
 
 
+def _has_yaap_engine_error_marker(error_msg: str) -> bool:
+    return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", error_msg.lower()))
+
+
 def _is_known_pg_data_dependent_xx000(error_msg: str) -> bool:
-    low = error_msg.lower()
-    if "yaap" in low:
+    if _has_yaap_engine_error_marker(error_msg):
         return False
+    low = error_msg.lower()
     return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS)
 
 GUC_INTROSPECTION_IDENTIFIERS = {
@@ -939,7 +943,7 @@ def _is_timeout_error(sqlstate: str, msg: str) -> bool:
 
 def _is_valid_eval_order_error_sqlstate(sqlstate: str) -> bool:
     return bool(sqlstate) and (
-        sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846"}
+        sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846", "54000"}
     )
 
 
@@ -2035,7 +2039,7 @@ class SqlsmithHarness:
                 # other XX000 messages on YAAP remain BUG_INTERNAL_ERROR.
                 is_pg_fallback_nd_xx000 = (
                     actual_path == "pg_fallback"
-                    and "yaap" not in yaap_res.error_msg.lower()
+                    and not _has_yaap_engine_error_marker(yaap_res.error_msg)
                     and (
                         props.has_non_repeatable_tablesample
                         or props.has_volatile_hint
@@ -2045,8 +2049,25 @@ class SqlsmithHarness:
                 is_yaap_host_pg_builtin_nd_xx000 = (
                     actual_path == "yaap"
                     and _is_known_pg_data_dependent_xx000(yaap_res.error_msg)
-                    and (props.has_non_repeatable_tablesample or props.has_volatile_hint)
+                    and (
+                        props.has_non_repeatable_tablesample
+                        or props.has_volatile_hint
+                        or (
+                            (not pg_res.ok)
+                            and (
+                                _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
+                                or (
+                                    pg_res.sqlstate == "XX000"
+                                    and _is_known_pg_data_dependent_xx000(pg_res.error_msg)
+                                )
+                            )
+                        )
+                    )
                 )
+                if is_yaap_host_pg_builtin_nd_xx000 and (not pg_res.ok) and not (
+                    props.has_non_repeatable_tablesample or props.has_volatile_hint
+                ):
+                    return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
                 if is_pg_fallback_nd_xx000 or is_yaap_host_pg_builtin_nd_xx000:
                     return EvalOutcome(
                         category=(
@@ -2130,11 +2151,17 @@ class SqlsmithHarness:
                         _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
                         or (
                             pg_res.sqlstate == "XX000"
-                            and "invalid memory alloc request size" in pg_res.error_msg.lower()
+                            and _is_known_pg_data_dependent_xx000(pg_res.error_msg)
                         )
                     )
-                    and _is_valid_eval_order_error_sqlstate(yaap_res.sqlstate)
-                    and "yaap" not in yaap_res.error_msg.lower()
+                    and (
+                        _is_valid_eval_order_error_sqlstate(yaap_res.sqlstate)
+                        or (
+                            yaap_res.sqlstate == "XX000"
+                            and _is_known_pg_data_dependent_xx000(yaap_res.error_msg)
+                        )
+                    )
+                    and not _has_yaap_engine_error_marker(yaap_res.error_msg)
                 )
                 if same_state or both_valid_data_errors:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
@@ -2150,7 +2177,7 @@ class SqlsmithHarness:
                 if (
                     bool(pg_res.sqlstate)
                     and bool(yaap_res.sqlstate)
-                    and "yaap" not in yaap_res.error_msg.lower()
+                    and not _has_yaap_engine_error_marker(yaap_res.error_msg)
                     and not pg_res.sqlstate.startswith(("53", "57", "XX"))
                     and not yaap_res.sqlstate.startswith(("53", "57", "XX"))
                     and (

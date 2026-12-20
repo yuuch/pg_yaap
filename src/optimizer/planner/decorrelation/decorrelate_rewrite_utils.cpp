@@ -51,18 +51,22 @@ ExtractDecorrelatedEquality(Expression *expression,
 	auto *function = static_cast<BoundFunctionExpression *>(expression);
 	auto *left = function->children[0].get();
 	auto *right = function->children[1].get();
-	bool left_allowed = ExpressionReferencesOnlyAllowedTables(left, allowed_tables);
-	bool right_allowed = ExpressionReferencesOnlyAllowedTables(right, allowed_tables);
-	if (left_allowed == right_allowed) {
-		return false;
-	}
-
-	if (left_allowed) {
+	const bool left_only_inner =
+		ExpressionReferencesAnyAllowedTable(left, allowed_tables) &&
+		ExpressionReferencesOnlyAllowedTables(left, allowed_tables);
+	const bool right_only_inner =
+		ExpressionReferencesAnyAllowedTable(right, allowed_tables) &&
+		ExpressionReferencesOnlyAllowedTables(right, allowed_tables);
+	const bool left_pure_outer = !ExpressionReferencesAnyAllowedTable(left, allowed_tables);
+	const bool right_pure_outer = !ExpressionReferencesAnyAllowedTable(right, allowed_tables);
+	if (left_only_inner && right_pure_outer) {
 		inner_expr = left ? left->Copy() : nullptr;
 		outer_expr = right ? right->Copy() : nullptr;
-	} else {
+	} else if (right_only_inner && left_pure_outer) {
 		inner_expr = right ? right->Copy() : nullptr;
 		outer_expr = left ? left->Copy() : nullptr;
+	} else {
+		return false;
 	}
 	return inner_expr != nullptr && outer_expr != nullptr;
 }
@@ -177,11 +181,16 @@ RewriteLiftedFiltersThroughProjection(LogicalProjection &projection,
 					}
 					break;
 				}
-				case ExpressionType::BOUND_FUNCTION:
-					for (auto &ch : static_cast<BoundFunctionExpression *>(expr.get())->children) {
+				case ExpressionType::BOUND_FUNCTION: {
+					auto *fn = static_cast<BoundFunctionExpression *>(expr.get());
+					for (auto &ch : fn->children) {
 						rewrite_allowed_refs(ch);
 					}
+					if (fn->filter_expr) {
+						rewrite_allowed_refs(fn->filter_expr);
+					}
 					break;
+				}
 				case ExpressionType::BOUND_CONJUNCTION:
 					for (auto &ch : static_cast<BoundConjunctionExpression *>(expr.get())->children) {
 						rewrite_allowed_refs(ch);

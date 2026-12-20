@@ -1160,16 +1160,19 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			}
 			const bool semi_or_anti = (join.join_type == JOIN_SEMI || join.join_type == JOIN_ANTI);
 			const bool mark_join = (join.join_type == JOIN_MARK);
+			const bool has_valid_mark = mark_join && join.has_mark_index;
 			const bool scalar_delim = (join.delim_join && join.join_type == JOIN_SINGLE);
 			const ColumnBinding mark_ref{join.mark_index, ProjectionIndex{0}};
 			bool had_mark_output = false;
-			for (const auto& oc : join.outputs) {
-				if (BindingEquals(oc.binding, mark_ref)) {
-					had_mark_output = true;
-					break;
+			if (has_valid_mark) {
+				for (const auto& oc : join.outputs) {
+					if (BindingEquals(oc.binding, mark_ref)) {
+						had_mark_output = true;
+						break;
+					}
 				}
 			}
-			const bool mark_requested = mark_join &&
+			const bool mark_requested = has_valid_mark &&
 			    !join.invert_result &&
 			    (required_from_parent == nullptr
 			        ? had_mark_output
@@ -1219,7 +1222,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 				}
 			} else if (mark_join) {
 				for (const auto& r : eff_req) {
-					if (!BindingEquals(r, mark_ref)) {
+					if (!has_valid_mark || !BindingEquals(r, mark_ref)) {
 						AppendUniqueBinding(r, left_req);
 					}
 				}

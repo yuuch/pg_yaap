@@ -493,10 +493,6 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 								 preserve_single_rhs_outputs,
 								 allow_unsafe_single_prune,
 								 false);
-			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-				(op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				 static_cast<const LogicalComparisonJoin &>(op).dependent))
 			{
 				std::set<BindingKey> surviving_right_refs;
 				CollectSubtreeBindings(op.children[1].get(), surviving_right_refs);
@@ -605,8 +601,11 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				CollectExpressionListBindings(wexpr.args, child_required);
 				CollectExpressionBindings(wexpr.filter_expr.get(), child_required);
 			}
-			PruneRequiredColumns(
-				op.children[0], child_required, false, allow_unsafe_single_prune, false);
+			PruneRequiredColumns(op.children[0],
+								 child_required,
+								 all_outputs_required,
+								 allow_unsafe_single_prune,
+								 false);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -629,8 +628,57 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			std::set<BindingKey> child_required = required;
 			CollectExpressionBindings(
 				static_cast<LogicalExpandRows &>(op).repeat_count.get(), child_required);
-			PruneRequiredColumns(
-				op.children[0], child_required, false, allow_unsafe_single_prune);
+			PruneRequiredColumns(op.children[0],
+								 child_required,
+								 all_outputs_required,
+								 allow_unsafe_single_prune,
+								 under_local_order);
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			auto &cte = static_cast<LogicalMaterializedCTE &>(op);
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return;
+			std::set<BindingKey> producer_required;
+			for (const auto &b : cte.output_bindings)
+				producer_required.insert(ToBindingKey(b));
+			PruneRequiredColumns(op.children[0],
+								 producer_required,
+								 producer_required.empty(),
+								 allow_unsafe_single_prune,
+								 false);
+			PruneRequiredColumns(op.children[1],
+								 required,
+								 all_outputs_required,
+								 allow_unsafe_single_prune,
+								 under_local_order);
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			auto &rec = static_cast<LogicalRecursiveCTE &>(op);
+			if (op.children.size() != 3 || !op.children[0] || !op.children[1] || !op.children[2])
+				return;
+			std::set<BindingKey> base_required;
+			for (const auto &b : rec.output_bindings)
+				base_required.insert(ToBindingKey(b));
+			std::set<BindingKey> rec_required;
+			for (const auto &b : rec.recursive_output_bindings)
+				rec_required.insert(ToBindingKey(b));
+			PruneRequiredColumns(op.children[0],
+								 base_required,
+								 base_required.empty(),
+								 allow_unsafe_single_prune,
+								 false);
+			PruneRequiredColumns(op.children[1],
+								 rec_required,
+								 rec_required.empty(),
+								 allow_unsafe_single_prune,
+								 false);
+			PruneRequiredColumns(op.children[2],
+								 required,
+								 all_outputs_required,
+								 allow_unsafe_single_prune,
+								 under_local_order);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION:
