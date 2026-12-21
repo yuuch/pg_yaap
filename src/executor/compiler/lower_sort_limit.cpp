@@ -37,6 +37,8 @@ StreamingSubtreeUnderUnorderedLimitMayThrow(const PhysicalOperator *op) noexcept
 			const auto &hj = static_cast<const PhysicalHashJoin &>(*op);
 			if (op->children.size() != 2)
 				return false;
+			if (hj.join_type == yaap::JOIN_SINGLE)
+				return StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[0].get());
 			const PhysicalOperator *probe_child =
 				hj.build_left ? op->children[1].get() : op->children[0].get();
 			if (StreamingSubtreeUnderUnorderedLimitMayThrow(probe_child))
@@ -51,8 +53,10 @@ StreamingSubtreeUnderUnorderedLimitMayThrow(const PhysicalOperator *op) noexcept
 			return false;
 		}
 		case PhysicalOperatorType::CROSS_PRODUCT:
-			return !op->children.empty() &&
-			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[0].get());
+			return (!op->children.empty() &&
+			        StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[0].get())) ||
+			       (op->children.size() >= 2 &&
+			        StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[1].get()));
 		case PhysicalOperatorType::MATERIALIZED_CTE:
 			return op->children.size() >= 2 &&
 			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[1].get());

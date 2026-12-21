@@ -78,6 +78,65 @@ OutputBindingsMatch(const std::vector<yaap::PhysicalOperator::OutputColumn> &lhs
 bool
 IsScalarPhysicalNode(const PhysicalOperator *op);
 
+static bool
+PhysicalHashJoinHasPotentialEquiKey(const PhysicalHashJoin &join) noexcept
+{
+	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr)
+		return false;
+	auto binding_in_side = [](const ColumnRef &ref,
+	                          const std::vector<yaap::PhysicalOperator::OutputColumn> &outs,
+	                          const std::vector<PhysicalHashJoin::JoinKeyProjection> &kprojs) noexcept {
+		for (const auto &oc : outs)
+		{
+			if (oc.binding == ref)
+				return true;
+		}
+		for (const auto &kp : kprojs)
+		{
+			if (kp.binding == ref)
+				return true;
+		}
+		return false;
+	};
+	auto check_expr = [&](auto &self, const Expression *expr) noexcept -> bool {
+		if (expr == nullptr)
+			return false;
+		if (expr->type == ExpressionType::BOUND_CONJUNCTION)
+		{
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			if (conj->conjunction_kind == yaap::ConjunctionKind::AND)
+			{
+				for (const auto &ch : conj->children)
+				{
+					if (self(self, ch.get()))
+						return true;
+				}
+			}
+			return false;
+		}
+		if (expr->type != ExpressionType::BOUND_FUNCTION)
+			return false;
+		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
+		if (func->function_name != "=" || func->children.size() != 2)
+			return false;
+		const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(func->children[0].get());
+		const auto *rhs = dynamic_cast<const BoundColumnRefExpression *>(func->children[1].get());
+		if (lhs == nullptr || rhs == nullptr)
+			return false;
+		const bool ll = binding_in_side(lhs->binding, join.children[0]->outputs, join.left_key_projections);
+		const bool lr = binding_in_side(lhs->binding, join.children[1]->outputs, join.right_key_projections);
+		const bool rl = binding_in_side(rhs->binding, join.children[0]->outputs, join.left_key_projections);
+		const bool rr = binding_in_side(rhs->binding, join.children[1]->outputs, join.right_key_projections);
+		return (ll && rr) || (lr && rl);
+	};
+	for (const Expression *cond : join.conditions)
+	{
+		if (check_expr(check_expr, cond))
+			return true;
+	}
+	return false;
+}
+
 bool
 IsScalarPhysicalNode(const PhysicalOperator *op)
 {
@@ -661,7 +720,12 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
-		const bool build_left_side = left_outer_single ? false : join.build_left;
+		const bool base_build_left = left_outer_single ? false : join.build_left;
+		const bool will_zero_key_flip =
+			semi_or_anti_join &&
+			(base_build_left != right_output_semi_or_anti) &&
+			!PhysicalHashJoinHasPotentialEquiKey(join);
+		const bool build_left_side = will_zero_key_flip ? right_output_semi_or_anti : base_build_left;
 		left_first_pid = lctx.builder->NumPipelines();
 		{
 			ScopedUnorderedLimitStreamGuard left_guard(
