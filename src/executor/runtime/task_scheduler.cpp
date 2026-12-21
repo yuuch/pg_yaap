@@ -43,6 +43,25 @@ bool PipelineNeedsExclusiveRun(const Pipeline &pipeline)
 		});
 }
 
+struct ScopedPipelineMaxWorkersGuard {
+	ExecCtx &ctx;
+	uint32_t previous;
+
+	ScopedPipelineMaxWorkersGuard(ExecCtx &exec_ctx, uint32_t cap) noexcept
+		: ctx(exec_ctx), previous(exec_ctx.pipeline_max_workers)
+	{
+		ctx.pipeline_max_workers = cap;
+	}
+
+	~ScopedPipelineMaxWorkersGuard() noexcept
+	{
+		ctx.pipeline_max_workers = previous;
+	}
+
+	ScopedPipelineMaxWorkersGuard(const ScopedPipelineMaxWorkersGuard &) = delete;
+	ScopedPipelineMaxWorkersGuard &operator=(const ScopedPipelineMaxWorkersGuard &) = delete;
+};
+
 void ReleaseRunInputs(ExecCtx &ctx, Pipeline &pipeline)
 {
 	pipeline.source->ReleaseAfterConsumerRun(ctx);
@@ -383,6 +402,7 @@ TaskScheduler::AdvanceSourceWave(EventId id)
 		return false;
 	}
 
+	ScopedPipelineMaxWorkersGuard cap_guard(ctx_, pipeline->max_workers);
 	const uint32_t worker_budget = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx_));
 	uint32_t max_prep = pipeline->max_workers > 0
 		? std::min(worker_budget, pipeline->max_workers)
@@ -479,7 +499,10 @@ TaskScheduler::Activate(EventId id)
 				ctx_.control->active_exclusive_run = id;
 			}
 
-			pipeline->source->InitializeSharedSourceState(ctx_);
+			{
+				ScopedPipelineMaxWorkersGuard cap_guard(ctx_, pipeline->max_workers);
+				pipeline->source->InitializeSharedSourceState(ctx_);
+			}
 			for (auto *op : pipeline->ops)
 				op->InitializeSharedOperatorState(ctx_);
 			pipeline->sink->InitializeSharedSinkState(ctx_);
@@ -491,7 +514,10 @@ TaskScheduler::Activate(EventId id)
 			};
 			if (pipeline->max_workers > 0)
 				tasks = std::min(tasks, pipeline->max_workers);
-			limit(pipeline->source->ParallelSource() ? pipeline->source->MaxThreads(ctx_) : 1);
+			{
+				ScopedPipelineMaxWorkersGuard cap_guard(ctx_, pipeline->max_workers);
+				limit(pipeline->source->ParallelSource() ? pipeline->source->MaxThreads(ctx_) : 1);
+			}
 			for (auto *op : pipeline->ops)
 				limit(op->MaxThreads(ctx_));
 			limit(pipeline->sink->MaxThreads(ctx_));

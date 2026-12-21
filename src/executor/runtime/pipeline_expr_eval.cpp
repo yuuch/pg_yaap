@@ -196,8 +196,9 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		const auto &prog = scratch.local_program;
 		const auto exprs = prog.ExprsView();
 		const auto steps = prog.StepsView();
-		for (const auto &expr : exprs)
+		for (size_t i = 0; i < exprs.size(); ++i)
 		{
+			const auto &expr = exprs[i];
 			if (static_cast<size_t>(expr.first_step_idx) + static_cast<size_t>(expr.n_steps) >
 				steps.size())
 			{
@@ -207,8 +208,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 			scratch.ResetScratchEphemeralState();
 			if (expr.n_steps == 0)
 				continue;
-			ExprExecutor::ExecuteRange(
-				eval_ctx, batch, prog, expr.first_step_idx, expr.n_steps);
+			ExprExecutor::ExecuteExpr(eval_ctx, batch, prog, i);
 		}
 		scratch.ResetScratchEphemeralState();
 	}

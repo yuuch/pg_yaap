@@ -5636,6 +5636,64 @@ TestSqlsmithRun49844975630Remediation()
 		       gate_norm->children[0]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 	}
 
+	/* 1b. DisableMarkJoinConversionForConsumedMarkers single-pass liveness:
+	 *     allow a single ancestor standalone filter, but reject double filters
+	 *     across a LIMIT barrier and sibling-branch standalone filters. */
+	{
+		auto make_mark_join = [](size_t mark_tbl, size_t lhs_tbl, size_t rhs_tbl) {
+			auto lhs = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{lhs_tbl});
+			auto rhs = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{rhs_tbl});
+			auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
+			mj->has_mark_index = true;
+			mj->mark_index = yaap::TableIndex{mark_tbl};
+			mj->convert_mark_to_semi = true;
+			mj->children.push_back(std::move(lhs));
+			mj->children.push_back(std::move(rhs));
+			return mj;
+		};
+		auto make_mark_filter = [](size_t mark_tbl, std::unique_ptr<yaap::LogicalOperator> child) {
+			auto flt = std::make_unique<yaap::LogicalFilter>();
+			flt->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{mark_tbl}, yaap::ProjectionIndex{0}},
+				"mark", "m", LogicalType::Boolean()));
+			flt->children.push_back(std::move(child));
+			return flt;
+		};
+
+		/* (a) Single ancestor standalone filter -> conversion stays allowed. */
+		{
+			auto mj = make_mark_join(90, 1, 2);
+			auto *mj_ptr = mj.get();
+			auto root = make_mark_filter(90, std::move(mj));
+			yaap::DisableMarkJoinConversionForConsumedMarkers(root.get(), {}, true);
+			assert(mj_ptr->convert_mark_to_semi);
+		}
+		/* (b) Two ancestor standalone filters separated by LIMIT -> disabled. */
+		{
+			auto mj = make_mark_join(91, 1, 2);
+			auto *mj_ptr = mj.get();
+			auto inner_flt = make_mark_filter(91, std::move(mj));
+			auto lim = std::make_unique<yaap::LogicalLimit>();
+			lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"));
+			lim->children.push_back(std::move(inner_flt));
+			auto outer_flt = make_mark_filter(91, std::move(lim));
+			yaap::DisableMarkJoinConversionForConsumedMarkers(outer_flt.get(), {}, true);
+			assert(!mj_ptr->convert_mark_to_semi);
+		}
+		/* (c) Sibling branch standalone filter under CROSS_PRODUCT -> disabled. */
+		{
+			auto mj = make_mark_join(92, 1, 2);
+			auto *mj_ptr = mj.get();
+			auto other_leaf = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{3});
+			auto sibling_flt = make_mark_filter(92, std::move(other_leaf));
+			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+			cp->children.push_back(std::move(mj));
+			cp->children.push_back(std::move(sibling_flt));
+			yaap::DisableMarkJoinConversionForConsumedMarkers(cp.get(), {}, true);
+			assert(!mj_ptr->convert_mark_to_semi);
+		}
+	}
+
 	/* 2. Issue #103 (9210111d3f35): JoinOrderOptimizer must keep a disconnected
 	 *    <= 1-row component as the seed rather than replacing it with a huge
 	 *    residual-filter pair (A x B). */

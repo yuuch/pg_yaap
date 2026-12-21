@@ -820,23 +820,35 @@ ExprExecutor::Select(EvalCtx &ctx,
 }
 
 void
+ExprExecutor::ExecuteExpr(EvalCtx &ctx,
+						  EvalBatch &batch,
+						  const ExprProgram &program,
+						  size_t expr_idx)
+{
+	if (batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
+		return;
+	const auto exprs = program.ExprsView();
+	const auto steps = program.StepsView();
+	if (expr_idx >= exprs.size())
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression index exceeds program table");
+	const BoundExprDesc &expr = exprs[expr_idx];
+	if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
+	if (expr.n_steps == 0)
+		return;
+	ExecuteRangeImpl(
+		ctx, batch, program, expr.first_step_idx, expr.n_steps, program.GetExprSliceFlags(expr_idx));
+}
+
+void
 ExprExecutor::Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program)
 {
 	if (batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
 		return;
 
 	const auto exprs = program.ExprsView();
-	const auto steps = program.StepsView();
 	for (size_t i = 0; i < exprs.size(); ++i)
-	{
-		const BoundExprDesc &expr = exprs[i];
-		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
-			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
-		if (expr.n_steps == 0)
-			continue;
-		ExecuteRangeImpl(
-			ctx, batch, program, expr.first_step_idx, expr.n_steps, program.GetExprSliceFlags(i));
-	}
+		ExecuteExpr(ctx, batch, program, i);
 }
 
 void

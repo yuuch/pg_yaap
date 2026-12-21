@@ -8,11 +8,12 @@
 #include "optimizer/rewrite/expression_rewriter.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 
+#include <cstdint>
 #include <map>
 #include <optional>
-#include <utility>
-
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace yaap {
 
@@ -581,51 +582,144 @@ SimplifyExistsStyleMarkJoinsRecursively(std::unique_ptr<LogicalOperator> plan, b
 namespace {
 
 bool
-IsStandaloneMarkFilterExpr(const Expression *expression) noexcept
+TryExtractStandaloneMarkTable(const Expression *expression, size_t &out_table_idx) noexcept
 {
 	if (!expression)
 		return false;
 	if (expression->type == ExpressionType::BOUND_COLUMN_REF)
+	{
+		out_table_idx = static_cast<const BoundColumnRefExpression *>(expression)
+							->binding.table_index.index;
 		return true;
+	}
 	if (expression->type == ExpressionType::BOUND_CONJUNCTION)
 	{
 		const auto *conj = static_cast<const BoundConjunctionExpression *>(expression);
-		return conj->conjunction_kind == ConjunctionKind::NOT &&
-			   conj->children.size() == 1 && conj->children[0] &&
-			   conj->children[0]->type == ExpressionType::BOUND_COLUMN_REF;
+		if (conj->conjunction_kind == ConjunctionKind::NOT &&
+			conj->children.size() == 1 && conj->children[0] &&
+			conj->children[0]->type == ExpressionType::BOUND_COLUMN_REF)
+		{
+			out_table_idx = static_cast<const BoundColumnRefExpression *>(conj->children[0].get())
+								->binding.table_index.index;
+			return true;
+		}
+		return false;
 	}
 	if (expression->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *fn = static_cast<const BoundFunctionExpression *>(expression);
 		bool dummy_flip = false;
-		return fn->children.size() == 1 && fn->children[0] &&
-			   fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
-			   IsMarkerPolarityWrapperName(fn->function_name, dummy_flip);
+		if (fn->children.size() == 1 && fn->children[0] &&
+			fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+			IsMarkerPolarityWrapperName(fn->function_name, dummy_flip))
+		{
+			out_table_idx = static_cast<const BoundColumnRefExpression *>(fn->children[0].get())
+								->binding.table_index.index;
+			return true;
+		}
+		return false;
 	}
 	return false;
 }
 
 void
+CollectExprTablesIncludingSubqueries(const Expression *expression,
+									 std::unordered_set<size_t> &out)
+{
+	if (!expression)
+		return;
+	switch (expression->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+			out.insert(static_cast<const BoundColumnRefExpression *>(expression)
+						   ->binding.table_index.index);
+			return;
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expression);
+			for (const auto &ch : fn->children)
+				CollectExprTablesIncludingSubqueries(ch.get(), out);
+			CollectExprTablesIncludingSubqueries(fn->filter_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expression);
+			for (const auto &ch : agg->children)
+				CollectExprTablesIncludingSubqueries(ch.get(), out);
+			CollectExprTablesIncludingSubqueries(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectExprTablesIncludingSubqueries(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectExprTablesIncludingSubqueries(da.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expression)->children)
+				CollectExprTablesIncludingSubqueries(ch.get(), out);
+			return;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expression);
+			for (const auto &chk : c->case_checks)
+			{
+				CollectExprTablesIncludingSubqueries(chk.when_expr.get(), out);
+				CollectExprTablesIncludingSubqueries(chk.then_expr.get(), out);
+			}
+			CollectExprTablesIncludingSubqueries(c->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+			CollectExprTablesIncludingSubqueries(
+				static_cast<const BoundCastExpression *>(expression)->child.get(), out);
+			return;
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subq = static_cast<const BoundSubqueryExpression *>(expression);
+			for (const auto &ch : subq->children)
+				CollectExprTablesIncludingSubqueries(ch.get(), out);
+			if (subq->subquery_plan)
+			{
+				std::set<BindingKey> bks;
+				CollectSubtreeBindings(subq->subquery_plan.get(), bks);
+				for (const auto &bk : bks)
+					out.insert(bk.first);
+			}
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+struct ObservedMarkJoin {
+	LogicalComparisonJoin *join = nullptr;
+	uint32_t ancestor_standalone_filter_nodes = 0;
+};
+
+struct MarkJoinLivenessState {
+	std::unordered_set<size_t> consumed_tables;
+	std::unordered_map<size_t, uint32_t> total_standalone_filter_nodes;
+	std::unordered_map<size_t, uint32_t> active_ancestor_filter_nodes;
+	std::vector<ObservedMarkJoin> mark_joins;
+};
+
+void
 CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 								  bool allow_standalone_filter_marks,
-								  std::unordered_set<size_t> &consumed_tables,
-								  std::vector<LogicalComparisonJoin *> &mark_joins)
+								  MarkJoinLivenessState &state)
 {
 	if (!plan)
 		return;
 
-	std::set<size_t> local_tables;
+	std::set<size_t> filter_standalone_tables;
 	switch (plan->type)
 	{
 		case LogicalOperatorType::LOGICAL_GET:
 			for (const auto &filter : static_cast<const LogicalGet *>(plan)->filters)
-				CollectReferencedTables(filter.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(filter.get(), state.consumed_tables);
 			break;
 		case LogicalOperatorType::LOGICAL_VALUES:
 			for (const auto &row : static_cast<const LogicalValues *>(plan)->rows)
 			{
 				for (const auto &expr : row)
-					CollectReferencedTables(expr.get(), local_tables);
+					CollectExprTablesIncludingSubqueries(expr.get(), state.consumed_tables);
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -633,23 +727,28 @@ CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(plan);
 			if (join->join_type == JOIN_MARK && join->has_mark_index)
-				mark_joins.push_back(join);
+			{
+				const auto it = state.active_ancestor_filter_nodes.find(join->mark_index.index);
+				const uint32_t anc =
+					(it != state.active_ancestor_filter_nodes.end()) ? it->second : 0u;
+				state.mark_joins.push_back(ObservedMarkJoin{join, anc});
+			}
 			for (const auto &condition : join->conditions)
-				CollectReferencedTables(condition.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(condition.get(), state.consumed_tables);
 			if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 				plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
 			{
 				for (const auto &b : static_cast<const LogicalDependentJoin *>(plan)->correlated_columns)
-					local_tables.insert(b.table_index.index);
+					state.consumed_tables.insert(b.table_index.index);
 			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_DELIM_GET: {
 			const auto *delim = static_cast<const LogicalDelimGet *>(plan);
 			for (const auto &b : delim->correlated_columns)
-				local_tables.insert(b.table_index.index);
+				state.consumed_tables.insert(b.table_index.index);
 			for (const auto &b : delim->outer_bindings)
-				local_tables.insert(b.table_index.index);
+				state.consumed_tables.insert(b.table_index.index);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_FILTER:
@@ -657,78 +756,88 @@ CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 			{
 				if (!expression)
 					continue;
-				if (allow_standalone_filter_marks && IsStandaloneMarkFilterExpr(expression.get()))
+				size_t mark_table = 0;
+				if (allow_standalone_filter_marks &&
+					TryExtractStandaloneMarkTable(expression.get(), mark_table))
+				{
+					filter_standalone_tables.insert(mark_table);
 					continue;
-				CollectReferencedTables(expression.get(), local_tables);
+				}
+				CollectExprTablesIncludingSubqueries(expression.get(), state.consumed_tables);
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 			for (const auto &expression : static_cast<const LogicalProjection *>(plan)->expressions)
-				CollectReferencedTables(expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(expression.get(), state.consumed_tables);
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *aggregate = static_cast<const LogicalAggregate *>(plan);
 			for (const auto &expression : aggregate->groups)
-				CollectReferencedTables(expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(expression.get(), state.consumed_tables);
 			for (const auto &expression : aggregate->expressions)
-				CollectReferencedTables(expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(expression.get(), state.consumed_tables);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT:
 			for (const auto &expr : static_cast<const LogicalDistinct *>(plan)->expressions)
-				CollectReferencedTables(expr.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(expr.get(), state.consumed_tables);
 			break;
 		case LogicalOperatorType::LOGICAL_ORDER:
 			for (const auto &order : static_cast<const LogicalOrder *>(plan)->orders)
-				CollectReferencedTables(order.expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(order.expression.get(), state.consumed_tables);
 			break;
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto *lim = static_cast<const LogicalLimit *>(plan);
-			CollectReferencedTables(lim->limit_count.get(), local_tables);
-			CollectReferencedTables(lim->limit_offset.get(), local_tables);
+			CollectExprTablesIncludingSubqueries(lim->limit_count.get(), state.consumed_tables);
+			CollectExprTablesIncludingSubqueries(lim->limit_offset.get(), state.consumed_tables);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			CollectReferencedTables(
-				static_cast<const LogicalExpandRows *>(plan)->repeat_count.get(), local_tables);
+			CollectExprTablesIncludingSubqueries(
+				static_cast<const LogicalExpandRows *>(plan)->repeat_count.get(),
+				state.consumed_tables);
 			break;
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			const auto *window = static_cast<const LogicalWindow *>(plan);
 			for (const auto &expression : window->partitions)
-				CollectReferencedTables(expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(expression.get(), state.consumed_tables);
 			for (const auto &order : window->orders)
-				CollectReferencedTables(order.expression.get(), local_tables);
+				CollectExprTablesIncludingSubqueries(order.expression.get(), state.consumed_tables);
 			for (const auto &wexpr : window->window_exprs)
 			{
 				for (const auto &arg : wexpr.args)
-					CollectReferencedTables(arg.get(), local_tables);
+					CollectExprTablesIncludingSubqueries(arg.get(), state.consumed_tables);
 				if (wexpr.filter_expr)
-					CollectReferencedTables(wexpr.filter_expr.get(), local_tables);
+					CollectExprTablesIncludingSubqueries(
+						wexpr.filter_expr.get(), state.consumed_tables);
 			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 			for (const auto &b : static_cast<const LogicalMaterializedCTE *>(plan)->output_bindings)
-				local_tables.insert(b.table_index.index);
+				state.consumed_tables.insert(b.table_index.index);
 			break;
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
 			const auto *rec = static_cast<const LogicalRecursiveCTE *>(plan);
 			for (const auto &b : rec->output_bindings)
-				local_tables.insert(b.table_index.index);
+				state.consumed_tables.insert(b.table_index.index);
 			for (const auto &b : rec->recursive_output_bindings)
-				local_tables.insert(b.table_index.index);
+				state.consumed_tables.insert(b.table_index.index);
 			break;
 		}
 		default:
 			break;
 	}
 
-	consumed_tables.insert(local_tables.begin(), local_tables.end());
-	for (auto &child : plan->children)
+	for (size_t t : filter_standalone_tables)
 	{
-		CollectMarkJoinLivenessSinglePass(
-			child.get(), allow_standalone_filter_marks, consumed_tables, mark_joins);
+		++state.total_standalone_filter_nodes[t];
+		++state.active_ancestor_filter_nodes[t];
 	}
+	for (auto &child : plan->children)
+		CollectMarkJoinLivenessSinglePass(child.get(), allow_standalone_filter_marks, state);
+	for (size_t t : filter_standalone_tables)
+		--state.active_ancestor_filter_nodes[t];
 }
 
 }  // namespace
@@ -741,14 +850,25 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 	if (!plan)
 		return;
 
-	std::unordered_set<size_t> consumed_tables(table_bindings.begin(), table_bindings.end());
-	std::vector<LogicalComparisonJoin *> mark_joins;
-	CollectMarkJoinLivenessSinglePass(
-		plan, allow_standalone_filter_marks, consumed_tables, mark_joins);
-	for (LogicalComparisonJoin *join : mark_joins)
+	MarkJoinLivenessState state;
+	state.consumed_tables.insert(table_bindings.begin(), table_bindings.end());
+	CollectMarkJoinLivenessSinglePass(plan, allow_standalone_filter_marks, state);
+	for (const ObservedMarkJoin &obs : state.mark_joins)
 	{
-		if (consumed_tables.count(join->mark_index.index) != 0)
-			join->convert_mark_to_semi = false;
+		const size_t mid = obs.join->mark_index.index;
+		if (state.consumed_tables.count(mid) != 0)
+		{
+			obs.join->convert_mark_to_semi = false;
+			continue;
+		}
+		if (allow_standalone_filter_marks)
+		{
+			const auto it = state.total_standalone_filter_nodes.find(mid);
+			const uint32_t total =
+				(it != state.total_standalone_filter_nodes.end()) ? it->second : 0u;
+			if (total > 1 || total != obs.ancestor_standalone_filter_nodes)
+				obs.join->convert_mark_to_semi = false;
+		}
 	}
 }
 

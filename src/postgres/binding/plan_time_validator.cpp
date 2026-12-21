@@ -888,6 +888,7 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 			if (!ok)
 			{
 				ctx->inherit_singleton_const_false = saved_inherit_false;
+				ctx->inherit_multi_rel_dummy_from = saved_inherit_multi_dummy;
 				if (rethrow_edata != NULL)
 				{
 					if (!ctx->capture_rethrow)

@@ -28,6 +28,15 @@ ExecutionWorkerCount(const ExecCtx &ctx) noexcept
 }
 
 inline uint32_t
+PipelineWorkerBudget(const ExecCtx &ctx) noexcept
+{
+	const uint32_t cohort = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+	if (ctx.pipeline_max_workers > 0)
+		return std::min(cohort, ctx.pipeline_max_workers);
+	return cohort;
+}
+
+inline uint32_t
 ExecutionWorkerSlot(const ExecCtx &ctx) noexcept
 {
 	return ctx.worker_index == LEADER_WORKER_INDEX && ctx.control != nullptr

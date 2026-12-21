@@ -106,12 +106,12 @@ ExprProgram::ComputeRangeSliceFlags(uint16_t first_step, uint16_t n_steps) const
 	 * inline fast path and exact heap fallback (no arbitrary 32-slot cliff). */
 	uint16_t ext_in_inline[32];
 	uint16_t n_ext_in = 0;
-	std::vector<uint16_t> ext_in_spill;
+	CoreHostVector<uint16_t> ext_in_spill;
 	uint16_t written_inline[32];
 	uint16_t n_written = 0;
-	std::vector<uint16_t> written_spill;
+	CoreHostVector<uint16_t> written_spill;
 
-	auto contains = [](const uint16_t *arr, uint16_t len, const std::vector<uint16_t> &spill, uint16_t s) noexcept {
+	auto contains = [](const uint16_t *arr, uint16_t len, const CoreHostVector<uint16_t> &spill, uint16_t s) noexcept {
 		for (uint16_t k = 0; k < len; ++k)
 		{
 			if (arr[k] == s)
@@ -124,7 +124,7 @@ ExprProgram::ComputeRangeSliceFlags(uint16_t first_step, uint16_t n_steps) const
 		}
 		return false;
 	};
-	auto insert = [](uint16_t *arr, uint16_t &len, std::vector<uint16_t> &spill, uint16_t s) {
+	auto insert = [](uint16_t *arr, uint16_t &len, CoreHostVector<uint16_t> &spill, uint16_t s) {
 		if (len < 32)
 			arr[len++] = s;
 		else

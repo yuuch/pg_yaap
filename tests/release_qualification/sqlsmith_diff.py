@@ -2154,10 +2154,17 @@ class SqlsmithHarness:
         # 7. Error parity
         if (not pg_res.ok) or (not yaap_res.ok):
             if (not pg_res.ok) and (not yaap_res.ok):
-                same_state = (pg_res.sqlstate == yaap_res.sqlstate) or (
-                    len(pg_res.sqlstate) >= 2
-                    and len(yaap_res.sqlstate) >= 2
-                    and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
+                yaap_has_engine_marker = _has_yaap_engine_error_marker(yaap_res.error_msg)
+                same_state = (
+                    not yaap_has_engine_marker
+                    or _has_yaap_engine_error_marker(pg_res.error_msg)
+                ) and (
+                    (pg_res.sqlstate == yaap_res.sqlstate)
+                    or (
+                        len(pg_res.sqlstate) >= 2
+                        and len(yaap_res.sqlstate) >= 2
+                        and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
+                    )
                 )
                 # Both engines rejected the query with non-YAAP-internal data, cardinality,
                 # or syntax/cast/datatype mismatch errors; vectorized column/batch evaluation

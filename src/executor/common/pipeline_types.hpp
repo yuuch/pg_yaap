@@ -93,6 +93,8 @@ struct ExecCtx {
 	 * SINK_COMBINE task). Kept distinct from `task_index` so leasing a shared
 	 * sink slot never overwrites the task's scheduled logical identity. */
 	uint32_t               partial_slot_index = UINT32_MAX;
+	/* Optional per-pipeline source worker budget (0 = unconstrained). */
+	uint32_t               pipeline_max_workers = 0;
 	/* Resolved once per epoch in Leader and Workers from PipelineSharedControl. */
 	yaap::core::RuntimeParamTableView runtime_params{};
 	/* Optional leader-only callback invoked during blocking operator polls

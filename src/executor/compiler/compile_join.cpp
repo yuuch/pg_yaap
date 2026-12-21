@@ -661,9 +661,14 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
+		const bool build_left_side = left_outer_single ? false : join.build_left;
 		left_first_pid = lctx.builder->NumPipelines();
-		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
-			return false;
+		{
+			ScopedUnorderedLimitStreamGuard left_guard(
+				lctx, build_left_side ? false : lctx.in_unordered_throwing_limit_stream);
+			if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
+				return false;
+		}
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
@@ -711,8 +716,12 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
 		right_first_pid = lctx.builder->NumPipelines();
-		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
-			return false;
+		{
+			ScopedUnorderedLimitStreamGuard right_guard(
+				lctx, build_left_side ? lctx.in_unordered_throwing_limit_stream : false);
+			if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
+				return false;
+		}
 		right_end_pid = lctx.builder->NumPipelines();
 		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
 		{
@@ -1280,7 +1289,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
 	const bool use_partition_probe =
-		(((lctx.multi_worker && lctx.partition_probe) ||
+		(((lctx.multi_worker && lctx.partition_probe &&
+		   !lctx.in_unordered_throwing_limit_stream) ||
 		  pipeline::HashJoinScansBuildResults(join_mode)) &&
 		 !probe_keys.empty() && !build_keys.empty());
 
@@ -1796,11 +1806,14 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	 * when the build side finalizes with 0 rows. */
 	const uint32_t build_first_pid = lctx.builder->NumPipelines();
 	CompiledStream build_child;
-	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
-		return false;
+		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
+		if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
+			return false;
+		}
 	}
 	const uint32_t build_end_pid = lctx.builder->NumPipelines();
 	const uint32_t probe_first_pid = build_end_pid;

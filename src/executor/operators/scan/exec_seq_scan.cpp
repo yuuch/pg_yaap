@@ -50,7 +50,7 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
 		return 1;
 
 	uint32 want = (uint32) std::min<uint64>(shared->total_blocks, (uint64) UINT32_MAX);
-	return (uint32) std::max(1, std::min(static_cast<int>(ExecutionWorkerCount(ctx)), (int) want));
+	return (uint32) std::max(1, std::min(static_cast<int>(PipelineWorkerBudget(ctx)), (int) want));
 }
 
 static inline void

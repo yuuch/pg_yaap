@@ -7,6 +7,10 @@ namespace yaap::core {
 class ExprExecutor {
 public:
 	static void Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program);
+	static void ExecuteExpr(EvalCtx &ctx,
+							EvalBatch &batch,
+							const ExprProgram &program,
+							size_t expr_idx);
 	static void ExecuteRange(EvalCtx &ctx,
 							 EvalBatch &batch,
 							 const ExprProgram &program,
