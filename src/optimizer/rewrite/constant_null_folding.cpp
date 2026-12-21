@@ -68,7 +68,7 @@ MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
 }
 
 bool
-IsPlanShortCircuitDiscardableExpr(const Expression *expr)
+IsDiscardableExpr(const Expression *expr, bool allow_params_and_no_acl)
 {
 	if (!expr)
 		return true;
@@ -76,16 +76,18 @@ IsPlanShortCircuitDiscardableExpr(const Expression *expr)
 	{
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_COLUMN_REF:
+			return true;
 		case ExpressionType::BOUND_PARAM:
 		case ExpressionType::BOUND_SQL_VALUE:
-			return true;
+			return allow_params_and_no_acl;
 		case ExpressionType::BOUND_CAST:
-			return IsPlanShortCircuitDiscardableExpr(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
+			return IsDiscardableExpr(
+				static_cast<const BoundCastExpression *>(expr)->child.get(),
+				allow_params_and_no_acl);
 		case ExpressionType::BOUND_CONJUNCTION: {
 			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
 			{
-				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
+				if (!IsDiscardableExpr(ch.get(), allow_params_and_no_acl))
 					return false;
 			}
 			return true;
@@ -94,23 +96,29 @@ IsPlanShortCircuitDiscardableExpr(const Expression *expr)
 			const auto *c = static_cast<const BoundCaseExpression *>(expr);
 			for (const auto &chk : c->case_checks)
 			{
-				if (!IsPlanShortCircuitDiscardableExpr(chk.when_expr.get()) ||
-					!IsPlanShortCircuitDiscardableExpr(chk.then_expr.get()))
+				if (!IsDiscardableExpr(chk.when_expr.get(), allow_params_and_no_acl) ||
+					!IsDiscardableExpr(chk.then_expr.get(), allow_params_and_no_acl))
 				{
 					return false;
 				}
 			}
-			return IsPlanShortCircuitDiscardableExpr(c->else_expr.get());
+			return IsDiscardableExpr(c->else_expr.get(), allow_params_and_no_acl);
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (!allow_params_and_no_acl &&
+				fn->bound_fn.IsValid() &&
+				(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0)
+			{
+				return false;
+			}
 			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
 				return false;
-			if (!IsPlanShortCircuitDiscardableExpr(fn->filter_expr.get()))
+			if (!IsDiscardableExpr(fn->filter_expr.get(), allow_params_and_no_acl))
 				return false;
 			for (const auto &ch : fn->children)
 			{
-				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
+				if (!IsDiscardableExpr(ch.get(), allow_params_and_no_acl))
 					return false;
 			}
 			return true;
@@ -120,61 +128,16 @@ IsPlanShortCircuitDiscardableExpr(const Expression *expr)
 	}
 }
 
-bool
+inline bool
+IsPlanShortCircuitDiscardableExpr(const Expression *expr)
+{
+	return IsDiscardableExpr(expr, /*allow_params_and_no_acl=*/true);
+}
+
+inline bool
 IsPlanTimeDiscardableExpr(const Expression *expr)
 {
-	if (!expr)
-		return true;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_CONSTANT:
-		case ExpressionType::BOUND_COLUMN_REF:
-			return true;
-		case ExpressionType::BOUND_CAST:
-			return IsPlanTimeDiscardableExpr(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
-		case ExpressionType::BOUND_CONJUNCTION: {
-			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-			for (const auto &ch : conj->children)
-			{
-				if (!IsPlanTimeDiscardableExpr(ch.get()))
-					return false;
-			}
-			return true;
-		}
-		case ExpressionType::BOUND_CASE: {
-			const auto *c = static_cast<const BoundCaseExpression *>(expr);
-			for (const auto &chk : c->case_checks)
-			{
-				if (!IsPlanTimeDiscardableExpr(chk.when_expr.get()) ||
-					!IsPlanTimeDiscardableExpr(chk.then_expr.get()))
-				{
-					return false;
-				}
-			}
-			return IsPlanTimeDiscardableExpr(c->else_expr.get());
-		}
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			if (fn->bound_fn.IsValid() &&
-				(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0)
-			{
-				return false;
-			}
-			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
-				return false;
-			if (!IsPlanTimeDiscardableExpr(fn->filter_expr.get()))
-				return false;
-			for (const auto &ch : fn->children)
-			{
-				if (!IsPlanTimeDiscardableExpr(ch.get()))
-					return false;
-			}
-			return true;
-		}
-		default:
-			return false;
-	}
+	return IsDiscardableExpr(expr, /*allow_params_and_no_acl=*/false);
 }
 
 bool
@@ -1145,13 +1108,7 @@ IsAlwaysNullSafeWindowExpr(const LogicalWindow &win, const WindowExprNode &we) n
 {
 	if (win.rank_limit != 0 || !we.return_type.IsValid() || WindowClausesMayThrow(win))
 		return false;
-	const bool has_range_offset =
-		(we.frame_mode == WindowFrameMode::RANGE) &&
-		(we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
-		 we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
-		 we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
-		 we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
-	if (has_range_offset || we.start_offset < 0 || we.end_offset < 0)
+	if (WindowHasRangeOffset(we) || we.start_offset < 0 || we.end_offset < 0)
 		return false;
 	if (!IsGuaranteedNonThrowingOptimizerExpr(we.filter_expr.get()))
 		return false;
@@ -1344,6 +1301,13 @@ ReplaceWindowColumnRefsInSubtree(
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			changed |= ReplaceWindowColumnRefsInExpr(
 				static_cast<LogicalExpandRows *>(op)->repeat_count, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_VALUES:
+			for (auto &row : static_cast<LogicalValues *>(op)->rows)
+			{
+				for (auto &e : row)
+					changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			}
 			break;
 		default:
 			break;

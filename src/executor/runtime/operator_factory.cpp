@@ -758,6 +758,8 @@ AttachOperatorKernels(const void *plan_image_base,
 		auto pipeline = std::make_unique<Pipeline>();
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
 		pipeline->meta_pipeline_id = ps.meta_pipeline_id;
+		pipeline->max_workers = ps.max_workers;
+		pipeline->exclusive_run = (ps.flags & kPipelineFlagExclusiveRun) != 0;
 		if (!ps.gate_channels.empty() && channels != nullptr)
 		{
 			const uint32_t *gids = ps.gate_channels.Resolve(plan_image_base, plan_image_bytes);

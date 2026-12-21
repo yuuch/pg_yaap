@@ -85,6 +85,101 @@ ExprProgram::ClearResolvedBindings() noexcept
 {
 	resolved_funcs.clear();
 	owned_host_funcs.clear();
+	resolved_expr_flags.clear();
+}
+
+uint8_t
+ExprProgram::ComputeRangeSliceFlags(uint16_t first_step, uint16_t n_steps) const
+{
+	if (n_steps <= 1)
+		return kExprSliceNone;
+	const auto sv = StepsView();
+	if (static_cast<size_t>(first_step) + n_steps > sv.size())
+		return kExprSliceNone;
+
+	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
+	uint16_t throwing_call_steps = 0;
+	uint16_t host_call_steps = 0;
+	bool clobbers_external_input = false;
+
+	/* Track distinct external input slots and written non-scratch slots with an
+	 * inline fast path and exact heap fallback (no arbitrary 32-slot cliff). */
+	uint16_t ext_in_inline[32];
+	uint16_t n_ext_in = 0;
+	CoreHostVector<uint16_t> ext_in_spill;
+	uint16_t written_inline[32];
+	uint16_t n_written = 0;
+	CoreHostVector<uint16_t> written_spill;
+
+	auto contains = [](const uint16_t *arr, uint16_t len, const CoreHostVector<uint16_t> &spill, uint16_t s) noexcept {
+		for (uint16_t k = 0; k < len; ++k)
+		{
+			if (arr[k] == s)
+				return true;
+		}
+		for (uint16_t v : spill)
+		{
+			if (v == s)
+				return true;
+		}
+		return false;
+	};
+	auto insert = [](uint16_t *arr, uint16_t &len, CoreHostVector<uint16_t> &spill, uint16_t s) {
+		if (len < 32)
+			arr[len++] = s;
+		else
+			spill.push_back(s);
+	};
+
+	const auto fb = FuncBindingsView();
+	for (uint16_t idx = first_step; idx < end_step; ++idx)
+	{
+		const SerializedExprStep &st = sv[idx];
+		if (!clobbers_external_input)
+		{
+			for (uint8_t a = 0; a < st.n_args; ++a)
+			{
+				const uint16_t aslot = GetArg(st, a).slot;
+				if (!IsExprScratchSlot(aslot) &&
+					!contains(written_inline, n_written, written_spill, aslot) &&
+					!contains(ext_in_inline, n_ext_in, ext_in_spill, aslot))
+				{
+					insert(ext_in_inline, n_ext_in, ext_in_spill, aslot);
+				}
+			}
+			const uint16_t oslot = st.out.slot;
+			if (!IsExprScratchSlot(oslot))
+			{
+				if (contains(ext_in_inline, n_ext_in, ext_in_spill, oslot))
+					clobbers_external_input = true;
+				else if (!contains(written_inline, n_written, written_spill, oslot))
+					insert(written_inline, n_written, written_spill, oslot);
+			}
+		}
+		if (st.kind != StepKind::CALL_SCALAR)
+			continue;
+		const bool is_host =
+			(st.func_binding_idx < resolved_funcs.size() &&
+			 resolved_funcs[st.func_binding_idx].host_fn != nullptr) ||
+			(st.func_binding_idx < fb.size() &&
+			 fb[st.func_binding_idx].provider == FunctionProviderKind::HOST_ADAPTER);
+		if (is_host)
+			++host_call_steps;
+		const bool may_throw =
+			is_host ||
+			(st.func_binding_idx < fb.size() &&
+			 fb[st.func_binding_idx].properties.can_throw_on_active_row);
+		if (may_throw)
+			++throwing_call_steps;
+	}
+
+	if (throwing_call_steps >= 2)
+	{
+		return (host_call_steps >= 1 || clobbers_external_input)
+			? kExprSliceNeedsPerRow
+			: kExprSliceNeedsNativeErrReplay;
+	}
+	return kExprSliceNone;
 }
 
 void
@@ -153,6 +248,14 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 			resolved_funcs[i].host_fn = host_fn.get();
 			owned_host_funcs.push_back(std::move(host_fn));
 		}
+	}
+
+	const auto ev = ExprsView();
+	resolved_expr_flags.resize(ev.size(), kExprSliceNone);
+	for (size_t i = 0; i < ev.size(); ++i)
+	{
+		resolved_expr_flags[i] =
+			ComputeRangeSliceFlags(ev[i].first_step_idx, ev[i].n_steps);
 	}
 }
 

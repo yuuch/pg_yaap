@@ -2727,13 +2727,20 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 			{
 				auto *setop = static_cast<yaap::LogicalSetOperation *>(cur_op);
+				auto left_outputs = CollectProducedOutputs(
+					cur_op->children.size() >= 1 ? cur_op->children[0].get() : nullptr);
 				for (size_t idx = 0; idx < setop->output_semantic_keys.size() && idx < setop->output_names.size(); ++idx)
 				{
 					if (!setop->output_semantic_keys[idx].empty() && setop->output_semantic_keys[idx] == fingerprint)
 					{
+						const LogicalType lt = MergeRewrittenColumnType(
+							idx < left_outputs.size()
+								? left_outputs[idx].logical_type
+								: LogicalType::Invalid(),
+							expr->return_type);
 						return std::make_unique<yaap::BoundColumnRefExpression>(
 							yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
-							"setop", setop->output_names[idx], expr->return_type);
+							"setop", setop->output_names[idx], lt);
 					}
 				}
 				if (cur_op->children.size() == 2)
@@ -2748,7 +2755,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						expr = self(self, cur_op->children[1].get(), std::move(expr));
 						fingerprint = ExpressionSemanticKey(expr.get());
 					}
-					auto left_outputs = CollectProducedOutputs(cur_op->children[0].get());
+					left_outputs = CollectProducedOutputs(cur_op->children[0].get());
 					auto right_outputs = CollectProducedOutputs(cur_op->children[1].get());
 					if (expr->type == yaap::ExpressionType::BOUND_COLUMN_REF)
 					{

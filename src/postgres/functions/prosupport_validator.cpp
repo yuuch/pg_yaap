@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/functions/prosupport_validator.hpp"
 
@@ -20,98 +21,7 @@ extern "C" {
 namespace yaap::postgres {
 
 bool
-RunPgProsupportSimplifyInSandbox(
-	uint32_t func_oid,
-	const std::function<::FuncExpr *()> &build_fcall,
-	::ErrorData **out_rethrow_edata)
-{
-	if (out_rethrow_edata != nullptr)
-		*out_rethrow_edata = nullptr;
-	if (!OidIsValid(static_cast<Oid>(func_oid)))
-		return true;
-
-	const std::function<::FuncExpr *()> *volatile builder_ptr = &build_fcall;
-	volatile bool ok = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-
-	PG_TRY();
-	{
-		const Oid prosupport = get_func_support(static_cast<Oid>(func_oid));
-		if (OidIsValid(prosupport))
-		{
-			tmp_mcxt = AllocSetContextCreate(
-				saved_mcxt, "yaap_prosupport_verify", ALLOCSET_SMALL_SIZES);
-			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_prosupport_verify");
-			CurrentResourceOwner = tmp_resowner;
-			MemoryContextSwitchTo(tmp_mcxt);
-
-			FuncExpr *fcall = (*builder_ptr)();
-			if (fcall != nullptr)
-			{
-				SupportRequestSimplify req;
-				req.type = T_SupportRequestSimplify;
-				req.root = nullptr;
-				req.fcall = fcall;
-				(void) OidFunctionCall1(prosupport, PointerGetDatum(&req));
-			}
-
-			MemoryContextSwitchTo(saved_mcxt);
-			CurrentResourceOwner = saved_resowner;
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		ok = false;
-	}
-	PG_END_TRY();
-
-	if (rethrow_edata != nullptr)
-	{
-		if (out_rethrow_edata != nullptr)
-			*out_rethrow_edata = rethrow_edata;
-		else
-			throw PgKernelErrorException(rethrow_edata);
-	}
-	return ok;
-}
-
-void
-TryRunPgProsupportRewriteInSandbox(
+RunPgProsupportInSandbox(
 	uint32_t func_oid,
 	const std::function<::FuncExpr *()> &build_fcall,
 	::Node **out_simplified,
@@ -121,85 +31,38 @@ TryRunPgProsupportRewriteInSandbox(
 		*out_simplified = nullptr;
 	if (out_rethrow_edata != nullptr)
 		*out_rethrow_edata = nullptr;
-	if (out_simplified == nullptr || !OidIsValid(static_cast<Oid>(func_oid)))
-		return;
+	if (!OidIsValid(static_cast<Oid>(func_oid)))
+		return true;
 
-	const std::function<::FuncExpr *()> *volatile builder_ptr = &build_fcall;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-	::Node *volatile simplified_copy = nullptr;
+	const Oid prosupport = InvokePgKernelCall([func_oid]() {
+		return get_func_support(static_cast<Oid>(func_oid));
+	});
+	if (!OidIsValid(prosupport))
+		return true;
 
-	PG_TRY();
-	{
-		const Oid prosupport = get_func_support(static_cast<Oid>(func_oid));
-		if (OidIsValid(prosupport))
-		{
-			tmp_mcxt = AllocSetContextCreate(
-				saved_mcxt, "yaap_prosupport_rw", ALLOCSET_SMALL_SIZES);
-			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_prosupport_rw");
-			CurrentResourceOwner = tmp_resowner;
-			MemoryContextSwitchTo(tmp_mcxt);
-
-			FuncExpr *fcall = (*builder_ptr)();
-			if (fcall != nullptr)
+	::Node *simplified_copy = nullptr;
+	::ErrorData *rethrow_edata = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		out_simplified != nullptr ? "yaap_prosupport_rw" : "yaap_prosupport_verify",
+		[&](MemoryContext saved_mcxt) {
+			FuncExpr *fcall = build_fcall();
+			if (fcall == nullptr)
+				return;
+			SupportRequestSimplify req;
+			req.type = T_SupportRequestSimplify;
+			req.root = nullptr;
+			req.fcall = fcall;
+			Expr *simp = reinterpret_cast<Expr *>(
+				DatumGetPointer(OidFunctionCall1(prosupport, PointerGetDatum(&req))));
+			if (out_simplified != nullptr &&
+				simp != nullptr &&
+				reinterpret_cast<::Node *>(simp) != reinterpret_cast<::Node *>(fcall))
 			{
-				SupportRequestSimplify req;
-				req.type = T_SupportRequestSimplify;
-				req.root = nullptr;
-				req.fcall = fcall;
-				Expr *simp = reinterpret_cast<Expr *>(
-					DatumGetPointer(OidFunctionCall1(prosupport, PointerGetDatum(&req))));
-				if (simp != nullptr &&
-					reinterpret_cast<::Node *>(simp) != reinterpret_cast<::Node *>(fcall))
-				{
-					MemoryContextSwitchTo(saved_mcxt);
-					simplified_copy = static_cast<::Node *>(copyObjectImpl(simp));
-				}
+				MemoryContextSwitchTo(saved_mcxt);
+				simplified_copy = static_cast<::Node *>(copyObjectImpl(simp));
 			}
-
-			MemoryContextSwitchTo(saved_mcxt);
-			CurrentResourceOwner = saved_resowner;
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		simplified_copy = nullptr;
-	}
-	PG_END_TRY();
+		},
+		&rethrow_edata);
 
 	if (rethrow_edata != nullptr)
 	{
@@ -208,8 +71,9 @@ TryRunPgProsupportRewriteInSandbox(
 		else
 			throw PgKernelErrorException(rethrow_edata);
 	}
-	if (simplified_copy != nullptr)
+	if (ok && out_simplified != nullptr && simplified_copy != nullptr)
 		*out_simplified = simplified_copy;
+	return ok;
 }
 
 bool

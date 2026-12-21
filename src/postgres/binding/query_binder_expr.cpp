@@ -1,6 +1,11 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
+
+extern "C" {
+#include "utils/fmgroids.h"
+}
 
 
 #include <cctype>
@@ -2319,72 +2324,13 @@ VerifyPgOuterConstEvalAtBind(const ::Node *raw_expr,
 	if (raw_expr == nullptr || IsA(raw_expr, Const) || IsA(raw_expr, Var) || IsA(raw_expr, Param))
 		return true;
 
-	volatile bool ok = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-
-	PG_TRY();
-	{
-		tmp_mcxt = AllocSetContextCreate(
-			saved_mcxt, "yaap_outer_const_eval", ALLOCSET_SMALL_SIZES);
-		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_outer_const_eval");
-		CurrentResourceOwner = tmp_resowner;
-		MemoryContextSwitchTo(tmp_mcxt);
-
-		::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
-		(void) eval_const_expressions(nullptr, copied);
-
-		MemoryContextSwitchTo(saved_mcxt);
-		CurrentResourceOwner = saved_resowner;
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-		ResourceOwnerDelete(tmp_resowner);
-		tmp_resowner = nullptr;
-		MemoryContextDelete(tmp_mcxt);
-		tmp_mcxt = nullptr;
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		ok = false;
-	}
-	PG_END_TRY();
-
-	if (rethrow_edata != nullptr)
-	{
-		if (out_rethrow_edata != nullptr)
-			*out_rethrow_edata = rethrow_edata;
-		else
-			FreeErrorData(rethrow_edata);
-	}
-	return ok;
+	return RunInPgPlannerSandbox(
+		"yaap_outer_const_eval",
+		[raw_expr](MemoryContext /*saved_mcxt*/) {
+			::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
+			(void) eval_const_expressions(nullptr, copied);
+		},
+		out_rethrow_edata);
 }
 
 static void
@@ -2446,7 +2392,8 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 		return call_copy;
 	};
 
-	const bool ok = RunPgProsupportSimplifyInSandbox(
+	const bool want_rewrite = (allow_rewrite && out_simplified != nullptr);
+	return RunPgProsupportInSandbox(
 		static_cast<uint32_t>(funcid),
 		[&]() -> ::FuncExpr * {
 			::List *arg_list = NIL;
@@ -2474,60 +2421,29 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 				}
 				if (arg_node == nullptr)
 				{
-					Param *prm = makeNode(Param);
-					prm->paramkind = PARAM_EXTERN;
-					prm->paramid = param_idx++;
-					prm->paramtype = raw_arg != nullptr ? exprType(raw_arg) : UNKNOWNOID;
-					prm->paramtypmod = raw_arg != nullptr ? exprTypmod(raw_arg) : -1;
-					prm->paramcollid = raw_arg != nullptr ? exprCollation(raw_arg) : InvalidOid;
-					prm->location = -1;
-					arg_node = reinterpret_cast<::Node *>(prm);
+					if (want_rewrite)
+					{
+						if (raw_arg != nullptr)
+							arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
+					}
+					else
+					{
+						Param *prm = makeNode(Param);
+						prm->paramkind = PARAM_EXTERN;
+						prm->paramid = param_idx++;
+						prm->paramtype = raw_arg != nullptr ? exprType(raw_arg) : UNKNOWNOID;
+						prm->paramtypmod = raw_arg != nullptr ? exprTypmod(raw_arg) : -1;
+						prm->paramcollid = raw_arg != nullptr ? exprCollation(raw_arg) : InvalidOid;
+						prm->location = -1;
+						arg_node = reinterpret_cast<::Node *>(prm);
+					}
 				}
 				arg_list = lappend(arg_list, arg_node);
 			}
 			return make_call_copy(arg_list);
 		},
+		want_rewrite ? out_simplified : nullptr,
 		out_rethrow_edata);
-	if (!ok || (out_rethrow_edata != nullptr && *out_rethrow_edata != nullptr))
-		return ok;
-
-	if (allow_rewrite && out_simplified != nullptr)
-	{
-		TryRunPgProsupportRewriteInSandbox(
-			static_cast<uint32_t>(funcid),
-			[&]() -> ::FuncExpr * {
-				::List *rw_args = NIL;
-				const ListCell *alc = nullptr;
-				foreach(alc, effective_args)
-				{
-					::Node *raw_arg = static_cast<::Node *>(lfirst(alc));
-					::Node *arg_node = nullptr;
-					if (raw_arg != nullptr && IsA(raw_arg, Const))
-					{
-						arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
-					}
-					else if (raw_arg != nullptr &&
-							 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
-					{
-						bool dummy_fits = true;
-						::Node *folded = FoldAndVerifyConstNodeBottomUp(
-							raw_arg,
-							/*allow_scale_round=*/true,
-							/*allow_builtin_stable=*/false,
-							dummy_fits);
-						if (folded != nullptr && IsA(folded, Const))
-							arg_node = folded;
-					}
-					if (arg_node == nullptr && raw_arg != nullptr)
-						arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
-					rw_args = lappend(rw_args, arg_node);
-				}
-				return make_call_copy(rw_args);
-			},
-			out_simplified,
-			out_rethrow_edata);
-	}
-	return ok;
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>
@@ -3069,14 +2985,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
-		/* Fold constant boolean comparisons and date/int arithmetic cleanly at bind time */
+		/* Fold built-in constant boolean comparisons cleanly at bind time via F_* OID. */
 		if (args.size() == 2 &&
 			args[0]->type == yaap::ExpressionType::BOUND_CONSTANT &&
 			args[1]->type == yaap::ExpressionType::BOUND_CONSTANT &&
 			op->opresulttype == BOOLOID &&
-			op->opfuncid < FirstNormalObjectId &&
-			(op_name == "=" || op_name == "<>" || op_name == "!=" ||
-			 op_name == "<" || op_name == "<=" || op_name == ">" || op_name == ">="))
+			(op->opfuncid == F_BOOLEQ || op->opfuncid == F_BOOLNE ||
+			 op->opfuncid == F_BOOLLT || op->opfuncid == F_BOOLLE ||
+			 op->opfuncid == F_BOOLGT || op->opfuncid == F_BOOLGE))
 		{
 			const auto *lhs = static_cast<const yaap::BoundConstantExpression *>(args[0].get());
 			const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(args[1].get());
@@ -3089,12 +3005,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				!cn0 && !cn1)
 			{
 				bool cmp_res = false;
-				if (op_name == "=") cmp_res = (b0 == b1);
-				else if (op_name == "<>" || op_name == "!=") cmp_res = (b0 != b1);
-				else if (op_name == "<") cmp_res = (!b0 && b1);
-				else if (op_name == "<=") cmp_res = (!b0 || b1);
-				else if (op_name == ">") cmp_res = (b0 && !b1);
-				else cmp_res = (b0 || !b1);
+				switch (op->opfuncid)
+				{
+					case F_BOOLEQ: cmp_res = (b0 == b1); break;
+					case F_BOOLNE: cmp_res = (b0 != b1); break;
+					case F_BOOLLT: cmp_res = (!b0 && b1); break;
+					case F_BOOLLE: cmp_res = (!b0 || b1); break;
+					case F_BOOLGT: cmp_res = (b0 && !b1); break;
+					case F_BOOLGE: cmp_res = (b0 || !b1); break;
+					default: break;
+				}
 				return MakeTypedBoolConst(cmp_res);
 			}
 		}

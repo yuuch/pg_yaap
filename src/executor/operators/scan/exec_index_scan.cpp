@@ -128,7 +128,7 @@ ExecIndexScan::ComputeDesiredWorkers(const ExecCtx &ctx, BlockNumber total_block
 {
 	if (preserves_order_ || total_blocks == 0)
 		return 1;
-	const uint32_t max_avail = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+	const uint32_t max_avail = std::max<uint32_t>(1u, PipelineWorkerBudget(ctx));
 	if (max_avail == 1)
 		return 1;
 	/* Avoid parallel B-tree coordination overhead on selective OLTP/point lookups,

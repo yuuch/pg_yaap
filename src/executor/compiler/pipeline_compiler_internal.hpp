@@ -195,6 +195,7 @@ struct LoweringContext {
 	bool multi_worker = false;
 	bool partition_probe = false;
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
+	bool in_unordered_throwing_limit_stream = false;
 
 	bool Fail(std::string msg) const
 	{
@@ -227,6 +228,25 @@ struct ScopedDelimScope {
 
 	ScopedDelimScope(const ScopedDelimScope &) = delete;
 	ScopedDelimScope &operator=(const ScopedDelimScope &) = delete;
+};
+
+struct ScopedUnorderedLimitStreamGuard {
+	LoweringContext &lctx;
+	bool previous;
+
+	ScopedUnorderedLimitStreamGuard(LoweringContext &ctx, bool value) noexcept
+		: lctx(ctx), previous(ctx.in_unordered_throwing_limit_stream)
+	{
+		lctx.in_unordered_throwing_limit_stream = value;
+	}
+
+	~ScopedUnorderedLimitStreamGuard() noexcept
+	{
+		lctx.in_unordered_throwing_limit_stream = previous;
+	}
+
+	ScopedUnorderedLimitStreamGuard(const ScopedUnorderedLimitStreamGuard &) = delete;
+	ScopedUnorderedLimitStreamGuard &operator=(const ScopedUnorderedLimitStreamGuard &) = delete;
 };
 
 struct ScopedCteScope {

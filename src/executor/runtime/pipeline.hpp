@@ -24,6 +24,8 @@ struct SharedChannelState;
 struct Pipeline : public PgMemoryContextObject {
 	PipelineId                              id               = INVALID_PIPELINE_ID;
 	uint32_t                                meta_pipeline_id = UINT32_MAX;
+	uint32_t                                max_workers      = 0;
+	bool                                    exclusive_run    = false;
 	ExecOperator                           *source           = nullptr;
 	PgVector<ExecOperator *>                ops;
 	ExecOperator                           *sink             = nullptr;

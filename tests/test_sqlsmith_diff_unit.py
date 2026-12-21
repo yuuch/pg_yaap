@@ -957,6 +957,32 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         self.assertEqual(out_role.category, STATUS_PASS)
         self.assertIsNone(out_role.bug_status)
 
+        # Unrecognized or YAAP-originated 54000 must NOT be masked as eval-order parity.
+        for bad_msg in (
+            "pg_yaap string length exceeds PostgreSQL varlena limit while materializing ColumnVector",
+            "statement program limit exceeded: unexpected",
+        ):
+            h_bad = self._make_harness(
+                pg_res=SessionResult(ok=False, sqlstate="22000", error_msg="range lower bound must be less than or equal"),
+                yaap_res=SessionResult(ok=False, sqlstate="54000", error_msg=bad_msg),
+            )
+            out_bad = h_bad.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+            self.assertEqual(out_bad.bug_status, BUG_ERROR_MISMATCH)
+
+        # Same SQLSTATE (54000) must NOT mask a pg_yaap-prefixed engine error against a normal PG error.
+        h_same_state_yaap = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="54000", error_msg="requested length too large"),
+            yaap_res=SessionResult(
+                ok=False,
+                sqlstate="54000",
+                error_msg="pg_yaap: CompiledPlanArena capacity exceeded",
+            ),
+        )
+        out_same_state_yaap = h_same_state_yaap.evaluate_statement(
+            sql, analyze_sql_determinism(sql), recover_on_crash=False
+        )
+        self.assertEqual(out_same_state_yaap.bug_status, BUG_ERROR_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()

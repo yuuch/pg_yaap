@@ -63,6 +63,10 @@ LookupChannelPayload(const SharedChannelState *channels,
 			const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
 }
 
+/* Per-pipeline scheduling flags packed inside PipelineSpec. */
+inline constexpr uint8_t kPipelineFlagExclusiveRun   = 1u << 0;
+inline constexpr uint8_t kPipelineFlagUnorderedLimit = 1u << 1;
+
 /* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */
 struct PipelineSpec {
 	int32_t                        pipeline_id;
@@ -71,6 +75,9 @@ struct PipelineSpec {
 	MetaPipelineId                 meta_pipeline_id;
 	yaap::core::RelSlice<uint32_t> depends_on;
 	yaap::core::RelSlice<uint32_t> gate_channels;
+	uint32_t                       max_workers; /* 0 = unconstrained, >0 = hard cap */
+	uint8_t                        flags;       /* kPipelineFlag* */
+	uint8_t                        _pad0[3];
 };
 
 static_assert(std::is_trivially_copyable_v<PipelineSpec>);

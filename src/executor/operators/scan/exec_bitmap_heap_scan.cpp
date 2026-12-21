@@ -42,7 +42,7 @@ ComputeBitmapEmitWorkers(const BitmapScanSharedPayload *shared, const ExecCtx &c
 	const uint32_t est_pages = std::max<uint32_t>(1u, shared->estimated_heap_pages);
 	const uint32_t want = std::max<uint32_t>(1u, (est_pages + 15u) / 16u);
 	return static_cast<uint32>(
-		std::max<uint32_t>(1u, std::min<uint32_t>(ExecutionWorkerCount(ctx), want)));
+		std::max<uint32_t>(1u, std::min<uint32_t>(PipelineWorkerBudget(ctx), want)));
 }
 
 static inline void
@@ -470,7 +470,7 @@ ExecBitmapHeapScan::PlanNextSourceWave(ExecCtx &ctx,
 		{
 			want_workers = std::max<uint32_t>(
 				want_workers,
-				std::min<uint32_t>(ExecutionWorkerCount(ctx), non_empty_parts));
+				std::min<uint32_t>(PipelineWorkerBudget(ctx), non_empty_parts));
 		}
 		const uint32_t workers = std::max<uint32_t>(
 			1u,
@@ -1142,10 +1142,10 @@ ExecBitmapHeapScan::MaxThreads(ExecCtx &ctx) const
 	{
 		const uint32_t emit = ComputeBitmapEmitWorkers(shared, ctx);
 		if (is_partitioned_ && n_partitions_ > emit)
-			return static_cast<int>(std::min<uint32_t>(ExecutionWorkerCount(ctx), n_partitions_));
+			return static_cast<int>(std::min<uint32_t>(PipelineWorkerBudget(ctx), n_partitions_));
 		return static_cast<int>(emit);
 	}
-	return static_cast<int>(ExecutionWorkerCount(ctx));
+	return static_cast<int>(PipelineWorkerBudget(ctx));
 }
 
 }  // namespace pg_yaap::pipeline

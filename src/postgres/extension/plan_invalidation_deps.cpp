@@ -5,93 +5,19 @@
 
 #include "expression/expression.hpp"
 #include "physical/physical_plan.hpp"
+#include "physical/physical_plan_validator.hpp"
 #include "postgres/functions/function_binder.hpp"
 
 namespace pg_yaap {
 
 namespace {
 
-bool
-PhysicalExprListHasPlanTimeFalseOrNull(const std::vector<yaap::Expression *> &exprs) noexcept
-{
-	for (const yaap::Expression *e : exprs)
-	{
-		if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
-			continue;
-		const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
-		if (c->IsFromRuntimeContradiction() || (c->IsRuntimeDerived() && !c->IsFromNotNullTest()))
-			continue;
-		if (c->IsNull())
-			return true;
-		if (c->return_type.id == yaap::core::LogicalTypeId::BOOLEAN &&
-			((c->val.HasInt64() && c->val.GetInt64() == 0) ||
-			 c->Text() == "false" || c->Text() == "FALSE" || c->Text() == "f" || c->Text() == "0"))
-			return true;
-	}
-	return false;
-}
+using yaap::PhysicalExprListHasPlanTimeFalseOrNull;
 
-bool
+inline bool
 PhysicalSubtreeIsPlanTimePullUpEmpty(const yaap::PhysicalOperator *op) noexcept
 {
-	if (op == nullptr)
-		return false;
-	switch (op->type)
-	{
-		case yaap::PhysicalOperatorType::LIMIT:
-		case yaap::PhysicalOperatorType::WINDOW:
-		case yaap::PhysicalOperatorType::DISTINCT:
-		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
-		case yaap::PhysicalOperatorType::SET_OPERATION:
-		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
-		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
-			return false;
-		case yaap::PhysicalOperatorType::VALUES_SCAN:
-			return static_cast<const yaap::PhysicalValuesScan &>(*op).rows.empty();
-		case yaap::PhysicalOperatorType::TABLE_SCAN:
-			return PhysicalExprListHasPlanTimeFalseOrNull(
-				static_cast<const yaap::PhysicalTableScan &>(*op).filters);
-		case yaap::PhysicalOperatorType::FILTER:
-		{
-			const auto &flt = static_cast<const yaap::PhysicalFilter &>(*op);
-			if (PhysicalExprListHasPlanTimeFalseOrNull(flt.expressions))
-				return true;
-			return flt.children.size() == 1 &&
-				   PhysicalSubtreeIsPlanTimePullUpEmpty(flt.children[0].get());
-		}
-		case yaap::PhysicalOperatorType::PROJECTION:
-		case yaap::PhysicalOperatorType::ORDER_BY:
-		case yaap::PhysicalOperatorType::EXPAND_ROWS:
-			return op->children.size() == 1 &&
-				   PhysicalSubtreeIsPlanTimePullUpEmpty(op->children[0].get());
-		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-			return op->children.size() == 2 &&
-				   (PhysicalSubtreeIsPlanTimePullUpEmpty(op->children[0].get()) ||
-					PhysicalSubtreeIsPlanTimePullUpEmpty(op->children[1].get()));
-		case yaap::PhysicalOperatorType::HASH_JOIN:
-		{
-			const auto &hj = static_cast<const yaap::PhysicalHashJoin &>(*op);
-			if (op->children.size() != 2)
-				return false;
-			if (hj.join_type == yaap::JOIN_INNER &&
-				PhysicalExprListHasPlanTimeFalseOrNull(hj.conditions))
-				return true;
-			const bool l_empty = PhysicalSubtreeIsPlanTimePullUpEmpty(op->children[0].get());
-			const bool r_empty = PhysicalSubtreeIsPlanTimePullUpEmpty(op->children[1].get());
-			if (hj.join_type == yaap::JOIN_INNER || hj.join_type == yaap::JOIN_SEMI)
-				return l_empty || r_empty;
-			if (hj.join_type == yaap::JOIN_LEFT || hj.join_type == yaap::JOIN_ANTI ||
-				hj.join_type == yaap::JOIN_MARK || hj.join_type == yaap::JOIN_SINGLE)
-				return l_empty;
-			if (hj.join_type == yaap::JOIN_RIGHT)
-				return r_empty;
-			if (hj.join_type == yaap::JOIN_FULL)
-				return l_empty && r_empty;
-			return false;
-		}
-		default:
-			return false;
-	}
+	return op != nullptr && yaap::IsPhysicalPlanTimePullUpEmpty(*op);
 }
 
 void

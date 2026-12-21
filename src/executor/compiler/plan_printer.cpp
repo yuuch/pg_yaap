@@ -56,6 +56,15 @@ FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan)
 				out += pipeline::OpKindName(stage.kind);
 			}
 		}
+		if (ps.max_workers > 0)
+		{
+			if (ps.max_workers == 1 && (ps.flags & pipeline::kPipelineFlagUnorderedLimit) != 0)
+				out += " [single-worker: unordered LIMIT]";
+			else if (ps.max_workers == 1)
+				out += " [single-worker]";
+			else
+				out += " [max_workers=" + std::to_string(ps.max_workers) + "]";
+		}
 	}
 
 	if (metas != nullptr && hdr->meta_pipelines.count > 0)

@@ -32,6 +32,8 @@ struct DraftPipeline {
 	bool                                    has_source    = false;
 	bool                                    has_sink      = false;
 	uint32_t                                draft_meta_id = UINT32_MAX;
+	uint32_t                                max_workers   = 0;
+	uint8_t                                 flags         = 0;
 	pipeline::OpDescriptor                  source{};
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};
@@ -284,6 +286,26 @@ public:
 			gc.push_back(cid);
 	}
 
+	void SetMetaPipelineConcurrencyCap(uint32_t pid,
+	                                   uint32_t max_workers,
+	                                   uint8_t flags)
+	{
+		Assert(pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
+		{
+			DraftPipeline &mp = pipelines_[member_pid];
+			if (max_workers > 0)
+			{
+				mp.max_workers = mp.max_workers == 0
+					? max_workers
+					: std::min(mp.max_workers, max_workers);
+			}
+			mp.flags |= flags;
+		}
+	}
+
 	struct DummyGateChannelEntry {
 		pipeline::SharedChannelId channel_id = pipeline::kInvalidRuntimeId;
 		uint32_t build_pipeline_id = kInvalidDraftPipeline;
@@ -299,6 +321,32 @@ public:
 	const std::vector<DummyGateChannelEntry> &DummyGateChannels() const noexcept
 	{
 		return dummy_gate_channels_;
+	}
+
+	/* Preserves inner-to-outer One-Time Filter evaluation order by wiring any
+	 * dummy gate channels registered in [probe_first_pid, probe_end_pid) that
+	 * already gate `probe_pid` as prerequisites of [build_first_pid, build_end_pid). */
+	void WireInnerToOuterGateDependencies(uint32_t probe_pid,
+										  uint32_t probe_first_pid,
+										  uint32_t probe_end_pid,
+										  uint32_t build_first_pid,
+										  uint32_t build_end_pid)
+	{
+		const auto &probe_gates = Pipeline(probe_pid).gate_channels;
+		for (const auto &dg : dummy_gate_channels_)
+		{
+			if (dg.build_pipeline_id < probe_first_pid || dg.build_pipeline_id >= probe_end_pid)
+				continue;
+			if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
+				continue;
+			for (uint32_t bpid = build_first_pid; bpid < build_end_pid; ++bpid)
+			{
+				if (bpid == dg.build_pipeline_id || DependsOnMeta(dg.build_pipeline_id, bpid))
+					continue;
+				AddDependency(bpid, dg.build_pipeline_id);
+				AddGateChannel(bpid, dg.channel_id);
+			}
+		}
 	}
 
 	uint32_t EmitLeafSource(
@@ -581,6 +629,8 @@ public:
 			pspec.meta_pipeline_id = final_meta_id;
 			pspec.depends_on = deps_slice;
 			pspec.gate_channels = gates_slice;
+			pspec.max_workers = dp.max_workers;
+			pspec.flags = dp.flags;
 			arena_.MutableSlicePtr(pipelines_slice)[fp_idx] = pspec;
 		}
 

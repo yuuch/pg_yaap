@@ -17,6 +17,8 @@ extern "C" {
 #include <cstring>
 
 #include "postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/binding/plan_time_validator.h"
 
 /*
@@ -831,10 +833,7 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		const bool	inherited_multi_rel_dummy = saved_inherit_multi_dummy;
 		volatile bool this_singleton_const_false = false;
 		volatile bool this_multi_rel_dummy_from = false;
-		MemoryContext volatile saved_cxt = CurrentMemoryContext;
 		MemoryContext volatile tmp_cxt = NULL;
-		ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-		ResourceOwner volatile tmp_resowner = NULL;
 		volatile bool stop = false;
 
 		ctx->inherit_singleton_const_false = false;
@@ -860,84 +859,47 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 			 query->cteList != NIL ||
 			 pg_yaap_query_has_rte_subquery(query)))
 		{
-			PG_TRY();
+			Query *qcopy = NULL;
+			ErrorData *rethrow_edata = NULL;
+			MemoryContext kept_cxt = NULL;
+			const bool ok = yaap::postgres::RunInPgPlannerSandbox(
+				"yaap_perm_sublink_fold",
+				[query, &qcopy](MemoryContext /*saved_mcxt*/) {
+					qcopy = static_cast<Query *>(copyObjectImpl(query));
+					pg_yaap_inline_pulled_up_subquery_consts(qcopy);
+					qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
+					if (qcopy->jointree != NULL)
+					{
+						pg_yaap_eval_const_jointree_quals((Node *) qcopy->jointree);
+						pg_yaap_prune_jointree_const_false_quals((Node *) qcopy->jointree);
+					}
+					if (qcopy->havingQual != NULL)
+					{
+						qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
+						qcopy->havingQual = pg_yaap_prune_const_false_quals(qcopy->havingQual);
+					}
+					if (qcopy->limitOffset != NULL)
+						qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
+					if (qcopy->limitCount != NULL)
+						qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
+				},
+				&rethrow_edata,
+				&kept_cxt);
+			if (!ok)
 			{
-				Query *qcopy;
-
-				tmp_cxt = AllocSetContextCreate(saved_cxt,
-												"yaap_perm_sublink_fold",
-												ALLOCSET_SMALL_SIZES);
-				tmp_resowner = ResourceOwnerCreate(saved_resowner,
-												   "yaap_perm_sublink_fold");
-				CurrentResourceOwner = tmp_resowner;
-				MemoryContextSwitchTo(tmp_cxt);
-				qcopy = static_cast<Query *>(copyObjectImpl(query));
-				pg_yaap_inline_pulled_up_subquery_consts(qcopy);
-				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
-				if (qcopy->jointree != NULL)
-				{
-					pg_yaap_eval_const_jointree_quals((Node *) qcopy->jointree);
-					pg_yaap_prune_jointree_const_false_quals((Node *) qcopy->jointree);
-				}
-				if (qcopy->havingQual != NULL)
-				{
-					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
-					qcopy->havingQual = pg_yaap_prune_const_false_quals(qcopy->havingQual);
-				}
-				if (qcopy->limitOffset != NULL)
-					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
-				if (qcopy->limitCount != NULL)
-					qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
-				MemoryContextSwitchTo(saved_cxt);
-				CurrentResourceOwner = saved_resowner;
-				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-				ResourceOwnerDelete(tmp_resowner);
-				tmp_resowner = NULL;
-				walk_query = qcopy;
-			}
-			PG_CATCH();
-			{
-				const int errcode_val = geterrcode();
-				const bool rethrow_err =
-					(errcode_val == ERRCODE_QUERY_CANCELED ||
-					 errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-					 errcode_val == ERRCODE_OUT_OF_MEMORY);
-
 				ctx->inherit_singleton_const_false = saved_inherit_false;
-				CurrentResourceOwner = saved_resowner;
-				MemoryContextSwitchTo(saved_cxt);
-				if (!rethrow_err)
-					FlushErrorState();
-				if (tmp_resowner != NULL)
-				{
-					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-					ResourceOwnerDelete(tmp_resowner);
-					tmp_resowner = NULL;
-				}
-				if (tmp_cxt != NULL)
-				{
-					MemoryContextDelete(tmp_cxt);
-					tmp_cxt = NULL;
-				}
-				if (rethrow_err)
+				ctx->inherit_multi_rel_dummy_from = saved_inherit_multi_dummy;
+				if (rethrow_edata != NULL)
 				{
 					if (!ctx->capture_rethrow)
-						PG_RE_THROW();
-					MemoryContextSwitchTo(TopMemoryContext);
-					ctx->rethrow_edata = CopyErrorData();
-					MemoryContextSwitchTo(saved_cxt);
-					FlushErrorState();
-					ctx->eval_const_error = true;
-					return true;
+						yaap::postgres::ReThrowTopMemoryErrorData(rethrow_edata);
+					ctx->rethrow_edata = rethrow_edata;
 				}
 				ctx->eval_const_error = true;
 				return true;
 			}
-			PG_END_TRY();
+			tmp_cxt = kept_cxt;
+			walk_query = qcopy;
 		}
 
 		if (walk_query->jointree != NULL)

@@ -8,6 +8,68 @@ namespace pg_yaap::compiler_detail {
 namespace {
 
 bool
+PhysicalOperatorDirectExprMayThrow(const PhysicalOperator &op) noexcept
+{
+	for (const auto &owned : op.expression_storage)
+	{
+		if (owned != nullptr && !yaap::core::IsGuaranteedNonThrowingExpr(owned.get()))
+			return true;
+	}
+	return false;
+}
+
+bool
+StreamingSubtreeUnderUnorderedLimitMayThrow(const PhysicalOperator *op) noexcept
+{
+	if (op == nullptr)
+		return false;
+	if (PhysicalOperatorDirectExprMayThrow(*op))
+		return true;
+	switch (op->type)
+	{
+		case PhysicalOperatorType::ORDER_BY:
+		case PhysicalOperatorType::HASH_GROUP_BY:
+		case PhysicalOperatorType::DISTINCT:
+		case PhysicalOperatorType::WINDOW:
+			return false;
+		case PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &hj = static_cast<const PhysicalHashJoin &>(*op);
+			if (op->children.size() != 2)
+				return false;
+			const PhysicalOperator *probe_child =
+				hj.build_left ? op->children[1].get() : op->children[0].get();
+			if (StreamingSubtreeUnderUnorderedLimitMayThrow(probe_child))
+				return true;
+			if (hj.build_output)
+			{
+				const PhysicalOperator *build_child =
+					hj.build_left ? op->children[0].get() : op->children[1].get();
+				if (StreamingSubtreeUnderUnorderedLimitMayThrow(build_child))
+					return true;
+			}
+			return false;
+		}
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			return !op->children.empty() &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[0].get());
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+			return op->children.size() >= 2 &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[1].get());
+		case PhysicalOperatorType::RECURSIVE_CTE:
+			return op->children.size() >= 3 &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[2].get());
+		default:
+			for (const auto &ch : op->children)
+			{
+				if (StreamingSubtreeUnderUnorderedLimitMayThrow(ch.get()))
+					return true;
+			}
+			return false;
+	}
+}
+
+bool
 BuildFinalSortKeys(const PhysicalOrderBy &order,
                    const std::vector<yaap::PhysicalOperator::OutputColumn> *outputs,
                    const std::vector<ColumnRef> &cols,
@@ -81,11 +143,14 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	if (order.children.size() != 1 || order.children[0] == nullptr)
 		return false;
 	CompiledStream child;
-	if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
-		return false;
+		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
+		if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
+			return false;
+		}
 	}
 	std::vector<SortKeyDesc> sort_keys;
 	if (!BuildFinalSortKeys(order, &child.outputs, child.cols, child.schema, sort_keys))
@@ -208,15 +273,18 @@ CompileLimitNode(const PhysicalLimit &limit,
 			opt_proj, has_runtime_param, has_limit, limit_count, keep_rows_u64);
 
 		CompiledStream child;
-		if (peel_opt_proj)
 		{
-			if (!CompileOptimizerNode(*opt_proj->children[0], lctx, child) || !child.valid())
-				return false;
-		}
-		else
-		{
-			if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
-				return false;
+			ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
+			if (peel_opt_proj)
+			{
+				if (!CompileOptimizerNode(*opt_proj->children[0], lctx, child) || !child.valid())
+					return false;
+			}
+			else
+			{
+				if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
+					return false;
+			}
 		}
 
 		std::vector<SortKeyDesc> sort_keys;
@@ -345,9 +413,16 @@ CompileLimitNode(const PhysicalLimit &limit,
 		peeled_projs.push_back(&proj);
 		limit_input = proj.children[0].get();
 	}
+	const bool serialize_for_limit =
+		PhysicalOperatorDirectExprMayThrow(limit) ||
+		StreamingSubtreeUnderUnorderedLimitMayThrow(limit.children[0].get());
 	CompiledStream child;
-	if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
-		return false;
+	{
+		ScopedUnorderedLimitStreamGuard limit_guard(
+			lctx, lctx.in_unordered_throwing_limit_stream || serialize_for_limit);
+		if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
+			return false;
+	}
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::LIMIT;
 	desc.body.limit.limit_count = limit_count;
@@ -356,6 +431,14 @@ CompileLimitNode(const PhysicalLimit &limit,
 	desc.body.limit.offset_param_slot = offset_param_slot;
 	desc.body.limit.has_limit = has_limit;
 	lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
+	if (serialize_for_limit)
+	{
+		lctx.builder->SetMetaPipelineConcurrencyCap(
+			child.pipeline_id,
+			1u,
+			pipeline::kPipelineFlagExclusiveRun |
+				pipeline::kPipelineFlagUnorderedLimit);
+	}
 	for (auto it = peeled_projs.rbegin(); it != peeled_projs.rend(); ++it)
 	{
 		CompiledStream proj_stream;

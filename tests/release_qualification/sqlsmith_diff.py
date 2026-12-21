@@ -249,6 +249,13 @@ _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
 )
 
 
+_KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
+    # PostgreSQL C built-ins (e.g. varlena.c rpad/lpad/repeat) that reject
+    # huge SQL-data length arguments with ERRCODE_PROGRAM_LIMIT_EXCEEDED (54000).
+    "requested length too large",
+)
+
+
 def _has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", error_msg.lower()))
 
@@ -258,6 +265,13 @@ def _is_known_pg_data_dependent_xx000(error_msg: str) -> bool:
         return False
     low = error_msg.lower()
     return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS)
+
+
+def _is_known_pg_data_dependent_54000(error_msg: str) -> bool:
+    if _has_yaap_engine_error_marker(error_msg):
+        return False
+    low = error_msg.lower()
+    return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS)
 
 GUC_INTROSPECTION_IDENTIFIERS = {
     "pg_settings",
@@ -943,8 +957,18 @@ def _is_timeout_error(sqlstate: str, msg: str) -> bool:
 
 def _is_valid_eval_order_error_sqlstate(sqlstate: str) -> bool:
     return bool(sqlstate) and (
-        sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846", "54000"}
+        sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846"}
     )
+
+
+def _is_valid_eval_order_error(sqlstate: str, error_msg: str) -> bool:
+    if _is_valid_eval_order_error_sqlstate(sqlstate):
+        return not _has_yaap_engine_error_marker(error_msg)
+    if sqlstate == "54000":
+        return _is_known_pg_data_dependent_54000(error_msg)
+    if sqlstate == "XX000":
+        return _is_known_pg_data_dependent_xx000(error_msg)
+    return False
 
 
 def _classify_psycopg_error(
@@ -2054,13 +2078,7 @@ class SqlsmithHarness:
                         or props.has_volatile_hint
                         or (
                             (not pg_res.ok)
-                            and (
-                                _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
-                                or (
-                                    pg_res.sqlstate == "XX000"
-                                    and _is_known_pg_data_dependent_xx000(pg_res.error_msg)
-                                )
-                            )
+                            and _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)
                         )
                     )
                 )
@@ -2136,10 +2154,17 @@ class SqlsmithHarness:
         # 7. Error parity
         if (not pg_res.ok) or (not yaap_res.ok):
             if (not pg_res.ok) and (not yaap_res.ok):
-                same_state = (pg_res.sqlstate == yaap_res.sqlstate) or (
-                    len(pg_res.sqlstate) >= 2
-                    and len(yaap_res.sqlstate) >= 2
-                    and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
+                yaap_has_engine_marker = _has_yaap_engine_error_marker(yaap_res.error_msg)
+                same_state = (
+                    not yaap_has_engine_marker
+                    or _has_yaap_engine_error_marker(pg_res.error_msg)
+                ) and (
+                    (pg_res.sqlstate == yaap_res.sqlstate)
+                    or (
+                        len(pg_res.sqlstate) >= 2
+                        and len(yaap_res.sqlstate) >= 2
+                        and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
+                    )
                 )
                 # Both engines rejected the query with non-YAAP-internal data, cardinality,
                 # or syntax/cast/datatype mismatch errors; vectorized column/batch evaluation
@@ -2147,21 +2172,8 @@ class SqlsmithHarness:
                 # 42601 daterange flags) on multi-error inputs, while OOM/cancel/feature/catalog
                 # errors MUST still surface as mismatches.
                 both_valid_data_errors = (
-                    (
-                        _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
-                        or (
-                            pg_res.sqlstate == "XX000"
-                            and _is_known_pg_data_dependent_xx000(pg_res.error_msg)
-                        )
-                    )
-                    and (
-                        _is_valid_eval_order_error_sqlstate(yaap_res.sqlstate)
-                        or (
-                            yaap_res.sqlstate == "XX000"
-                            and _is_known_pg_data_dependent_xx000(yaap_res.error_msg)
-                        )
-                    )
-                    and not _has_yaap_engine_error_marker(yaap_res.error_msg)
+                    _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)
+                    and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
                 )
                 if same_state or both_valid_data_errors:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)

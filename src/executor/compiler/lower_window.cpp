@@ -82,11 +82,14 @@ CompileWindowNode(const PhysicalWindow &window,
 		return false;
 
 	CompiledStream child;
-	if (!CompileOptimizerNode(*window.children[0], lctx, child) || !child.valid())
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
-		return false;
+		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
+		if (!CompileOptimizerNode(*window.children[0], lctx, child) || !child.valid())
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
+			return false;
+		}
 	}
 
 	std::vector<ColumnRef> effective_cols = child.cols;
