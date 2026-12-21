@@ -32,6 +32,8 @@ bool Stopping(PipelineSharedControl *control)
 
 bool PipelineNeedsExclusiveRun(const Pipeline &pipeline)
 {
+	if (pipeline.exclusive_run)
+		return true;
 	if (pipeline.source->RequiresExclusivePipelineRun() ||
 		pipeline.sink->RequiresExclusivePipelineRun())
 		return true;
@@ -328,6 +330,8 @@ TaskScheduler::AdvanceOperatorWorkWave(EventId id)
 	Assert(target != nullptr);
 
 	uint32_t max_workers = ExecutionWorkerCount(ctx_);
+	if (pipeline->max_workers > 0)
+		max_workers = std::min(max_workers, pipeline->max_workers);
 	if (const int cap = target->MaxThreads(ctx_); cap > 0)
 		max_workers = std::min(max_workers, static_cast<uint32_t>(cap));
 	max_workers = std::max<uint32_t>(1u, max_workers);
@@ -380,7 +384,9 @@ TaskScheduler::AdvanceSourceWave(EventId id)
 	}
 
 	const uint32_t worker_budget = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx_));
-	uint32_t max_prep = worker_budget;
+	uint32_t max_prep = pipeline->max_workers > 0
+		? std::min(worker_budget, pipeline->max_workers)
+		: worker_budget;
 	if (const int cap = pipeline->source->MaxThreads(ctx_); cap > 0)
 		max_prep = std::min(max_prep, static_cast<uint32_t>(cap));
 	const uint32_t max_emit = std::max<uint32_t>(1u, event.stream_task_count);
@@ -483,6 +489,8 @@ TaskScheduler::Activate(EventId id)
 				if (cap > 0)
 					tasks = std::min(tasks, static_cast<uint32_t>(cap));
 			};
+			if (pipeline->max_workers > 0)
+				tasks = std::min(tasks, pipeline->max_workers);
 			limit(pipeline->source->ParallelSource() ? pipeline->source->MaxThreads(ctx_) : 1);
 			for (auto *op : pipeline->ops)
 				limit(op->MaxThreads(ctx_));

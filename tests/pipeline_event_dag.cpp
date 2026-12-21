@@ -385,6 +385,9 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
         ps.stage_count = next_sid - stage_offset;
         ps.meta_pipeline_id = pipe_to_meta[i];
         ps.depends_on = deps_slice;
+        ps.max_workers = p->max_workers;
+        if (p->exclusive_run)
+            ps.flags |= kPipelineFlagExclusiveRun;
         arena.MutableSlicePtr(pipes_slice)[i] = ps;
     }
 
@@ -1249,6 +1252,111 @@ static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
     }
 }
 
+static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
+    using pg_yaap::compiler_detail::PipelineGraphBuilder;
+    /* 1. PipelineGraphBuilder propagates cap/flags to all MetaPipeline members only. */
+    {
+        PipelineGraphBuilder b;
+        OpDescriptor scan_desc{};
+        scan_desc.kind = OpKind::SEQ_SCAN;
+        OpDescriptor sink_desc{};
+        sink_desc.kind = OpKind::OUTPUT;
+        const uint32_t p_free = b.EmitLeafSource(scan_desc);
+        b.SetSink(p_free, sink_desc);
+
+        const uint32_t p_cap = b.EmitLeafSource(scan_desc);
+        OpDescriptor child_src{};
+        child_src.kind = OpKind::HASH_JOIN_SOURCE;
+        child_src.body.hash_join.join_mode = HashJoinMatchMode::BUILD_SEMI;
+        const uint32_t p_cap_child = b.CreateChildSourcePipeline(p_cap, child_src);
+        b.SetMetaPipelineConcurrencyCap(
+            p_cap, 1u, kPipelineFlagExclusiveRun | kPipelineFlagUnorderedLimit);
+        b.AddDependency(p_cap, p_free);
+        b.SetSink(p_cap, sink_desc);
+
+        auto plan = b.Finalize(p_cap_child);
+        assert(!plan.empty());
+        const auto *hdr = static_cast<const CompiledPlanHeader *>(plan.data());
+        const PipelineSpec *pspecs = hdr->pipelines.Resolve(plan.data(), plan.size());
+        assert(pspecs != nullptr && hdr->num_pipelines == 3);
+        int free_seen = 0;
+        int cap_seen = 0;
+        for (uint32_t i = 0; i < hdr->num_pipelines; ++i) {
+            if (pspecs[i].max_workers == 0) {
+                assert(pspecs[i].flags == 0);
+                ++free_seen;
+            } else {
+                assert(pspecs[i].max_workers == 1);
+                assert(pspecs[i].flags == (kPipelineFlagExclusiveRun | kPipelineFlagUnorderedLimit));
+                ++cap_seen;
+            }
+        }
+        assert(free_seen == 1 && cap_seen == 2);
+    }
+
+    /* 2. TaskScheduler caps only the marked pipeline to 1 exclusive worker while
+     *    upstream/sibling pipelines retain full parallelism. */
+    {
+        TestArena arena(16, 4);
+        ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+        MockSourceOp src_parallel(4, true);
+        MockSourceOp src_capped(4, true);
+        MockSinkOp sink0(4, {0, 0, false}, {0, 0, false}, true);
+        MockSinkOp sink1(4, {0, 0, false}, {0, 0, false}, true);
+
+        auto p0 = std::make_unique<Pipeline>();
+        p0->id = 0; p0->source = &src_parallel; p0->sink = &sink0;
+        auto p1 = std::make_unique<Pipeline>();
+        p1->id = 1; p1->source = &src_capped; p1->sink = &sink1;
+        p1->max_workers = 1;
+        p1->exclusive_run = true;
+
+        std::vector<std::unique_ptr<Pipeline>> pipes;
+        PipelineDsmLookup<Pipeline> lookup(nullptr);
+        lookup.Register(0, p0.get());
+        lookup.Register(1, p1.get());
+        pipes.push_back(std::move(p0));
+        pipes.push_back(std::move(p1));
+
+        auto plan = BuildCompiledPlan(pipes);
+        TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
+        pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+
+        ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+        TaskScheduler sched(wctx, *arena.queue, lookup);
+        assert(sched.Advance());
+
+        /* drain_order_ visits p1 before p0 (higher event id tie-break), so
+         * exclusive p1 starts first with exactly 1 task and blocks p0 even though
+         * 3 workers remain idle. */
+        TaskDescriptor d{};
+        TaskDescriptor extra{};
+        assert(arena.queue->TryPop(&d));
+        assert(d.pipeline_id == 1);
+        assert(!arena.queue->TryPop(&extra));
+        assert(arena.control->active_exclusive_run == d.event_id);
+        sched.CompleteTask(d.event_id);
+
+        assert(sched.Advance());
+        assert(arena.control->active_exclusive_run == INVALID_EVENT_ID);
+
+        /* Once p1 completes, unconstrained p0 runs with all 4 parallel tasks. */
+        int p0_tasks = 0;
+        std::vector<TaskDescriptor> p0_descs;
+        while (arena.queue->TryPop(&d)) {
+            assert(d.pipeline_id == 0);
+            ++p0_tasks;
+            p0_descs.push_back(d);
+        }
+        assert(p0_tasks == 4);
+        for (const auto &td : p0_descs)
+            sched.CompleteTask(td.event_id);
+
+        sched.Advance();
+        assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+    }
+}
+
 } /* namespace */
 
 int main() {
@@ -1262,5 +1370,6 @@ int main() {
     TestMetaPipelineSharedSinkMultiWaveAndChainedJoins();
     TestTopologicalDrainFirstIndependentOfPipelineIdOrder();
     TestPipelineGraphBuilderGatesAndDependsOnMeta();
+    TestPerPipelineConcurrencyCapAndExclusiveFlag();
     return 0;
 }

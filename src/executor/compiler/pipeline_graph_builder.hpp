@@ -32,6 +32,8 @@ struct DraftPipeline {
 	bool                                    has_source    = false;
 	bool                                    has_sink      = false;
 	uint32_t                                draft_meta_id = UINT32_MAX;
+	uint32_t                                max_workers   = 0;
+	uint8_t                                 flags         = 0;
 	pipeline::OpDescriptor                  source{};
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};
@@ -282,6 +284,26 @@ public:
 		auto &gc = pipelines_[pid].gate_channels;
 		if (std::find(gc.begin(), gc.end(), cid) == gc.end())
 			gc.push_back(cid);
+	}
+
+	void SetMetaPipelineConcurrencyCap(uint32_t pid,
+	                                   uint32_t max_workers,
+	                                   uint8_t flags)
+	{
+		Assert(pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
+		{
+			DraftPipeline &mp = pipelines_[member_pid];
+			if (max_workers > 0)
+			{
+				mp.max_workers = mp.max_workers == 0
+					? max_workers
+					: std::min(mp.max_workers, max_workers);
+			}
+			mp.flags |= flags;
+		}
 	}
 
 	struct DummyGateChannelEntry {
@@ -607,6 +629,8 @@ public:
 			pspec.meta_pipeline_id = final_meta_id;
 			pspec.depends_on = deps_slice;
 			pspec.gate_channels = gates_slice;
+			pspec.max_workers = dp.max_workers;
+			pspec.flags = dp.flags;
 			arena_.MutableSlicePtr(pipelines_slice)[fp_idx] = pspec;
 		}
 
