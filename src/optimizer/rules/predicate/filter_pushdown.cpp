@@ -560,9 +560,23 @@ FilterPushdown::PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_pla
 							  keep_filters, left_filters, right_filters);
 
 	if (!left_filters.empty())
+	{
+		std::set<size_t> saved_anc = ancestor_referenced_tables_;
+		for (const auto &kf : keep_filters)
+			if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+		for (const auto &rf : right_filters)
+			if (rf) CollectReferencedTables(rf.get(), ancestor_referenced_tables_);
 		cross->children[0] = Rewrite(MakeFilterNode(std::move(cross->children[0]), std::move(left_filters)));
+		ancestor_referenced_tables_ = std::move(saved_anc);
+	}
 	if (!right_filters.empty())
+	{
+		std::set<size_t> saved_anc = ancestor_referenced_tables_;
+		for (const auto &kf : keep_filters)
+			if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
 		cross->children[1] = Rewrite(MakeFilterNode(std::move(cross->children[1]), std::move(right_filters)));
+		ancestor_referenced_tables_ = std::move(saved_anc);
+	}
 
 	if (!keep_filters.empty() && cross->children.size() == 2 && cross->children[0] && cross->children[1])
 	{
@@ -1276,8 +1290,16 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 						}
 					}
 				}
+				std::set<size_t> saved_anc = ancestor_referenced_tables_;
+				for (const auto &kf : keep_filters)
+					if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+				for (const auto &rf : right_filters)
+					if (rf) CollectReferencedTables(rf.get(), ancestor_referenced_tables_);
+				for (const auto &jc : join->conditions)
+					if (jc) CollectReferencedTables(jc.get(), ancestor_referenced_tables_);
 				join->children[0] =
 					Rewrite(MakeFilterNode(std::move(join->children[0]), std::move(left_filters)));
+				ancestor_referenced_tables_ = std::move(saved_anc);
 			}
 			else
 			{
@@ -1289,8 +1311,14 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		{
 			if (can_push_where_right && push_policy.push_right)
 			{
+				std::set<size_t> saved_anc = ancestor_referenced_tables_;
+				for (const auto &kf : keep_filters)
+					if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+				for (const auto &jc : join->conditions)
+					if (jc) CollectReferencedTables(jc.get(), ancestor_referenced_tables_);
 				join->children[1] =
 					Rewrite(MakeFilterNode(std::move(join->children[1]), std::move(right_filters)));
+				ancestor_referenced_tables_ = std::move(saved_anc);
 			}
 			else
 			{
@@ -1827,12 +1855,23 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					const size_t base_card = bottom_single->children[0]->estimated_cardinality;
 					for (LogicalOperator *s_op : single_chain)
 						s_op->estimated_cardinality = base_card;
+					std::set<size_t> saved_anc = ancestor_referenced_tables_;
+					for (const auto &rf : remaining_filters)
+					{
+						if (rf)
+							CollectReferencedTables(rf.get(), ancestor_referenced_tables_);
+					}
 					inner_plan->children[target_side] =
 						Rewrite(MakeFilterNode(std::move(join_plan), std::move(pushed_filters)));
 					if (remaining_filters.empty())
+					{
+						ancestor_referenced_tables_ = std::move(saved_anc);
 						return inner_plan;
-					return Rewrite(
+					}
+					auto rewritten = Rewrite(
 						MakeFilterNode(std::move(inner_plan), std::move(remaining_filters)));
+					ancestor_referenced_tables_ = std::move(saved_anc);
+					return rewritten;
 				}
 			}
 		}

@@ -1152,6 +1152,45 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0)
 	return false;
 }
 
+bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
+
+inline bool
+PgNodeHasLiveVolatile(const ::Node *n, int depth = 0)
+{
+	if (n == nullptr)
+		return false;
+	if (depth <= 16 && IsA(n, CaseExpr))
+	{
+		const auto *ce = reinterpret_cast<const ::CaseExpr *>(n);
+		if (ce->arg == nullptr)
+		{
+			const ListCell *lc = nullptr;
+			foreach(lc, ce->args)
+			{
+				const auto *cw = static_cast<const ::CaseWhen *>(lfirst(lc));
+				if (cw == nullptr)
+					continue;
+				if (PgNodeHasLiveVolatile(reinterpret_cast<const ::Node *>(cw->expr), depth + 1))
+					return true;
+				bool truth = false;
+				if (TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(cw->expr), truth))
+				{
+					if (!truth)
+						continue;
+					return PgNodeHasLiveVolatile(reinterpret_cast<const ::Node *>(cw->result), depth + 1);
+				}
+				if (PgNodeHasLiveVolatile(reinterpret_cast<const ::Node *>(cw->result), depth + 1))
+					return true;
+			}
+			return ce->defresult != nullptr &&
+				   PgNodeHasLiveVolatile(reinterpret_cast<const ::Node *>(ce->defresult), depth + 1);
+		}
+	}
+	return InvokePgKernelCall([n]() {
+		return contain_volatile_functions(const_cast<::Node *>(n));
+	});
+}
+
 inline bool
 PgArgListHasVolatile(const ::List *args)
 {
@@ -1161,11 +1200,8 @@ PgArgListHasVolatile(const ::List *args)
 	foreach(lc, args)
 	{
 		::Node *an = static_cast<::Node *>(lfirst(lc));
-		if (an != nullptr &&
-			InvokePgKernelCall([an]() { return contain_volatile_functions(an); }))
-		{
+		if (an != nullptr && PgNodeHasLiveVolatile(an))
 			return true;
-		}
 	}
 	return false;
 }
