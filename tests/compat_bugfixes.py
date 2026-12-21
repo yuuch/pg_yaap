@@ -5222,6 +5222,31 @@ ANALYZE r50510_inner;
         workers_list=(1, 2),
     )
 
+    # 5. Run 50612347736 clean remediations (#146 ancestor_referenced_tables_ + dead CASE volatile branch):
+    assert_parity(
+        'r50612_issue146_single_join_pushdown_preserves_ancestor_refs_over_projection',
+        'SELECT a.c0, b.id '
+        'FROM (SELECT id AS c0, grp AS c1 FROM r50510_outer) a '
+        'JOIN r50510_inner b ON a.c1 = b.grp '
+        'WHERE a.c0 <= (SELECT val::int FROM r50510_one) '
+        '  AND b.val > (SELECT val::int FROM r50510_one) '
+        'ORDER BY a.c0, b.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50612_dead_case_volatile_branch_allows_strict_null_fold',
+        'SELECT id, '
+        '       CAST(NULL AS int) + '
+        '         CASE WHEN FALSE THEN (pg_catalog.random() * 10)::int '
+        '              ELSE 1 / (id - id) END AS c1 '
+        'FROM r50510_outer ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()
