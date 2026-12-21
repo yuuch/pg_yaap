@@ -64,8 +64,7 @@ LookupChannelPayload(const SharedChannelState *channels,
 }
 
 /* Per-pipeline scheduling flags packed inside PipelineSpec. */
-inline constexpr uint8_t kPipelineFlagExclusiveRun   = 1u << 0;
-inline constexpr uint8_t kPipelineFlagUnorderedLimit = 1u << 1;
+inline constexpr uint8_t kPipelineFlagExclusiveRun = 1u << 0;
 
 /* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */
 struct PipelineSpec {

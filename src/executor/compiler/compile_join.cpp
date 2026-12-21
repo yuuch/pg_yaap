@@ -582,7 +582,6 @@ TryCompileRangeJoinNode(const std::vector<Expression *> &residuals,
 }
 
 using yaap::IsPhysicalExplicitOnetimeGate;
-using yaap::IsPhysicalPlanTimePullUpEmpty;
 
 static inline bool
 IsPhysicalDummyRootedGate(const PhysicalOperator &op) noexcept
@@ -661,14 +660,9 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
-		const bool build_left_side = left_outer_single ? false : join.build_left;
 		left_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedUnorderedLimitStreamGuard left_guard(
-				lctx, build_left_side ? false : lctx.in_unordered_throwing_limit_stream);
-			if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
-				return false;
-		}
+		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
+			return false;
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
@@ -716,12 +710,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
 		right_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedUnorderedLimitStreamGuard right_guard(
-				lctx, build_left_side ? lctx.in_unordered_throwing_limit_stream : false);
-			if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
-				return false;
-		}
+		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
+			return false;
 		right_end_pid = lctx.builder->NumPipelines();
 		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
 		{
@@ -1289,8 +1279,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
 	const bool use_partition_probe =
-		(((lctx.multi_worker && lctx.partition_probe &&
-		   !lctx.in_unordered_throwing_limit_stream) ||
+		(((lctx.multi_worker && lctx.partition_probe) ||
 		  pipeline::HashJoinScansBuildResults(join_mode)) &&
 		 !probe_keys.empty() && !build_keys.empty());
 
@@ -1525,13 +1514,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		probe_source_op != nullptr &&
 		(swap_sides || hj_build_is_gate || hj_probe_non_throwing || hj_uncorrelated_zero_key_gate))
 	{
-		if (hj_build_is_gate)
-			lctx.builder->RegisterDummyGateChannel(hj_ch_id, build_pid);
-		if (!swap_sides && hj_build_is_gate)
-		{
-			lctx.builder->WireInnerToOuterGateDependencies(
-				probe_pid, left_first_pid, left_end_pid, right_first_pid, right_end_pid);
-		}
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
 		 * attaching `hj_ch_id` adds zero extra build-to-build serialization. */
@@ -1657,63 +1639,6 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 	return true;
 }
 
-static bool
-PhysicalSubtreeHasPullupBarrier(const PhysicalOperator &op) noexcept
-{
-	const PhysicalOperator *cur = &op;
-	while (cur != nullptr)
-	{
-		switch (cur->type)
-		{
-			case yaap::PhysicalOperatorType::LIMIT:
-			case yaap::PhysicalOperatorType::WINDOW:
-			case yaap::PhysicalOperatorType::DISTINCT:
-			case yaap::PhysicalOperatorType::HASH_GROUP_BY:
-			case yaap::PhysicalOperatorType::SET_OPERATION:
-			case yaap::PhysicalOperatorType::VALUES_SCAN:
-			case yaap::PhysicalOperatorType::EXPAND_ROWS:
-			case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
-			case yaap::PhysicalOperatorType::RECURSIVE_CTE:
-			case yaap::PhysicalOperatorType::DUMMY_SCAN:
-				return true;
-			case yaap::PhysicalOperatorType::PROJECTION:
-				if (IsPhysicalExplicitOnetimeGate(*cur) ||
-					cur->children.size() != 1 || cur->children[0] == nullptr)
-					return true;
-				cur = cur->children[0].get();
-				continue;
-			case yaap::PhysicalOperatorType::FILTER:
-			case yaap::PhysicalOperatorType::ORDER_BY:
-				if (cur->children.size() != 1 || cur->children[0] == nullptr)
-					return false;
-				cur = cur->children[0].get();
-				continue;
-			default:
-				return false;
-		}
-	}
-	return false;
-}
-
-static bool
-IsPhysicalPreJoinSubtreeNonThrowing(const PhysicalOperator &op)
-{
-	if (PhysicalSubtreeHasPullupBarrier(op))
-		return false;
-	const PhysicalOperator *cur = &op;
-	bool unwrapped_proj = false;
-	while (cur != nullptr &&
-		   cur->type == yaap::PhysicalOperatorType::PROJECTION &&
-		   !IsPhysicalExplicitOnetimeGate(*cur) &&
-		   cur->children.size() == 1 &&
-		   cur->children[0] != nullptr)
-	{
-		unwrapped_proj = true;
-		cur = cur->children[0].get();
-	}
-	return unwrapped_proj && cur != nullptr && IsPhysicalSubtreeNonThrowing(*cur);
-}
-
 bool
 CompileCrossProductNode(const PhysicalCrossProduct &join,
 						LoweringContext &lctx,
@@ -1727,76 +1652,24 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
-	const bool left_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[0]);
-	const bool right_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[1]);
-	const bool left_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[0]);
-	const bool right_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[1]);
-	const bool left_pullup_empty =
-		left_non_throwing && IsPhysicalPlanTimePullUpEmpty(*join.children[0]);
-	const bool right_pullup_empty =
-		right_non_throwing && IsPhysicalPlanTimePullUpEmpty(*join.children[1]);
 	const bool left_is_gate =
-		left_is_onetime || left_pullup_empty || IsPhysicalDummyRootedGate(*join.children[0]);
+		IsPhysicalExplicitOnetimeGate(*join.children[0]) ||
+		IsPhysicalDummyRootedGate(*join.children[0]);
 	const bool right_is_gate =
-		right_is_onetime || right_pullup_empty || IsPhysicalDummyRootedGate(*join.children[1]);
-	const bool left_prejoin_safe =
-		left_non_throwing || IsPhysicalPreJoinSubtreeNonThrowing(*join.children[0]);
-	const bool right_prejoin_safe =
-		right_non_throwing || IsPhysicalPreJoinSubtreeNonThrowing(*join.children[1]);
+		IsPhysicalExplicitOnetimeGate(*join.children[1]) ||
+		IsPhysicalDummyRootedGate(*join.children[1]);
 	const size_t left_est = join.children[0]->estimated_cardinality;
 	const size_t right_est = join.children[1]->estimated_cardinality;
 
+	/* Build on a 1-row gate side first so a 0-row gate short-circuits the probe
+	 * subtree before scanning; otherwise build on the smaller estimated side. */
 	bool swap_sides = false;
-	if (right_pullup_empty && !left_pullup_empty)
-	{
+	if (right_is_gate && !left_is_gate)
 		swap_sides = false;
-	}
-	else if (left_pullup_empty && !right_pullup_empty)
-	{
-		swap_sides = true;
-	}
-	else if (right_is_onetime && !left_is_onetime)
-	{
-		swap_sides = false;
-	}
-	else if (left_is_onetime && !right_is_onetime)
-	{
-		swap_sides = true;
-	}
-	else if (right_is_gate && !left_is_gate)
-	{
-		swap_sides = false;
-	}
 	else if (left_is_gate && !right_is_gate)
-	{
 		swap_sides = true;
-	}
-	else if (!left_prejoin_safe || !right_prejoin_safe)
-	{
-		if (left_prejoin_safe && !right_prejoin_safe)
-		{
-			/* A runtime-empty safe `left` branch must gate a throwing `right`
-			 * branch regardless of `left_est`. */
-			swap_sides = true;
-		}
-		else if (!left_prejoin_safe && right_prejoin_safe)
-		{
-			/* When `right` is non-throwing and smaller than `left`, building on
-			 * `right` (`swap_sides = false`) avoids materializing a huge `left`
-			 * while still executing `left` unconditionally because `AddGateChannel`
-			 * is skipped when `!swap_sides && !build_is_gate && !probe_non_throwing`. */
-			swap_sides = (left_est <= 4096u || left_est <= right_est);
-		}
-		else
-		{
-			/* Both sides may throw: preserve Nested-Loop left-to-right order. */
-			swap_sides = true;
-		}
-	}
 	else
-	{
 		swap_sides = (left_est <= right_est);
-	}
 
 	const PhysicalOperator &build_op = swap_sides ? *join.children[0] : *join.children[1];
 	const PhysicalOperator &probe_op = swap_sides ? *join.children[1] : *join.children[0];
@@ -1804,19 +1677,14 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	/* Compile the build/gating side FIRST, then compile the probe side so every
 	 * pipeline created inside the probe subtree can depend on and short-circuit
 	 * when the build side finalizes with 0 rows. */
-	const uint32_t build_first_pid = lctx.builder->NumPipelines();
 	CompiledStream build_child;
+	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
-		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
-		if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
-			return false;
-		}
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
+		return false;
 	}
-	const uint32_t build_end_pid = lctx.builder->NumPipelines();
-	const uint32_t probe_first_pid = build_end_pid;
+	const uint32_t probe_first_pid = lctx.builder->NumPipelines();
 	CompiledStream probe_child;
 	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())
 	{
@@ -1886,19 +1754,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	cp_desc.operator_id = cp_op_id;
 	cp_desc.shared_channel_id = cp_ch_id;
 	cp_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
-	const bool build_is_gate = swap_sides ? left_is_gate : right_is_gate;
-	const bool probe_non_throwing = swap_sides ? right_prejoin_safe : left_prejoin_safe;
 	lctx.builder->SetSinkPrebuilt(build_child.pipeline_id, cp_desc);
-	if (build_is_gate)
-		lctx.builder->RegisterDummyGateChannel(cp_ch_id, build_child.pipeline_id);
-	if (!swap_sides && build_is_gate)
-	{
-		/* Preserve inner-to-outer One-Time Filter evaluation order (e.g. pulled-up
-		 * subquery gate `Gate1` before outer query gate `Gate2`) while still letting
-		 * both `Gate1` and `Gate2` short-circuit the probe scan before scanning rows. */
-		lctx.builder->WireInnerToOuterGateDependencies(
-			probe_child.pipeline_id, probe_first_pid, probe_end_pid, build_first_pid, build_end_pid);
-	}
 	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
 	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
 	{
@@ -1906,8 +1762,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		    lctx.builder->DependsOnMeta(build_child.pipeline_id, pid))
 			continue;
 		lctx.builder->AddDependency(pid, build_child.pipeline_id);
-		if (swap_sides || build_is_gate || probe_non_throwing)
-			lctx.builder->AddGateChannel(pid, cp_ch_id);
+		lctx.builder->AddGateChannel(pid, cp_ch_id);
 	}
 	lctx.builder->AppendMidOpPrebuilt(probe_child.pipeline_id, cp_desc);
 

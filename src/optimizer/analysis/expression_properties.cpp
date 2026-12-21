@@ -229,44 +229,11 @@ IsConstFalseOrNullFilterExpr(const Expression *expr) noexcept
 }
 
 bool
-IsPlanTimeConstFalseOrNullFilterExpr(const Expression *expr) noexcept
-{
-	if (!IsConstFalseOrNullFilterExpr(expr))
-		return false;
-	return static_cast<const BoundConstantExpression *>(expr)->IsPlanTimeLiteral();
-}
-
-bool
-IsRestrictionAlwaysFalseFilterExpr(const Expression *expr) noexcept
-{
-	if (!IsConstFalseOrNullFilterExpr(expr))
-		return false;
-	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (c->IsFromRuntimeContradiction())
-		return false;
-	if (c->IsRuntimeDerived() && !c->IsFromNotNullTest())
-		return false;
-	return true;
-}
-
-bool
 ExprListHasConstFalseOrNull(const std::vector<std::unique_ptr<Expression>> &exprs) noexcept
 {
 	for (const auto &e : exprs)
 	{
-		if (IsRestrictionAlwaysFalseFilterExpr(e.get()))
-			return true;
-	}
-	return false;
-}
-
-bool
-ExprListHasPlanTimeConstFalseOrNull(
-	const std::vector<std::unique_ptr<Expression>> &exprs) noexcept
-{
-	for (const auto &e : exprs)
-	{
-		if (IsPlanTimeConstFalseOrNullFilterExpr(e.get()))
+		if (IsConstFalseOrNullFilterExpr(e.get()))
 			return true;
 	}
 	return false;
@@ -355,12 +322,7 @@ IsExpressionStaticallyFalse(const Expression *expr)
 	if (expr == nullptr)
 		return false;
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
-	{
-		const auto *c = static_cast<const BoundConstantExpression *>(expr);
-		if (c->IsRuntimeDerived() && !c->IsFromNotNullTest())
-			return false;
 		return IsConstFalseOrNullFilterExpr(expr);
-	}
 	if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 	{
 		const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
@@ -852,73 +814,6 @@ ExprUsesHostAdapterFunction(const Expression *expr) noexcept
 		}
 		default:
 			return false;
-	}
-}
-
-uint8_t
-GetExprConstProvenance(const Expression *expr) noexcept
-{
-	if (!expr)
-		return kConstProvNone;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_CONSTANT: {
-			const auto *c = static_cast<const BoundConstantExpression *>(expr);
-			if (!c->IsRuntimeDerived())
-				return kConstProvNone;
-			return c->IsFromNotNullTest()
-				? static_cast<uint8_t>(kConstProvRuntimeDerived)
-				: static_cast<uint8_t>(kConstProvRuntimeDerived | kConstProvNonNotNullRuntime);
-		}
-		case ExpressionType::BOUND_CAST:
-			return GetExprConstProvenance(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			uint8_t flags = GetExprConstProvenance(fn->filter_expr.get());
-			for (const auto &c : fn->children)
-			{
-				flags |= GetExprConstProvenance(c.get());
-				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
-					return flags;
-			}
-			return flags;
-		}
-		case ExpressionType::BOUND_CONJUNCTION: {
-			uint8_t flags = kConstProvNone;
-			for (const auto &c : static_cast<const BoundConjunctionExpression *>(expr)->children)
-			{
-				flags |= GetExprConstProvenance(c.get());
-				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
-					return flags;
-			}
-			return flags;
-		}
-		case ExpressionType::BOUND_CASE: {
-			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
-			uint8_t flags = GetExprConstProvenance(cs->else_expr.get());
-			for (const auto &chk : cs->case_checks)
-			{
-				flags |= GetExprConstProvenance(chk.when_expr.get());
-				flags |= GetExprConstProvenance(chk.then_expr.get());
-				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
-					return flags;
-			}
-			return flags;
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
-			uint8_t flags = GetExprConstProvenance(agg->filter_expr.get());
-			for (const auto &c : agg->children)
-			{
-				flags |= GetExprConstProvenance(c.get());
-				if (flags == (kConstProvRuntimeDerived | kConstProvNonNotNullRuntime))
-					return flags;
-			}
-			return flags;
-		}
-		default:
-			return kConstProvNone;
 	}
 }
 

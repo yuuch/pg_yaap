@@ -31,7 +31,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 	if (!op || exposed_left_tables.empty()) {
 		return;
 	}
-	if (allow_top_throwing && IsSubtreePullUpEmpty(op, false)) {
+	if (allow_top_throwing && IsSubtreeStaticallyEmpty(op)) {
 		allow_top_throwing = false;
 	}
 	auto extract_from_list = [&](std::vector<std::unique_ptr<Expression>> &exprs,
@@ -168,7 +168,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 					allow_top_throwing &&
 					IsZeroOrNullOffsetExpr(lim->limit_offset.get()) &&
 					is_pos_limit &&
-					!IsSubtreePullUpEmpty(op->children[0].get(), false);
+					!IsSubtreeStaticallyEmpty(op->children[0].get());
 				HoistOuterOnlyFiltersFromSpine(op->children[0].get(),
 											   exposed_left_tables,
 											   hoisted,
@@ -350,7 +350,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 		return true;
 	if (!SubtreeAnyExpressionReferencesTables(op, single_tables))
 		return true;
-	if (IsSubtreePullUpEmpty(op, false))
+	if (IsSubtreeStaticallyEmpty(op))
 		return false;
 
 	std::set<size_t> allowed = outer_tables;
@@ -419,7 +419,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 				allow_top_throwing &&
 				IsZeroOrNullOffsetExpr(lim->limit_offset.get()) &&
 				is_pos_limit &&
-				!IsSubtreePullUpEmpty(op->children[0].get(), false);
+				!IsSubtreeStaticallyEmpty(op->children[0].get());
 			return AllSingleTableRefsHoistableFromSpine(op->children[0].get(),
 														single_tables,
 														outer_tables,

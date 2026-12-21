@@ -1269,8 +1269,7 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
         child_src.kind = OpKind::HASH_JOIN_SOURCE;
         child_src.body.hash_join.join_mode = HashJoinMatchMode::BUILD_SEMI;
         const uint32_t p_cap_child = b.CreateChildSourcePipeline(p_cap, child_src);
-        b.SetMetaPipelineConcurrencyCap(
-            p_cap, 1u, kPipelineFlagExclusiveRun | kPipelineFlagUnorderedLimit);
+        b.SetMetaPipelineConcurrencyCap(p_cap, 1u, kPipelineFlagExclusiveRun);
         b.AddDependency(p_cap, p_free);
         b.SetSink(p_cap, sink_desc);
 
@@ -1287,7 +1286,7 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
                 ++free_seen;
             } else {
                 assert(pspecs[i].max_workers == 1);
-                assert(pspecs[i].flags == (kPipelineFlagExclusiveRun | kPipelineFlagUnorderedLimit));
+                assert(pspecs[i].flags == kPipelineFlagExclusiveRun);
                 ++cap_seen;
             }
         }

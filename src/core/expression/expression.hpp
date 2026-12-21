@@ -177,49 +177,26 @@ public:
 	uint64_t Hash() const override;
 };
 
-enum class ConstProvenance : uint8_t {
-	LITERAL = 0,
-	RUNTIME_DERIVED = 1,
-	NOT_NULL_DERIVED = 2,
-	RUNTIME_CONTRADICTION = 3,
-};
-
 class BoundConstantExpression : public Expression {
 public:
 	core::Value val;
-	ConstProvenance provenance = ConstProvenance::LITERAL;
 
-	explicit BoundConstantExpression(core::Value value,
-									 ConstProvenance prov = ConstProvenance::LITERAL)
+	explicit BoundConstantExpression(core::Value value)
 		: Expression(ExpressionType::BOUND_CONSTANT, value.type()),
-		  val(std::move(value)),
-		  provenance(prov) {}
+		  val(std::move(value)) {}
 
 	BoundConstantExpression(std::string text,
 							bool is_null,
-							core::LogicalType logical_type = core::LogicalType::Invalid(),
-							ConstProvenance prov = ConstProvenance::LITERAL)
+							core::LogicalType logical_type = core::LogicalType::Invalid())
 		: Expression(ExpressionType::BOUND_CONSTANT, logical_type),
-		  val(core::Value::FromText(logical_type, std::move(text), is_null)),
-		  provenance(prov) {}
+		  val(core::Value::FromText(logical_type, std::move(text), is_null)) {}
 
 	bool IsNull() const noexcept { return val.IsNull(); }
 	const std::string &Text() const noexcept { return val.Text(); }
-	bool IsPlanTimeLiteral() const noexcept { return provenance == ConstProvenance::LITERAL; }
-	bool IsRuntimeDerived() const noexcept
-	{
-		return provenance == ConstProvenance::RUNTIME_DERIVED ||
-			   provenance == ConstProvenance::NOT_NULL_DERIVED;
-	}
-	bool IsFromNotNullTest() const noexcept { return provenance == ConstProvenance::NOT_NULL_DERIVED; }
-	bool IsFromRuntimeContradiction() const noexcept
-	{
-		return provenance == ConstProvenance::RUNTIME_CONTRADICTION;
-	}
 
 	std::unique_ptr<BoundConstantExpression> Clone() const
 	{
-		return std::make_unique<BoundConstantExpression>(val, provenance);
+		return std::make_unique<BoundConstantExpression>(val);
 	}
 
 	std::unique_ptr<Expression> Copy() const override;

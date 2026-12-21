@@ -279,6 +279,8 @@ def render_markdown_summary(
             + st.get("cat:SKIP_UNORDERED_LIMIT", 0)
             + st.get("cat:SKIP_ORDER_TIE", 0)
             + st.get("cat:SKIP_ENV_GUC", 0)
+            + st.get("cat:SKIP_STRICT_ACL", 0)
+            + st.get("cat:SKIP_EMPTY_SHORT_CIRCUIT", 0)
         )
         shard_bugs = sum(1 for b in bugs if m.get("shard") in b.shards)
         lines.append(

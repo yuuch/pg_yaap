@@ -1675,8 +1675,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!e || e->type != yaap::ExpressionType::BOUND_CONSTANT)
 			return false;
 		const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
-		if (c->IsRuntimeDerived() && !(allow_onetime_gate && c->IsFromNotNullTest()))
-			return false;
 		if (c->IsNull())
 			return true;
 		if (c->return_type.id != LogicalTypeId::BOOLEAN)
@@ -1696,6 +1694,9 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			case yaap::ExpressionType::BOUND_FUNCTION:
 			{
 				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+				if (fn->bound_fn.IsValid() &&
+					(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
+					return true;
 				if (fn->bound_fn.IsValid() && fn->bound_fn.properties.has_support_fn)
 				{
 					for (const auto &ch : fn->children)
@@ -1756,7 +1757,13 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				return expr_has_prosupport_const(c->else_expr.get());
 			}
 			case yaap::ExpressionType::BOUND_CAST:
-				return expr_has_prosupport_const(static_cast<const yaap::BoundCastExpression *>(e)->child.get());
+			{
+				const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+				if (cast->bound_fn.IsValid() &&
+					(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
+					return true;
+				return expr_has_prosupport_const(cast->child.get());
+			}
 			default:
 				return false;
 		}
@@ -1888,48 +1895,10 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			gflt->children.push_back(std::move(gate_plan));
 			gate_plan = std::move(gflt);
 		}
-		auto plan_blocks_pg_pullup = [](auto &&self, const yaap::LogicalOperator *op) -> bool {
-			if (!op)
-				return false;
-			switch (op->type)
-			{
-				case yaap::LogicalOperatorType::LOGICAL_WINDOW:
-				case yaap::LogicalOperatorType::LOGICAL_LIMIT:
-				case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-				case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
-				case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
-				case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-				case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-				case yaap::LogicalOperatorType::LOGICAL_VALUES:
-					return true;
-				case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-				case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-				case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
-				{
-					const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(op);
-					if (j->join_type == yaap::JOIN_SINGLE ||
-						j->join_type == yaap::JOIN_MARK ||
-						j->join_type == yaap::JOIN_SEMI ||
-						j->join_type == yaap::JOIN_ANTI)
-					{
-						return !j->children.empty() && self(self, j->children[0].get());
-					}
-					break;
-				}
-				default:
-					break;
-			}
-			for (const auto &ch : op->children)
-				if (self(self, ch.get()))
-					return true;
-			return false;
-		};
-
 		if (!onetime_subq_conjuncts.empty())
 			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
 		gproj->is_onetime_gate = true;
-		gproj->preserve_throwing_expressions = plan_blocks_pg_pullup(plan_blocks_pg_pullup, plan.get());
 		gproj->expressions.push_back(MakeTypedBoolConst(true));
 		gproj->output_names.push_back("__yaap_onetime_gate");
 		gproj->children.push_back(std::move(gate_plan));

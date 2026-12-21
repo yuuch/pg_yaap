@@ -391,9 +391,7 @@ SimplifySemiAntiMarkJoinNode(std::unique_ptr<LogicalOperator> &plan)
 	StripSemiAntiMarkRedundantDistinct(plan->children[1], join->conditions, changed);
 	if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) &&
 		IsSubtreeStaticallyEmpty(plan->children[1].get(), false) &&
-		IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true, false) &&
-		(IsSubtreePullUpEmpty(plan->children[1].get(), true) ||
-		 IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true, false)))
+		IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true, false))
 	{
 		if (join->join_type == JOIN_SEMI)
 		{

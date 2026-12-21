@@ -51,18 +51,13 @@ bool OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept;
 bool ChildAncestorMayThrow(const LogicalOperator *op,
 						   size_t child_idx,
 						   bool base_anc_throwing) noexcept;
-bool ShouldHoldRuntimeFoldedThrowingFilter(const Expression *expr,
-										   bool sibling_may_gate,
-										   bool strict_non_throwing = false) noexcept;
 
 bool IsSubplanProvablyAtMostOneRow(const LogicalOperator *op);
 
 bool IsSubtreeStaticallyEmpty(const LogicalOperator *op,
 							  bool check_contradictory_conjuncts = true);
 
-bool IsSubtreePullUpEmpty(const LogicalOperator *op, bool plan_time_only = false);
-
-bool SubtreeBlocksSubqueryPullup(const LogicalOperator *op) noexcept;
+bool SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *op) noexcept;
 bool IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept;
 
 bool IsOnetimeGateOperator(const LogicalOperator *op) noexcept;

@@ -9,13 +9,6 @@ namespace yaap {
 namespace {
 
 void
-MarkPropagatedConstantsRuntimeDerived(ProjectionConstantMap &cmap) noexcept
-{
-	for (auto &kv : cmap)
-		kv.second.force_runtime_derived = true;
-}
-
-void
 RewriteExprWithConstMap(std::unique_ptr<Expression> &expr_ptr,
 						const ProjectionConstantMap &cmap,
 						bool &changed)
@@ -34,8 +27,6 @@ RewriteExprWithConstMap(std::unique_ptr<Expression> &expr_ptr,
 				auto cloned = it->second.expr->Clone();
 				if (cloned)
 				{
-					if (it->second.force_runtime_derived)
-						cloned->provenance = ConstProvenance::RUNTIME_DERIVED;
 					expr_ptr = std::move(cloned);
 					changed = true;
 				}
@@ -128,7 +119,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 					const auto *c =
 						static_cast<const BoundConstantExpression *>(proj->expressions[idx].get());
 					if (c->return_type.IsValid())
-						out[{proj->table_index.index, idx}] = PropagatedConstant{c, false};
+						out[{proj->table_index.index, idx}] = PropagatedConstant{c};
 				}
 			}
 			return out;
@@ -186,7 +177,6 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				if (e && e->type != ExpressionType::BOUND_COLUMN_REF)
 					RewriteExprWithConstMap(e, m, changed);
 			}
-			MarkPropagatedConstantsRuntimeDerived(m);
 			return m;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -204,7 +194,6 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 					RewriteExprWithConstMap(a, m, changed);
 				RewriteExprWithConstMap(w.filter_expr, m, changed);
 			}
-			MarkPropagatedConstantsRuntimeDerived(m);
 			return m;
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -215,7 +204,6 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				: ProjectionConstantMap{};
 			RewriteExprWithConstMap(lim->limit_count, m, changed);
 			RewriteExprWithConstMap(lim->limit_offset, m, changed);
-			MarkPropagatedConstantsRuntimeDerived(m);
 			return m;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {

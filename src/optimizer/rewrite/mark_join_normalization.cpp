@@ -497,24 +497,13 @@ NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan, bool *cha
 			}
 			if (!push_left_filters.empty())
 			{
-				const bool hold_throwing_for_single =
-					(join->join_type == JOIN_SINGLE && !remaining_filters.empty());
-				const bool hold_runtime_folded_throwing =
-					(join->join_type == JOIN_INNER ||
-					 join->join_type == JOIN_SEMI ||
-					 join->join_type == JOIN_ANTI);
-				if (hold_throwing_for_single || hold_runtime_folded_throwing)
+				if (join->join_type == JOIN_SINGLE && !remaining_filters.empty())
 				{
 					std::vector<std::unique_ptr<Expression>> safe_left;
 					safe_left.reserve(push_left_filters.size());
 					for (auto &lf : push_left_filters)
 					{
-						const bool hold =
-							(hold_throwing_for_single &&
-							 !IsGuaranteedNonThrowingOptimizerExpr(lf.get())) ||
-							ShouldHoldRuntimeFoldedThrowingFilter(
-								lf.get(), hold_runtime_folded_throwing, /*strict_non_throwing=*/true);
-						if (hold)
+						if (!IsGuaranteedNonThrowingOptimizerExpr(lf.get()))
 							remaining_filters.push_back(std::move(lf));
 						else
 							safe_left.push_back(std::move(lf));

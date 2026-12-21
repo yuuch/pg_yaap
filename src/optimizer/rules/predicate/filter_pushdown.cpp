@@ -26,16 +26,6 @@ namespace yaap {
 
 namespace {
 
-std::unique_ptr<BoundConstantExpression>
-MakeFalseConstant(bool from_runtime_contradiction)
-{
-	return std::make_unique<BoundConstantExpression>(
-		core::Value::Boolean(false),
-		from_runtime_contradiction
-			? ConstProvenance::RUNTIME_CONTRADICTION
-			: ConstProvenance::LITERAL);
-}
-
 const LogicalOperator *
 UnwrapPositionalOutputProducer(const LogicalOperator *op) noexcept
 {
@@ -569,35 +559,6 @@ FilterPushdown::PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_pla
 	SplitFiltersByChildTables(filter->expressions, left_tables, right_tables, false,
 							  keep_filters, left_filters, right_filters);
 
-	if (cross->children.size() == 2 && cross->children[0] && cross->children[1])
-	{
-		const bool right_may_gate =
-			IsSubtreeStaticallyEmpty(cross->children[1].get()) ||
-			SubtreeBlocksSubqueryPullup(cross->children[1].get()) ||
-			IsDummyRootedGateSubtree(cross->children[1].get());
-		const bool left_may_gate =
-			IsSubtreeStaticallyEmpty(cross->children[0].get()) ||
-			SubtreeBlocksSubqueryPullup(cross->children[0].get()) ||
-			IsDummyRootedGateSubtree(cross->children[0].get());
-		auto hold_runtime_folded_throwing = [&](std::vector<std::unique_ptr<Expression>> &side_filters,
-												bool sibling_may_gate) {
-			if (!sibling_may_gate || side_filters.empty())
-				return;
-			std::vector<std::unique_ptr<Expression>> safe;
-			safe.reserve(side_filters.size());
-			for (auto &f : side_filters)
-			{
-				if (ShouldHoldRuntimeFoldedThrowingFilter(f.get(), sibling_may_gate))
-					keep_filters.push_back(std::move(f));
-				else
-					safe.push_back(std::move(f));
-			}
-			side_filters = std::move(safe);
-		};
-		hold_runtime_folded_throwing(left_filters, right_may_gate);
-		hold_runtime_folded_throwing(right_filters, left_may_gate);
-	}
-
 	if (!left_filters.empty())
 		cross->children[0] = Rewrite(MakeFilterNode(std::move(cross->children[0]), std::move(left_filters)));
 	if (!right_filters.empty())
@@ -682,7 +643,7 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 	const bool can_extract_pulled_up_gate =
 		cursor != nullptr &&
 		!IsDummyRootedGateSubtree(cursor) &&
-		!SubtreeBlocksSubqueryPullup(cursor);
+		!SubtreeHasCardinalityOrScopeBarrier(cursor);
 	if (cursor != nullptr &&
 		cursor->type == LogicalOperatorType::LOGICAL_WINDOW &&
 		LogicalWindowTargetlistMayThrow(*projection, static_cast<const LogicalWindow &>(*cursor)))
@@ -759,21 +720,14 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 				break;
 			}
 		}
-		const bool child_non_throwing =
+		if (zero_gate_safe &&
+			IsSubtreeStaticallyEmpty(projection->children[0].get()) &&
 			IsSubplanGuaranteedNonThrowing(projection->children[0].get(),
-										   /*allow_single_join_if_at_most_one=*/true);
-		const bool plan_pullup_empty =
-			IsSubtreePullUpEmpty(projection->children[0].get(), /*plan_time_only=*/true) &&
-			child_non_throwing;
-		if (plan_pullup_empty ||
-			(zero_gate_safe &&
-			 IsSubtreePullUpEmpty(projection->children[0].get(), false) &&
-			 child_non_throwing))
+										   /*allow_single_join_if_at_most_one=*/true))
 		{
 			ForceSubtreeScansEmpty(projection->children[0].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/plan_pullup_empty,
-								   /*from_runtime_contradiction=*/!plan_pullup_empty);
+								   /*clear_onetime_gates=*/true);
 			projection_plan->estimated_cardinality = 0;
 		}
 		else
@@ -1100,29 +1054,25 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 
 	if (HasContradictoryConjuncts(filter->expressions))
 	{
-		const bool has_plan_false = ExprListHasPlanTimeConstFalseOrNull(filter->expressions);
-		const bool has_const_false =
-			has_plan_false || ExprListHasConstFalseOrNull(filter->expressions);
+		const bool has_const_false = ExprListHasConstFalseOrNull(filter->expressions);
 		if (has_const_false)
 		{
 			ForceSubtreeScansEmpty(plan->children[0].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/has_plan_false,
-								   /*from_runtime_contradiction=*/false);
+								   /*clear_onetime_gates=*/true);
 		}
 		else
 		{
-			ForceSubtreeScansEmptyIfSafe(plan->children[0].get(),
-										 /*from_runtime_contradiction=*/true);
+			ForceSubtreeScansEmptyIfSafe(plan->children[0].get());
 		}
-		if (has_const_false ||
-			(!ExprListHasNoExecAcl(filter->expressions) &&
+		if (!ExprListHasNoExecAcl(filter->expressions) &&
+			(has_const_false ||
 			 IsSubplanGuaranteedNonThrowing(plan->children[0].get(),
 											/*allow_single_join_if_at_most_one=*/true)))
 		{
 			filter->expressions.clear();
 			filter->expressions.push_back(
-				MakeFalseConstant(/*from_runtime_contradiction=*/!has_const_false));
+				std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 		}
 		plan->estimated_cardinality = 0;
 		return plan;
@@ -1248,40 +1198,6 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 			};
 		reject_throwing_setop_filters(left_filters);
 		reject_throwing_setop_filters(right_filters);
-
-		if ((join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI ||
-			 join->join_type == JOIN_ANTI) &&
-			join->children.size() == 2 && join->children[0] && join->children[1])
-		{
-			const bool right_may_gate =
-				(join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI ||
-				 join->join_type == JOIN_ANTI) &&
-				(IsSubtreeStaticallyEmpty(join->children[1].get()) ||
-				 SubtreeBlocksSubqueryPullup(join->children[1].get()) ||
-				 IsDummyRootedGateSubtree(join->children[1].get()));
-			const bool left_may_gate =
-				(join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI) &&
-				(IsSubtreeStaticallyEmpty(join->children[0].get()) ||
-				 SubtreeBlocksSubqueryPullup(join->children[0].get()) ||
-				 IsDummyRootedGateSubtree(join->children[0].get()));
-			auto hold_runtime_folded_throwing = [&](std::vector<std::unique_ptr<Expression>> &side_filters,
-													bool sibling_may_gate) {
-				if (!sibling_may_gate || side_filters.empty())
-					return;
-				std::vector<std::unique_ptr<Expression>> safe;
-				safe.reserve(side_filters.size());
-				for (auto &f : side_filters)
-				{
-					if (ShouldHoldRuntimeFoldedThrowingFilter(f.get(), sibling_may_gate))
-						keep_filters.push_back(std::move(f));
-					else
-						safe.push_back(std::move(f));
-				}
-				side_filters = std::move(safe);
-			};
-			hold_runtime_folded_throwing(left_filters, right_may_gate);
-			hold_runtime_folded_throwing(right_filters, left_may_gate);
-		}
 
 		if (join->join_type == JOIN_SINGLE && !left_filters.empty())
 		{
@@ -1427,7 +1343,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 			 * later remained per-row subquery filters, so never hoist throwing
 			 * predicates ahead of inner_op.
 			 */
-			const bool inner_blocks_pullup = SubtreeBlocksSubqueryPullup(inner_op);
+			const bool inner_has_barrier = SubtreeHasCardinalityOrScopeBarrier(inner_op);
 			if (inner_op && !IsDummyRootedGateSubtree(inner_op))
 			{
 				std::vector<std::unique_ptr<Expression>> single_only_filters;
@@ -1439,8 +1355,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					CollectReferencedTables(f.get(), refs);
 					const bool f_may_throw = ExprMayThrow(f.get());
 					const bool allow_hoist =
-						!(f_may_throw && ExprHasRuntimeDerivedConst(f.get())) &&
-						(!inner_blocks_pullup || (chain_all_safe && !f_may_throw));
+						!inner_has_barrier || (chain_all_safe && !f_may_throw);
 					if (allow_hoist && IsSubset(refs, chain_single_tables))
 					{
 						needed_single_tables.insert(refs.begin(), refs.end());
@@ -1565,26 +1480,21 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 								: Rewrite(MakeFilterNode(
 									  std::move(join_plan), std::move(base_only_filters)));
 
-						const bool plan_pullup_empty =
-							IsSubtreePullUpEmpty(base_plan.get(), /*plan_time_only=*/true);
-						if (IsSubtreePullUpEmpty(base_plan.get(), false) &&
+						if (IsSubtreeStaticallyEmpty(base_plan.get()) &&
 							IsSubplanGuaranteedNonThrowing(
 								base_plan.get(), /*allow_single_join_if_at_most_one=*/true))
 						{
 							ForceSubtreeScansEmpty(
 								base_plan.get(),
 								/*preserve_limit_barrier=*/false,
-								/*clear_onetime_gates=*/plan_pullup_empty,
-								/*from_runtime_contradiction=*/!plan_pullup_empty);
-							if (plan_pullup_empty ||
-								IsSubplanGuaranteedNonThrowing(
+								/*clear_onetime_gates=*/true);
+							if (IsSubplanGuaranteedNonThrowing(
 									gate_plan.get(), /*allow_single_join_if_at_most_one=*/true))
 							{
 								ForceSubtreeScansEmpty(
 									gate_plan.get(),
 									/*preserve_limit_barrier=*/false,
-									/*clear_onetime_gates=*/plan_pullup_empty,
-									/*from_runtime_contradiction=*/!plan_pullup_empty);
+									/*clear_onetime_gates=*/true);
 								gate_plan->estimated_cardinality = 0;
 							}
 						}
@@ -1610,7 +1520,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				inner_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
 				inner_op->children.size() == 1 &&
 				inner_op->children[0] &&
-				!inner_blocks_pullup &&
+				!inner_has_barrier &&
 				!IsDummyRootedGateSubtree(inner_op))
 			{
 				auto *proj = static_cast<LogicalProjection *>(inner_op);
@@ -1743,7 +1653,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				inner_op->children[0] && inner_op->children[1] &&
 				has_top_spine_limit(inner_op->children[1].get()) &&
 				!IsDummyRootedGateSubtree(inner_op->children[1].get()) &&
-				!IsSubtreePullUpEmpty(inner_op->children[1].get(), false);
+				!IsSubtreeStaticallyEmpty(inner_op->children[1].get());
 			bool can_push_inner_left = false;
 			bool can_push_inner_right = false;
 			bool other_side_can_filter_rows = false;
@@ -1851,14 +1761,12 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					(inner_is_plain_inner_join && chain_all_safe &&
 					 inner_op->children[1]->estimated_cardinality > 0 &&
 					 !IsSubtreeStaticallyEmpty(inner_op->children[1].get()) &&
-					 !IsSubtreePullUpEmpty(inner_op->children[1].get(), false) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[1].get()));
 				const bool allow_throwing_on_right =
 					!other_side_can_filter_rows ||
 					(inner_is_plain_inner_join && chain_all_safe &&
 					 inner_op->children[0]->estimated_cardinality > 0 &&
 					 !IsSubtreeStaticallyEmpty(inner_op->children[0].get()) &&
-					 !IsSubtreePullUpEmpty(inner_op->children[0].get(), false) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[0].get()));
 				size_t left_matches = 0;
 				size_t right_matches = 0;

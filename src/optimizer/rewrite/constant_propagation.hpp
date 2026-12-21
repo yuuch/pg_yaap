@@ -9,7 +9,6 @@ namespace yaap {
 
 struct PropagatedConstant {
 	const BoundConstantExpression *expr = nullptr;
-	bool force_runtime_derived = false;
 };
 
 using ProjectionConstantMap = std::map<BindingKey, PropagatedConstant>;
@@ -17,9 +16,7 @@ using ProjectionConstantMap = std::map<BindingKey, PropagatedConstant>;
 /*
  * Bottom-up non-nullable constant propagation across projections, filters,
  * joins, window specs, sort keys (preserving one column ref under LIMIT WITH TIES),
- * and limit bounds. Constants crossing subquery pull-up barriers (DISTINCT,
- * WINDOW, LIMIT) are marked runtime-derived so downstream folding preserves
- * child evaluation side effects.
+ * and limit bounds.
  */
 ProjectionConstantMap PropagateNonNullableProjectionConstants(
 	LogicalOperator *op,

@@ -16,14 +16,11 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		return false;
 	}
 	CompiledStream child;
+	if (!CompileOptimizerNode(*agg.children[0], lctx, child) || !child.valid())
 	{
-		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
-		if (!CompileOptimizerNode(*agg.children[0], lctx, child) || !child.valid())
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer agg rejected: child translation failed");
-			return false;
-		}
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer agg rejected: child translation failed");
+		return false;
 	}
 	AggBuildState agg_state;
 	TupleDataLayoutInit(&agg_state.hash_layout);

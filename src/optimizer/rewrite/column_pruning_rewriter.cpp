@@ -84,170 +84,11 @@ SubtreeHasExternalDelimGet(const LogicalOperator *op, const std::set<size_t> &lo
 	return false;
 }
 
-bool
-ExprMayFoldToConstFalse(const Expression *e)
-{
-	if (!e)
-		return false;
-	if (IsConstFalseOrNullFilterExpr(e) || IsExpressionStaticallyFalse(e))
-		return true;
-	if (e->type == ExpressionType::BOUND_CONJUNCTION)
-	{
-		const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
-		if (conj->conjunction_kind == ConjunctionKind::AND)
-		{
-			for (const auto &ch : conj->children)
-			{
-				if (ExprMayFoldToConstFalse(ch.get()))
-					return true;
-			}
-		}
-		else if (conj->conjunction_kind == ConjunctionKind::OR && !conj->children.empty())
-		{
-			for (const auto &ch : conj->children)
-			{
-				if (!ExprMayFoldToConstFalse(ch.get()))
-					return false;
-			}
-			return true;
-		}
-		return false;
-	}
-	if (e->type == ExpressionType::BOUND_FUNCTION)
-	{
-		const auto *fn = static_cast<const BoundFunctionExpression *>(e);
-		if (fn->children.size() == 2 && fn->children[0] && fn->children[1] &&
-			fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
-			fn->children[1]->type == ExpressionType::BOUND_CONSTANT)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-bool
-ChildNeedsWindowPullupBarrier(const LogicalOperator *sub)
-{
-	if (!sub)
-		return false;
-	switch (sub->type)
-	{
-		case LogicalOperatorType::LOGICAL_DUMMY:
-			return false;
-		case LogicalOperatorType::LOGICAL_VALUES:
-			return static_cast<const LogicalValues *>(sub)->rows.empty();
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_WINDOW:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-		case LogicalOperatorType::LOGICAL_SET_OPERATION:
-			return false;
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_GET: {
-			const auto &exprs = (sub->type == LogicalOperatorType::LOGICAL_FILTER)
-									? static_cast<const LogicalFilter *>(sub)->expressions
-									: static_cast<const LogicalGet *>(sub)->filters;
-			if (HasContradictoryConjuncts(exprs))
-				return true;
-			for (const auto &e : exprs)
-			{
-				if (ExprMayFoldToConstFalse(e.get()))
-					return true;
-			}
-			if (sub->type == LogicalOperatorType::LOGICAL_GET)
-				return false;
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			const auto *j = static_cast<const LogicalComparisonJoin *>(sub);
-			if (j->children.size() != 2)
-				return false;
-			if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
-				j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE)
-			{
-				return ChildNeedsWindowPullupBarrier(j->children[0].get());
-			}
-			if (j->join_type == JOIN_RIGHT)
-				return ChildNeedsWindowPullupBarrier(j->children[1].get());
-			if (j->join_type == JOIN_FULL)
-			{
-				return ChildNeedsWindowPullupBarrier(j->children[0].get()) &&
-					   ChildNeedsWindowPullupBarrier(j->children[1].get());
-			}
-			break;
-		}
-		default:
-			break;
-	}
-	for (const auto &ch : sub->children)
-	{
-		if (ChildNeedsWindowPullupBarrier(ch.get()))
-			return true;
-	}
-	return false;
-}
-
-bool
-SubtreeHasBaseRelationForDummyPullup(const LogicalOperator *sub)
-{
-	if (!sub)
-		return false;
-	switch (sub->type)
-	{
-		case LogicalOperatorType::LOGICAL_GET:
-		case LogicalOperatorType::LOGICAL_CTE_REF:
-		case LogicalOperatorType::LOGICAL_DELIM_GET:
-			return true;
-		case LogicalOperatorType::LOGICAL_DUMMY:
-			return false;
-		case LogicalOperatorType::LOGICAL_VALUES:
-			/* PostgreSQL pull_up_subqueries pulls up 1-row VALUES into an empty
-			 * jointree (Result without IS_DUMMY_REL), whereas >= 2-row VALUES
-			 * remains an RTE_VALUES base relation in query_planner. */
-			return static_cast<const LogicalValues *>(sub)->rows.size() >= 2;
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (static_cast<const LogicalProjection *>(sub)->is_onetime_gate)
-				return false;
-			return !sub->children.empty() &&
-				   SubtreeHasBaseRelationForDummyPullup(sub->children[0].get());
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			return !sub->children.empty() &&
-				   SubtreeHasBaseRelationForDummyPullup(sub->children[0].get());
-		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-			return sub->children.size() == 2 &&
-				   (SubtreeHasBaseRelationForDummyPullup(sub->children[0].get()) ||
-					SubtreeHasBaseRelationForDummyPullup(sub->children[1].get()));
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			const auto *j = static_cast<const LogicalComparisonJoin *>(sub);
-			if (j->children.size() != 2)
-				return false;
-			if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
-				j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE)
-			{
-				return SubtreeHasBaseRelationForDummyPullup(j->children[0].get());
-			}
-			if (j->join_type == JOIN_RIGHT)
-				return SubtreeHasBaseRelationForDummyPullup(j->children[1].get());
-			return SubtreeHasBaseRelationForDummyPullup(j->children[0].get()) ||
-				   SubtreeHasBaseRelationForDummyPullup(j->children[1].get());
-		}
-		default:
-			return false;
-	}
-}
-
 void
 PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 					 const std::set<BindingKey> &required,
 					 bool all_outputs_required,
-					 bool allow_unsafe_single_prune,
-					 bool under_local_order = false)
+					 bool allow_unsafe_single_prune)
 {
 	if (!op_ptr)
 		return;
@@ -327,8 +168,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 under_local_order);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
@@ -365,7 +205,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				}
 			}
 			PruneRequiredColumns(
-				op.children[0], child_required, false, allow_unsafe_single_prune, under_local_order);
+				op.children[0], child_required, false, allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -435,8 +275,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 						PruneRequiredColumns(op_ptr,
 											 left_required,
 											 false,
-											 allow_unsafe_single_prune,
-											 under_local_order);
+											 allow_unsafe_single_prune);
 						return;
 					}
 					/*
@@ -491,8 +330,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[1],
 								 right_required,
 								 preserve_single_rhs_outputs,
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			{
 				std::set<BindingKey> surviving_right_refs;
 				CollectSubtreeBindings(op.children[1].get(), surviving_right_refs);
@@ -514,8 +352,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 left_required,
 								 false,
-								 allow_unsafe_single_prune,
-								 is_single_join ? under_local_order : false);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER: {
@@ -526,8 +363,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 true);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
@@ -539,15 +375,14 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required || distinct.expressions.empty(),
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			if (op.children.empty())
 				return;
 			auto &window = static_cast<LogicalWindow &>(op);
-			if (!all_outputs_required && op.children[0])
+			if (!all_outputs_required && op.children[0] && window.rank_limit == 0)
 			{
 				bool any_win_output_used = false;
 				for (size_t i = 0; i < window.window_exprs.size(); ++i)
@@ -559,13 +394,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 						break;
 					}
 				}
-				const bool can_bypass_pullup_barrier =
-					allow_unsafe_single_prune &&
-					!under_local_order &&
-					SubtreeHasBaseRelationForDummyPullup(op.children[0].get());
-				if (!any_win_output_used &&
-					(can_bypass_pullup_barrier ||
-					 !ChildNeedsWindowPullupBarrier(op.children[0].get())))
+				if (!any_win_output_used)
 				{
 					bool safe_to_drop = !WindowClausesMayThrow(window);
 					for (const auto &we : window.window_exprs)
@@ -585,8 +414,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 						PruneRequiredColumns(op_ptr,
 											 required,
 											 false,
-											 allow_unsafe_single_prune,
-											 under_local_order);
+											 allow_unsafe_single_prune);
 						return;
 					}
 				}
@@ -604,8 +432,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -618,8 +445,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 under_local_order);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
@@ -631,8 +457,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 child_required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 under_local_order);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
@@ -645,13 +470,11 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 producer_required,
 								 producer_required.empty(),
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			PruneRequiredColumns(op.children[1],
 								 required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 under_local_order);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
@@ -667,18 +490,15 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			PruneRequiredColumns(op.children[0],
 								 base_required,
 								 base_required.empty(),
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			PruneRequiredColumns(op.children[1],
 								 rec_required,
 								 rec_required.empty(),
-								 allow_unsafe_single_prune,
-								 false);
+								 allow_unsafe_single_prune);
 			PruneRequiredColumns(op.children[2],
 								 required,
 								 all_outputs_required,
-								 allow_unsafe_single_prune,
-								 under_local_order);
+								 allow_unsafe_single_prune);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION:

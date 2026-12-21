@@ -68,79 +68,6 @@ MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
 }
 
 bool
-IsDiscardableExpr(const Expression *expr, bool allow_params_and_no_acl)
-{
-	if (!expr)
-		return true;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_CONSTANT:
-		case ExpressionType::BOUND_COLUMN_REF:
-			return true;
-		case ExpressionType::BOUND_PARAM:
-		case ExpressionType::BOUND_SQL_VALUE:
-			return allow_params_and_no_acl;
-		case ExpressionType::BOUND_CAST:
-			return IsDiscardableExpr(
-				static_cast<const BoundCastExpression *>(expr)->child.get(),
-				allow_params_and_no_acl);
-		case ExpressionType::BOUND_CONJUNCTION: {
-			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
-			{
-				if (!IsDiscardableExpr(ch.get(), allow_params_and_no_acl))
-					return false;
-			}
-			return true;
-		}
-		case ExpressionType::BOUND_CASE: {
-			const auto *c = static_cast<const BoundCaseExpression *>(expr);
-			for (const auto &chk : c->case_checks)
-			{
-				if (!IsDiscardableExpr(chk.when_expr.get(), allow_params_and_no_acl) ||
-					!IsDiscardableExpr(chk.then_expr.get(), allow_params_and_no_acl))
-				{
-					return false;
-				}
-			}
-			return IsDiscardableExpr(c->else_expr.get(), allow_params_and_no_acl);
-		}
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			if (!allow_params_and_no_acl &&
-				fn->bound_fn.IsValid() &&
-				(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0)
-			{
-				return false;
-			}
-			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
-				return false;
-			if (!IsDiscardableExpr(fn->filter_expr.get(), allow_params_and_no_acl))
-				return false;
-			for (const auto &ch : fn->children)
-			{
-				if (!IsDiscardableExpr(ch.get(), allow_params_and_no_acl))
-					return false;
-			}
-			return true;
-		}
-		default:
-			return false;
-	}
-}
-
-inline bool
-IsPlanShortCircuitDiscardableExpr(const Expression *expr)
-{
-	return IsDiscardableExpr(expr, /*allow_params_and_no_acl=*/true);
-}
-
-inline bool
-IsPlanTimeDiscardableExpr(const Expression *expr)
-{
-	return IsDiscardableExpr(expr, /*allow_params_and_no_acl=*/false);
-}
-
-bool
 IsPureFoldableExpr(const Expression *expr)
 {
 	if (!expr)
@@ -286,33 +213,9 @@ CanAdoptFoldedReturnType(const core::LogicalType &src, const core::LogicalType &
 }
 
 std::unique_ptr<BoundConstantExpression>
-MakeFoldedConst(core::Value v, bool runtime_derived = false, bool from_not_null_test = false)
+MakeFoldedConst(core::Value v)
 {
-	const ConstProvenance prov = from_not_null_test
-		? ConstProvenance::NOT_NULL_DERIVED
-		: (runtime_derived ? ConstProvenance::RUNTIME_DERIVED : ConstProvenance::LITERAL);
-	return std::make_unique<BoundConstantExpression>(std::move(v), prov);
-}
-
-bool
-IsRuntimeDerivedConst(const Expression *e) noexcept
-{
-	return e && e->type == ExpressionType::BOUND_CONSTANT &&
-		   static_cast<const BoundConstantExpression *>(e)->IsRuntimeDerived();
-}
-
-bool
-IsFromNotNullTestConst(const Expression *e) noexcept
-{
-	return e && e->type == ExpressionType::BOUND_CONSTANT &&
-		   static_cast<const BoundConstantExpression *>(e)->IsFromNotNullTest();
-}
-
-void
-MarkConstRuntimeDerived(Expression *e, bool runtime_derived) noexcept
-{
-	if (runtime_derived && e && e->type == ExpressionType::BOUND_CONSTANT)
-		static_cast<BoundConstantExpression *>(e)->provenance = ConstProvenance::RUNTIME_DERIVED;
+	return std::make_unique<BoundConstantExpression>(std::move(v));
 }
 
 void
@@ -387,18 +290,13 @@ FoldNotIntoExpr(std::unique_ptr<Expression> &out_expr,
 		return;
 	if (IsNullConstantExpr(child.get()))
 	{
-		out_expr = MakeFoldedConst(
-			core::Value::Null(core::LogicalType::Boolean()),
-			IsRuntimeDerivedConst(child.get()));
+		out_expr = MakeFoldedConst(core::Value::Null(core::LogicalType::Boolean()));
 		return;
 	}
 	bool bval = false;
 	if (TryGetBoolConstantValue(child.get(), bval))
 	{
-		out_expr = MakeFoldedConst(
-			core::Value::Boolean(!bval),
-			IsRuntimeDerivedConst(child.get()),
-			IsFromNotNullTestConst(child.get()));
+		out_expr = MakeFoldedConst(core::Value::Boolean(!bval));
 		return;
 	}
 	if (child->type == ExpressionType::BOUND_CONJUNCTION)
@@ -462,10 +360,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 		return;
 	auto finalize_truth_context = [&]() {
 		if (in_filter_truth_context && IsNullConstantExpr(expr.get()))
-		{
-			const bool rd = IsRuntimeDerivedConst(expr.get());
-			expr = MakeFoldedConst(core::Value::Boolean(false), rd);
-		}
+			expr = MakeFoldedConst(core::Value::Boolean(false));
 	};
 	struct TruthContextGuard {
 		decltype(finalize_truth_context) &fn;
@@ -478,11 +373,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			auto *cast = static_cast<BoundCastExpression *>(expr.get());
 			FoldConstantNullExprImpl(cast->child, /*in_filter_truth_context=*/false, unsafe_single_tables);
 			if (IsNullConstantExpr(cast->child.get()) && cast->return_type.IsValid())
-			{
-				expr = MakeFoldedConst(
-					core::Value::Null(cast->return_type),
-					IsRuntimeDerivedConst(cast->child.get()));
-			}
+				expr = MakeFoldedConst(core::Value::Null(cast->return_type));
 			return;
 		}
 		case ExpressionType::BOUND_CASE: {
@@ -495,52 +386,42 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			FoldConstantNullExprImpl(c->else_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
 			std::vector<CaseCheck> kept_checks;
 			kept_checks.reserve(c->case_checks.size());
-			bool saw_runtime_when = false;
 			for (size_t ci = 0; ci < c->case_checks.size(); ++ci)
 			{
 				auto &chk = c->case_checks[ci];
 				if (IsNullConstantExpr(chk.when_expr.get()))
 				{
-					const bool rd = IsRuntimeDerivedConst(chk.when_expr.get());
-					if (rd && ExprContainsNoExecAcl(chk.then_expr.get()))
+					if (ExprContainsNoExecAcl(chk.then_expr.get()))
 					{
 						kept_checks.push_back(std::move(chk));
 						continue;
 					}
-					saw_runtime_when = saw_runtime_when || rd;
 					continue;
 				}
 				bool bval = false;
 				if (TryGetBoolConstantValue(chk.when_expr.get(), bval))
 				{
-					const bool rd = IsRuntimeDerivedConst(chk.when_expr.get());
 					if (!bval)
 					{
-						if (rd && ExprContainsNoExecAcl(chk.then_expr.get()))
+						if (ExprContainsNoExecAcl(chk.then_expr.get()))
 						{
 							kept_checks.push_back(std::move(chk));
 							continue;
 						}
-						saw_runtime_when = saw_runtime_when || rd;
 						continue;
 					}
-					if (rd)
+					bool trailing_no_acl = ExprContainsNoExecAcl(c->else_expr.get());
+					for (size_t tj = ci + 1; !trailing_no_acl && tj < c->case_checks.size(); ++tj)
 					{
-						bool trailing_no_acl = ExprContainsNoExecAcl(c->else_expr.get());
-						for (size_t tj = ci + 1; !trailing_no_acl && tj < c->case_checks.size(); ++tj)
-						{
-							trailing_no_acl =
-								ExprContainsNoExecAcl(c->case_checks[tj].when_expr.get()) ||
-								ExprContainsNoExecAcl(c->case_checks[tj].then_expr.get());
-						}
-						if (trailing_no_acl)
-						{
-							kept_checks.push_back(std::move(chk));
-							continue;
-						}
+						trailing_no_acl =
+							ExprContainsNoExecAcl(c->case_checks[tj].when_expr.get()) ||
+							ExprContainsNoExecAcl(c->case_checks[tj].then_expr.get());
 					}
-					saw_runtime_when = saw_runtime_when || rd;
-					MarkConstRuntimeDerived(chk.then_expr.get(), saw_runtime_when);
+					if (trailing_no_acl)
+					{
+						kept_checks.push_back(std::move(chk));
+						continue;
+					}
 					c->else_expr = std::move(chk.then_expr);
 					break;
 				}
@@ -564,7 +445,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				}
 				if (all_null_non_throwing)
 				{
-					expr = MakeFoldedConst(core::Value::Null(c->return_type), /*runtime_derived=*/true);
+					expr = MakeFoldedConst(core::Value::Null(c->return_type));
 					return;
 				}
 			}
@@ -572,30 +453,28 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			{
 				if (c->else_expr)
 				{
-					const bool rd = saw_runtime_when || IsRuntimeDerivedConst(c->else_expr.get());
 					if (CanAdoptFoldedReturnType(c->else_expr->return_type, c->return_type))
 					{
 						auto folded = std::move(c->else_expr);
 						AdoptFoldedReturnType(folded, c->return_type);
-						MarkConstRuntimeDerived(folded.get(), rd);
 						expr = std::move(folded);
 						return;
 					}
 					if (IsNullConstantExpr(c->else_expr.get()) && c->return_type.IsValid())
 					{
-						expr = MakeFoldedConst(core::Value::Null(c->return_type), rd);
+						expr = MakeFoldedConst(core::Value::Null(c->return_type));
 						return;
 					}
 					if (c->return_type.IsValid())
 					{
 						kept_checks.push_back(CaseCheck{
 							std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)),
-							MakeFoldedConst(core::Value::Null(c->return_type), rd)});
+							MakeFoldedConst(core::Value::Null(c->return_type))});
 					}
 				}
 				else if (c->return_type.IsValid())
 				{
-					expr = MakeFoldedConst(core::Value::Null(c->return_type), saw_runtime_when);
+					expr = MakeFoldedConst(core::Value::Null(c->return_type));
 					return;
 				}
 			}
@@ -624,18 +503,12 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			{
 				std::vector<std::unique_ptr<Expression>> kept;
 				kept.reserve(fn->children.size());
-				bool dropped_runtime_null = false;
 				for (auto &ch : fn->children)
 				{
 					if (IsNullConstantExpr(ch.get()))
-					{
-						dropped_runtime_null =
-							dropped_runtime_null || IsRuntimeDerivedConst(ch.get());
 						continue;
-					}
 					const bool is_non_null_const =
-						ch && ch->type == ExpressionType::BOUND_CONSTANT &&
-						!IsRuntimeDerivedConst(ch.get());
+						ch && ch->type == ExpressionType::BOUND_CONSTANT;
 					kept.push_back(std::move(ch));
 					if (is_non_null_const)
 						break;
@@ -643,7 +516,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (kept.empty())
 				{
 					if (fn->return_type.IsValid())
-						expr = MakeFoldedConst(core::Value::Null(fn->return_type), dropped_runtime_null);
+						expr = MakeFoldedConst(core::Value::Null(fn->return_type));
 					return;
 				}
 				if (kept.size() == 1 && kept[0] &&
@@ -651,7 +524,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				{
 					auto folded = std::move(kept[0]);
 					AdoptFoldedReturnType(folded, fn->return_type);
-					MarkConstRuntimeDerived(folded.get(), dropped_runtime_null);
 					expr = std::move(folded);
 					return;
 				}
@@ -677,54 +549,71 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, unsafe_single_tables);
 					return;
 				}
-				if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT)
+				if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF)
 				{
-					const auto *c =
-						static_cast<const BoundConstantExpression *>(fn->children[0].get());
+					const auto *col =
+						static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+					if (col->not_null &&
+						unsafe_single_tables.count(col->binding.table_index.index) == 0)
 					{
-						const bool rd = c->IsRuntimeDerived();
 						if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
 						{
-							expr = MakeFoldedConst(core::Value::Boolean(c->IsNull()), rd);
+							expr = MakeFoldedConst(core::Value::Boolean(false));
 							return;
 						}
 						if (fn->function_name == "is_not_null" ||
 							fn->function_name == "is_not_unknown")
 						{
-							expr = MakeFoldedConst(core::Value::Boolean(!c->IsNull()), rd);
+							expr = MakeFoldedConst(core::Value::Boolean(true));
 							return;
 						}
-						if (fn->function_name == "is_false" || fn->function_name == "is_not_false")
+					}
+				}
+				if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT)
+				{
+					const auto *c =
+						static_cast<const BoundConstantExpression *>(fn->children[0].get());
+					if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
+					{
+						expr = MakeFoldedConst(core::Value::Boolean(c->IsNull()));
+						return;
+					}
+					if (fn->function_name == "is_not_null" ||
+						fn->function_name == "is_not_unknown")
+					{
+						expr = MakeFoldedConst(core::Value::Boolean(!c->IsNull()));
+						return;
+					}
+					if (fn->function_name == "is_false" || fn->function_name == "is_not_false")
+					{
+						const bool invert = (fn->function_name == "is_not_false");
+						if (c->IsNull())
 						{
-							const bool invert = (fn->function_name == "is_not_false");
-							if (c->IsNull())
-							{
-								expr = MakeFoldedConst(core::Value::Boolean(invert), rd);
-								return;
-							}
-							bool bval = false;
-							if (TryGetBoolConstantValue(c, bval))
-							{
-								expr = MakeFoldedConst(
-									core::Value::Boolean(invert ? bval : !bval), rd);
-								return;
-							}
+							expr = MakeFoldedConst(core::Value::Boolean(invert));
+							return;
 						}
-						if (fn->function_name == "is_true" || fn->function_name == "is_not_true")
+						bool bval = false;
+						if (TryGetBoolConstantValue(c, bval))
 						{
-							const bool invert = (fn->function_name == "is_not_true");
-							if (c->IsNull())
-							{
-								expr = MakeFoldedConst(core::Value::Boolean(invert), rd);
-								return;
-							}
-							bool bval = false;
-							if (TryGetBoolConstantValue(c, bval))
-							{
-								expr = MakeFoldedConst(
-									core::Value::Boolean(invert ? !bval : bval), rd);
-								return;
-							}
+							expr = MakeFoldedConst(
+								core::Value::Boolean(invert ? bval : !bval));
+							return;
+						}
+					}
+					if (fn->function_name == "is_true" || fn->function_name == "is_not_true")
+					{
+						const bool invert = (fn->function_name == "is_not_true");
+						if (c->IsNull())
+						{
+							expr = MakeFoldedConst(core::Value::Boolean(invert));
+							return;
+						}
+						bool bval = false;
+						if (TryGetBoolConstantValue(c, bval))
+						{
+							expr = MakeFoldedConst(
+								core::Value::Boolean(invert ? !bval : bval));
+							return;
 						}
 					}
 				}
@@ -757,9 +646,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					else if (fn->function_name == "<=") cmp_res = (!b0 || b1);
 					else if (fn->function_name == ">") cmp_res = (b0 && !b1);
 					else cmp_res = (b0 || !b1);
-					expr = MakeFoldedConst(
-						core::Value::Boolean(cmp_res),
-						c0->IsRuntimeDerived() || c1->IsRuntimeDerived());
+					expr = MakeFoldedConst(core::Value::Boolean(cmp_res));
 					return;
 				}
 			}
@@ -814,9 +701,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					c0->return_type.ExactEquals(c1->return_type) &&
 					c0->Text() == c1->Text())
 				{
-					expr = MakeFoldedConst(
-						core::Value::Boolean(true),
-						c0->IsRuntimeDerived() || c1->IsRuntimeDerived());
+					expr = MakeFoldedConst(core::Value::Boolean(true));
 					return;
 				}
 			}
@@ -825,44 +710,27 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				const bool fn_has_no_exec_acl =
 					fn->bound_fn.IsValid() &&
 					(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0;
-				const bool is_nullif_eq =
-					fn->bound_fn.IsValid() &&
-					(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNullIfEq) != 0;
-				bool has_plan_null_arg = false;
-				bool has_runtime_null_arg = false;
+				bool has_null_arg = false;
 				bool all_non_throwing = true;
-				bool all_plan_discardable = true;
+				bool any_no_exec_acl = fn_has_no_exec_acl;
 				for (const auto &ch : fn->children)
 				{
 					if (IsNullConstantExpr(ch.get()))
-					{
-						if (IsRuntimeDerivedConst(ch.get()))
-							has_runtime_null_arg = true;
-						else
-							has_plan_null_arg = true;
-					}
+						has_null_arg = true;
+					if (ExprContainsNoExecAcl(ch.get()))
+						any_no_exec_acl = true;
 					if (!IsGuaranteedNonThrowingOptimizerExpr(ch.get()) ||
 						ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
 					{
 						all_non_throwing = false;
 					}
-					if (!IsPlanTimeDiscardableExpr(ch.get()))
-						all_plan_discardable = false;
 				}
-				const bool can_strict_fold =
-					!fn_has_no_exec_acl &&
-					(has_plan_null_arg
-						 ? (is_nullif_eq ? (IsPureFoldableExpr(fn) && all_non_throwing)
-										 : all_plan_discardable)
-						 : (has_runtime_null_arg &&
-							IsPureFoldableExpr(fn) &&
-							all_non_throwing));
-				if (can_strict_fold)
+				if (has_null_arg && !any_no_exec_acl && IsPureFoldableExpr(fn) && all_non_throwing)
 				{
 					const core::LogicalType null_type = fn->return_type.IsValid()
 						? fn->return_type
 						: core::LogicalType::Boolean();
-					expr = MakeFoldedConst(core::Value::Null(null_type), !has_plan_null_arg);
+					expr = MakeFoldedConst(core::Value::Null(null_type));
 					return;
 				}
 			}
@@ -903,36 +771,17 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					flattened.push_back(std::move(ch));
 				}
 			}
-			bool saw_plan_short_circuit = false;
-			bool saw_pure_literal_plan_short_circuit = false;
-			bool saw_not_null_plan_short_circuit = false;
-			bool saw_runtime_short_circuit = false;
-			bool all_plan_short_circuit_ok = true;
+			bool saw_short_circuit = false;
 			bool any_no_exec_acl = false;
 			bool all_pure = true;
 			bool all_non_throwing = true;
-			for (const auto &ch : flattened)
+			for (auto &ch : flattened)
 			{
+				if (in_filter_truth_context && IsNullConstantExpr(ch.get()))
+					ch = MakeFoldedConst(core::Value::Boolean(false));
 				bool bval = false;
 				if (TryGetBoolConstantValue(ch.get(), bval) && bval == short_circuit_val)
-				{
-					if (!IsRuntimeDerivedConst(ch.get()))
-					{
-						saw_plan_short_circuit = true;
-						saw_pure_literal_plan_short_circuit = true;
-					}
-					else if (IsFromNotNullTestConst(ch.get()))
-					{
-						saw_plan_short_circuit = true;
-						saw_not_null_plan_short_circuit = true;
-					}
-					else
-					{
-						saw_runtime_short_circuit = true;
-					}
-				}
-				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
-					all_plan_short_circuit_ok = false;
+					saw_short_circuit = true;
 				if (ExprContainsNoExecAcl(ch.get()))
 					any_no_exec_acl = true;
 				if (!IsPureFoldableExpr(ch.get()))
@@ -942,76 +791,19 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
 					all_non_throwing = false;
 			}
-			const bool can_discard_no_acl =
-				!any_no_exec_acl || (in_filter_truth_context && saw_not_null_plan_short_circuit);
-			if (saw_plan_short_circuit && all_plan_short_circuit_ok && can_discard_no_acl)
+			if (saw_short_circuit && !any_no_exec_acl && all_pure && all_non_throwing)
 			{
-				const bool only_not_null = !saw_pure_literal_plan_short_circuit;
-				expr = MakeFoldedConst(
-					core::Value::Boolean(short_circuit_val), only_not_null, only_not_null);
+				expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val));
 				return;
-			}
-			if (saw_runtime_short_circuit && all_pure && all_non_throwing)
-			{
-				expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), true);
-				return;
-			}
-			/* In top-level filter truth context, PostgreSQL canonicalize_qual(is_check=false)
-			 * turns plan-time NULL into plan-time FALSE unconditionally (short-circuiting AND),
-			 * whereas runtime-derived NULL (EEOP_BOOL_AND_STEP) still evaluates siblings. */
-			if (in_filter_truth_context)
-			{
-				for (auto &ch : flattened)
-				{
-					if (IsNullConstantExpr(ch.get()))
-					{
-						const bool rd = IsRuntimeDerivedConst(ch.get());
-						if (!rd)
-						{
-							ch = MakeFoldedConst(core::Value::Boolean(false), false);
-							if (is_and)
-							{
-								saw_plan_short_circuit = true;
-								saw_pure_literal_plan_short_circuit = true;
-							}
-						}
-						else if (!is_and || (all_pure && all_non_throwing))
-						{
-							ch = MakeFoldedConst(core::Value::Boolean(false), true);
-							if (is_and)
-								saw_runtime_short_circuit = true;
-						}
-					}
-				}
-				const bool can_discard_no_acl_after_null =
-					!any_no_exec_acl || saw_not_null_plan_short_circuit;
-				if (saw_plan_short_circuit && all_plan_short_circuit_ok &&
-					can_discard_no_acl_after_null)
-				{
-					const bool only_not_null = !saw_pure_literal_plan_short_circuit;
-					expr = MakeFoldedConst(
-						core::Value::Boolean(short_circuit_val), only_not_null, only_not_null);
-					return;
-				}
-				if (saw_runtime_short_circuit && all_pure && all_non_throwing)
-				{
-					expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), true);
-					return;
-				}
 			}
 			std::vector<std::unique_ptr<Expression>> kept;
 			kept.reserve(flattened.size());
 			bool kept_null = false;
-			bool stripped_runtime_identity = false;
 			for (auto &ch : flattened)
 			{
 				bool bval = false;
 				if (TryGetBoolConstantValue(ch.get(), bval) && bval == identity_val)
-				{
-					stripped_runtime_identity =
-						stripped_runtime_identity || IsRuntimeDerivedConst(ch.get());
 					continue;
-				}
 				if (IsNullConstantExpr(ch.get()))
 				{
 					if (kept_null)
@@ -1022,12 +814,11 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			}
 			if (kept.empty())
 			{
-				expr = MakeFoldedConst(core::Value::Boolean(identity_val), stripped_runtime_identity);
+				expr = MakeFoldedConst(core::Value::Boolean(identity_val));
 				return;
 			}
 			if (kept.size() == 1)
 			{
-				MarkConstRuntimeDerived(kept[0].get(), stripped_runtime_identity);
 				expr = std::move(kept[0]);
 				return;
 			}
@@ -1184,7 +975,7 @@ ReplaceWindowColumnRefsInExpr(
 			{
 				const core::LogicalType lt =
 					cr->return_type.IsValid() ? cr->return_type : it->second;
-				expr = MakeFoldedConst(core::Value::Null(lt), /*runtime_derived=*/true);
+				expr = MakeFoldedConst(core::Value::Null(lt));
 				return true;
 			}
 			return false;

@@ -14,12 +14,9 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 		return false;
 
 	CompiledStream child;
-	{
-		ScopedUnorderedLimitStreamGuard reset_guard(lctx, false);
-		if (!CompileOptimizerNode(*distinct.children[0], lctx, child) ||
-			!child.valid())
-			return false;
-	}
+	if (!CompileOptimizerNode(*distinct.children[0], lctx, child) ||
+		!child.valid())
+		return false;
 
 	std::vector<ColumnRef> group_cols;
 	std::vector<ColumnSchema> group_schemas;

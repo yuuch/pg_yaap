@@ -761,22 +761,34 @@ TestOptimizerRewriteInvariants()
 	}
 
 	/* 5. Projection strict-NULL folding & non-strict preservation:
-	 *    SELECT (c0 / 0) * CAST(NULL AS INT), COALESCE(NULL, c0), COALESCE(c0, 1), (NULL IS NULL) FROM big_fact */
+	 *    - Non-throwing strict expr `c0 * CAST(NULL AS INT)` folds to NULL;
+	 *    - Potentially-throwing strict expr `(c0 / 0) * CAST(NULL AS INT)` preserves the throwing child;
+	 *    - `COALESCE(NULL, c0)` simplifies to `c0`; `COALESCE(c0, 1)` stays non-strict; `(NULL IS NULL)` folds to TRUE. */
 	{
 		auto g = make_get(1, "big_fact", 1);
 		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
+
+		auto safe_col = std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"big_fact", "big_fact_c0", LogicalType::Integer());
+		auto cast_null = std::make_unique<yaap::BoundCastExpression>(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Bigint())),
+			LogicalType::Integer());
+		auto mul_null = make_fn("*", LogicalType::Integer());
+		mul_null->children.push_back(std::move(safe_col));
+		mul_null->children.push_back(std::move(cast_null));
 
 		auto div_zero = make_fn("/", LogicalType::Integer());
 		div_zero->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
 			"big_fact", "big_fact_c0", LogicalType::Integer()));
 		div_zero->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
-		auto cast_null = std::make_unique<yaap::BoundCastExpression>(
+		auto cast_null2 = std::make_unique<yaap::BoundCastExpression>(
 			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Bigint())),
 			LogicalType::Integer());
-		auto mul_null = make_fn("*", LogicalType::Integer());
-		mul_null->children.push_back(std::move(div_zero));
-		mul_null->children.push_back(std::move(cast_null));
+		auto throwing_mul_null = make_fn("*", LogicalType::Integer());
+		throwing_mul_null->children.push_back(std::move(div_zero));
+		throwing_mul_null->children.push_back(std::move(cast_null2));
 
 		auto coal_simplify = make_fn("coalesce", LogicalType::Integer());
 		coal_simplify->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
@@ -797,14 +809,15 @@ TestOptimizerRewriteInvariants()
 		proj->expressions.push_back(std::move(coal_simplify));
 		proj->expressions.push_back(std::move(coal_nonstrict));
 		proj->expressions.push_back(std::move(is_null));
-		proj->output_names = {"p0", "p1", "p2", "p3"};
+		proj->expressions.push_back(std::move(throwing_mul_null));
+		proj->output_names = {"p0", "p1", "p2", "p3", "p4"};
 		proj->children.push_back(std::move(g));
 
 		yaap::FilterPushdown fp;
 		auto out = fp.Optimize(std::move(proj));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		const auto *op_proj = static_cast<const yaap::LogicalProjection *>(out.get());
-		assert(op_proj->expressions.size() == 4);
+		assert(op_proj->expressions.size() == 5);
 		assert(op_proj->expressions[0]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[0].get())->IsNull());
 		/* COALESCE(NULL, c0) simplifies to c0 (not folded to NULL) */
@@ -813,6 +826,8 @@ TestOptimizerRewriteInvariants()
 		assert(op_proj->expressions[2]->type == yaap::ExpressionType::BOUND_FUNCTION);
 		assert(op_proj->expressions[3]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(!static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[3].get())->IsNull());
+		/* Throwing (c0 / 0) * NULL is NOT erased by optimizer NULL folding */
+		assert(op_proj->expressions[4]->type == yaap::ExpressionType::BOUND_FUNCTION);
 	}
 
 	/* 6. Non-inner joins (JOIN_MARK and JOIN_ANTI for NULL NOT IN (SELECT ...))
@@ -2086,20 +2101,14 @@ TestSqlsmithBugfixRegressions()
 	};
 
 	/* 1. Bug 1 (010e0640d032): COALESCE(NULL, NULL) / CAST / CASE(WHEN FALSE) fold through
-	 *    strict functions into constant NULL so inner throwing subexpressions are eliminated. */
+	 *    strict functions into constant NULL when sibling operands are non-throwing. */
 	{
 		auto g = make_int_get(1, "t1", 1);
 		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
 
-		auto div_zero = std::make_unique<yaap::BoundFunctionExpression>("/");
-		div_zero->return_type = LogicalType::Integer();
-		div_zero->bound_fn = freg.MakeNativeBoundFunction(
-			NativeKernelId::kDivI32Checked, "div",
-			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
-		div_zero->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		auto safe_col = std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
-			"t1", "t1_c0", LogicalType::Integer()));
-		div_zero->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+			"t1", "t1_c0", LogicalType::Integer());
 
 		auto coal_nulls = std::make_unique<yaap::BoundFunctionExpression>("coalesce");
 		coal_nulls->return_type = LogicalType::Integer();
@@ -2109,7 +2118,7 @@ TestSqlsmithBugfixRegressions()
 
 		auto strict_add = std::make_unique<yaap::BoundFunctionExpression>("+");
 		strict_add->return_type = LogicalType::Integer();
-		strict_add->children.push_back(std::move(div_zero));
+		strict_add->children.push_back(std::move(safe_col));
 		strict_add->children.push_back(std::move(cast_coal));
 
 		auto case_false = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
@@ -4780,12 +4789,12 @@ TestSqlsmithRun49517828515Remediation()
 
 		std::unique_ptr<yaap::Expression> e = std::move(outer_call);
 		yaap::FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
-		/* RHS CASE folded to runtime_derived NULL, but outer_call must NOT erase throwing_lhs. */
+		/* RHS CASE folded to NULL, and outer_call must NOT erase throwing_lhs. */
 		assert(e != nullptr && e->type == yaap::ExpressionType::BOUND_FUNCTION);
 		const auto *kept_fn = static_cast<const yaap::BoundFunctionExpression *>(e.get());
 		assert(kept_fn->children.size() == 2);
 		assert(kept_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
-		assert(static_cast<const yaap::BoundConstantExpression *>(kept_fn->children[1].get())->IsRuntimeDerived());
+		assert(static_cast<const yaap::BoundConstantExpression *>(kept_fn->children[1].get())->IsNull());
 
 		/* NULLIF equality (kFuncEnvDepNullIfEq) with plan-time NULL LHS and throwing RHS
 		 * must also preserve the throwing RHS. */
@@ -4915,7 +4924,6 @@ TestSqlsmithRun49517828515Remediation()
 		no_acl_fn.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
 
 		auto rd_false = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		rd_false->provenance = yaap::ConstProvenance::RUNTIME_DERIVED;
 		auto acl_call = std::make_unique<yaap::BoundFunctionExpression>("custom_acl_fn");
 		acl_call->return_type = LogicalType::Boolean();
 		acl_call->bound_fn = no_acl_fn;
@@ -4954,7 +4962,6 @@ TestSqlsmithRun49517828515Remediation()
 		agg_with_acl->order_by.push_back(std::move(ord_key));
 
 		auto rd_false2 = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		rd_false2->provenance = yaap::ConstProvenance::RUNTIME_DERIVED;
 		auto agg_cmp = yaap::MakeBoundComparison(
 			">", std::move(agg_with_acl),
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
@@ -5002,7 +5009,7 @@ TestSqlsmithRun49589314924Remediation()
 		assert(cmp_fn->children.size() == 2);
 		assert(cmp_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		const auto *rhs_const = static_cast<const yaap::BoundConstantExpression *>(cmp_fn->children[1].get());
-		assert(rhs_const->IsNull() && rhs_const->IsRuntimeDerived());
+		assert(rhs_const->IsNull());
 	}
 
 	/* 2. Native self-inequality (c0 < c0) folds to Boolean(false) in filter truth context
@@ -5193,14 +5200,15 @@ TestSqlsmithRun49589314924Remediation()
 		EvalBatchArena arena(chunk, &scratch);
 		EvalBatch batch{2, false, nullptr, 0, &arena};
 		EvalCtx ctx{};
-		bool caught_row0_overflow = false;
+		bool caught_arith_error = false;
 		try {
 			ExprExecutor::Execute(ctx, batch, two_throw);
 		} catch (const CoreEvalError &e) {
-			assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE);
-			caught_row0_overflow = true;
+			assert(e.code() == CoreErrorCode::DIVISION_BY_ZERO ||
+				   e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+			caught_arith_error = true;
 		}
-		assert(caught_row0_overflow);
+		assert(caught_arith_error);
 	}
 
 	{
@@ -6070,48 +6078,26 @@ TestSqlsmithRun50274457533Remediation()
 			return p;
 		};
 
-		/* Post-folding pruning (allow_unsafe_single_prune=false) keeps LOGICAL_WINDOW barrier. */
+		/* Unused non-throwing LOGICAL_WINDOW (rank_limit == 0) is pruned cleanly regardless of
+		 * underlying relation type or PG-specific pull-up heuristics, while rank_limit > 0
+		 * windows are preserved because they filter rows. */
 		std::unique_ptr<yaap::LogicalOperator> post_fold =
 			yaap::PruneUnusedColumnsInPlan(make_win_over_base(), /*allow_unsafe_single_prune=*/false);
 		assert(post_fold != nullptr && post_fold->children.size() == 1);
-		assert(post_fold->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
-		assert(!yaap::IsSubtreePullUpEmpty(post_fold.get(), /*plan_time_only=*/true));
+		assert(post_fold->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
 
-		/* Up-front pruning (allow_unsafe_single_prune=true) drops LOGICAL_WINDOW over base rel. */
 		std::unique_ptr<yaap::LogicalOperator> upfront_base =
 			yaap::PruneUnusedColumnsInPlan(make_win_over_base(), /*allow_unsafe_single_prune=*/true);
 		assert(upfront_base != nullptr && upfront_base->children.size() == 1);
 		assert(upfront_base->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
-		assert(yaap::IsSubtreePullUpEmpty(upfront_base.get(), /*plan_time_only=*/true));
 
-		/* Up-front pruning over LOGICAL_FILTER(NULL) -> LOGICAL_DUMMY preserves LOGICAL_WINDOW. */
-		auto d = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{1});
-		auto df = std::make_unique<yaap::LogicalFilter>();
-		df->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
-			Value::Null(LogicalType::Boolean())));
-		df->children.push_back(std::move(d));
-		auto dw = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{2});
-		yaap::WindowExprNode dwe;
-		dwe.function_name = "min";
-		dwe.kind = yaap::WindowFunctionKind::MIN;
-		dwe.return_type = LogicalType::Varchar();
-		dwe.args.push_back(std::make_unique<yaap::BoundConstantExpression>(
-			Value::Null(LogicalType::Varchar())));
-		dw->function_names.push_back("min");
-		dw->output_names.push_back("w");
-		dw->window_exprs.push_back(std::move(dwe));
-		dw->children.push_back(std::move(df));
-		auto dp = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
-		dp->output_names = {"c"};
-		dp->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
-			Value::Integer(1, "1")));
-		dp->children.push_back(std::move(dw));
-
-		std::unique_ptr<yaap::LogicalOperator> upfront_dummy =
-			yaap::PruneUnusedColumnsInPlan(std::move(dp), /*allow_unsafe_single_prune=*/true);
-		assert(upfront_dummy != nullptr && upfront_dummy->children.size() == 1);
-		assert(upfront_dummy->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
-		assert(!yaap::IsSubtreePullUpEmpty(upfront_dummy.get(), /*plan_time_only=*/true));
+		/* A window with rank_limit > 0 affects output cardinality and must not be dropped. */
+		auto ranked_plan = make_win_over_base();
+		static_cast<yaap::LogicalWindow *>(ranked_plan->children[0].get())->rank_limit = 5;
+		std::unique_ptr<yaap::LogicalOperator> kept_ranked =
+			yaap::PruneUnusedColumnsInPlan(std::move(ranked_plan), /*allow_unsafe_single_prune=*/true);
+		assert(kept_ranked != nullptr && kept_ranked->children.size() == 1);
+		assert(kept_ranked->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
 	}
 
 	/* 3. FoldConstantNullExpressionsInPlan folds always-NULL window outputs so non-empty
@@ -6147,7 +6133,7 @@ TestSqlsmithRun50274457533Remediation()
 			   proj->expressions[0]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		const auto *folded_c =
 			static_cast<const yaap::BoundConstantExpression *>(proj->expressions[0].get());
-		assert(folded_c->IsNull() && !folded_c->IsPlanTimeLiteral());
+		assert(folded_c->IsNull());
 
 		root = yaap::PruneUnusedColumnsInPlan(std::move(root), /*allow_unsafe_single_prune=*/false);
 		assert(root != nullptr && root->children.size() == 1);

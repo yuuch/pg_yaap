@@ -688,14 +688,6 @@ SelectFromBoolSlot(const EvalCtx &ctx,
 	return 0;
 }
 
-static void
-ExecuteRangeImpl(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const ExprProgram &program,
-				 uint16_t first_step,
-				 uint16_t n_steps,
-				 uint8_t precomputed_slice_flags);
-
 }  // namespace
 
 uint16_t
@@ -729,7 +721,6 @@ ExprExecutor::Select(EvalCtx &ctx,
 		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
 			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 
-		const uint8_t slice_flags = program.GetExprSliceFlags(i);
 		const bool is_last = (i + 1 == n_exprs);
 		const bool out_aliases_input =
 			(out_sel == ctx.active_rows_override) ||
@@ -747,16 +738,15 @@ ExprExecutor::Select(EvalCtx &ctx,
 				if (last_step.func_binding_idx >= program.resolved_funcs.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
 				const ResolvedFuncTarget &target = program.resolved_funcs[last_step.func_binding_idx];
-				if (target.select_fn != nullptr && (slice_flags & kExprSliceAny) == 0)
+				if (target.select_fn != nullptr)
 				{
 					if (expr.n_steps > 1)
 					{
-						ExecuteRangeImpl(ctx,
-										 batch,
-										 program,
-										 expr.first_step_idx,
-										 static_cast<uint16_t>(expr.n_steps - 1),
-										 kExprSliceNone);
+						ExecuteRange(ctx,
+									 batch,
+									 program,
+									 expr.first_step_idx,
+									 static_cast<uint16_t>(expr.n_steps - 1));
 					}
 					const uint16_t new_count =
 						target.select_fn(ctx, batch, last_step, program, dst_sel);
@@ -773,7 +763,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 					continue;
 				}
 			}
-			ExecuteRangeImpl(ctx, batch, program, expr.first_step_idx, expr.n_steps, slice_flags);
+			ExecuteRange(ctx, batch, program, expr.first_step_idx, expr.n_steps);
 		}
 
 		const StepOperand *last_out_op = (expr.n_steps > 0)
@@ -836,8 +826,7 @@ ExprExecutor::ExecuteExpr(EvalCtx &ctx,
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 	if (expr.n_steps == 0)
 		return;
-	ExecuteRangeImpl(
-		ctx, batch, program, expr.first_step_idx, expr.n_steps, program.GetExprSliceFlags(expr_idx));
+	ExecuteRange(ctx, batch, program, expr.first_step_idx, expr.n_steps);
 }
 
 void
@@ -858,20 +847,6 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 						   uint16_t first_step,
 						   uint16_t n_steps)
 {
-	ExecuteRangeImpl(
-		ctx, batch, program, first_step, n_steps, program.ComputeRangeSliceFlags(first_step, n_steps));
-}
-
-namespace {
-
-void
-ExecuteRangeImpl(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const ExprProgram &program,
-				 uint16_t first_step,
-				 uint16_t n_steps,
-				 uint8_t precomputed_slice_flags)
-{
 	const uint16_t active_n = batch.ActiveCount(ctx);
 	if (n_steps == 0 || active_n == 0 || batch.arena == nullptr)
 		return;
@@ -881,179 +856,6 @@ ExecuteRangeImpl(EvalCtx &ctx,
 	if (static_cast<size_t>(first_step) + n_steps > steps.size())
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
-
-	/*
-	 * PostgreSQL evaluates expressions tuple-at-a-time: when a single expression
-	 * contains two or more potentially-throwing scalar calls (e.g.
-	 * `convert_from(convert_to(x, enc_a), enc_b)`), row 0's outer error must take
-	 * precedence over row r > 0's inner error.
-	 * - When any step is a HOST_ADAPTER call (or writes over an external input
-	 *   slot), slice 1 active row at a time upfront (host calls already execute
-	 *   per-row and never emit DICTIONARY vectors).
-	 * - For pure-native programs, keep full vectorized and dictionary-domain
-	 *   execution on the fast path, and replay 1 row at a time only if a
-	 *   CoreEvalError is actually thrown on a multi-row batch.
-	 */
-	bool need_native_error_order_replay = false;
-	auto run_sliced_per_row = [&]() {
-		if (batch.physical_count > kMaxChunkRows)
-			throw CoreEvalError(CoreErrorCode::INTERNAL,
-								"EvalBatch physical_count exceeds kMaxChunkRows");
-		EvalBatchArena &slice_arena = *batch.arena;
-		uint16_t rows[kMaxChunkRows];
-		const uint16_t n = CopyActiveRowsToSel(ctx, batch, rows);
-
-		std::vector<uint16_t> live_in_slots;
-		std::vector<uint16_t> written_slots;
-		std::vector<uint16_t> internal_scratch_slots;
-		std::vector<std::pair<uint16_t, ColumnVector>> saved_clobbered_inputs;
-		auto contains_u16 = [](const std::vector<uint16_t> &vec, uint16_t v) noexcept {
-			return std::find(vec.begin(), vec.end(), v) != vec.end();
-		};
-		for (uint16_t idx = first_step; idx < end_step; ++idx)
-		{
-			const SerializedExprStep &st = steps[idx];
-			for (uint8_t a = 0; a < st.n_args; ++a)
-			{
-				const uint16_t aslot = program.GetArg(st, a).slot;
-				if (!contains_u16(written_slots, aslot) && !contains_u16(live_in_slots, aslot))
-					live_in_slots.push_back(aslot);
-			}
-			const uint16_t oslot = st.out.slot;
-			if (!contains_u16(written_slots, oslot))
-				written_slots.push_back(oslot);
-			if (contains_u16(live_in_slots, oslot))
-			{
-				bool already_saved = false;
-				for (const auto &kv : saved_clobbered_inputs)
-				{
-					if (kv.first == oslot)
-					{
-						already_saved = true;
-						break;
-					}
-				}
-				if (!already_saved)
-				{
-					ColumnVector snap;
-					snap.Reference(slice_arena.Col(oslot));
-					saved_clobbered_inputs.emplace_back(oslot, std::move(snap));
-				}
-			}
-			else if (IsExprScratchSlot(oslot) && !contains_u16(internal_scratch_slots, oslot))
-			{
-				internal_scratch_slots.push_back(oslot);
-			}
-		}
-
-		const StepOperand &final_out = steps[end_step - 1].out;
-		const PhysicalType final_bank = final_out.BankType();
-		ColumnVector &orig_final = slice_arena.Col(final_out.slot);
-		ColumnVector acc_col(orig_final.pool(), final_bank, orig_final.capacity());
-		const bool preserve_inactive_final =
-			!IsExprScratchSlot(final_out.slot) &&
-			orig_final.is_active() &&
-			orig_final.ptype() == final_bank &&
-			n < batch.physical_count;
-		if (preserve_inactive_final)
-		{
-			acc_col.DeepCopyFrom(orig_final, batch.physical_count);
-			acc_col.Flatten(batch.physical_count);
-			acc_col.set_dec_may_have_special(orig_final.dec_may_have_special());
-		}
-		else
-		{
-			acc_col.InitializeFlat(final_bank, false);
-			acc_col.set_dec_may_have_special(false);
-		}
-		bool acc_has_null = acc_col.HasNulls(batch.physical_count);
-
-		SelectionCtxGuard slice_guard(ctx);
-		for (uint16_t i = 0; i < n; ++i)
-		{
-			for (const auto &kv : saved_clobbered_inputs)
-				slice_arena.Col(kv.first).Reference(kv.second);
-			for (uint16_t s : internal_scratch_slots)
-			{
-				if (ColumnVector *sc = slice_arena.TryCol(s))
-					sc->PrepareForReuse();
-			}
-			if (!IsExprScratchSlot(final_out.slot) && !contains_u16(live_in_slots, final_out.slot))
-			{
-				slice_arena.ClearConstant(final_out.slot);
-				EnsureFlatSlotInitialized(slice_arena, final_out);
-			}
-
-			const uint16_t r = rows[i];
-			ctx.active_rows_override = &rows[i];
-			ctx.active_count_override = 1;
-			ctx.partial_selection = true;
-			ExecuteRangeImpl(ctx, batch, program, first_step, n_steps, kExprSliceNone);
-
-			const ColumnVector &cur_out = slice_arena.Col(final_out.slot);
-			if (cur_out.dec_may_have_special())
-				acc_col.set_dec_may_have_special(true);
-			if (!cur_out.is_active() || cur_out.IsNull(r))
-			{
-				acc_col.SetNull(r);
-				acc_has_null = true;
-				continue;
-			}
-			if (acc_has_null)
-				acc_col.SetValid(r);
-			switch (final_bank)
-			{
-				case PhysicalType::INT8:
-					acc_col.EnsureWritableFlat<uint8_t>()[r] = cur_out.GetValue<uint8_t>(r);
-					break;
-				case PhysicalType::INT16:
-					acc_col.EnsureWritableFlat<int16_t>()[r] = cur_out.GetValue<int16_t>(r);
-					break;
-				case PhysicalType::INT32:
-					acc_col.EnsureWritableFlat<int32_t>()[r] = cur_out.GetValue<int32_t>(r);
-					break;
-				case PhysicalType::UINT32:
-					acc_col.EnsureWritableFlat<uint32_t>()[r] = cur_out.GetValue<uint32_t>(r);
-					break;
-				case PhysicalType::INT64:
-					acc_col.EnsureWritableFlat<int64_t>()[r] = cur_out.GetValue<int64_t>(r);
-					break;
-				case PhysicalType::INT128:
-					acc_col.EnsureWritableFlat<NumericWideInt>()[r] = cur_out.GetValue<NumericWideInt>(r);
-					break;
-				case PhysicalType::FLOAT32:
-					acc_col.EnsureWritableFlat<float>()[r] = cur_out.GetValue<float>(r);
-					break;
-				case PhysicalType::FLOAT64:
-					acc_col.EnsureWritableFlat<double>()[r] = cur_out.GetValue<double>(r);
-					break;
-				case PhysicalType::STRING:
-				{
-					const YaapStringView sv = cur_out.GetStringRef(r);
-					acc_col.EnsureWritableFlat<YaapStringView>()[r] =
-						sv.is_inline() ? sv : acc_col.StoreString(sv.data(), sv.len);
-					break;
-				}
-				default:
-					throw CoreEvalError(CoreErrorCode::INTERNAL,
-										"unsupported final bank in run_sliced_per_row");
-			}
-		}
-		slice_arena.Col(final_out.slot) = std::move(acc_col);
-	};
-	if (active_n > 1 && ctx.active_count_override != 1)
-	{
-		if ((precomputed_slice_flags & kExprSliceNeedsPerRow) != 0)
-		{
-			run_sliced_per_row();
-			return;
-		}
-		need_native_error_order_replay =
-			(precomputed_slice_flags & kExprSliceNeedsNativeErrReplay) != 0;
-	}
-
-	try
-	{
 
 	ctx.decimal_special_seen = decimal_special::Seen();
 	SelectionCtxGuard sel_guard(ctx);
@@ -1764,15 +1566,6 @@ ExecuteRangeImpl(EvalCtx &ctx,
 			}
 		}
 	}
-	}
-	catch (const CoreEvalError &)
-	{
-		if (need_native_error_order_replay)
-			run_sliced_per_row();
-		throw;
-	}
 }
-
-}  // namespace
 
 }  // namespace yaap::core
