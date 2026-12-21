@@ -7,14 +7,11 @@
 namespace yaap {
 
 /*
- * Shared physical-plan emptiness and one-time-gate predicates consumed across
- * optimizer physical planning, executor pipeline lowering, and PostgreSQL
- * plan-invalidation/ACL dependency collection.
+ * Shared physical-plan one-time-gate predicates consumed across optimizer
+ * physical planning and executor pipeline lowering.
  */
 bool IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept;
 bool IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept;
-bool PhysicalExprListHasPlanTimeFalseOrNull(const std::vector<Expression *> &exprs) noexcept;
-bool IsPhysicalPlanTimePullUpEmpty(const PhysicalOperator &op) noexcept;
 
 /*
  * Validates physical plan structural invariants:

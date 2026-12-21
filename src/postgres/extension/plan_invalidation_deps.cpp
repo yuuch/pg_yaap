@@ -5,20 +5,11 @@
 
 #include "expression/expression.hpp"
 #include "physical/physical_plan.hpp"
-#include "physical/physical_plan_validator.hpp"
 #include "postgres/functions/function_binder.hpp"
 
 namespace pg_yaap {
 
 namespace {
-
-using yaap::PhysicalExprListHasPlanTimeFalseOrNull;
-
-inline bool
-PhysicalSubtreeIsPlanTimePullUpEmpty(const yaap::PhysicalOperator *op) noexcept
-{
-	return op != nullptr && yaap::IsPhysicalPlanTimePullUpEmpty(*op);
-}
 
 void
 CollectLogicalTypeDeps(const yaap::core::LogicalType &lt, OptimizerPlanBundle &bundle)
@@ -36,9 +27,7 @@ CollectLogicalTypeDeps(const yaap::core::LogicalType &lt, OptimizerPlanBundle &b
 }
 
 void
-CollectExprPlanDeps(yaap::Expression *expr,
-					OptimizerPlanBundle &bundle,
-					bool skip_acl_checks = false)
+CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 {
 	if (expr == nullptr)
 		return;
@@ -47,92 +36,72 @@ CollectExprPlanDeps(yaap::Expression *expr,
 	{
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
-			auto &fn = static_cast<yaap::BoundFunctionExpression &>(*expr);
+			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
 			if (fn.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
 			if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER)
 			{
-				auto *data = fn.bound_fn.host_payload.data();
+				const auto *data = fn.bound_fn.host_payload.data();
 				const size_t len = fn.bound_fn.host_payload.size();
 				if (yaap::postgres::IsPgScalarFuncPayload(data, len))
 				{
 					yaap::postgres::PgFuncBindingPayload payload{};
 					std::memcpy(&payload, data, sizeof(payload));
 					AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
-					if (skip_acl_checks)
-					{
-						if (payload.skip_acl_check == 0)
-						{
-							payload.skip_acl_check = 1;
-							std::memcpy(data, &payload, sizeof(payload));
-						}
-					}
-					else if (payload.skip_acl_check == 0)
-					{
+					if (payload.skip_acl_check == 0)
 						AppendUniquePlanOid(bundle.acl_check_func_oids, payload.func_oid);
-					}
 				}
 				else if (yaap::postgres::IsPgScalarArrayOpPayload(data, len))
 				{
 					yaap::postgres::PgScalarArrayOpPayload payload{};
 					std::memcpy(&payload, data, sizeof(payload));
 					AppendUniquePlanOid(bundle.inval_func_oids, payload.op_func_oid);
-					if (skip_acl_checks)
-					{
-						if (payload.skip_acl_check == 0)
-						{
-							payload.skip_acl_check = 1;
-							std::memcpy(data, &payload, sizeof(payload));
-						}
-					}
-					else if (payload.skip_acl_check == 0)
-					{
+					if (payload.skip_acl_check == 0)
 						AppendUniquePlanOid(bundle.acl_check_func_oids, payload.op_func_oid);
-					}
 				}
 			}
-			for (auto &ch : fn.children)
-				CollectExprPlanDeps(ch.get(), bundle, skip_acl_checks);
+			for (const auto &ch : fn.children)
+				CollectExprPlanDeps(ch.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
-			auto &agg = static_cast<yaap::BoundAggregateExpression &>(*expr);
-			for (auto &ch : agg.children)
-				CollectExprPlanDeps(ch.get(), bundle, skip_acl_checks);
+			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
+			for (const auto &ch : agg.children)
+				CollectExprPlanDeps(ch.get(), bundle);
 			if (agg.filter_expr)
-				CollectExprPlanDeps(agg.filter_expr.get(), bundle, skip_acl_checks);
-			for (auto &ok : agg.order_by)
+				CollectExprPlanDeps(agg.filter_expr.get(), bundle);
+			for (const auto &ok : agg.order_by)
 			{
 				if (ok.collation_tag != 0)
 					AppendUniquePlanOid(bundle.inval_collation_oids, ok.collation_tag);
-				CollectExprPlanDeps(ok.expr.get(), bundle, skip_acl_checks);
+				CollectExprPlanDeps(ok.expr.get(), bundle);
 			}
-			for (auto &da : agg.direct_args)
-				CollectExprPlanDeps(da.get(), bundle, skip_acl_checks);
+			for (const auto &da : agg.direct_args)
+				CollectExprPlanDeps(da.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{
-			auto &conj = static_cast<yaap::BoundConjunctionExpression &>(*expr);
-			for (auto &ch : conj.children)
-				CollectExprPlanDeps(ch.get(), bundle, skip_acl_checks);
+			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(*expr);
+			for (const auto &ch : conj.children)
+				CollectExprPlanDeps(ch.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CASE:
 		{
-			auto &c = static_cast<yaap::BoundCaseExpression &>(*expr);
-			for (auto &chk : c.case_checks)
+			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : c.case_checks)
 			{
-				CollectExprPlanDeps(chk.when_expr.get(), bundle, skip_acl_checks);
-				CollectExprPlanDeps(chk.then_expr.get(), bundle, skip_acl_checks);
+				CollectExprPlanDeps(chk.when_expr.get(), bundle);
+				CollectExprPlanDeps(chk.then_expr.get(), bundle);
 			}
-			CollectExprPlanDeps(c.else_expr.get(), bundle, skip_acl_checks);
+			CollectExprPlanDeps(c.else_expr.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CAST:
 		{
-			auto &cast = static_cast<yaap::BoundCastExpression &>(*expr);
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
 			if (cast.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
 			if (cast.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
@@ -142,20 +111,10 @@ CollectExprPlanDeps(yaap::Expression *expr,
 				yaap::postgres::PgFuncBindingPayload payload{};
 				std::memcpy(&payload, cast.bound_fn.host_payload.data(), sizeof(payload));
 				AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
-				if (skip_acl_checks)
-				{
-					if (payload.skip_acl_check == 0)
-					{
-						payload.skip_acl_check = 1;
-						std::memcpy(cast.bound_fn.host_payload.data(), &payload, sizeof(payload));
-					}
-				}
-				else if (payload.skip_acl_check == 0)
-				{
+				if (payload.skip_acl_check == 0)
 					AppendUniquePlanOid(bundle.acl_check_func_oids, payload.func_oid);
-				}
 			}
-			CollectExprPlanDeps(cast.child.get(), bundle, skip_acl_checks);
+			CollectExprPlanDeps(cast.child.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_PARAM:
@@ -177,39 +136,33 @@ CollectExprPlanDeps(yaap::Expression *expr,
 }
 
 void
-CollectOptimizerPlanDepsImpl(yaap::PhysicalOperator *op,
-							 OptimizerPlanBundle &bundle,
-							 bool skip_acl_checks)
+CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBundle &bundle)
 {
 	if (op == nullptr)
 		return;
-	bool child_skip_acl = skip_acl_checks;
 	switch (op->type)
 	{
 		case yaap::PhysicalOperatorType::TABLE_SCAN:
 		{
-			auto &scan = static_cast<yaap::PhysicalTableScan &>(*op);
-			const bool scan_dummy =
-				skip_acl_checks || PhysicalExprListHasPlanTimeFalseOrNull(scan.filters);
+			const auto &scan = static_cast<const yaap::PhysicalTableScan &>(*op);
 			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(scan.relid));
 			for (const auto &leaf : scan.partitions)
 				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
 			for (const auto &ct : scan.column_types)
 				CollectLogicalTypeDeps(ct.logical_type, bundle);
-			for (yaap::Expression *e : scan.filters)
-				CollectExprPlanDeps(e, bundle, scan_dummy);
+			for (const yaap::Expression *e : scan.filters)
+				CollectExprPlanDeps(e, bundle);
 			if (scan.access_path.IsIndexOrBitmap())
 			{
 				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
 					AppendUniquePlanOid(bundle.inval_func_oids, kb.op_func_id);
-					if (!scan_dummy)
-						AppendUniquePlanOid(bundle.acl_check_func_oids, kb.op_func_id);
+					AppendUniquePlanOid(bundle.acl_check_func_oids, kb.op_func_id);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.rhs_type_tag);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.array_type_tag);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.subtype_tag);
 					AppendUniquePlanOid(bundle.inval_collation_oids, kb.collation_tag);
 					for (const yaap::Expression *arg : kb.args)
-						CollectExprPlanDeps(const_cast<yaap::Expression *>(arg), bundle, scan_dummy);
+						CollectExprPlanDeps(arg, bundle);
 				};
 				AppendUniquePlanOid(bundle.relation_oids, scan.access_path.index_id);
 				for (uint32_t pid : scan.access_path.partition_index_ids)
@@ -231,123 +184,114 @@ CollectOptimizerPlanDepsImpl(yaap::PhysicalOperator *op,
 			break;
 		case yaap::PhysicalOperatorType::VALUES_SCAN:
 		{
-			auto &values = static_cast<yaap::PhysicalValuesScan &>(*op);
-			for (auto &row : values.rows)
+			const auto &values = static_cast<const yaap::PhysicalValuesScan &>(*op);
+			for (const auto &row : values.rows)
 			{
-				for (yaap::Expression *e : row)
-					CollectExprPlanDeps(e, bundle, skip_acl_checks);
+				for (const yaap::Expression *e : row)
+					CollectExprPlanDeps(e, bundle);
 			}
 			break;
 		}
 		case yaap::PhysicalOperatorType::PROJECTION:
 		{
-			auto &proj = static_cast<yaap::PhysicalProjection &>(*op);
-			for (yaap::Expression *e : proj.select_list)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
+			const auto &proj = static_cast<const yaap::PhysicalProjection &>(*op);
+			for (const yaap::Expression *e : proj.select_list)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::FILTER:
 		{
-			auto &filter = static_cast<yaap::PhysicalFilter &>(*op);
-			const bool filter_dummy =
-				skip_acl_checks || PhysicalExprListHasPlanTimeFalseOrNull(filter.expressions);
-			for (yaap::Expression *e : filter.expressions)
-				CollectExprPlanDeps(e, bundle, filter_dummy);
-			child_skip_acl = filter_dummy;
+			const auto &filter = static_cast<const yaap::PhysicalFilter &>(*op);
+			for (const yaap::Expression *e : filter.expressions)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::DISTINCT:
 		{
-			auto &distinct = static_cast<yaap::PhysicalDistinct &>(*op);
-			for (yaap::Expression *e : distinct.expressions)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
+			const auto &distinct = static_cast<const yaap::PhysicalDistinct &>(*op);
+			for (const yaap::Expression *e : distinct.expressions)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::LIMIT:
 		{
-			auto &limit = static_cast<yaap::PhysicalLimit &>(*op);
-			CollectExprPlanDeps(limit.limit_count, bundle, skip_acl_checks);
-			CollectExprPlanDeps(limit.limit_offset, bundle, skip_acl_checks);
+			const auto &limit = static_cast<const yaap::PhysicalLimit &>(*op);
+			CollectExprPlanDeps(limit.limit_count, bundle);
+			CollectExprPlanDeps(limit.limit_offset, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::EXPAND_ROWS:
 		{
-			auto &expand = static_cast<yaap::PhysicalExpandRows &>(*op);
-			CollectExprPlanDeps(expand.repeat_count, bundle, skip_acl_checks);
+			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(*op);
+			CollectExprPlanDeps(expand.repeat_count, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
-			auto &win = static_cast<yaap::PhysicalWindow &>(*op);
-			for (auto &pp : win.pre_projections)
+			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);
+			for (const auto &pp : win.pre_projections)
 			{
 				CollectLogicalTypeDeps(pp.logical_type, bundle);
-				CollectExprPlanDeps(pp.expr, bundle, skip_acl_checks);
+				CollectExprPlanDeps(pp.expr, bundle);
 			}
-			for (auto &we : win.window_exprs)
+			for (const auto &we : win.window_exprs)
 			{
-				for (yaap::Expression *e : we.args)
-					CollectExprPlanDeps(e, bundle, skip_acl_checks);
+				for (const yaap::Expression *e : we.args)
+					CollectExprPlanDeps(e, bundle);
 				if (we.filter_expr != nullptr)
-					CollectExprPlanDeps(we.filter_expr, bundle, skip_acl_checks);
+					CollectExprPlanDeps(we.filter_expr, bundle);
 			}
-			for (yaap::Expression *e : win.partitions)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
-			for (yaap::Expression *e : win.orders)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
+			for (const yaap::Expression *e : win.partitions)
+				CollectExprPlanDeps(e, bundle);
+			for (const yaap::Expression *e : win.orders)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-		{
-			if (PhysicalSubtreeIsPlanTimePullUpEmpty(op))
-				child_skip_acl = true;
 			break;
-		}
 		case yaap::PhysicalOperatorType::HASH_JOIN:
 		{
-			auto &join = static_cast<yaap::PhysicalHashJoin &>(*op);
-			const bool join_dummy = skip_acl_checks || PhysicalSubtreeIsPlanTimePullUpEmpty(op);
-			for (auto &kp : join.left_key_projections)
+			const auto &join = static_cast<const yaap::PhysicalHashJoin &>(*op);
+			for (const auto &kp : join.left_key_projections)
 			{
 				CollectLogicalTypeDeps(kp.logical_type, bundle);
-				CollectExprPlanDeps(kp.expr, bundle, join_dummy);
+				CollectExprPlanDeps(kp.expr, bundle);
 			}
-			for (auto &kp : join.right_key_projections)
+			for (const auto &kp : join.right_key_projections)
 			{
 				CollectLogicalTypeDeps(kp.logical_type, bundle);
-				CollectExprPlanDeps(kp.expr, bundle, join_dummy);
+				CollectExprPlanDeps(kp.expr, bundle);
 			}
-			for (yaap::Expression *e : join.conditions)
-				CollectExprPlanDeps(e, bundle, join_dummy);
-			child_skip_acl = join_dummy;
+			for (const yaap::Expression *e : join.conditions)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
-			auto &agg = static_cast<yaap::PhysicalHashAggregate &>(*op);
-			for (auto &pp : agg.pre_projections)
+			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
+			for (const auto &pp : agg.pre_projections)
 			{
 				CollectLogicalTypeDeps(pp.logical_type, bundle);
-				CollectExprPlanDeps(pp.expr, bundle, skip_acl_checks);
+				CollectExprPlanDeps(pp.expr, bundle);
 			}
-			for (yaap::Expression *e : agg.groups)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
-			for (yaap::Expression *e : agg.expressions)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
+			for (const yaap::Expression *e : agg.groups)
+				CollectExprPlanDeps(e, bundle);
+			for (const yaap::Expression *e : agg.expressions)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::ORDER_BY:
 		{
-			auto &ord = static_cast<yaap::PhysicalOrderBy &>(*op);
-			for (yaap::Expression *e : ord.orders)
-				CollectExprPlanDeps(e, bundle, skip_acl_checks);
+			const auto &ord = static_cast<const yaap::PhysicalOrderBy &>(*op);
+			for (const yaap::Expression *e : ord.orders)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		default:
 			break;
 	}
-	for (auto &child : op->children)
-		CollectOptimizerPlanDepsImpl(child.get(), bundle, child_skip_acl);
+	for (const auto &child : op->children)
+		CollectOptimizerPlanDepsImpl(child.get(), bundle);
 }
 
 }  // namespace
@@ -364,7 +308,7 @@ AppendUniquePlanOid(std::vector<uint32_t> &dst, uint32_t oid)
 void
 CollectOptimizerPlanDeps(yaap::PhysicalOperator *op, OptimizerPlanBundle &bundle)
 {
-	CollectOptimizerPlanDepsImpl(op, bundle, /*skip_acl_checks=*/false);
+	CollectOptimizerPlanDepsImpl(op, bundle);
 }
 
 }  // namespace pg_yaap

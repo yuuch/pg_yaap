@@ -306,49 +306,6 @@ public:
 		}
 	}
 
-	struct DummyGateChannelEntry {
-		pipeline::SharedChannelId channel_id = pipeline::kInvalidRuntimeId;
-		uint32_t build_pipeline_id = kInvalidDraftPipeline;
-	};
-
-	void RegisterDummyGateChannel(pipeline::SharedChannelId cid, uint32_t build_pid)
-	{
-		if (cid == pipeline::kInvalidRuntimeId || build_pid >= pipelines_.size())
-			return;
-		dummy_gate_channels_.push_back(DummyGateChannelEntry{cid, build_pid});
-	}
-
-	const std::vector<DummyGateChannelEntry> &DummyGateChannels() const noexcept
-	{
-		return dummy_gate_channels_;
-	}
-
-	/* Preserves inner-to-outer One-Time Filter evaluation order by wiring any
-	 * dummy gate channels registered in [probe_first_pid, probe_end_pid) that
-	 * already gate `probe_pid` as prerequisites of [build_first_pid, build_end_pid). */
-	void WireInnerToOuterGateDependencies(uint32_t probe_pid,
-										  uint32_t probe_first_pid,
-										  uint32_t probe_end_pid,
-										  uint32_t build_first_pid,
-										  uint32_t build_end_pid)
-	{
-		const auto &probe_gates = Pipeline(probe_pid).gate_channels;
-		for (const auto &dg : dummy_gate_channels_)
-		{
-			if (dg.build_pipeline_id < probe_first_pid || dg.build_pipeline_id >= probe_end_pid)
-				continue;
-			if (std::find(probe_gates.begin(), probe_gates.end(), dg.channel_id) == probe_gates.end())
-				continue;
-			for (uint32_t bpid = build_first_pid; bpid < build_end_pid; ++bpid)
-			{
-				if (bpid == dg.build_pipeline_id || DependsOnMeta(dg.build_pipeline_id, bpid))
-					continue;
-				AddDependency(bpid, dg.build_pipeline_id);
-				AddGateChannel(bpid, dg.channel_id);
-			}
-		}
-	}
-
 	uint32_t EmitLeafSource(
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
@@ -849,7 +806,6 @@ private:
 	std::vector<DraftMetaPipeline>           meta_pipelines_;
 	std::vector<pipeline::SharedChannelSpec> channels_;
 	std::vector<pipeline::RuntimeFilterSpec> runtime_filters_;
-	std::vector<DummyGateChannelEntry>       dummy_gate_channels_;
 	pipeline::OperatorId                     next_operator_id_ = 0;
 };
 

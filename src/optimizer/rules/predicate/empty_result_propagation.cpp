@@ -7,25 +7,10 @@
 
 namespace yaap {
 
-namespace {
-
-std::unique_ptr<BoundConstantExpression>
-MakeFalseConstant(bool from_runtime_contradiction)
-{
-	return std::make_unique<BoundConstantExpression>(
-		core::Value::Boolean(false),
-		from_runtime_contradiction
-			? ConstProvenance::RUNTIME_CONTRADICTION
-			: ConstProvenance::LITERAL);
-}
-
-}  // namespace
-
 void
 ForceSubtreeScansEmpty(LogicalOperator *op,
 					   bool preserve_limit_barrier,
-					   bool clear_onetime_gates,
-					   bool from_runtime_contradiction)
+					   bool clear_onetime_gates)
 {
 	if (!op)
 		return;
@@ -46,20 +31,17 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 	if (op->type == LogicalOperatorType::LOGICAL_GET)
 	{
 		auto *get = static_cast<LogicalGet *>(op);
-		const bool keep_plan_false = ExprListHasConstFalseOrNull(get->filters);
 		get->filters.clear();
-		get->filters.push_back(
-			MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
+		get->filters.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 		return;
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
-		(clear_onetime_gates || !preserve_limit_barrier || IsSubtreePullUpEmpty(op, false)))
+		(clear_onetime_gates || !preserve_limit_barrier || IsSubtreeStaticallyEmpty(op)))
 	{
 		auto *filter = static_cast<LogicalFilter *>(op);
-		const bool keep_plan_false = ExprListHasConstFalseOrNull(filter->expressions);
 		filter->expressions.clear();
 		filter->expressions.push_back(
-			MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
+			std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
 	{
@@ -75,8 +57,7 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 			{
 				ForceSubtreeScansEmpty(op->children[0].get(),
 									   preserve_limit_barrier,
-									   clear_onetime_gates,
-									   from_runtime_contradiction);
+									   clear_onetime_gates);
 			}
 			return;
 		}
@@ -85,29 +66,26 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 	{
 		ForceSubtreeScansEmpty(ch.get(),
 							   preserve_limit_barrier,
-							   clear_onetime_gates,
-							   from_runtime_contradiction);
+							   clear_onetime_gates);
 	}
 }
 
 void
-ForceSubtreeScansEmptyIfSafe(LogicalOperator *op, bool from_runtime_contradiction)
+ForceSubtreeScansEmptyIfSafe(LogicalOperator *op)
 {
 	if (!op)
 		return;
-	if (IsSubtreePullUpEmpty(op, false))
+	if (IsSubtreeStaticallyEmpty(op))
 	{
 		ForceSubtreeScansEmpty(op,
 							   /*preserve_limit_barrier=*/false,
-							   /*clear_onetime_gates=*/false,
-							   from_runtime_contradiction);
+							   /*clear_onetime_gates=*/false);
 	}
 	else if (IsSubplanGuaranteedNonThrowing(op, /*allow_single_join_if_at_most_one=*/true))
 	{
 		ForceSubtreeScansEmpty(op,
 							   /*preserve_limit_barrier=*/true,
-							   /*clear_onetime_gates=*/false,
-							   from_runtime_contradiction);
+							   /*clear_onetime_gates=*/false);
 	}
 }
 
@@ -125,10 +103,10 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 			   IsSubplanGuaranteedNonThrowing(side, /*allow_single_join_if_at_most_one=*/true) &&
 			   IsDummyRootedGateSubtree(side);
 	};
-	auto is_pullup_empty_vs_dummy_gate = [](const LogicalOperator *empty_side,
-											const LogicalOperator *gate_side) {
+	auto is_empty_side_vs_dummy_gate = [](const LogicalOperator *empty_side,
+										  const LogicalOperator *gate_side) {
 		return empty_side && gate_side &&
-			   IsSubtreePullUpEmpty(empty_side, /*plan_time_only=*/true) &&
+			   IsSubtreeStaticallyEmpty(empty_side, /*check_contradictory_conjuncts=*/false) &&
 			   IsSubplanGuaranteedNonThrowing(empty_side,
 											  /*allow_single_join_if_at_most_one=*/true) &&
 			   IsDummyRootedGateSubtree(gate_side);
@@ -139,27 +117,24 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 	{
 		const bool c0_auth_empty = is_authoritative_empty_gate(op->children[0].get());
 		const bool c1_auth_empty = is_authoritative_empty_gate(op->children[1].get());
-		const bool pullup_kills_gate =
-			is_pullup_empty_vs_dummy_gate(op->children[0].get(), op->children[1].get()) ||
-			is_pullup_empty_vs_dummy_gate(op->children[1].get(), op->children[0].get());
-		if (c0_auth_empty || c1_auth_empty || pullup_kills_gate)
+		const bool empty_kills_gate =
+			is_empty_side_vs_dummy_gate(op->children[0].get(), op->children[1].get()) ||
+			is_empty_side_vs_dummy_gate(op->children[1].get(), op->children[0].get());
+		if (c0_auth_empty || c1_auth_empty || empty_kills_gate)
 		{
 			ForceSubtreeScansEmpty(op->children[0].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/pullup_kills_gate);
+								   /*clear_onetime_gates=*/empty_kills_gate);
 			ForceSubtreeScansEmpty(op->children[1].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/pullup_kills_gate);
+								   /*clear_onetime_gates=*/empty_kills_gate);
 			op->estimated_cardinality = 0;
 		}
 		else if (IsSubtreeStaticallyEmpty(op->children[0].get()) ||
 				 IsSubtreeStaticallyEmpty(op->children[1].get()))
 		{
-			const bool plan_empty =
-				IsSubtreePullUpEmpty(op->children[0].get(), /*plan_time_only=*/true) ||
-				IsSubtreePullUpEmpty(op->children[1].get(), /*plan_time_only=*/true);
-			ForceSubtreeScansEmptyIfSafe(op->children[0].get(), !plan_empty);
-			ForceSubtreeScansEmptyIfSafe(op->children[1].get(), !plan_empty);
+			ForceSubtreeScansEmptyIfSafe(op->children[0].get());
+			ForceSubtreeScansEmptyIfSafe(op->children[1].get());
 			op->estimated_cardinality = 0;
 		}
 	}
@@ -169,17 +144,17 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 			 op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto *j = static_cast<LogicalComparisonJoin *>(op);
-		const bool is_correlated_pullup_empty_outer =
+		const bool is_correlated_empty_outer =
 			(op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 			 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-			IsSubtreePullUpEmpty(j->children[0].get(), false) &&
+			IsSubtreeStaticallyEmpty(j->children[0].get()) &&
 			IsSubplanGuaranteedNonThrowing(j->children[0].get(),
 										   /*allow_single_join_if_at_most_one=*/true);
 		if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI)
 		{
 			const bool c0_auth_empty =
 				is_authoritative_empty_gate(j->children[0].get()) ||
-				is_correlated_pullup_empty_outer;
+				is_correlated_empty_outer;
 			const bool c1_auth_empty =
 				!j->dependent && is_authoritative_empty_gate(j->children[1].get());
 			if (c0_auth_empty || c1_auth_empty)
@@ -199,10 +174,10 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				 j->join_type == JOIN_SINGLE || j->join_type == JOIN_MARK)
 		{
 			if (is_authoritative_empty_gate(j->children[0].get()) ||
-				is_correlated_pullup_empty_outer)
+				is_correlated_empty_outer)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get());
-				if (!j->dependent || is_correlated_pullup_empty_outer)
+				if (!j->dependent || is_correlated_empty_outer)
 					ForceSubtreeScansEmpty(j->children[1].get());
 				else
 					ForceSubtreeScansEmptyIfSafe(j->children[1].get());

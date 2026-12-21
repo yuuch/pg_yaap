@@ -239,19 +239,6 @@ ChildAncestorMayThrow(const LogicalOperator *op,
 }
 
 bool
-ShouldHoldRuntimeFoldedThrowingFilter(const Expression *expr,
-									  bool sibling_may_gate,
-									  bool strict_non_throwing) noexcept
-{
-	if (!sibling_may_gate || !expr)
-		return false;
-	const bool may_throw = strict_non_throwing
-		? !IsGuaranteedNonThrowingOptimizerExpr(expr)
-		: ExprMayThrow(expr);
-	return may_throw && ExprHasNonNotNullRuntimeDerivedConst(expr);
-}
-
-bool
 IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 {
 	if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -405,72 +392,7 @@ IsSubtreeStaticallyEmpty(const LogicalOperator *op, bool check_contradictory_con
 }
 
 bool
-IsSubtreePullUpEmpty(const LogicalOperator *op, bool plan_time_only)
-{
-	if (!op)
-		return false;
-
-	auto exprs_false = [&](const std::vector<std::unique_ptr<Expression>> &exprs) {
-		return plan_time_only ? ExprListHasConstFalseOrNull(exprs)
-							  : HasContradictoryConjuncts(exprs);
-	};
-
-	switch (op->type)
-	{
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_WINDOW:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			return false;
-		case LogicalOperatorType::LOGICAL_FILTER: {
-			const auto *f = static_cast<const LogicalFilter *>(op);
-			if (exprs_false(f->expressions))
-				return true;
-			return !f->children.empty() &&
-				   IsSubtreePullUpEmpty(f->children[0].get(), plan_time_only);
-		}
-		case LogicalOperatorType::LOGICAL_GET:
-			return exprs_false(static_cast<const LogicalGet *>(op)->filters);
-		case LogicalOperatorType::LOGICAL_VALUES:
-			return static_cast<const LogicalValues *>(op)->rows.empty();
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-		case LogicalOperatorType::LOGICAL_ORDER:
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			return !op->children.empty() &&
-				   IsSubtreePullUpEmpty(op->children[0].get(), plan_time_only);
-		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-			return op->children.size() == 2 &&
-				   (IsSubtreePullUpEmpty(op->children[0].get(), plan_time_only) ||
-					IsSubtreePullUpEmpty(op->children[1].get(), plan_time_only));
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
-			if (j->children.size() != 2)
-				return false;
-			if (j->join_type == JOIN_INNER && exprs_false(j->conditions))
-				return true;
-			const bool l_empty = IsSubtreePullUpEmpty(j->children[0].get(), plan_time_only);
-			const bool r_empty = IsSubtreePullUpEmpty(j->children[1].get(), plan_time_only);
-			if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI)
-				return l_empty || r_empty;
-			if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
-				j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE)
-			{
-				return l_empty;
-			}
-			if (j->join_type == JOIN_RIGHT)
-				return r_empty;
-			if (j->join_type == JOIN_FULL)
-				return l_empty && r_empty;
-			return false;
-		}
-		default:
-			return false;
-	}
-}
-
-bool
-SubtreeBlocksSubqueryPullup(const LogicalOperator *sub) noexcept
+SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *sub) noexcept
 {
 	while (sub != nullptr)
 	{

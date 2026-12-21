@@ -504,4 +504,30 @@ check_zero_matches \
   --glob '!src/executor/runtime/task_scheduler.cpp' \
   src/executor/
 
+check_zero_matches \
+  "Retired PG-18 planner-emulation / eval-order hacks must not be reintroduced in src/ (see AGENTS.md Invariant #8)" \
+  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "src/core/, src/optimizer/, and src/executor/ must not reference PG planner-emulation concepts (IS_DUMMY_REL, pull_up_subqueries, restriction_is_always_false, eval_const_expressions, make_one_rel, set_subquery_pathlist)" \
+  '\b(IS_DUMMY_REL|pull_up_subqueries|restriction_is_always_false|eval_const_expressions|make_one_rel|set_subquery_pathlist)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/ src/optimizer/ src/executor/
+
+check_plan_time_validator_budget() {
+  local target="src/postgres/binding/plan_time_validator.cpp"
+  local max_lines=350
+  local line_count
+  line_count="$(wc -l < "${target}" | tr -d ' ')"
+  if [[ "${line_count}" -gt "${max_lines}" ]]; then
+    echo "FAIL: ${target} has ${line_count} lines (budget <= ${max_lines}); do not turn plan_time_validator.cpp back into a PG planner emulator (see AGENTS.md Invariant #8)" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_plan_time_validator_budget
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

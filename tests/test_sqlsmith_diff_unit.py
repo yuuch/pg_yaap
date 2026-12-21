@@ -28,7 +28,10 @@ from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     NUMMULTIRANGEOID,
     NUMRANGEOID,
     STATUS_PASS,
+    STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
     STATUS_SKIP_NON_DETERMINISTIC,
+    STATUS_SKIP_STRICT_ACL,
+    STATUS_SKIP_UNORDERED_LIMIT,
     SessionResult,
     SqlsmithHarness,
     _canonical_sort_key,
@@ -478,6 +481,118 @@ class TestFalsePositiveGuards(unittest.TestCase):
         )
         self.assertEqual(out_ts_oom.category, BUG_ERROR_MISMATCH)
         self.assertEqual(out_ts_oom.bug_status, BUG_ERROR_MISMATCH)
+
+    def test_strict_acl_and_unordered_limit_runtime_error_boundary(self) -> None:
+        exp_yaap = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+
+        # 1. YAAP strictly enforcing ACL (42501) where PG skipped via dummy-rel heuristic
+        #    is classified as STATUS_SKIP_STRICT_ACL, NOT a bug.
+        sql_acl = (
+            "SELECT sub.c0 FROM rq.one_t a, "
+            "LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) sub "
+            "WHERE a.id IS NULL"
+        )
+        h_strict = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for table pg_subscription"),
+            explain_res=exp_yaap,
+        )
+        out_strict = h_strict.evaluate_statement(sql_acl, analyze_sql_determinism(sql_acl), recover_on_crash=False)
+        self.assertEqual(out_strict.category, STATUS_SKIP_STRICT_ACL)
+        self.assertIsNone(out_strict.bug_status)
+
+        # 2. Reverse direction (PG raises 42501 while YAAP succeeds) is a security bug -> BUG_ERROR_MISMATCH!
+        h_bypass = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for table pg_subscription"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            explain_res=exp_yaap,
+        )
+        out_bypass = h_bypass.evaluate_statement(sql_acl, analyze_sql_determinism(sql_acl), recover_on_crash=False)
+        self.assertEqual(out_bypass.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_bypass.bug_status, BUG_ERROR_MISMATCH)
+
+        # 3. Unordered LIMIT with row-driven lookup error (42P01 / 42704) skips as STATUS_SKIP_UNORDERED_LIMIT.
+        sql_ulim = "SELECT pg_catalog.pg_get_serial_sequence(txt, 'id') FROM rq.one_t LIMIT 5"
+        h_ulim = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[(None,)]),
+            yaap_res=SessionResult(ok=False, sqlstate="42P01", error_msg='relation "no_such_rel" does not exist'),
+            explain_res=exp_yaap,
+        )
+        out_ulim = h_ulim.evaluate_statement(sql_ulim, analyze_sql_determinism(sql_ulim), recover_on_crash=False)
+        self.assertEqual(out_ulim.category, STATUS_SKIP_UNORDERED_LIMIT)
+        self.assertIsNone(out_ulim.bug_status)
+
+        # 4. Ordered LIMIT with 42P01 mismatch still reports BUG_ERROR_MISMATCH.
+        sql_olim = "SELECT pg_catalog.pg_get_serial_sequence(txt, 'id') FROM rq.one_t ORDER BY id LIMIT 5"
+        h_olim = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[(None,)]),
+            yaap_res=SessionResult(ok=False, sqlstate="42P01", error_msg='relation "no_such_rel" does not exist'),
+            explain_res=exp_yaap,
+        )
+        out_olim = h_olim.evaluate_statement(sql_olim, analyze_sql_determinism(sql_olim), recover_on_crash=False)
+        self.assertEqual(out_olim.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_olim.bug_status, BUG_ERROR_MISMATCH)
+
+        # 5. Unordered LIMIT with row-driven UTF8->ASCII encoding error (0A000) or dual-sided
+        #    divergent row errors (42P01 vs 0A000) skips cleanly.
+        sql_ulim_enc = "SELECT pg_catalog.to_ascii(txt), pg_catalog.pg_get_serial_sequence(txt, 'id') FROM rq.one_t LIMIT 5"
+        h_ulim_dual = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42P01", error_msg='relation "bad" does not exist'),
+            yaap_res=SessionResult(ok=False, sqlstate="0A000", error_msg="encoding conversion from UTF8 to ASCII not supported"),
+            explain_res=exp_yaap,
+        )
+        out_ulim_dual = h_ulim_dual.evaluate_statement(
+            sql_ulim_enc, analyze_sql_determinism(sql_ulim_enc), recover_on_crash=False
+        )
+        self.assertEqual(out_ulim_dual.category, STATUS_SKIP_UNORDERED_LIMIT)
+        self.assertIsNone(out_ulim_dual.bug_status)
+
+        # 6. Empty-input / unused-window short-circuiting across subquery/window blocks:
+        #    PG raises 21000/22023 while YAAP returns 0 rows -> STATUS_SKIP_EMPTY_SHORT_CIRCUIT.
+        sql_win_empty = (
+            "SELECT NULL FROM (SELECT min(NULL) OVER () AS w WHERE NULL) s "
+            "WHERE (SELECT id FROM rq.chunk_2048) IS NULL"
+        )
+        h_win_empty = self._make_mock_harness(
+            pg_res=SessionResult(
+                ok=False,
+                sqlstate="21000",
+                error_msg="more than one row returned by a subquery used as an expression",
+            ),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            explain_res=exp_yaap,
+        )
+        out_win_empty = h_win_empty.evaluate_statement(
+            sql_win_empty, analyze_sql_determinism(sql_win_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_win_empty.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_win_empty.bug_status)
+
+        # 7. Single-block query (no subquery/window) where PG raises 22012 and YAAP returns 0 rows
+        #    MUST still report BUG_ERROR_MISMATCH so real expression bugs are never hidden.
+        sql_single_block = "SELECT 1 FROM rq.one_t WHERE 1 / 0 = 1"
+        h_single_block = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            explain_res=exp_yaap,
+        )
+        out_single_block = h_single_block.evaluate_statement(
+            sql_single_block, analyze_sql_determinism(sql_single_block), recover_on_crash=False
+        )
+        self.assertEqual(out_single_block.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_single_block.bug_status, BUG_ERROR_MISMATCH)
+
+        # 8. YAAP strict ACL (42501) vs PG runtime 0A000/42704 skips as STATUS_SKIP_STRICT_ACL.
+        h_strict_vs_0a = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="0A000", error_msg="encoding conversion from UTF8 to ASCII not supported"),
+            yaap_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for table pg_subscription"),
+            explain_res=exp_yaap,
+        )
+        out_strict_vs_0a = h_strict_vs_0a.evaluate_statement(
+            sql_acl, analyze_sql_determinism(sql_acl), recover_on_crash=False
+        )
+        self.assertEqual(out_strict_vs_0a.category, STATUS_SKIP_STRICT_ACL)
+        self.assertIsNone(out_strict_vs_0a.bug_status)
 
 
 class TestResultComparator(unittest.TestCase):
@@ -982,6 +1097,40 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
             sql, analyze_sql_determinism(sql), recover_on_crash=False
         )
         self.assertEqual(out_same_state_yaap.bug_status, BUG_ERROR_MISMATCH)
+
+    def test_second_cut_vectorized_step_order_and_empty_short_circuit(self) -> None:
+        # Vectorized batch evaluation raises 22012 (step 0) while PG volcano raises 22023 (step 1).
+        sql_vec = (
+            "SELECT (10 / s.denom)::text || pg_catalog.int4range(1, 2, s.flags)::text "
+            "FROM (SELECT rn, denom, flags FROM t ORDER BY rn LIMIT ALL) s"
+        )
+        h_vec = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22023", error_msg="invalid range bound flags"),
+            yaap_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+        )
+        out_vec = h_vec.evaluate_statement(sql_vec, analyze_sql_determinism(sql_vec), recover_on_crash=False)
+        self.assertEqual(out_vec.category, STATUS_PASS)
+        self.assertIsNone(out_vec.bug_status)
+
+        # Empty-subquery short-circuiting across 0A000 encoding / 21000 cardinality / 42704 GUC /
+        # known PG data-dependent XX000 (invalid memory alloc request size).
+        sql_empty = (
+            "SELECT sub.id FROM (SELECT id FROM t WHERE FALSE ORDER BY id LIMIT 5) sub "
+            "WHERE (SELECT bad_flags FROM t ORDER BY id LIMIT 1) IS NOT NULL"
+        )
+        for pg_code, pg_msg in (
+            ("0A000", "encoding conversion from UTF8 to ASCII not supported"),
+            ("21000", "more than one row returned by a subquery used as an expression"),
+            ("42704", 'unrecognized configuration parameter "bad_flags"'),
+            ("XX000", "invalid memory alloc request size 2147483647"),
+        ):
+            h_sc = self._make_harness(
+                pg_res=SessionResult(ok=False, sqlstate=pg_code, error_msg=pg_msg),
+                yaap_res=SessionResult(ok=True, rows=[]),
+            )
+            out_sc = h_sc.evaluate_statement(sql_empty, analyze_sql_determinism(sql_empty), recover_on_crash=False)
+            self.assertEqual(out_sc.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT, pg_code)
+            self.assertIsNone(out_sc.bug_status)
 
 
 if __name__ == "__main__":

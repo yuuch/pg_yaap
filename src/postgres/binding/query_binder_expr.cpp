@@ -912,7 +912,7 @@ IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
 	if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
-	return c->IsNull() && !c->IsRuntimeDerived();
+	return c->IsNull();
 }
 
 struct ScopedCopiedDatum {
@@ -1353,8 +1353,6 @@ TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out
 	if (cond->type == yaap::ExpressionType::BOUND_CONSTANT)
 	{
 		const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
-		if (c->IsRuntimeDerived())
-			return false;
 		if (c->IsNull())
 		{
 			out_is_null = true;
@@ -2997,8 +2995,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const auto *lhs = static_cast<const yaap::BoundConstantExpression *>(args[0].get());
 			const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(args[1].get());
 			bool cn0 = false, b0 = false, cn1 = false, b1 = false;
-			if (!lhs->IsRuntimeDerived() && !rhs->IsRuntimeDerived() &&
-				lhs->return_type.id == LogicalTypeId::BOOLEAN &&
+			if (lhs->return_type.id == LogicalTypeId::BOOLEAN &&
 				rhs->return_type.id == LogicalTypeId::BOOLEAN &&
 				TryEvalStaticBool3Val(lhs, cn0, b0) &&
 				TryEvalStaticBool3Val(rhs, cn1, b1) &&
@@ -3763,15 +3760,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const auto *c = static_cast<const yaap::BoundConstantExpression *>(child_expr.get());
 			const bool want_not_null = (test->nulltesttype != IS_NULL);
 			return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
-		}
-		if (test->arg != nullptr && IsA(test->arg, Var) &&
-			reinterpret_cast<const Var *>(test->arg)->varlevelsup == 0 &&
-			child_expr->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
-			static_cast<const yaap::BoundColumnRefExpression *>(child_expr.get())->not_null)
-		{
-			auto c = MakeTypedBoolConst(test->nulltesttype != IS_NULL);
-			c->provenance = yaap::ConstProvenance::NOT_NULL_DERIVED;
-			return c;
 		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}

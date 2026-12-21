@@ -914,7 +914,7 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 		(join->join_type == JOIN_INNER ||
 		 join->join_type == JOIN_SEMI ||
 		 join->join_type == JOIN_ANTI) &&
-		SubtreeBlocksSubqueryPullup(plan->children[1].get())) {
+		SubtreeHasCardinalityOrScopeBarrier(plan->children[1].get())) {
 		try_flatten();
 		return plan;
 	}

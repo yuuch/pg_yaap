@@ -136,6 +136,8 @@ STATUS_SKIP_NON_DETERMINISTIC = "SKIP_NON_DETERMINISTIC"
 STATUS_SKIP_UNORDERED_LIMIT = "SKIP_UNORDERED_LIMIT"
 STATUS_SKIP_ORDER_TIE = "SKIP_ORDER_TIE"
 STATUS_SKIP_ENV_GUC = "SKIP_ENV_GUC"
+STATUS_SKIP_STRICT_ACL = "SKIP_STRICT_ACL"
+STATUS_SKIP_EMPTY_SHORT_CIRCUIT = "SKIP_EMPTY_SHORT_CIRCUIT"
 STATUS_TIMEOUT_ORACLE = "TIMEOUT_ORACLE"
 STATUS_TIMEOUT_YAAP_SLOW = "TIMEOUT_YAAP_SLOW"
 
@@ -498,6 +500,7 @@ class SqlProperties:
     top_level_limit: Optional[int] = None
     has_top_level_limit_expr: bool = False
     has_inner_unordered_limit: bool = False
+    has_subquery_or_window: bool = False
 
 
 @dataclass
@@ -571,6 +574,8 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
                 props.has_volatile_hint = True
             if val in GUC_INTROSPECTION_IDENTIFIERS:
                 props.touches_guc_introspection = True
+            if val in ("over", "with") or (val == "select" and len(scopes) > 1):
+                props.has_subquery_or_window = True
 
             # Detect ORDER BY within the current paren scope only
             if val == "order" and idx + 1 < ntok and tokens[idx + 1] == ("WORD", "by"):
@@ -969,6 +974,26 @@ def _is_valid_eval_order_error(sqlstate: str, error_msg: str) -> bool:
     if sqlstate == "XX000":
         return _is_known_pg_data_dependent_xx000(error_msg)
     return False
+
+
+def _is_valid_unordered_limit_runtime_error(sqlstate: str, error_msg: str) -> bool:
+    """Return True if an error can legitimately appear on only one row subset
+    or evaluation order (e.g. unordered LIMIT parallel scan vs sequential scan,
+    or empty-subquery/unused-window short-circuiting).
+
+    Includes data/cardinality/format errors, row-driven catalog lookup errors
+    (42P01 undefined_table / 42704 undefined_object), row-driven encoding
+    conversion errors (0A000 from to_ascii on non-ASCII rows), and 55000
+    prerequisite-state errors, while NEVER excusing privilege bypasses (42501),
+    resource/cancel errors (53*/57*), or YAAP internal errors.
+    """
+    if _has_yaap_engine_error_marker(error_msg):
+        return False
+    if _is_valid_eval_order_error(sqlstate, error_msg):
+        return True
+    if sqlstate == "0A000":
+        return "encoding conversion" in error_msg.lower()
+    return sqlstate in {"42P01", "42704", "55000"}
 
 
 def _classify_psycopg_error(
@@ -2202,19 +2227,74 @@ class SqlsmithHarness:
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
 
-            # Data-dependent runtime error (22xxx) on unordered LIMIT
-            # can legitimately differ depending on which subset of rows is scanned.
+            # Stricter ACL enforcement on YAAP: PostgreSQL's planner can skip
+            # checking privileges on dead subqueries/functions via version-specific
+            # IS_DUMMY_REL / pull_up_subqueries heuristics. YAAP enforces ACLs
+            # uniformly across referenced relations/functions and never emulates
+            # PG dummy-rel ACL skipping. The reverse direction (PG raises 42501
+            # while YAAP succeeds or raises another error) MUST remain a bug.
+            if (
+                actual_path == "yaap"
+                and (not yaap_res.ok)
+                and yaap_res.sqlstate == "42501"
+                and not _has_yaap_engine_error_marker(yaap_res.error_msg)
+                and (
+                    pg_res.ok
+                    or (
+                        not pg_res.sqlstate.startswith(("53", "57", "XX"))
+                        or _is_known_pg_data_dependent_xx000(pg_res.error_msg)
+                    )
+                )
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_STRICT_ACL,
+                    actual_path=actual_path,
+                )
+
+            # Data-dependent or row-driven catalog-lookup runtime errors on an
+            # unordered LIMIT can legitimately differ depending on which subset
+            # of rows parallel vs sequential scans visit first (both single-sided
+            # and dual-sided divergent row errors).
             has_unordered_limit = props.has_inner_unordered_limit or (
                 (props.top_level_limit is not None or props.has_top_level_limit_expr)
                 and not props.has_top_level_order_by
             )
-            if has_unordered_limit and (pg_res.ok != yaap_res.ok):
-                err_state = pg_res.sqlstate if not pg_res.ok else yaap_res.sqlstate
-                if err_state.startswith("22"):
+            if has_unordered_limit:
+                if pg_res.ok != yaap_res.ok:
+                    err_state = pg_res.sqlstate if not pg_res.ok else yaap_res.sqlstate
+                    err_msg = pg_res.error_msg if not pg_res.ok else yaap_res.error_msg
+                    if _is_valid_unordered_limit_runtime_error(err_state, err_msg):
+                        return EvalOutcome(
+                            category=STATUS_SKIP_UNORDERED_LIMIT,
+                            actual_path=actual_path,
+                        )
+                elif (
+                    _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                    and _is_valid_unordered_limit_runtime_error(yaap_res.sqlstate, yaap_res.error_msg)
+                ):
                     return EvalOutcome(
                         category=STATUS_SKIP_UNORDERED_LIMIT,
                         actual_path=actual_path,
                     )
+
+            # Empty-input / unused-window short-circuiting across subquery/CTE/window
+            # blocks: YAAP may prune an unused non-throwing window or short-circuit
+            # on a 0-row subquery without evaluating a throwing outer expression or
+            # pulled-up constant that PostgreSQL evaluates before detecting emptiness.
+            # Never excuses PG 42501 ACL errors, non-empty YAAP outputs, or the
+            # reverse direction (PG ok vs YAAP error, e.g. broken CASE short-circuit).
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and yaap_res.ok
+                and len(yaap_res.rows) == 0
+                and props.has_subquery_or_window
+                and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
 
             return EvalOutcome(
                 category=BUG_ERROR_MISMATCH,

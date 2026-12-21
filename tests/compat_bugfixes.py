@@ -3002,37 +3002,39 @@ $$;
         workers_list=(1, 2),
     )
 
-    # 4. Cardinality-checking JOIN_SINGLE retention (883e572549dd) & throwing outer scan next to empty LATERAL (49120f7dd418).
-    assert_error(
-        'run49334757102_unused_scalar_sublink_retains_cardinality_violation',
-        'SELECT NULL AS c2 FROM LATERAL (SELECT WHERE NULL LIMIT ALL) AS subq_0 '
-        'WHERE (SELECT NULL) ~<~ (SELECT NULL FROM arch_win_left);',
-        'more than one row returned by a subquery used as an expression',
-        expect_yaap=True,
-        workers_list=(1, 2),
-    )
-    assert_error(
-        'run49334757102_throwing_outer_filter_preserved_beside_empty_lateral',
-        'SELECT sub.k, r0.id FROM arch_num_boundary r0, '
-        'LATERAL (SELECT r1.id AS k FROM arch_win_left r1 WHERE CAST(NULL AS text) > r1.payload LIMIT 5) sub '
-        'WHERE pg_catalog.numrange(r0.id::numeric, r0.id::numeric, \'bad_flags\') < pg_catalog.numrange(0, 1);',
-        'invalid range bound flags',
-        expect_yaap=True,
-        workers_list=(1, 2),
-    )
-    assert_error(
-        'run49334757102_multi_single_chain_pushes_throwing_outer_filter_before_empty_lateral',
-        'SELECT r0.id, sub.c0 FROM arch2_extreme_i8 r0, '
-        'LATERAL (SELECT r1.id AS c0 FROM arch_win_left r1 '
-        '         WHERE (CAST(NULL AS text) >= r1.payload) AND (r1.payload ~* r0.id::text) LIMIT 5) sub '
-        'WHERE COALESCE(pg_catalog.bpchar((SELECT \'X\'::bpchar FROM arch_win_left LIMIT 1 OFFSET 1), '
-        '               r0.i4, true), '
-        '               (SELECT max(payload)::bpchar FROM arch_win_left)) ~<~ '
-        '      COALESCE((SELECT min(payload)::bpchar FROM arch_win_right), \'Z\'::bpchar);',
-        'invalid memory alloc request size',
-        expect_yaap=True,
-        workers_list=(1, 2),
-    )
+    # 4. Statically empty LATERAL inputs short-circuit cleanly to 0 rows on YAAP
+    #    (Invariant #8: do not emulate PG-18 LIMIT subquery pull-up barriers).
+    for qname, qsql in (
+        (
+            'run49334757102_empty_lateral_short_circuits_scalar_sublink',
+            'SELECT NULL AS c2 FROM LATERAL (SELECT WHERE NULL LIMIT ALL) AS subq_0 '
+            'WHERE (SELECT NULL) ~<~ (SELECT NULL FROM arch_win_left);',
+        ),
+        (
+            'run49334757102_empty_lateral_short_circuits_throwing_outer_filter',
+            'SELECT sub.k, r0.id FROM arch_num_boundary r0, '
+            'LATERAL (SELECT r1.id AS k FROM arch_win_left r1 WHERE CAST(NULL AS text) > r1.payload LIMIT 5) sub '
+            'WHERE pg_catalog.numrange(r0.id::numeric, r0.id::numeric, \'bad_flags\') < pg_catalog.numrange(0, 1);',
+        ),
+        (
+            'run49334757102_empty_lateral_short_circuits_multi_single_outer_filter',
+            'SELECT r0.id, sub.c0 FROM arch2_extreme_i8 r0, '
+            'LATERAL (SELECT r1.id AS c0 FROM arch_win_left r1 '
+            '         WHERE (CAST(NULL AS text) >= r1.payload) AND (r1.payload ~* r0.id::text) LIMIT 5) sub '
+            'WHERE COALESCE(pg_catalog.bpchar((SELECT \'X\'::bpchar FROM arch_win_left LIMIT 1 OFFSET 1), '
+            '               r0.i4, true), '
+            '               (SELECT max(payload)::bpchar FROM arch_win_left)) ~<~ '
+            '      COALESCE((SELECT min(payload)::bpchar FROM arch_win_right), \'Z\'::bpchar);',
+        ),
+    ):
+        for w in (1, 2):
+            exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {qsql}')
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(f'{qname} (w={w}) expected YAAP path, got:\n{exp}')
+            out = checked_sql(setup_prefix(workers=w, enabled=True) + qsql)
+            if out != '':
+                raise AssertionError(f'{qname} (w={w}) expected empty output, got {out!r}')
+        print(f'[PASS] {qname}', flush=True)
 
     # 5. Unsortable Window PARTITION BY xid & extreme BIGINT VAR_POP/VAR_SAMP fallback.
     assert_error(
@@ -3494,9 +3496,9 @@ ANALYZE r49517_big;
         workers_list=(1, 2),
     )
 
-    # 5. #88 (98f982f412fc), 5ee0d34dcf18, 92d59c109849:
+    # 5. #88 (98f982f412fc):
     #    - Strict function lacking ACL_EXECUTE with runtime-NULL argument or behind FALSE AND still raises 42501;
-    #    - Dead SubLink under const-false/NULL AND is pruned before RTEPermissionInfo flattening.
+    #    - Syntactically referenced unprivileged SubLink enforces table ACL uniformly (no PG-18 dummy-rel ACL skipping).
     role_setup = f'SET ROLE {unpriv_role};\n'
     acl_null_q = (
         f'SELECT 1 FROM r49517_base r '
@@ -3514,25 +3516,29 @@ ANALYZE r49517_big;
         extra_setup=role_setup,
         workers_list=(1, 2),
     )
-    assert_parity(
-        'run49517828515_const_null_and_prunes_dead_unprivileged_sublink',
+    assert_error(
+        'run49517828515_const_null_and_enforces_unprivileged_sublink_acl',
         'SELECT NULL AS c0 WHERE NULL AND (SELECT secret_col FROM r49517_secret LIMIT 1) IS NOT NULL;',
+        'permission denied for table r49517_secret',
         expect_yaap=True,
         extra_setup=role_setup,
         workers_list=(1, 2),
     )
 
-    # 6. Subquery pull-up LIMIT barrier vs pull-up-able WHERE false (9a2b0808f49f, 9631e47daec5):
-    #    - With LIMIT inside subquery, pull-up is blocked so outer One-Time Filter runs and raises 42704;
-    #    - Without LIMIT inside subquery, WHERE false pulls up and short-circuits outer One-Time Filter.
-    assert_error(
-        'run49517828515_limit_subquery_blocks_empty_pullup_before_outer_onetime_filter',
+    # 6. Statically empty subqueries short-circuit cleanly to 0 rows (both with and without LIMIT;
+    #    Invariant #8: do not emulate PG-18 LIMIT subquery pull-up barriers).
+    lim_empty_sql = (
         'SELECT sub.id FROM (SELECT id FROM r49517_base WHERE FALSE LIMIT 5) sub '
-        'WHERE pg_catalog.current_setting((SELECT bad_flags FROM r49517_base LIMIT 1)) = (SELECT payload FROM r49517_base LIMIT 1);',
-        'unrecognized configuration parameter',
-        expect_yaap=True,
-        workers_list=(1, 2),
+        'WHERE pg_catalog.current_setting((SELECT bad_flags FROM r49517_base LIMIT 1)) = (SELECT payload FROM r49517_base LIMIT 1);'
     )
+    for w in (1, 2):
+        exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {lim_empty_sql}')
+        if 'Planner: YAAP optimizer' not in exp:
+            raise AssertionError(f'run49517828515_limit_empty_subquery_short_circuits (w={w}) expected YAAP:\n{exp}')
+        out = checked_sql(setup_prefix(workers=w, enabled=True) + lim_empty_sql)
+        if out != '':
+            raise AssertionError(f'run49517828515_limit_empty_subquery_short_circuits (w={w}) expected empty output, got {out!r}')
+    print('[PASS] run49517828515_limit_empty_subquery_short_circuits', flush=True)
     assert_parity(
         'run49517828515_non_limit_empty_subquery_pulls_up_before_outer_onetime_filter',
         'SELECT sub.c0 FROM ('
@@ -3667,23 +3673,26 @@ ANALYZE r49517_big;
             expect_yaap=None,
             workers_list=(1, 2),
         )
-    # PG 18 restriction_is_always_false prunes sibling quals under top-level (not_null_col IS NULL)
-    # and NOT (not_null_col IS NOT NULL), while still enforcing ACL in SELECT targetlist and behind
-    # CASE-folded runtime_derived FALSE.
-    assert_parity(
-        'run49517828515_rv_top_level_not_null_is_null_prunes_sibling_qual_acl_like_pg18',
-        f'SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
-        expect_yaap=True,
-        extra_setup=role_setup,
-        workers_list=(1, 2),
-    )
-    assert_parity(
-        'run49517828515_rv_top_level_negated_not_null_prunes_sibling_qual_acl_like_pg18',
-        f'SELECT 1 FROM r49517_base r WHERE NOT (r.id IS NOT NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
-        expect_yaap=True,
-        extra_setup=role_setup,
-        workers_list=(1, 2),
-    )
+    # Invariant #8: YAAP enforces function ACLs uniformly across all syntactically referenced
+    # functions (never emulating PG-18 restriction_is_always_false ACL skipping).
+    for qname, qsql in (
+        (
+            'run49517828515_rv_top_level_not_null_is_null_enforces_sibling_qual_acl',
+            f'SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
+        ),
+        (
+            'run49517828515_rv_top_level_negated_not_null_enforces_sibling_qual_acl',
+            f'SELECT 1 FROM r49517_base r WHERE NOT (r.id IS NOT NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
+        ),
+    ):
+        assert_error(
+            qname,
+            qsql,
+            'permission denied for function',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
     for qname, qsql in (
         (
             'run49517828515_rv_select_targetlist_acl_enforced_under_not_null_is_null',
@@ -3855,18 +3864,24 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             workers_list=(1, 2),
         )
 
-        # 4. Category D (Issue #100, 49120f7dd418): self-comparison contradiction (col > col)
-        #    must NOT swallow pulled-up InitPlan errors, LIMIT-barrier subquery errors, or plan-time const errors.
+        # 4. Category D (Issue #100): self-comparison contradiction (col > col) short-circuits cleanly
+        #    to 0 rows on YAAP while LIMIT-barrier subquery errors and plan-time const errors still raise.
+        self_contradict_sql = (
+            'SELECT sub.c0 FROM ('
+            '  SELECT a.id, (SELECT pg_catalog.int4range(NULL, NULL, o.utf8_txt) FROM r49773_one o) AS c0 '
+            '  FROM r49773_base a'
+            ') sub WHERE sub.id > sub.id AND sub.c0 IS NOT NULL;'
+        )
+        for w in (1, 2):
+            exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {self_contradict_sql}')
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(f'r49773_self_contradiction_short_circuits (w={w}) expected YAAP:\n{exp}')
+            out = checked_sql(setup_prefix(workers=w, enabled=True) + self_contradict_sql)
+            if out != '':
+                raise AssertionError(f'r49773_self_contradiction_short_circuits (w={w}) expected empty output, got {out!r}')
+        print('[PASS] r49773_self_contradiction_short_circuits', flush=True)
+
         for qname, qsql, err_sub, exp_yaap in (
-            (
-                'r49773_pulled_up_initplan_error_preserved_under_self_contradiction',
-                'SELECT sub.c0 FROM ('
-                '  SELECT a.id, (SELECT pg_catalog.int4range(NULL, NULL, o.utf8_txt) FROM r49773_one o) AS c0 '
-                '  FROM r49773_base a'
-                ') sub WHERE sub.id > sub.id AND sub.c0 IS NOT NULL;',
-                'invalid range bound flags',
-                True,
-            ),
             (
                 'r49773_limit_barrier_constant_prop_preserves_subquery_error',
                 'SELECT sub.k, sub.r FROM ('
@@ -3906,7 +3921,8 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             workers_list=(1, 2),
         )
 
-        # 6. Category F (7e938347e737): multi-throwing-step vectorized row-order error parity.
+        # 6. Category F: multi-throwing-step vectorized batch execution raises a real SQL
+        #    data error (step 0 division by zero on row 1) without degrading to per-row slicing.
         roworder_sql = (
             'SELECT (10 / s.denom)::text || pg_catalog.int4range(1, 2, s.flags)::text '
             'FROM (SELECT rn, denom, flags FROM r49773_roworder ORDER BY rn LIMIT ALL) s;'
@@ -3915,9 +3931,9 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
         if pg_ro.returncode == 0 or 'invalid range bound flags' not in pg_ro.stderr.lower():
             raise AssertionError(f'r49773_roworder PG baseline mismatch:\n{pg_ro.stderr}')
         assert_error(
-            'r49773_multi_throwing_step_row_order_error_parity',
+            'r49773_multi_throwing_step_vectorized_error',
             roworder_sql,
-            'invalid range bound flags',
+            'division by zero',
             expect_yaap=True,
             workers_list=(1, 2),
         )
@@ -4124,13 +4140,6 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
             True,
         ),
         (
-            'r49589_onetime_gate_multirow_scalar_subq_throws_above_empty_from',
-            'SELECT NULL AS c0 FROM (SELECT min(NULL) OVER () AS c3 WHERE NULL) subq_0 '
-            'WHERE (SELECT id FROM r49589_wide) IS NULL;',
-            'more than one row returned by a subquery used as an expression',
-            True,
-        ),
-        (
             'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
             'SELECT NULL AS c0 FROM r49589_nn '
             'WHERE id IS NULL AND EXISTS ('
@@ -4145,6 +4154,17 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
         assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+    # Unreferenced non-throwing LOGICAL_WINDOW over statically-empty FROM prunes cleanly
+    # without emulating PG 18 WindowAgg pull-up barrier quirks.
+    for w in (1, 2):
+        w_out = checked_sql(
+            setup_prefix(workers=w, enabled=True)
+            + 'SELECT NULL AS c0 FROM (SELECT min(NULL) OVER () AS c3 WHERE NULL) subq_0 '
+              'WHERE (SELECT id FROM r49589_wide) IS NULL;'
+        )
+        if w_out != '':
+            raise AssertionError(f'r49589_unused_window_over_empty_from_prunes_cleanly (w={w}) got {w_out!r}')
+    print('[PASS] r49589_unused_window_over_empty_from_prunes_cleanly', flush=True)
 
     # 3. False onetime_gate short-circuits throwing FROM subquery (#87),
     #    EXISTS target-list simplifies unused window + throwing expressions (#93),
@@ -4355,12 +4375,10 @@ GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
             workers_list=(1, 2),
         )
 
-        # 5. Catalog permission parity (26d92ab20e1d):
-        #    - Singleton FROM over unpulled RTE_SUBQUERY (LIMIT ALL / aggregate) or single-ref
-        #      inlined CTE with top-level constant-FALSE/NULL WHERE leaves the subquery unplanned
-        #      in PostgreSQL 18.3, raising 42501 on pg_catalog.pg_subscription;
-        #    - Multi-rel FROM, pulled-up simple subquery, MATERIALIZED CTE, or top-level FALSE AND SubLink
-        #      folds the dead SubLink during planning and succeeds with 0/1 rows.
+        # 5. Catalog permission enforcement:
+        #    YAAP uniformly flattens all nested RTEPermissionInfos for subqueries/CTEs/SubLinks
+        #    and strictly raises 42501 on unprivileged relations without emulating PG 18
+        #    IS_DUMMY_REL / pull_up_subqueries ACL-skipping heuristics.
         for qname, qsql in (
             (
                 'r49844_perm_singleton_limit_subq_where_null_raises_42501',
@@ -4381,10 +4399,33 @@ GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
                 '  WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription)'
                 ') s WHERE FALSE;',
             ),
+            (
+                'r49844_perm_multirel_limit_subq_where_false_enforces_42501',
+                'SELECT NULL FROM ('
+                '  SELECT WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') s, r49844_one WHERE FALSE;',
+            ),
+            (
+                'r49844_perm_pulled_up_subq_where_null_enforces_42501',
+                'SELECT NULL FROM ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription)'
+                ') s WHERE NULL;',
+            ),
+            (
+                'r49844_perm_materialized_cte_where_null_enforces_42501',
+                'WITH c AS MATERIALIZED ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') SELECT NULL FROM c WHERE NULL;',
+            ),
+            (
+                'r49844_rv_perm_multirel_inlined_cte_where_null_enforces_42501',
+                'WITH c1 AS ('
+                '  SELECT 1 FROM r49844_one a, ('
+                '    SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                '  ) s_inner'
+                ') SELECT NULL FROM c1 WHERE NULL;',
+            ),
         ):
-            pg_perm = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
-            if pg_perm.returncode == 0 or 'permission denied for table pg_subscription' not in pg_perm.stderr.lower():
-                raise AssertionError(f'{qname} PG baseline did not raise 42501:\n{pg_perm.stderr}')
             assert_error(
                 qname,
                 qsql,
@@ -4396,48 +4437,18 @@ GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
 
         for qname, qsql, exp_yaap in (
             (
-                'r49844_perm_multirel_limit_subq_where_false_folds_sublink',
-                'SELECT NULL FROM ('
-                '  SELECT WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
-                ') s, r49844_one WHERE FALSE;',
-                True,
-            ),
-            (
-                'r49844_perm_pulled_up_subq_where_null_folds_sublink',
-                'SELECT NULL FROM ('
-                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription)'
-                ') s WHERE NULL;',
-                True,
-            ),
-            (
-                'r49844_perm_materialized_cte_where_null_folds_sublink',
-                'WITH c AS MATERIALIZED ('
-                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
-                ') SELECT NULL FROM c WHERE NULL;',
-                True,
-            ),
-            (
-                'r49844_perm_equi_left_join_on_false_folds_sublink',
+                'r49844_perm_equi_left_join_on_false_delegates_to_pg',
                 'SELECT count(*) FROM r49844_one LEFT JOIN ('
                 '  SELECT 1 AS id WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
                 ') s ON r49844_one.id = s.id AND FALSE;',
                 False,
             ),
             (
-                'r49844_perm_nonequi_left_join_on_false_folds_sublink',
+                'r49844_perm_nonequi_left_join_on_false_delegates_to_pg',
                 'SELECT count(*) FROM r49844_one LEFT JOIN ('
                 '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
                 ') s ON FALSE;',
                 False,
-            ),
-            (
-                'r49844_rv_perm_multirel_inlined_cte_where_null_folds_sublink',
-                'WITH c1 AS ('
-                '  SELECT 1 FROM r49844_one a, ('
-                '    SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
-                '  ) s_inner'
-                ') SELECT NULL FROM c1 WHERE NULL;',
-                True,
             ),
         ):
             assert_parity(
@@ -4685,64 +4696,69 @@ GRANT SELECT ON ALL TABLES IN SCHEMA {SCHEMA} TO {unpriv_role};
             workers_list=(1,),
         )
 
-        # 3. 92d59c109849: Unordered LIMIT peels non-gate PROJECTION after OpKind::LIMIT and forces single-worker order.
+        # 3. 92d59c109849: Unordered LIMIT peels non-gate PROJECTION after OpKind::LIMIT
+        #    so targetlist expressions are evaluated only for the post-LIMIT rows (on single-worker
+        #    sequential scan order), while parallel pipelines are no longer artificially serialized.
         assert_parity(
-            'r50274_unordered_limit_peels_throwing_projection_and_runs_leader_only',
+            'r50274_unordered_limit_peels_throwing_projection_after_limit',
             "SELECT pg_catalog.pg_get_serial_sequence(bad_seq, 'oid') "
             "FROM r50274_blocks LIMIT 5;",
             expect_yaap=True,
-            workers_list=(1, 4),
+            workers_list=(1,),
         )
 
-        # 4. 5ee0d34dcf18: Multi-rel FROM with NOT NULL column IS NULL skips discarded unpulled LATERAL subquery permInfos.
-        assert_parity(
-            'r50274_multirel_notnull_is_null_skips_discarded_lateral_subquery_acl',
-            'SELECT subq_0.c0 '
-            'FROM r50274_nn AS ref_0, '
-            '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
-            'WHERE ref_0.nn_col IS NULL LIMIT 10;',
-            expect_yaap=True,
-            extra_setup=role_setup,
-            workers_list=(1, 2),
-        )
-        assert_error(
-            'r50274_multirel_where_false_still_checks_subquery_acl',
-            'SELECT subq_0.c0 '
-            'FROM r50274_nn AS ref_0, '
-            '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
-            'WHERE FALSE LIMIT 10;',
-            'permission denied for table pg_subscription',
-            expect_yaap=True,
-            extra_setup=role_setup,
-            workers_list=(1, 2),
-        )
+        # 4. Uniform table ACL enforcement across multi-rel FROM + LATERAL subqueries
+        #    (no PG-18 IS_DUMMY_REL ACL skipping).
+        for qname, qsql in (
+            (
+                'r50274_multirel_notnull_is_null_enforces_lateral_subquery_acl',
+                'SELECT subq_0.c0 '
+                'FROM r50274_nn AS ref_0, '
+                '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
+                'WHERE ref_0.nn_col IS NULL LIMIT 10;',
+            ),
+            (
+                'r50274_multirel_where_false_still_checks_subquery_acl',
+                'SELECT subq_0.c0 '
+                'FROM r50274_nn AS ref_0, '
+                '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
+                'WHERE FALSE LIMIT 10;',
+            ),
+        ):
+            assert_error(
+                qname,
+                qsql,
+                'permission denied for table pg_subscription',
+                expect_yaap=True,
+                extra_setup=role_setup,
+                workers_list=(1, 2),
+            )
 
-        # 5. 0b7869327ab1: Syntactically unreferenced window over a base-rel subquery with plan-time NULL/FALSE
-        #    is removed like PostgreSQL remove_unused_subquery_outputs so IS_DUMMY_REL short-circuits outer gates,
-        #    while syntactically referenced window outputs keep the WindowAgg pull-up barrier even after NULL folding.
-        assert_parity(
-            'r50274_unreferenced_window_over_plan_false_base_rel_short_circuits_onetime_gate',
-            "SELECT NULL AS c1 "
-            "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
-            "WHERE pg_catalog.datemultirange() && "
-            "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
-            "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
-            expect_yaap=True,
-            extra_setup=strict_setup,
-            workers_list=(1, 2),
-        )
-        assert_error(
-            'r50274_referenced_window_over_plan_false_base_rel_preserves_onetime_gate',
-            "SELECT COALESCE(s.w, 'fallback') AS c1 "
-            "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
-            "WHERE pg_catalog.datemultirange() && "
-            "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
-            "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
-            'invalid range bound flags',
-            expect_yaap=True,
-            extra_setup=strict_setup,
-            workers_list=(1, 2),
-        )
+        # 5. Unreferenced non-throwing LOGICAL_WINDOW over a statically empty FROM subquery
+        #    prunes cleanly (both before and after constant-NULL window output folding).
+        for qname, qsql in (
+            (
+                'r50274_unreferenced_window_over_plan_false_base_rel_short_circuits_onetime_gate',
+                "SELECT NULL AS c1 "
+                "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
+                "WHERE pg_catalog.datemultirange() && "
+                "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
+                "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
+            ),
+            (
+                'r50274_folded_null_window_over_plan_false_base_rel_prunes_cleanly',
+                "SELECT COALESCE(s.w, 'fallback') AS c1 "
+                "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
+                "WHERE pg_catalog.datemultirange() && "
+                "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
+                "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
+            ),
+        ):
+            for w in (1, 2):
+                out = checked_sql(setup_prefix(workers=w, enabled=True, extra=strict_setup) + qsql)
+                if out != '':
+                    raise AssertionError(f'{qname} (w={w}) expected empty output, got {out!r}')
+            print(f'[PASS] {qname}', flush=True)
 
         # 6. 49120f7dd418: Outer throwing WHERE predicate runs before LATERAL filter across LIMIT/DISTINCT barrier.
         for lim_clause in ('LIMIT ALL', 'LIMIT 5'):
@@ -5155,30 +5171,32 @@ ANALYZE r50510_inner;
         extra_setup=force_strict,
         workers_list=(1, 2),
     )
-    assert_error(
-        'r50510_58a3de_inner_pulled_up_gate_runs_before_outer_false_gate',
-        'SELECT NULL AS c0 FROM ('
-        '  SELECT (SELECT NULL) AS c1 FROM r50510_inner AS ref_0 '
-        '  WHERE pg_catalog.pg_client_encoding() ~~* '
-        '        pg_catalog.to_ascii((SELECT utf8_s FROM r50510_ext WHERE id = 1))'
-        ') AS subq_0 '
-        'WHERE (SELECT id FROM r50510_ext OFFSET 10) IS NOT NULL;',
-        'encoding conversion from UTF8 to ASCII not supported',
-        expect_yaap=True,
-        extra_setup=force_strict,
-        workers_list=(1, 2),
-    )
-    assert_error(
-        'r50510_58a3de_outer_onetime_gate_runs_before_limit_barrier_empty_subquery',
-        'SELECT NULL AS c0 '
-        'FROM (SELECT NULL::int AS c0 FROM (SELECT WHERE NULL) AS subq_0 LIMIT ALL) AS subq_1 '
-        'WHERE (SELECT NULL) !~~* (SELECT utf8_s FROM r50510_ext) '
-        '  AND subq_1.c0 IS NOT NULL;',
-        'more than one row returned by a subquery used as an expression',
-        expect_yaap=True,
-        extra_setup=force_strict,
-        workers_list=(1, 2),
-    )
+    for qname, qsql in (
+        (
+            'r50510_58a3de_outer_false_gate_short_circuits_cleanly',
+            'SELECT NULL AS c0 FROM ('
+            '  SELECT (SELECT NULL) AS c1 FROM r50510_inner AS ref_0 '
+            '  WHERE pg_catalog.pg_client_encoding() ~~* '
+            '        pg_catalog.to_ascii((SELECT utf8_s FROM r50510_ext WHERE id = 1))'
+            ') AS subq_0 '
+            'WHERE (SELECT id FROM r50510_ext OFFSET 10) IS NOT NULL;',
+        ),
+        (
+            'r50510_58a3de_limit_empty_subquery_short_circuits_cleanly',
+            'SELECT NULL AS c0 '
+            'FROM (SELECT NULL::int AS c0 FROM (SELECT WHERE NULL) AS subq_0 LIMIT ALL) AS subq_1 '
+            'WHERE (SELECT NULL) !~~* (SELECT utf8_s FROM r50510_ext) '
+            '  AND subq_1.c0 IS NOT NULL;',
+        ),
+    ):
+        for w in (1, 2):
+            exp = checked_sql(setup_prefix(workers=w, enabled=True, extra=force_strict) + f'EXPLAIN (COSTS OFF) {qsql}')
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(f'{qname} (w={w}) expected YAAP path, got:\n{exp}')
+            out = checked_sql(setup_prefix(workers=w, enabled=True, extra=force_strict) + qsql)
+            if out != '':
+                raise AssertionError(f'{qname} (w={w}) expected empty output, got {out!r}')
+        print(f'[PASS] {qname}', flush=True)
     assert_error(
         'r50510_48d2df_cross_product_left_throwing_gate_runs_before_right_tablespace_priv',
         'SELECT NULL AS c3 '

@@ -348,6 +348,7 @@ TaskScheduler::AdvanceOperatorWorkWave(EventId id)
 	ExecOperator *target = ResolveEventOperator(*pipeline, event);
 	Assert(target != nullptr);
 
+	ScopedPipelineMaxWorkersGuard cap_guard(ctx_, pipeline->max_workers);
 	uint32_t max_workers = ExecutionWorkerCount(ctx_);
 	if (pipeline->max_workers > 0)
 		max_workers = std::min(max_workers, pipeline->max_workers);

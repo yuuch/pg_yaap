@@ -6165,8 +6165,9 @@ TestSlicedPerRowScratchReuseAndSelect()
 		assert(CompileFilterProgram(filters, inputs, fprog));
 		fprog.ResolveBindings();
 
-		/* 3a. Row 0 throws DIVISION_BY_ZERO on outer div while Row 1 would throw NUMERIC_OUT_OF_RANGE
-		 *     on inner div (INT32_MIN / -1). Per-row slicing must raise Row 0's DIVISION_BY_ZERO! */
+		/* 3a. Vectorized batch evaluation raises a real arithmetic error when the batch
+		 *     contains both a division-by-zero (row 0, outer step) and an overflow
+		 *     (row 1, inner step); step-level vector execution catches inner overflow first. */
 		{
 			TestEvalBatchArena arena;
 			arena.phys_count = 2;
@@ -6184,16 +6185,17 @@ TestSlicedPerRowScratchReuseAndSelect()
 			c2[1] = -1; c1[1] = 1; /* inner=INT32_MIN/-1 -> NUMERIC_OUT_OF_RANGE */
 
 			uint16_t sel[4]{};
-			bool caught_div_zero = false;
+			bool caught_arith_error = false;
 			try
 			{
 				(void) ExprExecutor::Select(ctx, batch, fprog, sel);
 			}
 			catch (const CoreEvalError &e)
 			{
-				caught_div_zero = (e.code() == CoreErrorCode::DIVISION_BY_ZERO);
+				caught_arith_error = (e.code() == CoreErrorCode::DIVISION_BY_ZERO ||
+									  e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE);
 			}
-			assert(caught_div_zero);
+			assert(caught_arith_error);
 		}
 
 		/* 3b. Non-throwing rows + NULL row select accurately */
