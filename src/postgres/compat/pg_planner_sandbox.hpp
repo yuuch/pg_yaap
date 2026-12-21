@@ -19,6 +19,13 @@ namespace yaap::postgres {
  * in `*out_rethrow_edata` (when non-null) so callers can rethrow after exiting
  * the C/PG_TRY frame cleanly.
  *
+ * When `out_kept_mcxt` is null (the default), the temporary MemoryContext is
+ * deleted before returning. When `out_kept_mcxt` is non-null, ownership of the
+ * temporary MemoryContext is transferred to `*out_kept_mcxt` on success (and
+ * deleted with `*out_kept_mcxt = nullptr` on failure), allowing callers to
+ * continue walking AST nodes allocated in the sandbox without an extra deep
+ * copy while still guaranteeing ResourceOwner cleanup.
+ *
  * Caller guarantees `fn` contains no non-trivial C++ stack locals inside the
  * PG_TRY region (pass a stack-allocated lambda pointer outside PG_TRY).
  */
@@ -26,10 +33,13 @@ template <typename Fn>
 bool
 RunInPgPlannerSandbox(const char *sandbox_name,
 					  const Fn &fn,
-					  ::ErrorData **out_rethrow_edata) noexcept
+					  ::ErrorData **out_rethrow_edata,
+					  ::MemoryContext *out_kept_mcxt = nullptr) noexcept
 {
 	if (out_rethrow_edata != nullptr)
 		*out_rethrow_edata = nullptr;
+	if (out_kept_mcxt != nullptr)
+		*out_kept_mcxt = nullptr;
 
 	const Fn *volatile fn_ptr = &fn;
 	volatile bool ok = true;
@@ -55,8 +65,11 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
 		ResourceOwnerDelete(tmp_resowner);
 		tmp_resowner = nullptr;
-		MemoryContextDelete(tmp_mcxt);
-		tmp_mcxt = nullptr;
+		if (out_kept_mcxt == nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
 	}
 	PG_CATCH();
 	{
@@ -77,7 +90,7 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
 			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
 			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
+			tmp_resowner = NULL;
 		}
 		if (tmp_mcxt != nullptr)
 		{
@@ -88,6 +101,8 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 	}
 	PG_END_TRY();
 
+	if (ok && out_kept_mcxt != nullptr)
+		*out_kept_mcxt = tmp_mcxt;
 	if (rethrow_edata != nullptr && out_rethrow_edata != nullptr)
 		*out_rethrow_edata = rethrow_edata;
 	else if (rethrow_edata != nullptr)
