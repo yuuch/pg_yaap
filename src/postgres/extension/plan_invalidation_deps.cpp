@@ -242,13 +242,8 @@ CollectOptimizerPlanDepsImpl(yaap::PhysicalOperator *op,
 		case yaap::PhysicalOperatorType::PROJECTION:
 		{
 			auto &proj = static_cast<yaap::PhysicalProjection &>(*op);
-			const bool proj_dummy =
-				skip_acl_checks ||
-				(proj.children.size() == 1 &&
-				 PhysicalSubtreeIsPlanTimePullUpEmpty(proj.children[0].get()));
 			for (yaap::Expression *e : proj.select_list)
-				CollectExprPlanDeps(e, bundle, proj_dummy);
-			child_skip_acl = proj_dummy;
+				CollectExprPlanDeps(e, bundle, skip_acl_checks);
 			break;
 		}
 		case yaap::PhysicalOperatorType::FILTER:
