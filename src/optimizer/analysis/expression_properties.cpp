@@ -867,7 +867,7 @@ GetExprConstProvenance(const Expression *expr) noexcept
 			if (!c->IsRuntimeDerived())
 				return kConstProvNone;
 			return c->IsFromNotNullTest()
-				? kConstProvRuntimeDerived
+				? static_cast<uint8_t>(kConstProvRuntimeDerived)
 				: static_cast<uint8_t>(kConstProvRuntimeDerived | kConstProvNonNotNullRuntime);
 		}
 		case ExpressionType::BOUND_CAST:
