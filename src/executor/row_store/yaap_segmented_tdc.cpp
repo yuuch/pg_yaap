@@ -18,16 +18,45 @@ namespace {
 static constexpr uint32_t kTdcSpillMagic = 0x59415444; /* YATD */
 
 static uint64_t
-TdcChecksum(const void *data, size_t bytes)
+TdcChecksum(const void *data, size_t bytes) noexcept
 {
-	const auto *ptr = static_cast<const unsigned char *>(data);
-	uint64_t hash = UINT64_C(1469598103934665603);
-	for (size_t i = 0; i < bytes; ++i)
+	const auto *p = static_cast<const unsigned char *>(data);
+	constexpr uint64_t kP1 = UINT64_C(0x9E3779B185EBCA87);
+	constexpr uint64_t kP2 = UINT64_C(0xC2B2AE3D27D4EB4F);
+	constexpr uint64_t kP3 = UINT64_C(0x165667B19E3779F9);
+	constexpr uint64_t kP4 = UINT64_C(0x85EBCA77C2B2AE63);
+	uint64_t h0 = UINT64_C(0x517CC1B727220A95) ^ bytes;
+	uint64_t h1 = UINT64_C(0x94D049BB133111EB) ^ (static_cast<uint64_t>(bytes) * kP1);
+	uint64_t h2 = UINT64_C(0xBF58476D1CE4E5B9);
+	uint64_t h3 = UINT64_C(0x369DEA0F31A53F85);
+	size_t i = 0;
+	for (; i + 32u <= bytes; i += 32u)
 	{
-		hash ^= ptr[i];
-		hash *= UINT64_C(1099511628211);
+		uint64_t v0, v1, v2, v3;
+		std::memcpy(&v0, p + i, sizeof(v0));
+		std::memcpy(&v1, p + i + 8, sizeof(v1));
+		std::memcpy(&v2, p + i + 16, sizeof(v2));
+		std::memcpy(&v3, p + i + 24, sizeof(v3));
+		h0 = (h0 ^ (v0 * kP2)) * kP1;
+		h1 = (h1 ^ (v1 * kP3)) * kP2;
+		h2 = (h2 ^ (v2 * kP4)) * kP3;
+		h3 = (h3 ^ (v3 * kP1)) * kP4;
 	}
-	return hash;
+	uint64_t h = (h0 ^ (h1 >> 13) ^ (h2 << 7) ^ (h3 >> 17)) * kP1;
+	for (; i + 8u <= bytes; i += 8u)
+	{
+		uint64_t v;
+		std::memcpy(&v, p + i, sizeof(v));
+		h = (h ^ (v * kP2)) * kP1;
+	}
+	for (; i < bytes; ++i)
+		h = (h ^ p[i]) * UINT64_C(1099511628211);
+	h ^= h >> 33;
+	h *= UINT64_C(0xFF51AFD7ED558CCD);
+	h ^= h >> 33;
+	h *= UINT64_C(0xC4CEB9FE1A85EC53);
+	h ^= h >> 33;
+	return h;
 }
 
 static YaapSharedSegmentDesc *
@@ -286,12 +315,31 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 		SealActive(dsa, tdc);
 		NormalizeStandardGeometryIfNeeded(dsa, tdc);
 		const uint32_t usable = std_cap - fixed_hdr;
-		const uint32_t three_quarters = (usable * 3u) / 4u;
-		uint32_t new_heap = std::min(
-			tdc->heap_capacity > UINT32_MAX / 2 ? UINT32_MAX : tdc->heap_capacity * 2u,
-			std::max(required_heap_bytes, three_quarters));
-		if (new_heap > usable - tdc->row_width)
-			new_heap = usable - tdc->row_width;
+		const uint32_t max_heap = usable - tdc->row_width;
+		uint32_t new_heap = 0;
+		if (tdc->heap_capacity == 0)
+		{
+			/* First non-inline string seen in a densely packed segment: size
+			 * heap proportionally to (row_width vs required_heap_bytes) while
+			 * keeping enough row slots for mixed inline + long-string batches
+			 * (up to 1/8 of usable bytes for row slots). */
+			const uint64_t est_row = static_cast<uint64_t>(tdc->row_width) + required_heap_bytes;
+			const uint64_t base_rows = std::max<uint64_t>(1u, usable / std::max<uint64_t>(1u, est_row));
+			const uint64_t mixed_cap = std::max<uint64_t>(1u, (usable / 8u) / std::max<uint64_t>(1u, tdc->row_width));
+			const uint64_t ideal_rows = std::min<uint64_t>(
+				65535u, std::max<uint64_t>(base_rows, std::min<uint64_t>(base_rows * 4u, mixed_cap)));
+			const uint64_t ideal_heap = usable - ideal_rows * tdc->row_width;
+			new_heap = static_cast<uint32_t>(std::min<uint64_t>(ideal_heap, max_heap));
+		}
+		else
+		{
+			const uint32_t three_quarters = (usable * 3u) / 4u;
+			const uint64_t base_grow = static_cast<uint64_t>(tdc->heap_capacity) * 2u;
+			const uint64_t cap_grow = std::max<uint64_t>(required_heap_bytes, three_quarters);
+			new_heap = static_cast<uint32_t>(std::min<uint64_t>(base_grow, cap_grow));
+		}
+		if (new_heap > max_heap)
+			new_heap = max_heap;
 		if (new_heap < required_heap_bytes)
 			new_heap = required_heap_bytes;
 		tdc->heap_capacity = new_heap;

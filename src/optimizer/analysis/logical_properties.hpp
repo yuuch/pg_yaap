@@ -70,6 +70,7 @@ bool IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 
 bool SubtreeContainsDelimGet(const LogicalOperator *op) noexcept;
 bool SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept;
+bool SubtreeContainsNoExecAcl(const LogicalOperator *op) noexcept;
 bool SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept;
 
 void CollectKnownOutputConstants(

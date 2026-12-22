@@ -48,7 +48,8 @@ bool YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
                                        YaapSharedSegmentDesc *segment,
                                        SharedFileSet *spill_fileset,
                                        MemoryContext mcxt,
-                                       const char *file_prefix_tag = "seg");
+                                       const char *file_prefix_tag = "seg",
+                                       YaapSpillStore *shared_spill = nullptr);
 
 uint32_t YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                         YaapBufferSharedState *buffer_state,
@@ -58,7 +59,8 @@ uint32_t YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                         MemoryContext mcxt,
                                         const char *file_prefix_tag,
                                         bool force,
-                                        bool stop_when_under_soft_limit = true);
+                                        bool stop_when_under_soft_limit = true,
+                                        YaapSpillStore *shared_spill = nullptr);
 
 void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                     YaapBufferSharedState *buffer_state,
@@ -73,7 +75,8 @@ void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                     const std::function<void()> &on_wait_poll,
                                     const char *err_ctx,
                                     uint32_t max_attempts = 50000,
-                                    const std::function<bool()> &on_try_evict = {});
+                                    const std::function<bool()> &on_try_evict = {},
+                                    YaapSpillStore *shared_spill = nullptr);
 
 [[nodiscard]] uint32_t YaapSegmentRetireChain(dsa_area *dsa,
                                               YaapBufferSharedState *buffer_state,

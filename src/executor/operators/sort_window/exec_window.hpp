@@ -71,12 +71,16 @@ public:
 	buffer::YaapBufferSharedState *budget = nullptr;
 	PgVector<buffer::YaapSegmentedTdc> writers;
 	PgVector<uint8_t> initialized;
+	PgVector<uint64_t> last_used;
+	uint64_t lru_clock = 0;
 	PgVector<WindowLocalTopKBuffer> topk_bufs;
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 
 class WindowGlobalSourceState final : public GlobalSourceState {
 public:
 	const TupleDataLayout *layout = nullptr;
+	dsa_pointer            layout_dp = InvalidDsaPointer;
 	const uint16_t        *partition_keys = nullptr;
 	uint16_t               n_partition_keys = 0;
 	const SortKeyDesc     *order_keys = nullptr;
@@ -108,24 +112,36 @@ struct WindowFuncOutputCol {
 	PgVector<uint8_t> nulls;
 };
 
+struct WindowPendingSubPart {
+	dsa_pointer arena_dp = InvalidDsaPointer;
+	dsa_pointer first_desc_dp = InvalidDsaPointer;
+	uint64_t    bytes = 0;
+	uint32_t    rehash_depth = 0;
+};
+
 class WindowLocalSourceState final : public LocalSourceState {
 public:
-	explicit WindowLocalSourceState(dsa_area *dsa, WindowSharedPayload *payload = nullptr)
-		: dsa_(dsa), payload_(payload) {}
-	~WindowLocalSourceState() override { ReleaseCurrentPartition(false, nullptr); }
+	explicit WindowLocalSourceState(dsa_area *dsa,
+	                                WindowSharedPayload *payload = nullptr,
+	                                buffer::YaapBufferSharedState *budget = nullptr)
+		: dsa_(dsa), payload_(payload), budget_(budget) {}
+	~WindowLocalSourceState() override;
 
 	void ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget);
 
 	dsa_area *dsa_ = nullptr;
 	WindowSharedPayload *payload_ = nullptr;
+	buffer::YaapBufferSharedState *budget_ = nullptr;
 	bool holding_pinner_ = false;
 	uint64_t reserved_pin_bytes_ = 0;
 	PgVector<WindowPinnedSeg> pinned_segs;
+	PgVector<WindowPendingSubPart> pending_sub_parts;
 	PgVector<WindowRowPtr> rows;
 	PgVector<WindowFuncOutputCol> func_outputs;
 	size_t emit_cursor = 0;
 	bool active = false;
 	bool finished = false;
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 
 class ExecWindow final : public ExecOperator {

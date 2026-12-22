@@ -611,13 +611,23 @@ FilterPushdown::PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_pla
 		}
 		if (!derived_left_filters.empty())
 		{
+			std::set<size_t> saved_anc = ancestor_referenced_tables_;
+			for (const auto &kf : keep_filters)
+				if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+			for (const auto &df : derived_right_filters)
+				if (df) CollectReferencedTables(df.get(), ancestor_referenced_tables_);
 			cross->children[0] =
 				Rewrite(MakeFilterNode(std::move(cross->children[0]), std::move(derived_left_filters)));
+			ancestor_referenced_tables_ = std::move(saved_anc);
 		}
 		if (!derived_right_filters.empty())
 		{
+			std::set<size_t> saved_anc = ancestor_referenced_tables_;
+			for (const auto &kf : keep_filters)
+				if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
 			cross->children[1] =
 				Rewrite(MakeFilterNode(std::move(cross->children[1]), std::move(derived_right_filters)));
+			ancestor_referenced_tables_ = std::move(saved_anc);
 		}
 	}
 
@@ -1038,8 +1048,20 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		}
 	} ancestor_guard{ancestor_referenced_tables_, std::move(saved_ancestor_tables)};
 
-	for (auto &child : plan->children)
-		child = Rewrite(std::move(child));
+	{
+		std::set<size_t> saved_before_children = ancestor_referenced_tables_;
+		if (plan->type == LogicalOperatorType::LOGICAL_FILTER)
+		{
+			for (const auto &e : static_cast<const LogicalFilter *>(plan.get())->expressions)
+			{
+				if (e)
+					CollectReferencedTables(e.get(), ancestor_referenced_tables_);
+			}
+		}
+		for (auto &child : plan->children)
+			child = Rewrite(std::move(child));
+		ancestor_referenced_tables_ = std::move(saved_before_children);
+	}
 
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
@@ -1285,8 +1307,18 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 						}
 						if (!derived_right_filters.empty())
 						{
+							std::set<size_t> saved_anc = ancestor_referenced_tables_;
+							for (const auto &kf : keep_filters)
+								if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+							for (const auto &lf : left_filters)
+								if (lf) CollectReferencedTables(lf.get(), ancestor_referenced_tables_);
+							for (const auto &rf : right_filters)
+								if (rf) CollectReferencedTables(rf.get(), ancestor_referenced_tables_);
+							for (const auto &jc : join->conditions)
+								if (jc) CollectReferencedTables(jc.get(), ancestor_referenced_tables_);
 							join->children[1] = Rewrite(MakeFilterNode(
 								std::move(join->children[1]), std::move(derived_right_filters)));
+							ancestor_referenced_tables_ = std::move(saved_anc);
 						}
 					}
 				}
@@ -1860,6 +1892,27 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					{
 						if (rf)
 							CollectReferencedTables(rf.get(), ancestor_referenced_tables_);
+					}
+					if (inner_plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+						inner_plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+						inner_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+					{
+						for (const auto &jc :
+							 static_cast<const LogicalComparisonJoin *>(inner_plan.get())->conditions)
+						{
+							if (jc)
+								CollectReferencedTables(jc.get(), ancestor_referenced_tables_);
+						}
+						if (inner_plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+							inner_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+						{
+							for (const auto &cc :
+								 static_cast<const LogicalDependentJoin *>(inner_plan.get())
+									 ->correlated_columns)
+							{
+								ancestor_referenced_tables_.insert(cc.table_index.index);
+							}
+						}
 					}
 					inner_plan->children[target_side] =
 						Rewrite(MakeFilterNode(std::move(join_plan), std::move(pushed_filters)));

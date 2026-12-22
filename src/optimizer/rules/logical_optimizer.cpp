@@ -173,6 +173,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	if (const_prop_changed) {
 		FoldConstantNullExpressionsInPlan(plan.get());
 		PruneConstantOrderKeysInPlan(plan);
+		RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
 	}
 
 	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);

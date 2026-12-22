@@ -535,8 +535,16 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			if (!positional_outputs && proj->expressions.size() > 1)
 			{
 				const size_t n = proj->expressions.size();
+				const bool sync_names = (proj->output_names.size() == n);
+				const bool sync_keys = (proj->output_semantic_keys.size() == n);
 				std::vector<size_t> kept_indices;
 				kept_indices.reserve(n);
+				/* Deduplicate identical pass-through column references within a
+				 * non-positional projection so downstream pipeline breakers
+				 * (Window, Order, Materialize, Join) do not materialize/spill
+				 * redundant copies of wide columns (e.g. TOAST text). */
+				std::map<BindingKey, size_t> dedup_colref_to_new_idx;
+				std::vector<std::pair<size_t, size_t>> duplicate_remaps;
 				for (size_t idx = 0; idx < n; ++idx)
 				{
 					const bool is_ref = all_refs.count({proj->table_index.index, idx}) > 0;
@@ -547,8 +555,40 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 						 ProjectionExprRefsThrowingWindow(
 							 proj->expressions[idx].get(),
 							 proj->children.empty() ? nullptr : proj->children[0].get()));
-					if (is_ref || must_preserve)
-						kept_indices.push_back(idx);
+					if (!is_ref && !must_preserve)
+						continue;
+					if (proj->expressions[idx] &&
+						proj->expressions[idx]->type == ExpressionType::BOUND_COLUMN_REF)
+					{
+						const auto *cref =
+							static_cast<const BoundColumnRefExpression *>(proj->expressions[idx].get());
+						const BindingKey src_key{cref->binding.table_index.index,
+												 cref->binding.column_index.index};
+						auto it = dedup_colref_to_new_idx.find(src_key);
+						if (it != dedup_colref_to_new_idx.end())
+						{
+							const size_t first_old_idx = kept_indices[it->second];
+							const auto *first_cref = static_cast<const BoundColumnRefExpression *>(
+								proj->expressions[first_old_idx].get());
+							const bool same_key =
+								!sync_keys ||
+								proj->output_semantic_keys[idx] ==
+									proj->output_semantic_keys[first_old_idx];
+							if (first_cref &&
+								first_cref->return_type == cref->return_type &&
+								first_cref->not_null == cref->not_null &&
+								same_key)
+							{
+								duplicate_remaps.emplace_back(idx, it->second);
+								continue;
+							}
+						}
+						else
+						{
+							dedup_colref_to_new_idx.emplace(src_key, kept_indices.size());
+						}
+					}
+					kept_indices.push_back(idx);
 				}
 				if (kept_indices.empty())
 				{
@@ -560,8 +600,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				}
 				if (kept_indices.size() < n)
 				{
-					const bool sync_names = (proj->output_names.size() == n);
-					const bool sync_keys = (proj->output_semantic_keys.size() == n);
 					std::vector<std::unique_ptr<Expression>> new_exprs;
 					std::vector<std::string> new_names;
 					std::vector<std::string> new_keys;
@@ -587,6 +625,11 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 							remapped[{proj->table_index.index, old_idx}] =
 								ColumnBinding{proj->table_index, ProjectionIndex{new_idx}};
 						}
+					}
+					for (const auto &[dup_old_idx, target_new_idx] : duplicate_remaps)
+					{
+						remapped[{proj->table_index.index, dup_old_idx}] =
+							ColumnBinding{proj->table_index, ProjectionIndex{target_new_idx}};
 					}
 					proj->expressions = std::move(new_exprs);
 					if (sync_names)

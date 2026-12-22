@@ -28,20 +28,27 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 		}
 	}
 	op->estimated_cardinality = 0;
+	auto keep_acl_and_prepend_false = [](std::vector<std::unique_ptr<Expression>> &exprs) {
+		std::vector<std::unique_ptr<Expression>> next;
+		next.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+		for (auto &e : exprs)
+		{
+			if (ExprContainsNoExecAcl(e.get()))
+				next.push_back(std::move(e));
+		}
+		exprs = std::move(next);
+	};
 	if (op->type == LogicalOperatorType::LOGICAL_GET)
 	{
 		auto *get = static_cast<LogicalGet *>(op);
-		get->filters.clear();
-		get->filters.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+		keep_acl_and_prepend_false(get->filters);
 		return;
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
 		(clear_onetime_gates || !preserve_limit_barrier || IsSubtreeStaticallyEmpty(op)))
 	{
 		auto *filter = static_cast<LogicalFilter *>(op);
-		filter->expressions.clear();
-		filter->expressions.push_back(
-			std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+		keep_acl_and_prepend_false(filter->expressions);
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
 	{

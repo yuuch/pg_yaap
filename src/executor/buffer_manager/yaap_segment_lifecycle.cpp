@@ -75,7 +75,8 @@ YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
                                   YaapSharedSegmentDesc *segment,
                                   SharedFileSet *spill_fileset,
                                   MemoryContext mcxt,
-                                  const char *file_prefix_tag)
+                                  const char *file_prefix_tag,
+                                  YaapSpillStore *shared_spill)
 {
 	if (dsa == nullptr || buffer_state == nullptr || segment == nullptr ||
 	    !DsaPointerIsValid(arena_dp))
@@ -87,17 +88,24 @@ YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
 	const char *tag = (file_prefix_tag != nullptr && file_prefix_tag[0] != '\0')
 		? file_prefix_tag
 		: "seg";
-	YaapSpillStore spill(mcxt);
+	YaapSpillStore fallback_spill(mcxt);
 	YaapSpillStore *spill_ptr = nullptr;
 	if (segment->spill_extent.file_name[0] == '\0')
 	{
-		if (spill_fileset == nullptr)
-			return false;
-		char prefix[96];
-		std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
-		              tag, segment->segment_id, segment->generation);
-		spill.AttachSharedFileSet(spill_fileset, prefix);
-		spill_ptr = &spill;
+		if (shared_spill != nullptr)
+		{
+			spill_ptr = shared_spill;
+		}
+		else
+		{
+			if (spill_fileset == nullptr)
+				return false;
+			char prefix[96];
+			std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
+			              tag, segment->segment_id, segment->generation);
+			fallback_spill.AttachSharedFileSet(spill_fileset, prefix);
+			spill_ptr = &fallback_spill;
+		}
 	}
 	const YaapSegmentHandle handle{
 		segment->arena_id, segment->segment_id, segment->generation};
@@ -117,13 +125,22 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                MemoryContext mcxt,
                                const char *file_prefix_tag,
                                bool force,
-                               bool stop_when_under_soft_limit)
+                               bool stop_when_under_soft_limit,
+                               YaapSpillStore *shared_spill)
 {
 	if (dsa == nullptr || buffer_state == nullptr ||
 	    !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
 		return 0;
 	if (!force && !YaapBufferOverSoftLimit(buffer_state))
 		return 0;
+
+	YaapSpillStore chain_spill(mcxt);
+	YaapSpillStore *spill_ptr = shared_spill;
+	if (spill_ptr == nullptr && spill_fileset != nullptr)
+	{
+		chain_spill.AttachSharedFileSet(spill_fileset, file_prefix_tag);
+		spill_ptr = &chain_spill;
+	}
 
 	uint32_t spilled_count = 0;
 	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
@@ -136,7 +153,8 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
 		    static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
 		{
 			if (!YaapSegmentSpillSingleIfPublished(
-					dsa, buffer_state, arena_dp, segment, spill_fileset, mcxt, file_prefix_tag))
+					dsa, buffer_state, arena_dp, segment, spill_fileset, mcxt,
+					file_prefix_tag, spill_ptr))
 				break;
 			++spilled_count;
 			if (!force && stop_when_under_soft_limit && !YaapBufferOverSoftLimit(buffer_state))
@@ -161,7 +179,8 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                const std::function<void()> &on_wait_poll,
                                const char *err_ctx,
                                uint32_t max_attempts,
-                               const std::function<bool()> &on_try_evict)
+                               const std::function<bool()> &on_try_evict,
+                               YaapSpillStore *shared_spill)
 {
 	const char *ctx_label = (err_ctx != nullptr) ? err_ctx : "segment";
 	if (dsa == nullptr || segment == nullptr || !DsaPointerIsValid(arena_dp) ||
@@ -178,14 +197,19 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 		const uint32_t st = pg_atomic_read_u32(&segment->state);
 		if (st == static_cast<uint32_t>(YaapSharedSegmentState::SPILLED))
 		{
-			if (spill_fileset == nullptr)
+			if (spill_fileset == nullptr && shared_spill == nullptr)
 				YAAP_ERROR("pg_yaap: %s spill fileset missing", ctx_label);
-			YaapSpillStore spill(mcxt);
-			spill.AttachSharedFileSet(spill_fileset, segment->spill_extent.file_name);
+			YaapSpillStore fallback_spill(mcxt);
+			YaapSpillStore *spill_ptr = shared_spill;
+			if (spill_ptr == nullptr)
+			{
+				fallback_spill.AttachSharedFileSet(spill_fileset, segment->spill_extent.file_name);
+				spill_ptr = &fallback_spill;
+			}
 			if (yaap::postgres::InvokePgKernelCall([&]() {
 					return YaapSharedSegmentReload(
 						dsa, buffer_state, handle, arena_dp,
-						&spill, segment->spill_extent, lease);
+						spill_ptr, segment->spill_extent, lease);
 				}))
 				return;
 			if (buffer_state != nullptr)

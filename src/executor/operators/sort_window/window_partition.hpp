@@ -46,28 +46,50 @@ uint64_t HashChunkPartitionKeys(const TupleDataLayout *layout,
                                 const PipelineChunk &in,
                                 uint16_t row);
 
+uint64_t HashTdcRowPartitionKeys(const TupleDataLayout *layout,
+                                 const uint16_t *part_keys,
+                                 uint16_t n_part_keys,
+                                 const TupleDataCollection *tdc,
+                                 const uint8_t *row,
+                                 uint64_t seed);
+
+void RepartitionOversizedWindowBucket(ExecCtx &ctx,
+                                      const WindowGlobalSourceState &global,
+                                      WindowLocalSourceState &local,
+                                      const PgVector<std::pair<dsa_pointer, dsa_pointer>> &input_chains,
+                                      uint32_t rehash_depth,
+                                      PgVector<WindowPendingSubPart> &out_sub_parts);
+
+buffer::YaapSpillStore *EnsureWindowSpillStore(ExecCtx &ctx,
+                                               std::unique_ptr<buffer::YaapSpillStore> &slot);
+
 void SpillWindowSegments(ExecCtx &ctx,
                          dsa_pointer arena_dp,
                          dsa_pointer first_desc_dp,
-                         bool force);
+                         bool force,
+                         buffer::YaapSpillStore *shared_spill = nullptr);
 
 void AcquireWindowSegmentRead(ExecCtx &ctx,
                               dsa_pointer arena_dp,
                               buffer::YaapSharedSegmentDesc *segment,
-                              buffer::YaapSharedSegmentReadLease *lease);
+                              buffer::YaapSharedSegmentReadLease *lease,
+                              buffer::YaapSpillStore *shared_spill = nullptr);
 
 void EnsureWindowWriterInitialized(ExecCtx &ctx,
                                    const WindowGlobalSinkState &global,
                                    WindowLocalSinkState &local,
                                    uint32_t part,
-                                   dsa_pointer arena_dp);
+                                   dsa_pointer arena_dp,
+                                   uint32_t first_row_heap = 0);
 
 void AcquireWindowTdcAppendSlot(ExecCtx &ctx,
                                 buffer::YaapBufferSharedState *budget,
-                                buffer::YaapSegmentedTdc &writer,
+                                WindowLocalSinkState &local,
+                                uint32_t part,
                                 uint32_t heap,
                                 TupleDataCollection **out_store,
-                                uint8_t **out_row);
+                                uint8_t **out_row,
+                                buffer::YaapSpillStore *shared_spill = nullptr);
 
 inline int
 CompareSortStrings(const char *lhs_ptr,
