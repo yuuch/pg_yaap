@@ -89,9 +89,40 @@ CompileWindowNode(const PhysicalWindow &window,
 		return false;
 	}
 
-	std::vector<ColumnRef> effective_cols = child.cols;
-	std::vector<ColumnSchema> effective_schema = child.schema;
-	std::vector<yaap::PhysicalOperator::OutputColumn> effective_outputs = child.outputs;
+	std::vector<ColumnRef> kept_child_cols;
+	std::vector<ColumnSchema> kept_child_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> kept_child_outputs;
+	if (window.has_required_child_bindings && !window.required_child_bindings.empty())
+	{
+		auto is_req = [&](const ColumnRef &b) {
+			for (const auto &rb : window.required_child_bindings)
+			{
+				if (rb == b)
+					return true;
+			}
+			return false;
+		};
+		for (size_t i = 0; i < child.cols.size() && i < child.schema.size(); ++i)
+		{
+			if (is_req(child.cols[i]))
+			{
+				kept_child_cols.push_back(child.cols[i]);
+				kept_child_schema.push_back(child.schema[i]);
+				if (i < child.outputs.size())
+					kept_child_outputs.push_back(child.outputs[i]);
+			}
+		}
+	}
+	if (kept_child_cols.empty())
+	{
+		kept_child_cols = child.cols;
+		kept_child_schema = child.schema;
+		kept_child_outputs = child.outputs;
+	}
+
+	std::vector<ColumnRef> effective_cols = kept_child_cols;
+	std::vector<ColumnSchema> effective_schema = kept_child_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> effective_outputs = kept_child_outputs;
 	yaap::core::ExprProgram project_prog;
 	std::vector<MaterializedOptExpr> materialized_exprs;
 	uint16_t next_slot = NextFreeSlot(child.schema);
@@ -539,9 +570,9 @@ CompileWindowNode(const PhysicalWindow &window,
 		win_desc.body.window.rank_limit = window.rank_limit;
 		out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
 	}
-	out.cols = child.cols;
-	out.schema = child.schema;
-	out.outputs = child.outputs;
+	out.cols = std::move(kept_child_cols);
+	out.schema = std::move(kept_child_schema);
+	out.outputs = std::move(kept_child_outputs);
 	for (size_t w = 0; w < n_wfuncs; ++w)
 	{
 		const yaap::ColumnBinding wb{window.table_index, yaap::ProjectionIndex{w}};

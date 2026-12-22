@@ -242,6 +242,8 @@ public:
     std::vector<bool> order_nulls_first;
     std::vector<PhysicalPreProjection> pre_projections;
     uint64_t rank_limit = 0;
+    std::vector<ColumnBinding> required_child_bindings;
+    bool has_required_child_bindings = false;
 
     PhysicalWindow(TableIndex table_index,
                    std::vector<std::string> function_names,

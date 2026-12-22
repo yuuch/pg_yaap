@@ -1095,7 +1095,21 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 					win_own_outputs.push_back(oc);
 				}
 			}
-			win.outputs = win.children[0]->outputs;
+			if (required_from_parent != nullptr && !required_from_parent->empty() && !child_req.empty()) {
+				win.required_child_bindings = child_req;
+				win.has_required_child_bindings = true;
+				win.outputs.clear();
+				for (const auto& oc : win.children[0]->outputs) {
+					if (ContainsBinding(child_req, oc.binding)) {
+						win.outputs.push_back(oc);
+					}
+				}
+				if (win.outputs.empty()) {
+					win.outputs = win.children[0]->outputs;
+				}
+			} else {
+				win.outputs = win.children[0]->outputs;
+			}
 			win.outputs.insert(win.outputs.end(), win_own_outputs.begin(), win_own_outputs.end());
 			return;
 		}

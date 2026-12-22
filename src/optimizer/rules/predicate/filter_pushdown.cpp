@@ -448,6 +448,15 @@ PushJoinConditionFilters(FilterPushdown &rewriter, std::unique_ptr<LogicalOperat
 
 	auto *join = static_cast<LogicalComparisonJoin *>(join_plan.get());
 	SplitConjunctionList(join->conditions);
+	if (join->join_type == JOIN_INNER && !join->dependent)
+	{
+		join->conditions.erase(
+			std::remove_if(join->conditions.begin(), join->conditions.end(),
+						   [](const std::unique_ptr<Expression> &e) {
+							   return IsExpressionStaticallyTrue(e.get());
+						   }),
+			join->conditions.end());
+	}
 
 	std::set<size_t> left_tables;
 	std::set<size_t> right_tables;
@@ -682,6 +691,158 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 	std::vector<std::unique_ptr<Expression>> keep_filters;
 	std::vector<std::unique_ptr<Expression>> push_filters;
 	std::vector<std::unique_ptr<Expression>> zero_table_gate_filters;
+
+	/*
+	 * When a projection wraps an INNER JOIN or CROSS PRODUCT, also allow
+	 * substituting single-use non-volatile scalar projection expressions into
+	 * an outer filter if the rewritten filter references only one side of that
+	 * join. Pushing the filter below the join avoids multiplying expensive
+	 * scalar calls (e.g. full-text/regex) by the cardinality of the other side.
+	 */
+	const LogicalOperator *proj_child = projection->children[0].get();
+	bool proj_over_inner_or_cross = false;
+	std::set<size_t> proj_child_left_tables;
+	std::set<size_t> proj_child_right_tables;
+	if (proj_child && proj_child->children.size() == 2 &&
+		proj_child->children[0] && proj_child->children[1] &&
+		(proj_child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		 (proj_child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		  !static_cast<const LogicalComparisonJoin *>(proj_child)->dependent &&
+		  static_cast<const LogicalComparisonJoin *>(proj_child)->join_type == JOIN_INNER)))
+	{
+		proj_over_inner_or_cross = true;
+		CollectOutputTables(proj_child->children[0].get(), proj_child_left_tables);
+		CollectOutputTables(proj_child->children[1].get(), proj_child_right_tables);
+	}
+	auto is_non_volatile_scalar_proj_expr = [](auto &&self, const Expression *e) -> bool {
+		if (!e)
+			return false;
+		switch (e->type)
+		{
+			case ExpressionType::BOUND_COLUMN_REF:
+			case ExpressionType::BOUND_CONSTANT:
+			case ExpressionType::BOUND_SQL_VALUE:
+			case ExpressionType::BOUND_PARAM:
+				return true;
+			case ExpressionType::BOUND_FUNCTION: {
+				const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+				if (fn->winref != 0 || fn->filter_expr != nullptr)
+					return false;
+				if (fn->bound_fn.IsValid() &&
+					!fn->bound_fn.properties.deterministic &&
+					(fn->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0)
+				{
+					return false;
+				}
+				for (const auto &ch : fn->children)
+					if (!self(self, ch.get()))
+						return false;
+				return true;
+			}
+			case ExpressionType::BOUND_CAST: {
+				const auto *cast = static_cast<const BoundCastExpression *>(e);
+				if (cast->bound_fn.IsValid() &&
+					!cast->bound_fn.properties.deterministic &&
+					(cast->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0)
+				{
+					return false;
+				}
+				return self(self, cast->child.get());
+			}
+			case ExpressionType::BOUND_CONJUNCTION: {
+				const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+				for (const auto &ch : conj->children)
+					if (!self(self, ch.get()))
+						return false;
+				return true;
+			}
+			case ExpressionType::BOUND_CASE: {
+				const auto *c = static_cast<const BoundCaseExpression *>(e);
+				for (const auto &chk : c->case_checks)
+				{
+					if (!self(self, chk.when_expr.get()) || !self(self, chk.then_expr.get()))
+						return false;
+				}
+				return !c->else_expr || self(self, c->else_expr.get());
+			}
+			default:
+				return false;
+		}
+	};
+	auto can_rewrite_single_side_scalar_filter = [&](const Expression *expr) -> bool {
+		if (!proj_over_inner_or_cross || !expr)
+			return false;
+		std::map<BindingKey, size_t> ref_counts;
+		bool ok = true;
+		auto walk = [&](auto &&self, const Expression *e) -> void {
+			if (!ok || !e)
+			{
+				ok = false;
+				return;
+			}
+			switch (e->type)
+			{
+				case ExpressionType::BOUND_COLUMN_REF: {
+					const BindingKey bk = ToBindingKey(
+						static_cast<const BoundColumnRefExpression *>(e)->binding);
+					auto it = replacements.find(bk);
+					if (it == replacements.end())
+						return;
+					if (!is_non_volatile_scalar_proj_expr(is_non_volatile_scalar_proj_expr, it->second))
+					{
+						ok = false;
+						return;
+					}
+					if (it->second->type != ExpressionType::BOUND_COLUMN_REF &&
+						it->second->type != ExpressionType::BOUND_CONSTANT &&
+						++ref_counts[bk] > 1)
+					{
+						ok = false;
+					}
+					return;
+				}
+				case ExpressionType::BOUND_CONSTANT:
+				case ExpressionType::BOUND_SQL_VALUE:
+				case ExpressionType::BOUND_PARAM:
+					return;
+				case ExpressionType::BOUND_FUNCTION: {
+					const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+					if (fn->winref != 0 || fn->filter_expr != nullptr)
+					{
+						ok = false;
+						return;
+					}
+					for (const auto &ch : fn->children)
+						self(self, ch.get());
+					return;
+				}
+				case ExpressionType::BOUND_CAST:
+					self(self, static_cast<const BoundCastExpression *>(e)->child.get());
+					return;
+				case ExpressionType::BOUND_CONJUNCTION:
+					for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
+						self(self, ch.get());
+					return;
+				case ExpressionType::BOUND_CASE: {
+					const auto *c = static_cast<const BoundCaseExpression *>(e);
+					for (const auto &chk : c->case_checks)
+					{
+						self(self, chk.when_expr.get());
+						self(self, chk.then_expr.get());
+					}
+					if (c->else_expr)
+						self(self, c->else_expr.get());
+					return;
+				}
+				default:
+					ok = false;
+					return;
+			}
+		};
+		walk(walk, expr);
+		return ok;
+	};
+
 	for (auto &expression : filter->expressions)
 	{
 		if (CanRewriteProjectionFilter(expression.get(), replacements))
@@ -690,6 +851,20 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 			if (!IsExpressionStaticallyTrue(rewritten.get()))
 				push_filters.push_back(std::move(rewritten));
 			continue;
+		}
+		if (can_rewrite_single_side_scalar_filter(expression.get()))
+		{
+			auto rewritten = CloneExpressionWithExpressionReplacements(expression.get(), replacements);
+			std::set<size_t> refs;
+			CollectReferencedTables(rewritten.get(), refs);
+			if (!refs.empty() &&
+				(IsSubset(refs, proj_child_left_tables) ||
+				 IsSubset(refs, proj_child_right_tables)))
+			{
+				if (!IsExpressionStaticallyTrue(rewritten.get()))
+					push_filters.push_back(std::move(rewritten));
+				continue;
+			}
 		}
 		size_t filter_budget = 64;
 		if (can_extract_pulled_up_gate &&
@@ -1079,6 +1254,14 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 
 	auto *filter = static_cast<LogicalFilter *>(plan.get());
 	SplitConjunctions(filter->expressions);
+	filter->expressions.erase(
+		std::remove_if(filter->expressions.begin(), filter->expressions.end(),
+					   [](const std::unique_ptr<Expression> &e) {
+						   return IsExpressionStaticallyTrue(e.get());
+					   }),
+		filter->expressions.end());
+	if (filter->expressions.empty())
+		return std::move(plan->children[0]);
 
 	if (plan->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
 		plan->children[0]->children.size() == 1 &&
@@ -1817,13 +2000,13 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					!other_side_can_filter_rows ||
 					inner_is_nongated_cross ||
 					(inner_is_unguarded_delim_join && chain_all_safe) ||
-					(inner_is_plain_inner_join && chain_all_safe &&
+					((inner_is_plain_inner_join || inner_is_cross) && chain_all_safe &&
 					 inner_op->children[1]->estimated_cardinality > 0 &&
 					 !IsSubtreeStaticallyEmpty(inner_op->children[1].get()) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[1].get()));
 				const bool allow_throwing_on_right =
 					!other_side_can_filter_rows ||
-					(inner_is_plain_inner_join && chain_all_safe &&
+					((inner_is_plain_inner_join || inner_is_cross) && chain_all_safe &&
 					 inner_op->children[0]->estimated_cardinality > 0 &&
 					 !IsSubtreeStaticallyEmpty(inner_op->children[0].get()) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[0].get()));
@@ -2144,6 +2327,166 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 						const uint64_t lim = static_cast<uint64_t>(eff_k);
 						win->rank_limit =
 							(win->rank_limit == 0) ? lim : std::min(win->rank_limit, lim);
+					}
+				}
+			}
+		}
+
+		/*
+		 * For unordered ROW_NUMBER() OVER (PARTITION BY p...) <= K above a
+		 * CROSS_PRODUCT(U, C) where U is disjoint from the partition keys and
+		 * C contains all partition keys:
+		 *   min(|C_g| * |U|, K) == min(min(|C_g|, K) * min(|U|, K), K)
+		 * (and 0 iff |C_g| == 0 or |U| == 0).
+		 * Capping U to LIMIT K and C to K rows per partition avoids exploding
+		 * the cross product by |C| * |U| before the outer window drops rows > K.
+		 */
+		if (win->rank_limit > 0 && win->rank_limit <= 65536 &&
+			win->orders.empty() && !win->partitions.empty() &&
+			win->window_exprs.size() == 1 &&
+			win->window_exprs[0].kind == WindowFunctionKind::ROW_NUMBER &&
+			win->children[0] != nullptr)
+		{
+			LogicalProjection *mid_proj = nullptr;
+			LogicalOperator *cross = win->children[0].get();
+			if (cross->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+				cross->children.size() == 1 && cross->children[0] != nullptr)
+			{
+				mid_proj = static_cast<LogicalProjection *>(cross);
+				cross = mid_proj->children[0].get();
+			}
+			if (cross && cross->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+				cross->children.size() == 2 && cross->children[0] && cross->children[1])
+			{
+				std::map<BindingKey, Expression *> proj_replacements;
+				if (mid_proj)
+				{
+					for (size_t i = 0; i < mid_proj->expressions.size(); ++i)
+					{
+						if (mid_proj->expressions[i])
+						{
+							proj_replacements[{mid_proj->table_index.index, i}] =
+								mid_proj->expressions[i].get();
+						}
+					}
+				}
+				std::vector<std::unique_ptr<Expression>> remapped_parts;
+				std::set<size_t> part_tables;
+				bool parts_ok = true;
+				for (const auto &p : win->partitions)
+				{
+					if (!p)
+					{
+						parts_ok = false;
+						break;
+					}
+					std::unique_ptr<Expression> rp;
+					if (mid_proj)
+					{
+						if (!CanRewriteProjectionFilter(p.get(), proj_replacements))
+						{
+							parts_ok = false;
+							break;
+						}
+						rp = CloneExpressionWithExpressionReplacements(p.get(), proj_replacements);
+					}
+					else
+					{
+						rp = p->Copy();
+					}
+					if (!rp || ExprMayThrow(rp.get()))
+					{
+						parts_ok = false;
+						break;
+					}
+					CollectReferencedTables(rp.get(), part_tables);
+					remapped_parts.push_back(std::move(rp));
+				}
+				if (parts_ok && !part_tables.empty())
+				{
+					std::set<size_t> t0;
+					std::set<size_t> t1;
+					CollectOutputTables(cross->children[0].get(), t0);
+					CollectOutputTables(cross->children[1].get(), t1);
+					auto disjoint = [](const std::set<size_t> &a, const std::set<size_t> &b) {
+						for (size_t x : a)
+						{
+							if (b.find(x) != b.end())
+								return false;
+						}
+						return true;
+					};
+					int u_idx = -1;
+					if (disjoint(part_tables, t0) && IsSubset(part_tables, t1))
+						u_idx = 0;
+					else if (disjoint(part_tables, t1) && IsSubset(part_tables, t0))
+						u_idx = 1;
+
+					if (u_idx >= 0)
+					{
+						const int c_idx = 1 - u_idx;
+						LogicalOperator *u_side = cross->children[u_idx].get();
+						LogicalOperator *c_side = cross->children[c_idx].get();
+						if (!IsSubplanProvablyAtMostOneRow(u_side) &&
+							!IsSubplanProvablyAtMostOneRow(c_side) &&
+							IsSubplanGuaranteedNonThrowing(u_side, /*allow_single_join_if_at_most_one=*/true) &&
+							!SubtreeContainsDelimGet(u_side) &&
+							!SubtreeContainsRecursiveCte(u_side))
+						{
+							const uint64_t k = win->rank_limit;
+							if (u_side->type != LogicalOperatorType::LOGICAL_LIMIT)
+							{
+								auto lim = std::make_unique<LogicalLimit>();
+								lim->limit_count = std::make_unique<BoundConstantExpression>(
+									core::Value::Bigint(static_cast<int64_t>(k)));
+								lim->estimated_cardinality = std::min<size_t>(
+									u_side->estimated_cardinality, static_cast<size_t>(k));
+								lim->children.push_back(std::move(cross->children[u_idx]));
+								cross->children[u_idx] = std::move(lim);
+							}
+
+							bool c_already_capped = false;
+							if (c_side->type == LogicalOperatorType::LOGICAL_FILTER &&
+								c_side->children.size() == 1 && c_side->children[0] &&
+								c_side->children[0]->type == LogicalOperatorType::LOGICAL_WINDOW)
+							{
+								const auto *cw = static_cast<const LogicalWindow *>(c_side->children[0].get());
+								if (cw->rank_limit > 0 && cw->rank_limit <= k)
+									c_already_capped = true;
+							}
+							if (!c_already_capped)
+							{
+								const TableIndex inner_win_ti = AllocTableIndex();
+								auto inner_win = std::make_unique<LogicalWindow>(inner_win_ti);
+								inner_win->estimated_cardinality = c_side->estimated_cardinality;
+								inner_win->rank_limit = k;
+								WindowExprNode wn;
+								wn.function_name = "row_number";
+								wn.kind = WindowFunctionKind::ROW_NUMBER;
+								wn.return_type = core::LogicalType::Bigint();
+								wn.output_name = "cross_cap_rownum";
+								inner_win->function_names.push_back(wn.function_name);
+								inner_win->output_names.push_back(wn.output_name);
+								inner_win->window_exprs.push_back(std::move(wn));
+								inner_win->partitions = std::move(remapped_parts);
+								inner_win->children.push_back(std::move(cross->children[c_idx]));
+
+								auto rn_ref = std::make_unique<BoundColumnRefExpression>(
+									ColumnBinding{inner_win_ti, ProjectionIndex{0}},
+									"window",
+									"cross_cap_rownum",
+									core::LogicalType::Bigint());
+								auto k_const = std::make_unique<BoundConstantExpression>(
+									core::Value::Bigint(static_cast<int64_t>(k)));
+								auto rn_pred = MakeBoundComparison("<=", std::move(rn_ref), std::move(k_const));
+
+								auto inner_flt = std::make_unique<LogicalFilter>();
+								inner_flt->estimated_cardinality = inner_win->estimated_cardinality;
+								inner_flt->expressions.push_back(std::move(rn_pred));
+								inner_flt->children.push_back(std::move(inner_win));
+								cross->children[c_idx] = std::move(inner_flt);
+							}
+						}
 					}
 				}
 			}
