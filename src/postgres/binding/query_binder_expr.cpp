@@ -904,9 +904,6 @@ IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
 		const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
 		if (cast->try_cast)
 			return false;
-		if (cast->bound_fn.IsValid() &&
-			(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
-			return false;
 		e = cast->child.get();
 	}
 	if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
@@ -1192,92 +1189,6 @@ PgNodeHasLiveVolatile(const ::Node *n, int depth = 0)
 }
 
 inline bool
-PgFuncHasCustomOrDeniedExecAcl(Oid fid)
-{
-	if (!OidIsValid(fid))
-		return false;
-	HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fid));
-	if (HeapTupleIsValid(proc_tup))
-	{
-		const bool has_custom_proacl = !heap_attisnull(proc_tup, Anum_pg_proc_proacl, nullptr);
-		ReleaseSysCache(proc_tup);
-		if (has_custom_proacl)
-			return true;
-	}
-	return object_aclcheck(ProcedureRelationId, fid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
-}
-
-static bool
-PgNodeHasCustomOrDeniedExecAclWalker(::Node *node, void *context)
-{
-	if (node == nullptr)
-		return false;
-	if (IsA(node, FuncExpr))
-	{
-		const auto *fe = reinterpret_cast<const FuncExpr *>(node);
-		if (PgFuncHasCustomOrDeniedExecAcl(fe->funcid))
-			return true;
-	}
-	else if (IsA(node, OpExpr))
-	{
-		auto *oe = reinterpret_cast<OpExpr *>(node);
-		if (!OidIsValid(oe->opfuncid))
-			set_opfuncid(oe);
-		if (PgFuncHasCustomOrDeniedExecAcl(oe->opfuncid))
-			return true;
-	}
-	else if (IsA(node, DistinctExpr))
-	{
-		auto *de = reinterpret_cast<DistinctExpr *>(node);
-		if (!OidIsValid(de->opfuncid))
-			set_opfuncid(reinterpret_cast<OpExpr *>(de));
-		if (PgFuncHasCustomOrDeniedExecAcl(de->opfuncid))
-			return true;
-	}
-	else if (IsA(node, NullIfExpr))
-	{
-		auto *ne = reinterpret_cast<NullIfExpr *>(node);
-		if (!OidIsValid(ne->opfuncid))
-			set_opfuncid(reinterpret_cast<OpExpr *>(ne));
-		if (PgFuncHasCustomOrDeniedExecAcl(ne->opfuncid))
-			return true;
-	}
-	else if (IsA(node, ScalarArrayOpExpr))
-	{
-		auto *sa = reinterpret_cast<ScalarArrayOpExpr *>(node);
-		if (!OidIsValid(sa->opfuncid))
-			set_sa_opfuncid(sa);
-		if (PgFuncHasCustomOrDeniedExecAcl(sa->opfuncid))
-			return true;
-	}
-	else if (IsA(node, Query))
-	{
-		return query_tree_walker(reinterpret_cast<Query *>(node),
-								 PgNodeHasCustomOrDeniedExecAclWalker,
-								 context,
-								 0);
-	}
-	return expression_tree_walker(node, PgNodeHasCustomOrDeniedExecAclWalker, context);
-}
-
-inline bool
-PgArgListHasCustomOrDeniedExecAcl(const ::List *args)
-{
-	if (args == nullptr)
-		return false;
-	return InvokePgKernelCall([args]() {
-		const ListCell *lc = nullptr;
-		foreach(lc, args)
-		{
-			::Node *an = static_cast<::Node *>(lfirst(lc));
-			if (an != nullptr && PgNodeHasCustomOrDeniedExecAclWalker(an, nullptr))
-				return true;
-		}
-		return false;
-	});
-}
-
-inline bool
 PgArgListHasVolatile(const ::List *args)
 {
 	if (args == nullptr)
@@ -1425,9 +1336,7 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_CAST:
 		{
 			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-			if (cast->bound_fn.IsValid() &&
-				(!cast->bound_fn.properties.deterministic ||
-				 (cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
 				return false;
 			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
 		}
@@ -1453,9 +1362,7 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-			if (fn->bound_fn.IsValid() &&
-				(!fn->bound_fn.properties.deterministic ||
-				 (fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
+			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
 				return false;
 			for (const auto &ch : fn->children)
 				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
@@ -2852,10 +2759,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		const bool fn_strict_nonvol = InvokePgKernelCall([fid = func->funcid]() {
-			return func_strict(fid) &&
-				   func_volatile(fid) != PROVOLATILE_VOLATILE &&
-				   !PgFuncHasCustomOrDeniedExecAcl(fid);
-		}) && !PgArgListHasCustomOrDeniedExecAcl(effective_args);
+			return func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
+		});
 		const int n_eff_args = list_length(effective_args);
 		std::vector<::Node *> raw_fn_args;
 		std::vector<bool> fn_arg_has_sublink;
@@ -3022,11 +2927,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		const bool op_strict_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
-			return OidIsValid(fid) &&
-				   func_strict(fid) &&
-				   func_volatile(fid) != PROVOLATILE_VOLATILE &&
-				   !PgFuncHasCustomOrDeniedExecAcl(fid);
-		}) && !PgArgListHasCustomOrDeniedExecAcl(op->args);
+			return OidIsValid(fid) && func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
+		});
 		const int n_op_args = list_length(op->args);
 		std::vector<::Node *> raw_op_args;
 		std::vector<bool> op_arg_has_sublink;
@@ -3388,9 +3290,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_).logical_type;
 		const bool reconcile_untyped = (SafeExprTypmod(pg_expr) < VARHDRSZ);
 		const bool op_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
-			return !OidIsValid(fid) ||
-				   (func_volatile(fid) != PROVOLATILE_VOLATILE &&
-					!PgFuncHasCustomOrDeniedExecAcl(fid));
+			return !OidIsValid(fid) || func_volatile(fid) != PROVOLATILE_VOLATILE;
 		});
 
 		auto a = BindExpression(raw_a);
@@ -3399,16 +3299,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		/*
 		 * Match PostgreSQL's eval_const_expressions_mutator (T_NullIfExpr):
 		 * if either input simplifies to a plan-time NULL Const (and neither the
-		 * equality operator nor a discarded sibling is volatile or ACL-restricted),
-		 * return arg0 directly at plan time without executing arg1 or flattening
-		 * SubLinks inside arg1.
+		 * equality operator nor a discarded sibling is volatile), return arg0
+		 * directly at plan time without executing arg1 or flattening SubLinks
+		 * inside arg1.
 		 */
 		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
-			!InvokePgKernelCall([raw_b]() {
-				return raw_b != nullptr &&
-					   (contain_volatile_functions(raw_b) ||
-						PgNodeHasCustomOrDeniedExecAclWalker(raw_b, nullptr));
-			}))
+			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && contain_volatile_functions(raw_b); }))
 		{
 			EnsurePgOuterConstEvalValid(raw_b);
 			NoteHostAdapterBound();
@@ -3784,12 +3680,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const char propar = proc->proparallel;
 		const bool is_strict = proc->proisstrict;
 		const int pronargs = proc->pronargs;
-		bool has_custom_proacl = false;
-		InvokePgKernelCall([&]() {
-			bool proacl_isnull = true;
-			(void) SysCacheGetAttr(PROCOID, proc_tup.get(), Anum_pg_proc_proacl, &proacl_isnull);
-			has_custom_proacl = !proacl_isnull;
-		});
 		proc_tup.Reset();
 
 		if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE || pronargs != 2)
@@ -3816,14 +3706,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			env_deps |= yaap::core::kFuncEnvDepTimezone;
 		if (provol != PROVOLATILE_IMMUTABLE)
 			env_deps |= yaap::core::kFuncEnvDepSessionGuc;
-		if (has_custom_proacl ||
-			InvokePgKernelCall([opfuncid]() {
-				return object_aclcheck(
-					ProcedureRelationId, opfuncid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
-			}))
-		{
-			env_deps |= yaap::core::kFuncEnvDepNoExecAcl;
-		}
 
 		NoteHostAdapterBound();
 		const std::string fname = saop->useOr ? ("scalar_array_any:" + opname) : ("scalar_array_all:" + opname);

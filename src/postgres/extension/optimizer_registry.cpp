@@ -165,6 +165,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			bundle->physical_plan, access_path_provider, &bundle->type_registry);
 
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
+		yaap::postgres::CollectParseFuncAcls(parse, bundle->acl_check_func_oids);
 		if (binder.UsesTempTable())
 			bundle->requires_leader_only = true;
 

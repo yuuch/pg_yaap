@@ -36,8 +36,6 @@ bool HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &e
 bool ExprMayThrow(const Expression *expr) noexcept;
 bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 
-bool ExprContainsNoExecAcl(const Expression *expr) noexcept;
-bool ExprListHasNoExecAcl(const std::vector<std::unique_ptr<Expression>> &exprs) noexcept;
 bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
 
 enum class NullEvalState : uint8_t {

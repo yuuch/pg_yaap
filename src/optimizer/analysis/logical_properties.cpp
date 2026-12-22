@@ -672,11 +672,8 @@ SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept
 	return false;
 }
 
-namespace {
-
 bool
-SubtreeAnyExprMatches(const LogicalOperator *op,
-					  bool (*pred)(const Expression *) noexcept) noexcept
+SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept
 {
 	if (op == nullptr)
 		return false;
@@ -684,55 +681,61 @@ SubtreeAnyExprMatches(const LogicalOperator *op,
 	{
 		case LogicalOperatorType::LOGICAL_GET:
 			for (const auto &e : static_cast<const LogicalGet *>(op)->filters)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		case LogicalOperatorType::LOGICAL_FILTER:
 			for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 			for (const auto &e : static_cast<const LogicalProjection *>(op)->expressions)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			for (const auto &e : agg->groups)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			for (const auto &e : agg->expressions)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER:
 			for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
-				if (pred(o.expression.get()))
+				if (ExprUsesHostAdapterFunction(o.expression.get()))
 					return true;
 			break;
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto *lim = static_cast<const LogicalLimit *>(op);
-			if (pred(lim->limit_count.get()) || pred(lim->limit_offset.get()))
+			if (ExprUsesHostAdapterFunction(lim->limit_count.get()) ||
+				ExprUsesHostAdapterFunction(lim->limit_offset.get()))
+			{
 				return true;
+			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			if (pred(static_cast<const LogicalExpandRows *>(op)->repeat_count.get()))
+			if (ExprUsesHostAdapterFunction(
+					static_cast<const LogicalExpandRows *>(op)->repeat_count.get()))
+			{
 				return true;
+			}
 			break;
 		case LogicalOperatorType::LOGICAL_VALUES:
 			for (const auto &row : static_cast<const LogicalValues *>(op)->rows)
 			{
 				for (const auto &e : row)
-					if (pred(e.get()))
+					if (ExprUsesHostAdapterFunction(e.get()))
 						return true;
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_DISTINCT:
 			for (const auto &e : static_cast<const LogicalDistinct *>(op)->expressions)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -740,16 +743,16 @@ SubtreeAnyExprMatches(const LogicalOperator *op,
 			for (const auto &we : win->window_exprs)
 			{
 				for (const auto &a : we.args)
-					if (pred(a.get()))
+					if (ExprUsesHostAdapterFunction(a.get()))
 						return true;
-				if (pred(we.filter_expr.get()))
+				if (ExprUsesHostAdapterFunction(we.filter_expr.get()))
 					return true;
 			}
 			for (const auto &p : win->partitions)
-				if (pred(p.get()))
+				if (ExprUsesHostAdapterFunction(p.get()))
 					return true;
 			for (const auto &o : win->orders)
-				if (pred(o.expression.get()))
+				if (ExprUsesHostAdapterFunction(o.expression.get()))
 					return true;
 			break;
 		}
@@ -757,7 +760,7 @@ SubtreeAnyExprMatches(const LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
-				if (pred(e.get()))
+				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
 			break;
 		default:
@@ -765,24 +768,10 @@ SubtreeAnyExprMatches(const LogicalOperator *op,
 	}
 	for (const auto &ch : op->children)
 	{
-		if (SubtreeAnyExprMatches(ch.get(), pred))
+		if (SubtreeUsesHostAdapterFunction(ch.get()))
 			return true;
 	}
 	return false;
-}
-
-}  // namespace
-
-bool
-SubtreeContainsNoExecAcl(const LogicalOperator *op) noexcept
-{
-	return SubtreeAnyExprMatches(op, &ExprContainsNoExecAcl);
-}
-
-bool
-SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept
-{
-	return SubtreeAnyExprMatches(op, &ExprUsesHostAdapterFunction);
 }
 
 void

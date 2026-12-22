@@ -1101,10 +1101,9 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		{
 			ForceSubtreeScansEmptyIfSafe(plan->children[0].get());
 		}
-		if (!ExprListHasNoExecAcl(filter->expressions) &&
-			(has_const_false ||
-			 IsSubplanGuaranteedNonThrowing(plan->children[0].get(),
-											/*allow_single_join_if_at_most_one=*/true)))
+		if (has_const_false ||
+			IsSubplanGuaranteedNonThrowing(plan->children[0].get(),
+										   /*allow_single_join_if_at_most_one=*/true))
 		{
 			filter->expressions.clear();
 			filter->expressions.push_back(

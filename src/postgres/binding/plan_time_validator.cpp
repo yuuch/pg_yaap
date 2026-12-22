@@ -6,10 +6,12 @@ extern "C" {
 #include "nodes/primnodes.h"
 #include "optimizer/optimizer.h"
 #include "utils/elog.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 }
 
 #include <cstring>
+#include <unordered_set>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
@@ -232,3 +234,102 @@ pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
 		*out_rethrow_edata = ctx.rethrow_edata;
 	return !ctx.eval_const_error;
 }
+
+namespace yaap::postgres {
+
+namespace {
+
+struct ParseFuncAclCollectContext {
+	std::vector<uint32_t> *out_oids = nullptr;
+	std::unordered_set<uint32_t> *seen = nullptr;
+};
+
+inline void
+RecordParseFuncOid(ParseFuncAclCollectContext *ctx, Oid oid)
+{
+	if (!OidIsValid(oid))
+		return;
+	const uint32_t u = static_cast<uint32_t>(oid);
+	if (ctx->seen->insert(u).second)
+		ctx->out_oids->push_back(u);
+}
+
+inline Oid
+ResolveOpFuncOidReadOnly(Oid opno, Oid opfuncid)
+{
+	if (OidIsValid(opfuncid))
+		return opfuncid;
+	return OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
+}
+
+bool
+CollectParseFuncAclsWalker(Node *node, void *context)
+{
+	if (node == nullptr)
+		return false;
+	auto *ctx = static_cast<ParseFuncAclCollectContext *>(context);
+	switch (nodeTag(node))
+	{
+		case T_Query:
+			return query_tree_walker(reinterpret_cast<Query *>(node),
+									 CollectParseFuncAclsWalker,
+									 context,
+									 0);
+		case T_FuncExpr:
+			RecordParseFuncOid(ctx, reinterpret_cast<const FuncExpr *>(node)->funcid);
+			break;
+		case T_OpExpr: {
+			const auto *oe = reinterpret_cast<const OpExpr *>(node);
+			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(oe->opno, oe->opfuncid));
+			break;
+		}
+		case T_DistinctExpr: {
+			const auto *de = reinterpret_cast<const DistinctExpr *>(node);
+			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(de->opno, de->opfuncid));
+			break;
+		}
+		case T_NullIfExpr: {
+			const auto *ne = reinterpret_cast<const NullIfExpr *>(node);
+			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(ne->opno, ne->opfuncid));
+			break;
+		}
+		case T_ScalarArrayOpExpr: {
+			const auto *sa = reinterpret_cast<const ScalarArrayOpExpr *>(node);
+			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(sa->opno, sa->opfuncid));
+			break;
+		}
+		case T_Aggref:
+			RecordParseFuncOid(ctx, reinterpret_cast<const Aggref *>(node)->aggfnoid);
+			break;
+		case T_WindowFunc:
+			RecordParseFuncOid(ctx, reinterpret_cast<const WindowFunc *>(node)->winfnoid);
+			break;
+		case T_RowCompareExpr: {
+			const auto *rc = reinterpret_cast<const RowCompareExpr *>(node);
+			ListCell *lc = nullptr;
+			foreach(lc, rc->opnos)
+				RecordParseFuncOid(ctx, get_opcode(lfirst_oid(lc)));
+			break;
+		}
+		default:
+			break;
+	}
+	return expression_tree_walker(node, CollectParseFuncAclsWalker, context);
+}
+
+}  // namespace
+
+void
+CollectParseFuncAcls(const Query *parse, std::vector<uint32_t> &out_func_oids)
+{
+	if (parse == nullptr)
+		return;
+	std::unordered_set<uint32_t> seen(out_func_oids.begin(), out_func_oids.end());
+	ParseFuncAclCollectContext ctx{&out_func_oids, &seen};
+	InvokePgKernelCall([parse, &ctx]() {
+		(void) CollectParseFuncAclsWalker(
+			reinterpret_cast<Node *>(const_cast<Query *>(parse)), &ctx);
+	});
+}
+
+}  // namespace yaap::postgres

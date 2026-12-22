@@ -248,8 +248,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				if (j->join_type == JOIN_MARK &&
 					j->has_mark_index &&
 					!j->invert_result &&
-					IsSubtreeStaticallyEmpty(op->children[1].get()) &&
-					!SubtreeContainsNoExecAcl(op->children[1].get()))
+					IsSubtreeStaticallyEmpty(op->children[1].get()))
 				{
 					static const BoundConstantExpression kConstFalse(core::Value::Boolean(false));
 					lm[{j->mark_index.index, 0}] = PropagatedConstant{&kConstFalse};

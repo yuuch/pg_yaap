@@ -3787,13 +3787,15 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
 """)
     role_setup = f'SET ROLE {unpriv_role};\n'
     try:
-        # 1. Category A (Issues #98, #99, #101): bind-time plan-const NULL folding across
-        #    NullIfExpr, CoalesceExpr, casts, and strict FuncExpr/OpExpr skips ACL & arg errors,
-        #    while runtime NULLIF(col, col) still enforces function ACL.
-        assert_parity(
-            'r49773_nullif_const_null_skips_strict_sibling_acl',
+        # 1. Category A (Issues #98, #99, #101): uniform host-layer function ACL
+        #    enforcement (AGENTS.md Invariant #8) rejects revoked functions even
+        #    when a sibling folds to constant NULL, while non-ACL strict-NULL
+        #    folding still avoids arg errors on valid roles.
+        assert_error(
+            'r49773_nullif_const_null_enforces_strict_sibling_acl',
             f'SELECT a.id FROM r49773_base a '
             f'WHERE CAST(NULLIF(NULL, NULL) AS int4) < {SCHEMA}.r49773_denied_fn(a.id);',
+            'permission denied for function',
             expect_yaap=True,
             extra_setup=role_setup,
             workers_list=(1, 2),
@@ -4103,10 +4105,14 @@ CREATE ROLE {unpriv_role} NOLOGIN;
 GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
 GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO {unpriv_role};
 """)
-        assert_parity(
-            'r49589_not_null_col_is_null_prunes_revoked_fn',
+        # Uniform host-layer function ACL enforcement (AGENTS.md Invariant #8):
+        # never emulate PG IS_DUMMY_REL ACL-skipping when an unprivileged role
+        # references a revoked function alongside a NOT NULL contradiction.
+        assert_error(
+            'r49589_not_null_col_is_null_enforces_revoked_fn_acl',
             'SELECT NULL AS c0 FROM r49589_nn '
             'WHERE id IS NULL AND pg_catalog.pg_replication_origin_oid((SELECT NULL)) IS NULL;',
+            'permission denied for function pg_replication_origin_oid',
             expect_yaap=True,
             extra_setup=f'SET ROLE {unpriv_role};\n',
             workers_list=(1, 2),

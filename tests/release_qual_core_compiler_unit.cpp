@@ -4711,38 +4711,7 @@ TestSqlsmithRun49517828515Remediation()
 	};
 	const auto &freg = FunctionRegistry::Instance();
 
-	/* 1. kFuncEnvDepNoExecAcl prevents strict-NULL and AND/OR short-circuit folding
-	 *    from erasing a HOST_ADAPTER function lacking ACL_EXECUTE. */
-	{
-		BoundFunction no_acl_fn;
-		no_acl_fn.provider = FunctionProviderKind::HOST_ADAPTER;
-		no_acl_fn.host_payload = {1};
-		no_acl_fn.signature.name = "restricted_host_fn";
-		no_acl_fn.signature.arg_types = {LogicalType::Integer()};
-		no_acl_fn.signature.return_type = LogicalType::Boolean();
-		no_acl_fn.properties.deterministic = true;
-		no_acl_fn.properties.default_null_behavior = true;
-		no_acl_fn.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
-
-		auto call_null = std::make_unique<yaap::BoundFunctionExpression>("restricted_host_fn");
-		call_null->return_type = LogicalType::Boolean();
-		call_null->bound_fn = no_acl_fn;
-		call_null->children.push_back(
-			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
-		std::unique_ptr<yaap::Expression> expr = std::move(call_null);
-		yaap::FoldConstantNullExpr(expr, /*in_filter_truth_context=*/false);
-		assert(expr != nullptr && expr->type == yaap::ExpressionType::BOUND_FUNCTION);
-
-		auto conj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
-		conj->children.push_back(
-			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
-		conj->children.push_back(std::move(expr));
-		std::unique_ptr<yaap::Expression> conj_expr = std::move(conj);
-		yaap::FoldConstantNullExpr(conj_expr, /*in_filter_truth_context=*/true);
-		assert(conj_expr != nullptr && conj_expr->type == yaap::ExpressionType::BOUND_CONJUNCTION);
-	}
-
-	/* 2. runtime_derived NULL (from CASE WHEN col = 1 THEN NULL ELSE NULL) and
+	/* 1. runtime_derived NULL (from CASE WHEN col = 1 THEN NULL ELSE NULL) and
 	 *    kFuncEnvDepNullIfEq must NOT strict-NULL-fold away a throwing sibling argument,
 	 *    while still folding when all sibling arguments are guaranteed non-throwing. */
 	{
@@ -4883,9 +4852,7 @@ TestSqlsmithRun49517828515Remediation()
 	}
 
 	/* 5. Review hardening:
-	 *    - Self-comparison with mismatched return_type (non-ExactEquals) is NOT folded to false;
-	 *    - runtime_derived Boolean(false) does NOT erase a kFuncEnvDepNoExecAcl conjunct;
-	 *    - BOUND_AGGREGATE carrying kFuncEnvDepNoExecAcl in order_by / direct_args is preserved. */
+	 *    - Self-comparison with mismatched return_type (non-ExactEquals) is NOT folded to false. */
 	{
 		auto g = make_int_get(1, "self_mismatch_tbl", 1);
 		LogicalType alt_lt = LogicalType::Varchar(100, kCapPassThroughSafe);
@@ -4913,68 +4880,6 @@ TestSqlsmithRun49517828515Remediation()
 		assert(mismatch_flt->expressions.size() == 1 &&
 			   mismatch_flt->expressions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
 		assert(static_cast<const yaap::LogicalGet *>(mismatch_flt->children[0].get())->filters.empty());
-
-		/* runtime_derived Boolean(false) + kFuncEnvDepNoExecAcl must keep the ACL conjunct. */
-		BoundFunction no_acl_fn;
-		no_acl_fn.provider = FunctionProviderKind::HOST_ADAPTER;
-		no_acl_fn.host_payload = {1};
-		no_acl_fn.signature.name = "custom_acl_fn";
-		no_acl_fn.signature.arg_types = {LogicalType::Integer()};
-		no_acl_fn.signature.return_type = LogicalType::Boolean();
-		no_acl_fn.properties.deterministic = true;
-		no_acl_fn.properties.default_null_behavior = true;
-		no_acl_fn.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
-
-		auto rd_false = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		auto acl_call = std::make_unique<yaap::BoundFunctionExpression>("custom_acl_fn");
-		acl_call->return_type = LogicalType::Boolean();
-		acl_call->bound_fn = no_acl_fn;
-		acl_call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
-			"acl_tbl", "c0", LogicalType::Integer()));
-
-		auto flt_rd = std::make_unique<yaap::LogicalFilter>();
-		flt_rd->expressions.push_back(std::move(rd_false));
-		flt_rd->expressions.push_back(std::move(acl_call));
-		flt_rd->children.push_back(make_int_get(2, "acl_tbl", 1));
-
-		auto out_rd = fp.Optimize(std::move(flt_rd));
-		assert(out_rd != nullptr && out_rd->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
-		const auto *kept_f = static_cast<const yaap::LogicalFilter *>(out_rd.get());
-		assert(kept_f->expressions.size() == 2);
-
-		/* BOUND_AGGREGATE carrying kFuncEnvDepNoExecAcl in order_by / direct_args is preserved. */
-		BoundAggregateFunction dummy_agg_fn;
-		dummy_agg_fn.canonical_name = "agg.max";
-		dummy_agg_fn.agg_hash = 0x11223344ULL;
-		dummy_agg_fn.return_type = LogicalType::Integer();
-		auto agg_with_acl = std::make_unique<yaap::BoundAggregateExpression>(
-			"max", dummy_agg_fn, false, LogicalType::Integer());
-		agg_with_acl->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
-			"agg_acl_tbl", "c0", LogicalType::Integer()));
-		auto acl_ord_call = std::make_unique<yaap::BoundFunctionExpression>("custom_acl_fn");
-		acl_ord_call->return_type = LogicalType::Boolean();
-		acl_ord_call->bound_fn = no_acl_fn;
-		acl_ord_call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
-			"agg_acl_tbl", "c0", LogicalType::Integer()));
-		yaap::AggregateOrderKey ord_key;
-		ord_key.expr = std::move(acl_ord_call);
-		agg_with_acl->order_by.push_back(std::move(ord_key));
-
-		auto rd_false2 = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		auto agg_cmp = yaap::MakeBoundComparison(
-			">", std::move(agg_with_acl),
-			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
-		auto flt_agg_acl = std::make_unique<yaap::LogicalFilter>();
-		flt_agg_acl->expressions.push_back(std::move(rd_false2));
-		flt_agg_acl->expressions.push_back(std::move(agg_cmp));
-		flt_agg_acl->children.push_back(make_int_get(3, "agg_acl_tbl", 1));
-
-		auto out_agg_acl = fp.Optimize(std::move(flt_agg_acl));
-		assert(out_agg_acl != nullptr && out_agg_acl->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
-		assert(static_cast<const yaap::LogicalFilter *>(out_agg_acl.get())->expressions.size() == 2);
 	}
 }
 
@@ -6428,88 +6333,47 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 		verify_all_bindings(out.get());
 	}
 
-	/* 3. #162: ForceSubtreeScansEmpty must preserve kFuncEnvDepNoExecAcl expressions
-	 *    alongside FALSE so denied execute ACLs are still enforced at execution. */
+	/* 3. #160: Empty-RHS JOIN_MARK propagates constant FALSE into outer filters
+	 *    even when RHS has HOST_ADAPTER predicates (function ACLs are enforced
+	 *    uniformly in the PG host layer from the parse tree). */
 	{
-		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{50}, 50, 9204u, "acl_t");
-		get->estimated_cardinality = 10;
-		get->output_names = {"x"};
-		get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
-		get->projected_columns = {yaap::ProjectionIndex{0}};
+		auto lhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 60, 9205u, "lhs");
+		lhs->estimated_cardinality = 10000;
+		lhs->output_names = {"id"};
+		lhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		lhs->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto make_host_fn = [](const char *name, bool no_exec_acl) {
-			yaap::core::BoundFunction bf{};
-			bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
-			bf.host_payload = {1};
-			if (no_exec_acl)
-				bf.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
-			return std::make_unique<yaap::BoundFunctionExpression>(
-				name, std::move(bf), LogicalType::Boolean());
-		};
-		get->filters.push_back(make_host_fn("restricted_fn", true));
+		auto rhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{61}, 61, 9206u, "rhs");
+		rhs->estimated_cardinality = 0;
+		rhs->output_names = {"id"};
+		rhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		rhs->projected_columns = {yaap::ProjectionIndex{0}};
+		rhs->filters.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
+		yaap::core::BoundFunction bf{};
+		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		bf.host_payload = {1};
+		auto host_fn = std::make_unique<yaap::BoundFunctionExpression>(
+			"~*", std::move(bf), LogicalType::Boolean());
+		rhs->filters.push_back(std::move(host_fn));
+
+		auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
+		mj->has_mark_index = true;
+		mj->mark_index = yaap::TableIndex{62};
+		mj->invert_result = false;
+		mj->children.push_back(std::move(lhs));
+		mj->children.push_back(std::move(rhs));
 
 		auto flt = std::make_unique<yaap::LogicalFilter>();
-		flt->expressions.push_back(make_host_fn("restricted_fn2", true));
-		flt->expressions.push_back(
-			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
-		flt->children.push_back(std::move(get));
+		flt->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{62}, yaap::ProjectionIndex{0}},
+			"mark", "mark", LogicalType::Boolean()));
+		flt->children.push_back(std::move(mj));
 
-		yaap::ForceSubtreeScansEmpty(flt.get(), /*preserve_limit_barrier=*/false, /*clear_onetime_gates=*/true);
-		assert(yaap::IsSubtreeStaticallyEmpty(flt.get()));
-		assert(yaap::SubtreeContainsNoExecAcl(flt.get()));
-	}
-
-	/* 4. #160: Empty-RHS JOIN_MARK propagates constant FALSE into outer filters
-	 *    even when RHS has HOST_ADAPTER predicates, unless RHS carries NoExecAcl. */
-	{
-		auto make_mark_plan = [](bool rhs_has_no_exec_acl) {
-			auto lhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 60, 9205u, "lhs");
-			lhs->estimated_cardinality = 10000;
-			lhs->output_names = {"id"};
-			lhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
-			lhs->projected_columns = {yaap::ProjectionIndex{0}};
-
-			auto rhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{61}, 61, 9206u, "rhs");
-			rhs->estimated_cardinality = 0;
-			rhs->output_names = {"id"};
-			rhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
-			rhs->projected_columns = {yaap::ProjectionIndex{0}};
-			rhs->filters.push_back(
-				std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
-			yaap::core::BoundFunction bf{};
-			bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
-			bf.host_payload = {1};
-			if (rhs_has_no_exec_acl)
-				bf.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
-			auto host_fn = std::make_unique<yaap::BoundFunctionExpression>(
-				"~*", std::move(bf), LogicalType::Boolean());
-			rhs->filters.push_back(std::move(host_fn));
-
-			auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-			mj->has_mark_index = true;
-			mj->mark_index = yaap::TableIndex{62};
-			mj->invert_result = false;
-			mj->children.push_back(std::move(lhs));
-			mj->children.push_back(std::move(rhs));
-
-			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{yaap::TableIndex{62}, yaap::ProjectionIndex{0}},
-				"mark", "mark", LogicalType::Boolean()));
-			flt->children.push_back(std::move(mj));
-			return flt;
-		};
-
-		auto p_ok = make_mark_plan(/*rhs_has_no_exec_acl=*/false);
 		bool changed = false;
-		yaap::PropagateNonNullableProjectionConstants(p_ok.get(), changed);
+		yaap::PropagateNonNullableProjectionConstants(flt.get(), changed);
 		assert(changed);
-		assert(yaap::IsSubtreeStaticallyEmpty(p_ok.get()));
-
-		auto p_acl = make_mark_plan(/*rhs_has_no_exec_acl=*/true);
-		bool acl_changed = false;
-		yaap::PropagateNonNullableProjectionConstants(p_acl.get(), acl_changed);
-		assert(!acl_changed);
+		assert(yaap::IsSubtreeStaticallyEmpty(flt.get()));
 	}
 
 	/* 5. #161: CompactDeadProjectionColumns deduplicates duplicate pass-through

@@ -104,11 +104,6 @@ IsPureFoldableExpr(const Expression *expr)
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->winref != 0 || fn->filter_expr != nullptr)
 				return false;
-			if (fn->bound_fn.IsValid() &&
-				(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0)
-			{
-				return false;
-			}
 			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
 				return false;
 			for (const auto &ch : fn->children)
@@ -390,38 +385,12 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			{
 				auto &chk = c->case_checks[ci];
 				if (IsNullConstantExpr(chk.when_expr.get()))
-				{
-					if (ExprContainsNoExecAcl(chk.then_expr.get()))
-					{
-						kept_checks.push_back(std::move(chk));
-						continue;
-					}
 					continue;
-				}
 				bool bval = false;
 				if (TryGetBoolConstantValue(chk.when_expr.get(), bval))
 				{
 					if (!bval)
-					{
-						if (ExprContainsNoExecAcl(chk.then_expr.get()))
-						{
-							kept_checks.push_back(std::move(chk));
-							continue;
-						}
 						continue;
-					}
-					bool trailing_no_acl = ExprContainsNoExecAcl(c->else_expr.get());
-					for (size_t tj = ci + 1; !trailing_no_acl && tj < c->case_checks.size(); ++tj)
-					{
-						trailing_no_acl =
-							ExprContainsNoExecAcl(c->case_checks[tj].when_expr.get()) ||
-							ExprContainsNoExecAcl(c->case_checks[tj].then_expr.get());
-					}
-					if (trailing_no_acl)
-					{
-						kept_checks.push_back(std::move(chk));
-						continue;
-					}
 					c->else_expr = std::move(chk.then_expr);
 					break;
 				}
@@ -430,7 +399,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			if (!kept_checks.empty() && c->return_type.IsValid() &&
 				(c->else_expr == nullptr || IsNullConstantExpr(c->else_expr.get())))
 			{
-				bool all_null_non_throwing = !ExprContainsNoExecAcl(c->else_expr.get());
+				bool all_null_non_throwing = true;
 				for (const auto &chk : kept_checks)
 				{
 					if (!all_null_non_throwing ||
@@ -626,9 +595,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
 				(!fn->bound_fn.IsValid() ||
 				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
-				IsNonVolatileFunction(fn) &&
-				!(fn->bound_fn.IsValid() &&
-				  (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0))
+				IsNonVolatileFunction(fn))
 			{
 				const auto *c0 = static_cast<const BoundConstantExpression *>(fn->children[0].get());
 				const auto *c1 = static_cast<const BoundConstantExpression *>(fn->children[1].get());
@@ -658,9 +625,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
 				(!fn->bound_fn.IsValid() ||
 				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
-				IsNonVolatileFunction(fn) &&
-				!(fn->bound_fn.IsValid() &&
-				  (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0))
+				IsNonVolatileFunction(fn))
 			{
 				const auto *c0 = static_cast<const BoundConstantExpression *>(fn->children[0].get());
 				const auto *c1 = static_cast<const BoundConstantExpression *>(fn->children[1].get());
@@ -707,25 +672,19 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			}
 			if (IsStrictFoldableFunction(fn))
 			{
-				const bool fn_has_no_exec_acl =
-					fn->bound_fn.IsValid() &&
-					(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0;
 				bool has_null_arg = false;
 				bool all_non_throwing = true;
-				bool any_no_exec_acl = fn_has_no_exec_acl;
 				for (const auto &ch : fn->children)
 				{
 					if (IsNullConstantExpr(ch.get()))
 						has_null_arg = true;
-					if (ExprContainsNoExecAcl(ch.get()))
-						any_no_exec_acl = true;
 					if (!IsGuaranteedNonThrowingOptimizerExpr(ch.get()) ||
 						ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
 					{
 						all_non_throwing = false;
 					}
 				}
-				if (has_null_arg && !any_no_exec_acl && IsPureFoldableExpr(fn) && all_non_throwing)
+				if (has_null_arg && IsPureFoldableExpr(fn) && all_non_throwing)
 				{
 					const core::LogicalType null_type = fn->return_type.IsValid()
 						? fn->return_type
@@ -772,7 +731,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				}
 			}
 			bool saw_short_circuit = false;
-			bool any_no_exec_acl = false;
 			bool all_pure = true;
 			bool all_non_throwing = true;
 			for (auto &ch : flattened)
@@ -782,8 +740,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				bool bval = false;
 				if (TryGetBoolConstantValue(ch.get(), bval) && bval == short_circuit_val)
 					saw_short_circuit = true;
-				if (ExprContainsNoExecAcl(ch.get()))
-					any_no_exec_acl = true;
 				if (!IsPureFoldableExpr(ch.get()))
 					all_pure = false;
 				if (!IsGuaranteedNonThrowingOptimizerExpr(ch.get()) && !IsNullConstantExpr(ch.get()))
@@ -791,7 +747,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
 					all_non_throwing = false;
 			}
-			if (saw_short_circuit && !any_no_exec_acl && all_pure && all_non_throwing)
+			if (saw_short_circuit && all_pure && all_non_throwing)
 			{
 				expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val));
 				return;
