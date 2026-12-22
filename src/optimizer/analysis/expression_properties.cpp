@@ -298,7 +298,14 @@ UnwrapConstantExpr(const Expression *expr) noexcept
 bool
 IsExpressionStaticallyTrue(const Expression *expr)
 {
-	if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION)
+	if (expr == nullptr)
+		return false;
+	if (expr->type == ExpressionType::BOUND_CONSTANT)
+	{
+		bool bval = false;
+		return TryGetBoolConstantValue(expr, bval) && bval;
+	}
+	if (expr->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 	if (fn->function_name != "=" || fn->children.size() != 2)

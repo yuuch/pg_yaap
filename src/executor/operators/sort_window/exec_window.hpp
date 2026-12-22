@@ -74,6 +74,8 @@ public:
 	PgVector<uint64_t> last_used;
 	uint64_t lru_clock = 0;
 	PgVector<WindowLocalTopKBuffer> topk_bufs;
+	PgUnorderedMap<uint64_t, uint64_t> unordered_key_counts;
+	uint64_t unordered_null_count = 0;
 	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 

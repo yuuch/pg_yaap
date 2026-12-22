@@ -4055,6 +4055,7 @@ def main():
         test_sqlsmith_run_50274457533_fixes()
         test_sqlsmith_run_50510291486_fixes()
         test_sqlsmith_runs_50778_50844_fixes()
+        test_sqlsmith_hang_timeout_147_152_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -5409,6 +5410,156 @@ END $$;
         expect_yaap=True,
         extra_setup=force_spill,
         workers_list=(1, 2),
+    )
+
+
+def test_sqlsmith_hang_timeout_147_152_fixes():
+    """Regressions for SQLsmith HANG_TIMEOUT issues #147, #148, #149, #151, #152."""
+    checked_sql("""
+DROP TABLE IF EXISTS r147_a, r147_b, r147_s, r147_txt, r147_dec CASCADE;
+CREATE TABLE r147_a (id int NOT NULL, grp int NOT NULL, val int NOT NULL);
+INSERT INTO r147_a SELECT g, g % 17, (g * 7) % 500 FROM generate_series(1, 300) g;
+
+CREATE TABLE r147_b (id int NOT NULL, grp int NOT NULL, val int NOT NULL, dt date NOT NULL);
+INSERT INTO r147_b SELECT g, g % 13, (g * 3) % 500, DATE '2024-01-01' + (g % 90)
+FROM generate_series(1, 250) g;
+
+CREATE TABLE r147_s (i2 smallint NOT NULL, label text NOT NULL);
+INSERT INTO r147_s SELECT g::smallint, 'lbl_' || g FROM generate_series(1, 6) g;
+
+CREATE TABLE r147_txt (id int NOT NULL, val int, big_txt text);
+INSERT INTO r147_txt SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE g END,
+  repeat('alpha beta gamma ' || g || ' ', 40)
+FROM generate_series(1, 60) g;
+
+CREATE TABLE r147_dec (id int NOT NULL, weight numeric(10, 2));
+INSERT INTO r147_dec SELECT g, (g * 1.25)::numeric(10, 2) FROM generate_series(1, 40) g;
+
+ANALYZE r147_a, r147_b, r147_s, r147_txt, r147_dec;
+""")
+    force_strict = (
+        "SET pg_yaap.routing_mode = 'force';\n"
+        "SET pg_yaap.numeric_mode = 'strict';\n"
+        "SET pg_yaap.hash_join_partition_probe = 'on';\n"
+    )
+    force_spill = (
+        force_strict
+        + "SET pg_yaap.memory_limit = '64';\n"
+        + "SET pg_yaap.memory_soft_limit = '1';\n"
+    )
+
+    # #147: Strip Boolean(true) from JOIN_INNER -> CROSS_PRODUCT & push JOIN_SINGLE below CROSS_PRODUCT
+    assert_parity(
+        'r147_push_single_join_below_cross_product',
+        'SELECT ref_1.val AS c0, ref_1.grp AS c1 '
+        'FROM r147_a AS ref_0 '
+        'INNER JOIN r147_b AS ref_1 ON (ref_0.val IS NOT NULL) '
+        'WHERE (ref_1.id IS NOT NULL) '
+        '  AND ((SELECT i2 FROM r147_s LIMIT 1 OFFSET 11) > ref_0.val) '
+        'ORDER BY 1, 2 LIMIT 50;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # #148: Prune unused JOIN_SINGLE columns before PhysicalWindow TupleDataLayout under spill
+    assert_parity(
+        'r148_window_prunes_unused_child_cols_under_spill',
+        'SELECT pg_catalog.min(ref_1.dt) OVER (PARTITION BY ref_0.val ORDER BY ref_0.id, ref_0.id) AS c0, '
+        '       (SELECT id FROM r147_a LIMIT 1 OFFSET 4) AS c1 '
+        'FROM r147_a AS ref_0 '
+        'LEFT JOIN r147_b AS ref_1 ON ((ref_1.val IS NOT NULL AND CAST(NULL AS bit) > CAST(NULL AS bit)) OR TRUE) '
+        'WHERE ref_1.id <= ref_1.id '
+        '  AND CASE WHEN ref_1.id IS NOT NULL THEN (SELECT max(i2) FROM r147_s) '
+        '           ELSE CASE WHEN (SELECT label FROM r147_s LIMIT 1 OFFSET 1) !~~* (SELECT label FROM r147_s LIMIT 1 OFFSET 2) '
+        '                     THEN (SELECT i2 FROM r147_s LIMIT 1 OFFSET 3) '
+        '                     ELSE (SELECT i2 FROM r147_s LIMIT 1 OFFSET 4) END END '
+        '      <> (SELECT id FROM r147_b LIMIT 1 OFFSET 5) '
+        'ORDER BY 1 NULLS LAST, 2 NULLS LAST LIMIT 100;',
+        expect_yaap=True,
+        extra_setup=force_spill,
+        workers_list=(1, 4),
+    )
+
+    # #149: LEFT JOIN (build=left) empty-build short-circuit + decimal JRF over CROSS_PRODUCT
+    assert_parity(
+        'r149_left_join_build_left_empty_and_nonempty_jrf',
+        'SELECT ref_1.grp AS c0, ref_2.id AS c1 '
+        'FROM (SELECT * FROM r147_dec WHERE id < 0) AS s0 '
+        'LEFT JOIN ( '
+        '  r147_a AS ref_0 '
+        '  INNER JOIN r147_b AS ref_1 ON TRUE '
+        '  INNER JOIN r147_dec AS ref_2 ON ref_2.weight IS NOT NULL '
+        ') ON s0.weight = ref_2.weight '
+        'WHERE TRUE '
+        'ORDER BY 1 NULLS LAST, 2 NULLS LAST LIMIT 50;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r149_left_join_build_left_nonempty_parity',
+        'SELECT s0.id AS sid, ref_2.id AS rid '
+        'FROM (SELECT * FROM r147_dec WHERE id <= 5) AS s0 '
+        'LEFT JOIN ( '
+        '  (SELECT * FROM r147_a WHERE id <= 3) AS ref_0 '
+        '  INNER JOIN (SELECT * FROM r147_dec WHERE id BETWEEN 3 AND 7) AS ref_2 ON TRUE '
+        ') ON s0.weight = ref_2.weight '
+        'ORDER BY 1 NULLS LAST, 2 NULLS LAST;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r149_left_join_build_left_int_jrf_over_cross_product',
+        'SELECT s0.id AS sid, ref_2.id AS rid '
+        'FROM (SELECT * FROM r147_a WHERE id <= 5) AS s0 '
+        'LEFT JOIN ( '
+        '  (SELECT * FROM r147_s) AS ref_0 '
+        '  INNER JOIN r147_b AS ref_2 ON TRUE '
+        ') ON s0.id = ref_2.id '
+        'ORDER BY 1 NULLS LAST, 2 NULLS LAST;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # #151: Unordered ROW_NUMBER() OVER (PARTITION BY ...) <= K caps CROSS_PRODUCT(U, C)
+    assert_parity(
+        'r151_lateral_limit_cross_product_rank_cap',
+        'SELECT outer_t.grp, count(*) AS cnt '
+        'FROM (SELECT * FROM r147_a WHERE id <= 40) AS outer_t, '
+        '     LATERAL ( '
+        '       SELECT ref_0.val, ref_1.id '
+        '       FROM r147_a AS ref_0 '
+        '       INNER JOIN r147_b AS ref_1 ON (outer_t.val < ref_0.val) '
+        '       WHERE TRUE '
+        '       LIMIT 15 '
+        '     ) AS subq '
+        'GROUP BY outer_t.grp '
+        'ORDER BY outer_t.grp;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 4),
+    )
+
+    # #152: Single-side non-volatile scalar projection filter pushed below INNER JOIN / CROSS_PRODUCT
+    assert_parity(
+        'r152_push_tsquery_filter_below_join',
+        'SELECT count(*) FROM ( '
+        '  SELECT ref_1.grp AS c0, '
+        '         pg_catalog.phraseto_tsquery( '
+        '           CAST(pg_catalog.get_current_ts_config() AS regconfig), '
+        '           CAST(ref_0.big_txt AS text)) AS c2 '
+        '  FROM r147_txt AS ref_0 '
+        '  INNER JOIN r147_b AS ref_1 '
+        '    ON (ref_1.dt IS NULL OR ref_0.val IS NOT NULL) '
+        '  WHERE ref_0.id IS NOT NULL '
+        ') AS subq_0 '
+        'WHERE subq_0.c2 IS NOT NULL;',
+        expect_yaap=True,
+        extra_setup=force_spill,
+        workers_list=(1, 4),
     )
 
 

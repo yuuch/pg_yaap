@@ -239,6 +239,77 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	if (global.use_local_topk)
 	{
 		const WindowFuncKind wf_kind = global.window_funcs[0].kind;
+		/*
+		 * Fast path for unordered ROW_NUMBER() OVER (PARTITION BY single_fixed_key) <= K
+		 * (the dominant shape from decorrelated unordered LATERAL ... LIMIT K):
+		 * track per-key counts in O(1) and skip already-full partitions without
+		 * scattering or sorting rejected rows.
+		 */
+		if (global.n_order_keys == 0 &&
+			wf_kind == WindowFuncKind::ROW_NUMBER &&
+			global.n_partition_keys == 1)
+		{
+			const TdcColumnDesc &pk_col = layout->columns[global.partition_keys[0]];
+			const bool fixed_key =
+				pk_col.kind == TdcColumnKind::UINT8 ||
+				pk_col.kind == TdcColumnKind::INT16 ||
+				pk_col.kind == TdcColumnKind::INT32 ||
+				pk_col.kind == TdcColumnKind::UINT32 ||
+				pk_col.kind == TdcColumnKind::INT64;
+			if (fixed_key)
+			{
+				const uint16_t pk_slot = pk_col.src_col_idx;
+				auto *local_spill = EnsureWindowSpillStore(ctx, local.spill_store);
+				for (uint16_t i = 0; i < in.count; ++i)
+				{
+					if (PipelineCancelRequestedEvery(ctx, i))
+						return SinkResultType::FINISHED;
+					if (in.is_null(pk_slot, i))
+					{
+						if (local.unordered_null_count >= global.rank_limit)
+							continue;
+						++local.unordered_null_count;
+					}
+					else
+					{
+						uint64_t key_bits = 0;
+						switch (pk_col.kind)
+						{
+							case TdcColumnKind::UINT8:
+								key_bits = static_cast<uint64_t>(in.get_uint8(pk_slot, i));
+								break;
+							case TdcColumnKind::INT16:
+								key_bits = static_cast<uint64_t>(static_cast<uint16_t>(in.get_int16(pk_slot, i)));
+								break;
+							case TdcColumnKind::INT32:
+								key_bits = static_cast<uint64_t>(static_cast<uint32_t>(in.get_int32(pk_slot, i)));
+								break;
+							case TdcColumnKind::UINT32:
+								key_bits = static_cast<uint64_t>(in.get_uint32(pk_slot, i));
+								break;
+							case TdcColumnKind::INT64:
+								key_bits = static_cast<uint64_t>(in.get_int64(pk_slot, i));
+								break;
+							default:
+								break;
+						}
+						uint64_t &cnt = local.unordered_key_counts[key_bits];
+						if (cnt >= global.rank_limit)
+							continue;
+						++cnt;
+					}
+					const uint32_t part = static_cast<uint32_t>(
+						HashChunkPartitionKeys(layout, global.partition_keys, 1, in, i) & mask);
+					const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
+					EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp, heap);
+					TupleDataCollection *store = nullptr;
+					uint8_t *row = nullptr;
+					AcquireWindowTdcAppendSlot(ctx, budget, local, part, heap, &store, &row, local_spill);
+					Scatter(layout, store, row, in, i);
+				}
+				return SinkResultType::NEED_MORE_INPUT;
+			}
+		}
 		const size_t base_prune_thresh = std::max<size_t>(
 			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
 		for (uint16_t i = 0; i < in.count; ++i)

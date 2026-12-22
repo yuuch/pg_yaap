@@ -1309,6 +1309,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const bool runtime_filter_safe_mode =
 		!join.null_keys_match && (
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
+		join_mode == pg_yaap::pipeline::HashJoinMatchMode::RIGHT ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI);
@@ -1321,7 +1322,9 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	{
 		for (const pipeline::OpDescriptor &mid : probe_pipe.ops)
 		{
-			if (mid.kind == pipeline::OpKind::FILTER || mid.kind == pipeline::OpKind::PROJECTION)
+			if (mid.kind == pipeline::OpKind::FILTER ||
+				mid.kind == pipeline::OpKind::PROJECTION ||
+				mid.kind == pipeline::OpKind::CROSS_PRODUCT)
 				continue;
 			if ((mid.kind == pipeline::OpKind::HASH_JOIN || mid.kind == pipeline::OpKind::HASH_JOIN_PROBE) &&
 				(mid.body.hash_join.join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
@@ -1483,6 +1486,26 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 						: inner_opt_join->children[0].get();
 					continue;
 				}
+				if (opt_cur->type == PhysicalOperatorType::CROSS_PRODUCT && opt_cur->children.size() == 2 &&
+					opt_cur->children[0] != nullptr && opt_cur->children[1] != nullptr)
+				{
+					const bool l_gate =
+						IsPhysicalExplicitOnetimeGate(*opt_cur->children[0]) ||
+						IsPhysicalDummyRootedGate(*opt_cur->children[0]);
+					const bool r_gate =
+						IsPhysicalExplicitOnetimeGate(*opt_cur->children[1]) ||
+						IsPhysicalDummyRootedGate(*opt_cur->children[1]);
+					bool cp_swap = false;
+					if (r_gate && !l_gate)
+						cp_swap = false;
+					else if (l_gate && !r_gate)
+						cp_swap = true;
+					else
+						cp_swap = (opt_cur->children[0]->estimated_cardinality <=
+						           opt_cur->children[1]->estimated_cardinality);
+					opt_cur = cp_swap ? opt_cur->children[1].get() : opt_cur->children[0].get();
+					continue;
+				}
 				break;
 			}
 		}
@@ -1510,6 +1533,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		deferred_post_join_filters.empty();
 	if (!has_delim_correlation &&
 		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
+		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::RIGHT ||
 		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI) &&
 		probe_source_op != nullptr &&
 		(swap_sides || hj_build_is_gate || hj_probe_non_throwing || hj_uncorrelated_zero_key_gate))
