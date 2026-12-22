@@ -904,9 +904,6 @@ IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
 		const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
 		if (cast->try_cast)
 			return false;
-		if (cast->bound_fn.IsValid() &&
-			(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
-			return false;
 		e = cast->child.get();
 	}
 	if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
@@ -1339,9 +1336,7 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_CAST:
 		{
 			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-			if (cast->bound_fn.IsValid() &&
-				(!cast->bound_fn.properties.deterministic ||
-				 (cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
 				return false;
 			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
 		}
@@ -1367,9 +1362,7 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-			if (fn->bound_fn.IsValid() &&
-				(!fn->bound_fn.properties.deterministic ||
-				 (fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
+			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
 				return false;
 			for (const auto &ch : fn->children)
 				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
@@ -3687,12 +3680,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const char propar = proc->proparallel;
 		const bool is_strict = proc->proisstrict;
 		const int pronargs = proc->pronargs;
-		bool has_custom_proacl = false;
-		InvokePgKernelCall([&]() {
-			bool proacl_isnull = true;
-			(void) SysCacheGetAttr(PROCOID, proc_tup.get(), Anum_pg_proc_proacl, &proacl_isnull);
-			has_custom_proacl = !proacl_isnull;
-		});
 		proc_tup.Reset();
 
 		if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE || pronargs != 2)
@@ -3719,14 +3706,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			env_deps |= yaap::core::kFuncEnvDepTimezone;
 		if (provol != PROVOLATILE_IMMUTABLE)
 			env_deps |= yaap::core::kFuncEnvDepSessionGuc;
-		if (has_custom_proacl ||
-			InvokePgKernelCall([opfuncid]() {
-				return object_aclcheck(
-					ProcedureRelationId, opfuncid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
-			}))
-		{
-			env_deps |= yaap::core::kFuncEnvDepNoExecAcl;
-		}
 
 		NoteHostAdapterBound();
 		const std::string fname = saop->useOr ? ("scalar_array_any:" + opname) : ("scalar_array_all:" + opname);

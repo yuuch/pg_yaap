@@ -7,6 +7,9 @@
 #include "utils/elog.h"
 
 #ifdef __cplusplus
+#include <cstdint>
+#include <vector>
+
 extern "C" {
 #endif
 
@@ -15,6 +18,18 @@ bool pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_e
 
 #ifdef __cplusplus
 }
+
+namespace yaap::postgres {
+
+/*
+ * Uniformly collect all function/operator/aggregate/window OIDs referenced in
+ * the PostgreSQL Query parse tree so ExecutorStart enforces ACL_EXECUTE on
+ * every referenced function regardless of subsequent optimizer folding or
+ * pruning (mirroring pg_yaap_flatten_subquery_permissions for tables).
+ */
+void CollectParseFuncAcls(const Query *parse, std::vector<uint32_t> &out_func_oids);
+
+}  // namespace yaap::postgres
 #endif
 
 #endif

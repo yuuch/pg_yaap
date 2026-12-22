@@ -1,6 +1,7 @@
 #include "optimizer/rewrite/constant_propagation.hpp"
 
 #include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 
 #include <utility>
 
@@ -244,6 +245,14 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK ||
 				j->join_type == JOIN_SINGLE)
 			{
+				if (j->join_type == JOIN_MARK &&
+					j->has_mark_index &&
+					!j->invert_result &&
+					IsSubtreeStaticallyEmpty(op->children[1].get()))
+				{
+					static const BoundConstantExpression kConstFalse(core::Value::Boolean(false));
+					lm[{j->mark_index.index, 0}] = PropagatedConstant{&kConstFalse};
+				}
 				return lm;
 			}
 			if (j->join_type == JOIN_RIGHT)

@@ -359,11 +359,11 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 		return;
 	const TupleDataLayout *layout = global.layout;
 	EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp);
-	auto &writer = local.writers[part];
 	const size_t row_w = layout->row_width;
 	const uint8_t *rows_base = buf.row_bytes.data();
 	const char *heap_base = buf.str_heap.data();
 
+	auto *local_spill = EnsureWindowSpillStore(ctx, local.spill_store);
 	for (uint32_t r = 0; r < buf.row_count; ++r)
 	{
 		const uint8_t *src = rows_base + static_cast<size_t>(r) * row_w;
@@ -379,7 +379,7 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 		}
 		TupleDataCollection *store = nullptr;
 		uint8_t *dst = nullptr;
-		AcquireWindowTdcAppendSlot(ctx, budget, writer, req_heap, &store, &dst);
+		AcquireWindowTdcAppendSlot(ctx, budget, local, part, req_heap, &store, &dst, local_spill);
 		std::memcpy(dst, src, row_w);
 		for (uint16_t c = 0; c < layout->column_count; ++c)
 		{

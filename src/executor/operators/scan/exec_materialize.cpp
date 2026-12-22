@@ -43,9 +43,10 @@ struct MaterializeChain {
 struct MaterializeSinkState final : GlobalSinkState {};
 
 struct MaterializeLocalSink final : LocalSinkState {
-	buffer::YaapSegmentedTdc writer;
-	uint64_t                 row_count = 0;
-	bool                     initialized = false;
+	buffer::YaapSegmentedTdc                writer;
+	uint64_t                                row_count = 0;
+	bool                                    initialized = false;
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 
 struct MaterializeSourceState final : GlobalSourceState {};
@@ -63,19 +64,34 @@ struct MaterializeLocalSource final : LocalSourceState {
 		}
 	}
 
-	dsa_area                           *dsa;
-	dsa_pointer                         arena_dp = InvalidDsaPointer;
-	dsa_pointer                         current_desc_dp = InvalidDsaPointer;
-	buffer::YaapSharedSegmentReadLease  lease{};
-	uint32_t                            row_index = 0;
-	bool                                has_lease = false;
-	bool                                chain_active = false;
-	bool                                finished = false;
+	dsa_area                               *dsa;
+	dsa_pointer                             arena_dp = InvalidDsaPointer;
+	dsa_pointer                             current_desc_dp = InvalidDsaPointer;
+	buffer::YaapSharedSegmentReadLease      lease{};
+	uint32_t                                row_index = 0;
+	bool                                    has_lease = false;
+	bool                                    chain_active = false;
+	bool                                    finished = false;
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
+
+static buffer::YaapSpillStore *
+EnsureMaterializeSpillStore(ExecCtx &ctx, std::unique_ptr<buffer::YaapSpillStore> &slot)
+{
+	if (ctx.control == nullptr)
+		return nullptr;
+	if (!slot)
+	{
+		slot = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		slot->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	}
+	return slot.get();
+}
 
 static void
 SpillMaterializeSegments(ExecCtx &ctx, dsa_pointer arena_dp,
-                         dsa_pointer first_desc_dp, bool force)
+                         dsa_pointer first_desc_dp, bool force,
+                         buffer::YaapSpillStore *shared_spill = nullptr)
 {
 	if (ctx.control == nullptr)
 		return;
@@ -88,14 +104,16 @@ SpillMaterializeSegments(ExecCtx &ctx, dsa_pointer arena_dp,
 		ctx.mcxt,
 		"materialize",
 		force,
-		/*stop_when_under_soft_limit=*/false);
+		/*stop_when_under_soft_limit=*/false,
+		shared_spill);
 }
 
 static void
 AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
                               dsa_pointer chains_head_dp,
                               buffer::YaapSharedSegmentDesc *segment,
-                              buffer::YaapSharedSegmentReadLease *lease)
+                              buffer::YaapSharedSegmentReadLease *lease,
+                              buffer::YaapSpillStore *shared_spill = nullptr)
 {
 	if (segment == nullptr || lease == nullptr || !DsaPointerIsValid(arena_dp))
 		YAAP_ERROR("pg_yaap: materialize segment descriptor missing");
@@ -155,7 +173,7 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 						    pg_atomic_read_u32(&other->readers) == 0 &&
 						    buffer::YaapSegmentSpillSingleIfPublished(
 								ctx.dsa, budget, cdesc->arena_dp, other,
-								spill_fs, ctx.mcxt, "materialize"))
+								spill_fs, ctx.mcxt, "materialize", shared_spill))
 						{
 							return true;
 						}
@@ -165,7 +183,8 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 				cdp = next_chain;
 			}
 			return false;
-		});
+		},
+		shared_spill);
 }
 
 }  /* namespace */
@@ -305,6 +324,10 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 	auto &local = static_cast<MaterializeLocalSink &>(input.local_state);
 	const TupleDataLayout *row_layout = this->layout;
 	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
+	if (in.is_encoded())
+		in.flatten();
+	if (in.count == 0)
+		return SinkResultType::NEED_MORE_INPUT;
 	if (!local.initialized)
 	{
 		if (!ctx.control || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
@@ -316,22 +339,21 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 		const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
 			? arena->segment_size - offsetof(TupleDataCollection, rows)
 			: 0;
-		uint32_t rows = static_cast<uint32_t>(
-			std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
-		while (rows > 1 && TupleDataCollectionAllocSize(rows, row_layout->row_width,
-				TupleDataCollectionDefaultHeapCapacity(row_layout, rows)) > arena->segment_size)
-			rows = std::max<uint32_t>(1u, rows / 2u);
-		while (rows < 65535u)
+		const uint32_t first_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(row_layout, in, 0);
+		uint32_t rows = 1u;
+		uint32_t heap_cap = 0u;
+		if (first_heap == 0u)
 		{
-			const uint32_t next = std::min<uint32_t>(65535u, rows + std::max<uint32_t>(1u, rows / 4u));
-			if (next == rows || TupleDataCollectionAllocSize(next, row_layout->row_width,
-					TupleDataCollectionDefaultHeapCapacity(row_layout, next)) > arena->segment_size)
-				break;
-			rows = next;
+			rows = static_cast<uint32_t>(
+				std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
 		}
-		uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(row_layout, rows);
-		if (heap_cap > 0)
+		else
 		{
+			const size_t est_row = static_cast<size_t>(row_w) + static_cast<size_t>(first_heap);
+			const size_t base_rows = std::max<size_t>(1u, usable / std::max<size_t>(1u, est_row));
+			const size_t mixed_cap = std::max<size_t>(1u, (usable / 8u) / row_w);
+			rows = static_cast<uint32_t>(std::min<size_t>(
+				65535u, std::max<size_t>(base_rows, std::min<size_t>(base_rows * 4u, mixed_cap))));
 			const size_t fixed = offsetof(TupleDataCollection, rows) +
 				static_cast<size_t>(rows) * row_layout->row_width;
 			if (arena->segment_size > fixed)
@@ -342,11 +364,8 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 			rows, heap_cap, 0, "materialize");
 		local.initialized = true;
 	}
-	if (in.is_encoded())
-		in.flatten();
-	if (in.count == 0)
-		return SinkResultType::NEED_MORE_INPUT;
 	auto *budget = ResolveBufferState(ctx);
+	auto *local_spill = EnsureMaterializeSpillStore(ctx, local.spill_store);
 	for (uint16_t i = 0; i < in.count; ++i)
 	{
 		if (PipelineCancelRequestedEvery(ctx, i))
@@ -358,11 +377,20 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 				buffer::YaapSegmentedRowHandle{local.writer.active, 0}, local.writer.arena_dp);
 			if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
 			{
+				const buffer::YaapSegmentHandle prev_active = local.writer.active;
 				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.writer);
-				auto *first_seg = buffer::YaapSharedSegmentResolve(
-					ctx.dsa, local.writer.arena_dp, local.writer.first);
-				if (first_seg != nullptr)
-					SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, false);
+				if (budget != nullptr && ctx.control != nullptr &&
+				    buffer::YaapBufferOverSoftLimit(budget))
+				{
+					auto *prev_seg = buffer::YaapSharedSegmentResolve(
+						ctx.dsa, local.writer.arena_dp, prev_active);
+					if (prev_seg != nullptr)
+					{
+						(void) buffer::YaapSegmentSpillSingleIfPublished(
+							ctx.dsa, budget, local.writer.arena_dp, prev_seg,
+							&ctx.control->spill_fileset, ctx.mcxt, "materialize", local_spill);
+					}
+				}
 			}
 		}
 		buffer::YaapSegmentedRowHandle handle;
@@ -379,7 +407,7 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 				? buffer::YaapSharedSegmentResolve(ctx.dsa, local.writer.arena_dp, local.writer.first)
 				: nullptr;
 			if (first_seg != nullptr)
-				SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, true);
+				SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, true, local_spill);
 			const bool retried = yaap::postgres::InvokePgKernelCall([&]() {
 				return buffer::YaapSegmentedTdcAppendWithHeap(
 					ctx.dsa, budget, &local.writer, heap, &handle, &store, &row);
@@ -407,7 +435,8 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, local.writer.arena_dp, local.writer.first)
 			: nullptr;
 		if (first_seg != nullptr)
-			SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, false);
+			SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, false,
+				EnsureMaterializeSpillStore(ctx, local.spill_store));
 		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return dsa_allocate0(ctx.dsa, sizeof(MaterializeChain));
 		});
@@ -424,6 +453,8 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	}
 	if (local.row_count > 0)
 		(void) pg_atomic_add_fetch_u64(&shared->total_rows, local.row_count);
+	if (local.spill_store)
+		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -499,7 +530,8 @@ ExecMaterialize::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, local.current_desc_dp));
 			AcquireMaterializeSegmentRead(ctx, local.arena_dp,
-				pg_atomic_read_u64(&shared->chains_head), segment, &local.lease);
+				pg_atomic_read_u64(&shared->chains_head), segment, &local.lease,
+				EnsureMaterializeSpillStore(ctx, local.spill_store));
 			local.has_lease = true;
 			local.row_index = 0;
 		}
@@ -518,7 +550,8 @@ ExecMaterialize::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			{
 				(void) buffer::YaapSegmentSpillSingleIfPublished(
 					ctx.dsa, budget, local.arena_dp, segment,
-					&ctx.control->spill_fileset, ctx.mcxt, "materialize");
+					&ctx.control->spill_fileset, ctx.mcxt, "materialize",
+					EnsureMaterializeSpillStore(ctx, local.spill_store));
 			}
 			local.current_desc_dp = next_dp;
 			if (!DsaPointerIsValid(next_dp))

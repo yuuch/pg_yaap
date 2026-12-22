@@ -563,12 +563,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	std::vector<Oid> proc_arg_oids(pronargs);
 	for (int i = 0; i < pronargs; ++i)
 		proc_arg_oids[i] = proc->proargtypes.values[i];
-	bool has_custom_proacl = false;
-	InvokePgKernelCall([&]() {
-		bool proacl_isnull = true;
-		(void) SysCacheGetAttr(PROCOID, proc_tup.get(), Anum_pg_proc_proacl, &proacl_isnull);
-		has_custom_proacl = !proacl_isnull;
-	});
 	proc_tup.Reset();
 
 	if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE)
@@ -649,19 +643,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 		env_deps |= kFuncEnvDepTimezone;
 	if (provol != PROVOLATILE_IMMUTABLE)
 		env_deps |= kFuncEnvDepSessionGuc;
-	/* Preserve custom-ACL host functions in compiled plans even when the
-	 * planning role holds ACL_EXECUTE (e.g. PREPARE as superuser followed by
-	 * SET ROLE unpriv; EXECUTE), while leaving default pg_catalog functions
-	 * (proacl IS NULL) eligible for constant-NULL / contradiction folding. */
-	if (payload.skip_acl_check == 0 &&
-		(has_custom_proacl ||
-		 InvokePgKernelCall([func_oid]() {
-			 return object_aclcheck(
-				 ProcedureRelationId, static_cast<Oid>(func_oid), GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
-		 })))
-	{
-		env_deps |= kFuncEnvDepNoExecAcl;
-	}
 
 	BoundFunction bf;
 	bf.provider = FunctionProviderKind::HOST_ADAPTER;

@@ -3787,13 +3787,15 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
 """)
     role_setup = f'SET ROLE {unpriv_role};\n'
     try:
-        # 1. Category A (Issues #98, #99, #101): bind-time plan-const NULL folding across
-        #    NullIfExpr, CoalesceExpr, casts, and strict FuncExpr/OpExpr skips ACL & arg errors,
-        #    while runtime NULLIF(col, col) still enforces function ACL.
-        assert_parity(
-            'r49773_nullif_const_null_skips_strict_sibling_acl',
+        # 1. Category A (Issues #98, #99, #101): uniform host-layer function ACL
+        #    enforcement (AGENTS.md Invariant #8) rejects revoked functions even
+        #    when a sibling folds to constant NULL, while non-ACL strict-NULL
+        #    folding still avoids arg errors on valid roles.
+        assert_error(
+            'r49773_nullif_const_null_enforces_strict_sibling_acl',
             f'SELECT a.id FROM r49773_base a '
             f'WHERE CAST(NULLIF(NULL, NULL) AS int4) < {SCHEMA}.r49773_denied_fn(a.id);',
+            'permission denied for function',
             expect_yaap=True,
             extra_setup=role_setup,
             workers_list=(1, 2),
@@ -4052,6 +4054,7 @@ def main():
         test_sqlsmith_run_50097_50099_fixes()
         test_sqlsmith_run_50274457533_fixes()
         test_sqlsmith_run_50510291486_fixes()
+        test_sqlsmith_runs_50778_50844_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4102,10 +4105,14 @@ CREATE ROLE {unpriv_role} NOLOGIN;
 GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
 GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO {unpriv_role};
 """)
-        assert_parity(
-            'r49589_not_null_col_is_null_prunes_revoked_fn',
+        # Uniform host-layer function ACL enforcement (AGENTS.md Invariant #8):
+        # never emulate PG IS_DUMMY_REL ACL-skipping when an unprivileged role
+        # references a revoked function alongside a NOT NULL contradiction.
+        assert_error(
+            'r49589_not_null_col_is_null_enforces_revoked_fn_acl',
             'SELECT NULL AS c0 FROM r49589_nn '
             'WHERE id IS NULL AND pg_catalog.pg_replication_origin_oid((SELECT NULL)) IS NULL;',
+            'permission denied for function pg_replication_origin_oid',
             expect_yaap=True,
             extra_setup=f'SET ROLE {unpriv_role};\n',
             workers_list=(1, 2),
@@ -5244,6 +5251,163 @@ ANALYZE r50510_inner;
         'FROM r50510_outer ORDER BY id;',
         expect_yaap=True,
         extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+
+def test_sqlsmith_runs_50778_50844_fixes():
+    """Regression coverage for Nightly SQLsmith runs 50778731128 & 50844617547 (#159-#164)."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r50778_a (id int, k int, val int, name text);
+CREATE TABLE r50778_b (id int, k int, val int, big_txt text);
+CREATE TABLE r50778_empty (id int);
+CREATE TABLE r50778_c (id int, grp int, mode char(10), flag char(1), dt date);
+INSERT INTO r50778_a VALUES (1, 1, 10, 'alpha'), (2, 2, 20, 'beta'), (3, 1, 30, 'gamma');
+INSERT INTO r50778_b
+SELECT g, g % 12, g * 3,
+       CASE WHEN g % 3 = 0 THEN repeat('toast_val_' || g::text || '_', 200)
+            WHEN g % 3 = 1 THEN 'short_' || g::text
+            ELSE NULL END
+FROM generate_series(1, 120) AS g;
+INSERT INTO r50778_c
+SELECT g, g % 16,
+       (ARRAY['RAIL','TRUCK','SHIP','FOB','MAIL','AIR','REG AIR'])[(g % 7) + 1],
+       (ARRAY['A','N','R'])[(g % 3) + 1],
+       DATE '2024-01-01' + (g % 30)
+FROM generate_series(1, 400) AS g;
+ANALYZE r50778_a;
+ANALYZE r50778_b;
+ANALYZE r50778_empty;
+ANALYZE r50778_c;
+""")
+    force_strict = "SET pg_yaap.routing_mode = 'force';\nSET pg_yaap.numeric_mode = 'strict';\n"
+    force_bounded = "SET pg_yaap.routing_mode = 'force';\nSET pg_yaap.numeric_mode = 'bounded';\n"
+    force_spill = (
+        "SET pg_yaap.routing_mode = 'force';\n"
+        "SET pg_yaap.numeric_mode = 'bounded';\n"
+        "SET pg_yaap.memory_limit = '64';\n"
+        "SET pg_yaap.memory_soft_limit = '1';\n"
+    )
+
+    # #159: LATERAL + JOIN_SINGLE pushdown must preserve inner join condition bindings
+    assert_parity(
+        'r50778_issue159_lateral_single_join_window_correlated',
+        'SELECT pg_catalog.min(subq_1.c2) OVER (ORDER BY subq_1.c3) AS c2 '
+        'FROM (SELECT ref_0.name AS c0 FROM r50778_a AS ref_0) AS subq_0, '
+        '     LATERAL (SELECT subq_0.c0 AS c2, '
+        '                     CASE WHEN EXISTS (SELECT 1 FROM r50778_a a2 WHERE a2.k = b.k) '
+        '                          THEN (SELECT pg_catalog.max(val) FROM r50778_a) '
+        '                          ELSE b.val END AS c3 '
+        '              FROM r50778_b AS b WHERE b.id <= 5) AS subq_1 '
+        'WHERE (SELECT pg_catalog.min(name) FROM r50778_a) < subq_1.c2 '
+        'ORDER BY 1;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50778_issue159_lateral_single_join_window_uncorrelated_no_xx000',
+        'SELECT pg_catalog.min(subq_1.c2) OVER (ORDER BY subq_1.c3) AS c2 '
+        'FROM (SELECT ref_0.name AS c0 FROM r50778_a AS ref_0) AS subq_0, '
+        '     LATERAL (SELECT subq_0.c0 AS c2, '
+        '                     CASE WHEN EXISTS (SELECT) '
+        '                          THEN (SELECT pg_catalog.max(val) FROM r50778_a) '
+        '                          ELSE b.val END AS c3 '
+        '              FROM r50778_b AS b WHERE b.id <= 5) AS subq_1 '
+        'WHERE (SELECT pg_catalog.min(name) FROM r50778_a) < subq_1.c2 '
+        'ORDER BY 1;',
+        expect_yaap=None,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # #163: Outer LOGICAL_FILTER preserves its own refs while rewriting child JOIN_SINGLE
+    assert_parity(
+        'r50844_issue163_outer_filter_preserves_single_join_ref',
+        'SELECT ref_0.id '
+        'FROM r50778_b AS ref_0, '
+        '     LATERAL (SELECT NULL::int AS c0, ref_0.k AS c1 '
+        '              FROM (SELECT ref_0.k AS c4) AS subq_0) AS subq_1 '
+        'WHERE CASE WHEN (SELECT pg_catalog.max(id) FROM r50778_a) > 0 OR subq_1.c1 IS NULL '
+        '           THEN CAST(NULL AS int) ELSE CAST(NULL AS int) END IS NULL '
+        '  AND (SELECT pg_catalog.max(val) FROM r50778_a) > subq_1.c1 '
+        '  AND ref_0.id <= 10 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # #162: Strict-NULL & empty-subtree folding must never erase denied function ACLs
+    checked_sql("""
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yaap_acl_test_r50778') THEN
+    CREATE ROLE yaap_acl_test_r50778 NOLOGIN;
+  END IF;
+END $$;
+""")
+    try:
+        acl_sql = (
+            "SELECT NULL AS c5 FROM (SELECT WHERE NULL) AS subq_0 "
+            "WHERE pg_catalog.getdatabaseencoding() ~* "
+            "      pg_catalog.pg_get_indexdef(pg_catalog.pg_replication_origin_oid((SELECT NULL)));"
+        )
+        assert_error(
+            'r50778_issue162_acl_preserved_under_strict_null_and_empty_subquery',
+            acl_sql,
+            'permission denied for function pg_replication_origin_oid',
+            expect_yaap=True,
+            extra_setup=force_strict + "SET ROLE yaap_acl_test_r50778;\n",
+            workers_list=(1,),
+        )
+    finally:
+        checked_sql("DROP ROLE IF EXISTS yaap_acl_test_r50778;")
+
+    # #160: Empty-RHS JOIN_MARK folds to FALSE and short-circuits large outer join
+    assert_parity(
+        'r50778_issue160_empty_rhs_mark_join_const_prop',
+        'SELECT a.id FROM r50778_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r50778_b b '
+        '  WHERE CAST(NULL AS int) >= CAST(NULL AS int) '
+        '     OR (a.name ~* (SELECT name FROM r50778_a ORDER BY id LIMIT 1) '
+        '         AND EXISTS (SELECT 1 FROM r50778_empty e WHERE FALSE))'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # #161 & #164: Window over wide duplicated TOAST text + inline-string partitions under tight spill
+    assert_parity(
+        'r50778_issue161_window_wide_toast_dedup_under_spill',
+        'SELECT subq_1.c0, octet_length(subq_1.c1) '
+        'FROM ('
+        '  SELECT pg_catalog.min(subq_0.c0) OVER (PARTITION BY subq_0.c2 ORDER BY subq_0.c0) AS c0, '
+        '         CASE WHEN subq_0.c4 IS NULL THEN subq_0.c8 ELSE subq_0.c7 END AS c1 '
+        '  FROM ('
+        '    SELECT a.val AS c0, b.k AS c2, b.val AS c4, '
+        '           b.big_txt AS c7, b.big_txt AS c8 '
+        '    FROM r50778_a a JOIN r50778_b b ON a.val > b.k'
+        '  ) subq_0'
+        ') subq_1 '
+        'ORDER BY 1 NULLS LAST, 2 NULLS LAST LIMIT 50;',
+        expect_yaap=True,
+        extra_setup=force_spill,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'r50844_issue164_window_inline_strings_under_spill',
+        'SELECT c.flag, '
+        '       pg_catalog.max(c.dt) OVER (PARTITION BY c.mode ORDER BY c.grp, c.grp) AS mx, '
+        '       c.grp '
+        'FROM r50778_c c '
+        'WHERE c.id <= (SELECT pg_catalog.sum(id) FROM r50778_a) * 100 '
+        'ORDER BY 1, 2, 3 LIMIT 100;',
+        expect_yaap=True,
+        extra_setup=force_spill,
         workers_list=(1, 2),
     )
 

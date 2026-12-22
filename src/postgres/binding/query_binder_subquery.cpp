@@ -1694,9 +1694,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			case yaap::ExpressionType::BOUND_FUNCTION:
 			{
 				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-				if (fn->bound_fn.IsValid() &&
-					(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
-					return true;
 				if (fn->bound_fn.IsValid() && fn->bound_fn.properties.has_support_fn)
 				{
 					for (const auto &ch : fn->children)
@@ -1759,9 +1756,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			case yaap::ExpressionType::BOUND_CAST:
 			{
 				const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-				if (cast->bound_fn.IsValid() &&
-					(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
-					return true;
 				return expr_has_prosupport_const(cast->child.get());
 			}
 			default:

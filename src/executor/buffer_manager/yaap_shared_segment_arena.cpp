@@ -21,16 +21,45 @@ static constexpr uint32_t kSegmentIndexLeafEntries = 4096;
 static constexpr uint32_t kSegmentSpillMagic = 0x59415350; /* YASP */
 
 static uint64_t
-SegmentChecksum(const void *data, uint32_t bytes)
+SegmentChecksum(const void *data, uint32_t bytes) noexcept
 {
-	const auto *ptr = static_cast<const unsigned char *>(data);
-	uint64_t hash = UINT64_C(1469598103934665603);
-	for (uint32_t i = 0; i < bytes; ++i)
+	const auto *p = static_cast<const unsigned char *>(data);
+	constexpr uint64_t kP1 = UINT64_C(0x9E3779B185EBCA87);
+	constexpr uint64_t kP2 = UINT64_C(0xC2B2AE3D27D4EB4F);
+	constexpr uint64_t kP3 = UINT64_C(0x165667B19E3779F9);
+	constexpr uint64_t kP4 = UINT64_C(0x85EBCA77C2B2AE63);
+	uint64_t h0 = UINT64_C(0x517CC1B727220A95) ^ bytes;
+	uint64_t h1 = UINT64_C(0x94D049BB133111EB) ^ (static_cast<uint64_t>(bytes) * kP1);
+	uint64_t h2 = UINT64_C(0xBF58476D1CE4E5B9);
+	uint64_t h3 = UINT64_C(0x369DEA0F31A53F85);
+	uint32_t i = 0;
+	for (; i + 32u <= bytes; i += 32u)
 	{
-		hash ^= ptr[i];
-		hash *= UINT64_C(1099511628211);
+		uint64_t v0, v1, v2, v3;
+		std::memcpy(&v0, p + i, sizeof(v0));
+		std::memcpy(&v1, p + i + 8, sizeof(v1));
+		std::memcpy(&v2, p + i + 16, sizeof(v2));
+		std::memcpy(&v3, p + i + 24, sizeof(v3));
+		h0 = (h0 ^ (v0 * kP2)) * kP1;
+		h1 = (h1 ^ (v1 * kP3)) * kP2;
+		h2 = (h2 ^ (v2 * kP4)) * kP3;
+		h3 = (h3 ^ (v3 * kP1)) * kP4;
 	}
-	return hash;
+	uint64_t h = (h0 ^ (h1 >> 13) ^ (h2 << 7) ^ (h3 >> 17)) * kP1;
+	for (; i + 8u <= bytes; i += 8u)
+	{
+		uint64_t v;
+		std::memcpy(&v, p + i, sizeof(v));
+		h = (h ^ (v * kP2)) * kP1;
+	}
+	for (; i < bytes; ++i)
+		h = (h ^ p[i]) * UINT64_C(1099511628211);
+	h ^= h >> 33;
+	h *= UINT64_C(0xFF51AFD7ED558CCD);
+	h ^= h >> 33;
+	h *= UINT64_C(0xC4CEB9FE1A85EC53);
+	h ^= h >> 33;
+	return h;
 }
 
 static YaapSharedSegmentDesc *

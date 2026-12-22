@@ -36,6 +36,31 @@ WindowLocalSinkState::~WindowLocalSinkState()
 	}
 }
 
+WindowLocalSourceState::~WindowLocalSourceState()
+{
+	ReleaseCurrentPartition(false, nullptr);
+	if (dsa_ != nullptr && budget_ != nullptr)
+	{
+		for (const auto &sp : pending_sub_parts)
+		{
+			for (dsa_pointer seg_dp = sp.first_desc_dp; DsaPointerIsValid(seg_dp);)
+			{
+				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(dsa_, seg_dp));
+				const dsa_pointer next_seg = segment != nullptr ? segment->chain_next_dp : InvalidDsaPointer;
+				if (segment != nullptr)
+				{
+					const buffer::YaapSegmentHandle handle{
+						segment->arena_id, segment->segment_id, segment->generation};
+					(void) buffer::YaapSharedSegmentRetire(dsa_, budget_, sp.arena_dp, handle, true);
+				}
+				seg_dp = next_seg;
+			}
+		}
+	}
+	pending_sub_parts.clear();
+}
+
 void
 WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget)
 {
@@ -114,26 +139,10 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	uint32_t parts = 1;
 	if (n_part_keys > 0)
 	{
-		const uint32_t workers = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
-		const uint32_t target_parts = std::min<uint32_t>(
-			64u, std::max<uint32_t>(32u, workers * 4u));
-		parts = 1;
-		while (parts < target_parts && parts < 64u)
-			parts <<= 1;
-		auto *budget = ResolveWindowBufferState(ctx);
-		const auto *small_arena = (ctx.control != nullptr &&
-			DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-				? buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
-					ctx.control->shared_segment_arena_root)
-				: nullptr;
-		if (budget != nullptr && small_arena != nullptr && small_arena->segment_size > 0)
-		{
-			const uint64_t per_part_tail =
-				static_cast<uint64_t>(workers) * small_arena->segment_size;
-			while (parts > 8u &&
-			       static_cast<uint64_t>(parts) * per_part_tail > budget->hard_limit / 2u)
-				parts >>= 1;
-		}
+		/* Keep 64 hash buckets even under tight memory_limit to minimize
+		 * partition-key hash collisions; AcquireWindowTdcAppendSlot bounds
+		 * resident writable tails via LRU tail spilling under pressure. */
+		parts = 64u;
 	}
 	payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
 	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
@@ -196,6 +205,7 @@ ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	const uint32_t nparts = global.payload->partition_count;
 	local->writers.resize(nparts);
 	local->initialized.assign(nparts, 0);
+	local->last_used.assign(nparts, 0);
 	if (global.use_local_topk)
 	{
 		local->topk_bufs.resize(nparts);
@@ -277,12 +287,12 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			: static_cast<uint32_t>(HashChunkPartitionKeys(
 				layout, global.partition_keys, global.n_partition_keys, in, i) & mask);
 
-		EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp);
-		auto &writer = local.writers[part];
 		const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
+		EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp, heap);
 		TupleDataCollection *store = nullptr;
 		uint8_t *row = nullptr;
-		AcquireWindowTdcAppendSlot(ctx, budget, writer, heap, &store, &row);
+		AcquireWindowTdcAppendSlot(ctx, budget, local, part, heap, &store, &row,
+			EnsureWindowSpillStore(ctx, local.spill_store));
 		Scatter(layout, store, row, in, i);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -317,7 +327,8 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto *first_seg = writer.first.IsValid()
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
 		if (first_seg != nullptr)
-			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false,
+				EnsureWindowSpillStore(ctx, local.spill_store));
 		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
 		});
@@ -330,6 +341,8 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
+	if (local.spill_store)
+		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -348,6 +361,7 @@ ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<WindowGlobalSourceState>();
 	state->layout = layout_;
+	state->layout_dp = layout_dp_;
 	state->n_partition_keys = n_partition_keys_;
 	state->partition_keys = state->n_partition_keys > 0 ? partition_keys_ : nullptr;
 
@@ -373,7 +387,8 @@ std::unique_ptr<LocalSourceState>
 ExecWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSourceState &>(gstate);
-	return std::make_unique<WindowLocalSourceState>(ctx.dsa, global.payload);
+	return std::make_unique<WindowLocalSourceState>(
+		ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
 }
 
 SourceResultType
@@ -395,36 +410,112 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 
 		if (!local.active)
 		{
-			const uint32_t part = pg_atomic_fetch_add_u32(&global.payload->next_partition, 1);
-			if (part >= global.payload->partition_count)
-			{
-				local.finished = true;
-				break;
-			}
-			if (!DsaPointerIsValid(static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&global.partitions[part].chains_head))))
-				continue;
-			local.ReleaseCurrentPartition(false, nullptr);
-
-			/* Pre-compute total segment bytes in this partition so concurrent
-			 * workers admit partitions within half the soft limit and never
-			 * deadlock holding half-pinned partitions. */
+			PgVector<std::pair<dsa_pointer, dsa_pointer>> input_chains;
 			uint64_t part_bytes = 0;
-			for (dsa_pointer ndp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
-				 DsaPointerIsValid(ndp);)
+			uint32_t rehash_depth = 0;
+
+			if (!local.pending_sub_parts.empty())
 			{
-				const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
-				const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
-				if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
+				const WindowPendingSubPart sp = local.pending_sub_parts.back();
+				local.pending_sub_parts.pop_back();
+				input_chains.emplace_back(sp.arena_dp, sp.first_desc_dp);
+				part_bytes = sp.bytes;
+				rehash_depth = sp.rehash_depth;
+			}
+			else
+			{
+				const uint32_t part = pg_atomic_fetch_add_u32(&global.payload->next_partition, 1);
+				if (part >= global.payload->partition_count)
 				{
-					for (dsa_pointer sdp = desc->first_desc_dp; DsaPointerIsValid(sdp);)
+					local.finished = true;
+					break;
+				}
+				const dsa_pointer chains_head = static_cast<dsa_pointer>(
+					pg_atomic_read_u64(&global.partitions[part].chains_head));
+				if (!DsaPointerIsValid(chains_head))
+					continue;
+				/* Collect chain nodes in FIFO publication order (FinishLocalSink
+				 * prepends onto chains_head in LIFO order). */
+				PgVector<const WindowChainNode *> chain_nodes;
+				for (dsa_pointer ndp = chains_head; DsaPointerIsValid(ndp);)
+				{
+					const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
+					chain_nodes.push_back(node);
+					ndp = node->next;
+				}
+				for (auto it = chain_nodes.rbegin(); it != chain_nodes.rend(); ++it)
+				{
+					const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, (*it)->data_desc);
+					if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
 					{
-						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
-						part_bytes += seg->capacity;
-						sdp = seg->chain_next_dp;
+						input_chains.emplace_back(desc->arena_dp, desc->first_desc_dp);
+						for (dsa_pointer sdp = desc->first_desc_dp; DsaPointerIsValid(sdp);)
+						{
+							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
+							part_bytes += seg->capacity;
+							sdp = seg->chain_next_dp;
+						}
 					}
 				}
-				ndp = node->next;
+				if (input_chains.empty())
+					continue;
+			}
+			local.ReleaseCurrentPartition(false, nullptr);
+
+			/* If an oversized hash bucket exceeds 3/4 of the hard memory limit
+			 * (e.g. multiple partition keys hash-colliding into one bucket),
+			 * stream-repartition it one segment at a time using an independent
+			 * hash seed so each sub-bucket fits cleanly in memory. */
+			if (budget != nullptr && global.n_partition_keys > 0 &&
+				rehash_depth < 3u &&
+				part_bytes > (budget->hard_limit * 3u) / 4u)
+			{
+				PgVector<WindowPendingSubPart> split_parts;
+				RepartitionOversizedWindowBucket(
+					ctx, global, local, input_chains, rehash_depth, split_parts);
+				if (split_parts.size() > 1u)
+				{
+					for (auto it = split_parts.rbegin(); it != split_parts.rend(); ++it)
+						local.pending_sub_parts.push_back(*it);
+					continue;
+				}
+				if (split_parts.size() == 1u)
+				{
+					input_chains.clear();
+					input_chains.emplace_back(split_parts[0].arena_dp, split_parts[0].first_desc_dp);
+					part_bytes = split_parts[0].bytes;
+					rehash_depth = split_parts[0].rehash_depth;
+				}
+				else
+				{
+					continue;
+				}
+			}
+
+			/* Fail fast with ERRCODE_OUT_OF_MEMORY instead of spinning on reload
+			 * if a single unsplittable partition exceeds the hard memory limit. */
+			if (budget != nullptr && part_bytes > budget->hard_limit)
+			{
+				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
+				{
+					for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+					{
+						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+							dsa_get_address(ctx.dsa, seg_dp));
+						const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+						if (seg != nullptr)
+						{
+							const buffer::YaapSegmentHandle handle{
+								seg->arena_id, seg->segment_id, seg->generation};
+							(void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, in_arena_dp, handle, true);
+						}
+						seg_dp = next_seg;
+					}
+				}
+				YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
+				                "pg_yaap: window partition (%llu bytes) exceeds memory_limit (%llu bytes)",
+				                static_cast<unsigned long long>(part_bytes),
+				                static_cast<unsigned long long>(budget->hard_limit));
 			}
 
 			const uint64_t pin_cap = (budget != nullptr && budget->soft_limit > 0)
@@ -432,11 +523,22 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			for (;;)
 			{
 				const uint32_t cur_pinners = pg_atomic_read_u32(&global.payload->active_pinners);
+				if (cur_pinners == 0)
+				{
+					uint32_t expected_pinners = 0;
+					if (pg_atomic_compare_exchange_u32(&global.payload->active_pinners,
+						&expected_pinners, 1u))
+					{
+						pg_atomic_add_fetch_u64(&global.payload->pinned_bytes, part_bytes);
+						local.holding_pinner_ = true;
+						local.reserved_pin_bytes_ = part_bytes;
+						break;
+					}
+					continue;
+				}
 				const uint64_t cur_pinned = pg_atomic_read_u64(&global.payload->pinned_bytes);
 				const bool under_pressure = budget != nullptr && buffer::YaapBufferOverSoftLimit(budget);
-				const bool can_admit = (cur_pinners == 0) ||
-					(!under_pressure && cur_pinned + part_bytes <= pin_cap);
-				if (can_admit)
+				if (!under_pressure && cur_pinned + part_bytes <= pin_cap)
 				{
 					uint64_t expected_bytes = cur_pinned;
 					if (pg_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
@@ -456,45 +558,29 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				pg_usleep(500L);
 			}
 
-			/* Pin all segments in this partition and collect row pointers in FIFO
-			 * publication order (FinishLocalSink prepends onto chains_head in LIFO
-			 * order, which otherwise reverses UNION ALL / scan chunk order when the
-			 * window has no ORDER BY or equal sort keys). */
-			PgVector<const WindowChainNode *> chain_nodes;
-			for (dsa_pointer ndp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
-				 DsaPointerIsValid(ndp);)
-			{
-				const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
-				chain_nodes.push_back(node);
-				ndp = node->next;
-			}
 			uint32_t seq = 0;
-			for (auto it = chain_nodes.rbegin(); it != chain_nodes.rend(); ++it)
+			for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 			{
-				const WindowChainNode *node = *it;
-				const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
-				if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
+				for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
 				{
-					for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);)
+					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(ctx.dsa, seg_dp));
+					const dsa_pointer next_seg = segment->chain_next_dp;
+					WindowPinnedSeg ps{};
+					ps.arena_dp = in_arena_dp;
+					ps.handle = buffer::YaapSegmentHandle{segment->arena_id, segment->segment_id, segment->generation};
+					AcquireWindowSegmentRead(ctx, in_arena_dp, segment, &ps.lease,
+						EnsureWindowSpillStore(ctx, local.spill_store));
+					ps.leased = true;
+					const auto *store = static_cast<const TupleDataCollection *>(ps.lease.data);
+					const uint32_t nrows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
+					local.rows.reserve(local.rows.size() + nrows);
+					for (uint32_t r = 0; r < nrows; ++r)
 					{
-						auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-							dsa_get_address(ctx.dsa, seg_dp));
-						const dsa_pointer next_seg = segment->chain_next_dp;
-						WindowPinnedSeg ps{};
-						ps.arena_dp = desc->arena_dp;
-						ps.handle = buffer::YaapSegmentHandle{segment->arena_id, segment->segment_id, segment->generation};
-						AcquireWindowSegmentRead(ctx, desc->arena_dp, segment, &ps.lease);
-						ps.leased = true;
-						const auto *store = static_cast<const TupleDataCollection *>(ps.lease.data);
-						const uint32_t nrows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
-						local.rows.reserve(local.rows.size() + nrows);
-						for (uint32_t r = 0; r < nrows; ++r)
-						{
-							local.rows.push_back(WindowRowPtr{store, TupleDataCollectionGetRowConst(store, r), seq++});
-						}
-						local.pinned_segs.push_back(ps);
-						seg_dp = next_seg;
+						local.rows.push_back(WindowRowPtr{store, TupleDataCollectionGetRowConst(store, r), seq++});
 					}
+					local.pinned_segs.push_back(ps);
+					seg_dp = next_seg;
 				}
 			}
 
