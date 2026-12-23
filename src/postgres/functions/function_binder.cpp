@@ -1584,17 +1584,38 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		{
 			int max_scale = 0;
 			int sum_prec = 0;
-			for (const auto &t : arg_types)
+			for (size_t i = 0; i < arg_types.size(); ++i)
 			{
+				const auto &t = arg_types[i];
 				if (t.id == LogicalTypeId::DECIMAL)
 				{
-					if (t.IsUnconstrainedDecimal())
+					const yaap::Expression *ch = (i < children.size()) ? children[i].get() : nullptr;
+					const bool is_const =
+						(ch != nullptr && ch->type == yaap::ExpressionType::BOUND_CONSTANT);
+					if (t.IsUnconstrainedDecimal() && !is_const)
 					{
 						throw yaap::UnsupportedQueryException(
 							"Unsupported query shape: unconstrained NUMERIC '" + fname + "' may exceed 128-bit precision");
 					}
 					max_scale = std::max(max_scale, static_cast<int>(t.scale));
-					sum_prec += (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+					if (is_const)
+					{
+						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch);
+						if (!c->IsNull())
+						{
+							int digits = 0;
+							for (char ch_c : c->Text())
+							{
+								if (ch_c >= '0' && ch_c <= '9')
+									++digits;
+							}
+							sum_prec += (digits > 0) ? digits : 1;
+						}
+					}
+					else
+					{
+						sum_prec += (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+					}
 				}
 			}
 			if (sum_prec > 38)
