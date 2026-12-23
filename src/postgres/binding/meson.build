@@ -1,4 +1,5 @@
 pg_yaap_sources += files(
+  'pg_const_eval_sandbox.cpp',
   'plan_time_validator.cpp',
   'query_binder.cpp',
   'query_binder_from.cpp',

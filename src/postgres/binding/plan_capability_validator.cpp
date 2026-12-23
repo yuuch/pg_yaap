@@ -570,6 +570,7 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 	switch (expr->return_type.id)
 	{
 		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::CHAR1:
 		case LogicalTypeId::TINYINT:
 		case LogicalTypeId::SMALLINT:
 		case LogicalTypeId::INTEGER:
@@ -611,6 +612,7 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 			switch (ch->return_type.id)
 			{
 				case LogicalTypeId::BOOLEAN:
+				case LogicalTypeId::CHAR1:
 				case LogicalTypeId::TINYINT:
 				case LogicalTypeId::SMALLINT:
 				case LogicalTypeId::INTEGER:

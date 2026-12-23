@@ -16,6 +16,7 @@
 #include "optimizer/rules/predicate/predicate_propagation.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
+#include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <algorithm>
@@ -74,9 +75,9 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
 	 * counter through all TableIndex-allocating optimizer passes
-	 * (FilterPushdown, EagerAggregation, ScalarAggregateFusion,
-	 * CorrelatedAggregateReuse, SelfJoinAggregateRewrite, and
-	 * CommonSubplanElimination).
+	 * (FilterPushdown, WindowRankPushdown, EagerAggregation,
+	 * ScalarAggregateFusion, CorrelatedAggregateReuse,
+	 * SelfJoinAggregateRewrite, and CommonSubplanElimination).
 	 */
 	size_t next_table_index = FindMaxTableIndex(plan.get()) + 1;
 
@@ -84,6 +85,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
 
 	FilterPushdown filter_pushdown(&next_table_index);
+	WindowRankPushdown window_rank_pushdown(&next_table_index);
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
 	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
 
@@ -91,10 +93,12 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
 
 	/*
-	 * Push newly propagated predicates down and detect cross-table contradictions
-	 * (e.g. a = 5000 AND a = b AND b <> 5000) before cardinality estimation.
+	 * Push newly propagated predicates down, detect cross-table contradictions
+	 * (e.g. a = 5000 AND a = b AND b <> 5000), and derive window rank bounds /
+	 * unordered cross-product caps before column pruning and cardinality estimation.
 	 */
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
 
 	ScanFilterFolding scan_filter_folding;
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
@@ -132,6 +136,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	 * special joins; push them back to the owning child before physical planning.
 	 */
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
 	PrunePartitionsInPlan(plan.get(), partition_pruner_);
@@ -174,6 +179,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		FoldConstantNullExpressionsInPlan(plan.get());
 		PruneConstantOrderKeysInPlan(plan);
 		RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+		RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
 	}
 
 	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);

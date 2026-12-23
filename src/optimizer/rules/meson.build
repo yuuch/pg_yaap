@@ -20,9 +20,11 @@ yaap_optimizer_sources += files(
   'join_order/join_order_relation_set.cpp',
   'predicate/empty_result_propagation.cpp',
   'predicate/filter_pushdown.cpp',
+  'predicate/filter_pushdown_join.cpp',
   'predicate/join_predicate_extraction.cpp',
   'predicate/predicate_ordering.cpp',
   'predicate/predicate_propagation.cpp',
   'predicate/scan_filter_folding.cpp',
   'predicate/semi_join_simplification.cpp',
+  'window/window_rank_pushdown.cpp',
 )

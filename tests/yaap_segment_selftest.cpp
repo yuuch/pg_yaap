@@ -14,6 +14,7 @@ extern "C" {
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
+#include "operators/sort_window/window_unordered_key_counter.hpp"
 
 extern "C" {
 #if defined(__clang__)
@@ -356,6 +357,51 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 	pg_yaap::buffer::YaapSharedSegmentArenaDestroy(dsa, buffer_state, arena_dp);
 	if (pg_yaap::buffer::YaapBufferResidentBytes(buffer_state) != 0)
 		return fail("pg_yaap segment self-test leaked resident budget");
+
+	/* Verify WindowUnorderedKeyCounter budget charging, growth cap, conservative
+	 * overflow admission, hot-key duplicate pruning, and Release() accounting. */
+	{
+		pg_yaap::buffer::YaapBufferSharedState kc_budget{};
+		/* soft_limit = 512 KiB -> max_budget_bytes = 512 KiB / 16 = 32 KiB (2048 slots) */
+		pg_yaap::buffer::YaapBufferSharedStateInit(&kc_budget, 512u * 1024u, 512u * 1024u);
+		pg_yaap::pipeline::WindowUnorderedKeyCounter counter;
+
+		if (!counter.TryAdmit(42u, 2u, &kc_budget) ||
+		    !counter.TryAdmit(42u, 2u, &kc_budget) ||
+		    counter.TryAdmit(42u, 2u, &kc_budget))
+			return fail("WindowUnorderedKeyCounter failed basic rank_limit admission");
+		if (counter.capacity() != 1024u ||
+		    counter.charged_bytes() != 1024u * sizeof(pg_yaap::pipeline::WindowUnorderedKeyCounter::Slot) ||
+		    pg_yaap::buffer::YaapBufferResidentBytes(&kc_budget) != counter.charged_bytes())
+			return fail("WindowUnorderedKeyCounter initial budget charge mismatch");
+
+		for (uint64_t k = 100u; k < 5100u; ++k)
+		{
+			if (!counter.TryAdmit(k, 2u, &kc_budget))
+				return fail("WindowUnorderedKeyCounter dropped distinct key under cap");
+		}
+		if (counter.capacity() != 2048u ||
+		    counter.charged_bytes() != 32u * 1024u ||
+		    pg_yaap::buffer::YaapBufferResidentBytes(&kc_budget) != 32u * 1024u)
+			return fail("WindowUnorderedKeyCounter violated budget_ref / 16 growth cap");
+		if (counter.TryAdmit(42u, 2u, &kc_budget))
+			return fail("WindowUnorderedKeyCounter lost tracked hot key after rehash/cap");
+
+		counter.Release();
+		if (counter.capacity() != 0 || counter.charged_bytes() != 0 ||
+		    pg_yaap::buffer::YaapBufferResidentBytes(&kc_budget) != 0)
+			return fail("WindowUnorderedKeyCounter leaked resident budget after Release");
+
+		pg_yaap::buffer::YaapBufferSharedState tiny_budget{};
+		pg_yaap::buffer::YaapBufferSharedStateInit(&tiny_budget, 4u * 1024u, 4u * 1024u);
+		for (int i = 0; i < 5; ++i)
+		{
+			if (!counter.TryAdmit(7u, 1u, &tiny_budget))
+				return fail("WindowUnorderedKeyCounter rejected row when budget could not allocate table");
+		}
+		if (counter.capacity() != 0 || pg_yaap::buffer::YaapBufferResidentBytes(&tiny_budget) != 0)
+			return fail("WindowUnorderedKeyCounter charged bytes despite failed initial charge");
+	}
 	return true;
 }
 

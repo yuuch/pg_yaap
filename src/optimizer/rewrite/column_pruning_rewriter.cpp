@@ -189,8 +189,8 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 						 projection.expressions[idx]->type != ExpressionType::BOUND_CONSTANT &&
 						 projection.expressions[idx]->return_type.IsValid())
 				{
-					if (projection.preserve_throwing_expressions &&
-						(projection.pinned_expression_indices.count(idx) > 0 ||
+					if (projection.guards.preserve_throwing_expressions &&
+						(projection.guards.IsPinned(idx) ||
 						 !IsGuaranteedNonThrowingOptimizerExpr(projection.expressions[idx].get()) ||
 						 ProjectionExprRefsThrowingWindow(
 							 projection.expressions[idx].get(), projection.children[0].get())))
@@ -287,7 +287,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 					{
 						if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION)
 						{
-							static_cast<LogicalProjection *>(cur)->preserve_throwing_expressions =
+							static_cast<LogicalProjection *>(cur)->guards.preserve_throwing_expressions =
 								true;
 							break;
 						}
@@ -549,8 +549,8 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				{
 					const bool is_ref = all_refs.count({proj->table_index.index, idx}) > 0;
 					const bool must_preserve =
-						proj->preserve_throwing_expressions &&
-						(proj->pinned_expression_indices.count(idx) > 0 ||
+						proj->guards.preserve_throwing_expressions &&
+						(proj->guards.IsPinned(idx) ||
 						 !IsGuaranteedNonThrowingOptimizerExpr(proj->expressions[idx].get()) ||
 						 ProjectionExprRefsThrowingWindow(
 							 proj->expressions[idx].get(),
@@ -618,7 +618,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 							new_names.push_back(std::move(proj->output_names[old_idx]));
 						if (sync_keys)
 							new_keys.push_back(std::move(proj->output_semantic_keys[old_idx]));
-						if (proj->pinned_expression_indices.count(old_idx) > 0)
+						if (proj->guards.IsPinned(old_idx))
 							new_pinned.insert(new_idx);
 						if (new_idx != old_idx)
 						{
@@ -636,7 +636,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 						proj->output_names = std::move(new_names);
 					if (sync_keys)
 						proj->output_semantic_keys = std::move(new_keys);
-					proj->pinned_expression_indices = std::move(new_pinned);
+					proj->guards.pinned_expression_indices = std::move(new_pinned);
 				}
 			}
 			for (auto &ch : op->children)
@@ -712,8 +712,7 @@ InlinePassThroughProjections(
 			for (auto &ch : op->children)
 				InlinePassThroughProjections(ch, false, remapped);
 			auto *proj = static_cast<LogicalProjection *>(op.get());
-			if (positional_outputs || proj->is_onetime_gate ||
-				proj->preserve_throwing_expressions ||
+			if (positional_outputs || proj->guards.BlocksFilterPushdown() ||
 				proj->children.size() != 1 || !proj->children[0])
 			{
 				return;

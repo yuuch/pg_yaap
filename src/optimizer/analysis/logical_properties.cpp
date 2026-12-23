@@ -429,7 +429,7 @@ IsOnetimeGateOperator(const LogicalOperator *op) noexcept
 {
 	return op != nullptr &&
 		   op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-		   static_cast<const LogicalProjection *>(op)->is_onetime_gate;
+		   static_cast<const LogicalProjection *>(op)->guards.is_onetime_gate;
 }
 
 bool

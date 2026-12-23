@@ -822,6 +822,12 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 		{
 			case PhysicalType::INT8:
 			{
+				if (aop.type.id == LogicalTypeId::TINYINT && bop.type.id == LogicalTypeId::TINYINT)
+				{
+					const int8_t av = static_cast<int8_t>(ReadIntFromOperandRow(arena, aop, row));
+					const int8_t bv = static_cast<int8_t>(ReadIntFromOperandRow(arena, bop, row));
+					return (av < bv) ? -1 : (av > bv ? 1 : 0);
+				}
 				const uint8_t av = static_cast<uint8_t>(ReadIntFromOperandRow(arena, aop, row));
 				const uint8_t bv = static_cast<uint8_t>(ReadIntFromOperandRow(arena, bop, row));
 				return (av < bv) ? -1 : (av > bv ? 1 : 0);

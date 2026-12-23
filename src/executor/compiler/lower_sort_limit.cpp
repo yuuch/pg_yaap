@@ -340,7 +340,7 @@ CompileLimitNode(const PhysicalLimit &limit,
 	       limit_input->type == PhysicalOperatorType::PROJECTION)
 	{
 		const auto &proj = static_cast<const PhysicalProjection &>(*limit_input);
-		if (proj.is_onetime_gate || proj.children.size() != 1 || proj.children[0] == nullptr)
+		if (proj.guards.is_onetime_gate || proj.children.size() != 1 || proj.children[0] == nullptr)
 			break;
 		peeled_projs.push_back(&proj);
 		limit_input = proj.children[0].get();

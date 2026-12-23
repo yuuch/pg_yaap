@@ -68,6 +68,7 @@
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
+#include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
 #include "plan/compiled_plan_arena.hpp"
@@ -2155,7 +2156,7 @@ TestSqlsmithBugfixRegressions()
 	{
 		auto g = make_int_get(1, "part_t", 1);
 		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
-		inner_proj->preserve_throwing_expressions = preserve;
+		inner_proj->guards.preserve_throwing_expressions = preserve;
 
 		auto div_zero = std::make_unique<yaap::BoundFunctionExpression>("/");
 		div_zero->return_type = LogicalType::Integer();
@@ -2204,13 +2205,13 @@ TestSqlsmithBugfixRegressions()
 		assert(p_inner->type == yaap::PhysicalOperatorType::PROJECTION);
 		if (preserve)
 		{
-			assert(p_inner->preserve_throwing_expressions);
+			assert(p_inner->guards.preserve_throwing_expressions);
 			assert(p_inner->select_list.size() == 2);
 			assert(p_inner->select_list[1]->type == yaap::ExpressionType::BOUND_FUNCTION);
 		}
 		else
 		{
-			assert(!p_inner->preserve_throwing_expressions);
+			assert(!p_inner->guards.preserve_throwing_expressions);
 			assert(p_inner->select_list.size() == 1);
 		}
 	}
@@ -2445,14 +2446,14 @@ TestSqlsmithBugfixRegressions()
 		sj->children.push_back(std::move(subq_g));
 
 		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
-		inner_proj->preserve_throwing_expressions = true;
+		inner_proj->guards.preserve_throwing_expressions = true;
 		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
 			"base_t", "base_t_c0", LogicalType::Integer()));
 		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
 			"multi_subq", "multi_subq_c0", LogicalType::Integer()));
-		inner_proj->pinned_expression_indices.insert(1);
+		inner_proj->guards.pinned_expression_indices.insert(1);
 		inner_proj->output_names = {"c0", "pinned_subq"};
 		inner_proj->children.push_back(std::move(sj));
 
@@ -2475,7 +2476,7 @@ TestSqlsmithBugfixRegressions()
 		assert(phys != nullptr && phys->children[0]->type == yaap::PhysicalOperatorType::PROJECTION);
 		const auto *phys_inner = static_cast<const yaap::PhysicalProjection *>(phys->children[0].get());
 		assert(phys_inner->select_list.size() == 2);
-		assert(phys_inner->pinned_expression_indices.count(1) == 1);
+		assert(phys_inner->guards.IsPinned(1));
 
 		/* P3b: COALESCE(NULL::DECIMAL(18, 2), col::DECIMAL(10, 2)) -> col with return_type DECIMAL(18, 2). */
 		auto dec_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 10, 8010u, "dec_t");
@@ -2582,7 +2583,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 	/* 1. Shared constant/NULL folding:
 	 *    - Top-level filter truth context normalizes strict comparison vs NULL into Boolean(false);
 	 *    - All-NULL-branch non-throwing CASE folds to Const(NULL), whereas throwing WHEN is preserved;
-	 *    - has_support_fn with non-null constant arg is preserved, while NULL-only args fold to NULL. */
+	 *    - validates_const_args_on_null with non-null constant arg is preserved, while NULL-only args fold to NULL. */
 	{
 		std::unique_ptr<yaap::Expression> cmp_null = yaap::MakeBoundComparison(
 			"<=",
@@ -2639,7 +2640,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		yaap::FoldConstantNullExpr(throw_case_ptr, /*in_filter_truth_context=*/false);
 		assert(throw_case_ptr->type == yaap::ExpressionType::BOUND_CASE);
 
-		/* has_support_fn preservation vs NULL-only folding */
+		/* validates_const_args_on_null preservation vs NULL-only folding */
 		BoundFunction support_fn;
 		support_fn.provider = FunctionProviderKind::HOST_ADAPTER;
 		support_fn.host_payload = {1};
@@ -2648,7 +2649,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		support_fn.signature.return_type = LogicalType::Varchar();
 		support_fn.properties.deterministic = true;
 		support_fn.properties.default_null_behavior = true;
-		support_fn.properties.has_support_fn = true;
+		support_fn.properties.validates_const_args_on_null = true;
 
 		auto fn_with_const = std::make_unique<yaap::BoundFunctionExpression>("interval");
 		fn_with_const->return_type = LogicalType::Varchar();
@@ -2673,7 +2674,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		assert(fn_null_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(static_cast<const yaap::BoundConstantExpression *>(fn_null_ptr.get())->IsNull());
 
-		/* Widening kCastIntToInt wrapping integer const must still preserve has_support_fn call */
+		/* Widening kCastIntToInt wrapping integer const must still preserve validates_const_args_on_null call */
 		auto widened_tm = std::make_unique<yaap::BoundCastExpression>(
 			std::make_unique<yaap::BoundConstantExpression>(Value::Smallint(40, "40")),
 			LogicalType::Integer(),
@@ -5531,8 +5532,9 @@ TestSqlsmithRun49844975630Remediation()
 		gate_dummy->estimated_cardinality = 1;
 		auto gate_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{7});
 		gate_proj->estimated_cardinality = 1;
-		gate_proj->preserve_throwing_expressions = true;
-		gate_proj->is_onetime_gate = true;
+		gate_proj->guards.preserve_throwing_expressions = true;
+		gate_proj->guards.is_onetime_gate = true;
+		assert(gate_proj->guards.BlocksFilterPushdown());
 		gate_proj->output_names = {"gate_col"};
 		gate_proj->expressions.push_back(
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
@@ -5733,7 +5735,7 @@ TestSqlsmithRun49844975630Remediation()
 
 		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{12});
 		inner_proj->estimated_cardinality = 10;
-		inner_proj->preserve_throwing_expressions = true;
+		inner_proj->guards.preserve_throwing_expressions = true;
 		inner_proj->output_names = {"k", "nt"};
 		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{0}},
@@ -6570,11 +6572,14 @@ TestSqlsmithOpenIssues147To152Remediation()
 		assert(phys && phys->type == yaap::PhysicalOperatorType::PROJECTION);
 		assert(phys->children.size() == 1 && phys->children[0]->type == yaap::PhysicalOperatorType::WINDOW);
 		const auto *pwin = static_cast<const yaap::PhysicalWindow *>(phys->children[0].get());
-		assert(pwin->has_required_child_bindings);
-		assert(pwin->required_child_bindings.size() == 3);
-		for (const auto &b : pwin->required_child_bindings)
-			assert(!(b.table_index.index == 85 && b.column_index.index == 3));
-		assert(pwin->outputs.size() == 4);
+		/* PhysicalWindow::outputs exposes strictly requested pass-through cols (0) + own window outputs (1),
+		 * while pruning unused column 3 from the child filter/scan without any side-channel vector! */
+		assert(pwin->outputs.size() == 1);
+		assert(pwin->outputs[0].binding.table_index.index == 86 &&
+		       pwin->outputs[0].binding.column_index.index == 0);
+		/* Child filter still outputs col 3 for its own predicate, while PhysicalWindow::outputs
+		 * drops col 3 completely so CompileWindowNode buffers only {0, 1, 2} in Window TDC! */
+		assert(pwin->children.size() == 1 && pwin->children[0]->outputs.size() == 4);
 		for (const auto &oc : pwin->outputs)
 			assert(!(oc.binding.table_index.index == 85 && oc.binding.column_index.index == 3));
 	}
@@ -6641,8 +6646,9 @@ TestSqlsmithOpenIssues147To152Remediation()
 			std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(12))));
 		flt->children.push_back(std::move(win));
 
-		yaap::FilterPushdown fp;
-		auto out1 = fp.Optimize(std::move(flt));
+		yaap::WindowRankPushdown wrp;
+		assert(wrp.Pass() == yaap::OptimizerPass::WINDOW_RANK_PUSHDOWN);
+		auto out1 = wrp.Optimize(std::move(flt));
 		assert(out1 && out1->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		auto *w1 = static_cast<yaap::LogicalWindow *>(out1->children[0].get());
 		assert(w1->rank_limit == 12);
@@ -6653,8 +6659,8 @@ TestSqlsmithOpenIssues147To152Remediation()
 		assert(cp1->children[1]->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
 		assert(static_cast<const yaap::LogicalWindow *>(cp1->children[1]->children[0].get())->rank_limit == 12);
 
-		/* Running FilterPushdown a second time must be idempotent (no double-wrapping). */
-		auto out2 = fp.Optimize(std::move(out1));
+		/* Running WindowRankPushdown (and full LogicalOptimizer) a second time must be idempotent. */
+		auto out2 = wrp.Optimize(std::move(out1));
 		auto *cp2 = static_cast<yaap::LogicalCrossProduct *>(
 			out2->children[0]->children[0]->children[0].get());
 		assert(cp2->children[0]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
@@ -6823,6 +6829,123 @@ TestSqlsmithRun51108224250Remediation()
 	assert(found_inner_ac && found_semi_u);
 }
 
+static void
+TestPostPr166ArchitectureCleanupRegressions()
+{
+	/* 1. 0-key, 0-arg ROW_NUMBER() OVER () over wide scan (col 0 = VARCHAR, col 1 = INT32):
+	 *    PhysicalWindow::outputs keeps only [rn] (0 pass-through cols), and PhysicalTableScan
+	 *    selects narrow fixed-width column 1 (INT32) instead of wide column 0 (VARCHAR)! */
+	{
+		auto wide_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{50}, 50, 9550u, "wide_src");
+		wide_get->estimated_cardinality = 1000;
+		wide_get->output_names = {"wide_toast", "small_id"};
+		wide_get->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Varchar()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		wide_get->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+
+		auto win = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{51});
+		win->estimated_cardinality = 1000;
+		yaap::WindowExprNode wn;
+		wn.function_name = "row_number";
+		wn.kind = yaap::WindowFunctionKind::ROW_NUMBER;
+		wn.return_type = LogicalType::Bigint();
+		wn.output_name = "rn";
+		win->function_names.push_back("row_number");
+		win->output_names.push_back("rn");
+		win->window_exprs.push_back(std::move(wn));
+		win->children.push_back(std::move(wide_get));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{52});
+		top_proj->estimated_cardinality = 1000;
+		top_proj->output_names = {"rn"};
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{51}, yaap::ProjectionIndex{0}},
+			"window", "rn", LogicalType::Bigint()));
+		top_proj->children.push_back(std::move(win));
+
+		yaap::PhysicalPlanGenerator ppg;
+		auto phys = ppg.Plan(std::move(top_proj));
+		assert(phys && phys->type == yaap::PhysicalOperatorType::PROJECTION);
+		const auto *pwin = static_cast<const yaap::PhysicalWindow *>(phys->children[0].get());
+		assert(pwin->outputs.size() == 1);
+		assert(pwin->outputs[0].binding.table_index.index == 51);
+		const auto *pscan = static_cast<const yaap::PhysicalTableScan *>(pwin->children[0].get());
+		assert(pscan->projected_columns.size() == 1);
+		assert(pscan->projected_columns[0].index == 1);
+		assert(pscan->outputs.size() == 1 && pscan->outputs[0].logical_type.id == LogicalTypeId::INTEGER);
+	}
+
+	/* 2. Stateless FilterPushdown reuse across independent plans (no leaked ancestor_referenced_tables_):
+	 *    First run on a bare positional scan referencing table 70, then reuse the SAME FilterPushdown
+	 *    instance on a plan where JOIN_SINGLE produces table 70 unused above inner projection — the
+	 *    second call must still push the filter through inner projection cleanly! */
+	{
+		yaap::FilterPushdown shared_fp;
+
+		auto pos_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 70, 9570u, "pos_t");
+		pos_get->estimated_cardinality = 10;
+		pos_get->output_names = {"k"};
+		pos_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		pos_get->projected_columns = {yaap::ProjectionIndex{0}};
+		auto pos_out = shared_fp.Optimize(std::move(pos_get));
+		assert(pos_out && pos_out->type == yaap::LogicalOperatorType::LOGICAL_GET);
+
+		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 60, 9560u, "base_t");
+		base->estimated_cardinality = 100;
+		base->output_names = {"b0"};
+		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		base->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{61});
+		inner_proj->estimated_cardinality = 100;
+		inner_proj->output_names = {"p0"};
+		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{60}, yaap::ProjectionIndex{0}},
+			"base_t", "b0", LogicalType::Integer()));
+		inner_proj->children.push_back(std::move(base));
+
+		auto sq_dummy = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{69});
+		sq_dummy->estimated_cardinality = 1;
+		auto sq_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{70});
+		sq_proj->estimated_cardinality = 1;
+		sq_proj->output_names = {"s0"};
+		sq_proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5")));
+		sq_proj->children.push_back(std::move(sq_dummy));
+
+		auto single = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		single->estimated_cardinality = 100;
+		single->children.push_back(std::move(inner_proj));
+		single->children.push_back(std::move(sq_proj));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{61}, yaap::ProjectionIndex{0}},
+				"p", "p0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{70}, yaap::ProjectionIndex{0}},
+				"sq", "s0", LogicalType::Integer())));
+		flt->children.push_back(std::move(single));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{71});
+		top_proj->output_names = {"p0"};
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{61}, yaap::ProjectionIndex{0}},
+			"p", "p0", LogicalType::Integer()));
+		top_proj->children.push_back(std::move(flt));
+
+		auto reused_out = shared_fp.Optimize(std::move(top_proj));
+		assert(reused_out && reused_out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		/* Filter + JOIN_SINGLE must push below inner_proj (table 61)! */
+		assert(reused_out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(static_cast<const yaap::LogicalProjection *>(reused_out->children[0].get())->table_index.index == 61);
+	}
+}
+
 }  // namespace
 
 int
@@ -6848,6 +6971,7 @@ main()
 	TestSqlsmithRuns50778731128And50844617547Remediation();
 	TestSqlsmithOpenIssues147To152Remediation();
 	TestSqlsmithRun51108224250Remediation();
+	TestPostPr166ArchitectureCleanupRegressions();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

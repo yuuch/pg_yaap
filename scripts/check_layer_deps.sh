@@ -118,8 +118,8 @@ check_zero_matches() {
 }
 
 check_zero_matches \
-  "src/core/ and src/optimizer/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, or PG_VERSION_NUM" \
-  "(postgres\.h|pg_yaap_postgres\.h|catalog/pg_|fmgroids\.h|PG_VERSION_NUM|\bOid\b|\bDatum\b|\bFuncExpr\b|\bOpExpr\b)" \
+  "src/core/ and src/optimizer/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, PG_VERSION_NUM, or PG prosupport flags" \
+  "(postgres\.h|pg_yaap_postgres\.h|catalog/pg_|fmgroids\.h|PG_VERSION_NUM|\bOid\b|\bDatum\b|\bFuncExpr\b|\bOpExpr\b|\bprosupport\b|\bhas_support_fn\b)" \
   --glob '*.{h,hpp,c,cpp}' src/core/ src/optimizer/
 
 check_zero_matches \

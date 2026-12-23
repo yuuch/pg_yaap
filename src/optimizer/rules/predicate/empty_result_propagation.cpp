@@ -17,7 +17,7 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 	if (!clear_onetime_gates)
 	{
 		if (IsOnetimeGateOperator(op) &&
-			static_cast<const LogicalProjection *>(op)->preserve_throwing_expressions)
+			static_cast<const LogicalProjection *>(op)->guards.preserve_throwing_expressions)
 		{
 			return;
 		}

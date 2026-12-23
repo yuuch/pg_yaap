@@ -219,6 +219,7 @@ HasExactPartitionValueIdentity(const core::LogicalType &t) noexcept
 	switch (t.id)
 	{
 		case core::LogicalTypeId::BOOLEAN:
+		case core::LogicalTypeId::CHAR1:
 		case core::LogicalTypeId::TINYINT:
 		case core::LogicalTypeId::SMALLINT:
 		case core::LogicalTypeId::INTEGER:

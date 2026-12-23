@@ -1694,7 +1694,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			case yaap::ExpressionType::BOUND_FUNCTION:
 			{
 				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-				if (fn->bound_fn.IsValid() && fn->bound_fn.properties.has_support_fn)
+				if (fn->bound_fn.IsValid() && fn->bound_fn.properties.validates_const_args_on_null)
 				{
 					for (const auto &ch : fn->children)
 					{
@@ -1892,7 +1892,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!onetime_subq_conjuncts.empty())
 			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-		gproj->is_onetime_gate = true;
+		gproj->guards.is_onetime_gate = true;
 		gproj->expressions.push_back(MakeTypedBoolConst(true));
 		gproj->output_names.push_back("__yaap_onetime_gate");
 		gproj->children.push_back(std::move(gate_plan));
@@ -1911,7 +1911,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		auto is_explicit_onetime_gate = [](const yaap::LogicalOperator *op) noexcept {
 			return op != nullptr &&
 				   op->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
-				   static_cast<const yaap::LogicalProjection *>(op)->is_onetime_gate;
+				   static_cast<const yaap::LogicalProjection *>(op)->guards.is_onetime_gate;
 		};
 		if (*gate_slot != nullptr &&
 			(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
@@ -1926,16 +1926,16 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			auto *inner_gate_proj =
 				static_cast<yaap::LogicalProjection *>((*gate_slot)->children[1].get());
 			const bool combined_preserve =
-				inner_gate_proj->preserve_throwing_expressions ||
-				gproj->preserve_throwing_expressions;
+				inner_gate_proj->guards.preserve_throwing_expressions ||
+				gproj->guards.preserve_throwing_expressions;
 			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
 			gate_cp->children.push_back(std::move((*gate_slot)->children[1]));
 			gate_cp->children.push_back(std::move(gproj));
 
 			auto combined_gproj =
 				std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-			combined_gproj->is_onetime_gate = true;
-			combined_gproj->preserve_throwing_expressions = combined_preserve;
+			combined_gproj->guards.is_onetime_gate = true;
+			combined_gproj->guards.preserve_throwing_expressions = combined_preserve;
 			combined_gproj->expressions.push_back(MakeTypedBoolConst(true));
 			combined_gproj->output_names.push_back("__yaap_onetime_gate");
 			combined_gproj->children.push_back(std::move(gate_cp));

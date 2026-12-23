@@ -634,6 +634,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 	payload.fn_variadic = func_variadic ? 1 : 0;
 	payload.skip_acl_check = force_cstring_return ? 1 : 0;
+	payload.has_pg_prosupport = has_support ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
 	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
@@ -655,7 +656,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.properties.default_null_behavior = is_strict;
 	bf.properties.can_throw_on_active_row = true;
 	bf.properties.leakproof = is_leakproof;
-	bf.properties.has_support_fn = has_support;
+	bf.properties.validates_const_args_on_null = has_support;
 	/* PostgreSQL parallel workers inherit the session execution environment. */
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
 
@@ -827,7 +828,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				else                                                                                    \
 				{                                                                                       \
 					LogicalType wt = LogicalType::Invalid();                                            \
-					if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TINYINT) wt = LogicalType::Tinyint(); \
+					if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::CHAR1) wt = LogicalType::SingleByteChar(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TINYINT) wt = LogicalType::Tinyint(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::SMALLINT) wt = LogicalType::Smallint(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTEGER) wt = LogicalType::Integer(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BIGINT) wt = LogicalType::Bigint(); \
@@ -1720,8 +1722,8 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 
 	if ((src.IsStringLike() && (dst.IsIntegral() || dst.id == LogicalTypeId::BOOLEAN ||
 								dst.IsFloatingPoint() || dst.id == LogicalTypeId::DECIMAL) &&
-		 dst.id != LogicalTypeId::TINYINT && dst.id != LogicalTypeId::UINTEGER) ||
-		(((src.IsIntegral() && src.id != LogicalTypeId::TINYINT && src.id != LogicalTypeId::UINTEGER) ||
+		 dst.id != LogicalTypeId::UINTEGER) ||
+		(((src.IsIntegral() && src.id != LogicalTypeId::UINTEGER) ||
 		  src.id == LogicalTypeId::BOOLEAN ||
 		  src.IsFloatingPoint() || src.id == LogicalTypeId::DECIMAL) &&
 		 dst.id == LogicalTypeId::VARCHAR))

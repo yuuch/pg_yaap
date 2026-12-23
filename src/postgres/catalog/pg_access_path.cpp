@@ -338,8 +338,6 @@ ExtractIndexableColumnRef(const yaap::Expression *expr, yaap::TableIndex table_i
 			}
 			if (kid == yaap::core::NativeKernelId::kCastIntToInt &&
 				src.IsSignedIntegral() && dst.IsSignedIntegral() &&
-				src.id != yaap::core::LogicalTypeId::TINYINT &&
-				dst.id != yaap::core::LogicalTypeId::TINYINT &&
 				yaap::core::PhysicalTypeByteWidth(dst.physical_type) >=
 					yaap::core::PhysicalTypeByteWidth(src.physical_type))
 			{
@@ -357,7 +355,6 @@ ExtractIndexableColumnRef(const yaap::Expression *expr, yaap::TableIndex table_i
 				const auto &src = fn->children[0]->return_type;
 				const auto &dst = fn->return_type;
 				if (src.IsSignedIntegral() && dst.IsSignedIntegral() &&
-					src.id != yaap::core::LogicalTypeId::TINYINT &&
 					yaap::core::PhysicalTypeByteWidth(dst.physical_type) >=
 						yaap::core::PhysicalTypeByteWidth(src.physical_type))
 				{
