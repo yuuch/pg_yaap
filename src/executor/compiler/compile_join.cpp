@@ -666,11 +666,14 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		constexpr size_t kMaxOuterEmptyGateSpoolRows = 100000;
 		const bool need_outer_empty_gate_spool =
 			!need_delim_spool &&
 			!right_outer_join && !full_outer_join && !right_output_semi_or_anti &&
 			(semi_or_anti_join || mark_join || single_join) &&
-			!IsPhysicalSubtreeNonThrowing(*join.children[1]);
+			!IsPhysicalSubtreeNonThrowing(*join.children[1]) &&
+			!HasPhysicalCrossProduct(*join.children[0]) &&
+			join.children[0]->estimated_cardinality <= kMaxOuterEmptyGateSpoolRows;
 		const bool need_left_spool = need_delim_spool || need_outer_empty_gate_spool;
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};

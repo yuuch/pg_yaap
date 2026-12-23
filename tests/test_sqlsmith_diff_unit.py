@@ -1132,6 +1132,31 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
             self.assertEqual(out_sc.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT, pg_code)
             self.assertIsNone(out_sc.bug_status)
 
+        # #172: Known PG C built-in data-dependent XX000 (bpchar -> palloc(INT_MAX)) inside a
+        # subquery query skips cleanly, while real YAAP XX000 invariant violations still fail.
+        sql_pg_builtin_xx = (
+            "SELECT NULL FROM t WHERE pg_catalog.bpchar((SELECT txt FROM t LIMIT 1), t.id, true) ~>~ (SELECT NULL)"
+        )
+        h_bi = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="invalid memory alloc request size 2147483647"),
+        )
+        out_bi = h_bi.evaluate_statement(sql_pg_builtin_xx, analyze_sql_determinism(sql_pg_builtin_xx), recover_on_crash=False)
+        self.assertEqual(out_bi.category, STATUS_SKIP_UNORDERED_LIMIT)
+        self.assertIsNone(out_bi.bug_status)
+
+        h_real_xx = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(
+                ok=False,
+                sqlstate="XX000",
+                error_msg="pg_yaap: internal physical plan invariant violation: unresolved column binding",
+            ),
+        )
+        out_real_xx = h_real_xx.evaluate_statement(sql_pg_builtin_xx, analyze_sql_determinism(sql_pg_builtin_xx), recover_on_crash=False)
+        self.assertEqual(out_real_xx.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_real_xx.bug_status, BUG_INTERNAL_ERROR)
+
 
 if __name__ == "__main__":
     unittest.main()

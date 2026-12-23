@@ -1451,7 +1451,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			SuperExponential,
 			Power,
 			ScaleZero,
-			GcdLcm,
+			PreserveInputScale,
+			Lcm,
 			RoundOrTrunc2Arg,
 			Scale16,
 		};
@@ -1467,8 +1468,12 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				n == "div" || n == "numeric_div_trunc" ||
 				((n == "trunc" || n == "numeric_trunc") && nargs == 1))
 				return BuiltinNumericKind::ScaleZero;
-			if (n == "gcd" || n == "numeric_gcd" || n == "lcm" || n == "numeric_lcm")
-				return BuiltinNumericKind::GcdLcm;
+			if (n == "gcd" || n == "numeric_gcd" ||
+				n == "numeric_inc" || n == "abs" || n == "numeric_abs" ||
+				n == "numeric_uplus" || n == "numeric_uminus")
+				return BuiltinNumericKind::PreserveInputScale;
+			if (n == "lcm" || n == "numeric_lcm")
+				return BuiltinNumericKind::Lcm;
 			if ((n == "trunc" || n == "numeric_trunc" ||
 				 n == "round" || n == "numeric_round") && nargs == 2)
 				return BuiltinNumericKind::RoundOrTrunc2Arg;
@@ -1575,7 +1580,32 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			host_result_typmod = PgMakeNumericTypmod(38, 0);
 			mark_unconstrained_host_numeric = true;
 		}
-		else if (num_kind == BuiltinNumericKind::GcdLcm)
+		else if (num_kind == BuiltinNumericKind::Lcm)
+		{
+			int max_scale = 0;
+			int sum_prec = 0;
+			for (const auto &t : arg_types)
+			{
+				if (t.id == LogicalTypeId::DECIMAL)
+				{
+					if (t.IsUnconstrainedDecimal())
+					{
+						throw yaap::UnsupportedQueryException(
+							"Unsupported query shape: unconstrained NUMERIC '" + fname + "' may exceed 128-bit precision");
+					}
+					max_scale = std::max(max_scale, static_cast<int>(t.scale));
+					sum_prec += (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+				}
+			}
+			if (sum_prec > 38)
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: NUMERIC '" + fname + "' may exceed 128-bit precision");
+			}
+			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
+			mark_unconstrained_host_numeric = true;
+		}
+		else if (num_kind == BuiltinNumericKind::PreserveInputScale)
 		{
 			int max_scale = 0;
 			for (const auto &t : arg_types)

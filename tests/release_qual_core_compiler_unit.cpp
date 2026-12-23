@@ -6723,6 +6723,106 @@ TestSqlsmithOpenIssues147To152Remediation()
 	}
 }
 
+void
+TestSqlsmithRun51108224250Remediation()
+{
+	using yaap::core::LogicalType;
+
+	/* #173: PruneUnusedColumnsInPlan inlines a pure column-ref projection over an
+	 * uncorrelated JOIN_SEMI(CROSS_PRODUCT(U, C), R), and JoinOrderOptimizer pushes
+	 * the uncorrelated SEMI onto the smaller arm so DP joins A with C directly
+	 * instead of multiplying U into the join predicate. */
+	auto make_str_get = [](size_t tid, const char *name, size_t est) {
+		auto g = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{tid}, static_cast<int>(tid), static_cast<unsigned int>(9400u + tid), name);
+		g->estimated_cardinality = est;
+		g->output_names = {"k", "v"};
+		g->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Varchar()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		g->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+		return g;
+	};
+
+	auto get_a = make_str_get(100, "a", 2047);
+	auto get_u = make_str_get(101, "u", 240);
+	auto get_c = make_str_get(102, "c", 720);
+	auto get_r = make_str_get(103, "r", 8);
+
+	auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+	cp->estimated_cardinality = 240 * 720;
+	cp->children.push_back(std::move(get_u));
+	cp->children.push_back(std::move(get_c));
+
+	auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+	semi->estimated_cardinality = 34560;
+	semi->children.push_back(std::move(cp));
+	semi->children.push_back(std::move(get_r));
+
+	auto mid_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{104});
+	mid_proj->estimated_cardinality = 34560;
+	mid_proj->output_names = {"u_v", "c_k"};
+	mid_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{101}, yaap::ProjectionIndex{1}},
+		"u", "v", LogicalType::Integer()));
+	mid_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{102}, yaap::ProjectionIndex{0}},
+		"c", "k", LogicalType::Varchar()));
+	mid_proj->children.push_back(std::move(semi));
+
+	auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+	ij->estimated_cardinality = 1000000;
+	ij->conditions.push_back(yaap::MakeBoundComparison(
+		"=",
+		std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{104}, yaap::ProjectionIndex{1}},
+			"subq", "c_k", LogicalType::Varchar()),
+		std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{100}, yaap::ProjectionIndex{0}},
+			"a", "k", LogicalType::Varchar())));
+	ij->children.push_back(std::move(get_a));
+	ij->children.push_back(std::move(mid_proj));
+
+	auto top = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{105});
+	top->output_names = {"u_v", "a_v"};
+	top->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{104}, yaap::ProjectionIndex{0}},
+		"subq", "u_v", LogicalType::Integer()));
+	top->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{100}, yaap::ProjectionIndex{1}},
+		"a", "v", LogicalType::Integer()));
+	top->children.push_back(std::move(ij));
+
+	auto pruned = yaap::PruneUnusedColumnsInPlan(std::move(top));
+	assert(pruned && pruned->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+	/* mid_proj (table 104) must have been inlined directly above the SEMI join. */
+	assert(pruned->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+	assert(pruned->children[0]->children[1]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+
+	yaap::JoinOrderOptimizer jo(nullptr);
+	auto reordered = jo.Optimize(std::move(pruned));
+	assert(reordered && reordered->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+	/* Top join below projection must be CROSS_PRODUCT separating U (with pushed SEMI)
+	 * from INNER_JOIN(A, C). */
+	const auto *top_join = reordered->children[0].get();
+	assert(top_join->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+	bool found_inner_ac = false;
+	bool found_semi_u = false;
+	for (const auto &ch : top_join->children)
+	{
+		if (ch->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		{
+			const auto *cj = static_cast<const yaap::LogicalComparisonJoin *>(ch.get());
+			if (cj->join_type == yaap::JOIN_INNER)
+				found_inner_ac = true;
+			else if (cj->join_type == yaap::JOIN_SEMI)
+				found_semi_u = true;
+		}
+	}
+	assert(found_inner_ac && found_semi_u);
+}
+
 }  // namespace
 
 int
@@ -6747,6 +6847,7 @@ main()
 	TestSqlsmithRun50274457533Remediation();
 	TestSqlsmithRuns50778731128And50844617547Remediation();
 	TestSqlsmithOpenIssues147To152Remediation();
+	TestSqlsmithRun51108224250Remediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }
