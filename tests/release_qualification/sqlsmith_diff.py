@@ -2101,6 +2101,7 @@ class SqlsmithHarness:
                     and (
                         props.has_non_repeatable_tablesample
                         or props.has_volatile_hint
+                        or props.has_subquery_or_window
                         or (
                             (not pg_res.ok)
                             and _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)

@@ -4056,6 +4056,7 @@ def main():
         test_sqlsmith_run_50510291486_fixes()
         test_sqlsmith_runs_50778_50844_fixes()
         test_sqlsmith_hang_timeout_147_152_fixes()
+        test_sqlsmith_runs_51032_51108_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -5560,6 +5561,116 @@ ANALYZE r147_a, r147_b, r147_s, r147_txt, r147_dec;
         expect_yaap=True,
         extra_setup=force_spill,
         workers_list=(1, 4),
+    )
+
+
+def test_sqlsmith_runs_51032_51108_fixes():
+    """Regressions for SQLsmith runs 51032166901 & 51108224250 (#171, #173, #174, deferred)."""
+    checked_sql("""
+DROP TABLE IF EXISTS r511_ext, r511_sup, r511_a, r511_b, r511_c, r511_r CASCADE;
+CREATE TABLE r511_ext (id int NOT NULL, d38 numeric(38, 6), i8 bigint, f8 float8, dt date, ts timestamp);
+INSERT INTO r511_ext VALUES
+  (1, -12345678901234567890123456.123456, 1, 1.5, DATE '1970-01-01', TIMESTAMP '1970-01-01 00:00:00'),
+  (2,  12345678901234567890123456.123456, 2, 2.5, DATE '2099-12-31', TIMESTAMP '2099-12-31 23:59:59'),
+  (3,  0.000000, 3, 0.0, DATE '2026-06-15', TIMESTAMP '2026-06-15 12:34:56'),
+  (4, -0.000001, 4, -1.0, DATE '2026-06-15', TIMESTAMP '2026-06-15 12:34:56'),
+  (5,  987.654321, 5, 3.5, DATE '2025-02-28', TIMESTAMP '2025-02-28 08:00:00'),
+  (6,  NULL, 6, NULL, NULL, NULL);
+
+CREATE TABLE r511_sup (id int NOT NULL, s_acctbal numeric(12, 2));
+INSERT INTO r511_sup SELECT g, (g * 100.25)::numeric(12, 2) FROM generate_series(1, 20) g;
+
+CREATE TABLE r511_a (id int NOT NULL, grp int NOT NULL, val int NOT NULL, payload text NOT NULL);
+INSERT INTO r511_a SELECT g, g % 13, g, 'p_' || g FROM generate_series(1, 200) g;
+
+CREATE TABLE r511_b (id int NOT NULL, val int NOT NULL);
+INSERT INTO r511_b SELECT g, g FROM generate_series(1, 60) g;
+
+CREATE TABLE r511_c (id int NOT NULL, status text NOT NULL, qty numeric(10, 2), disc numeric(10, 2));
+INSERT INTO r511_c SELECT g, CASE WHEN g % 2 = 0 THEN 'F' ELSE 'O' END, 10.00, 1.00
+FROM generate_series(1, 100) g;
+
+CREATE TABLE r511_r (k int NOT NULL);
+INSERT INTO r511_r SELECT g FROM generate_series(1, 8) g;
+
+ANALYZE r511_ext, r511_sup, r511_a, r511_b, r511_c, r511_r;
+""")
+    force_strict = (
+        "SET pg_yaap.routing_mode = 'force';\n"
+        "SET pg_yaap.numeric_mode = 'strict';\n"
+    )
+    force_bounded = (
+        "SET pg_yaap.routing_mode = 'force';\n"
+        "SET pg_yaap.numeric_mode = 'bounded';\n"
+    )
+    force_spill_strict = (
+        force_strict
+        + "SET pg_yaap.memory_limit = '64';\n"
+        + "SET pg_yaap.memory_soft_limit = '1';\n"
+    )
+
+    # #171: numeric_inc preserves input scale (6) instead of rounding to default (3)
+    assert_parity(
+        'r511_issue171_numeric_inc_preserves_scale_for_hash',
+        'SELECT ref_0.id, pg_catalog.numeric_inc(ref_0.d38), '
+        '       pg_catalog.hash_numeric_extended(pg_catalog.numeric_inc(ref_0.d38), ref_0.i8) '
+        'FROM r511_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # Deferred f2605587: CASE mixing NUMERIC(38, 6) and AVG() stays within 38-digit 128-bit bank
+    assert_parity(
+        'r510_deferred_case_d38_and_avg_no_overflow',
+        'SELECT ref_0.id, '
+        '       (CASE WHEN ref_0.dt <> ref_0.ts THEN ref_0.d38 '
+        '             ELSE (SELECT pg_catalog.avg(s_acctbal) FROM r511_sup) END)::numeric(38, 6) '
+        'FROM r511_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # Deferred 26e1bb2d: lcm with unconstrained wide decimal delegates cleanly to PG
+    assert_parity(
+        'r510_deferred_lcm_unconstrained_decimal_delegates',
+        'SELECT pg_catalog.lcm((SELECT pg_catalog.var_pop(val) FROM r511_a), ref_0.s_acctbal) '
+        'FROM r511_sup AS ref_0 '
+        'ORDER BY ref_0.id LIMIT 10;',
+        expect_yaap=False,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # #173: Inline pass-through projection + push uncorrelated SEMI into CROSS_PRODUCT
+    assert_parity(
+        'r511_issue173_uncorrelated_semi_cross_product_join_order',
+        'SELECT count(*) FROM r511_a AS ref_0 '
+        'INNER JOIN ( '
+        '  SELECT ref_1.val AS c2, ref_2.status AS c4 '
+        '  FROM r511_b AS ref_1 INNER JOIN r511_c AS ref_2 ON TRUE '
+        '  WHERE EXISTS (SELECT 1 FROM r511_r WHERE ref_2.qty > ref_2.disc LIMIT 5) '
+        ') AS subq_0 ON subq_0.c4 ~ ref_0.payload;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+
+    # #174: Large CROSS_PRODUCT with LIMIT does not materialize for scalar aggregate empty-outer gate
+    assert_parity(
+        'r511_issue174_large_cross_product_limit_not_materialized',
+        'SELECT ref_0.id, '
+        '       CAST(COALESCE((SELECT pg_catalog.variance(f8) FROM r511_ext), pg_catalog.pi()) AS float8) '
+        'FROM r511_a AS ref_0 '
+        'INNER JOIN r511_b AS ref_1 ON ref_0.val IS NOT NULL '
+        'INNER JOIN r511_c AS ref_2 ON ref_1.val IS NOT NULL '
+        'LIMIT 25;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
     )
 
 

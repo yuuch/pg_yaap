@@ -1451,7 +1451,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			SuperExponential,
 			Power,
 			ScaleZero,
-			GcdLcm,
+			PreserveInputScale,
+			Lcm,
 			RoundOrTrunc2Arg,
 			Scale16,
 		};
@@ -1467,8 +1468,12 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				n == "div" || n == "numeric_div_trunc" ||
 				((n == "trunc" || n == "numeric_trunc") && nargs == 1))
 				return BuiltinNumericKind::ScaleZero;
-			if (n == "gcd" || n == "numeric_gcd" || n == "lcm" || n == "numeric_lcm")
-				return BuiltinNumericKind::GcdLcm;
+			if (n == "gcd" || n == "numeric_gcd" ||
+				n == "numeric_inc" || n == "abs" || n == "numeric_abs" ||
+				n == "numeric_uplus" || n == "numeric_uminus")
+				return BuiltinNumericKind::PreserveInputScale;
+			if (n == "lcm" || n == "numeric_lcm")
+				return BuiltinNumericKind::Lcm;
 			if ((n == "trunc" || n == "numeric_trunc" ||
 				 n == "round" || n == "numeric_round") && nargs == 2)
 				return BuiltinNumericKind::RoundOrTrunc2Arg;
@@ -1575,7 +1580,53 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			host_result_typmod = PgMakeNumericTypmod(38, 0);
 			mark_unconstrained_host_numeric = true;
 		}
-		else if (num_kind == BuiltinNumericKind::GcdLcm)
+		else if (num_kind == BuiltinNumericKind::Lcm)
+		{
+			int max_scale = 0;
+			int sum_prec = 0;
+			for (size_t i = 0; i < arg_types.size(); ++i)
+			{
+				const auto &t = arg_types[i];
+				if (t.id == LogicalTypeId::DECIMAL)
+				{
+					const yaap::Expression *ch = (i < children.size()) ? children[i].get() : nullptr;
+					const bool is_const =
+						(ch != nullptr && ch->type == yaap::ExpressionType::BOUND_CONSTANT);
+					if (t.IsUnconstrainedDecimal() && !is_const)
+					{
+						throw yaap::UnsupportedQueryException(
+							"Unsupported query shape: unconstrained NUMERIC '" + fname + "' may exceed 128-bit precision");
+					}
+					max_scale = std::max(max_scale, static_cast<int>(t.scale));
+					if (is_const)
+					{
+						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch);
+						if (!c->IsNull())
+						{
+							int digits = 0;
+							for (char ch_c : c->Text())
+							{
+								if (ch_c >= '0' && ch_c <= '9')
+									++digits;
+							}
+							sum_prec += (digits > 0) ? digits : 1;
+						}
+					}
+					else
+					{
+						sum_prec += (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+					}
+				}
+			}
+			if (sum_prec > 38)
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: NUMERIC '" + fname + "' may exceed 128-bit precision");
+			}
+			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
+			mark_unconstrained_host_numeric = true;
+		}
+		else if (num_kind == BuiltinNumericKind::PreserveInputScale)
 		{
 			int max_scale = 0;
 			for (const auto &t : arg_types)

@@ -85,6 +85,10 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	}
 	if (!saw_dec)
 		return base_ret;
+	/* Keep combined DECIMAL within the 38-digit 128-bit bank (e.g. mixing
+	 * NUMERIC(38, 6) with AVG's DECIMAL(38, 16) in bounded mode). */
+	if ((max_int_digits + static_cast<int>(max_scale)) > 38)
+		max_scale = static_cast<int8_t>(std::clamp(38 - max_int_digits, 0, 18));
 	const uint8_t out_prec =
 		(max_scale > 6 || max_prec > 18 || (max_int_digits + static_cast<int>(max_scale)) > 18)
 			? 38

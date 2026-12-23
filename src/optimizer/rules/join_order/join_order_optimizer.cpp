@@ -233,6 +233,20 @@ FindSemiPushChild(const LogicalComparisonJoin &semi,
 				  std::set<size_t> &left_refs,
 				  size_t &push_child)
 {
+	if (semi.conditions.empty()) {
+		if (inner.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+			!SubtreeContainsDelimGet(semi.children[1].get()) &&
+			!SubtreeContainsRecursiveCte(semi.children[1].get()) &&
+			IsSubplanGuaranteedNonThrowing(semi.children[1].get(), /*allow_single_join_if_at_most_one=*/true) &&
+			IsSubplanGuaranteedNonThrowing(inner.children[0].get(), /*allow_single_join_if_at_most_one=*/true) &&
+			IsSubplanGuaranteedNonThrowing(inner.children[1].get(), /*allow_single_join_if_at_most_one=*/true)) {
+			push_child = (inner.children[0]->estimated_cardinality <= inner.children[1]->estimated_cardinality)
+				? 0
+				: 1;
+			return true;
+		}
+		return false;
+	}
 	std::set<size_t> semi_left_tables;
 	std::set<size_t> semi_right_tables;
 	std::set<size_t> inner_left_tables;
@@ -1135,6 +1149,7 @@ JoinOrderOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	}
 	plan = PushInnerJoinsBelowLeftJoins(std::move(plan), stats_provider_);
 	std::set<const LogicalComparisonJoin *> pushed_semis;
+	plan = PushSelectiveSemiJoinsDown(std::move(plan), pushed_semis, stats_provider_);
 	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis, stats_provider_);
 	if (!pushed_semis.empty())
 		PruneDanglingSemiReferences(rewritten, pushed_semis);
