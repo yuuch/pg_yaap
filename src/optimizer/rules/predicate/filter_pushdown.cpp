@@ -406,6 +406,8 @@ GetJoinConditionPushPolicy(const LogicalOperator &join_plan)
 		join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
 	{
 		const auto &dep = static_cast<const LogicalComparisonJoin &>(join_plan);
+		if (dep.null_keys_match)
+			return {false, false, false};
 		if (dep.join_type == JOIN_MARK && dep.null_aware_mark)
 			return {false, false, false};
 		return {false, true, false};
@@ -414,6 +416,8 @@ GetJoinConditionPushPolicy(const LogicalOperator &join_plan)
 		return {};
 
 	const auto &join = static_cast<const LogicalComparisonJoin &>(join_plan);
+	if (join.null_keys_match)
+		return {false, false, false};
 	switch (join.join_type)
 	{
 		case JOIN_INNER:
@@ -448,7 +452,7 @@ PushJoinConditionFilters(FilterPushdown &rewriter, std::unique_ptr<LogicalOperat
 
 	auto *join = static_cast<LogicalComparisonJoin *>(join_plan.get());
 	SplitConjunctionList(join->conditions);
-	if (join->join_type == JOIN_INNER && !join->dependent)
+	if (join->join_type == JOIN_INNER && !join->dependent && !join->null_keys_match)
 	{
 		join->conditions.erase(
 			std::remove_if(join->conditions.begin(), join->conditions.end(),
@@ -485,7 +489,8 @@ PushJoinConditionFilters(FilterPushdown &rewriter, std::unique_ptr<LogicalOperat
 			keep_conditions.push_back(std::move(expression));
 	}
 
-	if ((join->join_type == JOIN_INNER ||
+	if (!join->null_keys_match &&
+		(join->join_type == JOIN_INNER ||
 		 join->join_type == JOIN_LEFT ||
 		 join->join_type == JOIN_SEMI ||
 		 join->join_type == JOIN_ANTI) &&

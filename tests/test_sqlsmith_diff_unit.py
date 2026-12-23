@@ -1157,6 +1157,76 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         self.assertEqual(out_real_xx.category, BUG_INTERNAL_ERROR)
         self.assertEqual(out_real_xx.bug_status, BUG_INTERNAL_ERROR)
 
+        # #176: Self-terminating backend functions (pg_terminate_backend) are skipped before execution.
+        sql_term = "VALUES (pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()))"
+        term_props = analyze_sql_determinism(sql_term)
+        self.assertTrue(term_props.has_self_terminating_fn)
+        h_term = self._make_harness(
+            pg_res=SessionResult(ok=False, crashed=True),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_term = h_term.evaluate_statement(sql_term, term_props, recover_on_crash=False)
+        self.assertEqual(out_term.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_term.bug_status)
+
+        # #177: pg_get_acl() bare elog(ERROR) XX000 under non-repeatable TABLESAMPLE skips cleanly.
+        sql_acl_xx = "SELECT pg_catalog.pg_get_acl(1, 2, 3) FROM pg_ts_template TABLESAMPLE bernoulli(9.4)"
+        h_acl_xx = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized class ID: 12000"),
+        )
+        out_acl_xx = h_acl_xx.evaluate_statement(sql_acl_xx, analyze_sql_determinism(sql_acl_xx), recover_on_crash=False)
+        self.assertEqual(out_acl_xx.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_acl_xx.bug_status)
+
+        # Deferred e43005fa: pg=54000 null character not permitted vs yaap=22003 "char" out of range.
+        sql_nul = "SELECT NULL FROM t WHERE pg_catalog.char(t.id) ~~* pg_catalog.chr(t.id)"
+        h_nul = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="54000", error_msg="null character not permitted"),
+            yaap_res=SessionResult(ok=False, sqlstate="22003", error_msg='"char" out of range'),
+        )
+        out_nul = h_nul.evaluate_statement(sql_nul, analyze_sql_determinism(sql_nul), recover_on_crash=False)
+        self.assertEqual(out_nul.category, STATUS_PASS)
+        self.assertIsNone(out_nul.bug_status)
+
+        # #185 / #180 / def_a160d38d: Runtime-empty JOIN evaluation order without CASE/COALESCE/NULLIF
+        # skips cleanly, while broken CASE short-circuiting and 21000 cardinality violations still fail.
+        sql_empty_join = (
+            "SELECT NULL FROM rq.chunk_2048 r0 LEFT JOIN rq.type_extremes r1 ON r0.grp IS NULL "
+            "WHERE pg_catalog.acosd(r1.f8) IS NOT NULL"
+        )
+        for err_state, err_msg in (
+            ("22003", "input is out of range"),
+            ("22023", 'invalid value for parameter "start": 0'),
+            ("42602", "invalid name syntax"),
+        ):
+            h_ej = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=[]),
+                yaap_res=SessionResult(ok=False, sqlstate=err_state, error_msg=err_msg),
+            )
+            out_ej = h_ej.evaluate_statement(sql_empty_join, analyze_sql_determinism(sql_empty_join), recover_on_crash=False)
+            self.assertEqual(out_ej.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT, err_state)
+            self.assertIsNone(out_ej.bug_status)
+
+        # Must still catch JOIN_SINGLE cardinality violation (21000) and CASE short-circuit bugs!
+        h_card = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="21000", error_msg="more than one row returned by a subquery"),
+        )
+        out_card = h_card.evaluate_statement(sql_empty_join, analyze_sql_determinism(sql_empty_join), recover_on_crash=False)
+        self.assertEqual(out_card.category, BUG_ERROR_MISMATCH)
+
+        sql_case_join = (
+            "SELECT NULL FROM a JOIN b ON a.id = b.id "
+            "WHERE CASE WHEN a.id = 0 THEN 1 / a.id > 0 ELSE false END"
+        )
+        h_case = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+        )
+        out_case = h_case.evaluate_statement(sql_case_join, analyze_sql_determinism(sql_case_join), recover_on_crash=False)
+        self.assertEqual(out_case.category, BUG_ERROR_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,8 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 		return base_ret;
 	bool saw_dec = false;
 	int8_t max_scale = 0;
+	bool has_scale_lt_16 = false;
+	int8_t max_scale_lt_16 = 0;
 	uint8_t max_prec = 0;
 	int max_int_digits = 0;
 	for (const yaap::Expression *b : branches)
@@ -68,6 +70,12 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 				? static_cast<int>(b->return_type.precision)
 				: ((b->return_type.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
 			const int b_int_digits = std::max(0, b_prec - static_cast<int>(b->return_type.scale));
+			if (b->return_type.scale < 16)
+			{
+				if (!has_scale_lt_16 || b->return_type.scale > max_scale_lt_16)
+					max_scale_lt_16 = b->return_type.scale;
+				has_scale_lt_16 = true;
+			}
 			if (!saw_dec)
 			{
 				max_scale = b->return_type.scale;
@@ -85,10 +93,19 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	}
 	if (!saw_dec)
 		return base_ret;
-	/* Keep combined DECIMAL within the 38-digit 128-bit bank (e.g. mixing
-	 * NUMERIC(38, 6) with AVG's DECIMAL(38, 16) in bounded mode). */
-	if ((max_int_digits + static_cast<int>(max_scale)) > 38)
-		max_scale = static_cast<int8_t>(std::clamp(38 - max_int_digits, 0, 18));
+	/* Keep combined DECIMAL within the 38-digit 128-bit bank in bounded mode
+	 * by capping synthetic wide scales (e.g. AVG/VAR/STDDEV DECIMAL(38, 16))
+	 * alongside wide declared columns (e.g. NUMERIC(38, 6)), without silently
+	 * truncating explicit column scales (e.g. NUMERIC(38, 6) with SUM()). */
+	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
+		(max_int_digits + static_cast<int>(max_scale)) > 38)
+	{
+		const int8_t floor_scale = (max_scale >= 16 && has_scale_lt_16)
+			? max_scale_lt_16
+			: max_scale;
+		max_scale = static_cast<int8_t>(
+			std::clamp(38 - max_int_digits, static_cast<int>(floor_scale), 18));
+	}
 	const uint8_t out_prec =
 		(max_scale > 6 || max_prec > 18 || (max_int_digits + static_cast<int>(max_scale)) > 18)
 			? 38

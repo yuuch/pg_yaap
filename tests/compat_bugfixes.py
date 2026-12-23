@@ -5673,6 +5673,105 @@ ANALYZE r511_ext, r511_sup, r511_a, r511_b, r511_c, r511_r;
         workers_list=(1, 2),
     )
 
+    # #184, #182, #183 fixture matching rq.type_extremes
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS r513_ext CASCADE;
+CREATE TABLE r513_ext (
+    id int NOT NULL,
+    i4 int,
+    f8 float8,
+    d18 numeric(18, 3),
+    d38 numeric(38, 6),
+    s text
+);
+INSERT INTO r513_ext VALUES
+  (1, -2147483648, '-Infinity'::float8, -999999999999999.999, -12345678901234567890123456.123456, ''),
+  (2,  2147483647,  'Infinity'::float8,  999999999999999.999,  12345678901234567890123456.123456, 'normal_ascii'),
+  (3,           0,        '-0.0'::float8,                0.000,                             0.000000, 'inline12'),
+  (4,          -1,         '0.0'::float8,               -0.001,                            -0.000001, 'longer_than_12_bytes_heap_string_value'),
+  (5,         100,         'NaN'::float8,              123.456,                           987.654321, 'unicode_test'),
+  (6,        NULL,                  NULL,                 NULL,                                 NULL, NULL);
+ANALYZE r513_ext;
+""")
+
+    # #184: ReconcileUntypedDecimalBranches must not truncate NUMERIC(38,6) when mixed with SUM()
+    assert_parity(
+        'r513_issue184_case_sum_d18_and_d38_strict',
+        'SELECT ref_0.id, '
+        '       CASE WHEN pg_catalog.current_database() = ref_0.s '
+        '            THEN pg_catalog.sum(ref_0.d18) OVER () '
+        '            ELSE ref_0.d38 END AS c6 '
+        'FROM r513_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'r513_issue184_case_sum_d18_and_d38_bounded',
+        'SELECT ref_0.id, '
+        '       CASE WHEN pg_catalog.current_database() = ref_0.s '
+        '            THEN pg_catalog.sum(ref_0.d18) OVER () '
+        '            ELSE ref_0.d38 END AS c6 '
+        'FROM r513_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # #182: trim_scale() preserves input NUMERIC scale in bounded mode
+    assert_parity(
+        'r513_issue182_trim_scale_preserves_scale',
+        'SELECT ref_0.id, '
+        '       pg_catalog.trim_scale(ref_0.d38)::numeric(38, 6), '
+        '       NULLIF(ref_0.d38, pg_catalog.trim_scale(ref_0.d38)) '
+        'FROM r513_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # #183: null_keys_match=true DELIM_JOIN with constant NULL key must not push or evaluate as 3VL '='
+    assert_parity(
+        'r513_issue183_null_keys_match_delim_single_f8',
+        'SELECT NULL AS c5 '
+        'FROM (SELECT pg_catalog.max(NULL) OVER () AS c0) AS subq_0 '
+        'WHERE (subq_0.c0 IS NULL AND (SELECT pg_catalog.sum(f8) FROM r513_ext) IS NULL) OR NULL;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r513_issue183_null_keys_match_delim_single_i4_null_check',
+        'SELECT NULL AS c5 '
+        'FROM (SELECT pg_catalog.max(NULL::int) OVER () AS c0) AS subq_0 '
+        'WHERE (subq_0.c0 IS NULL AND (SELECT pg_catalog.sum(i4) FROM r513_ext) IS NULL) OR FALSE;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r513_issue183_null_keys_match_delim_single_i4_eq',
+        'SELECT NULL AS c5 '
+        'FROM (SELECT pg_catalog.max(NULL::int) OVER () AS c0) AS subq_0 '
+        'WHERE (subq_0.c0 IS NULL AND (SELECT pg_catalog.sum(i4) FROM r513_ext) = 98) OR FALSE;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r513_issue183_null_keys_match_delim_single_all_null_positive',
+        'SELECT NULL AS c5 '
+        'FROM (SELECT pg_catalog.max(NULL) OVER () AS c0) AS subq_0 '
+        'WHERE (subq_0.c0 IS NULL AND (SELECT pg_catalog.sum(f8) FROM r513_ext WHERE id = 6) IS NULL) OR NULL;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()

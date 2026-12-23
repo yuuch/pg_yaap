@@ -241,10 +241,11 @@ VOLATILE_IDENTIFIERS = {
 VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_try_advisory_")
 
 _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
-    # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, timestamp.c
-    # interval_scale, mcxt.c MemoryContextAlloc) that validate arbitrary SQL
-    # data inputs via bare elog(ERROR, ...) (defaulting to SQLSTATE XX000).
+    # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, pg_get_acl,
+    # timestamp.c interval_scale, mcxt.c MemoryContextAlloc) that validate arbitrary
+    # SQL data inputs via bare elog(ERROR, ...) (defaulting to SQLSTATE XX000).
     "unrecognized object type abbreviation:",
+    "unrecognized class id:",
     "unrecognized interval typmod:",
     "unrecognized privilege type:",
     "invalid memory alloc request size",
@@ -252,10 +253,16 @@ _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
 
 
 _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
-    # PostgreSQL C built-ins (e.g. varlena.c rpad/lpad/repeat) that reject
-    # huge SQL-data length arguments with ERRCODE_PROGRAM_LIMIT_EXCEEDED (54000).
+    # PostgreSQL C built-ins (e.g. varlena.c rpad/lpad/repeat, chr()) that reject
+    # huge SQL-data length arguments or NUL characters with ERRCODE_PROGRAM_LIMIT_EXCEEDED (54000).
     "requested length too large",
+    "null character not permitted",
 )
+
+_SELF_TERMINATING_FUNCTIONS = {
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+}
 
 
 def _has_yaap_engine_error_marker(error_msg: str) -> bool:
@@ -501,6 +508,9 @@ class SqlProperties:
     has_top_level_limit_expr: bool = False
     has_inner_unordered_limit: bool = False
     has_subquery_or_window: bool = False
+    has_self_terminating_fn: bool = False
+    has_join: bool = False
+    has_case_or_coalesce: bool = False
 
 
 @dataclass
@@ -550,6 +560,8 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
                 props.touches_guc_introspection = True
             if unquoted in VOLATILE_IDENTIFIERS or unquoted.startswith(VOLATILE_PREFIXES):
                 props.has_volatile_hint = True
+            if unquoted in _SELF_TERMINATING_FUNCTIONS:
+                props.has_self_terminating_fn = True
             idx += 1
             continue
 
@@ -572,6 +584,12 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
                     props.has_non_repeatable_tablesample = True
             if val in VOLATILE_IDENTIFIERS or val.startswith(VOLATILE_PREFIXES):
                 props.has_volatile_hint = True
+            if val in _SELF_TERMINATING_FUNCTIONS:
+                props.has_self_terminating_fn = True
+            if val in ("join", "cross"):
+                props.has_join = True
+            if val in ("case", "coalesce", "nullif"):
+                props.has_case_or_coalesce = True
             if val in GUC_INTROSPECTION_IDENTIFIERS:
                 props.touches_guc_introspection = True
             if val in ("over", "with") or (val == "select" and len(scopes) > 1):
@@ -2017,6 +2035,10 @@ class SqlsmithHarness:
         return eq
 
     def evaluate_statement(self, sql: str, props: SqlProperties, recover_on_crash: bool = True) -> EvalOutcome:
+        # 0. Skip self-terminating administrative backend calls (e.g. pg_terminate_backend)
+        if props.has_self_terminating_fn:
+            return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path="skip")
+
         # 1. Observe execution path via EXPLAIN (COSTS OFF) under YAAP
         exp_res = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=True)
         if exp_res.crashed or not self.cluster.is_alive():
@@ -2291,6 +2313,33 @@ class SqlsmithHarness:
                 and len(yaap_res.rows) == 0
                 and props.has_subquery_or_window
                 and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Join-side / conjunction evaluation order on empty-result JOIN queries
+            # without CASE/COALESCE/NULLIF: PG's Nested Loop may skip evaluating a
+            # throwing predicate on a runtime-empty join partner or later conjunct
+            # while YAAP's vectorized Hash Join / scan evaluates it eagerly.
+            # Never excuses CASE/COALESCE/NULLIF short-circuit bugs, JOIN_SINGLE
+            # cardinality violations (21*), ACL bypasses (42501), resource/cancel
+            # errors (53*/57*), XX*, or YAAP engine errors.
+            if (
+                actual_path == "yaap"
+                and pg_res.ok
+                and len(pg_res.rows) == 0
+                and (not yaap_res.ok)
+                and props.stmt_kind in ("select", "with")
+                and props.has_join
+                and (not props.has_case_or_coalesce)
+                and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
+                and (not yaap_res.sqlstate.startswith("21"))
+                and (
+                    _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    or yaap_res.sqlstate in {"42602", "42P01", "42704"}
+                )
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,

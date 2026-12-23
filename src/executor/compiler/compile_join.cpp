@@ -1,5 +1,6 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 #include "expression/expression.hpp"
+#include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan_validator.hpp"
 
 namespace pg_yaap::compiler_detail {
@@ -1125,6 +1126,68 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				 static_cast<int>(swap_sides ? join.children[1]->type : join.children[0]->type),
 				 static_cast<int>(swap_sides ? join.children[0]->type : join.children[1]->type));
 		return false;
+	}
+
+	std::vector<std::unique_ptr<Expression>> owned_null_safe_residuals;
+	if (join.null_keys_match && !residuals.empty())
+	{
+		auto make_is_null_expr = [](std::unique_ptr<Expression> arg) -> std::unique_ptr<Expression> {
+			const yaap::core::LogicalType arg_lt = arg->return_type;
+			auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+				yaap::core::NativeKernelId::kIsNull,
+				"is_null",
+				{arg_lt},
+				yaap::core::LogicalType::Boolean());
+			auto fn = std::make_unique<yaap::BoundFunctionExpression>(
+				"is_null", std::move(bf), yaap::core::LogicalType::Boolean());
+			fn->children.push_back(std::move(arg));
+			return fn;
+		};
+		auto is_null_const = [](const Expression *e) -> bool {
+			return e != nullptr &&
+				   e->type == ExpressionType::BOUND_CONSTANT &&
+				   static_cast<const yaap::BoundConstantExpression *>(e)->IsNull();
+		};
+		owned_null_safe_residuals.reserve(residuals.size());
+		for (Expression *&res_expr : residuals)
+		{
+			if (res_expr == nullptr || res_expr->type != ExpressionType::BOUND_FUNCTION)
+				continue;
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(res_expr);
+			if (fn->function_name != "=" || fn->children.size() != 2 ||
+				!fn->children[0] || !fn->children[1])
+				continue;
+			const bool lhs_null = is_null_const(fn->children[0].get());
+			const bool rhs_null = is_null_const(fn->children[1].get());
+			std::unique_ptr<Expression> rewritten;
+			if (lhs_null && rhs_null)
+			{
+				rewritten = std::make_unique<yaap::BoundConstantExpression>(
+					yaap::core::Value::Boolean(true));
+			}
+			else if (lhs_null)
+			{
+				rewritten = make_is_null_expr(fn->children[1]->Copy());
+			}
+			else if (rhs_null)
+			{
+				rewritten = make_is_null_expr(fn->children[0]->Copy());
+			}
+			else
+			{
+				auto c = std::make_unique<yaap::BoundCaseExpression>(yaap::core::LogicalType::Boolean());
+				c->case_checks.push_back(yaap::CaseCheck{
+					make_is_null_expr(fn->children[0]->Copy()),
+					make_is_null_expr(fn->children[1]->Copy())});
+				c->case_checks.push_back(yaap::CaseCheck{
+					make_is_null_expr(fn->children[1]->Copy()),
+					std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Boolean(false))});
+				c->else_expr = res_expr->Copy();
+				rewritten = std::move(c);
+			}
+			res_expr = rewritten.get();
+			owned_null_safe_residuals.push_back(std::move(rewritten));
+		}
 	}
 
 	if (join.join_type == yaap::JOIN_INNER && !single_join &&
