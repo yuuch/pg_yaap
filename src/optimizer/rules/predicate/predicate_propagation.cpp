@@ -493,7 +493,7 @@ PredicatePropagation::CollectEqualities(LogicalOperator *op, std::vector<Express
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
-			if (join->join_type == JOIN_INNER)
+			if (join->join_type == JOIN_INNER && !join->null_keys_match)
 			{
 				for (auto &expression : join->conditions)
 				{
@@ -767,7 +767,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator *op) const
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
-			if (join->join_type == JOIN_INNER)
+			if (join->join_type == JOIN_INNER && !join->null_keys_match)
 			{
 				for (auto &expression : join->conditions)
 					process_expression(expression.get());

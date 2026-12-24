@@ -1470,6 +1470,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				return BuiltinNumericKind::ScaleZero;
 			if (n == "gcd" || n == "numeric_gcd" ||
 				n == "numeric_inc" || n == "abs" || n == "numeric_abs" ||
+				n == "trim_scale" || n == "numeric_trim_scale" ||
 				n == "numeric_uplus" || n == "numeric_uminus")
 				return BuiltinNumericKind::PreserveInputScale;
 			if (n == "lcm" || n == "numeric_lcm")
