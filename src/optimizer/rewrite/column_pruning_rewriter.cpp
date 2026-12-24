@@ -713,22 +713,24 @@ InlinePassThroughProjections(
 				InlinePassThroughProjections(ch, false, remapped);
 			auto *proj = static_cast<LogicalProjection *>(op.get());
 			if (positional_outputs || proj->guards.BlocksFilterPushdown() ||
+				!proj->guards.pinned_expression_indices.empty() ||
 				proj->children.size() != 1 || !proj->children[0])
 			{
 				return;
 			}
 			const LogicalOperator *child = proj->children[0].get();
-			const bool exposes_join_over_cross =
-				(child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) ||
+			const bool exposes_relational_subtree =
+				child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+				child->type == LogicalOperatorType::LOGICAL_FILTER ||
+				child->type == LogicalOperatorType::LOGICAL_PROJECTION ||
 				(child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				 !static_cast<const LogicalComparisonJoin *>(child)->dependent &&
-				 static_cast<const LogicalComparisonJoin *>(child)->join_type == JOIN_SEMI &&
-				 static_cast<const LogicalComparisonJoin *>(child)->conditions.empty());
-			if (!exposes_join_over_cross)
+				 !static_cast<const LogicalComparisonJoin *>(child)->dependent);
+			if (!exposes_relational_subtree)
 				return;
 			std::set<size_t> child_tables;
 			CollectOutputTables(child, child_tables);
 			std::map<BindingKey, ColumnBinding> local_remap;
+			std::set<BindingKey> seen_targets;
 			for (size_t i = 0; i < proj->expressions.size(); ++i)
 			{
 				const Expression *e = proj->expressions[i].get();
@@ -736,6 +738,8 @@ InlinePassThroughProjections(
 					return;
 				const auto *col = static_cast<const BoundColumnRefExpression *>(e);
 				if (child_tables.find(col->binding.table_index.index) == child_tables.end())
+					return;
+				if (!seen_targets.insert(ToBindingKey(col->binding)).second)
 					return;
 				local_remap[{proj->table_index.index, i}] = col->binding;
 			}
@@ -753,14 +757,13 @@ InlinePassThroughProjections(
 			for (auto &ch : op->children)
 				InlinePassThroughProjections(ch, positional_outputs, remapped);
 			return;
-		case LogicalOperatorType::LOGICAL_DISTINCT: {
-			const bool child_pos =
-				positional_outputs ||
-				static_cast<const LogicalDistinct *>(op.get())->expressions.empty();
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			/* PhysicalDistinct groups on all columns of its direct child's output
+			 * schema (both plain DISTINCT and lowered INTERSECT/EXCEPT), so never
+			 * remove a column-narrowing projection directly below LOGICAL_DISTINCT. */
 			for (auto &ch : op->children)
-				InlinePassThroughProjections(ch, child_pos, remapped);
+				InlinePassThroughProjections(ch, /*positional_outputs=*/true, remapped);
 			return;
-		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 			for (auto &ch : op->children)
 				InlinePassThroughProjections(ch, false, remapped);
@@ -773,7 +776,9 @@ InlinePassThroughProjections(
 				(j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);
 			for (size_t c = 0; c < op->children.size(); ++c)
 			{
-				const bool child_pos = (c == 1 && right_hidden) ? false : positional_outputs;
+				bool child_pos = (c == 1 && right_hidden) ? false : positional_outputs;
+				if (c == 1 && j->join_type == JOIN_SINGLE)
+					child_pos = true;
 				InlinePassThroughProjections(op->children[c], child_pos, remapped);
 			}
 			return;
@@ -781,7 +786,7 @@ InlinePassThroughProjections(
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 			for (size_t c = 0; c < op->children.size(); ++c)
 			{
-				const bool child_pos = (c == 0) ? false : positional_outputs;
+				const bool child_pos = (c == 0) ? true : positional_outputs;
 				InlinePassThroughProjections(op->children[c], child_pos, remapped);
 			}
 			return;

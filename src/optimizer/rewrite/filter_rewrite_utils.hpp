@@ -39,4 +39,6 @@ std::unique_ptr<Expression> TryDeriveRightFilterFromLeftConstant(
 
 void FoldResidualInnerJoinFiltersInPlan(std::unique_ptr<LogicalOperator> &plan);
 
+void PushUnorderedLimitsThroughSingleJoins(std::unique_ptr<LogicalOperator> &plan);
+
 }  // namespace yaap

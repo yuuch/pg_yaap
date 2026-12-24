@@ -195,6 +195,7 @@ struct LoweringContext {
 	bool multi_worker = false;
 	bool partition_probe = false;
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
+	bool under_streaming_limit = false;
 
 	bool Fail(std::string msg) const
 	{
@@ -202,6 +203,15 @@ struct LoweringContext {
 			*failure_reason = std::move(msg);
 		return false;
 	}
+};
+
+struct ScopedBoolOverride {
+	bool &slot;
+	const bool saved;
+	ScopedBoolOverride(bool &target, bool val) noexcept : slot(target), saved(target) { slot = val; }
+	~ScopedBoolOverride() noexcept { slot = saved; }
+	ScopedBoolOverride(const ScopedBoolOverride &) = delete;
+	ScopedBoolOverride &operator=(const ScopedBoolOverride &) = delete;
 };
 
 struct ScopedDelimScope {

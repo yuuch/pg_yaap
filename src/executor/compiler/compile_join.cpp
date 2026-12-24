@@ -652,6 +652,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		((join.build_left != join.build_output) ||
 		 (!OutputBindingsMatch(join.outputs, join.children[0]->outputs) &&
 		  OutputBindingsMatch(join.outputs, join.children[1]->outputs)));
+	const bool effective_build_left = left_outer_single ? false : join.build_left;
 
 	uint32_t left_first_pid = 0;
 	uint32_t left_end_pid = 0;
@@ -661,25 +662,29 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
+		const bool parent_streaming_limit = lctx.under_streaming_limit;
 		left_first_pid = lctx.builder->NumPipelines();
-		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
-			return false;
+		{
+			ScopedBoolOverride left_limit_guard(
+				lctx.under_streaming_limit,
+				effective_build_left ? false : parent_streaming_limit);
+			if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
+				return false;
+		}
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
-		constexpr size_t kMaxOuterEmptyGateSpoolRows = 100000;
-		constexpr size_t kMaxOuterCrossProductGateSpoolRows = 1000;
-		const size_t left_est_rows = join.children[0]->estimated_cardinality;
-		const bool left_too_large_for_empty_gate =
-			left_est_rows > kMaxOuterEmptyGateSpoolRows ||
-			(HasPhysicalCrossProduct(*join.children[0]) &&
-			 left_est_rows > kMaxOuterCrossProductGateSpoolRows);
+		/* Do not insert an unrequested full-table MATERIALIZE breaker onto an
+		 * active streaming-LIMIT probe pipeline; otherwise spool empty-outer
+		 * gates deterministically without ANALYZE row-count heuristics. */
+		const bool left_streams_into_ancestor_limit =
+			parent_streaming_limit && !effective_build_left;
 		const bool need_outer_empty_gate_spool =
 			!need_delim_spool &&
 			!right_outer_join && !full_outer_join && !right_output_semi_or_anti &&
 			(semi_or_anti_join || mark_join || single_join) &&
 			!IsPhysicalSubtreeNonThrowing(*join.children[1]) &&
-			!left_too_large_for_empty_gate;
+			!left_streams_into_ancestor_limit;
 		const bool need_left_spool = need_delim_spool || need_outer_empty_gate_spool;
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};
@@ -719,8 +724,13 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
 		right_first_pid = lctx.builder->NumPipelines();
-		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
-			return false;
+		{
+			ScopedBoolOverride right_limit_guard(
+				lctx.under_streaming_limit,
+				effective_build_left ? parent_streaming_limit : false);
+			if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
+				return false;
+		}
 		right_end_pid = lctx.builder->NumPipelines();
 		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
 		{
@@ -1773,12 +1783,16 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	 * pipeline created inside the probe subtree can depend on and short-circuit
 	 * when the build side finalizes with 0 rows. */
 	CompiledStream build_child;
-	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
-		return false;
+		ScopedBoolOverride reset_build_limit(lctx.under_streaming_limit, false);
+		if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
+			return false;
+		}
 	}
+
 	const uint32_t probe_first_pid = lctx.builder->NumPipelines();
 	CompiledStream probe_child;
 	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())

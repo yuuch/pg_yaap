@@ -18,6 +18,185 @@ using namespace binder_detail;
 
 namespace {
 
+inline int
+InferTightBranchDecimalIntDigits(const yaap::Expression *b, int depth = 0) noexcept
+{
+	if (b == nullptr || !b->return_type.IsValid() || depth > 8)
+		return 38;
+	const LogicalType &lt = b->return_type;
+	if (lt.IsIntegral())
+	{
+		if (b->type == yaap::ExpressionType::BOUND_CONSTANT)
+		{
+			const auto *c = static_cast<const yaap::BoundConstantExpression *>(b);
+			if (c->IsNull())
+				return 0;
+			if (c->val.HasInt64())
+			{
+				const int64_t iv = c->val.GetInt64();
+				uint64_t v = (iv < 0)
+					? (uint64_t{0} - static_cast<uint64_t>(iv))
+					: static_cast<uint64_t>(iv);
+				int d = 0;
+				while (v > 0)
+				{
+					++d;
+					v /= 10u;
+				}
+				return d;
+			}
+		}
+		switch (lt.id)
+		{
+			case yaap::core::LogicalTypeId::BOOLEAN:  return 1;
+			case yaap::core::LogicalTypeId::TINYINT:  return 3;
+			case yaap::core::LogicalTypeId::SMALLINT: return 5;
+			case yaap::core::LogicalTypeId::INTEGER:
+			case yaap::core::LogicalTypeId::UINTEGER: return 10;
+			default:                                  return 19;
+		}
+	}
+	if (lt.id != yaap::core::LogicalTypeId::DECIMAL)
+		return 38;
+	const int b_prec = (lt.precision > 0)
+		? static_cast<int>(lt.precision)
+		: ((lt.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
+	const int b_scale = std::max<int>(0, lt.scale);
+	const int declared_int_digits = std::max(0, b_prec - b_scale);
+
+	if (b->type == yaap::ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *c = static_cast<const yaap::BoundConstantExpression *>(b);
+		if (c->IsNull())
+			return 0;
+		if (b_scale <= 18)
+		{
+			yaap::core::NumericWideInt raw = 0;
+			bool got = false;
+			if (c->val.HasInt128())
+			{
+				raw = c->val.GetInt128();
+				got = true;
+			}
+			else if (c->val.HasInt64())
+			{
+				raw = yaap::core::WideIntFromInt64(c->val.GetInt64());
+				got = true;
+			}
+			if (got)
+			{
+				if (yaap::core::IsDecimalSpecial(raw))
+					return 0;
+				unsigned __int128 v = (raw < 0)
+					? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(raw))
+					: static_cast<unsigned __int128>(raw);
+				v /= static_cast<unsigned __int128>(yaap::core::Pow10WideSmall(b_scale));
+				int d = 0;
+				while (v > 0)
+				{
+					++d;
+					v /= 10u;
+				}
+				return d;
+			}
+		}
+	}
+	else if (b->type == yaap::ExpressionType::BOUND_AGGREGATE)
+	{
+		const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(b);
+		if (agg->bound_agg.IsSum() && agg->children.size() == 1 && agg->children[0])
+		{
+			return std::min(declared_int_digits,
+							InferTightBranchDecimalIntDigits(agg->children[0].get(), depth + 1) + 10);
+		}
+	}
+	else if (b->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(b);
+		if (fn->winref != 0 &&
+			(fn->function_name.size() == 3 && (fn->function_name[0] == 's' || fn->function_name[0] == 'S') && (fn->function_name[1] == 'u' || fn->function_name[1] == 'U') && (fn->function_name[2] == 'm' || fn->function_name[2] == 'M')) &&
+			fn->children.size() == 1 && fn->children[0])
+		{
+			return std::min(declared_int_digits,
+							InferTightBranchDecimalIntDigits(fn->children[0].get(), depth + 1) + 10);
+		}
+		if (fn->winref == 0 && fn->bound_fn.IsNative())
+		{
+			const auto kid = fn->bound_fn.native_kernel_id;
+			if ((kid == yaap::core::NativeKernelId::kAddDec ||
+				 kid == yaap::core::NativeKernelId::kSubDec ||
+				 kid == yaap::core::NativeKernelId::kMulDec ||
+				 kid == yaap::core::NativeKernelId::kModDec) &&
+				fn->children.size() == 2 && fn->children[0] && fn->children[1])
+			{
+				const int li = InferTightBranchDecimalIntDigits(fn->children[0].get(), depth + 1);
+				const int ri = InferTightBranchDecimalIntDigits(fn->children[1].get(), depth + 1);
+				if (kid == yaap::core::NativeKernelId::kMulDec)
+					return std::min(declared_int_digits, li + ri);
+				if (kid == yaap::core::NativeKernelId::kModDec)
+					return std::min(declared_int_digits, std::min(li, ri));
+				return std::min(declared_int_digits, std::max(li, ri) + 1);
+			}
+			if ((kid == yaap::core::NativeKernelId::kNegDec ||
+				 kid == yaap::core::NativeKernelId::kAbsDec ||
+				 kid == yaap::core::NativeKernelId::kRescaleDec) &&
+				!fn->children.empty() && fn->children[0])
+			{
+				return std::min(declared_int_digits,
+								InferTightBranchDecimalIntDigits(fn->children[0].get(), depth + 1) + 1);
+			}
+		}
+	}
+	else if (b->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const yaap::BoundCastExpression *>(b);
+		if (cast->child && cast->child->return_type.IsValid())
+		{
+			const int child_scale = (cast->child->return_type.id == yaap::core::LogicalTypeId::DECIMAL)
+				? std::max<int>(0, cast->child->return_type.scale)
+				: 0;
+			const int child_int = InferTightBranchDecimalIntDigits(cast->child.get(), depth + 1);
+			return std::min(declared_int_digits, child_int + ((b_scale < child_scale) ? 1 : 0));
+		}
+	}
+	else if (b->type == yaap::ExpressionType::BOUND_SUBQUERY)
+	{
+		const auto *sq = static_cast<const yaap::BoundSubqueryExpression *>(b);
+		const yaap::LogicalOperator *cur = sq->subquery_plan.get();
+		while (cur != nullptr && cur->type == yaap::LogicalOperatorType::LOGICAL_LIMIT &&
+			   cur->children.size() == 1)
+		{
+			cur = cur->children[0].get();
+		}
+		if (cur != nullptr && cur->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
+			cur->children.size() == 1)
+		{
+			const auto *proj = static_cast<const yaap::LogicalProjection *>(cur);
+			if (proj->expressions.size() == 1 && proj->expressions[0] &&
+				proj->expressions[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+			{
+				const auto *cr =
+					static_cast<const yaap::BoundColumnRefExpression *>(proj->expressions[0].get());
+				const yaap::LogicalOperator *ch = cur->children[0].get();
+				if (ch != nullptr &&
+					ch->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+				{
+					const auto *lagg = static_cast<const yaap::LogicalAggregate *>(ch);
+					if (cr->binding.table_index == lagg->aggregate_index &&
+						cr->binding.column_index.index < lagg->expressions.size())
+					{
+						return std::min(
+							declared_int_digits,
+							InferTightBranchDecimalIntDigits(
+								lagg->expressions[cr->binding.column_index.index].get(), depth + 1));
+					}
+				}
+			}
+		}
+	}
+	return declared_int_digits;
+}
+
 inline LogicalType
 ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 								const std::vector<const yaap::Expression *> &branches)
@@ -40,10 +219,7 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 			{
 				continue;
 			}
-			const int b_prec = (b->return_type.precision > 0)
-				? static_cast<int>(b->return_type.precision)
-				: ((b->return_type.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
-			const int b_int_digits = std::max(0, b_prec - static_cast<int>(b->return_type.scale));
+			const int b_int_digits = InferTightBranchDecimalIntDigits(b);
 			if (b->return_type.scale < 16)
 			{
 				if (!has_scale_lt_16 || b->return_type.scale > max_scale_lt_16)
@@ -79,6 +255,12 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 			: max_scale;
 		max_scale = static_cast<int8_t>(
 			std::clamp(38 - max_int_digits, static_cast<int>(floor_scale), 18));
+	}
+	if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT &&
+		(max_int_digits + static_cast<int>(max_scale)) > 38)
+	{
+		throw yaap::UnsupportedQueryException(
+			"Combined DECIMAL branches exceed 38-digit 128-bit fixed-point envelope under pg_yaap.numeric_mode = 'strict'");
 	}
 	const uint8_t out_prec =
 		(max_scale > 6 || max_prec > 18 || (max_int_digits + static_cast<int>(max_scale)) > 18)

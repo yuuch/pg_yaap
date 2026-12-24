@@ -7,10 +7,12 @@ extern "C" {
 }
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
+#include "buffer_manager/yaap_spill_store.hpp"
 #include "operators/sort_window/window_unordered_key_counter.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
@@ -77,7 +79,7 @@ public:
 	PgVector<WindowLocalTopKBuffer> topk_bufs;
 	WindowUnorderedKeyCounter unordered_key_counts;
 	uint64_t unordered_null_count = 0;
-	std::unique_ptr<buffer::YaapSpillStore> spill_store;
+	std::optional<buffer::YaapSpillStore> spill_store;
 };
 
 class WindowGlobalSourceState final : public GlobalSourceState {
@@ -144,7 +146,7 @@ public:
 	size_t emit_cursor = 0;
 	bool active = false;
 	bool finished = false;
-	std::unique_ptr<buffer::YaapSpillStore> spill_store;
+	std::optional<buffer::YaapSpillStore> spill_store;
 };
 
 class ExecWindow final : public ExecOperator {

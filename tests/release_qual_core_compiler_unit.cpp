@@ -6944,6 +6944,175 @@ TestPostPr166ArchitectureCleanupRegressions()
 		assert(reused_out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		assert(static_cast<const yaap::LogicalProjection *>(reused_out->children[0].get())->table_index.index == 61);
 	}
+
+	/* 4. Pre-Rewrite PushSelectiveSemiJoinsDown must prune dangling semi references
+	 *    before destructive DP Rewrite() frees the original JOIN_SEMI node, and
+	 *    generalized InlinePassThroughProjections must inline derived-table
+	 *    projections over FILTER -> CROSS_PRODUCT subtrees as well. */
+	{
+		using yaap::core::LogicalType;
+		auto make_int_get = [](size_t tid, const char *name, size_t est) {
+			auto g = std::make_unique<yaap::LogicalGet>(
+				yaap::TableIndex{tid}, static_cast<int>(tid),
+				static_cast<unsigned int>(9600u + tid), name);
+			g->estimated_cardinality = est;
+			g->output_names = {"k", "v"};
+			g->output_types = {
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+			};
+			g->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+			return g;
+		};
+
+		auto g_a = make_int_get(120, "a", 1000);
+		auto g_b = make_int_get(121, "b", 50);
+		auto g_c = make_int_get(122, "c", 500);
+		auto g_s = make_int_get(123, "s", 5);
+
+		auto cp_bc = std::make_unique<yaap::LogicalCrossProduct>();
+		cp_bc->estimated_cardinality = 50 * 500;
+		cp_bc->children.push_back(std::move(g_b));
+		cp_bc->children.push_back(std::move(g_c));
+
+		auto flt_bc = std::make_unique<yaap::LogicalFilter>();
+		flt_bc->estimated_cardinality = 25000;
+		flt_bc->expressions.push_back(yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{121}, yaap::ProjectionIndex{1}},
+				"b", "v", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				yaap::core::Value::Integer(0, "0"))));
+		flt_bc->children.push_back(std::move(cp_bc));
+
+		auto subq_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{124});
+		subq_proj->estimated_cardinality = 25000;
+		subq_proj->output_names = {"b_k", "c_k"};
+		subq_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{121}, yaap::ProjectionIndex{0}},
+			"b", "k", LogicalType::Integer()));
+		subq_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{122}, yaap::ProjectionIndex{0}},
+			"c", "k", LogicalType::Integer()));
+		subq_proj->children.push_back(std::move(flt_bc));
+
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->estimated_cardinality = 2500;
+		semi->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{124}, yaap::ProjectionIndex{0}},
+				"sub", "b_k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{123}, yaap::ProjectionIndex{0}},
+				"s", "k", LogicalType::Integer())));
+		semi->children.push_back(std::move(subq_proj));
+		semi->children.push_back(std::move(g_s));
+
+		auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		ij->estimated_cardinality = 50000;
+		ij->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{120}, yaap::ProjectionIndex{0}},
+				"a", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{124}, yaap::ProjectionIndex{1}},
+				"sub", "c_k", LogicalType::Integer())));
+		ij->children.push_back(std::move(g_a));
+		ij->children.push_back(std::move(semi));
+
+		auto top = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{125});
+		top->output_names = {"a_k", "b_k"};
+		top->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{120}, yaap::ProjectionIndex{0}},
+			"a", "k", LogicalType::Integer()));
+		top->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{124}, yaap::ProjectionIndex{0}},
+			"sub", "b_k", LogicalType::Integer()));
+		top->children.push_back(std::move(ij));
+
+		auto pruned = yaap::PruneUnusedColumnsInPlan(std::move(top));
+		/* subq_proj (table 124) over FILTER -> CROSS_PRODUCT must be inlined! */
+		std::set<yaap::BindingKey> surviving_refs;
+		yaap::CollectSubtreeBindings(pruned.get(), surviving_refs);
+		for (const auto &bk : surviving_refs)
+			assert(bk.first != 124u);
+
+		yaap::JoinOrderOptimizer jo(nullptr);
+		auto reordered = jo.Optimize(std::move(pruned));
+		assert(reordered && reordered->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		/* The A.k = C.k equality condition on JOIN_INNER must never be wiped out! */
+		bool found_ac_eq = false;
+		auto walk_joins = [&](auto &&self, const yaap::LogicalOperator *node) -> void {
+			if (!node)
+				return;
+			if (node->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+			{
+				const auto *cj = static_cast<const yaap::LogicalComparisonJoin *>(node);
+				if (cj->join_type == yaap::JOIN_INNER && !cj->conditions.empty())
+					found_ac_eq = true;
+			}
+			for (const auto &ch : node->children)
+				self(self, ch.get());
+		};
+		walk_joins(walk_joins, reordered.get());
+		assert(found_ac_eq);
+	}
+
+	/* 5. PushUnorderedLimitsThroughSingleJoins pushes LIMIT K (offset 0) through
+	 *    1-to-1 projections onto the outer input of uncorrelated JOIN_SINGLE. */
+	{
+		using yaap::core::LogicalType;
+		using yaap::core::Value;
+		auto outer_get = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{130}, 130, 9730u, "big_outer");
+		outer_get->estimated_cardinality = 1200000;
+		outer_get->output_names = {"id"};
+		outer_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		outer_get->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto scalar_dummy = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{131});
+		scalar_dummy->estimated_cardinality = 1;
+		auto scalar_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{132});
+		scalar_proj->estimated_cardinality = 1;
+		scalar_proj->output_names = {"s"};
+		scalar_proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")));
+		scalar_proj->children.push_back(std::move(scalar_dummy));
+
+		auto single = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		single->estimated_cardinality = 1200000;
+		single->children.push_back(std::move(outer_get));
+		single->children.push_back(std::move(scalar_proj));
+
+		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{133});
+		proj->estimated_cardinality = 1200000;
+		proj->output_names = {"id", "s"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{130}, yaap::ProjectionIndex{0}},
+			"big_outer", "id", LogicalType::Integer()));
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{132}, yaap::ProjectionIndex{0}},
+			"sq", "s", LogicalType::Integer()));
+		proj->children.push_back(std::move(single));
+
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->estimated_cardinality = 25;
+		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Bigint(25, "25"));
+		lim->children.push_back(std::move(proj));
+
+		std::unique_ptr<yaap::LogicalOperator> root = std::move(lim);
+		yaap::PushUnorderedLimitsThroughSingleJoins(root);
+		assert(root && root->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(root->estimated_cardinality == 25);
+		assert(root->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(root->children[0]->estimated_cardinality == 25);
+		assert(root->children[0]->children[0]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		assert(root->children[0]->children[0]->estimated_cardinality == 25);
+	}
 }
 
 }  // namespace
