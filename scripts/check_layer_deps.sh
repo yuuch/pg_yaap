@@ -392,6 +392,12 @@ check_zero_matches \
   src/optimizer/
 
 check_zero_matches \
+  "src/core/ must remain host-neutral (no Pg*/PG_* identifiers or pg_*_ snake_case identifiers; pg_yaap product name and single-word pg_ locals are exempt)" \
+  '\b(pg_[a-z0-9]+_|Pg[A-Z][A-Za-z0-9_]*|PG_[A-Z][A-Za-z0-9_]*)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/
+
+check_zero_matches \
   "src/postgres/ must not include internal optimizer/statistics/ headers (use Layer-0 optimizer/stats_provider.hpp DTOs)" \
   '#include\s+[<"](\.\./)*optimizer/statistics/' \
   --glob '*.{h,hpp,c,cpp}' \

@@ -47,6 +47,11 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 
 	if ((hdr & 0xC000u) == 0xC000u)
 	{
+		/* Short-format header with a special-value nibble in the top bits
+		 * (wire format of the host's fixed-width numeric short header):
+		 *   0xF -> -Infinity, 0xD -> +Infinity, anything else -> NaN.
+		 * Finite short headers instead set bit 0x8000 and pack sign/weight
+		 * below, so 0xC000 on both top bits can only mean a special value. */
 		const uint16_t nibble = static_cast<uint16_t>(hdr >> 12);
 		if (nibble == 0xFu)
 			out.rank = -2;
@@ -58,6 +63,9 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 	}
 	else if ((hdr & 0xC000u) == 0x8000u)
 	{
+		/* Short header: sign in bit 0x2000, 7-bit two's-complement weight in
+		 * bits 0x0040 (weight sign) / 0x003F (weight magnitude); digit array
+		 * (base-10000, one int16 each) follows the header immediately. */
 		is_neg = (hdr & 0x2000u) != 0;
 		weight = static_cast<int32_t>(hdr & 0x003Fu);
 		if ((hdr & 0x0040u) != 0)
@@ -67,6 +75,9 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 	}
 	else
 	{
+		/* Long header: sign flag in bit 0x4000 (set = negative), then an
+		 * int16 digit count followed by an int16 weight, then the digit
+		 * array.  Digit semantics match the short header. */
 		if (len < 2 * sizeof(uint16_t))
 			return out;
 		is_neg = (hdr & 0xC000u) == 0x4000u;

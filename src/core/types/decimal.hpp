@@ -264,8 +264,9 @@ SavedState CaptureState() noexcept;
 void RestoreState(SavedState s) noexcept;
 
 /* RAII guard that attaches to a query's shared flag and restores/detaches on
- * scope exit (nesting-safe).  Note: PostgreSQL PG_RE_THROW() longjmps over
- * C++ destructors, so PG_CATCH blocks must restore outer SavedState or Detach(). */
+ * scope exit (nesting-safe).  Note: the host's error-recovery longjmps skip
+ * C++ destructors, so host error-handling blocks must restore outer SavedState
+ * or Detach(). */
 class ScopedAttach {
 public:
 	explicit ScopedAttach(uint32_t *shared_flag) noexcept;
