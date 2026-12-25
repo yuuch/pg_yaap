@@ -1204,163 +1204,6 @@ TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
 	return true;
 }
 
-static bool
-ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
-{
-	if (e == nullptr)
-		return true;
-	switch (e->type)
-	{
-		case yaap::ExpressionType::BOUND_CONSTANT:
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-		case yaap::ExpressionType::BOUND_PARAM:
-			return true;
-		case yaap::ExpressionType::BOUND_CAST:
-		{
-			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
-				return false;
-			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-		{
-			const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(e);
-			for (const auto &ch : conj->children)
-				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
-					return false;
-			return true;
-		}
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
-			for (const auto &chk : c->case_checks)
-			{
-				if (!ExprIsDeterministicForBoolShortCircuit(chk.when_expr.get()) ||
-					!ExprIsDeterministicForBoolShortCircuit(chk.then_expr.get()))
-					return false;
-			}
-			return ExprIsDeterministicForBoolShortCircuit(c->else_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
-				return false;
-			for (const auto &ch : fn->children)
-				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
-					return false;
-			return ExprIsDeterministicForBoolShortCircuit(fn->filter_expr.get());
-		}
-		default:
-			return false;
-	}
-}
-
-bool
-TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out_val) noexcept
-{
-	if (cond == nullptr)
-		return false;
-	if (cond->type == yaap::ExpressionType::BOUND_CONSTANT)
-	{
-		const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
-		if (c->IsNull())
-		{
-			out_is_null = true;
-			out_val = false;
-			return true;
-		}
-		if (c->return_type.id != LogicalTypeId::BOOLEAN)
-			return false;
-		if (c->val.HasInt64())
-		{
-			out_is_null = false;
-			out_val = (c->val.GetInt64() != 0);
-			return true;
-		}
-		const std::string &t = c->Text();
-		if (t == "true" || t == "TRUE" || t == "t" || t == "1")
-		{
-			out_is_null = false;
-			out_val = true;
-			return true;
-		}
-		if (t == "false" || t == "FALSE" || t == "f" || t == "0")
-		{
-			out_is_null = false;
-			out_val = false;
-			return true;
-		}
-		return false;
-	}
-	if (cond->type == yaap::ExpressionType::BOUND_CONJUNCTION)
-	{
-		const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(cond);
-		if (conj->conjunction_kind == yaap::ConjunctionKind::NOT)
-		{
-			if (conj->children.size() != 1)
-				return false;
-			bool cn = false, cv = false;
-			if (!TryEvalStaticBool3Val(conj->children[0].get(), cn, cv))
-				return false;
-			out_is_null = cn;
-			out_val = cn ? false : !cv;
-			return true;
-		}
-		if (conj->children.empty())
-			return false;
-		const bool is_and = (conj->conjunction_kind == yaap::ConjunctionKind::AND);
-		bool saw_null = false;
-		bool saw_short = false;
-		bool has_unknown = false;
-		bool all_unknown_deterministic = true;
-		for (const auto &ch : conj->children)
-		{
-			bool cn = false, cv = false;
-			if (!TryEvalStaticBool3Val(ch.get(), cn, cv))
-			{
-				has_unknown = true;
-				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
-					all_unknown_deterministic = false;
-				continue;
-			}
-			if (cn)
-				saw_null = true;
-			else if (cv == !is_and)
-				saw_short = true;
-		}
-		if (saw_short && all_unknown_deterministic)
-		{
-			out_is_null = false;
-			out_val = !is_and;
-			return true;
-		}
-		if (has_unknown)
-			return false;
-		if (saw_null)
-		{
-			out_is_null = true;
-			out_val = false;
-			return true;
-		}
-		out_is_null = false;
-		out_val = is_and;
-		return true;
-	}
-	return false;
-}
-
-bool
-TryEvalStaticBoolWhen(const yaap::Expression *cond, bool &out_truth) noexcept
-{
-	bool is_null = false;
-	bool val = false;
-	if (!TryEvalStaticBool3Val(cond, is_null, val))
-		return false;
-	out_truth = (!is_null && val);
-	return true;
-}
-
 bool
 TryFoldDateIntervalConst(const char *date_str,
 						 const char *interval_str,
@@ -1368,6 +1211,9 @@ TryFoldDateIntervalConst(const char *date_str,
 						 Oid &out_type_oid,
 						 Datum &out_datum)
 {
+	if (date_str == nullptr || interval_str == nullptr)
+		return false;
+
 	Oid result_oid = InvalidOid;
 	Datum result_datum = (Datum) 0;
 	ErrorData *rethrow_ed = nullptr;
@@ -1404,6 +1250,8 @@ TryFoldDateIntervalConst(const char *date_str,
 bool
 TryFoldDateIntConst(const char *date_str, int64_t days_in, bool is_add, Datum &out_datum)
 {
+	if (date_str == nullptr)
+		return false;
 	if (days_in < std::numeric_limits<int32_t>::min() ||
 		days_in > std::numeric_limits<int32_t>::max())
 		return false;

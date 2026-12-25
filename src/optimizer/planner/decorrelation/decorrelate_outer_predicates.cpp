@@ -1,0 +1,562 @@
+#include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
+
+#include "functions/function_registry.hpp"
+#include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/logical_operator.hpp"
+#include "optimizer/planner/decorrelation/decorrelate_internal.hpp"
+#include "optimizer/planner/decorrelation/decorrelate_rewrite_utils.hpp"
+#include "optimizer/rewrite/expression_rewriter.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
+#include "optimizer/statistics/relation_statistics.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <map>
+
+namespace yaap {
+namespace decorrelate_detail {
+
+void VisitColumnRefsInExpression(Expression* expr, const std::function<void(BoundColumnRefExpression*)>& fn) {
+    if (!expr) {
+        return;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF:
+            fn(static_cast<BoundColumnRefExpression*>(expr));
+            return;
+        case ExpressionType::BOUND_FUNCTION: {
+            auto* f = static_cast<BoundFunctionExpression*>(expr);
+            for (auto& ch : f->children) {
+                VisitColumnRefsInExpression(ch.get(), fn);
+            }
+            VisitColumnRefsInExpression(f->filter_expr.get(), fn);
+            return;
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            auto* agg = static_cast<BoundAggregateExpression*>(expr);
+            for (auto& ch : agg->children) {
+                VisitColumnRefsInExpression(ch.get(), fn);
+            }
+            VisitColumnRefsInExpression(agg->filter_expr.get(), fn);
+            for (auto& ok : agg->order_by) {
+                VisitColumnRefsInExpression(ok.expr.get(), fn);
+            }
+            for (auto& da : agg->direct_args) {
+                VisitColumnRefsInExpression(da.get(), fn);
+            }
+            return;
+        }
+        case ExpressionType::BOUND_CONJUNCTION:
+            for (auto& ch : static_cast<BoundConjunctionExpression*>(expr)->children) {
+                VisitColumnRefsInExpression(ch.get(), fn);
+            }
+            return;
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expr);
+            for (auto& chk : c->case_checks) {
+                VisitColumnRefsInExpression(chk.when_expr.get(), fn);
+                VisitColumnRefsInExpression(chk.then_expr.get(), fn);
+            }
+            VisitColumnRefsInExpression(c->else_expr.get(), fn);
+            return;
+        }
+        case ExpressionType::BOUND_CAST:
+            VisitColumnRefsInExpression(static_cast<BoundCastExpression*>(expr)->child.get(), fn);
+            return;
+        case ExpressionType::BOUND_SUBQUERY:
+            for (auto& ch : static_cast<BoundSubqueryExpression*>(expr)->children) {
+                VisitColumnRefsInExpression(ch.get(), fn);
+            }
+            return;
+        default:
+            return;
+    }
+}
+
+bool IsPureOuterOnlyExpr(const Expression* expr, const std::set<size_t>& outer_tables) {
+    return expr &&
+           !outer_tables.empty() &&
+           ExpressionReferencesAnyAllowedTable(expr, outer_tables) &&
+           ExpressionReferencesOnlyAllowedTables(expr, outer_tables);
+}
+
+namespace {
+
+void VisitOperatorDirectExpressions(LogicalOperator* op,
+                                    const std::function<void(Expression*)>& visit_expr) {
+    if (!op) {
+        return;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            for (auto& e : static_cast<LogicalGet*>(op)->filters) {
+                visit_expr(e.get());
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            for (auto& e : static_cast<LogicalFilter*>(op)->expressions) {
+                visit_expr(e.get());
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            for (auto& e : static_cast<LogicalProjection*>(op)->expressions) {
+                visit_expr(e.get());
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            auto* agg = static_cast<LogicalAggregate*>(op);
+            for (auto& e : agg->groups) {
+                visit_expr(e.get());
+            }
+            for (auto& e : agg->expressions) {
+                visit_expr(e.get());
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            for (auto& e : static_cast<LogicalDistinct*>(op)->expressions) {
+                visit_expr(e.get());
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (auto& o : static_cast<LogicalOrder*>(op)->orders) {
+                visit_expr(o.expression.get());
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            auto* w = static_cast<LogicalWindow*>(op);
+            for (auto& p : w->partitions) {
+                visit_expr(p.get());
+            }
+            for (auto& o : w->orders) {
+                visit_expr(o.expression.get());
+            }
+            for (auto& we : w->window_exprs) {
+                for (auto& a : we.args) {
+                    visit_expr(a.get());
+                }
+                visit_expr(we.filter_expr.get());
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            auto* lim = static_cast<LogicalLimit*>(op);
+            visit_expr(lim->limit_count.get());
+            visit_expr(lim->limit_offset.get());
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            visit_expr(static_cast<LogicalExpandRows*>(op)->repeat_count.get());
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (auto& row : static_cast<LogicalValues*>(op)->rows) {
+                for (auto& e : row) {
+                    visit_expr(e.get());
+                }
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+            for (auto& e : static_cast<LogicalComparisonJoin*>(op)->conditions) {
+                visit_expr(e.get());
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void VisitSubtreeColumnRefsAndBindings(
+    LogicalOperator* op,
+    const std::function<void(BoundColumnRefExpression*)>& ref_fn,
+    const std::function<void(ColumnBinding&)>& extra_binding_fn) {
+    if (!op) {
+        return;
+    }
+    VisitOperatorDirectExpressions(op, [&](Expression* expr) {
+        VisitColumnRefsInExpression(expr, ref_fn);
+    });
+    if (extra_binding_fn) {
+        if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+            op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+            for (auto& b : static_cast<LogicalDependentJoin*>(op)->correlated_columns) {
+                extra_binding_fn(b);
+            }
+        } else if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) {
+            for (auto& b : static_cast<LogicalDelimGet*>(op)->outer_bindings) {
+                extra_binding_fn(b);
+            }
+        }
+    }
+    for (auto& child : op->children) {
+        VisitSubtreeColumnRefsAndBindings(child.get(), ref_fn, extra_binding_fn);
+    }
+}
+
+bool ExprConjunctsArePureOuterOrUncorr(const Expression* expr,
+                                       const std::set<size_t>& outer_tables,
+                                       bool ancestor_has_throwing_inner,
+                                       bool& out_has_throwing_uncorr) {
+    if (!expr) {
+        return true;
+    }
+    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+        const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+        if (conj->conjunction_kind == ConjunctionKind::AND) {
+            for (const auto& ch : conj->children) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        ch.get(), outer_tables, ancestor_has_throwing_inner, out_has_throwing_uncorr)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    if (ExpressionReferencesAnyAllowedTable(expr, outer_tables)) {
+        return !ancestor_has_throwing_inner && IsPureOuterOnlyExpr(expr, outer_tables);
+    }
+    if (!IsGuaranteedNonThrowingOptimizerExpr(expr)) {
+        out_has_throwing_uncorr = true;
+    }
+    return true;
+}
+
+
+bool IsConstTrueFilterExpr(const Expression* e) noexcept {
+    bool bval = false;
+    return TryGetBoolConstantValue(e, bval) && bval;
+}
+
+
+} // namespace
+
+bool CanExtractPureOuterPredicatesFromSubtree(const LogicalOperator* op,
+                                              const std::set<size_t>& outer_tables,
+                                              bool ancestor_has_throwing_inner) {
+    if (!op) {
+        return true;
+    }
+    if (!SubtreeReferencesAnyTable(op, outer_tables)) {
+        return true;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET: {
+            const auto* get = static_cast<const LogicalGet*>(op);
+            bool dummy_throw = false;
+            for (const auto& f : get->filters) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        f.get(), outer_tables, ancestor_has_throwing_inner, dummy_throw)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* flt = static_cast<const LogicalFilter*>(op);
+            if (flt->children.size() != 1) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& e : flt->expressions) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        e.get(), outer_tables, ancestor_has_throwing_inner, local_throw)) {
+                    return false;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                flt->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            const auto* proj = static_cast<const LogicalProjection*>(op);
+            if (proj->children.size() != 1) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& e : proj->expressions) {
+                if (ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
+                    return false;
+                }
+                if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
+                    local_throw = true;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                proj->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            return op->children.size() == 2 &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       op->children[0].get(), outer_tables, ancestor_has_throwing_inner) &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       op->children[1].get(), outer_tables, ancestor_has_throwing_inner);
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            const auto* join = static_cast<const LogicalComparisonJoin*>(op);
+            if (join->dependent || join->children.size() != 2) {
+                return false;
+            }
+            if (join->join_type == JOIN_SINGLE) {
+                if (!join->conditions.empty() ||
+                    SubtreeReferencesAnyTable(join->children[1].get(), outer_tables) ||
+                    !IsSubplanProvablyAtMostOneRow(join->children[1].get()) ||
+                    !IsSubplanGuaranteedNonThrowing(join->children[1].get(), true)) {
+                    return false;
+                }
+                return CanExtractPureOuterPredicatesFromSubtree(
+                    join->children[0].get(), outer_tables, ancestor_has_throwing_inner);
+            }
+            if (join->join_type != JOIN_INNER) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& c : join->conditions) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        c.get(), outer_tables, ancestor_has_throwing_inner, local_throw)) {
+                    return false;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                       join->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw) &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       join->children[1].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        default:
+            return false;
+    }
+}
+
+void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator>& op,
+                                           const std::set<size_t>& outer_tables,
+                                           std::vector<std::unique_ptr<Expression>>& extracted) {
+    if (!op || !SubtreeReferencesAnyTable(op.get(), outer_tables)) {
+        return;
+    }
+    auto partition_list = [&](std::vector<std::unique_ptr<Expression>>& exprs) {
+        SplitConjunctionList(exprs);
+        std::vector<std::unique_ptr<Expression>> kept;
+        kept.reserve(exprs.size());
+        for (auto& e : exprs) {
+            if (IsPureOuterOnlyExpr(e.get(), outer_tables)) {
+                extracted.push_back(std::move(e));
+            } else {
+                kept.push_back(std::move(e));
+            }
+        }
+        exprs = std::move(kept);
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            partition_list(static_cast<LogicalGet*>(op.get())->filters);
+            return;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto* flt = static_cast<LogicalFilter*>(op.get());
+            partition_list(flt->expressions);
+            if (!flt->children.empty()) {
+                ExtractPureOuterPredicatesFromSubtree(flt->children[0], outer_tables, extracted);
+            }
+            if (flt->expressions.empty() && flt->children.size() == 1) {
+                op = std::move(flt->children[0]);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            if (!op->children.empty()) {
+                ExtractPureOuterPredicatesFromSubtree(op->children[0], outer_tables, extracted);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (auto& ch : op->children) {
+                ExtractPureOuterPredicatesFromSubtree(ch, outer_tables, extracted);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            if (join->join_type == JOIN_SINGLE) {
+                if (!join->children.empty()) {
+                    ExtractPureOuterPredicatesFromSubtree(join->children[0], outer_tables, extracted);
+                }
+                return;
+            }
+            partition_list(join->conditions);
+            for (auto& ch : join->children) {
+                ExtractPureOuterPredicatesFromSubtree(ch, outer_tables, extracted);
+            }
+            if (join->join_type == JOIN_INNER && join->conditions.empty() && join->children.size() == 2) {
+                auto cp = std::make_unique<LogicalCrossProduct>();
+                cp->estimated_cardinality = SaturatingCardinalityMul(
+                    std::max<size_t>(1, join->children[0]->estimated_cardinality),
+                    std::max<size_t>(1, join->children[1]->estimated_cardinality));
+                cp->children.push_back(std::move(join->children[0]));
+                cp->children.push_back(std::move(join->children[1]));
+                op = std::move(cp);
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+
+void CapUncorrelatedCrossArmsUnderLimit(std::unique_ptr<LogicalOperator>& op, int64_t limit_val) {
+    if (!op || limit_val <= 0) {
+        return;
+    }
+    LogicalOperator* cur = op.get();
+    std::unique_ptr<LogicalOperator>* slot = &op;
+    while (cur) {
+        if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION && cur->children.size() == 1) {
+            bool all_safe = true;
+            for (const auto& e : static_cast<LogicalProjection*>(cur)->expressions) {
+                if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if (!all_safe) {
+                return;
+            }
+            slot = &cur->children[0];
+            cur = slot->get();
+            continue;
+        }
+        if (cur->type == LogicalOperatorType::LOGICAL_FILTER && cur->children.size() == 1) {
+            bool all_true = true;
+            for (const auto& e : static_cast<LogicalFilter*>(cur)->expressions) {
+                if (!IsConstTrueFilterExpr(e.get())) {
+                    all_true = false;
+                    break;
+                }
+            }
+            if (!all_true) {
+                return;
+            }
+            slot = &cur->children[0];
+            cur = slot->get();
+            continue;
+        }
+        break;
+    }
+    if (!cur || cur->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+        cur->children.size() != 2 || !cur->children[0] || !cur->children[1]) {
+        return;
+    }
+    if (!IsSubplanGuaranteedNonThrowing(cur->children[0].get(), false, true) ||
+        !IsSubplanGuaranteedNonThrowing(cur->children[1].get(), false, true)) {
+        return;
+    }
+    const size_t cap = static_cast<size_t>(limit_val);
+    for (size_t s = 0; s < 2; ++s) {
+        auto& arm = cur->children[s];
+        if (arm->type == LogicalOperatorType::LOGICAL_LIMIT ||
+            arm->estimated_cardinality <= cap) {
+            continue;
+        }
+        auto arm_lim = std::make_unique<LogicalLimit>();
+        arm_lim->limit_count = std::make_unique<BoundConstantExpression>(core::Value::Bigint(limit_val));
+        arm_lim->estimated_cardinality = std::min(arm->estimated_cardinality, cap);
+        arm_lim->children.push_back(std::move(arm));
+        arm = std::move(arm_lim);
+    }
+    cur->estimated_cardinality = SaturatingCardinalityMul(
+        cur->children[0]->estimated_cardinality,
+        cur->children[1]->estimated_cardinality);
+    (void)slot;
+}
+
+
+bool HasNestedDependentJoinWithExternalCorrelation(const LogicalOperator* op,
+                                                  const std::set<size_t>& outer_tables) {
+    if (!op || outer_tables.empty()) {
+        return false;
+    }
+    if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+        static_cast<const LogicalComparisonJoin*>(op)->dependent) {
+        if (SubtreeReferencesAnyTable(op, outer_tables)) {
+            return true;
+        }
+    }
+    for (const auto& child : op->children) {
+        if (HasNestedDependentJoinWithExternalCorrelation(child.get(), outer_tables)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+void CollectOuterColumnDescriptors(const LogicalOperator* op,
+                                   const std::set<size_t>& outer_tables,
+                                   std::vector<LogicalOutputColumn>& out) {
+    std::map<std::pair<size_t, size_t>, size_t> index_by_key;
+    VisitSubtreeColumnRefsAndBindings(
+        const_cast<LogicalOperator*>(op),
+        [&](BoundColumnRefExpression* cr) {
+            if (outer_tables.count(cr->binding.table_index.index) == 0) {
+                return;
+            }
+            const std::pair<size_t, size_t> key{
+                cr->binding.table_index.index, cr->binding.column_index.index};
+            auto it = index_by_key.find(key);
+            if (it == index_by_key.end()) {
+                index_by_key.emplace(key, out.size());
+                LogicalOutputColumn desc;
+                desc.binding = cr->binding;
+                desc.name = cr->column_name.empty()
+                    ? ("outer" + std::to_string(out.size() + 1))
+                    : cr->column_name;
+                desc.type = cr->return_type;
+                out.push_back(std::move(desc));
+            } else if (!out[it->second].type.IsValid() && cr->return_type.IsValid()) {
+                out[it->second].type = cr->return_type;
+            }
+        },
+        nullptr);
+}
+
+void RewriteExprBindingsInPlace(Expression* expr,
+                                const std::map<std::pair<size_t, size_t>, ColumnBinding>& replacements) {
+    if (!expr || replacements.empty()) {
+        return;
+    }
+    VisitColumnRefsInExpression(expr, [&](BoundColumnRefExpression* cr) {
+        auto it = replacements.find({cr->binding.table_index.index, cr->binding.column_index.index});
+        if (it != replacements.end()) {
+            cr->binding = it->second;
+        }
+    });
+}
+
+void RewriteSubtreeBindingsInPlace(LogicalOperator* op,
+                                   const std::map<std::pair<size_t, size_t>, ColumnBinding>& replacements) {
+    if (!op || replacements.empty()) {
+        return;
+    }
+    VisitSubtreeColumnRefsAndBindings(
+        op,
+        [&](BoundColumnRefExpression* cr) {
+            auto it = replacements.find({cr->binding.table_index.index, cr->binding.column_index.index});
+            if (it != replacements.end()) {
+                cr->binding = it->second;
+            }
+        },
+        [&](ColumnBinding& b) {
+            auto it = replacements.find({b.table_index.index, b.column_index.index});
+            if (it != replacements.end()) {
+                b = it->second;
+            }
+        });
+}
+
+
+} // namespace decorrelate_detail
+} // namespace yaap

@@ -442,46 +442,22 @@ std::unique_ptr<BoundFunctionExpression> MakeBoundBinaryArith(const std::string 
 namespace core {
 
 /*
- * Canonical cast-classification and unwrapping helpers shared across core,
- * optimizer, translator, and PostgreSQL binding layers.
+ * Host-neutral cast-classification and unwrapping helpers based on typed
+ * BoundCastExpression nodes and NativeKernelId cast kernels.
  */
 inline bool
-IsNumericCoercionCastName(const std::string &function_name) noexcept
+IsBoundCastLikeFunction(const yaap::BoundFunctionExpression *func) noexcept
 {
-	return function_name == "int8" ||
-		   function_name == "int4" ||
-		   function_name == "int2" ||
-		   function_name == "numeric" ||
-		   function_name == "float8" ||
-		   function_name == "float4";
-}
-
-inline bool
-IsStringCastFunctionName(const std::string &function_name) noexcept
-{
-	return function_name == "text" ||
-		   function_name == "varchar" ||
-		   function_name == "bpchar";
-}
-
-inline bool
-IsTransparentCastFunctionName(const std::string &function_name) noexcept
-{
-	return IsStringCastFunctionName(function_name) ||
-		   function_name == "char" ||
-		   IsNumericCoercionCastName(function_name);
-}
-
-inline bool
-IsStatsCastFunctionName(const std::string &function_name) noexcept
-{
-	return function_name == "timestamp" ||
-		   function_name == "date" ||
-		   function_name == "numeric" ||
-		   function_name == "int8" ||
-		   function_name == "int4" ||
-		   function_name == "int2" ||
-		   IsStringCastFunctionName(function_name);
+	if (func == nullptr || func->winref != 0 || func->filter_expr != nullptr ||
+		func->children.size() != 1 || func->children[0] == nullptr)
+		return false;
+	if (func->bound_fn.IsValid())
+	{
+		return func->bound_fn.provider == FunctionProviderKind::NATIVE &&
+			   func->bound_fn.signature.arg_types.size() == 1 &&
+			   IsNativeCastKernel(func->bound_fn.native_kernel_id);
+	}
+	return func->function_name == "cast";
 }
 
 /* Determine whether casting `child_expr` to `expr->return_type` preserves value semantics transparently. */
@@ -497,9 +473,8 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 	const auto &dst = expr->return_type;
 	if (!src.IsValid() || !dst.IsValid())
 		return false;
-	/* Single-byte CHAR1 ("char") casts (i4tochar, chartoi4, text_char, char_text)
-	 * change signedness or octal-escape representation and are never transparent
-	 * across different LogicalTypeIds. */
+	/* Single-byte CHAR1 ("char") casts change signedness or octal-escape
+	 * representation and are never transparent across different LogicalTypeIds. */
 	if ((src.id == LogicalTypeId::CHAR1 ||
 		 dst.id == LogicalTypeId::CHAR1) &&
 		src.id != dst.id)
@@ -552,16 +527,10 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 inline bool
 IsTransparentCastExprNode(const yaap::BoundFunctionExpression *func) noexcept
 {
-	if (func == nullptr || func->winref != 0 || func->filter_expr != nullptr ||
-		func->children.size() != 1 || func->children[0] == nullptr)
-		return false;
-	const bool by_name = IsTransparentCastFunctionName(func->function_name);
-	if (!by_name && func->function_name != "cast")
+	if (!IsBoundCastLikeFunction(func))
 		return false;
 	if (func->bound_fn.IsValid())
 	{
-		if (func->bound_fn.provider != FunctionProviderKind::NATIVE)
-			return false;
 		return IsTransparentCastSpec(
 			func, func->children[0].get(), func->bound_fn.native_kernel_id, func->bound_fn.bind_data);
 	}
@@ -573,8 +542,7 @@ IsTransparentCastExprNode(const yaap::BoundFunctionExpression *func) noexcept
 		return false;
 	if (src.id == dst.id)
 		return dst.id != LogicalTypeId::BPCHAR || dst.fixed_byte_len == 0 || dst.fixed_byte_len >= src.fixed_byte_len;
-	if (IsStringCastFunctionName(func->function_name) &&
-		(src.id == LogicalTypeId::VARCHAR || src.id == LogicalTypeId::BPCHAR) &&
+	if ((src.id == LogicalTypeId::VARCHAR || src.id == LogicalTypeId::BPCHAR) &&
 		(dst.id == LogicalTypeId::VARCHAR || (dst.id == LogicalTypeId::BPCHAR && dst.fixed_byte_len == 0)))
 		return true;
 	if (src.IsSignedIntegral() && dst.IsSignedIntegral())
@@ -654,8 +622,7 @@ UnwrapStatsCastExpression(yaap::Expression *expr) noexcept
 		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
 		{
 			auto *func = static_cast<yaap::BoundFunctionExpression *>(expr);
-			if (func->children.size() == 1 && func->children[0] != nullptr &&
-				IsStatsCastFunctionName(func->function_name))
+			if (IsBoundCastLikeFunction(func))
 			{
 				expr = func->children[0].get();
 				continue;
@@ -686,10 +653,8 @@ UnwrapLimitCoercionExpr(const yaap::Expression *expr) noexcept
 		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
 		{
 			const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-			if (func.children.size() == 1 && func.children[0] != nullptr &&
-				(IsNumericCoercionCastName(func.function_name) ||
-				 (func.function_name == "cast" &&
-				  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			if (IsBoundCastLikeFunction(&func) &&
+				(func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))
 			{
 				expr = func.children[0].get();
 				continue;

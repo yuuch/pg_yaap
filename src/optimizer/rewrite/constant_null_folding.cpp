@@ -19,26 +19,6 @@ namespace yaap {
 namespace {
 
 bool
-EqualsIgnoreCaseAscii(std::string_view s, const char *lit) noexcept
-{
-	if (lit == nullptr)
-		return false;
-	size_t i = 0;
-	for (; i < s.size() && lit[i] != '\0'; ++i)
-	{
-		unsigned char c = static_cast<unsigned char>(s[i]);
-		if (c >= 'A' && c <= 'Z')
-			c = static_cast<unsigned char>(c + ('a' - 'A'));
-		unsigned char l = static_cast<unsigned char>(lit[i]);
-		if (l >= 'A' && l <= 'Z')
-			l = static_cast<unsigned char>(l + ('a' - 'A'));
-		if (c != l)
-			return false;
-	}
-	return i == s.size() && lit[i] == '\0';
-}
-
-bool
 IsNonVolatileFunction(const BoundFunctionExpression *fn)
 {
 	if (!fn || !fn->bound_fn.IsValid())
@@ -140,80 +120,6 @@ IsPureFoldableExpr(const Expression *expr)
 }
 
 bool
-IsBoolNotFunction(const BoundFunctionExpression *fn)
-{
-	if (!fn || fn->children.size() != 1 || fn->winref != 0 || fn->filter_expr != nullptr)
-		return false;
-	if (fn->bound_fn.IsValid() &&
-		fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
-		fn->bound_fn.native_kernel_id == core::NativeKernelId::kBoolNot)
-	{
-		return true;
-	}
-	return EqualsIgnoreCaseAscii(fn->function_name, "bool_not") ||
-		   EqualsIgnoreCaseAscii(fn->function_name, "not");
-}
-
-bool
-IsNonStrictFunction(const BoundFunctionExpression *fn) noexcept
-{
-	if (fn->bound_fn.IsValid())
-	{
-		if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE)
-		{
-			switch (fn->bound_fn.native_kernel_id)
-			{
-				case core::NativeKernelId::kIsNull:
-				case core::NativeKernelId::kIsNotNull:
-				case core::NativeKernelId::kIsFalse:
-				case core::NativeKernelId::kIsNotFalse:
-				case core::NativeKernelId::kNullIf:
-				case core::NativeKernelId::kCoalesce:
-				case core::NativeKernelId::kMinMax:
-				case core::NativeKernelId::kBoolAnd:
-				case core::NativeKernelId::kBoolOr:
-				case core::NativeKernelId::kInConstSet:
-					return true;
-				default:
-					break;
-			}
-			if (fn->bound_fn.bind_data.kind == core::BindDataKind::CMP &&
-				(fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_DISTINCT ||
-				 fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_NOT_DISTINCT))
-			{
-				return true;
-			}
-		}
-	}
-	const std::string_view name = fn->function_name;
-	return EqualsIgnoreCaseAscii(name, "is_null") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_null") ||
-		   EqualsIgnoreCaseAscii(name, "is_false") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_false") ||
-		   EqualsIgnoreCaseAscii(name, "is_true") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_true") ||
-		   EqualsIgnoreCaseAscii(name, "is_unknown") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_unknown") ||
-		   EqualsIgnoreCaseAscii(name, "is_distinct") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_distinct") ||
-		   EqualsIgnoreCaseAscii(name, "is_distinct_from") ||
-		   EqualsIgnoreCaseAscii(name, "is_not_distinct_from") ||
-		   EqualsIgnoreCaseAscii(name, "coalesce") ||
-		   EqualsIgnoreCaseAscii(name, "nullif") ||
-		   EqualsIgnoreCaseAscii(name, "greatest") ||
-		   EqualsIgnoreCaseAscii(name, "least") ||
-		   EqualsIgnoreCaseAscii(name, "concat") ||
-		   EqualsIgnoreCaseAscii(name, "concat_ws") ||
-		   EqualsIgnoreCaseAscii(name, "and") ||
-		   EqualsIgnoreCaseAscii(name, "or") ||
-		   EqualsIgnoreCaseAscii(name, "in") ||
-		   EqualsIgnoreCaseAscii(name, "not_in") ||
-		   EqualsIgnoreCaseAscii(name, "in_const_set") ||
-		   EqualsIgnoreCaseAscii(name, "array_agg") ||
-		   EqualsIgnoreCaseAscii(name, "string_agg");
-}
-
-bool
 IsStrictComparisonName(const std::string &n)
 {
 	return n == "=" || n == "<>" || n == "!=" ||
@@ -225,7 +131,7 @@ IsStrictFoldableFunction(const BoundFunctionExpression *fn)
 {
 	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr)
 		return false;
-	if (IsNonStrictFunction(fn))
+	if (IsFunctionNonStrict(fn))
 		return false;
 	if (IsStrictComparisonName(fn->function_name))
 		return IsNonVolatileFunction(fn) && !MayValidateConstArgOnNull(fn);
@@ -233,13 +139,7 @@ IsStrictFoldableFunction(const BoundFunctionExpression *fn)
 		return false;
 	if (fn->bound_fn.IsValid())
 	{
-		if (!IsNonVolatileFunction(fn) ||
-			!fn->bound_fn.properties.default_null_behavior ||
-			MayValidateConstArgOnNull(fn))
-		{
-			return false;
-		}
-		return true;
+		return IsNonVolatileFunction(fn) && !MayValidateConstArgOnNull(fn);
 	}
 	const std::string &n = fn->function_name;
 	return n == "+" || n == "-" || n == "*" || n == "/" || n == "%" ||
@@ -382,7 +282,7 @@ FoldNotIntoExpr(std::unique_ptr<Expression> &out_expr,
 	else if (child->type == ExpressionType::BOUND_FUNCTION)
 	{
 		auto *inner_fn = static_cast<BoundFunctionExpression *>(child.get());
-		if (IsBoolNotFunction(inner_fn))
+		if (IsBoolNotFunctionExpr(inner_fn))
 		{
 			out_expr = std::move(inner_fn->children[0]);
 			return;
@@ -568,12 +468,22 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			}
 			if (fn->children.size() == 1 && fn->children[0])
 			{
-				if (IsBoolNotFunction(fn))
+				if (IsBoolNotFunctionExpr(fn))
 				{
 					auto child = std::move(fn->children[0]);
 					FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, unsafe_single_tables);
 					return;
 				}
+				const bool is_bound = fn->bound_fn.IsValid();
+				const core::NativeKernelId kid = fn->bound_fn.IsNative()
+					? fn->bound_fn.native_kernel_id
+					: core::NativeKernelId::kNone;
+				const bool is_null_fn =
+					kid == core::NativeKernelId::kIsNull ||
+					(!is_bound && fn->function_name == "is_null");
+				const bool is_not_null_fn =
+					kid == core::NativeKernelId::kIsNotNull ||
+					(!is_bound && fn->function_name == "is_not_null");
 				if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF)
 				{
 					const auto *col =
@@ -581,13 +491,12 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					if (col->not_null &&
 						unsafe_single_tables.count(col->binding.table_index.index) == 0)
 					{
-						if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
+						if (is_null_fn)
 						{
 							expr = MakeFoldedConst(core::Value::Boolean(false));
 							return;
 						}
-						if (fn->function_name == "is_not_null" ||
-							fn->function_name == "is_not_unknown")
+						if (is_not_null_fn)
 						{
 							expr = MakeFoldedConst(core::Value::Boolean(true));
 							return;
@@ -598,20 +507,25 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				{
 					const auto *c =
 						static_cast<const BoundConstantExpression *>(fn->children[0].get());
-					if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
+					if (is_null_fn)
 					{
 						expr = MakeFoldedConst(core::Value::Boolean(c->IsNull()));
 						return;
 					}
-					if (fn->function_name == "is_not_null" ||
-						fn->function_name == "is_not_unknown")
+					if (is_not_null_fn)
 					{
 						expr = MakeFoldedConst(core::Value::Boolean(!c->IsNull()));
 						return;
 					}
-					if (fn->function_name == "is_false" || fn->function_name == "is_not_false")
+					const bool is_false_fn =
+						kid == core::NativeKernelId::kIsFalse ||
+						(!is_bound && fn->function_name == "is_false");
+					const bool is_not_false_fn =
+						kid == core::NativeKernelId::kIsNotFalse ||
+						(!is_bound && fn->function_name == "is_not_false");
+					if (is_false_fn || is_not_false_fn)
 					{
-						const bool invert = (fn->function_name == "is_not_false");
+						const bool invert = is_not_false_fn;
 						if (c->IsNull())
 						{
 							expr = MakeFoldedConst(core::Value::Boolean(invert));
@@ -622,22 +536,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 						{
 							expr = MakeFoldedConst(
 								core::Value::Boolean(invert ? bval : !bval));
-							return;
-						}
-					}
-					if (fn->function_name == "is_true" || fn->function_name == "is_not_true")
-					{
-						const bool invert = (fn->function_name == "is_not_true");
-						if (c->IsNull())
-						{
-							expr = MakeFoldedConst(core::Value::Boolean(invert));
-							return;
-						}
-						bool bval = false;
-						if (TryGetBoolConstantValue(c, bval))
-						{
-							expr = MakeFoldedConst(
-								core::Value::Boolean(invert ? !bval : bval));
 							return;
 						}
 					}

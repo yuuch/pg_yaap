@@ -104,11 +104,13 @@ TryExtractConstFloat64(const Expression *e,
 	if (e->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *fn = static_cast<const BoundFunctionExpression *>(e);
-		if (fn->children.size() == 1 &&
-			(fn->function_name == "-" ||
-			 fn->function_name == "uminus" ||
-			 fn->function_name == "float8um" ||
-			 fn->function_name == "numeric_uminus"))
+		const bool is_unary_minus =
+			fn->children.size() == 1 &&
+			((fn->bound_fn.IsNative() &&
+			  yaap::core::IsNativeUnaryMinusKernel(fn->bound_fn.native_kernel_id)) ||
+			 (!fn->bound_fn.IsValid() &&
+			  (fn->function_name == "-" || fn->function_name == "unary_minus")));
+		if (is_unary_minus)
 		{
 			if (!TryExtractConstFloat64(fn->children[0].get(), runtime_resolver, out_is_null, out_val))
 				return false;

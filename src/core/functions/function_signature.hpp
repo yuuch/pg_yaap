@@ -355,4 +355,140 @@ struct FunctionProperties {
 static_assert(std::is_trivially_copyable_v<FunctionProperties>,
 			  "FunctionProperties must remain trivially copyable");
 
+inline constexpr bool
+IsNativeCastKernel(NativeKernelId kid) noexcept
+{
+	switch (kid)
+	{
+		case NativeKernelId::kCastIntToInt:
+		case NativeKernelId::kCastIntToDec:
+		case NativeKernelId::kCastDecToInt:
+		case NativeKernelId::kCastDecToDec:
+		case NativeKernelId::kCastIntToFloat:
+		case NativeKernelId::kCastFloatToInt:
+		case NativeKernelId::kCastFloatToFloat:
+		case NativeKernelId::kCastDecToFloat:
+		case NativeKernelId::kCastFloatToDec:
+		case NativeKernelId::kCastIntToStr:
+		case NativeKernelId::kCastDecToStr:
+		case NativeKernelId::kCastFloatToStr:
+		case NativeKernelId::kCastBoolToStr:
+		case NativeKernelId::kCastDateToTimestamp:
+		case NativeKernelId::kCastTimestampToDate:
+		case NativeKernelId::kCastStrToInt:
+		case NativeKernelId::kCastStrToDec:
+		case NativeKernelId::kCastStrToFloat:
+		case NativeKernelId::kCastBpcharTrim:
+		case NativeKernelId::kCastReinterpret:
+		case NativeKernelId::kChar1ByteToStr:
+		case NativeKernelId::kCopySlot:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline constexpr bool
+IsNativeUnaryMinusKernel(NativeKernelId kid) noexcept
+{
+	switch (kid)
+	{
+		case NativeKernelId::kNegI16Checked:
+		case NativeKernelId::kNegI32Checked:
+		case NativeKernelId::kNegI64Checked:
+		case NativeKernelId::kNegDec:
+		case NativeKernelId::kNegF32:
+		case NativeKernelId::kNegF64:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline constexpr bool
+IsNativeComparisonKernel(NativeKernelId kid) noexcept
+{
+	switch (kid)
+	{
+		case NativeKernelId::kCmpU8:
+		case NativeKernelId::kCmpI16:
+		case NativeKernelId::kCmpI32:
+		case NativeKernelId::kCmpI64:
+		case NativeKernelId::kCmpU32:
+		case NativeKernelId::kCmpDec:
+		case NativeKernelId::kCmpF32:
+		case NativeKernelId::kCmpF64:
+		case NativeKernelId::kCmpStrEqNe:
+		case NativeKernelId::kCmpStrOrder:
+		case NativeKernelId::kCmpBytesEqNe:
+		case NativeKernelId::kCmpBytesOrder:
+		case NativeKernelId::kCmpInterval:
+		case NativeKernelId::kCmpTimetz:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline constexpr bool
+IsNativeLikeKernel(NativeKernelId kid) noexcept
+{
+	switch (kid)
+	{
+		case NativeKernelId::kStrLike:
+		case NativeKernelId::kStrILike:
+		case NativeKernelId::kStrNotLike:
+		case NativeKernelId::kStrNotILike:
+		case NativeKernelId::kStrPrefixLike:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline constexpr bool
+IsNativeHeavyStringKernel(NativeKernelId kid) noexcept
+{
+	if (IsNativeLikeKernel(kid))
+		return true;
+	switch (kid)
+	{
+		case NativeKernelId::kStrSubstring:
+		case NativeKernelId::kStrBtrim:
+		case NativeKernelId::kStrLtrim:
+		case NativeKernelId::kStrRtrim:
+		case NativeKernelId::kStrReplace:
+		case NativeKernelId::kStrLower:
+		case NativeKernelId::kStrUpper:
+		case NativeKernelId::kStrConcat:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline constexpr bool
+IsNativeNonStrictKernel(NativeKernelId kid, const KernelBindData &bd) noexcept
+{
+	switch (kid)
+	{
+		case NativeKernelId::kIsNull:
+		case NativeKernelId::kIsNotNull:
+		case NativeKernelId::kIsFalse:
+		case NativeKernelId::kIsNotFalse:
+		case NativeKernelId::kNullIf:
+		case NativeKernelId::kCoalesce:
+		case NativeKernelId::kMinMax:
+		case NativeKernelId::kBoolAnd:
+		case NativeKernelId::kBoolOr:
+		case NativeKernelId::kInConstSet:
+			return true;
+		default:
+			break;
+	}
+	return bd.kind == BindDataKind::CMP &&
+		   (bd.AsCmpKind() == CmpKind::IS_DISTINCT ||
+			bd.AsCmpKind() == CmpKind::IS_NOT_DISTINCT);
+}
+
 }  // namespace yaap::core

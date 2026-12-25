@@ -60,8 +60,8 @@ UnwrapNumericRankCast(const Expression *e) noexcept
 		if (e->type == ExpressionType::BOUND_FUNCTION)
 		{
 			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
-			if (fn->children.size() == 1 &&
-				core::IsNumericCoercionCastName(fn->function_name))
+			if (core::IsBoundCastLikeFunction(fn) &&
+				(fn->return_type.IsNumericOrInt() || fn->return_type.IsFloatingPoint()))
 			{
 				e = fn->children[0].get();
 				continue;

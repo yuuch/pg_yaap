@@ -7,6 +7,7 @@
 #include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
+#include "access/transam.h"
 #include "utils/fmgroids.h"
 }
 
@@ -1105,7 +1106,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	{
 		WindowFunc *window = reinterpret_cast<WindowFunc *>(pg_expr);
 		const std::string fname = LookupProcNameStr(window->winfnoid);
-		const yaap::WindowFunctionKind kind = FunctionBinder::ClassifyWindow(fname);
+		const yaap::WindowFunctionKind kind =
+			(window->winfnoid < static_cast<Oid>(FirstNormalObjectId))
+				? FunctionBinder::ClassifyWindow(fname)
+				: yaap::WindowFunctionKind::UNKNOWN;
 		if (!IsExecutorSupportedWindowKind(kind))
 			throw yaap::UnsupportedQueryException("Unsupported window function: " + fname);
 		if (window->aggfilter != nullptr &&

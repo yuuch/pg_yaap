@@ -31,13 +31,14 @@ EstimateTypeDeformAndEvalPenalty(const core::LogicalType &t)
 }
 
 bool
-IsHeavyPatternOrStringFunction(const std::string &raw_name)
+IsHeavyPatternOrStringFunction(const BoundFunctionExpression &fn)
 {
-	std::string n = raw_name;
+	if (fn.bound_fn.IsNative() && core::IsNativeHeavyStringKernel(fn.bound_fn.native_kernel_id))
+		return true;
+	std::string n = fn.function_name;
 	std::transform(n.begin(), n.end(), n.begin(),
 				   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	return n == "~~" || n == "~~*" || n == "!~~" || n == "!~~*" ||
-		   n == "like" || n == "ilike" || n == "not_like" || n == "not_ilike" ||
+	return n == "like" || n == "ilike" || n == "not_like" || n == "not_ilike" ||
 		   n == "like_escape" || n == "ilike_escape" ||
 		   n == "not_like_escape" || n == "not_ilike_escape" ||
 		   n == "substring" || n == "substr" ||
@@ -103,19 +104,19 @@ EstimateConjunctEvalCost(const Expression *expr)
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			const std::string &n = fn->function_name;
 			uint32_t cost = 2;
 			if (fn->bound_fn.IsValid() &&
 				fn->bound_fn.provider != core::FunctionProviderKind::NATIVE)
 			{
 				cost += 48;
 			}
-			else if (IsHeavyPatternOrStringFunction(n))
+			else if (IsHeavyPatternOrStringFunction(*fn))
 			{
 				cost += 20;
 			}
 			else
 			{
+				const std::string &n = fn->function_name;
 				bool any_string_arg = false;
 				bool any_decimal_arg = false;
 				for (const auto &ch : fn->children)

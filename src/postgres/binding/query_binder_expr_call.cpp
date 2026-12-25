@@ -94,10 +94,10 @@ BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 						 const std::string &prefix)
 {
 	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		NativeKernelId::kStrLike, "~~",
+		NativeKernelId::kStrLike, "like",
 		{column.return_type, LogicalType::Varchar(0, LogicalType::kFullCaps)},
 		LogicalType::Boolean());
-	auto like = std::make_unique<yaap::BoundFunctionExpression>("~~", std::move(bf), LogicalType::Boolean());
+	auto like = std::make_unique<yaap::BoundFunctionExpression>("like", std::move(bf), LogicalType::Boolean());
 	like->children.push_back(column.Clone());
 	std::string pat;
 	pat.reserve(prefix.size() + 1);

@@ -1,7 +1,11 @@
 #include "types/value.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace yaap::core {
@@ -287,6 +291,132 @@ Value::FromText(LogicalType type, std::string text, bool is_null)
 	v.type_ = type;
 	v.is_null_ = is_null;
 	v.text_ = std::move(text);
+	if (is_null || !type.IsValid())
+		return v;
+
+	auto trim_bounds = [](const std::string &s, size_t &b, size_t &e) noexcept {
+		b = 0;
+		e = s.size();
+		while (b < e && std::isspace(static_cast<unsigned char>(s[b])))
+			++b;
+		while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
+			--e;
+	};
+	auto eq_icase = [](const char *p, size_t n, const char *lit) noexcept {
+		size_t i = 0;
+		for (; i < n && lit[i] != '\0'; ++i)
+		{
+			if (std::tolower(static_cast<unsigned char>(p[i])) !=
+				std::tolower(static_cast<unsigned char>(lit[i])))
+				return false;
+		}
+		return i == n && lit[i] == '\0';
+	};
+
+	size_t b = 0;
+	size_t e = 0;
+	trim_bounds(v.text_, b, e);
+	if (b == e)
+		return v;
+	const char *p = v.text_.data() + b;
+	const size_t n = e - b;
+
+	switch (type.id)
+	{
+		case LogicalTypeId::BOOLEAN:
+		{
+			if (eq_icase(p, n, "true") || eq_icase(p, n, "t") || (n == 1 && p[0] == '1'))
+				v.SetInt64(1);
+			else if (eq_icase(p, n, "false") || eq_icase(p, n, "f") || (n == 1 && p[0] == '0'))
+				v.SetInt64(0);
+			break;
+		}
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		{
+			const std::string sub(p, n);
+			char *end = nullptr;
+			errno = 0;
+			const long long parsed = std::strtoll(sub.c_str(), &end, 10);
+			if (errno == 0 && end != sub.c_str() && end != nullptr && *end == '\0')
+			{
+				bool in_range = true;
+				if (type.id == LogicalTypeId::TINYINT)
+					in_range = (parsed >= std::numeric_limits<int8_t>::min() &&
+								parsed <= std::numeric_limits<int8_t>::max());
+				else if (type.id == LogicalTypeId::SMALLINT)
+					in_range = (parsed >= std::numeric_limits<int16_t>::min() &&
+								parsed <= std::numeric_limits<int16_t>::max());
+				else if (type.id == LogicalTypeId::INTEGER)
+					in_range = (parsed >= std::numeric_limits<int32_t>::min() &&
+								parsed <= std::numeric_limits<int32_t>::max());
+				if (in_range)
+					v.SetInt64(static_cast<int64_t>(parsed));
+			}
+			break;
+		}
+		case LogicalTypeId::UINTEGER:
+		{
+			if (p[0] != '-')
+			{
+				const std::string sub(p, n);
+				char *end = nullptr;
+				errno = 0;
+				const unsigned long parsed = std::strtoul(sub.c_str(), &end, 10);
+				if (errno == 0 && end != sub.c_str() && end != nullptr && *end == '\0' &&
+					parsed <= std::numeric_limits<uint32_t>::max())
+				{
+					v.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(parsed)));
+				}
+			}
+			break;
+		}
+		case LogicalTypeId::REAL:
+		case LogicalTypeId::DOUBLE:
+		{
+			double d = 0.0;
+			bool ok = false;
+			if (eq_icase(p, n, "nan") || eq_icase(p, n, "+nan") || eq_icase(p, n, "-nan"))
+			{
+				d = std::numeric_limits<double>::quiet_NaN();
+				ok = true;
+			}
+			else if (eq_icase(p, n, "inf") || eq_icase(p, n, "+inf") ||
+					 eq_icase(p, n, "infinity") || eq_icase(p, n, "+infinity"))
+			{
+				d = std::numeric_limits<double>::infinity();
+				ok = true;
+			}
+			else if (eq_icase(p, n, "-inf") || eq_icase(p, n, "-infinity"))
+			{
+				d = -std::numeric_limits<double>::infinity();
+				ok = true;
+			}
+			else
+			{
+				const std::string sub(p, n);
+				char *end = nullptr;
+				errno = 0;
+				const double parsed = std::strtod(sub.c_str(), &end);
+				if (errno == 0 && end != sub.c_str() && end != nullptr && *end == '\0')
+				{
+					d = parsed;
+					ok = true;
+				}
+			}
+			if (ok)
+			{
+				v.SetFloat64(type.id == LogicalTypeId::REAL
+								 ? static_cast<double>(static_cast<float>(d))
+								 : d);
+			}
+			break;
+		}
+		default:
+			break;
+	}
 	return v;
 }
 

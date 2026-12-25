@@ -1784,7 +1784,20 @@ FunctionBinder::BindOpExpr(const char *op_name_fallback,
 		if (auto *fn = dynamic_cast<yaap::BoundFunctionExpression *>(bound.get()))
 		{
 			if (fn->bound_fn.IsHost())
-				fn->function_name = op_name_fallback;
+			{
+				/* Normalize PostgreSQL catalog LIKE/ILIKE operator tokens at the
+				 * postgres boundary so downstream layers remain PG-token-free. */
+				if (std::strcmp(op_name_fallback, "~~") == 0)
+					fn->function_name = "like";
+				else if (std::strcmp(op_name_fallback, "!~~") == 0)
+					fn->function_name = "not_like";
+				else if (std::strcmp(op_name_fallback, "~~*") == 0)
+					fn->function_name = "ilike";
+				else if (std::strcmp(op_name_fallback, "!~~*") == 0)
+					fn->function_name = "not_ilike";
+				else
+					fn->function_name = op_name_fallback;
+			}
 		}
 	}
 	return bound;

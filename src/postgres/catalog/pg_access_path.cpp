@@ -349,8 +349,7 @@ ExtractIndexableColumnRef(const yaap::Expression *expr, yaap::TableIndex table_i
 		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
-			if (fn->children.size() == 1 && fn->children[0] != nullptr &&
-				(fn->function_name == "int4" || fn->function_name == "int8"))
+			if (yaap::core::IsBoundCastLikeFunction(fn))
 			{
 				const auto &src = fn->children[0]->return_type;
 				const auto &dst = fn->return_type;

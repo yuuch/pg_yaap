@@ -245,27 +245,13 @@ IsStandardComparisonOpName(const std::string &name)
 bool
 IsLikeFamilyFunction(const BoundFunctionExpression &fn)
 {
-	if (fn.function_name == "~~" || fn.function_name == "!~~" ||
-		fn.function_name == "~~*" || fn.function_name == "!~~*" ||
-		fn.function_name == "like" || fn.function_name == "not_like" ||
-		fn.function_name == "ilike" || fn.function_name == "not_ilike")
+	if (fn.bound_fn.IsValid() && fn.bound_fn.IsNative() &&
+		core::IsNativeLikeKernel(fn.bound_fn.native_kernel_id))
 	{
 		return true;
 	}
-	if (fn.bound_fn.IsValid() && fn.bound_fn.IsNative())
-	{
-		switch (fn.bound_fn.native_kernel_id)
-		{
-			case core::NativeKernelId::kStrLike:
-			case core::NativeKernelId::kStrILike:
-			case core::NativeKernelId::kStrNotLike:
-			case core::NativeKernelId::kStrNotILike:
-				return true;
-			default:
-				break;
-		}
-	}
-	return false;
+	return fn.function_name == "like" || fn.function_name == "not_like" ||
+		   fn.function_name == "ilike" || fn.function_name == "not_ilike";
 }
 
 bool

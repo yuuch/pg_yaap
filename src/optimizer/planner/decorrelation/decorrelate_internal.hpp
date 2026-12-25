@@ -1,15 +1,27 @@
 #pragma once
 
+#include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace yaap {
 namespace decorrelate_detail {
+
+using OuterColDesc = LogicalOutputColumn;
+
+void VisitColumnRefsInExpression(Expression *expr,
+								 const std::function<void(BoundColumnRefExpression *)> &fn);
+
+bool IsPureOuterOnlyExpr(const Expression *expr, const std::set<size_t> &outer_tables);
 
 bool IsCountAggregateExpr(const BoundAggregateExpression *agg_expr);
 
@@ -30,8 +42,30 @@ bool ValidateDecorrelatedLimitSpecs(const LogicalLimit *limit,
 bool HasNestedDependentJoinWithExternalCorrelation(const LogicalOperator *op,
 												   const std::set<size_t> &outer_tables);
 
-LogicalAggregate * FindTopUngroupedAggregate(LogicalOperator *op,
-											 std::vector<LogicalProjection *> *proj_chain);
+LogicalAggregate *FindTopUngroupedAggregate(LogicalOperator *op,
+											std::vector<LogicalProjection *> *proj_chain);
+
+bool CanExtractPureOuterPredicatesFromSubtree(const LogicalOperator *op,
+											  const std::set<size_t> &outer_tables,
+											  bool ancestor_has_throwing_inner = false);
+
+void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator> &op,
+										   const std::set<size_t> &outer_tables,
+										   std::vector<std::unique_ptr<Expression>> &extracted);
+
+void CapUncorrelatedCrossArmsUnderLimit(std::unique_ptr<LogicalOperator> &op, int64_t limit_val);
+
+void CollectOuterColumnDescriptors(const LogicalOperator *op,
+								   const std::set<size_t> &outer_tables,
+								   std::vector<LogicalOutputColumn> &out);
+
+void RewriteExprBindingsInPlace(
+	Expression *expr,
+	const std::map<std::pair<size_t, size_t>, ColumnBinding> &replacements);
+
+void RewriteSubtreeBindingsInPlace(
+	LogicalOperator *op,
+	const std::map<std::pair<size_t, size_t>, ColumnBinding> &replacements);
 
 }  // namespace decorrelate_detail
 }  // namespace yaap

@@ -6,7 +6,34 @@
 namespace pg_yaap::compiler_detail {
 
 static bool
-MapWindowFuncKind(const std::string &name, pg_yaap::pipeline::WindowFuncKind &out_kind)
+MapWindowFuncKind(yaap::WindowFunctionKind kind, pg_yaap::pipeline::WindowFuncKind &out_kind) noexcept
+{
+	switch (kind)
+	{
+		case yaap::WindowFunctionKind::ROW_NUMBER:   out_kind = pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER; return true;
+		case yaap::WindowFunctionKind::RANK:         out_kind = pg_yaap::pipeline::WindowFuncKind::RANK; return true;
+		case yaap::WindowFunctionKind::DENSE_RANK:   out_kind = pg_yaap::pipeline::WindowFuncKind::DENSE_RANK; return true;
+		case yaap::WindowFunctionKind::LAG:          out_kind = pg_yaap::pipeline::WindowFuncKind::LAG; return true;
+		case yaap::WindowFunctionKind::LEAD:         out_kind = pg_yaap::pipeline::WindowFuncKind::LEAD; return true;
+		case yaap::WindowFunctionKind::SUM:          out_kind = pg_yaap::pipeline::WindowFuncKind::SUM; return true;
+		case yaap::WindowFunctionKind::COUNT:
+		case yaap::WindowFunctionKind::COUNT_STAR:   out_kind = pg_yaap::pipeline::WindowFuncKind::COUNT; return true;
+		case yaap::WindowFunctionKind::AVG:          out_kind = pg_yaap::pipeline::WindowFuncKind::AVG; return true;
+		case yaap::WindowFunctionKind::MIN:          out_kind = pg_yaap::pipeline::WindowFuncKind::MIN; return true;
+		case yaap::WindowFunctionKind::MAX:          out_kind = pg_yaap::pipeline::WindowFuncKind::MAX; return true;
+		case yaap::WindowFunctionKind::FIRST_VALUE:  out_kind = pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE; return true;
+		case yaap::WindowFunctionKind::LAST_VALUE:   out_kind = pg_yaap::pipeline::WindowFuncKind::LAST_VALUE; return true;
+		case yaap::WindowFunctionKind::NTH_VALUE:    out_kind = pg_yaap::pipeline::WindowFuncKind::NTH_VALUE; return true;
+		case yaap::WindowFunctionKind::NTILE:        out_kind = pg_yaap::pipeline::WindowFuncKind::NTILE; return true;
+		case yaap::WindowFunctionKind::PERCENT_RANK: out_kind = pg_yaap::pipeline::WindowFuncKind::PERCENT_RANK; return true;
+		case yaap::WindowFunctionKind::CUME_DIST:    out_kind = pg_yaap::pipeline::WindowFuncKind::CUME_DIST; return true;
+		case yaap::WindowFunctionKind::UNKNOWN:      break;
+	}
+	return false;
+}
+
+static bool
+MapCanonicalWindowFuncName(const std::string &name, pg_yaap::pipeline::WindowFuncKind &out_kind) noexcept
 {
 	if (name == "row_number") { out_kind = pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER; return true; }
 	if (name == "rank") { out_kind = pg_yaap::pipeline::WindowFuncKind::RANK; return true; }
@@ -58,9 +85,7 @@ ExtractWindowIntConstant(const Expression *expr, int64_t &out_val)
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-		if (fn->children.size() == 1 &&
-			(fn->function_name == "int4" || fn->function_name == "int8" || fn->function_name == "int2" ||
-			 (fn->function_name == "cast" && fn->return_type.IsIntegral())))
+		if (yaap::core::IsBoundCastLikeFunction(fn) && fn->return_type.IsIntegral())
 			return ExtractWindowIntConstant(fn->children[0].get(), out_val);
 	}
 	return false;
@@ -311,7 +336,11 @@ CompileWindowNode(const PhysicalWindow &window,
 			? window.window_exprs[w].function_name
 			: window.function_names[w];
 		pg_yaap::pipeline::WindowFuncKind kind{};
-		if (!MapWindowFuncKind(fname, kind))
+		const bool mapped = (w < window.window_exprs.size() &&
+							 window.window_exprs[w].kind != yaap::WindowFunctionKind::UNKNOWN)
+			? MapWindowFuncKind(window.window_exprs[w].kind, kind)
+			: MapCanonicalWindowFuncName(fname, kind);
+		if (!mapped)
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer window rejected: unsupported function %s", fname.c_str());
@@ -339,6 +368,73 @@ CompileWindowNode(const PhysicalWindow &window,
 		if (w < window.window_exprs.size())
 		{
 			const auto &we = window.window_exprs[w];
+			if (!we.return_type.IsValid())
+				return false;
+			if (we.frame_mode == yaap::WindowFrameMode::GROUPS && window.orders.empty())
+				return false;
+			if (we.frame_mode == yaap::WindowFrameMode::GROUPS ||
+				we.frame_mode == yaap::WindowFrameMode::ROWS)
+			{
+				if ((we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+					 we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+					we.start_offset < 0)
+					return false;
+				if ((we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+					 we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+					we.end_offset < 0)
+					return false;
+			}
+			if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
+				(kind == pg_yaap::pipeline::WindowFuncKind::SUM ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::COUNT ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::AVG ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::MIN ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::MAX ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::LAST_VALUE ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::NTH_VALUE))
+			{
+				const bool has_start_off =
+					we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+					we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+				const bool has_end_off =
+					we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+					we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+				if (has_start_off || has_end_off)
+				{
+					if (window.orders.size() != 1 || window.orders[0] == nullptr)
+						return false;
+					const yaap::core::LogicalTypeId kid = window.orders[0]->return_type.id;
+					auto valid_range_offset = [&](const yaap::WindowRangeOffset &off) noexcept -> bool {
+						if (off.is_null || off.is_negative || off.is_nan)
+							return false;
+						switch (kid)
+						{
+							case yaap::core::LogicalTypeId::SMALLINT:
+							case yaap::core::LogicalTypeId::INTEGER:
+							case yaap::core::LogicalTypeId::BIGINT:
+								return off.kind == yaap::WindowRangeOffsetKind::INT64;
+							case yaap::core::LogicalTypeId::DECIMAL:
+								return off.kind == yaap::WindowRangeOffsetKind::DECIMAL_WIDE ||
+									   off.kind == yaap::WindowRangeOffsetKind::INT64;
+							case yaap::core::LogicalTypeId::REAL:
+							case yaap::core::LogicalTypeId::DOUBLE:
+								return off.kind == yaap::WindowRangeOffsetKind::FLOAT64;
+							case yaap::core::LogicalTypeId::DATE:
+							case yaap::core::LogicalTypeId::TIMESTAMP:
+							case yaap::core::LogicalTypeId::TIMESTAMPTZ:
+							case yaap::core::LogicalTypeId::TIME:
+								return off.kind == yaap::WindowRangeOffsetKind::INTERVAL;
+							default:
+								return false;
+						}
+					};
+					if ((has_start_off && !valid_range_offset(we.start_range_offset)) ||
+						(has_end_off && !valid_range_offset(we.end_range_offset)))
+						return false;
+				}
+			}
+
 			desc.frame_mode = static_cast<pg_yaap::pipeline::WindowFrameModeDesc>(we.frame_mode);
 			desc.frame_start = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_start);
 			desc.frame_end = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_end);
@@ -351,7 +447,8 @@ CompileWindowNode(const PhysicalWindow &window,
 			if (kind == pg_yaap::pipeline::WindowFuncKind::LAG ||
 				kind == pg_yaap::pipeline::WindowFuncKind::LEAD)
 			{
-				if (we.args.empty() || !ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+				if (we.args.empty() || we.args[0] == nullptr ||
+					!ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
 					return false;
 				if (we.args.size() >= 2)
 				{
@@ -362,22 +459,44 @@ CompileWindowNode(const PhysicalWindow &window,
 				}
 				if (we.args.size() >= 3)
 				{
+					if (we.args[2] == nullptr)
+						return false;
+					const auto &a0 = we.args[0]->return_type;
+					const auto &a2 = we.args[2]->return_type;
+					if (a0.id != a2.id ||
+						a0.StoragePhysicalType() != a2.StoragePhysicalType() ||
+						(a0.id == yaap::core::LogicalTypeId::DECIMAL && a0.scale != a2.scale))
+						return false;
 					if (!ensure_expr_in_layout(we.args[2], desc.default_col_idx))
 						return false;
 				}
 			}
 			else if (kind == pg_yaap::pipeline::WindowFuncKind::NTH_VALUE)
 			{
-				if (we.args.size() < 2 ||
+				if (we.args.size() != 2 || we.args[0] == nullptr || we.args[1] == nullptr ||
+					!we.args[1]->return_type.IsIntegral() ||
 					!ensure_expr_in_layout(we.args[0], desc.arg_col_idx) ||
 					!ensure_expr_in_layout(we.args[1], desc.arg2_col_idx))
 					return false;
 			}
 			else if (kind == pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE ||
-					 kind == pg_yaap::pipeline::WindowFuncKind::LAST_VALUE ||
-					 kind == pg_yaap::pipeline::WindowFuncKind::NTILE)
+					 kind == pg_yaap::pipeline::WindowFuncKind::LAST_VALUE)
 			{
-				if (we.args.empty() || !ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+				if (we.args.size() != 1 || we.args[0] == nullptr ||
+					!ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+					return false;
+			}
+			else if (kind == pg_yaap::pipeline::WindowFuncKind::NTILE)
+			{
+				if (we.args.size() != 1 || we.args[0] == nullptr ||
+					!we.args[0]->return_type.IsIntegral() ||
+					!ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+					return false;
+			}
+			else if (kind == pg_yaap::pipeline::WindowFuncKind::PERCENT_RANK ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::CUME_DIST)
+			{
+				if (!we.args.empty())
 					return false;
 			}
 			else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM ||
@@ -386,6 +505,18 @@ CompileWindowNode(const PhysicalWindow &window,
 					 kind == pg_yaap::pipeline::WindowFuncKind::MIN ||
 					 kind == pg_yaap::pipeline::WindowFuncKind::MAX)
 			{
+				if (kind == pg_yaap::pipeline::WindowFuncKind::SUM ||
+					kind == pg_yaap::pipeline::WindowFuncKind::AVG)
+				{
+					if (we.args.size() != 1 || we.args[0] == nullptr ||
+						((!we.args[0]->return_type.IsIntegral() ||
+						  we.args[0]->return_type.id == yaap::core::LogicalTypeId::BOOLEAN ||
+						  we.args[0]->return_type.id == yaap::core::LogicalTypeId::TINYINT) &&
+						 we.args[0]->return_type.id != yaap::core::LogicalTypeId::UINTEGER &&
+						 we.args[0]->return_type.id != yaap::core::LogicalTypeId::DECIMAL &&
+						 !we.args[0]->return_type.IsFloatingPoint()))
+						return false;
+				}
 				if (!we.args.empty())
 				{
 					if (!ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
@@ -398,6 +529,13 @@ CompileWindowNode(const PhysicalWindow &window,
 			}
 			if (we.filter_expr != nullptr)
 			{
+				if ((kind != pg_yaap::pipeline::WindowFuncKind::SUM &&
+					 kind != pg_yaap::pipeline::WindowFuncKind::COUNT &&
+					 kind != pg_yaap::pipeline::WindowFuncKind::AVG &&
+					 kind != pg_yaap::pipeline::WindowFuncKind::MIN &&
+					 kind != pg_yaap::pipeline::WindowFuncKind::MAX) ||
+					we.filter_expr->return_type.id != yaap::core::LogicalTypeId::BOOLEAN)
+					return false;
 				if (!ensure_expr_in_layout(we.filter_expr, desc.filter_col_idx))
 					return false;
 			}

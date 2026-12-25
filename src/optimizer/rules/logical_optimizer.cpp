@@ -21,6 +21,7 @@
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/rules/projection/empty_projection_elimination.hpp"
 #include "optimizer/rules/simplification/constant_simplification.hpp"
+#include "optimizer/rules/subquery/onetime_gate_extraction.hpp"
 #include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
@@ -32,6 +33,101 @@
 namespace yaap {
 
 namespace {
+
+struct PlanShapeFlags {
+	bool has_filter = false;
+	bool has_projection = false;
+	bool has_window = false;
+	bool has_limit = false;
+	bool has_aggregate = false;
+	bool has_partitioned_get = false;
+	bool has_join_or_cross = false;
+	bool has_mark_join = false;
+	bool has_outer_join = false;
+	bool has_semi_or_anti = false;
+	bool has_single_join = false;
+	bool has_join_conditions = false;
+};
+
+void
+AccumulatePlanShapeFlags(const LogicalOperator *op, PlanShapeFlags &f) noexcept
+{
+	if (op == nullptr) {
+		return;
+	}
+	switch (op->type) {
+		case LogicalOperatorType::LOGICAL_FILTER:
+			f.has_filter = true;
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			f.has_projection = true;
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			f.has_window = true;
+			break;
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			f.has_limit = true;
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			f.has_aggregate = true;
+			break;
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto &get = static_cast<const LogicalGet &>(*op);
+			if (!get.filters.empty()) {
+				f.has_filter = true;
+			}
+			if (get.is_partitioned && !get.partitions.empty()) {
+				f.has_partitioned_get = true;
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			f.has_join_or_cross = true;
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			f.has_join_or_cross = true;
+			const auto &j = static_cast<const LogicalComparisonJoin &>(*op);
+			if (!j.conditions.empty()) {
+				f.has_join_conditions = true;
+			}
+			switch (j.join_type) {
+				case JOIN_MARK:
+					f.has_mark_join = true;
+					break;
+				case JOIN_LEFT:
+				case JOIN_RIGHT:
+				case JOIN_FULL:
+					f.has_outer_join = true;
+					break;
+				case JOIN_SEMI:
+				case JOIN_ANTI:
+					f.has_semi_or_anti = true;
+					break;
+				case JOIN_SINGLE:
+					f.has_single_join = true;
+					break;
+				default:
+					break;
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &child : op->children) {
+		AccumulatePlanShapeFlags(child.get(), f);
+	}
+}
+
+PlanShapeFlags
+ScanPlanShapeFlags(const LogicalOperator *root) noexcept
+{
+	PlanShapeFlags flags{};
+	AccumulatePlanShapeFlags(root, flags);
+	return flags;
+}
 
 void
 PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_pruner)
@@ -81,7 +177,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
 	 * counter through all TableIndex-allocating optimizer passes
-	 * (SingleJoinPlacement, WindowRankPushdown, EagerAggregation,
+	 * (OnetimeGateExtraction, WindowRankPushdown, EagerAggregation,
 	 * ScalarAggregateFusion, CorrelatedAggregateReuse,
 	 * SelfJoinAggregateRewrite, and CommonSubplanElimination).
 	 */
@@ -92,7 +188,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	OuterJoinSimplification outer_join_simplification;
 	JoinPredicateExtraction join_predicate_extraction;
 	FilterPushdown filter_pushdown;
-	SingleJoinPlacement single_join_placement(&next_table_index);
+	OnetimeGateExtraction onetime_gate_extraction(&next_table_index);
+	SingleJoinPlacement single_join_placement;
 	EmptyResultPullup empty_result_pullup;
 	PredicatePropagation predicate_propagation;
 	WindowRankPushdown window_rank_pushdown(&next_table_index);
@@ -104,34 +201,51 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	ResidualJoinFilterFolding residual_join_filter_folding;
 	PredicateOrdering predicate_ordering;
 
+	PlanShapeFlags shape = ScanPlanShapeFlags(plan.get());
+	auto run_pass = [&](bool applicable, OptimizerPass pass, OptimizerRule &rule) {
+		if (!applicable || !plan) {
+			return;
+		}
+		RunOptimizer(pass, rule, plan);
+		shape = ScanPlanShapeFlags(plan.get());
+	};
+
 	/* Phase 1: Initial expression simplification, join reduction, predicate pushdown & subquery placement. */
-	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
-	RunOptimizer(OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification, plan);
-	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
-	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
-	RunOptimizer(OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification, plan);
-	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
-	RunOptimizer(OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
+	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
+	run_pass(shape.has_mark_join, OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification);
+	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
+	run_pass(shape.has_join_or_cross && shape.has_filter,
+			 OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
+	run_pass(shape.has_mark_join, OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification);
+	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
+	run_pass(shape.has_filter && (shape.has_projection || shape.has_single_join),
+			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
+	run_pass(shape.has_single_join && shape.has_filter,
+			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_join_or_cross && shape.has_filter,
+			 OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction);
 
 	/* Phase 2: Equivalence & cross-side constant propagation, contradiction pruning & window rank bounds. */
-	RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
-	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
+	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
 
 	/* Phase 3: Scan filter folding, column & pass-through projection pruning, semi-join & partition pruning. */
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
-	RunOptimizer(OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination, plan);
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
-	PrunePartitionsInPlan(plan.get(), partition_pruner_);
+	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
+	run_pass(true, OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns);
+	run_pass(shape.has_projection, OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination);
+	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
+	run_pass(shape.has_semi_or_anti, OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
+	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
+		PrunePartitionsInPlan(plan.get(), partition_pruner_);
+	}
 
 	/* Phase 4: Cost-based DP Join Ordering & post-join-order cleanup. */
 	CardinalityEstimator cardinality_estimator(stats_provider_);
@@ -139,18 +253,25 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		cardinality_estimator.Estimate(*plan);
 	}
 
-	JoinOrderOptimizer join_order_optimizer(stats_provider_);
-	RunOptimizer(OptimizerPass::JOIN_ORDER, join_order_optimizer, plan);
+	if (shape.has_join_or_cross) {
+		JoinOrderOptimizer join_order_optimizer(stats_provider_);
+		run_pass(true, OptimizerPass::JOIN_ORDER, join_order_optimizer);
+	}
 
-	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
-	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
-	PrunePartitionsInPlan(plan.get(), partition_pruner_);
+	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter && (shape.has_projection || shape.has_single_join),
+			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
+	run_pass(shape.has_single_join && shape.has_filter,
+			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
+	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
+	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
+	run_pass(shape.has_semi_or_anti, OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
+	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
+		PrunePartitionsInPlan(plan.get(), partition_pruner_);
+	}
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
@@ -158,37 +279,50 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	}
 
 	/* Phase 5: Aggregation rewrites & Common Subplan Elimination. */
-	EagerAggregation eager_aggregation(stats_provider_, &next_table_index);
-	RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
-
-	if (plan) {
-		cardinality_estimator.Estimate(*plan);
+	if (shape.has_aggregate && shape.has_join_or_cross) {
+		EagerAggregation eager_aggregation(stats_provider_, &next_table_index);
+		run_pass(true, OptimizerPass::EAGER_AGGREGATION, eager_aggregation);
+		if (plan) {
+			cardinality_estimator.Estimate(*plan);
+		}
 	}
 
-	ScalarAggregateFusion scalar_aggregate_fusion(&next_table_index);
-	RunOptimizer(OptimizerPass::SCALAR_AGGREGATE_FUSION, scalar_aggregate_fusion, plan);
+	if (shape.has_aggregate && shape.has_join_or_cross) {
+		ScalarAggregateFusion scalar_aggregate_fusion(&next_table_index);
+		run_pass(true, OptimizerPass::SCALAR_AGGREGATE_FUSION, scalar_aggregate_fusion);
+	}
 
-	CorrelatedAggregateReuse correlated_aggregate_reuse(&next_table_index);
-	RunOptimizer(OptimizerPass::CORRELATED_AGGREGATE_REUSE, correlated_aggregate_reuse, plan);
+	if (shape.has_aggregate && shape.has_join_or_cross) {
+		CorrelatedAggregateReuse correlated_aggregate_reuse(&next_table_index);
+		run_pass(true, OptimizerPass::CORRELATED_AGGREGATE_REUSE, correlated_aggregate_reuse);
+	}
 
-	SelfJoinAggregateRewrite self_join_aggregate_rewrite(&next_table_index);
-	RunOptimizer(OptimizerPass::SELF_JOIN_AGGREGATE_REWRITE, self_join_aggregate_rewrite, plan);
+	if (shape.has_aggregate && shape.has_join_or_cross) {
+		SelfJoinAggregateRewrite self_join_aggregate_rewrite(&next_table_index);
+		run_pass(true, OptimizerPass::SELF_JOIN_AGGREGATE_REWRITE, self_join_aggregate_rewrite);
+	}
 
-	CommonSubplanElimination common_subplan_elimination(&next_table_index);
-	RunOptimizer(OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination, plan);
+	if (shape.has_join_or_cross) {
+		CommonSubplanElimination common_subplan_elimination(&next_table_index);
+		run_pass(true, OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination);
+	}
 
 	/* Phase 6: Final constant simplification, scan/partition folding, limit pushdown, projection cleanup, residual join folding & cost ordering. */
-	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-	PrunePartitionsInPlan(plan.get(), partition_pruner_);
-	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
-	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
-	RunOptimizer(OptimizerPass::LIMIT_PUSHDOWN, limit_pushdown, plan);
-	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
-	RunOptimizer(OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination, plan);
-	RunOptimizer(OptimizerPass::RESIDUAL_JOIN_FILTER_FOLDING, residual_join_filter_folding, plan);
-	RunOptimizer(OptimizerPass::PREDICATE_ORDERING, predicate_ordering, plan);
+	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
+	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
+	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
+		PrunePartitionsInPlan(plan.get(), partition_pruner_);
+	}
+	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
+	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
+	run_pass(shape.has_limit, OptimizerPass::LIMIT_PUSHDOWN, limit_pushdown);
+	run_pass(true, OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns);
+	run_pass(shape.has_projection, OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination);
+	run_pass(shape.has_join_or_cross && shape.has_filter,
+			 OptimizerPass::RESIDUAL_JOIN_FILTER_FOLDING, residual_join_filter_folding);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::PREDICATE_ORDERING, predicate_ordering);
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);

@@ -53,7 +53,7 @@ static PlannedStmt *
 pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 {
 	PlannedStmt *result = NULL;
-	void *optimizer_bundle = NULL;
+	uint64 plan_id = 0;
 	PG_YAAP_PLANNER_HOOK_UNUSED();
 
 	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
@@ -95,15 +95,12 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	}
 
 	if (pg_yaap_enabled && pg_yaap_should_route_query_to_yaap(parse, boundParams))
-		(void) pg_yaap_try_build_optimizer_plan(parse, boundParams, &optimizer_bundle);
+		(void) pg_yaap_try_build_optimizer_plan(parse, boundParams, CurrentMemoryContext, &plan_id);
 
-	if (pg_yaap_enabled && optimizer_bundle != NULL)
+	if (pg_yaap_enabled && plan_id != 0)
 	{
-		uint64 plan_id = pg_yaap_register_optimizer_plan_id(
-			optimizer_bundle, CurrentMemoryContext);
-		void *registered_bundle = pg_yaap_lookup_optimizer_plan_by_id(plan_id);
 		result = pg_yaap_build_plannedstmt(parse, plan_id);
-		pg_yaap_populate_plannedstmt_deps(result, parse, registered_bundle);
+		pg_yaap_populate_plannedstmt_deps(result, parse, plan_id);
 		return result;
 	}
 
@@ -171,7 +168,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 						ParamListInfo params,
 						QueryEnvironment *queryEnv)
 {
-	void *optimizer_bundle = NULL;
+	uint64 plan_id = 0;
 
 	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
 	{
@@ -191,25 +188,25 @@ pg_yaap_ExplainOneQuery(Query *query,
 		/* Enforce uniform table ACL_SELECT before reading pg_statistic or heap
 		 * sample blocks during optimizer plan building. */
 		pg_yaap_check_explain_table_permissions(query);
-		(void) pg_yaap_try_build_optimizer_plan(query, params, &optimizer_bundle);
+		(void) pg_yaap_try_build_optimizer_plan(query, params, NULL, &plan_id);
 	}
 
-	if (pg_yaap_enabled && optimizer_bundle != NULL)
+	if (pg_yaap_enabled && plan_id != 0)
 	{
 		PG_TRY();
 		{
-			pg_yaap_check_optimizer_plan_acls(optimizer_bundle);
+			pg_yaap_check_optimizer_plan_acls(plan_id);
 			ExplainOpenGroup("Query", NULL, true, es);
-			pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
+			pg_yaap_explain_optimizer_properties(plan_id, es);
 			ExplainCloseGroup("Query", NULL, true, es);
 		}
 		PG_CATCH();
 		{
-			pg_yaap_discard_optimizer_plan(optimizer_bundle);
+			pg_yaap_release_optimizer_plan_id(plan_id);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
-		pg_yaap_discard_optimizer_plan(optimizer_bundle);
+		pg_yaap_release_optimizer_plan_id(plan_id);
 		return;
 	}
 
@@ -244,11 +241,9 @@ static void
 pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	PgYaapQueryState *state;
-	void *optimizer_bundle = queryDesc != NULL && queryDesc->plannedstmt != NULL ?
-		pg_yaap_lookup_optimizer_plan(queryDesc->plannedstmt) : NULL;
-	bool optimizer_only = queryDesc != NULL &&
-		queryDesc->plannedstmt != NULL &&
-		optimizer_bundle != NULL &&
+	bool has_optimizer_plan = queryDesc != NULL && queryDesc->plannedstmt != NULL &&
+		pg_yaap_has_optimizer_plan(queryDesc->plannedstmt);
+	bool optimizer_only = has_optimizer_plan &&
 		pg_yaap_plannedstmt_has_targetlist(queryDesc->plannedstmt);
 	Plan *plan = queryDesc != NULL && queryDesc->plannedstmt != NULL ?
 		queryDesc->plannedstmt->planTree : NULL;
@@ -280,7 +275,7 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 	if (optimizer_only && (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0)
 	{
-		pg_yaap_check_optimizer_plan_acls(optimizer_bundle);
+		pg_yaap_check_optimizer_plan_acls(pg_yaap_extract_plan_id(queryDesc->plannedstmt));
 		return;
 	}
 

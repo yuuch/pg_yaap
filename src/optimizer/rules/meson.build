@@ -32,6 +32,7 @@ yaap_optimizer_sources += files(
   'predicate/semi_join_simplification.cpp',
   'projection/empty_projection_elimination.cpp',
   'simplification/constant_simplification.cpp',
+  'subquery/onetime_gate_extraction.cpp',
   'subquery/single_join_placement.cpp',
   'window/window_rank_pushdown.cpp',
 )
