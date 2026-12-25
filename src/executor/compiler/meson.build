@@ -4,6 +4,8 @@ pg_yaap_sources += files(
   'compile_common.cpp',
   'compile_exprs.cpp',
   'compile_join.cpp',
+  'compile_join_runtime_filter.cpp',
+  'compile_range_join.cpp',
   'compile_layout.cpp',
   'runtime_param_binding.cpp',
   'aggregate_lowering.cpp',

@@ -473,6 +473,46 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 		return std::make_unique<BoundCastExpression>(std::move(base), target_lt, std::move(bf));
 	};
 
+	auto rewrite_null_safe_residual_eq = [](const BoundFunctionExpression& fn) -> std::unique_ptr<Expression> {
+		auto make_is_null_expr = [](std::unique_ptr<Expression> arg) -> std::unique_ptr<Expression> {
+			const core::LogicalType arg_lt = arg->return_type;
+			auto bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+				core::NativeKernelId::kIsNull,
+				"is_null",
+				{arg_lt},
+				core::LogicalType::Boolean());
+			auto is_null_fn = std::make_unique<BoundFunctionExpression>(
+				"is_null", std::move(bf), core::LogicalType::Boolean());
+			is_null_fn->children.push_back(std::move(arg));
+			return is_null_fn;
+		};
+		auto is_null_const = [](const Expression* e) noexcept -> bool {
+			return e != nullptr &&
+				   e->type == ExpressionType::BOUND_CONSTANT &&
+				   static_cast<const BoundConstantExpression*>(e)->IsNull();
+		};
+		const bool lhs_null = is_null_const(fn.children[0].get());
+		const bool rhs_null = is_null_const(fn.children[1].get());
+		if (lhs_null && rhs_null) {
+			return std::make_unique<BoundConstantExpression>(core::Value::Boolean(true));
+		}
+		if (lhs_null) {
+			return make_is_null_expr(fn.children[1]->Copy());
+		}
+		if (rhs_null) {
+			return make_is_null_expr(fn.children[0]->Copy());
+		}
+		auto c = std::make_unique<BoundCaseExpression>(core::LogicalType::Boolean());
+		c->case_checks.push_back(CaseCheck{
+			make_is_null_expr(fn.children[0]->Copy()),
+			make_is_null_expr(fn.children[1]->Copy())});
+		c->case_checks.push_back(CaseCheck{
+			make_is_null_expr(fn.children[1]->Copy()),
+			std::make_unique<BoundConstantExpression>(core::Value::Boolean(false))});
+		c->else_expr = fn.Copy();
+		return c;
+	};
+
 	for (size_t i = 0; i < join.conditions.size(); ++i) {
 		Expression* expr = join.conditions[i];
 		if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION) {
@@ -483,6 +523,12 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 			fn->children[0] == nullptr || fn->children[1] == nullptr) {
 			continue;
 		}
+		auto maybe_lower_null_safe_residual = [&]() {
+			if (join.null_keys_match) {
+				join.conditions[i] = join.OwnExpression(rewrite_null_safe_residual_eq(*fn));
+			}
+		};
+
 		std::vector<ColumnBinding> lhs_refs;
 		std::vector<ColumnBinding> rhs_refs;
 		CollectExprColumnBindings(fn->children[0].get(), lhs_refs);
@@ -497,6 +543,7 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 			left_raw = fn->children[1].get();
 			right_raw = fn->children[0].get();
 		} else {
+			maybe_lower_null_safe_residual();
 			continue;
 		}
 
@@ -507,6 +554,7 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 		core::LogicalType right_lt{};
 		if (!ResolveJoinKeyOperandType(left_expr, left_outputs, left_inputs, left_lt) ||
 			!ResolveJoinKeyOperandType(right_expr, right_outputs, right_inputs, right_lt)) {
+			maybe_lower_null_safe_residual();
 			continue;
 		}
 
@@ -522,6 +570,7 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 					cast_left, left_target, left_kid,
 					cast_right, right_target, right_kid)) {
 				/* Incompatible storage banks that cannot be aligned remain residual predicates. */
+				maybe_lower_null_safe_residual();
 				continue;
 			}
 		}

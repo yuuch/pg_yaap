@@ -1,4 +1,4 @@
-#include "optimizer/rules/predicate/empty_result_propagation.hpp"
+#include "optimizer/rewrite/empty_result_rewriter.hpp"
 
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"

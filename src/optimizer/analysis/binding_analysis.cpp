@@ -1,5 +1,6 @@
 #include "optimizer/analysis/binding_analysis.hpp"
 
+#include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 
 namespace yaap {
@@ -479,6 +480,153 @@ CollectUniqueSubtreeColumnRefs(const LogicalOperator *op,
 			self(self, ch.get());
 	};
 	walk(walk, op);
+}
+
+
+const LogicalOperator *
+UnwrapPositionalOutputProducer(const LogicalOperator *op) noexcept
+{
+	while (op != nullptr)
+	{
+		switch (op->type)
+		{
+			case LogicalOperatorType::LOGICAL_FILTER:
+			case LogicalOperatorType::LOGICAL_ORDER:
+			case LogicalOperatorType::LOGICAL_DISTINCT:
+			case LogicalOperatorType::LOGICAL_LIMIT:
+			case LogicalOperatorType::LOGICAL_WINDOW:
+			case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+				if (op->children.size() == 1 && op->children[0] != nullptr)
+				{
+					op = op->children[0].get();
+					continue;
+				}
+				return op;
+			case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+				if (op->children.size() == 2 && op->children[1] != nullptr)
+				{
+					op = op->children[1].get();
+					continue;
+				}
+				return op;
+			case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+				if (op->children.size() == 3 && op->children[2] != nullptr)
+				{
+					op = op->children[2].get();
+					continue;
+				}
+				return op;
+			default:
+				return op;
+		}
+	}
+	return nullptr;
+}
+
+void
+CollectOperatorAncestorTables(const LogicalOperator &op, std::set<size_t> &ancestor_tables)
+{
+	auto add_expr_refs = [&](const Expression *e) {
+		if (e)
+			CollectReferencedTables(e, ancestor_tables);
+	};
+	switch (op.type)
+	{
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			for (const auto &e : static_cast<const LogicalProjection &>(op).expressions)
+				add_expr_refs(e.get());
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto &agg = static_cast<const LogicalAggregate &>(op);
+			for (const auto &e : agg.groups)
+				add_expr_refs(e.get());
+			for (const auto &e : agg.expressions)
+				add_expr_refs(e.get());
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &o : static_cast<const LogicalOrder &>(op).orders)
+				add_expr_refs(o.expression.get());
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			for (const auto &e : static_cast<const LogicalDistinct &>(op).expressions)
+				add_expr_refs(e.get());
+			break;
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto &lim = static_cast<const LogicalLimit &>(op);
+			add_expr_refs(lim.limit_count.get());
+			add_expr_refs(lim.limit_offset.get());
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			add_expr_refs(static_cast<const LogicalExpandRows &>(op).repeat_count.get());
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto &win = static_cast<const LogicalWindow &>(op);
+			for (const auto &e : win.partitions)
+				add_expr_refs(e.get());
+			for (const auto &o : win.orders)
+				add_expr_refs(o.expression.get());
+			for (const auto &we : win.window_exprs)
+			{
+				for (const auto &a : we.args)
+					add_expr_refs(a.get());
+				add_expr_refs(we.filter_expr.get());
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			for (const auto &e : static_cast<const LogicalComparisonJoin &>(op).conditions)
+				add_expr_refs(e.get());
+			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			{
+				for (const auto &cc : static_cast<const LogicalDependentJoin &>(op).correlated_columns)
+					ancestor_tables.insert(cc.table_index.index);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_SET_OPERATION:
+			for (const auto &ch : op.children)
+			{
+				const LogicalOperator *prod = UnwrapPositionalOutputProducer(ch.get());
+				if (prod && prod->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+					prod->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+				{
+					CollectOutputTables(ch.get(), ancestor_tables);
+				}
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			for (const auto &ob : static_cast<const LogicalMaterializedCTE &>(op).output_bindings)
+				ancestor_tables.insert(ob.table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto &rcte = static_cast<const LogicalRecursiveCTE &>(op);
+			for (const auto &ob : rcte.output_bindings)
+				ancestor_tables.insert(ob.table_index.index);
+			for (const auto &rob : rcte.recursive_output_bindings)
+				ancestor_tables.insert(rob.table_index.index);
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+std::set<size_t>
+CollectRootPositionalAncestorTables(const LogicalOperator *root)
+{
+	std::set<size_t> root_ancestors;
+	const LogicalOperator *root_prod = UnwrapPositionalOutputProducer(root);
+	if (root_prod &&
+		root_prod->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		root_prod->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+	{
+		CollectOutputTables(root, root_ancestors);
+	}
+	return root_ancestors;
 }
 
 }  // namespace yaap

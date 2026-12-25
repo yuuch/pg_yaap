@@ -1,6 +1,8 @@
 #include "optimizer/rules/predicate/predicate_propagation.hpp"
 
 #include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 
@@ -11,6 +13,143 @@
 namespace yaap {
 
 namespace {
+
+void
+DeriveCrossSideConstantFilters(LogicalOperator *op)
+{
+	if (!op)
+		return;
+
+	auto for_each_conjunct_fn = [](const std::vector<std::unique_ptr<Expression>> &exprs,
+								   const std::function<void(const BoundFunctionExpression *)> &cb) {
+		std::function<void(const Expression *)> visit = [&](const Expression *e) {
+			if (!e)
+				return;
+			if (e->type == ExpressionType::BOUND_CONJUNCTION)
+			{
+				const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+				if (conj->conjunction_kind == ConjunctionKind::AND)
+				{
+					for (const auto &ch : conj->children)
+						visit(ch.get());
+				}
+				return;
+			}
+			if (e->type == ExpressionType::BOUND_FUNCTION)
+				cb(static_cast<const BoundFunctionExpression *>(e));
+		};
+		for (const auto &e : exprs)
+			visit(e.get());
+	};
+
+	if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		 op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+		op->children.size() == 2 && op->children[0] && op->children[1])
+	{
+		auto *join = static_cast<LogicalComparisonJoin *>(op);
+		if (join->null_keys_match)
+			return;
+		if (join->join_type == JOIN_MARK && join->null_aware_mark)
+			return;
+
+		const bool can_derive_right =
+			(join->join_type == JOIN_INNER ||
+			 join->join_type == JOIN_LEFT ||
+			 join->join_type == JOIN_SEMI ||
+			 join->join_type == JOIN_ANTI);
+		const bool can_derive_left =
+			(op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
+			!join->dependent &&
+			(join->join_type == JOIN_INNER || join->join_type == JOIN_RIGHT);
+		if (!can_derive_right && !can_derive_left)
+			return;
+
+		std::set<size_t> left_tables;
+		std::set<size_t> right_tables;
+		CollectOutputTables(join->children[0].get(), left_tables);
+		CollectOutputTables(join->children[1].get(), right_tables);
+
+		std::map<BindingKey, const BoundConstantExpression *> left_const_eqs;
+		std::map<BindingKey, const BoundConstantExpression *> right_const_eqs;
+		CollectKnownOutputConstants(join->children[0].get(), left_const_eqs);
+		CollectKnownOutputConstants(join->children[1].get(), right_const_eqs);
+
+		std::vector<std::unique_ptr<Expression>> derived_left;
+		std::vector<std::unique_ptr<Expression>> derived_right;
+		for_each_conjunct_fn(join->conditions, [&](const BoundFunctionExpression *fn) {
+			if (can_derive_right && !left_const_eqs.empty())
+			{
+				if (auto d = TryDeriveRightFilterFromLeftConstant(
+						fn, left_const_eqs, right_tables, &right_const_eqs))
+				{
+					AppendUniqueFilter(derived_right, std::move(d));
+				}
+			}
+			if (can_derive_left && !right_const_eqs.empty())
+			{
+				if (auto d = TryDeriveRightFilterFromLeftConstant(
+						fn, right_const_eqs, left_tables, &left_const_eqs))
+				{
+					AppendUniqueFilter(derived_left, std::move(d));
+				}
+			}
+		});
+
+		if (!derived_left.empty())
+			join->children[0] = MakeFilterNode(std::move(join->children[0]), std::move(derived_left));
+		if (!derived_right.empty())
+			join->children[1] = MakeFilterNode(std::move(join->children[1]), std::move(derived_right));
+		return;
+	}
+
+	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
+		op->children.size() == 1 && op->children[0] &&
+		op->children[0]->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+		op->children[0]->children.size() == 2 &&
+		op->children[0]->children[0] && op->children[0]->children[1])
+	{
+		auto *flt = static_cast<LogicalFilter *>(op);
+		auto *cross = static_cast<LogicalCrossProduct *>(op->children[0].get());
+		std::set<size_t> left_tables;
+		std::set<size_t> right_tables;
+		CollectOutputTables(cross->children[0].get(), left_tables);
+		CollectOutputTables(cross->children[1].get(), right_tables);
+
+		std::map<BindingKey, const BoundConstantExpression *> left_const_eqs;
+		std::map<BindingKey, const BoundConstantExpression *> right_const_eqs;
+		CollectKnownOutputConstants(cross->children[0].get(), left_const_eqs);
+		CollectKnownOutputConstants(cross->children[1].get(), right_const_eqs);
+		if (left_const_eqs.empty() && right_const_eqs.empty())
+			return;
+
+		std::vector<std::unique_ptr<Expression>> derived_left;
+		std::vector<std::unique_ptr<Expression>> derived_right;
+		for_each_conjunct_fn(flt->expressions, [&](const BoundFunctionExpression *fn) {
+			if (!left_const_eqs.empty())
+			{
+				if (auto d = TryDeriveRightFilterFromLeftConstant(
+						fn, left_const_eqs, right_tables, &right_const_eqs))
+				{
+					AppendUniqueFilter(derived_right, std::move(d));
+				}
+			}
+			if (!right_const_eqs.empty())
+			{
+				if (auto d = TryDeriveRightFilterFromLeftConstant(
+						fn, right_const_eqs, left_tables, &left_const_eqs))
+				{
+					AppendUniqueFilter(derived_left, std::move(d));
+				}
+			}
+		});
+
+		if (!derived_left.empty())
+			cross->children[0] = MakeFilterNode(std::move(cross->children[0]), std::move(derived_left));
+		if (!derived_right.empty())
+			cross->children[1] = MakeFilterNode(std::move(cross->children[1]), std::move(derived_right));
+	}
+}
 
 bool
 CanPropagateNativeEquality(const BoundFunctionExpression *fn)
@@ -979,6 +1118,8 @@ PredicatePropagation::Rewrite(std::unique_ptr<LogicalOperator> plan)
 {
 	for (auto &child : plan->children)
 		child = Rewrite(std::move(child));
+
+	DeriveCrossSideConstantFilters(plan.get());
 
 	if (plan->type != LogicalOperatorType::LOGICAL_FILTER &&
 		plan->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&

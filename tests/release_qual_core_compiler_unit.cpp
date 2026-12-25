@@ -45,6 +45,7 @@
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
+#include "optimizer/physical/physical_plan_normalizer.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
@@ -63,9 +64,19 @@
 #include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
 #include "optimizer/rules/join_order/join_order_optimizer.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
-#include "optimizer/rules/predicate/empty_result_propagation.hpp"
+#include "optimizer/rewrite/empty_result_rewriter.hpp"
+#include "optimizer/rewrite/projection_inlining.hpp"
+#include "optimizer/rules/join/mark_join_simplification.hpp"
+#include "optimizer/rules/join/outer_join_simplification.hpp"
+#include "optimizer/rules/join/residual_join_filter_folding.hpp"
+#include "optimizer/rules/limit/limit_pushdown.hpp"
+#include "optimizer/rules/predicate/empty_result_pullup.hpp"
+#include "optimizer/rules/projection/empty_projection_elimination.hpp"
+#include "optimizer/rules/simplification/constant_simplification.hpp"
+#include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/predicate/filter_pushdown.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
+#include "optimizer/rules/predicate/predicate_propagation.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
@@ -817,8 +828,8 @@ TestOptimizerRewriteInvariants()
 		proj->output_names = {"p0", "p1", "p2", "p3", "p4"};
 		proj->children.push_back(std::move(g));
 
-		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(proj));
+		yaap::ConstantSimplification cs;
+		auto out = cs.Optimize(std::move(proj));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		const auto *op_proj = static_cast<const yaap::LogicalProjection *>(out.get());
 		assert(op_proj->expressions.size() == 5);
@@ -878,8 +889,9 @@ TestOptimizerRewriteInvariants()
 		join->children.push_back(std::move(left));
 		join->children.push_back(std::move(right));
 
+		yaap::ConstantSimplification cs;
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(join));
+		auto out = fp.Optimize(cs.Optimize(fp.Optimize(std::move(join))));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		const auto *aj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
 		assert(aj->conditions.empty());
@@ -914,8 +926,8 @@ TestOptimizerRewriteInvariants()
 		flt->expressions.push_back(std::move(light));
 		flt->children.push_back(std::move(g));
 
-		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(flt));
+		yaap::PredicateOrdering po;
+		auto out = po.Optimize(std::move(flt));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		const auto *of = static_cast<const yaap::LogicalFilter *>(out.get());
 		assert(of->expressions.size() == 2);
@@ -1094,7 +1106,8 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 
 		yaap::FilterPushdown fp;
 		yaap::ScanFilterFolding sff;
-		auto out = sff.Optimize(fp.Optimize(std::move(flt)));
+		yaap::PredicateOrdering po;
+		auto out = po.Optimize(sff.Optimize(fp.Optimize(std::move(flt))));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_GET);
 		const auto *og = static_cast<const yaap::LogicalGet *>(out.get());
 		assert(og->filters.size() == 4);
@@ -1167,7 +1180,8 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 
 		yaap::FilterPushdown fp;
 		yaap::ScanFilterFolding sff;
-		auto out = sff.Optimize(fp.Optimize(std::move(flt)));
+		yaap::PredicateOrdering po;
+		auto out = po.Optimize(sff.Optimize(fp.Optimize(std::move(flt))));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_GET);
 		const auto *og = static_cast<const yaap::LogicalGet *>(out.get());
 		assert(og->filters.size() == 2);
@@ -2138,8 +2152,8 @@ TestSqlsmithBugfixRegressions()
 		proj->output_names = {"p0", "p1"};
 		proj->children.push_back(std::move(g));
 
-		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(proj));
+		yaap::ConstantSimplification cs;
+		auto out = cs.Optimize(std::move(proj));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		const auto *op_proj = static_cast<const yaap::LogicalProjection *>(out.get());
 		assert(op_proj->expressions.size() == 2);
@@ -2248,8 +2262,8 @@ TestSqlsmithBugfixRegressions()
 					"outer_t", "outer_t_c0", LogicalType::Integer())));
 			flt->children.push_back(std::move(sj));
 
-			yaap::FilterPushdown fp;
-			auto out = fp.Optimize(std::move(flt));
+			yaap::SingleJoinPlacement sjp;
+			auto out = sjp.Optimize(std::move(flt));
 			assert(out != nullptr);
 			assert(out->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
@@ -2284,8 +2298,8 @@ TestSqlsmithBugfixRegressions()
 					"outer_t", "outer_t_c0", LogicalType::Integer())));
 			flt->children.push_back(std::move(sj));
 
-			yaap::FilterPushdown fp;
-			auto out = fp.Optimize(std::move(flt));
+			yaap::SingleJoinPlacement sjp;
+			auto out = sjp.Optimize(std::move(flt));
 			assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		}
@@ -2326,8 +2340,8 @@ TestSqlsmithBugfixRegressions()
 				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0"))));
 			flt->children.push_back(std::move(sj));
 
-			yaap::FilterPushdown fp;
-			auto out = fp.Optimize(std::move(flt));
+			yaap::SingleJoinPlacement sjp;
+			auto out = sjp.Optimize(std::move(flt));
 			assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		}
@@ -2369,8 +2383,8 @@ TestSqlsmithBugfixRegressions()
 					"except_l", "except_l_c0", LogicalType::Integer())));
 			flt->children.push_back(std::move(sj));
 
-			yaap::FilterPushdown fp;
-			auto out = fp.Optimize(std::move(flt));
+			yaap::SingleJoinPlacement sjp;
+			auto out = sjp.Optimize(std::move(flt));
 			assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		}
@@ -2497,8 +2511,8 @@ TestSqlsmithBugfixRegressions()
 		dec_proj->output_names = {"d0"};
 		dec_proj->children.push_back(std::move(dec_get));
 
-		yaap::FilterPushdown fp;
-		auto dec_out = fp.Optimize(std::move(dec_proj));
+		yaap::ConstantSimplification cs;
+		auto dec_out = cs.Optimize(std::move(dec_proj));
 		const auto *dec_p = static_cast<const yaap::LogicalProjection *>(dec_out.get());
 		assert(dec_p->expressions[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
 		assert(dec_p->expressions[0]->return_type == LogicalType::Decimal(18, 2));
@@ -2537,8 +2551,8 @@ TestSqlsmithBugfixRegressions()
 		proj->output_names = {"c0", "c1"};
 		proj->children.push_back(std::move(base_get));
 
-		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(proj));
+		yaap::ConstantSimplification cs;
+		auto out = cs.Optimize(std::move(proj));
 		const auto *out_p = static_cast<const yaap::LogicalProjection *>(out.get());
 		assert(out_p->expressions.size() == 2);
 		assert(out_p->expressions[0]->type == yaap::ExpressionType::BOUND_CASE);
@@ -3183,8 +3197,8 @@ TestSqlsmithRun49334757102Remediation()
 		top_flt->expressions.push_back(std::move(outer_pred));
 		top_flt->children.push_back(std::move(sj2));
 
-		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto out = sjp.Optimize(std::move(top_flt));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN);
 		/* S2 -> S1 + outer_pred must now sit inside DELIM_JOIN->children[0] */
 		assert(out->children[0] != nullptr &&
@@ -3322,7 +3336,8 @@ TestSqlsmithRun49334757102Remediation()
 		top_flt->children.push_back(std::move(cp));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::EmptyResultPullup erp;
+		auto out = erp.Optimize(fp.Optimize(std::move(top_flt)));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 		assert(out->children[0] != nullptr);
 		if (out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER)
@@ -3523,7 +3538,7 @@ TestConstantOrderPruningAndDistinctProp()
 	};
 
 	yaap::LogicalPlanner normalizer;
-	yaap::FilterPushdown fp;
+	yaap::ConstantSimplification fp;
 
 	/* 1. q14b shape: ORDER BY const_col, non_const_col -> constant sort key pruned */
 	{
@@ -4562,7 +4577,8 @@ TestOptimizerArchitectureRefactorInvariants()
 				"rhs_t", "rhs_t_0", LogicalType::Integer())));
 		flt_cp->children.push_back(std::move(cp));
 		std::unique_ptr<yaap::LogicalOperator> fold_plan = std::move(flt_cp);
-		yaap::FoldResidualInnerJoinFiltersInPlan(fold_plan);
+		yaap::ResidualJoinFilterFolding rjff;
+		fold_plan = rjff.Optimize(std::move(fold_plan));
 		assert(fold_plan != nullptr && fold_plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		const auto *folded_ij = static_cast<const yaap::LogicalComparisonJoin *>(fold_plan.get());
 		assert(folded_ij->join_type == yaap::JOIN_INNER && folded_ij->conditions.size() == 1);
@@ -4850,7 +4866,8 @@ TestSqlsmithRun49517828515Remediation()
 		flt->children.push_back(std::move(g));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(flt));
+		yaap::EmptyResultPullup erp;
+		auto out = erp.Optimize(fp.Optimize(std::move(flt)));
 		assert(out != nullptr && out->estimated_cardinality == 0);
 	}
 
@@ -4876,7 +4893,8 @@ TestSqlsmithRun49517828515Remediation()
 		flt->children.push_back(std::move(g));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(flt));
+		yaap::EmptyResultPullup erp;
+		auto out = erp.Optimize(fp.Optimize(std::move(flt)));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		assert(out->estimated_cardinality == 64);
 		const auto *mismatch_flt = static_cast<const yaap::LogicalFilter *>(out.get());
@@ -5050,7 +5068,8 @@ TestSqlsmithRun49589314924Remediation()
 		top_flt->children.push_back(std::move(single));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::PredicateOrdering po;
+		auto out = po.Optimize(fp.Optimize(std::move(top_flt)));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		const auto *kept_flt = static_cast<const yaap::LogicalFilter *>(out.get());
 		assert(kept_flt->expressions.size() == 2);
@@ -5290,8 +5309,9 @@ TestSqlsmithRun49589314924Remediation()
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0"))));
 		strict_rhs_flt->children.push_back(std::move(lj));
 
+		yaap::OuterJoinSimplification ojs;
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(strict_rhs_flt));
+		auto out = fp.Optimize(ojs.Optimize(std::move(strict_rhs_flt)));
 		assert(out != nullptr);
 		bool saw_left_join = false;
 		std::vector<const yaap::LogicalOperator *> stack{out.get()};
@@ -5520,7 +5540,8 @@ TestSqlsmithRun49844975630Remediation()
 		assert(static_cast<const yaap::LogicalFilter *>(norm_out.get())->expressions.size() == 2);
 
 		yaap::FilterPushdown fp;
-		auto fp_out = fp.Optimize(std::move(norm_out));
+		yaap::PredicateOrdering po;
+		auto fp_out = po.Optimize(fp.Optimize(std::move(norm_out)));
 		assert(fp_out != nullptr && fp_out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		const auto *kept_flt = static_cast<const yaap::LogicalFilter *>(fp_out.get());
 		assert(kept_flt->expressions.size() == 2);
@@ -5842,8 +5863,8 @@ TestSqlsmithRun49844975630Remediation()
 				"sq", "sv", LogicalType::Integer())));
 		root_flt->children.push_back(std::move(sj));
 
-		yaap::FilterPushdown fp;
-		auto root_out = fp.Optimize(std::move(root_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto root_out = sjp.Optimize(std::move(root_flt));
 		assert(root_out != nullptr);
 		std::set<size_t> root_tables;
 		yaap::CollectOutputTables(root_out.get(), root_tables);
@@ -6124,7 +6145,8 @@ TestSqlsmithRun50274457533Remediation()
 		top_flt->children.push_back(std::move(single_j));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto out = fp.Optimize(sjp.Optimize(fp.Optimize(std::move(top_flt))));
 		assert(out != nullptr);
 
 		/* Verify every FILTER/JOIN expression in the rewritten tree only references
@@ -6275,7 +6297,8 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 		top_flt->children.push_back(std::move(outer_single));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto out = fp.Optimize(sjp.Optimize(fp.Optimize(std::move(top_flt))));
 		assert(out != nullptr);
 		verify_all_bindings(out.get());
 	}
@@ -6332,7 +6355,8 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 		outer_flt->children.push_back(std::move(inner_flt));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(outer_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto out = fp.Optimize(sjp.Optimize(fp.Optimize(std::move(outer_flt))));
 		assert(out != nullptr);
 		verify_all_bindings(out.get());
 	}
@@ -6495,7 +6519,8 @@ TestSqlsmithOpenIssues147To152Remediation()
 		top_flt->children.push_back(std::move(sj));
 
 		yaap::FilterPushdown fp;
-		auto out = fp.Optimize(std::move(top_flt));
+		yaap::SingleJoinPlacement sjp;
+		auto out = sjp.Optimize(fp.Optimize(std::move(top_flt)));
 		assert(out != nullptr);
 		assert(out->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 		/* JOIN_SINGLE + filter must now sit on the left arm (below CROSS_PRODUCT). */
@@ -6800,7 +6825,8 @@ TestSqlsmithRun51108224250Remediation()
 		"a", "v", LogicalType::Integer()));
 	top->children.push_back(std::move(ij));
 
-	auto pruned = yaap::PruneUnusedColumnsInPlan(std::move(top));
+	yaap::EmptyProjectionElimination epe;
+	auto pruned = epe.Optimize(yaap::PruneUnusedColumnsInPlan(std::move(top)));
 	assert(pruned && pruned->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 	/* mid_proj (table 104) must have been inlined directly above the SEMI join. */
 	assert(pruned->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
@@ -6882,7 +6908,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 	 *    instance on a plan where JOIN_SINGLE produces table 70 unused above inner projection — the
 	 *    second call must still push the filter through inner projection cleanly! */
 	{
-		yaap::FilterPushdown shared_fp;
+		yaap::SingleJoinPlacement shared_fp;
 
 		auto pos_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 70, 9570u, "pos_t");
 		pos_get->estimated_cardinality = 10;
@@ -7033,7 +7059,8 @@ TestPostPr166ArchitectureCleanupRegressions()
 			"sub", "b_k", LogicalType::Integer()));
 		top->children.push_back(std::move(ij));
 
-		auto pruned = yaap::PruneUnusedColumnsInPlan(std::move(top));
+		yaap::EmptyProjectionElimination epe;
+		auto pruned = epe.Optimize(yaap::PruneUnusedColumnsInPlan(std::move(top)));
 		/* subq_proj (table 124) over FILTER -> CROSS_PRODUCT must be inlined! */
 		std::set<yaap::BindingKey> surviving_refs;
 		yaap::CollectSubtreeBindings(pruned.get(), surviving_refs);
@@ -7105,13 +7132,210 @@ TestPostPr166ArchitectureCleanupRegressions()
 		lim->children.push_back(std::move(proj));
 
 		std::unique_ptr<yaap::LogicalOperator> root = std::move(lim);
-		yaap::PushUnorderedLimitsThroughSingleJoins(root);
+		yaap::LimitPushdown lp;
+		root = lp.Optimize(std::move(root));
 		assert(root && root->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		assert(root->estimated_cardinality == 25);
 		assert(root->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		assert(root->children[0]->estimated_cardinality == 25);
 		assert(root->children[0]->children[0]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
 		assert(root->children[0]->children[0]->estimated_cardinality == 25);
+	}
+}
+
+void
+TestSingleResponsibilityOptimizerPassDecoupling()
+{
+	using yaap::core::LogicalType;
+	using yaap::core::Value;
+
+	auto make_get = [](size_t tid, const char *name) {
+		auto g = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{tid}, static_cast<int>(tid), static_cast<unsigned>(9800u + tid), name);
+		g->estimated_cardinality = 50;
+		g->output_names = {"k"};
+		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		g->projected_columns = {yaap::ProjectionIndex{0}};
+		return g;
+	};
+
+	/* 1. OuterJoinSimplification reduces JOIN_LEFT through intermediate Projection
+	 *    and upper JOIN_INNER condition, and reduces JOIN_FULL one-sidedly. */
+	{
+		auto lj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT);
+		lj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"a", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"b", "k", LogicalType::Integer())));
+		lj->children.push_back(make_get(1, "a"));
+		lj->children.push_back(make_get(2, "b"));
+
+		auto mid_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{10});
+		mid_proj->output_names = {"ak", "bk"};
+		mid_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"a", "k", LogicalType::Integer()));
+		mid_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"b", "k", LogicalType::Integer()));
+		mid_proj->children.push_back(std::move(lj));
+
+		auto upper_ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		upper_ij->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{1}},
+				"p", "bk", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+				"c", "k", LogicalType::Integer())));
+		upper_ij->children.push_back(std::move(mid_proj));
+		upper_ij->children.push_back(make_get(3, "c"));
+
+		yaap::OuterJoinSimplification ojs;
+		auto out = ojs.Optimize(std::move(upper_ij));
+		assert(out && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *inner_j =
+			static_cast<const yaap::LogicalComparisonJoin *>(out->children[0]->children[0].get());
+		assert(inner_j->join_type == yaap::JOIN_INNER);
+
+		auto fj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_FULL);
+		fj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{0}},
+				"l", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{5}, yaap::ProjectionIndex{0}},
+				"r", "k", LogicalType::Integer())));
+		fj->children.push_back(make_get(4, "l"));
+		fj->children.push_back(make_get(5, "r"));
+		auto fj_flt = std::make_unique<yaap::LogicalFilter>();
+		fj_flt->expressions.push_back(yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{5}, yaap::ProjectionIndex{0}},
+				"r", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0"))));
+		fj_flt->children.push_back(std::move(fj));
+		auto fj_out = ojs.Optimize(std::move(fj_flt));
+		assert(fj_out && fj_out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const yaap::LogicalComparisonJoin *>(fj_out->children[0].get())->join_type ==
+			   yaap::JOIN_RIGHT);
+	}
+
+	/* 2. EmptyResultPullup eliminates a statically false UNION ALL branch. */
+	{
+		auto b0 = make_get(20, "u0");
+		auto f0 = std::make_unique<yaap::LogicalFilter>();
+		f0->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
+		f0->children.push_back(std::move(b0));
+
+		auto b1 = make_get(21, "u1");
+		auto setop = std::make_unique<yaap::LogicalSetOperation>(
+			yaap::TableIndex{22}, yaap::SetOperationType::UNION, /*all=*/true);
+		setop->output_names = {"k"};
+		setop->children.push_back(std::move(f0));
+		setop->children.push_back(std::move(b1));
+
+		yaap::EmptyResultPullup erp;
+		auto out = erp.Optimize(std::move(setop));
+		assert(out && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(static_cast<const yaap::LogicalProjection *>(out.get())->table_index.index == 22);
+		assert(out->children.size() == 1 &&
+			   out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+	}
+
+	/* 3. PredicatePropagation derives RHS constant filter across JOIN_LEFT. */
+	{
+		auto l = make_get(30, "l");
+		l->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{30}, yaap::ProjectionIndex{0}},
+				"l", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(42, "42"))));
+		auto r = make_get(31, "r");
+		auto lj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT);
+		lj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{30}, yaap::ProjectionIndex{0}},
+				"l", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{31}, yaap::ProjectionIndex{0}},
+				"r", "k", LogicalType::Integer())));
+		lj->children.push_back(std::move(l));
+		lj->children.push_back(std::move(r));
+
+		yaap::PredicatePropagation pp;
+		auto out = pp.Optimize(std::move(lj));
+		assert(out && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(out->children[1]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+	}
+
+	/* 4. PhysicalPlanNormalizer lowers non-key '=' predicates on null_keys_match
+	 *    PhysicalHashJoin into explicit IS NOT DISTINCT FROM expressions while
+	 *    keeping cross-side hash keys as BOUND_FUNCTION("="). */
+	{
+		auto gl = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{40}, 40, 9840u, "l");
+		gl->estimated_cardinality = 100;
+		gl->output_names = {"k", "v"};
+		gl->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		gl->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+
+		auto gr = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{41}, 41, 9841u, "r");
+		gr->estimated_cardinality = 20;
+		gr->output_names = {"k"};
+		gr->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		gr->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto aj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_ANTI);
+		aj->estimated_cardinality = 80;
+		aj->null_keys_match = true;
+		aj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{40}, yaap::ProjectionIndex{0}},
+				"l", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{41}, yaap::ProjectionIndex{0}},
+				"r", "k", LogicalType::Integer())));
+		aj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{40}, yaap::ProjectionIndex{1}},
+				"l", "v", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()))));
+		aj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{40}, yaap::ProjectionIndex{0}},
+				"l", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{40}, yaap::ProjectionIndex{1}},
+				"l", "v", LogicalType::Integer())));
+		aj->children.push_back(std::move(gl));
+		aj->children.push_back(std::move(gr));
+
+		yaap::PhysicalPlanGenerator ppg;
+		auto phys = ppg.Plan(std::move(aj));
+		assert(phys && phys->type == yaap::PhysicalOperatorType::HASH_JOIN);
+		const auto *hj = static_cast<const yaap::PhysicalHashJoin *>(phys.get());
+		assert(hj->conditions.size() == 3);
+		assert(hj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			   static_cast<const yaap::BoundFunctionExpression *>(hj->conditions[0])->function_name == "=");
+		assert(hj->conditions[1]->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			   static_cast<const yaap::BoundFunctionExpression *>(hj->conditions[1])->function_name == "is_null");
+		assert(hj->conditions[2]->type == yaap::ExpressionType::BOUND_CASE);
 	}
 }
 
@@ -7141,6 +7365,7 @@ main()
 	TestSqlsmithOpenIssues147To152Remediation();
 	TestSqlsmithRun51108224250Remediation();
 	TestPostPr166ArchitectureCleanupRegressions();
+	TestSingleResponsibilityOptimizerPassDecoupling();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }
