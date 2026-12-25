@@ -85,10 +85,18 @@ def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=
 
 
 def assert_error(name, query, expected_substr, expect_yaap=None, extra_setup='', workers_list=(1, 4)):
+    import re
+    is_acl_error = 'permission denied' in expected_substr.lower()
+    has_set_role = bool(re.search(r'(?im)^\s*SET\s+ROLE\s+', extra_setup))
     for workers in workers_list:
         if expect_yaap is not None:
+            explain_setup = (
+                re.sub(r'(?im)^\s*SET\s+ROLE\s+[^;]+;\s*\n?', '', extra_setup)
+                if (is_acl_error and has_set_role)
+                else extra_setup
+            )
             exp_res = checked_sql(
-                setup_prefix(workers=workers, enabled=True, extra=extra_setup)
+                setup_prefix(workers=workers, enabled=True, extra=explain_setup)
                 + f'EXPLAIN (COSTS OFF) {query}'
             )
             has_yaap = 'Planner: YAAP optimizer' in exp_res
@@ -96,6 +104,16 @@ def assert_error(name, query, expected_substr, expect_yaap=None, extra_setup='',
                 raise AssertionError(f'{name} (workers={workers}) fell back to PG:\n{exp_res}')
             if not expect_yaap and has_yaap:
                 raise AssertionError(f'{name} (workers={workers}) planned by YAAP:\n{exp_res}')
+            if is_acl_error and has_set_role:
+                unpriv_exp = run_sql(
+                    setup_prefix(workers=workers, enabled=True, extra=extra_setup)
+                    + f'EXPLAIN (COSTS OFF) {query}'
+                )
+                if unpriv_exp.returncode == 0 or expected_substr.lower() not in unpriv_exp.stderr.lower():
+                    raise AssertionError(
+                        f'{name} (workers={workers}) EXPLAIN as unprivileged role did not fail with "{expected_substr}":\n'
+                        f'stdout={unpriv_exp.stdout}\nstderr={unpriv_exp.stderr}'
+                    )
         res = run_sql(setup_prefix(workers=workers, enabled=True, extra=extra_setup) + query)
         if res.returncode == 0:
             raise AssertionError(
@@ -4460,13 +4478,34 @@ GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
                 False,
             ),
         ):
+            # Superuser EXPLAIN confirms YAAP delegates these shapes to PG;
+            # unprivileged EXPLAIN enforces uniform table ACL_SELECT before
+            # reading pg_statistic/heap samples during plan building; SELECT
+            # delegates to PG and matches PG baseline output.
             assert_parity(
                 qname,
                 qsql,
                 expect_yaap=exp_yaap,
-                extra_setup=role_setup,
+                extra_setup='',
                 workers_list=(1, 2),
             )
+            pg_res = checked_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+            for workers in (1, 2):
+                unpriv_exp = run_sql(
+                    setup_prefix(workers=workers, enabled=True, extra=role_setup)
+                    + f'EXPLAIN (COSTS OFF) {qsql}'
+                )
+                if unpriv_exp.returncode == 0 or 'permission denied for table pg_subscription' not in unpriv_exp.stderr.lower():
+                    raise AssertionError(
+                        f'{qname} (workers={workers}) unprivileged EXPLAIN did not raise 42501:\n'
+                        f'stdout={unpriv_exp.stdout}\nstderr={unpriv_exp.stderr}'
+                    )
+                yaap_res = checked_sql(setup_prefix(workers=workers, enabled=True, extra=role_setup) + qsql)
+                if yaap_res != pg_res:
+                    raise AssertionError(
+                        f'{qname} (workers={workers}) parity mismatch:\n'
+                        f'expected={pg_res!r}\nactual={yaap_res!r}'
+                    )
 
         # 6. Post-review regressions (R1, R2, R3):
         #    - R2: nested pulled-up subquery or single-ref simple CTE wrapping an unpulled
