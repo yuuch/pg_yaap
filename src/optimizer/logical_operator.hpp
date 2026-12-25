@@ -90,15 +90,31 @@ public:
 	LogicalFilter() : LogicalOperator(LogicalOperatorType::LOGICAL_FILTER) {}
 };
 
+/*
+ * Side-effect and evaluation-barrier contract shared by LogicalProjection and
+ * PhysicalProjection.
+ */
+struct ProjectionGuardSpec {
+	bool preserve_throwing_expressions = false;
+	bool is_onetime_gate = false;
+	std::set<size_t> pinned_expression_indices;
+
+	bool BlocksFilterPushdown() const noexcept {
+		return preserve_throwing_expressions && is_onetime_gate;
+	}
+
+	bool IsPinned(size_t idx) const noexcept {
+		return pinned_expression_indices.count(idx) > 0;
+	}
+};
+
 class LogicalProjection : public LogicalOperator {
 public:
 	TableIndex table_index;
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> output_names;
 	std::vector<std::string> output_semantic_keys;
-	bool preserve_throwing_expressions = false;
-	bool is_onetime_gate = false;
-	std::set<size_t> pinned_expression_indices;
+	ProjectionGuardSpec guards;
 	explicit LogicalProjection(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
 };

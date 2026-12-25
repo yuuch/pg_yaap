@@ -24,7 +24,8 @@ struct PgFuncBindingPayload {
 	uint8_t n_args = 0;
 	uint8_t fn_variadic = 0;
 	uint8_t skip_acl_check = 0;
-	uint8_t _pad[2]{};
+	uint8_t has_pg_prosupport = 0;
+	uint8_t _pad[1]{};
 	PgColumnCodecSpec arg_codecs[yaap::core::kSigMaxInlineArgs]{};
 	uint8_t arg_phys[yaap::core::kSigMaxInlineArgs]{};
 };

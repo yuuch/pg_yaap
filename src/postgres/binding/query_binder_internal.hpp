@@ -256,6 +256,7 @@ std::unique_ptr<yaap::Expression> CastOrAdoptType(
     const LogicalType &target,
     TypeRegistry &reg);
 bool ExpressionContainsSubquery(const yaap::Expression *expr);
+void EnsurePgOuterConstEvalValid(const ::Node *raw_expr);
 std::string ExpressionSemanticKey(yaap::Expression *expression);
 std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,

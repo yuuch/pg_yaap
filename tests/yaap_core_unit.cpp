@@ -2296,12 +2296,12 @@ TestPhase1B3NativeBanksAndInt128()
 
 		ExprProgram prog;
 		const uint16_t f_u8 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpU8, "lt", {LogicalType::Tinyint(), LogicalType::Tinyint()}, LogicalType::Boolean(),
+			NativeKernelId::kCmpU8, "lt", {LogicalType::SingleByteChar(), LogicalType::SingleByteChar()}, LogicalType::Boolean(),
 			KernelBindData::Cmp(CmpKind::LT)));
 		const uint16_t f_u32 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 			NativeKernelId::kCmpU32, "gt", {LogicalType::UInteger(), LogicalType::UInteger()}, LogicalType::Boolean(),
 			KernelBindData::Cmp(CmpKind::GT)));
-		std::vector<StepOperand> a8{MakeStepOperand(0, LogicalType::Tinyint()), MakeStepOperand(1, LogicalType::Tinyint())};
+		std::vector<StepOperand> a8{MakeStepOperand(0, LogicalType::SingleByteChar()), MakeStepOperand(1, LogicalType::SingleByteChar())};
 		std::vector<StepOperand> a32{MakeStepOperand(2, LogicalType::UInteger()), MakeStepOperand(3, LogicalType::UInteger())};
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u8, {}, 0, 0, MakeStepOperand(4, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::LT)}, &a8);
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u32, {}, 0, 0, MakeStepOperand(5, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::GT)}, &a32);
@@ -6428,6 +6428,172 @@ TestArchAuditRemediationInvariants()
 	}
 }
 
+static void
+TestArchReviewTransparentCastAndChar1Split()
+{
+	const auto &freg = FunctionRegistry::Instance();
+
+	/* 1. LogicalTypeId::CHAR1 (PostgreSQL single-byte "char") vs signed SQL TINYINT */
+	static_assert(sizeof(LogicalType) == 16, "LogicalType must remain 16-byte POD");
+	const LogicalType c1 = LogicalType::SingleByteChar();
+	const LogicalType ti = LogicalType::Tinyint();
+	assert(c1.id == LogicalTypeId::CHAR1);
+	assert(c1.StoragePhysicalType() == PhysicalType::INT8);
+	assert(c1.IsSingleByteChar());
+	assert(!c1.IsIntegral() && !c1.IsSignedIntegral());
+
+	assert(ti.id == LogicalTypeId::TINYINT);
+	assert(ti.StoragePhysicalType() == PhysicalType::INT8);
+	assert(ti.IsIntegral() && ti.IsSignedIntegral());
+	assert(!ti.IsSingleByteChar());
+
+	const Value vc_hi = Value::SingleByteChar(0xFEu);
+	const Value vt_neg = Value::Tinyint(-2);
+	assert(!vc_hi.IsNull() && vc_hi.HasInt64() && vc_hi.GetInt64() == 254);
+	assert(!vt_neg.IsNull() && vt_neg.HasInt64() && vt_neg.GetInt64() == -2);
+
+	yaap::SynthesizedBinaryBinding c1_cmp{};
+	assert(yaap::TryResolveComparisonBinding("<", c1, c1, c1_cmp));
+	assert(c1_cmp.bound_fn.native_kernel_id == NativeKernelId::kCmpU8);
+
+	yaap::SynthesizedBinaryBinding ti_cmp{};
+	assert(yaap::TryResolveComparisonBinding("<", ti, ti, ti_cmp));
+	assert(ti_cmp.bound_fn.native_kernel_id != NativeKernelId::kCmpU8);
+
+	/* Vectorized GREATEST / LEAST over CHAR1 (unsigned byte) vs TINYINT (signed int8_t) */
+	{
+		ExprProgram prog;
+		const uint16_t f_c1_max = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kMinMax, "greatest", {c1, c1}, c1));
+		const uint16_t f_c1_min = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kMinMax, "least", {c1, c1}, c1));
+		const uint16_t f_ti_max = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kMinMax, "greatest", {ti, ti}, ti));
+		const uint16_t f_ti_min = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kMinMax, "least", {ti, ti}, ti));
+
+		auto add_step = [&](uint16_t fidx, uint8_t is_least, uint16_t s_a, uint16_t s_b, uint16_t s_out, LogicalType lt) {
+			SerializedExprStep st{};
+			st.kind = StepKind::CALL_SCALAR;
+			st.func_binding_idx = fidx;
+			st.bind_data.sub_op = is_least;
+			st.out = MakeStepOperand(s_out, lt);
+			std::vector<StepOperand> args{MakeStepOperand(s_a, lt), MakeStepOperand(s_b, lt)};
+			prog.AppendStep(st, &args);
+		};
+		add_step(f_c1_max, 0, 0, 1, 2, c1);
+		add_step(f_c1_min, 1, 0, 1, 3, c1);
+		add_step(f_ti_max, 0, 0, 1, 4, ti);
+		add_step(f_ti_min, 1, 0, 1, 5, ti);
+		prog.exprs.push_back(BoundExprDesc{0, 4, 5, 0, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		uint8_t *col0 = arena.EnsureUInt8Slot(0);
+		uint8_t *col1 = arena.EnsureUInt8Slot(1);
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		arena.EnsureValiditySlot(1)->set_all_valid();
+		/* 0xFE is 254 as unsigned CHAR1 (> 65 'A'), but -2 as signed TINYINT (< 65)! */
+		col0[0] = 0xFEu;
+		col1[0] = 65u;
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(arena.EnsureUInt8Slot(2)[0] == 0xFEu);
+		assert(arena.EnsureUInt8Slot(3)[0] == 65u);
+		assert(static_cast<int8_t>(arena.EnsureUInt8Slot(4)[0]) == 65);
+		assert(static_cast<int8_t>(arena.EnsureUInt8Slot(5)[0]) == -2);
+	}
+
+	/* 2. IsTransparentCastExprNode rejects narrowing / typmod-enforcing / host-adapter casts
+	 *    even when allow_name_passthrough = true! */
+	{
+		const yaap::ColumnBinding cb{yaap::TableIndex{1}, yaap::ProjectionIndex{0}};
+
+		/* Narrowing int8 -> int4 via BoundFunctionExpression("int4") MUST be rejected! */
+		auto narrow_i8_to_i4 = std::make_unique<yaap::BoundFunctionExpression>(
+			"int4",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastIntToInt, "int4",
+				{LogicalType::Bigint()}, LogicalType::Integer()),
+			LogicalType::Integer());
+		narrow_i8_to_i4->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "x", LogicalType::Bigint()));
+		assert(!IsTransparentCastExprNode(narrow_i8_to_i4.get()));
+		assert(!IsTransparentCastExprNode(narrow_i8_to_i4.get()));
+
+		/* Narrowing int4 -> int2 MUST be rejected! */
+		auto narrow_i4_to_i2 = std::make_unique<yaap::BoundFunctionExpression>(
+			"int2",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastIntToInt, "int2",
+				{LogicalType::Integer()}, LogicalType::Smallint()),
+			LogicalType::Smallint());
+		narrow_i4_to_i2->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "x", LogicalType::Integer()));
+		assert(!IsTransparentCastExprNode(narrow_i4_to_i2.get()));
+
+		/* Narrowing float8 -> float4 MUST be rejected! */
+		auto narrow_f8_to_f4 = std::make_unique<yaap::BoundFunctionExpression>(
+			"float4",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastFloatToFloat, "float4",
+				{LogicalType::Double()}, LogicalType::Real()),
+			LogicalType::Real());
+		narrow_f8_to_f4->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "f", LogicalType::Double()));
+		assert(!IsTransparentCastExprNode(narrow_f8_to_f4.get()));
+
+		/* Narrowing NUMERIC(18,2) -> NUMERIC(5,2) with NUMERIC_TYPMOD MUST be rejected! */
+		BoundFunction bf_num = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastDecToDec, "numeric",
+			{LogicalType::Decimal(18, 2)}, LogicalType::Decimal(5, 2),
+			KernelBindData::NumericTypmod(5, 2));
+		auto narrow_num = std::make_unique<yaap::BoundFunctionExpression>(
+			"numeric", bf_num, LogicalType::Decimal(5, 2));
+		narrow_num->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "d", LogicalType::Decimal(18, 2)));
+		assert(!IsTransparentCastExprNode(narrow_num.get()));
+
+		/* HOST_ADAPTER function named "int8" MUST be rejected! */
+		BoundFunction bf_host;
+		bf_host.provider = FunctionProviderKind::HOST_ADAPTER;
+		bf_host.host_payload = {1};
+		bf_host.signature.name = "int8";
+		bf_host.signature.arg_types = {LogicalType::Integer()};
+		bf_host.signature.return_type = LogicalType::Bigint();
+		auto host_i4_to_i8 = std::make_unique<yaap::BoundFunctionExpression>(
+			"int8", bf_host, LogicalType::Bigint());
+		host_i4_to_i8->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "x", LogicalType::Integer()));
+		assert(!IsTransparentCastExprNode(host_i4_to_i8.get()));
+
+		/* Genuine widening native int4 -> int8 IS transparent! */
+		auto widen_i4_to_i8 = std::make_unique<yaap::BoundFunctionExpression>(
+			"int8",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastIntToInt, "int8",
+				{LogicalType::Integer()}, LogicalType::Bigint()),
+			LogicalType::Bigint());
+		widen_i4_to_i8->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "x", LogicalType::Integer()));
+		assert(IsTransparentCastExprNode(widen_i4_to_i8.get()));
+
+		/* String passthrough varchar -> text IS transparent iff allow_string_casts && allow_name_passthrough */
+		auto str_to_text = std::make_unique<yaap::BoundFunctionExpression>(
+			"text",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kCopySlot, "text",
+				{LogicalType::Varchar()}, LogicalType::Varchar()),
+			LogicalType::Varchar());
+		str_to_text->children.push_back(
+			std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "s", LogicalType::Varchar()));
+		assert(IsTransparentCastExprNode(str_to_text.get()));
+	}
+}
+
 }  // namespace
 
 int
@@ -6465,6 +6631,7 @@ main()
 	TestReviewFixesPass0FusionAndNonThrowing();
 	TestSlicedPerRowScratchReuseAndSelect();
 	TestArchAuditRemediationInvariants();
+	TestArchReviewTransparentCastAndChar1Split();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

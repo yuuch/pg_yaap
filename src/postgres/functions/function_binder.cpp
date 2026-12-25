@@ -635,6 +635,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 	payload.fn_variadic = func_variadic ? 1 : 0;
 	payload.skip_acl_check = force_cstring_return ? 1 : 0;
+	payload.has_pg_prosupport = has_support ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
 	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
@@ -656,7 +657,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.properties.default_null_behavior = is_strict;
 	bf.properties.can_throw_on_active_row = true;
 	bf.properties.leakproof = is_leakproof;
-	bf.properties.has_support_fn = has_support;
+	bf.properties.validates_const_args_on_null = has_support;
 	/* PostgreSQL parallel workers inherit the session execution environment. */
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
 
@@ -828,7 +829,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				else                                                                                    \
 				{                                                                                       \
 					LogicalType wt = LogicalType::Invalid();                                            \
-					if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TINYINT) wt = LogicalType::Tinyint(); \
+					if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::CHAR1) wt = LogicalType::SingleByteChar(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TINYINT) wt = LogicalType::Tinyint(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::SMALLINT) wt = LogicalType::Smallint(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTEGER) wt = LogicalType::Integer(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BIGINT) wt = LogicalType::Bigint(); \
@@ -1579,48 +1581,125 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		}
 		else if (num_kind == BuiltinNumericKind::Lcm)
 		{
-			int max_scale = 0;
-			int sum_prec = 0;
-			for (size_t i = 0; i < arg_types.size(); ++i)
-			{
-				const auto &t = arg_types[i];
-				if (t.id == LogicalTypeId::DECIMAL)
+			auto unwrap_const_arg = [](const yaap::Expression *e) -> const yaap::BoundConstantExpression * {
+				while (e != nullptr && e->type == yaap::ExpressionType::BOUND_CAST)
 				{
-					const yaap::Expression *ch = (i < children.size()) ? children[i].get() : nullptr;
-					const bool is_const =
-						(ch != nullptr && ch->type == yaap::ExpressionType::BOUND_CONSTANT);
-					if (t.IsUnconstrainedDecimal() && !is_const)
+					const auto &cast = static_cast<const yaap::BoundCastExpression &>(*e);
+					if (cast.bound_fn.IsNative() &&
+						(cast.bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret ||
+						 cast.bound_fn.native_kernel_id == NativeKernelId::kCastIntToDec))
 					{
-						throw yaap::UnsupportedQueryException(
-							"Unsupported query shape: unconstrained NUMERIC '" + fname + "' may exceed 128-bit precision");
-					}
-					max_scale = std::max(max_scale, static_cast<int>(t.scale));
-					if (is_const)
-					{
-						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch);
-						if (!c->IsNull())
-						{
-							int digits = 0;
-							for (char ch_c : c->Text())
-							{
-								if (ch_c >= '0' && ch_c <= '9')
-									++digits;
-							}
-							sum_prec += (digits > 0) ? digits : 1;
-						}
+						e = cast.child.get();
 					}
 					else
 					{
-						sum_prec += (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+						break;
 					}
 				}
+				return (e != nullptr && e->type == yaap::ExpressionType::BOUND_CONSTANT)
+					? static_cast<const yaap::BoundConstantExpression *>(e)
+					: nullptr;
+			};
+			auto count_uint128_digits = [](unsigned __int128 v) noexcept -> int {
+				int d = 0;
+				while (v > 0)
+				{
+					++d;
+					v /= 10u;
+				}
+				return d;
+			};
+
+			int max_scale = 0;
+			std::vector<int> operand_int_digits;
+			operand_int_digits.reserve(arg_types.size());
+			for (size_t i = 0; i < arg_types.size(); ++i)
+			{
+				const auto &t = arg_types[i];
+				if (t.id != LogicalTypeId::DECIMAL)
+					continue;
+				const yaap::Expression *ch = (i < children.size()) ? children[i].get() : nullptr;
+				const yaap::BoundConstantExpression *c = unwrap_const_arg(ch);
+				if (t.IsUnconstrainedDecimal() && c == nullptr)
+				{
+					throw yaap::UnsupportedQueryException(
+						"Unsupported query shape: unconstrained NUMERIC '" + fname + "' may exceed 128-bit precision");
+				}
+				if (c != nullptr)
+				{
+					if (c->IsNull())
+						continue;
+					const LogicalType &ct = c->return_type;
+					if (ct.id == LogicalTypeId::DECIMAL)
+					{
+						const int cs = static_cast<int>(ct.scale);
+						if (cs < 0 || cs > 18)
+						{
+							throw yaap::UnsupportedQueryException(
+								"Unsupported query shape: NUMERIC '" + fname + "' constant scale exceeds 128-bit range");
+						}
+						NumericWideInt raw = 0;
+						if (c->val.HasInt128())
+							raw = c->val.GetInt128();
+						else if (c->val.HasInt64())
+							raw = WideIntFromInt64(c->val.GetInt64());
+						else
+							throw yaap::UnsupportedQueryException(
+								"Unsupported query shape: NUMERIC '" + fname + "' constant lacks fixed-point value");
+						if (IsDecimalSpecial(raw))
+							continue;
+						const unsigned __int128 abs_raw = (raw < 0)
+							? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(raw))
+							: static_cast<unsigned __int128>(raw);
+						const unsigned __int128 scale_factor =
+							static_cast<unsigned __int128>(Pow10WideSmall(cs));
+						const int int_digits = count_uint128_digits(abs_raw / scale_factor);
+						max_scale = std::max(max_scale, cs);
+						operand_int_digits.push_back(int_digits);
+					}
+					else if (ct.IsIntegral() && c->val.HasInt64())
+					{
+						const int64_t iv = c->val.GetInt64();
+						const unsigned __int128 abs_iv = (iv < 0)
+							? (static_cast<unsigned __int128>(0) -
+							   static_cast<unsigned __int128>(static_cast<uint64_t>(iv)))
+							: static_cast<unsigned __int128>(static_cast<uint64_t>(iv));
+						operand_int_digits.push_back(count_uint128_digits(abs_iv));
+					}
+					else
+					{
+						const int op_scale = std::clamp<int>(t.scale, 0, 18);
+						const int op_prec = (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+						max_scale = std::max(max_scale, op_scale);
+						operand_int_digits.push_back(std::max(0, op_prec - op_scale));
+					}
+				}
+				else
+				{
+					const int op_scale = static_cast<int>(t.scale);
+					if (op_scale < 0 || op_scale > 18)
+					{
+						throw yaap::UnsupportedQueryException(
+							"Unsupported query shape: NUMERIC '" + fname + "' scale exceeds 128-bit range");
+					}
+					const int op_prec = (t.precision > 0) ? static_cast<int>(t.precision) : 18;
+					max_scale = std::max(max_scale, op_scale);
+					operand_int_digits.push_back(std::max(0, op_prec - op_scale));
+				}
 			}
-			if (sum_prec > 38)
+			/* When operands are scaled to common scale S = max_scale, operand i's
+			 * scaled integer has up to (int_digits_i + S) digits, so the 128-bit
+			 * scaled integer stored in DECIMAL(38, S) for lcm() has up to
+			 * sum_i(int_digits_i + S) decimal digits. */
+			int max_scaled_digits = 0;
+			for (int idig : operand_int_digits)
+				max_scaled_digits += idig + max_scale;
+			if (max_scale > 18 || max_scaled_digits > 38)
 			{
 				throw yaap::UnsupportedQueryException(
 					"Unsupported query shape: NUMERIC '" + fname + "' may exceed 128-bit precision");
 			}
-			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
+			host_result_typmod = PgMakeNumericTypmod(38, max_scale);
 			mark_unconstrained_host_numeric = true;
 		}
 		else if (num_kind == BuiltinNumericKind::PreserveInputScale)
@@ -1716,8 +1795,8 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 
 	if ((src.IsStringLike() && (dst.IsIntegral() || dst.id == LogicalTypeId::BOOLEAN ||
 								dst.IsFloatingPoint() || dst.id == LogicalTypeId::DECIMAL) &&
-		 dst.id != LogicalTypeId::TINYINT && dst.id != LogicalTypeId::UINTEGER) ||
-		(((src.IsIntegral() && src.id != LogicalTypeId::TINYINT && src.id != LogicalTypeId::UINTEGER) ||
+		 dst.id != LogicalTypeId::UINTEGER) ||
+		(((src.IsIntegral() && src.id != LogicalTypeId::UINTEGER) ||
 		  src.id == LogicalTypeId::BOOLEAN ||
 		  src.IsFloatingPoint() || src.id == LogicalTypeId::DECIMAL) &&
 		 dst.id == LogicalTypeId::VARCHAR))

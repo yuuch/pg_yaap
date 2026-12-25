@@ -489,32 +489,49 @@ inline bool
 IsTransparentCastSpec(const yaap::Expression *expr,
 					  const yaap::Expression *child_expr,
 					  NativeKernelId kid,
-					  bool allow_name_passthrough) noexcept
+					  KernelBindData bind_data = KernelBindData::None()) noexcept
 {
 	if (expr == nullptr || child_expr == nullptr)
 		return false;
 	const auto &src = child_expr->return_type;
 	const auto &dst = expr->return_type;
-	/* PG "char" (TINYINT) casts (i4tochar, chartoi4, text_char, char_text)
+	if (!src.IsValid() || !dst.IsValid())
+		return false;
+	/* Single-byte CHAR1 ("char") casts (i4tochar, chartoi4, text_char, char_text)
 	 * change signedness or octal-escape representation and are never transparent
 	 * across different LogicalTypeIds. */
-	if ((src.id == LogicalTypeId::TINYINT ||
-		 dst.id == LogicalTypeId::TINYINT) &&
+	if ((src.id == LogicalTypeId::CHAR1 ||
+		 dst.id == LogicalTypeId::CHAR1) &&
 		src.id != dst.id)
 		return false;
-	if (allow_name_passthrough)
-		return true;
 	switch (kid)
 	{
+		case NativeKernelId::kCopySlot:
 		case NativeKernelId::kCastReinterpret:
 		case NativeKernelId::kCastBpcharTrim:
 		case NativeKernelId::kChar1ByteToStr:
 		case NativeKernelId::kCastIntToDec:
-		case NativeKernelId::kCastDecToDec:
 		case NativeKernelId::kCastIntToFloat:
-		case NativeKernelId::kCastFloatToFloat:
 		case NativeKernelId::kCastDecToFloat:
 			return true;
+		case NativeKernelId::kCastDecToDec:
+			if (src.id != LogicalTypeId::DECIMAL || dst.id != LogicalTypeId::DECIMAL)
+				return false;
+			if (dst.scale < src.scale)
+				return false;
+			if (bind_data.kind == BindDataKind::NUMERIC_TYPMOD)
+			{
+				const int tp = static_cast<int>(bind_data.AsNumericTypmodPrecision());
+				const int ts = static_cast<int>(bind_data.scale);
+				if (src.IsUnconstrainedDecimal() || src.precision == 0 ||
+					ts < static_cast<int>(src.scale) ||
+					(tp - ts) < (static_cast<int>(src.precision) - static_cast<int>(src.scale)))
+					return false;
+			}
+			return true;
+		case NativeKernelId::kCastFloatToFloat:
+			return src.id == dst.id ||
+				   PhysicalTypeByteWidth(dst.physical_type) >= PhysicalTypeByteWidth(src.physical_type);
 		case NativeKernelId::kCastIntToInt:
 		{
 			if (src.id == LogicalTypeId::BOOLEAN ||
@@ -535,12 +552,34 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 inline bool
 IsTransparentCastExprNode(const yaap::BoundFunctionExpression *func) noexcept
 {
-	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+	if (func == nullptr || func->winref != 0 || func->filter_expr != nullptr ||
+		func->children.size() != 1 || func->children[0] == nullptr)
 		return false;
 	const bool by_name = IsTransparentCastFunctionName(func->function_name);
 	if (!by_name && func->function_name != "cast")
 		return false;
-	return IsTransparentCastSpec(func, func->children[0].get(), func->bound_fn.native_kernel_id, by_name);
+	if (func->bound_fn.IsValid())
+	{
+		if (func->bound_fn.provider != FunctionProviderKind::NATIVE)
+			return false;
+		return IsTransparentCastSpec(
+			func, func->children[0].get(), func->bound_fn.native_kernel_id, func->bound_fn.bind_data);
+	}
+	const auto &src = func->children[0]->return_type;
+	const auto &dst = func->return_type;
+	if (!src.IsValid() || !dst.IsValid())
+		return false;
+	if ((src.id == LogicalTypeId::CHAR1 || dst.id == LogicalTypeId::CHAR1) && src.id != dst.id)
+		return false;
+	if (src.id == dst.id)
+		return dst.id != LogicalTypeId::BPCHAR || dst.fixed_byte_len == 0 || dst.fixed_byte_len >= src.fixed_byte_len;
+	if (IsStringCastFunctionName(func->function_name) &&
+		(src.id == LogicalTypeId::VARCHAR || src.id == LogicalTypeId::BPCHAR) &&
+		(dst.id == LogicalTypeId::VARCHAR || (dst.id == LogicalTypeId::BPCHAR && dst.fixed_byte_len == 0)))
+		return true;
+	if (src.IsSignedIntegral() && dst.IsSignedIntegral())
+		return PhysicalTypeByteWidth(dst.physical_type) >= PhysicalTypeByteWidth(src.physical_type);
+	return false;
 }
 
 /* Return true if `cast` is a transparent BOUND_CAST expression node. */
@@ -555,7 +594,10 @@ IsTransparentCastExprNode(const yaap::BoundCastExpression *cast) noexcept
 		const auto &dst = cast->return_type;
 		return src.IsValid() && dst.IsValid() && src.id == dst.id;
 	}
-	return IsTransparentCastSpec(cast, cast->child.get(), cast->bound_fn.native_kernel_id, false);
+	if (cast->bound_fn.provider != FunctionProviderKind::NATIVE)
+		return false;
+	return IsTransparentCastSpec(
+		cast, cast->child.get(), cast->bound_fn.native_kernel_id, cast->bound_fn.bind_data);
 }
 
 /* Strip leading transparent casts around an expression and return the inner expression. */

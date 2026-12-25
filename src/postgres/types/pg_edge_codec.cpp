@@ -126,7 +126,8 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 		switch (type.id)
 		{
 			case LogicalTypeId::BOOLEAN:     spec.pg_type_oid = BOOLOID; break;
-			case LogicalTypeId::TINYINT:     spec.pg_type_oid = CHAROID; break;
+			case LogicalTypeId::CHAR1:       spec.pg_type_oid = CHAROID; break;
+			case LogicalTypeId::TINYINT:     spec.pg_type_oid = INT2OID; break;
 			case LogicalTypeId::SMALLINT:    spec.pg_type_oid = INT2OID; break;
 			case LogicalTypeId::INTEGER:     spec.pg_type_oid = INT4OID; break;
 			case LogicalTypeId::BIGINT:      spec.pg_type_oid = INT8OID; break;
@@ -470,7 +471,8 @@ PgEdgeCodec::PgTypeOidForLogicalType(const LogicalType &type) noexcept
 	switch (type.id)
 	{
 		case LogicalTypeId::BOOLEAN:     return BOOLOID;
-		case LogicalTypeId::TINYINT:     return CHAROID;
+		case LogicalTypeId::CHAR1:       return CHAROID;
+		case LogicalTypeId::TINYINT:     return INT2OID;
 		case LogicalTypeId::SMALLINT:    return INT2OID;
 		case LogicalTypeId::INTEGER:     return INT4OID;
 		case LogicalTypeId::BIGINT:      return INT8OID;
@@ -733,7 +735,7 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 			out_datum = BoolGetDatum(val.GetInt64() != 0);
 			return true;
 		case CHAROID:
-			if (vt.id != LogicalTypeId::TINYINT || !val.HasInt64())
+			if (vt.id != LogicalTypeId::CHAR1 || !val.HasInt64())
 				return false;
 			out_datum = CharGetDatum(static_cast<char>(val.GetInt64()));
 			return true;
@@ -994,9 +996,9 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 		case PhysicalType::INT8:
 			if (is_single_byte_char)
 				return (type_oid == CHAROID)
-					? LogicalType::Tinyint()
+					? LogicalType::SingleByteChar()
 					: LogicalType::Bpchar(1, 0, LogicalType::kFullCaps, true);
-			return (type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Boolean();
+			return (type_oid == CHAROID) ? LogicalType::SingleByteChar() : LogicalType::Boolean();
 		case PhysicalType::INT16:
 			return LogicalType::Smallint();
 		case PhysicalType::INT32:
@@ -2158,8 +2160,11 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		case LogicalTypeId::BOOLEAN:
 			out_val.SetInt64(DatumGetBool(value) ? 1 : 0);
 			return true;
-		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::CHAR1:
 			out_val.SetInt64(static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value))));
+			return true;
+		case LogicalTypeId::TINYINT:
+			out_val.SetInt64(static_cast<int64_t>(static_cast<int8_t>(DatumGetChar(value))));
 			return true;
 		case LogicalTypeId::SMALLINT:
 			out_val.SetInt64(DatumGetInt16(value));

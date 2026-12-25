@@ -118,8 +118,8 @@ check_zero_matches() {
 }
 
 check_zero_matches \
-  "src/core/ and src/optimizer/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, or PG_VERSION_NUM" \
-  "(postgres\.h|pg_yaap_postgres\.h|catalog/pg_|fmgroids\.h|PG_VERSION_NUM|\bOid\b|\bDatum\b|\bFuncExpr\b|\bOpExpr\b)" \
+  "src/core/ and src/optimizer/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, PG_VERSION_NUM, or PG prosupport flags" \
+  "(postgres\.h|pg_yaap_postgres\.h|catalog/pg_|fmgroids\.h|PG_VERSION_NUM|\bOid\b|\bDatum\b|\bFuncExpr\b|\bOpExpr\b|\bprosupport\b|\bhas_support_fn\b)" \
   --glob '*.{h,hpp,c,cpp}' src/core/ src/optimizer/
 
 check_zero_matches \
@@ -481,9 +481,44 @@ check_peer_rule_isolation
 
 check_zero_matches \
   "Removed optimizer compatibility forwarding headers, physical workarounds, and rules/expression/ paths must not be included anywhere" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(planner/planner_normalizer\.hpp|planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
+  '#include\s+[<"](\.\./)*(optimizer/)?(planner/planner_normalizer\.hpp|planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/|rules/predicate/empty_result_propagation\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
+
+check_zero_matches \
+  "LogicalOptimizer driver must schedule only explicit OptimizerRule passes (no direct optimizer/rewrite/ includes)" \
+  '#include\s+[<"](\.\./)*(optimizer/)?rewrite/' \
+  src/optimizer/rules/logical_optimizer.hpp src/optimizer/rules/logical_optimizer.cpp
+
+check_zero_matches \
+  "src/executor/compiler/ must not synthesize new Bound*Expression AST nodes (perform bound AST lowering in PhysicalPlanNormalizer)" \
+  '(make_unique<\s*(yaap::)?(core::)?Bound[A-Za-z0-9_]*Expression|MakeBoundComparison)' \
+  --glob '*.{h,hpp,cpp}' \
+  src/executor/compiler/
+
+check_filter_pushdown_single_responsibility() {
+  local fp_cpp="src/optimizer/rules/predicate/filter_pushdown.cpp"
+  local fpj_cpp="src/optimizer/rules/predicate/filter_pushdown_join.cpp"
+  local max_combined_lines=1100
+  local fp_lines fpj_lines total_lines
+  fp_lines="$(wc -l < "${fp_cpp}" | tr -d ' ')"
+  fpj_lines="$(wc -l < "${fpj_cpp}" | tr -d ' ')"
+  total_lines=$((fp_lines + fpj_lines))
+  if [[ "${total_lines}" -gt "${max_combined_lines}" ]]; then
+    echo "FAIL: ${fp_cpp} (${fp_lines}) + ${fpj_cpp} (${fpj_lines}) = ${total_lines} lines (budget <= ${max_combined_lines}); keep non-pushdown rewrites in dedicated OptimizerRule passes" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_filter_pushdown_single_responsibility
+check_zero_matches \
+  "FilterPushdown must stay a pure predicate-routing pass (no TableIndex allocation, empty-result subtree rewriting, or mark-join normalization)" \
+  '(\bnext_table_index\b|empty_result_rewriter\.hpp|mark_join_normalization\.hpp)' \
+  src/optimizer/rules/predicate/filter_pushdown.hpp \
+  src/optimizer/rules/predicate/filter_pushdown.cpp \
+  src/optimizer/rules/predicate/filter_pushdown_join.hpp \
+  src/optimizer/rules/predicate/filter_pushdown_join.cpp
 
 check_no_raw_executor_ereport() {
   python3 - <<'PYEOF'

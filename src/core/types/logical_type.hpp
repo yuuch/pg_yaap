@@ -35,6 +35,7 @@ enum class LogicalTypeId : uint8_t {
 	LIST = 23,
 	STRUCT = 24,
 	ARRAY = 25,
+	CHAR1 = 26,
 };
 
 enum TypeCapabilityFlags : uint8_t {
@@ -112,6 +113,15 @@ struct LogicalType {
 	{
 		LogicalType t;
 		t.id = LogicalTypeId::TINYINT;
+		t.physical_type = PhysicalType::INT8;
+		t.capabilities = kFullCaps;
+		return t;
+	}
+
+	static constexpr LogicalType SingleByteChar() noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::CHAR1;
 		t.physical_type = PhysicalType::INT8;
 		t.capabilities = kFullCaps;
 		return t;
@@ -400,7 +410,7 @@ struct LogicalType {
 	}
 	constexpr bool IsSingleByteChar() const noexcept
 	{
-		return id == LogicalTypeId::TINYINT ||
+		return id == LogicalTypeId::CHAR1 ||
 			   (id == LogicalTypeId::BPCHAR && (flags & kFlagBpcharSingleByte) != 0);
 	}
 	constexpr bool TrimsTrailingSpaces() const noexcept

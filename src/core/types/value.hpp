@@ -16,6 +16,7 @@ public:
 	static Value Null(LogicalType type = LogicalType::UntypedNull());
 	static Value Boolean(bool v, std::string text = {});
 	static Value Tinyint(int8_t v, std::string text = {});
+	static Value SingleByteChar(uint8_t v, std::string text = {});
 	static Value Smallint(int16_t v, std::string text = {});
 	static Value Integer(int32_t v, std::string text = {});
 	static Value Bigint(int64_t v, std::string text = {});

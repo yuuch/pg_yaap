@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <utility>
 
 namespace yaap {
@@ -16,10 +18,30 @@ namespace yaap {
 namespace {
 
 bool
+EqualsIgnoreCaseAscii(std::string_view s, const char *lit) noexcept
+{
+	if (lit == nullptr)
+		return false;
+	size_t i = 0;
+	for (; i < s.size() && lit[i] != '\0'; ++i)
+	{
+		unsigned char c = static_cast<unsigned char>(s[i]);
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<unsigned char>(c + ('a' - 'A'));
+		unsigned char l = static_cast<unsigned char>(lit[i]);
+		if (l >= 'A' && l <= 'Z')
+			l = static_cast<unsigned char>(l + ('a' - 'A'));
+		if (c != l)
+			return false;
+	}
+	return i == s.size() && lit[i] == '\0';
+}
+
+bool
 IsKnownStringType(core::LogicalType type) noexcept
 {
 	return type.IsStringLike() ||
-		   type.id == core::LogicalTypeId::TINYINT ||
+		   type.id == core::LogicalTypeId::CHAR1 ||
 		   (type.id == core::LogicalTypeId::EXTERNAL &&
 			type.physical_type == core::PhysicalType::FIXED_BYTES);
 }
@@ -109,8 +131,20 @@ IsNullConstantExpr(const Expression *expr) noexcept
 bool
 IsNanConstant(const BoundConstantExpression *c) noexcept
 {
-	return c != nullptr && !c->IsNull() &&
-		   (c->Text() == "NaN" || c->Text() == "nan" || c->Text() == "NAN");
+	if (c == nullptr || c->IsNull())
+		return false;
+	if (c->val.HasFloat64() && std::isnan(c->val.GetFloat64()))
+		return true;
+	if (c->return_type.id == core::LogicalTypeId::DECIMAL)
+	{
+		if (c->val.HasInt128() &&
+			core::DecimalClassify(c->val.GetInt128()) == core::DecimalSpecial::kNaN)
+			return true;
+		if (c->val.HasInt64() &&
+			core::DecimalClassify(c->val.GetInt64()) == core::DecimalSpecial::kNaN)
+			return true;
+	}
+	return EqualsIgnoreCaseAscii(c->Text(), "nan");
 }
 
 bool
@@ -397,8 +431,18 @@ IsExpressionStaticallyFalse(const Expression *expr)
 		return false;
 	if (fn->function_name == "=")
 	{
+		auto extract_int64 = [](const BoundConstantExpression *c, int64_t &out) noexcept -> bool {
+			if (c->return_type.IsIntegral() &&
+				c->return_type.id != core::LogicalTypeId::HUGEINT &&
+				c->val.HasInt64())
+			{
+				out = c->val.GetInt64();
+				return true;
+			}
+			return TryParseStrictInt64(c->Text(), out);
+		};
 		int64_t v0 = 0, v1 = 0;
-		if (TryParseStrictInt64(c0->Text(), v0) && TryParseStrictInt64(c1->Text(), v1))
+		if (extract_int64(c0, v0) && extract_int64(c1, v1))
 			return v0 != v1;
 		const bool both_string_types =
 			IsKnownStringType(c0->return_type) && IsKnownStringType(c1->return_type);
@@ -492,8 +536,16 @@ HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &exprs)
 		if (col->return_type.IsIntegral())
 		{
 			int64_t cv = 0;
-			if (!TryParseStrictInt64(con->Text(), cv))
+			if (con->return_type.IsIntegral() &&
+				con->return_type.id != core::LogicalTypeId::HUGEINT &&
+				con->val.HasInt64())
+			{
+				cv = con->val.GetInt64();
+			}
+			else if (!TryParseStrictInt64(con->Text(), cv))
+			{
 				return false;
+			}
 			auto &b = int_bounds[key];
 			if (op == "=")
 			{
@@ -936,13 +988,19 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->winref != 0 || fn->filter_expr != nullptr)
 				return NullEvalState::UNKNOWN;
-			std::string lname = fn->function_name;
-			std::transform(lname.begin(), lname.end(), lname.begin(),
-						   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+			const bool is_native =
+				fn->bound_fn.IsValid() &&
+				fn->bound_fn.provider == core::FunctionProviderKind::NATIVE;
+			const core::NativeKernelId kid = is_native
+				? fn->bound_fn.native_kernel_id
+				: core::NativeKernelId::kNone;
+			const std::string_view fname = fn->function_name;
 			if (fn->children.size() == 1)
 			{
 				const NullEvalState a0 = EvaluateExprUnderNullTables(fn->children[0].get(), null_tables);
-				if (lname == "is_null" || lname == "is_unknown")
+				if (kid == core::NativeKernelId::kIsNull ||
+					EqualsIgnoreCaseAscii(fname, "is_null") ||
+					EqualsIgnoreCaseAscii(fname, "is_unknown"))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_TRUE;
@@ -950,7 +1008,9 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_FALSE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "is_not_null" || lname == "is_not_unknown")
+				if (kid == core::NativeKernelId::kIsNotNull ||
+					EqualsIgnoreCaseAscii(fname, "is_not_null") ||
+					EqualsIgnoreCaseAscii(fname, "is_not_unknown"))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_FALSE;
@@ -958,7 +1018,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_TRUE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "is_true")
+				if (EqualsIgnoreCaseAscii(fname, "is_true"))
 				{
 					if (a0 == NullEvalState::ALWAYS_TRUE)
 						return NullEvalState::ALWAYS_TRUE;
@@ -966,7 +1026,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_FALSE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "is_not_true")
+				if (EqualsIgnoreCaseAscii(fname, "is_not_true"))
 				{
 					if (a0 == NullEvalState::ALWAYS_TRUE)
 						return NullEvalState::ALWAYS_FALSE;
@@ -974,7 +1034,8 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_TRUE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "is_false")
+				if (kid == core::NativeKernelId::kIsFalse ||
+					EqualsIgnoreCaseAscii(fname, "is_false"))
 				{
 					if (a0 == NullEvalState::ALWAYS_FALSE)
 						return NullEvalState::ALWAYS_TRUE;
@@ -982,7 +1043,8 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_FALSE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "is_not_false")
+				if (kid == core::NativeKernelId::kIsNotFalse ||
+					EqualsIgnoreCaseAscii(fname, "is_not_false"))
 				{
 					if (a0 == NullEvalState::ALWAYS_FALSE)
 						return NullEvalState::ALWAYS_FALSE;
@@ -990,10 +1052,9 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_TRUE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (lname == "bool_not" || lname == "not" ||
-					(fn->bound_fn.IsValid() &&
-					 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
-					 fn->bound_fn.native_kernel_id == core::NativeKernelId::kBoolNot))
+				if (kid == core::NativeKernelId::kBoolNot ||
+					EqualsIgnoreCaseAscii(fname, "bool_not") ||
+					EqualsIgnoreCaseAscii(fname, "not"))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_NULL;
@@ -1004,10 +1065,8 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 					return NullEvalState::UNKNOWN;
 				}
 			}
-			if (lname == "coalesce" ||
-				(fn->bound_fn.IsValid() &&
-				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
-				 fn->bound_fn.native_kernel_id == core::NativeKernelId::kCoalesce))
+			if (kid == core::NativeKernelId::kCoalesce ||
+				EqualsIgnoreCaseAscii(fname, "coalesce"))
 			{
 				bool all_null = true;
 				bool all_never_true = true;
@@ -1028,18 +1087,28 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 					return NullEvalState::NEVER_TRUE;
 				return NullEvalState::UNKNOWN;
 			}
+			const bool is_distinct_cmp =
+				is_native &&
+				fn->bound_fn.bind_data.kind == core::BindDataKind::CMP &&
+				(fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_DISTINCT ||
+				 fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_NOT_DISTINCT);
 			const bool is_non_strict_special =
-				lname == "is_distinct_from" ||
-				lname == "is_not_distinct_from" ||
-				lname == "nullif";
+				is_distinct_cmp ||
+				kid == core::NativeKernelId::kNullIf ||
+				kid == core::NativeKernelId::kMinMax ||
+				kid == core::NativeKernelId::kInConstSet ||
+				EqualsIgnoreCaseAscii(fname, "is_distinct") ||
+				EqualsIgnoreCaseAscii(fname, "is_not_distinct") ||
+				EqualsIgnoreCaseAscii(fname, "is_distinct_from") ||
+				EqualsIgnoreCaseAscii(fname, "is_not_distinct_from") ||
+				EqualsIgnoreCaseAscii(fname, "nullif");
+			const bool is_strict_op_sym =
+				fname == "=" || fname == "<>" || fname == "!=" ||
+				fname == "<" || fname == "<=" || fname == ">" || fname == ">=";
 			const bool is_strict =
 				!is_non_strict_special &&
-				(lname == "=" || lname == "<>" || lname == "!=" ||
-				 lname == "<" || lname == "<=" || lname == ">" || lname == ">=" ||
-				 (fn->bound_fn.IsValid() &&
-				  fn->bound_fn.properties.default_null_behavior &&
-				  !(fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
-					fn->bound_fn.native_kernel_id == core::NativeKernelId::kInConstSet)));
+				(is_strict_op_sym ||
+				 (fn->bound_fn.IsValid() && fn->bound_fn.properties.default_null_behavior));
 			if (is_strict)
 			{
 				for (const auto &ch : fn->children)

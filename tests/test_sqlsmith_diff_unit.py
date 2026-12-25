@@ -1157,6 +1157,20 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         self.assertEqual(out_real_xx.category, BUG_INTERNAL_ERROR)
         self.assertEqual(out_real_xx.bug_status, BUG_INTERNAL_ERROR)
 
+        # Deterministic subquery returning non-empty rows in PG must NOT excuse a host XX000 on YAAP.
+        sql_det_nonempty_subq = (
+            "SELECT t.id FROM t WHERE pg_catalog.bpchar('abc', (SELECT max(id) FROM t), true) = 'abc'"
+        )
+        h_det_xx = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[(1,)]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="invalid memory alloc request size 2147483647"),
+        )
+        out_det_xx = h_det_xx.evaluate_statement(
+            sql_det_nonempty_subq, analyze_sql_determinism(sql_det_nonempty_subq), recover_on_crash=False
+        )
+        self.assertEqual(out_det_xx.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_det_xx.bug_status, BUG_INTERNAL_ERROR)
+
         # #176: Self-terminating backend functions (pg_terminate_backend) are skipped before execution.
         sql_term = "VALUES (pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()))"
         term_props = analyze_sql_determinism(sql_term)

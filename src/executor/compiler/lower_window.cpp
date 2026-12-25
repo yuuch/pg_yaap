@@ -89,35 +89,126 @@ CompileWindowNode(const PhysicalWindow &window,
 		return false;
 	}
 
-	std::vector<ColumnRef> kept_child_cols;
-	std::vector<ColumnSchema> kept_child_schema;
-	std::vector<yaap::PhysicalOperator::OutputColumn> kept_child_outputs;
-	if (window.has_required_child_bindings && !window.required_child_bindings.empty())
+	/*
+	 * Derive pass-through child outputs directly from PhysicalWindow::outputs,
+	 * and buffer in the Window TDC layout only:
+	 *   1. pass-through child columns exposed in window.outputs, plus
+	 *   2. direct child column references in partitions / orders / window_exprs.
+	 * Raw child columns consumed exclusively by window.pre_projections are
+	 * evaluated in the streaming pre-projection mid-op ahead of the breaker and
+	 * do not enter the Window TDC layout.
+	 */
+	std::vector<ColumnRef> out_child_cols;
+	std::vector<ColumnSchema> out_child_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> out_child_outputs;
+	if (window.outputs.empty())
 	{
-		auto is_req = [&](const ColumnRef &b) {
-			for (const auto &rb : window.required_child_bindings)
+		out_child_cols = child.cols;
+		out_child_schema = child.schema;
+		out_child_outputs = child.outputs;
+	}
+	else
+	{
+		auto is_pass_through = [&](const ColumnRef &b) {
+			for (const auto &oc : window.outputs)
 			{
-				if (rb == b)
+				if (oc.binding.table_index != window.table_index && oc.binding == b)
 					return true;
 			}
 			return false;
 		};
 		for (size_t i = 0; i < child.cols.size() && i < child.schema.size(); ++i)
 		{
-			if (is_req(child.cols[i]))
+			if (is_pass_through(child.cols[i]))
+			{
+				out_child_cols.push_back(child.cols[i]);
+				out_child_schema.push_back(child.schema[i]);
+				if (i < child.outputs.size())
+					out_child_outputs.push_back(child.outputs[i]);
+			}
+		}
+	}
+
+	std::vector<ColumnRef> kept_child_cols = out_child_cols;
+	std::vector<ColumnSchema> kept_child_schema = out_child_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> kept_child_outputs = out_child_outputs;
+	auto add_direct_child_ref = [&](const Expression *expr) {
+		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
+		if (col_expr == nullptr)
+			return;
+		ColumnRef ref{};
+		const ColumnSchema *col = nullptr;
+		if (!((LookupNamedExprInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) && col != nullptr) ||
+		      (LookupBindingColumn(col_expr->binding, child.cols, child.schema, ref, col) && col != nullptr)))
+			return;
+		for (const auto &existing : kept_child_cols)
+		{
+			if (existing == ref)
+				return;
+		}
+		for (size_t i = 0; i < child.cols.size() && i < child.schema.size(); ++i)
+		{
+			if (child.cols[i] == ref)
 			{
 				kept_child_cols.push_back(child.cols[i]);
 				kept_child_schema.push_back(child.schema[i]);
 				if (i < child.outputs.size())
 					kept_child_outputs.push_back(child.outputs[i]);
+				return;
 			}
 		}
-	}
-	if (kept_child_cols.empty())
+	};
+	for (const Expression *p : window.partitions)
+		add_direct_child_ref(p);
+	for (const Expression *o : window.orders)
+		add_direct_child_ref(o);
+	for (const auto &we : window.window_exprs)
 	{
-		kept_child_cols = child.cols;
-		kept_child_schema = child.schema;
-		kept_child_outputs = child.outputs;
+		for (const Expression *a : we.args)
+			add_direct_child_ref(a);
+		add_direct_child_ref(we.filter_expr);
+	}
+
+	/*
+	 * TupleDataLayout requires >= 1 column (non-zero row_width). When a 0-key,
+	 * 0-arg window such as ROW_NUMBER() OVER () passes through zero child
+	 * columns and has no pre-projections, retain a single narrowest fixed-width
+	 * child column for TDC row framing without buffering wide/string columns.
+	 */
+	if (kept_child_cols.empty() && window.pre_projections.empty() &&
+	    !child.cols.empty() && !child.schema.empty())
+	{
+		auto phys_width_rank = [](yaap::core::PhysicalType pt) noexcept -> int {
+			switch (pt)
+			{
+				case yaap::core::PhysicalType::BOOL:
+				case yaap::core::PhysicalType::INT8:    return 1;
+				case yaap::core::PhysicalType::INT16:   return 2;
+				case yaap::core::PhysicalType::INT32:
+				case yaap::core::PhysicalType::UINT32:
+				case yaap::core::PhysicalType::FLOAT32: return 4;
+				case yaap::core::PhysicalType::INT64:
+				case yaap::core::PhysicalType::FLOAT64: return 8;
+				case yaap::core::PhysicalType::INT128:  return 16;
+				case yaap::core::PhysicalType::STRING:  return 1000;
+				default:                                return 500;
+			}
+		};
+		size_t best_idx = 0;
+		int best_rank = phys_width_rank(child.schema[0].storage_phys);
+		for (size_t i = 1; i < child.cols.size() && i < child.schema.size(); ++i)
+		{
+			const int r = phys_width_rank(child.schema[i].storage_phys);
+			if (r < best_rank)
+			{
+				best_rank = r;
+				best_idx = i;
+			}
+		}
+		kept_child_cols.push_back(child.cols[best_idx]);
+		kept_child_schema.push_back(child.schema[best_idx]);
+		if (best_idx < child.outputs.size())
+			kept_child_outputs.push_back(child.outputs[best_idx]);
 	}
 
 	std::vector<ColumnRef> effective_cols = kept_child_cols;
@@ -570,9 +661,9 @@ CompileWindowNode(const PhysicalWindow &window,
 		win_desc.body.window.rank_limit = window.rank_limit;
 		out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
 	}
-	out.cols = std::move(kept_child_cols);
-	out.schema = std::move(kept_child_schema);
-	out.outputs = std::move(kept_child_outputs);
+	out.cols = std::move(out_child_cols);
+	out.schema = std::move(out_child_schema);
+	out.outputs = std::move(out_child_outputs);
 	for (size_t w = 0; w < n_wfuncs; ++w)
 	{
 		const yaap::ColumnBinding wb{window.table_index, yaap::ProjectionIndex{w}};

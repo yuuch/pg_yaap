@@ -1148,11 +1148,17 @@ JoinOrderOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		return nullptr;
 	}
 	plan = PushInnerJoinsBelowLeftJoins(std::move(plan), stats_provider_);
-	std::set<const LogicalComparisonJoin *> pushed_semis;
-	plan = PushSelectiveSemiJoinsDown(std::move(plan), pushed_semis, stats_provider_);
-	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis, stats_provider_);
-	if (!pushed_semis.empty())
-		PruneDanglingSemiReferences(rewritten, pushed_semis);
+	{
+		std::set<const LogicalComparisonJoin *> pre_pushed_semis;
+		plan = PushSelectiveSemiJoinsDown(std::move(plan), pre_pushed_semis, stats_provider_);
+		if (!pre_pushed_semis.empty())
+			PruneDanglingSemiReferences(plan, pre_pushed_semis);
+	}
+	std::set<const LogicalComparisonJoin *> post_pushed_semis;
+	auto rewritten = PushSelectiveSemiJoinsDown(
+		Rewrite(std::move(plan)), post_pushed_semis, stats_provider_);
+	if (!post_pushed_semis.empty())
+		PruneDanglingSemiReferences(rewritten, post_pushed_semis);
 	NormalizeJoinCardinality(rewritten.get());
 	return rewritten;
 }

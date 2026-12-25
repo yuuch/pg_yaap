@@ -428,7 +428,7 @@ std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-	projection->preserve_throwing_expressions =
+	projection->guards.preserve_throwing_expressions =
 		preserve_targetlist_throwing_exprs_ && pg_query->setOperations == nullptr;
 	ListCell *lc;
 	foreach(lc, pg_query->targetList)
@@ -444,7 +444,7 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		const yaap::LogicalOperator *prev_input = input.get();
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
 			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
-		if (projection->preserve_throwing_expressions && input.get() != prev_input)
+		if (projection->guards.preserve_throwing_expressions && input.get() != prev_input)
 		{
 			bool pin_promoted = false;
 			for (const yaap::LogicalOperator *cur = input.get();
@@ -490,7 +490,7 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 				}
 			}
 			if (pin_promoted)
-				projection->pinned_expression_indices.insert(projection->expressions.size());
+				projection->guards.pinned_expression_indices.insert(projection->expressions.size());
 		}
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(

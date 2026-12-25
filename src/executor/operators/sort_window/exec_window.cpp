@@ -26,6 +26,7 @@ using namespace window_detail;
 
 WindowLocalSinkState::~WindowLocalSinkState()
 {
+	unordered_key_counts.Release();
 	if (dsa == nullptr)
 		return;
 	for (size_t p = 0; p < writers.size() && p < initialized.size(); ++p)
@@ -267,12 +268,10 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		 * track per-key counts in O(1) and skip already-full partitions without
 		 * scattering or sorting rejected rows.
 		 */
-		if (!local.unordered_fast_path_overflowed &&
-			global.n_order_keys == 0 &&
+		if (global.n_order_keys == 0 &&
 			wf_kind == WindowFuncKind::ROW_NUMBER &&
 			global.n_partition_keys == 1)
 		{
-			static constexpr size_t kMaxUnorderedKeyCountEntries = 65536u;
 			const TdcColumnDesc &pk_col = layout->columns[global.partition_keys[0]];
 			const bool fixed_key =
 				pk_col.kind == TdcColumnKind::UINT8 ||
@@ -318,25 +317,8 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 							default:
 								break;
 						}
-						auto it = local.unordered_key_counts.find(key_bits);
-						if (it == local.unordered_key_counts.end())
-						{
-							if (local.unordered_key_counts.size() >= kMaxUnorderedKeyCountEntries)
-							{
-								PgUnorderedMap<uint64_t, uint64_t>(
-									local.unordered_key_counts.get_allocator())
-									.swap(local.unordered_key_counts);
-								local.unordered_fast_path_overflowed = true;
-								break;
-							}
-							local.unordered_key_counts.emplace(key_bits, 1u);
-						}
-						else
-						{
-							if (it->second >= global.rank_limit)
-								continue;
-							++it->second;
-						}
+						if (!local.unordered_key_counts.TryAdmit(key_bits, global.rank_limit, budget))
+							continue;
 					}
 					const uint32_t part = static_cast<uint32_t>(
 						HashChunkPartitionKeys(layout, global.partition_keys, 1, in, i) & mask);
@@ -346,43 +328,6 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 					uint8_t *row = nullptr;
 					AcquireWindowTdcAppendSlot(ctx, budget, local, part, heap, &store, &row, local_spill);
 					Scatter(layout, store, row, in, i);
-				}
-				if (!local.unordered_fast_path_overflowed)
-					return SinkResultType::NEED_MORE_INPUT;
-				/* Fall through for remaining rows [i..in.count) using topk_bufs. */
-				const size_t base_prune_thresh = local.topk_base_prune_thresh;
-				const size_t bucket_cap_bytes = local.topk_bucket_max_bytes;
-				for (; i < in.count; ++i)
-				{
-					if (PipelineCancelRequestedEvery(ctx, i))
-						return SinkResultType::FINISHED;
-					const uint32_t part = static_cast<uint32_t>(
-						HashChunkPartitionKeys(layout, global.partition_keys, 1, in, i) & mask);
-					auto &buf = local.topk_bufs[part];
-					const uint32_t row_str_bytes = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
-					if (buf.row_count > 0 &&
-					    buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
-					{
-						PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
-							global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
-						if (buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
-						{
-							FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
-							buf.next_prune_at = base_prune_thresh;
-						}
-					}
-					ScatterChunkRowToLocalBuffer(layout, in, i, buf);
-					if (buf.row_count >= buf.next_prune_at ||
-					    buf.row_bytes.size() + buf.str_heap.size() >= bucket_cap_bytes)
-					{
-						PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
-							global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
-						if (buf.row_bytes.size() + buf.str_heap.size() >= bucket_cap_bytes)
-						{
-							FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
-							buf.next_prune_at = base_prune_thresh;
-						}
-					}
 				}
 				return SinkResultType::NEED_MORE_INPUT;
 			}
@@ -453,6 +398,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	auto &global = static_cast<WindowGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
+	local.unordered_key_counts.Release();
 	const uint32_t nparts = global.payload->partition_count;
 	const dsa_pointer arena_dp =
 		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
@@ -489,6 +435,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
+	PgVector<WindowLocalTopKBuffer>().swap(local.topk_bufs);
 	if (local.spill_store)
 		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;

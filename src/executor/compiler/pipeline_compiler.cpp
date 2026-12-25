@@ -247,16 +247,25 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			return CompileProjectionNode(static_cast<const PhysicalProjection &>(op), lctx, out);
 
 		case PhysicalOperatorType::HASH_GROUP_BY:
+		{
+			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
 			return CompileHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), lctx, out);
+		}
 
 		case PhysicalOperatorType::DISTINCT:
+		{
+			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
 			return CompileDistinctNode(static_cast<const PhysicalDistinct &>(op), lctx, out);
+		}
 
 		case PhysicalOperatorType::SET_OPERATION:
 			return CompileSetOperationNode(static_cast<const PhysicalSetOperation &>(op), lctx, out);
 
 		case PhysicalOperatorType::WINDOW:
+		{
+			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
 			return CompileWindowNode(static_cast<const PhysicalWindow &>(op), lctx, out);
+		}
 
 		case PhysicalOperatorType::HASH_JOIN:
 			return CompileHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, out);
@@ -284,7 +293,10 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			return CompileCteScanNode(static_cast<const PhysicalCTEScan &>(op), lctx, out);
 
 		case PhysicalOperatorType::ORDER_BY:
+		{
+			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
 			return CompileOrderByNode(static_cast<const PhysicalOrderBy &>(op), lctx, out);
+		}
 
 		case PhysicalOperatorType::LIMIT:
 			return CompileLimitNode(static_cast<const PhysicalLimit &>(op), lctx, out);

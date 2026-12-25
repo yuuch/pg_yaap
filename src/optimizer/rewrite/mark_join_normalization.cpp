@@ -272,7 +272,7 @@ PushExistsStyleMarkFilterIntoProjection(
 	auto projection_plan = std::move(filter_plan->children[0]);
 	auto *projection = static_cast<LogicalProjection *>(projection_plan.get());
 	if (projection->children.size() != 1 || !projection->children[0] ||
-		(projection->preserve_throwing_expressions && projection->is_onetime_gate))
+		projection->guards.BlocksFilterPushdown())
 	{
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
 	}

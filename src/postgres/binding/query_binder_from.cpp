@@ -923,7 +923,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			return;
 		std::vector<ProducedOutput> old_outs = branch_outs;
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		proj->preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
+		proj->guards.preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
 		proj->output_semantic_keys.reserve(col_count);
 		proj->expressions.reserve(col_count);

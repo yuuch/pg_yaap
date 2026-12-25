@@ -88,7 +88,7 @@ TypeBinder::TryBindType(uint32_t type_oid,
 	switch (canonical)
 	{
 		case BOOLOID:        lt = LogicalType::Boolean(); break;
-		case CHAROID:        lt = LogicalType::Tinyint(); break;
+		case CHAROID:        lt = LogicalType::SingleByteChar(); break;
 		case INT2OID:        lt = LogicalType::Smallint(); break;
 		case INT4OID:        lt = LogicalType::Integer(); break;
 		case INT8OID:        lt = LogicalType::Bigint(); break;

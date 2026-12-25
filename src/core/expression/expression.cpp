@@ -662,8 +662,10 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 			out.rhs_cast_type = common;
 		kid = core::NativeKernelId::kCmpU8;
 	}
-	else if (common.id == core::LogicalTypeId::SMALLINT)
+	else if (common.id == core::LogicalTypeId::TINYINT ||
+			 common.id == core::LogicalTypeId::SMALLINT)
 	{
+		common = core::LogicalType::Smallint();
 		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
 			out.lhs_cast_type = common;
 		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
@@ -1136,15 +1138,9 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 					if (src.id == LogicalTypeId::BOOLEAN ||
 						dst.id == LogicalTypeId::BOOLEAN)
 						return false;
-					return (src.id == LogicalTypeId::SMALLINT &&
-							(dst.id == LogicalTypeId::SMALLINT ||
-							 dst.id == LogicalTypeId::INTEGER ||
-							 dst.id == LogicalTypeId::BIGINT)) ||
-						   (src.id == LogicalTypeId::INTEGER &&
-							(dst.id == LogicalTypeId::INTEGER ||
-							 dst.id == LogicalTypeId::BIGINT)) ||
-						   (src.id == LogicalTypeId::BIGINT &&
-							dst.id == LogicalTypeId::BIGINT);
+					return src.IsSignedIntegral() && dst.IsSignedIntegral() &&
+						   PhysicalTypeByteWidth(dst.physical_type) >=
+							   PhysicalTypeByteWidth(src.physical_type);
 				case NativeKernelId::kCastIntToDec:
 					return src.IsSignedIntegral() &&
 						   dst.id == LogicalTypeId::DECIMAL &&
