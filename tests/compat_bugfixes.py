@@ -5858,6 +5858,75 @@ ANALYZE r516_c4097, r516_reg;
         workers_list=(1, 4),
     )
 
+    # #195: Partitioned WINDOW under soft_limit=1MB must size partition fanout by soft_limit
+    #       to avoid thrash-spilling ~270k tiny tail descriptors and O(N^2) eviction scans.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS r517_win_src, r517_win_j2, r517_win_cust, r517_win_ext CASCADE;
+CREATE TABLE r517_win_src (id int NOT NULL);
+INSERT INTO r517_win_src SELECT g FROM generate_series(1, 2047) g;
+CREATE TABLE r517_win_j2 (k2 int NOT NULL, v2 int NOT NULL);
+INSERT INTO r517_win_j2 SELECT (g % 20) + 1, g FROM generate_series(1, 300) g;
+CREATE TABLE r517_win_cust (c_custkey int NOT NULL, c_nationkey int);
+INSERT INTO r517_win_cust SELECT g, g % 5 FROM generate_series(1, 16) g;
+CREATE TABLE r517_win_ext (id int NOT NULL, i2 smallint);
+INSERT INTO r517_win_ext SELECT g, g::smallint FROM generate_series(1, 6) g;
+ANALYZE r517_win_src, r517_win_j2, r517_win_cust, r517_win_ext;
+""")
+    assert_parity(
+        'r517_issue195_window_soft_limit_no_thrash_hang',
+        'SELECT pg_catalog.min(CAST((SELECT i2 FROM r517_win_ext LIMIT 1 OFFSET 11) AS int2)) '
+        '       OVER (PARTITION BY subq_0.c0, subq_0.c0, subq_0.c0, subq_0.c0 ORDER BY subq_0.c0) AS c0 '
+        'FROM ( '
+        '  SELECT ref_1.v2 AS c0 '
+        '  FROM r517_win_src AS ref_0 '
+        '  INNER JOIN (r517_win_j2 AS ref_1 INNER JOIN r517_win_cust AS ref_2 ON ref_1.k2 = ref_2.c_custkey) ON TRUE '
+        '  WHERE ref_2.c_nationkey IS NOT NULL '
+        ') AS subq_0 LIMIT 68;',
+        expect_yaap=True,
+        extra_setup=(
+            force_bounded
+            + "SET pg_yaap.memory_limit = '64';\n"
+            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET statement_timeout = '5000';\n"
+        ),
+        workers_list=(1, 2, 4),
+    )
+
+    # #196: LEFT_DELIM_HASH_JOIN (SEMI, !dependent, !null_keys_match, !has_branch_guard)
+    #       must push pure-left predicates down to the left input instead of re-evaluating
+    #       them per (probe, build) pair inside EvaluateJoinFilter.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS r517_jl, r517_li, r517_ord CASCADE;
+CREATE TABLE r517_jl (k int, tag text);
+INSERT INTO r517_jl VALUES (1,'a'),(1,'b'),(2,'c'),(3,'d'),(4,NULL),(NULL,'n1'),(NULL,'n2'),(5,'only_left');
+CREATE TABLE r517_li (l_returnflag text);
+INSERT INTO r517_li SELECT 'A' FROM generate_series(1, 720);
+CREATE TABLE r517_ord (o_orderstatus text);
+INSERT INTO r517_ord SELECT 'O' FROM generate_series(1, 240);
+ANALYZE r517_jl, r517_li, r517_ord;
+""")
+    assert_parity(
+        'r517_issue196_delim_semi_push_left_filter',
+        'SELECT subq_0.c5, subq_0.c6 '
+        'FROM ( '
+        '  SELECT ref_0.grp AS c5, ref_1.tag AS c6 '
+        '  FROM r516_c4097 AS ref_0 LEFT JOIN r517_jl AS ref_1 ON TRUE '
+        '  WHERE EXISTS (SELECT ref_2.l_returnflag, ref_0.val FROM r517_li AS ref_2 '
+        '                WHERE ref_1.tag !~* ref_1.tag LIMIT 168) '
+        '  LIMIT 140 '
+        ') AS subq_0 '
+        'WHERE (SELECT o_orderstatus FROM r517_ord LIMIT 1 OFFSET 5) !~* subq_0.c6 '
+        'LIMIT 79;',
+        expect_yaap=True,
+        extra_setup=(
+            force_strict
+            + "SET statement_timeout = '5000';\n"
+        ),
+        workers_list=(1, 2),
+    )
+
     # Post-PR #175 architectural review regressions:
     # (a) Untyped CASE mixing 32-integer-digit NUMERIC(38, 6) and 10-scale NUMERIC(20, 10)
     #     exceeds 38 combined fixed-point digits (42 > 38) and in strict mode promotes

@@ -156,7 +156,8 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 		if (budget != nullptr && budget->hard_limit > 0 && ctx.control != nullptr)
 		{
 			/* Bound worst-case concurrent writable tails (workers * parts * seg_bytes)
-			 * to <= 25% of hard_limit while preserving 64 buckets whenever headroom allows. */
+			 * to <= min(25% of hard_limit, soft_limit) while preserving 64 buckets
+			 * whenever headroom allows. */
 			const dsa_pointer base_arena = ctx.control->shared_segment_arena_root;
 			const auto *arena = DsaPointerIsValid(base_arena)
 				? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, base_arena)
@@ -164,7 +165,9 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 			const uint64_t seg_bytes = (arena != nullptr && arena->segment_size > 0)
 				? static_cast<uint64_t>(arena->segment_size)
 				: (256ULL * 1024ULL);
-			const uint64_t max_tail_bytes = budget->hard_limit / 4u;
+			uint64_t max_tail_bytes = budget->hard_limit / 4u;
+			if (budget->soft_limit > 0 && budget->soft_limit < max_tail_bytes)
+				max_tail_bytes = budget->soft_limit;
 			const uint64_t denom = workers * seg_bytes;
 			const uint64_t fit_parts = (denom > 0) ? (max_tail_bytes / denom) : 64u;
 			while (parts > 4u && parts > fit_parts)

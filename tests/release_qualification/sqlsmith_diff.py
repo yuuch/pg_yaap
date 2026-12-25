@@ -1004,10 +1004,10 @@ def _is_valid_unordered_limit_runtime_error(sqlstate: str, error_msg: str) -> bo
     or empty-subquery/unused-window short-circuiting).
 
     Includes data/cardinality/format errors, row-driven catalog lookup errors
-    (42P01 undefined_table / 42704 undefined_object), row-driven encoding
-    conversion errors (0A000 from to_ascii on non-ASCII rows), and 55000
-    prerequisite-state errors, while NEVER excusing privilege bypasses (42501),
-    resource/cancel errors (53*/57*), or YAAP internal errors.
+    (3F000 invalid_schema_name / 42P01 undefined_table / 42704 undefined_object),
+    row-driven encoding conversion errors (0A000 from to_ascii on non-ASCII rows),
+    and 55000 prerequisite-state errors, while NEVER excusing privilege bypasses
+    (42501), resource/cancel errors (53*/57*), or YAAP internal errors.
     """
     if _has_yaap_engine_error_marker(error_msg):
         return False
@@ -1015,7 +1015,7 @@ def _is_valid_unordered_limit_runtime_error(sqlstate: str, error_msg: str) -> bo
         return True
     if sqlstate == "0A000":
         return "encoding conversion" in error_msg.lower()
-    return sqlstate in {"42P01", "42704", "55000"}
+    return sqlstate in {"3F000", "42P01", "42704", "55000"}
 
 
 def _classify_psycopg_error(
@@ -2263,12 +2263,15 @@ class SqlsmithHarness:
 
             # Stricter ACL enforcement on YAAP: PostgreSQL's planner can skip
             # checking privileges on dead subqueries/functions via version-specific
-            # IS_DUMMY_REL / pull_up_subqueries heuristics. YAAP enforces ACLs
-            # uniformly across referenced relations/functions and never emulates
-            # PG dummy-rel ACL skipping. The reverse direction (PG raises 42501
-            # while YAAP succeeds or raises another error) MUST remain a bug.
+            # IS_DUMMY_REL / pull_up_subqueries / eval_const_expressions heuristics.
+            # YAAP enforces ACLs uniformly across referenced relations/functions
+            # (including during EXPLAIN, which surfaces as actual_path == "error"
+            # with exp_res.sqlstate == "42501") and never emulates PG dummy-rel
+            # ACL skipping. The reverse direction (PG raises 42501 while YAAP
+            # succeeds or raises another error) MUST remain a bug.
             if (
-                actual_path == "yaap"
+                actual_path in ("yaap", "error")
+                and (actual_path == "yaap" or exp_res.sqlstate == "42501")
                 and (not yaap_res.ok)
                 and yaap_res.sqlstate == "42501"
                 and not _has_yaap_engine_error_marker(yaap_res.error_msg)

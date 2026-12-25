@@ -594,6 +594,55 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_strict_vs_0a.category, STATUS_SKIP_STRICT_ACL)
         self.assertIsNone(out_strict_vs_0a.bug_status)
 
+        # 9. YAAP strict ACL enforced during EXPLAIN (actual_path="error", exp_res=42501)
+        #    vs PG ok / 22000 / 22023 skips as STATUS_SKIP_STRICT_ACL (PR #192 EXPLAIN ACL).
+        exp_42501 = SessionResult(
+            ok=False, sqlstate="42501", error_msg="permission denied for function pg_current_logfile"
+        )
+        for pg_res in (
+            SessionResult(ok=True, rows=[]),
+            SessionResult(ok=False, sqlstate="22000", error_msg="range constructor flags argument must not be null"),
+            SessionResult(ok=False, sqlstate="22023", error_msg="argument list must have even number of elements"),
+        ):
+            h_exp_acl = self._make_mock_harness(
+                pg_res=pg_res,
+                yaap_res=SessionResult(
+                    ok=False, sqlstate="42501", error_msg="permission denied for function pg_current_logfile"
+                ),
+                explain_res=exp_42501,
+            )
+            out_exp_acl = h_exp_acl.evaluate_statement(
+                "SELECT CASE WHEN TRUE THEN NULL ELSE pg_catalog.pg_current_logfile() END",
+                analyze_sql_determinism("SELECT CASE WHEN TRUE THEN NULL ELSE pg_catalog.pg_current_logfile() END"),
+                recover_on_crash=False,
+            )
+            self.assertEqual(out_exp_acl.category, STATUS_SKIP_STRICT_ACL)
+            self.assertIsNone(out_exp_acl.bug_status)
+
+        # 10. Non-42501 EXPLAIN error must NOT excuse a YAAP 42501 mismatch, and
+        #     PG 42501 vs YAAP ok under EXPLAIN error must remain BUG_ERROR_MISMATCH.
+        h_exp_other = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for function f"),
+            explain_res=SessionResult(ok=False, sqlstate="42601", error_msg="syntax error"),
+        )
+        out_exp_other = h_exp_other.evaluate_statement(
+            sql_acl, analyze_sql_determinism(sql_acl), recover_on_crash=False
+        )
+        self.assertEqual(out_exp_other.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_exp_other.bug_status, BUG_ERROR_MISMATCH)
+
+        h_exp_bypass = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for function f"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            explain_res=exp_42501,
+        )
+        out_exp_bypass = h_exp_bypass.evaluate_statement(
+            sql_acl, analyze_sql_determinism(sql_acl), recover_on_crash=False
+        )
+        self.assertEqual(out_exp_bypass.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_exp_bypass.bug_status, BUG_ERROR_MISMATCH)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:
@@ -1121,6 +1170,7 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         for pg_code, pg_msg in (
             ("0A000", "encoding conversion from UTF8 to ASCII not supported"),
             ("21000", "more than one row returned by a subquery used as an expression"),
+            ("3F000", 'schema "15" does not exist'),
             ("42704", 'unrecognized configuration parameter "bad_flags"'),
             ("XX000", "invalid memory alloc request size 2147483647"),
         ):
