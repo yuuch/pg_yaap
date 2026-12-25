@@ -190,12 +190,8 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 	MemoryContext volatile eval_mcxt = eval_mcxt_raw;
 	const volatile bool owns_temp_mcxt = owns_temp_mcxt_raw;
 	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(eval_mcxt);
-	volatile bool pg_err = false;
-	volatile bool cpp_err = false;
-	volatile uint8_t cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
-	volatile int err_sqlstate = 0;
-	char err_msg[512];
-	err_msg[0] = '\0';
+	ErrorData *volatile captured_edata = nullptr;
+	std::exception_ptr cpp_exc;
 
 	PG_TRY();
 	{
@@ -204,46 +200,29 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 			body(eval_mcxt);
 			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
 		}
-		catch (const CoreEvalError &e)
+		catch (...)
 		{
 			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
-			cpp_err = true;
-			cpp_err_code = static_cast<uint8_t>(e.code());
-			err_sqlstate = e.host_sqlstate();
-			std::snprintf(err_msg, sizeof(err_msg), "%s",
-						  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation failed");
-		}
-		catch (const std::exception &e)
-		{
-			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
-			cpp_err = true;
-			cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
-			err_sqlstate = 0;
-			std::snprintf(err_msg, sizeof(err_msg), "%s",
-						  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation exception");
+			cpp_exc = std::current_exception();
 		}
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(old_mcxt);
-		pg_err = true;
-		ErrorData *edata = CopyErrorData();
+		MemoryContextSwitchTo(TopMemoryContext);
+		captured_edata = CopyErrorData();
 		FlushErrorState();
+		MemoryContextSwitchTo(old_mcxt);
 		if (owns_temp_mcxt)
 			MemoryContextDelete(eval_mcxt);
 		else
 			MemoryContextReset(eval_mcxt);
-		err_sqlstate = edata->sqlerrcode;
-		std::snprintf(err_msg, sizeof(err_msg), "%s",
-					  (edata->message != nullptr) ? edata->message : "PostgreSQL function evaluation failed");
-		FreeErrorData(edata);
 	}
 	PG_END_TRY();
 
-	if (pg_err)
-		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
-	if (cpp_err)
-		throw CoreEvalError(static_cast<CoreErrorCode>(cpp_err_code), err_msg, err_sqlstate);
+	if (captured_edata != nullptr)
+		throw PgKernelErrorException(captured_edata);
+	if (cpp_exc)
+		std::rethrow_exception(cpp_exc);
 }
 
 inline void
@@ -348,10 +327,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	MemoryContext volatile target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
 	Oid fn_oid = static_cast<Oid>(payload_.func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
-	volatile bool pg_err = false;
-	volatile int err_sqlstate = 0;
-	char err_msg[512];
-	err_msg[0] = '\0';
+	ErrorData *volatile captured_edata = nullptr;
 
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
@@ -393,19 +369,15 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(old_mcxt);
-		pg_err = true;
-		ErrorData *edata = CopyErrorData();
+		MemoryContextSwitchTo(TopMemoryContext);
+		captured_edata = CopyErrorData();
 		FlushErrorState();
-		err_sqlstate = edata->sqlerrcode;
-		std::snprintf(err_msg, sizeof(err_msg), "%s",
-					  (edata->message != nullptr) ? edata->message : "PostgreSQL function lookup failed");
-		FreeErrorData(edata);
+		MemoryContextSwitchTo(old_mcxt);
 	}
 	PG_END_TRY();
 
-	if (pg_err)
-		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+	if (captured_edata != nullptr)
+		throw PgKernelErrorException(captured_edata);
 }
 
 void
@@ -555,6 +527,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
 		for (uint16_t i = 0; i < active_count; ++i)
 		{
+			if ((i & 127u) == 0u && i > 0u)
+				MemoryContextReset(eval_mcxt);
 			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
 			bool strict_null = false;
 			for (uint8_t a = 0; a < step.n_args; ++a)
@@ -587,14 +561,12 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			Datum res = FunctionCallInvoke(fcinfo);
 			PgEdgeCodec::DecodeDatumToEvalSlot(
 				payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
-			if (((i + 1u) & 127u) == 0u)
-				MemoryContextReset(eval_mcxt);
 		}
 	});
 }
 
 PgArrayConstructFunction::PgArrayConstructFunction(PgArrayConstructPayloadHeader header,
-												   std::vector<PgColumnCodecSpec> arg_codecs,
+												   yaap::core::CoreHostVector<PgColumnCodecSpec> arg_codecs,
 												   const FunctionProperties &properties)
 	: HostScalarFunction(properties),
 	  header_(header),
@@ -620,10 +592,10 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 		return;
 
 	const uint16_t n_elems = header_.n_elems;
-	std::vector<StepOperand> arg_ops(n_elems);
-	std::vector<uint8_t> arg_const(n_elems, 0);
-	std::vector<uint8_t> arg_const_null(n_elems, 0);
-	std::vector<const ::yaap::core::EvalValidityMask *> arg_validity(n_elems, nullptr);
+	yaap::core::CoreHostVector<StepOperand> arg_ops(n_elems);
+	yaap::core::CoreHostVector<uint8_t> arg_const(n_elems, 0);
+	yaap::core::CoreHostVector<uint8_t> arg_const_null(n_elems, 0);
+	yaap::core::CoreHostVector<const ::yaap::core::EvalValidityMask *> arg_validity(n_elems, nullptr);
 	for (uint16_t a = 0; a < n_elems; ++a)
 	{
 		arg_ops[a] = program.GetArg(step, static_cast<uint8_t>(a));
@@ -643,8 +615,22 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 	arena->ClearConstant(step.out.slot);
 	(void) arena->EnsureValiditySlot(step.out.slot);
 
-	std::vector<Datum> datums(std::max<uint16_t>(1, n_elems));
-	std::unique_ptr<bool[]> nulls(new bool[std::max<uint16_t>(1, n_elems)]());
+	yaap::core::CoreHostVector<Datum> datums(std::max<uint16_t>(1, n_elems));
+	yaap::core::CoreHostVector<bool> nulls_vec(std::max<uint16_t>(1, n_elems), false);
+	auto *nulls_raw = static_cast<bool *>(
+		yaap::core::GetDefaultChunkAllocatorOps()->alloc_aligned(
+			yaap::core::GetDefaultChunkAllocatorOps()->capture_context(),
+			sizeof(bool) * std::max<uint16_t>(1, n_elems),
+			alignof(bool),
+			true));
+	struct ScopedChunkBoolBuf {
+		bool *ptr = nullptr;
+		~ScopedChunkBoolBuf() noexcept {
+			if (ptr != nullptr)
+				yaap::core::GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+		}
+	} nulls_guard{nulls_raw};
+	(void) nulls_vec;
 	const Oid elem_oid = static_cast<Oid>(header_.elem_type_oid);
 	const int dims[1] = {static_cast<int>(n_elems)};
 	const int lbound[1] = {1};
@@ -658,7 +644,7 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 				const bool is_n = (arg_const[a] != 0)
 					? (arg_const_null[a] != 0)
 					: (arg_validity[a] != nullptr && arg_validity[a]->row_is_null(row));
-				nulls[a] = is_n;
+				nulls_raw[a] = is_n;
 				if (is_n)
 				{
 					datums[a] = (Datum) 0;
@@ -672,7 +658,7 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 			ArrayType *arr = (n_elems == 0)
 				? construct_empty_array(elem_oid)
 				: construct_md_array(datums.data(),
-									 nulls.get(),
+									 nulls_raw,
 									 1,
 									 const_cast<int *>(dims),
 									 const_cast<int *>(lbound),
@@ -682,8 +668,7 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 									 header_.typalign);
 			PgEdgeCodec::DecodeDatumToEvalSlot(
 				header_.return_codec, PointerGetDatum(arr), false, *arena, step.out, row);
-			if (((i + 1u) & 127u) == 0u)
-				MemoryContextReset(eval_mcxt);
+			MemoryContextReset(eval_mcxt);
 		}
 	});
 }
@@ -700,10 +685,7 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	int16 *volatile typlen_ptr = &typlen_;
 	bool *volatile typbyval_ptr = &typbyval_;
 	char *volatile typalign_ptr = &typalign_;
-	volatile bool pg_err = false;
-	volatile int err_sqlstate = 0;
-	char err_msg[512];
-	err_msg[0] = '\0';
+	ErrorData *volatile captured_edata = nullptr;
 
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
@@ -733,19 +715,15 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(old_mcxt);
-		pg_err = true;
-		ErrorData *edata = CopyErrorData();
+		MemoryContextSwitchTo(TopMemoryContext);
+		captured_edata = CopyErrorData();
 		FlushErrorState();
-		err_sqlstate = edata->sqlerrcode;
-		std::snprintf(err_msg, sizeof(err_msg), "%s",
-					  (edata->message != nullptr) ? edata->message : "PostgreSQL ScalarArrayOp lookup failed");
-		FreeErrorData(edata);
+		MemoryContextSwitchTo(old_mcxt);
 	}
 	PG_END_TRY();
 
-	if (pg_err)
-		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+	if (captured_edata != nullptr)
+		throw PgKernelErrorException(captured_edata);
 }
 
 void
@@ -796,6 +774,7 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 
 		for (uint16_t i = 0; i < active_count; ++i)
 		{
+			MemoryContextReset(eval_mcxt);
 			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
 			const bool arr_is_null = arg_const[1]
 				? arg_const_null[1]
@@ -814,8 +793,6 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 			{
 				out_p[row] = use_or ? 0u : 1u;
 				out_validity->set_valid(row);
-				if (((i + 1u) & 127u) == 0u)
-					MemoryContextReset(eval_mcxt);
 				continue;
 			}
 
@@ -825,8 +802,6 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 			if (lhs_is_null && fn_strict)
 			{
 				out_validity->set_null(row);
-				if (((i + 1u) & 127u) == 0u)
-					MemoryContextReset(eval_mcxt);
 				continue;
 			}
 
@@ -918,9 +893,6 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 				out_p[row] = result ? 1u : 0u;
 				out_validity->set_valid(row);
 			}
-
-			if (((i + 1u) & 127u) == 0u)
-				MemoryContextReset(eval_mcxt);
 		}
 	});
 }
@@ -933,6 +905,15 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 										  void *bind_memory_ctx) const
 {
 	(void) signature;
+	MemoryContext target_mcxt = bind_memory_ctx != nullptr
+		? static_cast<MemoryContext>(bind_memory_ctx)
+		: CurrentMemoryContext;
+	MemoryContext saved_mcxt = MemoryContextSwitchTo(target_mcxt);
+	struct RestoreMcxtGuard {
+		MemoryContext old_ctx;
+		~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(old_ctx); }
+	} restore_guard{saved_mcxt};
+
 	if (IsPgArrayConstructPayload(host_payload, host_payload_len))
 	{
 		PgArrayConstructPayloadHeader hdr{};
@@ -942,7 +923,7 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 			static_cast<size_t>(hdr.n_elems) * sizeof(PgColumnCodecSpec);
 		if (host_payload_len != expected_len)
 			return nullptr;
-		std::vector<PgColumnCodecSpec> arg_codecs(hdr.n_elems);
+		yaap::core::CoreHostVector<PgColumnCodecSpec> arg_codecs(hdr.n_elems);
 		if (hdr.n_elems > 0)
 			std::memcpy(arg_codecs.data(),
 						host_payload + sizeof(PgArrayConstructPayloadHeader),
@@ -955,7 +936,7 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 		PgScalarArrayOpPayload payload{};
 		std::memcpy(&payload, host_payload, sizeof(payload));
 		return std::make_unique<PgScalarArrayOpFunction>(
-			payload, properties, static_cast<MemoryContext>(bind_memory_ctx));
+			payload, properties, target_mcxt);
 	}
 	if (!IsPgScalarFuncPayload(host_payload, host_payload_len))
 		return nullptr;
@@ -963,7 +944,7 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 	PgFuncBindingPayload payload{};
 	std::memcpy(&payload, host_payload, sizeof(PgFuncBindingPayload));
 	return std::make_unique<PgScalarFunction>(
-		payload, properties, static_cast<MemoryContext>(bind_memory_ctx));
+		payload, properties, target_mcxt);
 }
 
 int

@@ -769,36 +769,64 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 				rewrite_slot(we.filter_expr);
 			}
 			const std::string& fn = we.function_name;
-			if (fn == "lag" || fn == "lead") {
+			const bool is_lag_lead =
+			    we.kind == WindowFunctionKind::LAG ||
+			    we.kind == WindowFunctionKind::LEAD ||
+			    (we.kind == WindowFunctionKind::UNKNOWN && (fn == "lag" || fn == "lead"));
+			const bool is_nth_val =
+			    we.kind == WindowFunctionKind::NTH_VALUE ||
+			    (we.kind == WindowFunctionKind::UNKNOWN && fn == "nth_value");
+			const bool is_single_arg_nav =
+			    we.kind == WindowFunctionKind::FIRST_VALUE ||
+			    we.kind == WindowFunctionKind::LAST_VALUE ||
+			    we.kind == WindowFunctionKind::NTILE ||
+			    (we.kind == WindowFunctionKind::UNKNOWN &&
+			     (fn == "first_value" || fn == "last_value" || fn == "ntile"));
+			const bool is_no_arg_rank =
+			    we.kind == WindowFunctionKind::ROW_NUMBER ||
+			    we.kind == WindowFunctionKind::RANK ||
+			    we.kind == WindowFunctionKind::DENSE_RANK ||
+			    we.kind == WindowFunctionKind::COUNT_STAR ||
+			    we.kind == WindowFunctionKind::PERCENT_RANK ||
+			    we.kind == WindowFunctionKind::CUME_DIST;
+			if (is_lag_lead) {
 				if (!we.args.empty()) {
 					rewrite_slot(we.args[0]);
 				}
 				if (we.args.size() >= 3) {
 					rewrite_slot(we.args[2]);
 				}
-			} else if (fn == "nth_value") {
+			} else if (is_nth_val) {
 				if (we.args.size() >= 1) {
 					rewrite_slot(we.args[0]);
 				}
 				if (we.args.size() >= 2) {
 					rewrite_slot(we.args[1]);
 				}
-			} else if (fn == "first_value" || fn == "last_value" || fn == "ntile") {
+			} else if (is_single_arg_nav) {
 				if (!we.args.empty()) {
 					rewrite_slot(we.args[0]);
 				}
-			} else if (fn == "sum" || fn == "count" || fn == "avg" || fn == "min" || fn == "max") {
-				if (!we.args.empty() && we.args[0] != nullptr &&
-				    we.args[0]->type != ExpressionType::BOUND_COLUMN_REF) {
-					if (orig_filter != nullptr && we.args[0]->type != ExpressionType::BOUND_CONSTANT) {
-						const core::LogicalType lt = we.args[0]->return_type;
-						auto wrapped = wrap_with_filter(orig_filter.get(), we.args[0]->Copy());
-						const ColumnBinding b = InternPhysicalPreProjection(
-						    win.pre_projections, win, has_ti, pre_ti, next_synth_ti, std::move(wrapped));
-						we.args[0] = win.OwnExpression(
-						    std::make_unique<BoundColumnRefExpression>(b, "win_pre", "in", lt));
-					} else {
-						rewrite_slot(we.args[0]);
+			} else if (!is_no_arg_rank &&
+			           (we.kind == WindowFunctionKind::SUM ||
+			            we.kind == WindowFunctionKind::COUNT ||
+			            we.kind == WindowFunctionKind::AVG ||
+			            we.kind == WindowFunctionKind::MIN ||
+			            we.kind == WindowFunctionKind::MAX ||
+			            fn == "sum" || fn == "count" || fn == "avg" || fn == "min" || fn == "max" ||
+			            (we.kind == WindowFunctionKind::UNKNOWN && !we.args.empty()))) {
+				for (Expression*& arg : we.args) {
+					if (arg != nullptr && arg->type != ExpressionType::BOUND_COLUMN_REF) {
+						if (orig_filter != nullptr && arg->type != ExpressionType::BOUND_CONSTANT) {
+							const core::LogicalType lt = arg->return_type;
+							auto wrapped = wrap_with_filter(orig_filter.get(), arg->Copy());
+							const ColumnBinding b = InternPhysicalPreProjection(
+							    win.pre_projections, win, has_ti, pre_ti, next_synth_ti, std::move(wrapped));
+							arg = win.OwnExpression(
+							    std::make_unique<BoundColumnRefExpression>(b, "win_pre", "in", lt));
+						} else {
+							rewrite_slot(arg);
+						}
 					}
 				}
 			}
@@ -1317,6 +1345,10 @@ void NormalizePhysicalPlan(PhysicalOperator &root) {
 	size_t next_synth_ti = max_ti + 1;
 	NormalizePhysicalHashJoinKeysTree(root, next_synth_ti);
 	NormalizePhysicalPreProjectionsTree(root, next_synth_ti);
+	PrunePhysicalPlanColumns(root, nullptr);
+}
+
+void PrunePhysicalColumns(PhysicalOperator &root) {
 	PrunePhysicalPlanColumns(root, nullptr);
 }
 

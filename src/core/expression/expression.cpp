@@ -956,6 +956,90 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 namespace core {
 
 bool
+IsBoundAggregateKernelNonThrowing(const yaap::BoundAggregateExpression &agg,
+								  bool allow_single_table_i16_sum_i64) noexcept
+{
+	if (agg.bound_agg.is_generic_callback)
+		return false;
+	bool agg_safe = agg.bound_agg.IsCountStar() ||
+					agg.bound_agg.IsCount() ||
+					agg.bound_agg.IsRegrCount() ||
+					agg.bound_agg.IsMin() ||
+					agg.bound_agg.IsMax() ||
+					agg.bound_agg.IsBoolAnd() ||
+					agg.bound_agg.IsBoolOr() ||
+					agg.bound_agg.IsBitwise();
+	if (!agg_safe && agg.children.size() == 1 && agg.children[0] != nullptr)
+	{
+		const auto &arg_lt = agg.children[0]->return_type;
+		const auto &ret_lt = agg.return_type;
+		const int max_ret_digits =
+			(ret_lt.physical_type == PhysicalType::INT128) ? 38 : 18;
+		if ((agg.bound_agg.IsAvg() ||
+			 agg.bound_agg.IsStddevSamp() ||
+			 agg.bound_agg.IsStddevPop()) &&
+			ret_lt.id == LogicalTypeId::DECIMAL &&
+			ret_lt.scale >= 0)
+		{
+			/* DecimalAccum192 accumulates exact 192-bit sums (never overflowing
+			 * for <= 2^61-1 rows of <= 128-bit inputs); stddev of values in
+			 * [-M, M] is bounded by sqrt(2)*M (at most +1 integer digit). */
+			const int extra_digit = agg.bound_agg.IsAvg() ? 0 : 1;
+			if ((arg_lt.id == LogicalTypeId::SMALLINT ||
+				 arg_lt.id == LogicalTypeId::INTEGER ||
+				 arg_lt.id == LogicalTypeId::BIGINT) &&
+				19 + extra_digit + static_cast<int>(ret_lt.scale) <= max_ret_digits)
+			{
+				agg_safe = true;
+			}
+			else if (arg_lt.id == LogicalTypeId::DECIMAL &&
+					 !arg_lt.IsUnconstrainedDecimal() &&
+					 arg_lt.precision >= 1 && arg_lt.precision <= 38 &&
+					 arg_lt.scale >= 0 &&
+					 static_cast<int>(arg_lt.precision) + extra_digit +
+						 std::max(0, static_cast<int>(ret_lt.scale) - static_cast<int>(arg_lt.scale)) <=
+						 max_ret_digits)
+			{
+				agg_safe = true;
+			}
+		}
+		else if (agg.bound_agg.IsSum())
+		{
+			if (allow_single_table_i16_sum_i64 &&
+				arg_lt.id == LogicalTypeId::SMALLINT &&
+				ret_lt.id == LogicalTypeId::BIGINT)
+			{
+				/* Single-table scan (<= ~2^37 tuples on PostgreSQL) of int16 (+/-32768)
+				 * fits inside signed int64 (+/-9.22e18). */
+				agg_safe = true;
+			}
+			else if (ret_lt.id == LogicalTypeId::DECIMAL &&
+					 ret_lt.physical_type == PhysicalType::INT128 &&
+					 ret_lt.scale >= 0)
+			{
+				/* 128-bit DECIMAL holds +/-1.70e38; up to 10^19 rows of 64-bit signed
+				 * integers or constrained DECIMAL(p<=18, s) cannot overflow INT128. */
+				if ((arg_lt.id == LogicalTypeId::SMALLINT ||
+					 arg_lt.id == LogicalTypeId::INTEGER ||
+					 arg_lt.id == LogicalTypeId::BIGINT) &&
+					ret_lt.scale == 0)
+				{
+					agg_safe = true;
+				}
+				else if (arg_lt.id == LogicalTypeId::DECIMAL &&
+						 !arg_lt.IsUnconstrainedDecimal() &&
+						 arg_lt.precision >= 1 && arg_lt.precision <= 18 &&
+						 ret_lt.scale == arg_lt.scale)
+				{
+					agg_safe = true;
+				}
+			}
+		}
+	}
+	return agg_safe;
+}
+
+bool
 IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 							bool allow_window_ref,
 							bool allow_single_table_i16_sum_i64) noexcept
@@ -1090,82 +1174,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
-			bool agg_safe = agg->bound_agg.IsCountStar() ||
-							agg->bound_agg.IsCount() ||
-							agg->bound_agg.IsRegrCount() ||
-							agg->bound_agg.IsMin() ||
-							agg->bound_agg.IsMax() ||
-							agg->bound_agg.IsBoolAnd() ||
-							agg->bound_agg.IsBoolOr() ||
-							agg->bound_agg.IsBitwise();
-			if (!agg_safe && agg->children.size() == 1 && agg->children[0] != nullptr)
-			{
-				const auto &arg_lt = agg->children[0]->return_type;
-				const auto &ret_lt = agg->return_type;
-				const int max_ret_digits =
-					(ret_lt.physical_type == PhysicalType::INT128) ? 38 : 18;
-				if ((agg->bound_agg.IsAvg() ||
-					 agg->bound_agg.IsStddevSamp() ||
-					 agg->bound_agg.IsStddevPop()) &&
-					ret_lt.id == LogicalTypeId::DECIMAL &&
-					ret_lt.scale >= 0)
-				{
-					/* DecimalAccum192 accumulates exact 192-bit sums (never overflowing
-					 * for <= 2^61-1 rows of <= 128-bit inputs); stddev of values in
-					 * [-M, M] is bounded by sqrt(2)*M (at most +1 integer digit). */
-					const int extra_digit = agg->bound_agg.IsAvg() ? 0 : 1;
-					if ((arg_lt.id == LogicalTypeId::SMALLINT ||
-						 arg_lt.id == LogicalTypeId::INTEGER ||
-						 arg_lt.id == LogicalTypeId::BIGINT) &&
-						19 + extra_digit + static_cast<int>(ret_lt.scale) <= max_ret_digits)
-					{
-						agg_safe = true;
-					}
-					else if (arg_lt.id == LogicalTypeId::DECIMAL &&
-							 !arg_lt.IsUnconstrainedDecimal() &&
-							 arg_lt.precision >= 1 && arg_lt.precision <= 38 &&
-							 arg_lt.scale >= 0 &&
-							 static_cast<int>(arg_lt.precision) + extra_digit +
-								 std::max(0, static_cast<int>(ret_lt.scale) - static_cast<int>(arg_lt.scale)) <=
-								 max_ret_digits)
-					{
-						agg_safe = true;
-					}
-				}
-				else if (agg->bound_agg.IsSum())
-				{
-					if (allow_single_table_i16_sum_i64 &&
-						arg_lt.id == LogicalTypeId::SMALLINT &&
-						ret_lt.id == LogicalTypeId::BIGINT)
-					{
-						/* Single-table scan (<= ~2^37 tuples on PostgreSQL) of int16 (+/-32768)
-						 * fits inside signed int64 (+/-9.22e18). */
-						agg_safe = true;
-					}
-					else if (ret_lt.id == LogicalTypeId::DECIMAL &&
-							 ret_lt.physical_type == PhysicalType::INT128 &&
-							 ret_lt.scale >= 0)
-					{
-						/* 128-bit DECIMAL holds +/-1.70e38; up to 10^19 rows of 64-bit signed
-						 * integers or constrained DECIMAL(p<=18, s) cannot overflow INT128. */
-						if ((arg_lt.id == LogicalTypeId::SMALLINT ||
-							 arg_lt.id == LogicalTypeId::INTEGER ||
-							 arg_lt.id == LogicalTypeId::BIGINT) &&
-							ret_lt.scale == 0)
-						{
-							agg_safe = true;
-						}
-						else if (arg_lt.id == LogicalTypeId::DECIMAL &&
-								 !arg_lt.IsUnconstrainedDecimal() &&
-								 arg_lt.precision >= 1 && arg_lt.precision <= 18 &&
-								 ret_lt.scale == arg_lt.scale)
-						{
-							agg_safe = true;
-						}
-					}
-				}
-			}
-			if (!agg_safe)
+			if (!IsBoundAggregateKernelNonThrowing(*agg, allow_single_table_i16_sum_i64))
 				return false;
 			for (const auto &ch : agg->children)
 				if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))

@@ -412,6 +412,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	AbstractLeaderOutputSession &leader_session = *leader_session_owner;
 
 	bool success = false;
+	const auto saved_dec_special = yaap::core::decimal_special::CaptureState();
 	PG_TRY();
 	{
 		/* Return from the lambda, then restore PG exception stacks at END_TRY. */
@@ -1097,7 +1098,6 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			jit_exec_active = false;
 			pg_yaap_jit_leave_execution();
 		}
-		yaap::core::decimal_special::Detach();
 		DestroyRuntimeDsm(state);
 		state->plan_mode = PG_YAAP_PLAN_NONE;
 		return true;
@@ -1142,7 +1142,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			jit_exec_active = false;
 			pg_yaap_jit_leave_execution();
 		}
-		yaap::core::decimal_special::Detach();
+		yaap::core::decimal_special::RestoreState(saved_dec_special);
 		/*
 		 * Bug L: do NOT DestroyLeaderMemoryContext here. PG_RE_THROW
 		 * longjmps over C++ destructors, so PgVector containers above

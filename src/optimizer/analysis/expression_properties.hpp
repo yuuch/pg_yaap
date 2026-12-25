@@ -37,6 +37,7 @@ bool ExprMayThrow(const Expression *expr) noexcept;
 bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 
 bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
+bool CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept;
 
 enum class NullEvalState : uint8_t {
 	ALWAYS_NULL = 0,

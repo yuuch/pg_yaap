@@ -1129,7 +1129,7 @@ ExecuteMergePathTask(ExecCtx &ctx,
 /* -------------------------------------------------------------------------
  * OrderMergeStreamState (owned by OrderLocalSourceState during GetData)
  * ------------------------------------------------------------------------- */
-struct OrderMergeStreamState {
+struct OrderMergeStreamState : public PgMemoryContextObject {
 	bool                            sequential_mode = true;
 	PgVector<SortKeyDesc>           synth_keys;
 	const SortKeyDesc              *eff_keys = nullptr;

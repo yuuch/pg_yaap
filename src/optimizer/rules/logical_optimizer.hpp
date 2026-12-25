@@ -25,6 +25,4 @@ private:
 	const PartitionPruner *partition_pruner_ = nullptr;
 };
 
-using OptimizerCore = LogicalOptimizer;
-
 }  // namespace yaap

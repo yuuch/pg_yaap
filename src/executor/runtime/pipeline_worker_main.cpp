@@ -149,7 +149,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			for (;;)
 			{
 				ResetLatch(MyLatch);
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (WorkerShutdownRequested(ctl))
 					break;
 				const uint32_t active = pg_atomic_read_membarrier_u32(&ctl->epoch_active);
@@ -325,6 +325,7 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     }
     PG_CATCH();
     {
+        yaap::core::decimal_special::Detach();
         YaapTraceDetachProcess(true);
         if (!detached)
             ReportWorkerFailure(ctl);

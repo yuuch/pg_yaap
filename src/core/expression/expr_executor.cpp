@@ -1255,7 +1255,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else if (target.host_fn != nullptr)
 				{
 					target.host_fn->Execute(ctx, batch, step, program);
-					ctx.decimal_special_seen = decimal_special::Seen();
+					ctx.decimal_special_seen = ctx.decimal_special_seen || decimal_special::Seen();
 				}
 				else
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");

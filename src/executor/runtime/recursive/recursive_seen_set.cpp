@@ -4,19 +4,41 @@
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap::pipeline::recursive {
 
 RecursiveSeenSet::RecursiveSeenSet(MemoryContext mcxt,
                                    const TupleDataLayout *layout,
-                                   dsa_pointer layout_dp)
+                                   dsa_pointer layout_dp,
+                                   ExecCtx *budget_ctx)
 	: mcxt_(mcxt),
 	  layout_(layout),
 	  layout_dp_(layout_dp),
+	  budget_ctx_(budget_ctx),
 	  blocks_(PgMemoryContextAllocator<TupleDataCollection *>(mcxt)),
 	  table_(PgMemoryContextAllocator<Entry>(mcxt))
 {
 	ResizeTable(1024);
+}
+
+RecursiveSeenSet::~RecursiveSeenSet()
+{
+	if (budget_ctx_ != nullptr && charged_bytes_ > 0)
+	{
+		RuntimeReleaseExternalBytes(*budget_ctx_, charged_bytes_);
+		charged_bytes_ = 0;
+		table_charged_bytes_ = 0;
+	}
+}
+
+void
+RecursiveSeenSet::ChargeBytes(uint64_t bytes, const char *what)
+{
+	if (budget_ctx_ == nullptr || bytes == 0)
+		return;
+	RuntimeAcquireExternalBytes(*budget_ctx_, bytes, what);
+	charged_bytes_ += bytes;
 }
 
 bool
@@ -89,6 +111,7 @@ RecursiveSeenSet::EnsureBlockCapacity(uint32_t req_heap)
 	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(
 		row_cap, layout_->row_width, heap_cap);
 
+	ChargeBytes(alloc_bytes, "recursive UNION dedup block");
 	auto *blk = yaap::postgres::InvokePgKernelCall([&]() {
 		return static_cast<TupleDataCollection *>(
 			MemoryContextAllocZero(mcxt_, alloc_bytes));
@@ -101,6 +124,13 @@ RecursiveSeenSet::EnsureBlockCapacity(uint32_t req_heap)
 void
 RecursiveSeenSet::ResizeTable(size_t new_cap)
 {
+	const uint64_t new_table_bytes = static_cast<uint64_t>(new_cap) * sizeof(Entry);
+	if (new_table_bytes > table_charged_bytes_)
+	{
+		const uint64_t delta = new_table_bytes - table_charged_bytes_;
+		ChargeBytes(delta, "recursive UNION dedup hash table");
+		table_charged_bytes_ = new_table_bytes;
+	}
 	PgVector<Entry> next{PgMemoryContextAllocator<Entry>(mcxt_)};
 	next.assign(new_cap, Entry{0, 0, UINT32_MAX});
 	const size_t mask = new_cap - 1u;

@@ -7,17 +7,19 @@ extern "C" {
 #include "utils/resowner.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
+
 namespace yaap::postgres {
 
 /*
  * Runs a callable `(*fn_ptr)()` inside a short-lived scratch MemoryContext and
- * ResourceOwner guarded by PG_TRY().
+ * ResourceOwner guarded by PG_TRY() and an inner C++ try/catch firewall.
  *
- * Returns true if the callable completed without raising a PostgreSQL ERROR.
- * Ordinary errors are flushed and return false. Fatal errors (query cancel,
- * admin shutdown, out-of-memory) are copied into TopMemoryContext and stored
- * in `*out_rethrow_edata` (when non-null) so callers can rethrow after exiting
- * the C/PG_TRY frame cleanly.
+ * Returns true if the callable completed without raising a PostgreSQL ERROR or
+ * C++ exception. Ordinary errors/exceptions are flushed and return false. Fatal
+ * errors (query cancel, admin shutdown, out-of-memory) are copied into
+ * TopMemoryContext and stored in `*out_rethrow_edata` (when non-null) so
+ * callers can rethrow after exiting the C/PG_TRY frame cleanly.
  *
  * When `out_kept_mcxt` is null (the default), the temporary MemoryContext is
  * deleted before returning. When `out_kept_mcxt` is non-null, ownership of the
@@ -25,9 +27,6 @@ namespace yaap::postgres {
  * deleted with `*out_kept_mcxt = nullptr` on failure), allowing callers to
  * continue walking AST nodes allocated in the sandbox without an extra deep
  * copy while still guaranteeing ResourceOwner cleanup.
- *
- * Caller guarantees `fn` contains no non-trivial C++ stack locals inside the
- * PG_TRY region (pass a stack-allocated lambda pointer outside PG_TRY).
  */
 template <typename Fn>
 bool
@@ -56,7 +55,32 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 		CurrentResourceOwner = tmp_resowner;
 		MemoryContextSwitchTo(tmp_mcxt);
 
-		(*fn_ptr)(saved_mcxt);
+		try
+		{
+			(*fn_ptr)(saved_mcxt);
+		}
+		catch (PgKernelErrorException &e)
+		{
+			ErrorData *ed = e.Detach();
+			if (ed != nullptr)
+			{
+				if (ed->sqlerrcode == ERRCODE_QUERY_CANCELED ||
+					ed->sqlerrcode == ERRCODE_ADMIN_SHUTDOWN ||
+					ed->sqlerrcode == ERRCODE_OUT_OF_MEMORY)
+				{
+					rethrow_edata = ed;
+				}
+				else
+				{
+					FreeErrorData(ed);
+				}
+			}
+			ok = false;
+		}
+		catch (...)
+		{
+			ok = false;
+		}
 
 		MemoryContextSwitchTo(saved_mcxt);
 		CurrentResourceOwner = saved_resowner;
@@ -65,7 +89,7 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
 		ResourceOwnerDelete(tmp_resowner);
 		tmp_resowner = nullptr;
-		if (out_kept_mcxt == nullptr)
+		if (!ok || out_kept_mcxt == nullptr)
 		{
 			MemoryContextDelete(tmp_mcxt);
 			tmp_mcxt = nullptr;

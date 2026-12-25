@@ -98,8 +98,6 @@ CollectColumnBindingsByMask(Expression *expression,
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
-		case ExpressionType::BOUND_COMPARISON:
-		case ExpressionType::OPAQUE:
 			return;
 		case ExpressionType::BOUND_CASE: {
 			auto *c = static_cast<BoundCaseExpression *>(expression);
@@ -188,8 +186,6 @@ ExtractExpressionRelationMask(Expression *expression,
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
-		case ExpressionType::BOUND_COMPARISON:
-		case ExpressionType::OPAQUE:
 			return 0;
 	}
 	return 0;
@@ -267,8 +263,6 @@ TryExtractJoinRelationSides(Expression *expression,
 		case ExpressionType::BOUND_CASE:
 		case ExpressionType::BOUND_CAST:
 		case ExpressionType::BOUND_SUBQUERY:
-		case ExpressionType::BOUND_COMPARISON:
-		case ExpressionType::OPAQUE:
 			return false;
 	}
 	return false;

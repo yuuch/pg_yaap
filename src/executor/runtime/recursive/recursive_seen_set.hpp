@@ -20,6 +20,7 @@ extern "C" {
 #include "common/pipeline_types.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
+#include "runtime/dsm_control.hpp"
 
 namespace pg_yaap::pipeline::recursive {
 
@@ -33,7 +34,12 @@ public:
 
 	RecursiveSeenSet(MemoryContext mcxt,
 	                 const TupleDataLayout *layout,
-	                 dsa_pointer layout_dp);
+	                 dsa_pointer layout_dp,
+	                 ExecCtx *budget_ctx = nullptr);
+	~RecursiveSeenSet();
+
+	RecursiveSeenSet(const RecursiveSeenSet &) = delete;
+	RecursiveSeenSet &operator=(const RecursiveSeenSet &) = delete;
 
 	bool InsertIfNovel(const PipelineChunk &chunk,
 	                   uint16_t chunk_row_idx,
@@ -41,12 +47,16 @@ public:
 	                   const uint8_t **out_row_ptr);
 
 private:
+	void ChargeBytes(uint64_t bytes, const char *what);
 	void EnsureBlockCapacity(uint32_t req_heap);
 	void ResizeTable(size_t new_cap);
 
 	MemoryContext mcxt_;
 	const TupleDataLayout *layout_;
 	dsa_pointer layout_dp_;
+	ExecCtx *budget_ctx_ = nullptr;
+	uint64_t charged_bytes_ = 0;
+	uint64_t table_charged_bytes_ = 0;
 	PgVector<TupleDataCollection *> blocks_;
 	PgVector<Entry> table_;
 	size_t size_ = 0;

@@ -878,8 +878,13 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 					return CompareTimetzBytes(ap, aref.len, bp, bref.len);
 				const uint32_t alen = trim_spaces ? TrimTrailingSpacesLen(ap, aref.len) : aref.len;
 				const uint32_t blen = trim_spaces ? TrimTrailingSpacesLen(bp, bref.len) : bref.len;
-				if (use_collation && bridge != nullptr)
+				if (use_collation)
+				{
+					if (bridge == nullptr)
+						throw CoreEvalError(CoreErrorCode::INTERNAL,
+											"host runtime bridge not registered for collated min/max");
 					return bridge->CompareTextCollation(ap, alen, bp, blen, coll_tag);
+				}
 				const uint32_t mlen = std::min(alen, blen);
 				const int c = mlen > 0 ? std::memcmp(ap, bp, mlen) : 0;
 				if (c != 0)

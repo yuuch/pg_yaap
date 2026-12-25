@@ -44,13 +44,11 @@ enum class ExpressionType {
 	BOUND_SQL_VALUE,
 	BOUND_PARAM,
 	BOUND_AGGREGATE,
-	BOUND_COMPARISON,
 	BOUND_FUNCTION,
 	BOUND_CONJUNCTION,
 	BOUND_CASE,
 	BOUND_CAST,
-	BOUND_SUBQUERY,
-	OPAQUE
+	BOUND_SUBQUERY
 };
 
 struct TableIndex {
@@ -781,6 +779,10 @@ IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
 		   static_cast<const yaap::BoundParamExpression &>(*inner).IsExtern() &&
 		   inner->return_type.IsIntegral();
 }
+
+bool IsBoundAggregateKernelNonThrowing(
+	const yaap::BoundAggregateExpression &agg,
+	bool allow_single_table_i16_sum_i64 = false) noexcept;
 
 bool IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 								 bool allow_window_ref = false,

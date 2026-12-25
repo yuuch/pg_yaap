@@ -93,6 +93,14 @@ pg_yaap_assign_numeric_mode(int newval, void *extra)
 		ResetPlanCache();
 }
 
+static void
+pg_yaap_assign_auto_routing_min_pages(int newval, void *extra)
+{
+	(void) extra;
+	if (pg_yaap_gucs_registered && newval != pg_yaap_auto_routing_min_pages)
+		ResetPlanCache();
+}
+
 static const struct config_enum_entry yaap_jit_mode_options[] = {
 	{"auto", YAAP_JIT_AUTO, false},
 	{"on", YAAP_JIT_AUTO, true},
@@ -337,7 +345,7 @@ pg_yaap_register_gucs(void)
 							PGC_USERSET,
 							0,
 							NULL,
-							NULL,
+							pg_yaap_assign_auto_routing_min_pages,
 							NULL);
 
 	DefineCustomBoolVariable("pg_yaap.trace_hooks",

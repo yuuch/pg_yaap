@@ -2072,6 +2072,27 @@ PgAccessPathProvider::SelectTableAccessPath(
 	if (!best_path.IsIndexOrBitmap())
 		return false;
 
+	/* Retain AccessShareLock until EOX on every index chosen for execution so
+	 * concurrent DROP/REINDEX DDL cannot invalidate the plan before ExecutorRun. */
+	InvokePgKernelCall([&]() {
+		auto lock_index_until_eox = [](uint32_t raw_oid) {
+			const Oid oid = static_cast<Oid>(raw_oid);
+			if (!OidIsValid(oid))
+				return;
+			Relation irel = index_open(oid, AccessShareLock);
+			index_close(irel, NoLock);
+		};
+		lock_index_until_eox(best_path.index_id);
+		for (uint32_t pid : best_path.partition_index_ids)
+			lock_index_until_eox(pid);
+		for (const auto &bn : best_path.bitmap_nodes)
+		{
+			lock_index_until_eox(bn.index_id);
+			for (uint32_t pid : bn.partition_index_ids)
+				lock_index_until_eox(pid);
+		}
+	});
+
 	out_path = std::move(best_path);
 	return true;
 }

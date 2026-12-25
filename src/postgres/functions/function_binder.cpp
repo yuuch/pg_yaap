@@ -20,6 +20,7 @@ extern "C" {
 
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -1102,22 +1103,17 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				const auto *c1 = static_cast<const yaap::BoundConstantExpression *>(children[1].get());
 				if (!c0->IsNull() && !c1->IsNull())
 				{
-					bool unit_ok = false;
-					MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-					const char *volatile ustr = c0->Text().c_str();
-					PG_TRY();
-					{
-						Datum utxt = PointerGetDatum(cstring_to_text(ustr));
-						(void) DirectFunctionCall2(timestamp_trunc, utxt, TimestampGetDatum(0));
-						unit_ok = true;
-					}
-					PG_CATCH();
-					{
-						MemoryContextSwitchTo(saved_mcxt);
-						FlushErrorState();
-						unit_ok = false;
-					}
-					PG_END_TRY();
+					ErrorData *rethrow_ed = nullptr;
+					const char *ustr = c0->Text().c_str();
+					const bool unit_ok = RunInPgPlannerSandbox(
+						"yaap_date_trunc_unit_probe",
+						[ustr](MemoryContext /*saved_mcxt*/) {
+							Datum utxt = PointerGetDatum(cstring_to_text(ustr));
+							(void) DirectFunctionCall2(timestamp_trunc, utxt, TimestampGetDatum(0));
+						},
+						&rethrow_ed);
+					if (rethrow_ed != nullptr)
+						throw PgKernelErrorException(rethrow_ed);
 					if (!unit_ok)
 						throw yaap::UnsupportedQueryException("Invalid constant unit in date_trunc");
 				}

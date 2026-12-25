@@ -536,7 +536,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 
 			const IndexScanKeySpec *key_specs = node.keys.Resolve(
 				plan_image_base_, plan_image_bytes_);
-			std::vector<ScanKeyData> keys;
+			PgVector<ScanKeyData> keys;
 			scan_detail::MaterializeIndexScanKeys(
 				plan_image_base_,
 				plan_image_bytes_,

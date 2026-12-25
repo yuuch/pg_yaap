@@ -174,6 +174,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		FoldConstantNullExpressionsInPlan(plan.get());
 		PruneConstantOrderKeysInPlan(plan);
 		RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+		RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+		PrunePartitionsInPlan(plan.get(), partition_pruner_);
 	}
 
 	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);

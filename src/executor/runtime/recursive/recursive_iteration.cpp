@@ -200,7 +200,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 
 		bool loop_ok = true;
 		{
-			RecursiveSeenSet seen(dedup_mcxt, spec.scan_layout, spec.scan_layout_dp);
+			RecursiveSeenSet seen(dedup_mcxt, spec.scan_layout, spec.scan_layout_dp, &leader_ctx);
 			dsa_pointer raw_round_dp = round0_dp;
 			ChunkLease novel_lease = chunk_pool.Acquire();
 			yaap::core::FrozenCompiledPlan recursive_plan;

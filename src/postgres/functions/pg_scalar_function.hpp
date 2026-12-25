@@ -36,7 +36,7 @@ private:
 class PgArrayConstructFunction final : public yaap::core::HostScalarFunction {
 public:
 	PgArrayConstructFunction(PgArrayConstructPayloadHeader header,
-							 std::vector<PgColumnCodecSpec> arg_codecs,
+							 yaap::core::CoreHostVector<PgColumnCodecSpec> arg_codecs,
 							 const yaap::core::FunctionProperties &properties);
 	~PgArrayConstructFunction() override = default;
 
@@ -47,7 +47,7 @@ public:
 
 private:
 	PgArrayConstructPayloadHeader header_{};
-	std::vector<PgColumnCodecSpec> arg_codecs_;
+	yaap::core::CoreHostVector<PgColumnCodecSpec> arg_codecs_;
 };
 
 class PgScalarArrayOpFunction final : public yaap::core::HostScalarFunction {

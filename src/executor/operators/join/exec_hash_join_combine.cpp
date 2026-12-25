@@ -299,7 +299,7 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 	{
 		while (pg_atomic_read_membarrier_u32(&payload->combine_prepare_state) != 2u)
 		{
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			pg_usleep(1000L);
 		}
 	}

@@ -1,8 +1,17 @@
 #ifndef PG_YAAP_EXECUTE_H
 #define PG_YAAP_EXECUTE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "postgres.h"
 #include "executor/executor.h"
+
+#ifdef __cplusplus
+}
+#endif
+
 #include "state.h"
 
 #ifdef __cplusplus

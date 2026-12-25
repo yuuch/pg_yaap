@@ -387,8 +387,8 @@ BuildIndexOnlyFilterDeformProgram(const FilterInputDesc *inputs,
 
 inline void
 BindProjDeformChunk(const SchemaDescriptor *out_schema,
-                    std::vector<void *> &cols_data,
-                    std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> &cols_validity,
+                    PgVector<void *> &cols_data,
+                    PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> &cols_validity,
                     PipelineChunk &out,
                     DeformBindings &bindings)
 {
@@ -413,8 +413,8 @@ BindProjDeformChunk(const SchemaDescriptor *out_schema,
 inline void
 BindFilterDeformChunk(const FilterInputDesc *inputs,
                       uint16_t n_inputs,
-                      std::vector<void *> &cols_data,
-                      std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> &cols_validity,
+                      PgVector<void *> &cols_data,
+                      PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> &cols_validity,
                       DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &fchunk,
                       DeformBindings &bindings)
 {
@@ -560,7 +560,7 @@ MaterializeIndexScanKeys(const void *plan_image_base,
                          uint32_t n_keys,
                          const ExecCtx &ctx,
                          MemoryContext alloc_mcxt,
-                         std::vector<ScanKeyData> &out_keys)
+                         PgVector<ScanKeyData> &out_keys)
 {
 	out_keys.clear();
 	if (n_keys == 0 || specs == nullptr)

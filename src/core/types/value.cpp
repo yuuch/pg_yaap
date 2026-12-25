@@ -294,7 +294,7 @@ Value::Zero(LogicalType type)
 bool
 Value::Equals(const Value &other) const noexcept
 {
-	if (type_ != other.type_ || is_null_ != other.is_null_)
+	if (!type_.ExactEquals(other.type_) || is_null_ != other.is_null_)
 		return false;
 	if (is_null_)
 		return true;
@@ -323,6 +323,9 @@ Value::Hash() const noexcept
 	HashCombineU64(h, static_cast<uint64_t>(type_.precision));
 	HashCombineU64(h, static_cast<uint64_t>(static_cast<uint8_t>(type_.scale)));
 	HashCombineU64(h, static_cast<uint64_t>(type_.fixed_byte_len));
+	HashCombineU64(h, static_cast<uint64_t>(type_.flags));
+	HashCombineU64(h, static_cast<uint64_t>(type_.capabilities));
+	HashCombineU64(h, static_cast<uint64_t>(type_.collation_tag));
 	HashCombineU64(h, static_cast<uint64_t>(type_.ext_handle));
 	HashCombineU64(h, static_cast<uint64_t>(is_null_ ? 1 : 0));
 	if (is_null_)

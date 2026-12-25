@@ -1931,8 +1931,10 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 			const uint32_t merged_rows = static_cast<uint32_t>(total_rows);
 			const size_t merged_bytes = offsetof(TupleDataCollection, rows) +
 				static_cast<size_t>(merged_rows) * row_width;
-			auto *volatile merged = static_cast<TupleDataCollection *>(
-				MemoryContextAllocHuge(CurrentMemoryContext, merged_bytes));
+			auto *volatile merged = yaap::postgres::InvokePgKernelCall([&]() {
+				return static_cast<TupleDataCollection *>(
+					MemoryContextAllocHuge(CurrentMemoryContext, merged_bytes));
+			});
 			TupleDataCollectionInit(merged, merged_rows, row_width, local.layout_dp, 0);
 			uint8_t *dst = merged->rows;
 			for (dsa_pointer bdp = local_part.bypass_head_dp; DsaPointerIsValid(bdp);)
@@ -1967,9 +1969,9 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 				
 							},
 				[&]() {
-				pfree(merged);
+				yaap::postgres::InvokePgKernelCall([&]() { pfree(merged); });
 							});
-			pfree(merged);
+			yaap::postgres::InvokePgKernelCall([&]() { pfree(merged); });
 
 			const dsa_pointer batch_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(HashAggSpilledBatch));
 			auto *batch = static_cast<HashAggSpilledBatch *>(dsa_get_address(ctx.dsa, batch_dp));

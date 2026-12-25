@@ -72,7 +72,7 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	}
 
 	if (parse == NULL || parse->commandType != CMD_SELECT ||
-		parse->utilityStmt != NULL || parse->targetList == NIL ||
+		parse->utilityStmt != NULL || !pg_yaap_has_nonjunk_targetlist(parse) ||
 		parse->hasModifyingCTE ||
 		pg_yaap_has_unsupported_cursor_options(cursorOptions))
 	{
@@ -150,12 +150,12 @@ pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-		if (!skip_nesting)
+		if (!skip_nesting && pg_yaap_utility_nesting > 0)
 			pg_yaap_utility_nesting--;
 	}
 	PG_CATCH();
 	{
-		if (!skip_nesting)
+		if (!skip_nesting && pg_yaap_utility_nesting > 0)
 			pg_yaap_utility_nesting--;
 		PG_RE_THROW();
 	}
@@ -183,17 +183,32 @@ pg_yaap_ExplainOneQuery(Query *query,
 	}
 
 	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT &&
-		query->targetList != NIL && !query->hasModifyingCTE &&
+		pg_yaap_has_nonjunk_targetlist(query) && !query->hasModifyingCTE &&
 		into == NULL && !pg_yaap_has_unsupported_cursor_options(cursorOptions) &&
 		!(es != NULL && es->analyze) &&
 		pg_yaap_should_route_query_to_yaap(query, params))
+	{
+		/* Enforce uniform table ACL_SELECT before reading pg_statistic or heap
+		 * sample blocks during optimizer plan building. */
+		pg_yaap_check_explain_table_permissions(query);
 		(void) pg_yaap_try_build_optimizer_plan(query, params, &optimizer_bundle);
+	}
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
 	{
-		ExplainOpenGroup("Query", NULL, true, es);
-		pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
-		ExplainCloseGroup("Query", NULL, true, es);
+		PG_TRY();
+		{
+			pg_yaap_check_optimizer_plan_acls(optimizer_bundle);
+			ExplainOpenGroup("Query", NULL, true, es);
+			pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
+			ExplainCloseGroup("Query", NULL, true, es);
+		}
+		PG_CATCH();
+		{
+			pg_yaap_discard_optimizer_plan(optimizer_bundle);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		pg_yaap_discard_optimizer_plan(optimizer_bundle);
 		return;
 	}
@@ -264,7 +279,10 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 				 errmsg("pg_yaap: backward scan, rewind, and mark/restore are not supported")));
 
 	if (optimizer_only && (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0)
+	{
+		pg_yaap_check_optimizer_plan_acls(optimizer_bundle);
 		return;
+	}
 
 	state = pg_yaap_try_build_query_state(queryDesc, eflags);
 	if (state == NULL)
@@ -273,27 +291,31 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			return;
 		ereport(ERROR, (errmsg("pg_yaap: optimizer-only query state admission failed")));
 	}
-	PG_TRY();
 	{
-		pg_yaap_jit_check_required_or_error();
-	}
-	PG_CATCH();
-	{
-		pg_yaap_close_query_state(state);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
-	if (pg_yaap_initialize_plan(queryDesc, state))
-	{
-		pg_yaap_jit_warn_once_if_unavailable();
-		pg_yaap_register_state(queryDesc, state);
-	}
-	else
-	{
-		pg_yaap_close_query_state(state);
-		if (!optimizer_only)
-			return;
-		ereport(ERROR, (errmsg("pg_yaap: optimizer-only plan initialization returned false")));
+		volatile bool init_ok = false;
+		PG_TRY();
+		{
+			pg_yaap_jit_check_required_or_error();
+			init_ok = pg_yaap_initialize_plan(queryDesc, state);
+		}
+		PG_CATCH();
+		{
+			pg_yaap_close_query_state(state);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		if (init_ok)
+		{
+			pg_yaap_jit_warn_once_if_unavailable();
+			pg_yaap_register_state(queryDesc, state);
+		}
+		else
+		{
+			pg_yaap_close_query_state(state);
+			if (!optimizer_only)
+				return;
+			ereport(ERROR, (errmsg("pg_yaap: optimizer-only plan initialization returned false")));
+		}
 	}
 }
 
@@ -336,12 +358,12 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	}
 	PG_CATCH();
 	{
-		if (block_nested_yaap)
+		if (block_nested_yaap && pg_yaap_executor_nesting > 0)
 			pg_yaap_executor_nesting--;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (block_nested_yaap)
+	if (block_nested_yaap && pg_yaap_executor_nesting > 0)
 		pg_yaap_executor_nesting--;
 }
 
@@ -378,12 +400,12 @@ pg_yaap_ExecutorFinish(QueryDesc *queryDesc)
 	}
 	PG_CATCH();
 	{
-		if (block_nested_yaap)
+		if (block_nested_yaap && pg_yaap_executor_nesting > 0)
 			pg_yaap_executor_nesting--;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (block_nested_yaap)
+	if (block_nested_yaap && pg_yaap_executor_nesting > 0)
 		pg_yaap_executor_nesting--;
 }
 

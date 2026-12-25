@@ -7,19 +7,32 @@ using namespace binder_detail;
 
 namespace {
 
+struct AggrefWalkContext {
+	std::vector<Aggref *> *aggrefs = nullptr;
+	std::exception_ptr cpp_exc;
+};
+
 bool
 CollectAggrefNodesWalker(::Node *node, void *context)
 {
 	if (node == nullptr)
 		return false;
+	auto *ctx = static_cast<AggrefWalkContext *>(context);
 	if (IsA(node, Aggref))
 	{
-		auto &aggrefs = *static_cast<std::vector<Aggref *> *>(context);
-		auto *aggref = reinterpret_cast<Aggref *>(node);
-		if (aggref->agglevelsup == 0 &&
-			std::find(aggrefs.begin(), aggrefs.end(), aggref) == aggrefs.end())
-			aggrefs.push_back(aggref);
-		return false;
+		try
+		{
+			auto *aggref = reinterpret_cast<Aggref *>(node);
+			if (aggref->agglevelsup == 0 &&
+				std::find(ctx->aggrefs->begin(), ctx->aggrefs->end(), aggref) == ctx->aggrefs->end())
+				ctx->aggrefs->push_back(aggref);
+			return false;
+		}
+		catch (...)
+		{
+			ctx->cpp_exc = std::current_exception();
+			return true;
+		}
 	}
 	if (IsA(node, SubLink))
 	{
@@ -36,16 +49,23 @@ CollectQueryAggregates(::Query *pg_query)
 	if (pg_query == nullptr)
 		return aggrefs;
 
+	AggrefWalkContext wctx{&aggrefs, nullptr};
+	auto walk = [&](::Node *n) {
+		InvokePgKernelCall([&]() { (void) CollectAggrefNodesWalker(n, &wctx); });
+		if (wctx.cpp_exc)
+			std::rethrow_exception(wctx.cpp_exc);
+	};
+
 	ListCell *lc = nullptr;
 	foreach(lc, pg_query->targetList)
 	{
 		auto *te = reinterpret_cast<TargetEntry *>(lfirst(lc));
 		if (te == nullptr || te->resjunk)
 			continue;
-		CollectAggrefNodesWalker(reinterpret_cast<Node *>(te->expr), &aggrefs);
+		walk(reinterpret_cast<Node *>(te->expr));
 	}
 	if (pg_query->havingQual != nullptr)
-		CollectAggrefNodesWalker(pg_query->havingQual, &aggrefs);
+		walk(pg_query->havingQual);
 	if (pg_query->distinctClause != nullptr)
 	{
 		foreach(lc, pg_query->distinctClause)
@@ -53,7 +73,7 @@ CollectQueryAggregates(::Query *pg_query)
 			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
 			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 			if (tle != nullptr && tle->resjunk)
-				CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+				walk(reinterpret_cast<Node *>(tle->expr));
 		}
 	}
 	if (pg_query->sortClause != nullptr)
@@ -63,7 +83,7 @@ CollectQueryAggregates(::Query *pg_query)
 			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
 			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 			if (tle != nullptr && tle->resjunk)
-				CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+				walk(reinterpret_cast<Node *>(tle->expr));
 		}
 	}
 	if (pg_query->windowClause != nullptr)
@@ -79,32 +99,45 @@ CollectQueryAggregates(::Query *pg_query)
 				auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(wlc));
 				auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 				if (tle != nullptr && tle->resjunk)
-					CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+					walk(reinterpret_cast<Node *>(tle->expr));
 			}
 			foreach(wlc, wc->orderClause)
 			{
 				auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(wlc));
 				auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 				if (tle != nullptr && tle->resjunk)
-					CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+					walk(reinterpret_cast<Node *>(tle->expr));
 			}
 		}
 	}
 	return aggrefs;
 }
 
+struct GroupingFuncWalkContext {
+	std::vector<GroupingFunc *> *gfuncs = nullptr;
+	std::exception_ptr cpp_exc;
+};
+
 bool
 CollectGroupingFuncNodesWalker(::Node *node, void *context)
 {
 	if (node == nullptr)
 		return false;
-	auto &gfuncs = *static_cast<std::vector<GroupingFunc *> *>(context);
+	auto *ctx = static_cast<GroupingFuncWalkContext *>(context);
 	if (IsA(node, GroupingFunc))
 	{
-		auto *gf = reinterpret_cast<GroupingFunc *>(node);
-		if (gf->agglevelsup == 0)
-			gfuncs.push_back(gf);
-		return false;
+		try
+		{
+			auto *gf = reinterpret_cast<GroupingFunc *>(node);
+			if (gf->agglevelsup == 0)
+				ctx->gfuncs->push_back(gf);
+			return false;
+		}
+		catch (...)
+		{
+			ctx->cpp_exc = std::current_exception();
+			return true;
+		}
 	}
 	if (IsA(node, SubLink))
 	{
@@ -120,15 +153,21 @@ CollectQueryGroupingFuncs(::Query *pg_query)
 	std::vector<GroupingFunc *> gfuncs;
 	if (pg_query == nullptr)
 		return gfuncs;
+	GroupingFuncWalkContext wctx{&gfuncs, nullptr};
+	auto walk = [&](::Node *n) {
+		InvokePgKernelCall([&]() { (void) CollectGroupingFuncNodesWalker(n, &wctx); });
+		if (wctx.cpp_exc)
+			std::rethrow_exception(wctx.cpp_exc);
+	};
 	ListCell *lc = nullptr;
 	foreach(lc, pg_query->targetList)
 	{
 		auto *te = reinterpret_cast<TargetEntry *>(lfirst(lc));
 		if (te != nullptr && te->expr != nullptr)
-			CollectGroupingFuncNodesWalker(reinterpret_cast<Node *>(te->expr), &gfuncs);
+			walk(reinterpret_cast<Node *>(te->expr));
 	}
 	if (pg_query->havingQual != nullptr)
-		CollectGroupingFuncNodesWalker(pg_query->havingQual, &gfuncs);
+		walk(pg_query->havingQual);
 	return gfuncs;
 }
 
@@ -494,7 +533,7 @@ CollectWindowFuncsInNode(::Node *node,
 	ctx.out = &out;
 	ctx.name = top_name;
 	ctx.at_top = true;
-	(void) pg_yaap_collect_window_funcs_walker(node, &ctx);
+	InvokePgKernelCall([&]() { (void) pg_yaap_collect_window_funcs_walker(node, &ctx); });
 }
 
 bool

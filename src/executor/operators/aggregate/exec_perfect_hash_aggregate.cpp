@@ -13,6 +13,7 @@ extern "C" {
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
@@ -51,12 +52,41 @@ ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
 	return static_cast<PerfectHashAggSharedPayload *>(dsa_get_address(dsa, payload_dp));
 }
 
-static dsa_pointer *
+static PerfectHashLocalRegistryEntry *
 ResolveLocalRegistry(dsa_area *dsa, PerfectHashAggSharedPayload *payload)
 {
 	if (payload == nullptr || !DsaPointerIsValid(payload->local_partitions_registry_dp))
 		return nullptr;
-	return static_cast<dsa_pointer *>(dsa_get_address(dsa, payload->local_partitions_registry_dp));
+	return static_cast<PerfectHashLocalRegistryEntry *>(
+		dsa_get_address(dsa, payload->local_partitions_registry_dp));
+}
+
+static dsa_pointer
+AllocateChargedPerfectHashTdc(ExecCtx &ctx,
+                              uint32_t row_capacity,
+                              uint32_t row_width,
+                              uint32_t heap_capacity,
+                              uint64_t *out_bytes,
+                              const char *what)
+{
+	const uint64_t bytes = TupleDataCollectionCheckedAllocSize(
+		row_capacity, row_width, heap_capacity);
+	RuntimeAcquireExternalBytes(ctx, bytes, what);
+	dsa_pointer dp = InvalidDsaPointer;
+	try
+	{
+		dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionAllocate(ctx.dsa, row_capacity, row_width, heap_capacity);
+		});
+	}
+	catch (...)
+	{
+		RuntimeReleaseExternalBytes(ctx, bytes);
+		throw;
+	}
+	if (out_bytes != nullptr)
+		*out_bytes = bytes;
+	return dp;
 }
 
 static uint32_t *
@@ -161,24 +191,41 @@ GrowLocalTdc(ExecCtx &ctx, PerfectHashAggLocalSinkState &local)
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
 		TupleDataCollectionDefaultHeapCapacity(local.layout, new_capacity);
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+	uint64_t new_bytes = 0;
+	dsa_pointer new_tdc_dp = AllocateChargedPerfectHashTdc(ctx,
 		new_capacity,
 		local.layout->row_width,
-		heap_capacity);
+		heap_capacity,
+		&new_bytes,
+		"perfect hash local TDC");
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, local.layout->row_width, local.layout_dp, heap_capacity);
-	for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+	try
 	{
-		uint8_t *dst = nullptr;
-		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
-		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: perfect hash local TDC grow overflow");
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		CopyTdcRow(local.layout, old_tdc, src, new_tdc, dst);
+		for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+		{
+			uint8_t *dst = nullptr;
+			const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
+			if (copied_idx == TDC_INVALID_ROW_INDEX)
+				YAAP_ERROR("pg_yaap: perfect hash local TDC grow overflow");
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			CopyTdcRow(local.layout, old_tdc, src, new_tdc, dst);
+		}
 	}
-	dsa_free(ctx.dsa, local.local_tdc_dp);
+	catch (...)
+	{
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, new_tdc_dp); });
+		RuntimeReleaseExternalBytes(ctx, new_bytes);
+		throw;
+	}
+	const dsa_pointer old_dp = local.local_tdc_dp;
+	const uint64_t old_bytes = local.local_charged_bytes;
 	local.local_tdc_dp = new_tdc_dp;
+	local.local_charged_bytes = new_bytes;
 	local.local_tdc = new_tdc;
+	if (DsaPointerIsValid(old_dp))
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, old_dp); });
+	RuntimeReleaseExternalBytes(ctx, old_bytes);
 }
 
 static void
@@ -187,29 +234,47 @@ GrowGlobalTdc(ExecCtx &ctx, PerfectHashAggGlobalSinkState &global)
 	if (global.payload != nullptr && global.payload->segment_backed)
 		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash segment capacity exceeded");
 	TupleDataCollection *old_tdc = global.global_tdc;
-	if (old_tdc == nullptr)
+	if (old_tdc == nullptr || global.payload == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash global TDC missing");
 	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
 		TupleDataCollectionDefaultHeapCapacity(global.layout, new_capacity);
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+	uint64_t new_bytes = 0;
+	dsa_pointer new_tdc_dp = AllocateChargedPerfectHashTdc(ctx,
 		new_capacity,
 		global.layout->row_width,
-		heap_capacity);
+		heap_capacity,
+		&new_bytes,
+		"perfect hash global TDC");
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, global.layout->row_width, global.layout_dp, heap_capacity);
-	for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+	try
 	{
-		uint8_t *dst = nullptr;
-		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
-		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: perfect hash global TDC grow overflow");
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		CopyTdcRow(global.layout, old_tdc, src, new_tdc, dst);
+		for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+		{
+			uint8_t *dst = nullptr;
+			const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
+			if (copied_idx == TDC_INVALID_ROW_INDEX)
+				YAAP_ERROR("pg_yaap: perfect hash global TDC grow overflow");
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			CopyTdcRow(global.layout, old_tdc, src, new_tdc, dst);
+		}
 	}
+	catch (...)
+	{
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, new_tdc_dp); });
+		RuntimeReleaseExternalBytes(ctx, new_bytes);
+		throw;
+	}
+	const dsa_pointer old_dp = global.payload->global_tdc_dp;
+	const uint64_t old_bytes = global.payload->global_tdc_charged_bytes;
 	global.payload->global_tdc_dp = new_tdc_dp;
+	global.payload->global_tdc_charged_bytes = new_bytes;
 	global.global_tdc = new_tdc;
+	if (DsaPointerIsValid(old_dp))
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, old_dp); });
+	RuntimeReleaseExternalBytes(ctx, old_bytes);
 }
 
 static void
@@ -657,16 +722,24 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	if (perfect_capacity == 0)
 		YAAP_ERROR("pg_yaap: perfect hash aggregate missing perfect capacity");
 
-	payload_dp = dsa_allocate0(ctx.dsa, sizeof(PerfectHashAggSharedPayload));
+	payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, sizeof(PerfectHashAggSharedPayload));
+	});
 	PerfectHashAggSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	payload->max_groups = max_groups;
 	payload->local_state_slot_count = local_state_slot_count;
 	payload->perfect_hash_capacity = perfect_capacity;
 	payload->finalized = false;
-	payload->global_index_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(perfect_capacity) * sizeof(uint32_t));
-	payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(local_state_slot_count) * sizeof(dsa_pointer));
+	const size_t global_index_bytes = static_cast<size_t>(perfect_capacity) * sizeof(uint32_t);
+	RuntimeAcquireExternalBytes(ctx, global_index_bytes, "perfect hash global index");
+	payload->global_index_charged_bytes = global_index_bytes;
+	payload->global_index_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, global_index_bytes);
+	});
+	payload->local_partitions_registry_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(local_state_slot_count) * sizeof(PerfectHashLocalRegistryEntry));
+	});
 	const uint32_t row_capacity = std::min<uint32_t>(max_groups, 16384u);
 	uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
 		row_capacity);
@@ -678,14 +751,17 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		static_cast<uint64_t>(row_capacity) * layout->row_width + heap_capacity;
 	if (buffer_state != nullptr && arena != nullptr && required <= arena->segment_size)
 	{
-		const auto handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa,
-			buffer_state, ctx.control->shared_segment_arena_root,
-			ExecutionTaskSlot(ctx));
+		const auto handle = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSharedSegmentArenaAllocate(ctx.dsa,
+				buffer_state, ctx.control->shared_segment_arena_root,
+				ExecutionTaskSlot(ctx));
+		});
 		auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 			ctx.control->shared_segment_arena_root, handle);
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash segment allocation failed");
 		payload->global_tdc_dp = segment->payload_dp;
+		payload->global_tdc_charged_bytes = 0;
 		payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
 		payload->segment_desc_dp = segment->self_dp;
 		payload->segment_id = handle.segment_id;
@@ -694,10 +770,13 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	}
 	else
 	{
-		payload->global_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-			max_groups, layout->row_width,
-			TupleDataCollectionDefaultHeapCapacity(layout, max_groups));
 		heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout, max_groups);
+		payload->global_tdc_dp = AllocateChargedPerfectHashTdc(ctx,
+			max_groups,
+			layout->row_width,
+			heap_capacity,
+			&payload->global_tdc_charged_bytes,
+			"perfect hash global TDC");
 	}
 	TupleDataCollection *global_tdc = ResolveTdc(ctx.dsa, payload->global_tdc_dp);
 	TupleDataCollectionInit(global_tdc,
@@ -710,7 +789,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		global_index[i] = TDC_INVALID_ROW_INDEX;
 	auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
 	for (uint32_t slot = 0; slot < local_state_slot_count; ++slot)
-		registry[slot] = InvalidDsaPointer;
+		registry[slot] = PerfectHashLocalRegistryEntry{InvalidDsaPointer, 0};
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
 }
 
@@ -755,9 +834,10 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		YAAP_ERROR("pg_yaap: perfect hash local registry missing");
 
-	if (DsaPointerIsValid(registry[slot]))
+	if (DsaPointerIsValid(registry[slot].tdc_dp))
 	{
-		state->local_tdc_dp = registry[slot];
+		state->local_tdc_dp = registry[slot].tdc_dp;
+		state->local_charged_bytes = registry[slot].charged_bytes;
 		state->local_tdc = ResolveTdc(ctx.dsa, state->local_tdc_dp);
 		if (state->local_tdc == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
@@ -776,17 +856,20 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->layout,
 		state->max_groups);
-	state->local_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+	state->local_tdc_dp = AllocateChargedPerfectHashTdc(ctx,
 		state->max_groups,
 		state->layout->row_width,
-		heap_capacity);
+		heap_capacity,
+		&state->local_charged_bytes,
+		"perfect hash local TDC");
 	state->local_tdc = ResolveTdc(ctx.dsa, state->local_tdc_dp);
 	TupleDataCollectionInit(state->local_tdc,
 		state->max_groups,
 		state->layout->row_width,
 		state->layout_dp,
 		heap_capacity);
-	registry[slot] = state->local_tdc_dp;
+	registry[slot].tdc_dp = state->local_tdc_dp;
+	registry[slot].charged_bytes = state->local_charged_bytes;
 
 	return state;
 }
@@ -804,7 +887,8 @@ ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSin
 		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 			YAAP_ERROR("pg_yaap: perfect hash local registry missing after grow");
-		registry[slot] = local.local_tdc_dp;
+		registry[slot].tdc_dp = local.local_tdc_dp;
+		registry[slot].charged_bytes = local.local_charged_bytes;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -821,14 +905,15 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	 * input.local_state is only this owner's private wrapper; merging it
 	 * alone would discard every other process's contribution. */
 
-	dsa_pointer *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
+	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
 	if (registry == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash local registry missing");
 	for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
 	{
-		if (!DsaPointerIsValid(registry[slot]))
+		if (!DsaPointerIsValid(registry[slot].tdc_dp))
 			continue;
-		const dsa_pointer local_dp = registry[slot];
+		const dsa_pointer local_dp = registry[slot].tdc_dp;
+		const uint64_t local_charged = registry[slot].charged_bytes;
 		auto *local_tdc = ResolveTdc(ctx.dsa, local_dp);
 		if (local_tdc == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
@@ -852,7 +937,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				canonical_idx = TupleDataCollectionAppendRow(global.global_tdc, &dst_row);
 				if (canonical_idx == TDC_INVALID_ROW_INDEX)
 					YAAP_ERROR("pg_yaap: perfect hash global row capacity exceeded");
-				std::memcpy(dst_row, src_row, global.layout->row_width);
+				CopyTdcRow(global.layout, local_tdc, src_row, global.global_tdc, dst_row);
 				global.global_index[key] = canonical_idx;
 			}
 			else
@@ -863,14 +948,16 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		}
 		/* RUN is behind the event barrier and no producer may touch these
 		 * rows again. Its private state owns only a non-owning DSA pointer. */
-		dsa_free(ctx.dsa, local_dp);
-		registry[slot] = InvalidDsaPointer;
+		registry[slot] = PerfectHashLocalRegistryEntry{InvalidDsaPointer, 0};
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, local_dp); });
+		RuntimeReleaseExternalBytes(ctx, local_charged);
 	}
 	if (input.local_state != nullptr)
 	{
 		auto &local = static_cast<PerfectHashAggLocalSinkState &>(*input.local_state);
 		local.local_tdc = nullptr;
 		local.local_tdc_dp = InvalidDsaPointer;
+		local.local_charged_bytes = 0;
 	}
 
 	return SinkCombineResultType::FINISHED;
@@ -1009,32 +1096,44 @@ ExecPerfectHashAggregate::ReleaseAtQueryEnd(ExecCtx &ctx)
 	}
 	else if (DsaPointerIsValid(payload->global_tdc_dp))
 	{
-		dsa_free(ctx.dsa, payload->global_tdc_dp);
+		const dsa_pointer gdp = payload->global_tdc_dp;
+		const uint64_t gbytes = payload->global_tdc_charged_bytes;
 		payload->global_tdc_dp = InvalidDsaPointer;
+		payload->global_tdc_charged_bytes = 0;
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, gdp); });
+		RuntimeReleaseExternalBytes(ctx, gbytes);
 	}
 
 	if (DsaPointerIsValid(payload->global_index_dp))
 	{
-		dsa_free(ctx.dsa, payload->global_index_dp);
+		const dsa_pointer idp = payload->global_index_dp;
+		const uint64_t ibytes = payload->global_index_charged_bytes;
 		payload->global_index_dp = InvalidDsaPointer;
+		payload->global_index_charged_bytes = 0;
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, idp); });
+		RuntimeReleaseExternalBytes(ctx, ibytes);
 	}
 
 	if (DsaPointerIsValid(payload->local_partitions_registry_dp))
 	{
-		dsa_pointer *registry = ResolveLocalRegistry(ctx.dsa, payload);
+		auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
 		if (registry != nullptr)
 		{
 			for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 			{
-				if (DsaPointerIsValid(registry[slot]))
+				if (DsaPointerIsValid(registry[slot].tdc_dp))
 				{
-					dsa_free(ctx.dsa, registry[slot]);
-					registry[slot] = InvalidDsaPointer;
+					const dsa_pointer ldp = registry[slot].tdc_dp;
+					const uint64_t lbytes = registry[slot].charged_bytes;
+					registry[slot] = PerfectHashLocalRegistryEntry{InvalidDsaPointer, 0};
+					yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, ldp); });
+					RuntimeReleaseExternalBytes(ctx, lbytes);
 				}
 			}
 		}
-		dsa_free(ctx.dsa, payload->local_partitions_registry_dp);
+		const dsa_pointer rdp = payload->local_partitions_registry_dp;
 		payload->local_partitions_registry_dp = InvalidDsaPointer;
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, rdp); });
 	}
 }
 

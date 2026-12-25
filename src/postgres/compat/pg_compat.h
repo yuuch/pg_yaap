@@ -1,6 +1,10 @@
 #ifndef PG_YAAP_ADAPTER_POSTGRES_COMPAT_H
 #define PG_YAAP_ADAPTER_POSTGRES_COMPAT_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "postgres.h"
 #include "catalog/pg_collation_d.h"
 #include "nodes/parsenodes.h"
@@ -198,5 +202,9 @@ pg_yaap_compat_collation_is_c(Oid collid)
 	loc = pg_newlocale_from_collation(collid);
 	return loc != NULL && loc->collate_is_c;
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PG_YAAP_ADAPTER_POSTGRES_COMPAT_H */

@@ -445,15 +445,12 @@ TryDeriveRightFilterFromLeftConstant(
 	const std::set<size_t> &right_tables,
 	const std::map<BindingKey, const BoundConstantExpression *> *right_const_eqs)
 {
-	if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
-		!fn->children[0] || !fn->children[1] ||
+	if (!CanPropagateNativeEquality(fn) ||
 		fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
 		fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
 	{
 		return nullptr;
 	}
-	if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
-		return nullptr;
 
 	const auto *c0 = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
 	const auto *c1 = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
@@ -485,9 +482,8 @@ TryDeriveRightFilterFromLeftConstant(
 		return nullptr;
 
 	std::unique_ptr<BoundConstantExpression> typed_con;
-	if (con->return_type == lcol->return_type &&
-		con->return_type.StoragePhysicalType() == lcol->return_type.StoragePhysicalType() &&
-		con->return_type.TrimsTrailingSpaces() == lcol->return_type.TrimsTrailingSpaces())
+	if (con->return_type.ExactEquals(lcol->return_type) &&
+		lcol->return_type.ExactEquals(rcol->return_type))
 	{
 		typed_con = con->Clone();
 	}
@@ -532,7 +528,7 @@ TryDeriveRightFilterFromLeftConstant(
 	{
 		auto rit = right_const_eqs->find(ToBindingKey(rcol->binding));
 		if (rit != right_const_eqs->end() && rit->second &&
-			rit->second->return_type == con->return_type &&
+			rit->second->return_type.ExactEquals(con->return_type) &&
 			rit->second->Text() == con->Text())
 		{
 			return nullptr;

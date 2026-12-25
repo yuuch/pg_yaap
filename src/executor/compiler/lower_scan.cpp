@@ -737,11 +737,19 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 			continue;
 		const size_t column_idx = ref.column_index.index;
 		const AttrNumber pg_attno = static_cast<AttrNumber>(column_idx + 1);
-		const char *attname = get_attname(scan.relid, pg_attno, true);
+		std::string col_name;
+		yaap::postgres::InvokePgKernelCall([&]() {
+			char *attname = get_attname(scan.relid, pg_attno, true);
+			if (attname != nullptr)
+			{
+				col_name.assign(attname);
+				pfree(attname);
+			}
+		});
 		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
 			ref,
 			scan.table_name,
-			attname != nullptr ? std::string(attname) : ("col" + std::to_string(pg_attno)),
+			!col_name.empty() ? std::move(col_name) : ("col" + std::to_string(pg_attno)),
 			column_idx < scan.column_types.size()
 				? scan.column_types[column_idx].logical_type
 				: yaap::core::LogicalType::Invalid()});

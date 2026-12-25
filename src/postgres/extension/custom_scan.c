@@ -33,12 +33,6 @@ typedef struct YaapPlanTagNode
 	uint64			plan_id;
 } YaapPlanTagNode;
 
-static int
-pg_yaap_forced_jit_flags(void)
-{
-	return PGJIT_PERFORM | PGJIT_EXPR | PGJIT_DEFORM | PGJIT_OPT3 | PGJIT_INLINE;
-}
-
 static void
 yaap_plan_tag_copy(ExtensibleNode *newnode, const ExtensibleNode *oldnode)
 {
@@ -162,6 +156,9 @@ yaap_materialize_query_to_tuplestore(YaapScanState *scan,
 			scan->explain_analyze_stats =
 				MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
 		scan->store_materialized = true;
+		/* Release DSM/DSA shared memory immediately once tuples are buffered
+		 * in scan->store so incremental portals do not pin DSM across fetches. */
+		pg_yaap_delete_plan(state);
 	}
 	PG_CATCH();
 	{
@@ -382,10 +379,11 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->hasReturning = (parse->returningList != NIL);
 	result->hasModifyingCTE = parse->hasModifyingCTE;
 	result->canSetTag = parse->canSetTag;
-	result->transientPlan = false;
+	result->transientPlan = pg_yaap_optimizer_plan_is_transient(
+		pg_yaap_lookup_optimizer_plan_by_id(plan_id));
 	result->dependsOnRole = false;
 	result->parallelModeNeeded = false;
-	result->jitFlags = pg_yaap_forced_jit_flags();
+	result->jitFlags = PGJIT_NONE;
 	plan->scan.scanrelid = 0;
 	plan->custom_scan_tlist = NIL;
 	{

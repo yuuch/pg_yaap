@@ -17,10 +17,13 @@ PgChunkAllocatorOps() noexcept
 			MemoryContext mcxt = (ctx != nullptr)
 				? static_cast<MemoryContext>(ctx)
 				: CurrentMemoryContext;
-			int flags = zero ? MCXT_ALLOC_ZERO : 0;
+			int flags = MCXT_ALLOC_NO_OOM | (zero ? MCXT_ALLOC_ZERO : 0);
 			if (bytes > MaxAllocSize)
 				flags |= MCXT_ALLOC_HUGE;
-			return MemoryContextAllocAligned(mcxt, bytes, alignment, flags);
+			void *ptr = MemoryContextAllocAligned(mcxt, bytes, alignment, flags);
+			if (ptr == nullptr)
+				throw std::bad_alloc();
+			return ptr;
 		},
 		[](void *, void *ptr) noexcept {
 			if (ptr != nullptr)

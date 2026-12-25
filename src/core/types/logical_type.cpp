@@ -59,4 +59,15 @@ LogicalType::ToString() const
 	return s;
 }
 
+std::string
+LogicalType::ExactToString() const
+{
+	std::string s = ToString();
+	s += "[p=" + std::to_string(static_cast<unsigned>(physical_type)) +
+		 ",f=" + std::to_string(static_cast<unsigned>(flags)) +
+		 ",cap=" + std::to_string(static_cast<unsigned>(capabilities)) +
+		 ",coll=" + std::to_string(collation_tag) + "]";
+	return s;
+}
+
 }  // namespace yaap::core

@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
@@ -1509,39 +1510,30 @@ TryFoldDateIntervalConst(const char *date_str,
 {
 	Oid result_oid = InvalidOid;
 	Datum result_datum = (Datum) 0;
-	bool ok = false;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	const char *volatile dstr = date_str;
-	const char *volatile istr = interval_str;
-	const bool volatile add_flag = is_add;
-
-	PG_TRY();
-	{
-		Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(dstr)));
-		Datum iv = DirectFunctionCall3(interval_in,
-									   CStringGetDatum(const_cast<char *>(istr)),
-									   InvalidOid,
-									   -1);
-		/*
-		 * The type of date +/- interval is timestamp whatever the value is.  A
-		 * midnight result used to be folded to a date instead, and everything
-		 * that goes by the operator's declared type read the day number as
-		 * microseconds: `select date '2020-01-02' + interval '1 day'` printed
-		 * `2000-01-01 00:00:00.007307`.
-		 */
-		result_oid = TIMESTAMPOID;
-		result_datum = add_flag
-			? DirectFunctionCall2(date_pl_interval, d, iv)
-			: DirectFunctionCall2(date_mi_interval, d, iv);
-		ok = true;
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		ok = false;
-	}
-	PG_END_TRY();
+	ErrorData *rethrow_ed = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		"yaap_fold_date_interval",
+		[&](MemoryContext /*saved_mcxt*/) {
+			Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(date_str)));
+			Datum iv = DirectFunctionCall3(interval_in,
+										   CStringGetDatum(const_cast<char *>(interval_str)),
+										   InvalidOid,
+										   -1);
+			/*
+			 * The type of date +/- interval is timestamp whatever the value is.  A
+			 * midnight result used to be folded to a date instead, and everything
+			 * that goes by the operator's declared type read the day number as
+			 * microseconds: `select date '2020-01-02' + interval '1 day'` printed
+			 * `2000-01-01 00:00:00.007307`.
+			 */
+			result_oid = TIMESTAMPOID;
+			result_datum = is_add
+				? DirectFunctionCall2(date_pl_interval, d, iv)
+				: DirectFunctionCall2(date_mi_interval, d, iv);
+		},
+		&rethrow_ed);
+	if (rethrow_ed != nullptr)
+		throw PgKernelErrorException(rethrow_ed);
 	if (!ok)
 		return false;
 	out_type_oid = result_oid;
@@ -1552,34 +1544,26 @@ TryFoldDateIntervalConst(const char *date_str,
 bool
 TryFoldDateIntConst(const char *date_str, int64_t days_in, bool is_add, Datum &out_datum)
 {
-	const volatile int64_t days = days_in;
-	if (days < std::numeric_limits<int32_t>::min() ||
-		days > std::numeric_limits<int32_t>::max())
+	if (days_in < std::numeric_limits<int32_t>::min() ||
+		days_in > std::numeric_limits<int32_t>::max())
 		return false;
-	const volatile int64_t signed_delta = is_add ? days : -days;
+	const int64_t signed_delta = is_add ? days_in : -days_in;
 	if (signed_delta < std::numeric_limits<int32_t>::min() ||
 		signed_delta > std::numeric_limits<int32_t>::max())
 		return false;
 
-	volatile Datum result_datum = (Datum) 0;
-	volatile bool ok = false;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	const volatile int32 delta = static_cast<int32>(signed_delta);
-	const char *volatile dstr = date_str;
-
-	PG_TRY();
-	{
-		Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(dstr)));
-		result_datum = DirectFunctionCall2(date_pli, d, Int32GetDatum(delta));
-		ok = true;
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		ok = false;
-	}
-	PG_END_TRY();
+	Datum result_datum = (Datum) 0;
+	const int32 delta = static_cast<int32>(signed_delta);
+	ErrorData *rethrow_ed = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		"yaap_fold_date_int",
+		[&](MemoryContext /*saved_mcxt*/) {
+			Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(date_str)));
+			result_datum = DirectFunctionCall2(date_pli, d, Int32GetDatum(delta));
+		},
+		&rethrow_ed);
+	if (rethrow_ed != nullptr)
+		throw PgKernelErrorException(rethrow_ed);
 	if (!ok)
 		return false;
 	out_datum = result_datum;
@@ -2600,6 +2584,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							if (var->varlevelsup > 0)
 								IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
 						});
+						CollectNodeFuncAcls(gen_expr, *extra_func_acls_);
 						return BindExpression(gen_expr);
 					}
 					attr_not_null = attr->attnotnull && !nullable_by_outer_join;
@@ -2666,6 +2651,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					return expand_function_arguments(
 						copied, false, func->funcresulttype, proc_tup.get());
 				});
+				CollectNodeFuncAcls(reinterpret_cast<const ::Node *>(effective_args), *extra_func_acls_);
 			}
 			proc_tup.Reset();
 		}

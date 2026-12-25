@@ -146,6 +146,18 @@ check_zero_matches \
   src/core/util/ src/core/types/
 
 check_zero_matches \
+  "src/core/util/ must not depend on src/core/types/" \
+  '#include\s+[<"](\.\./)*(core/)?types/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/util/
+
+check_zero_matches \
+  "src/core/vector/ must not depend on src/core/eval/" \
+  '#include\s+[<"](\.\./)*(core/)?eval/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/vector/
+
+check_zero_matches \
   "src/core/expression/ must not depend on plan/" \
   '#include\s+[<"](\.\./)*(core/)?plan/' \
   --glob '*.{h,hpp,c,cpp}' \
@@ -393,65 +405,76 @@ check_zero_matches \
   src/
 
 check_peer_rule_isolation() {
-  local violations=""
-  local rule_headers=" optimizer/rules/logical_optimizer.hpp "
-  local single_rule_dirs=" "
-  local hdr rel file own_hdr own_dir inc_dir line lineno inc dir count
+  python3 - <<'PYEOF'
+import os, re, sys
 
-  while IFS= read -r -d '' hdr; do
-    if grep -Eq ':[[:space:]]*public[[:space:]]+OptimizerRule\b' "${hdr}"; then
-      rel="${hdr#./}"
-      rule_headers+="${rel#src/} "
-    fi
-  done < <(find src/optimizer/rules -type f -name '*.hpp' -print0 | sort -z)
+rule_cls_pat = re.compile(r':\s*public\s+OptimizerRule\b')
+inc_pat = re.compile(r'^\s*#include\s+"([^"]+)"')
 
-  for dir in $(find src/optimizer/rules -mindepth 1 -maxdepth 1 -type d | sort); do
-    count=0
-    while IFS= read -r -d '' hdr; do
-      if grep -Eq ':[[:space:]]*public[[:space:]]+OptimizerRule\b' "${hdr}"; then
-        count=$((count + 1))
-      fi
-    done < <(find "${dir}" -maxdepth 1 -type f -name '*.hpp' -print0)
-    if [[ "${count}" -eq 1 ]]; then
-      single_rule_dirs+="${dir#src/} "
-    fi
-  done
+rule_headers = {"optimizer/rules/logical_optimizer.hpp"}
+dir_rule_counts = {}
 
-  while IFS= read -r -d '' file; do
-    rel="${file#./}"
-    if [[ "${rel}" == "src/optimizer/rules/logical_optimizer.hpp" || \
-          "${rel}" == "src/optimizer/rules/logical_optimizer.cpp" ]]; then
-      continue
-    fi
-    own_hdr="${rel#src/}"
-    own_hdr="${own_hdr%.cpp}.hpp"
-    own_dir="${own_hdr%/*}"
-    lineno=0
-    while IFS= read -r line; do
-      lineno=$((lineno + 1))
-      if [[ "${line}" =~ ^[[:space:]]*#include[[:space:]]+\"(optimizer/rules/[^\"]+)\" ]]; then
-        inc="${BASH_REMATCH[1]}"
-        if [[ "${inc}" == "optimizer/rules/optimizer_rule.hpp" || \
-              "${inc}" == "optimizer/rules/subtree_rewrite.hpp" || \
-              "${inc}" == "${own_hdr}" ]]; then
-          continue
-        fi
-        inc_dir="${inc%/*}"
-        if [[ "${inc_dir}" != "${own_dir}" ]]; then
-          violations+="${rel}:${lineno}:${line}"$'\n'
-        elif [[ "${rule_headers}" == *" ${inc} "* && "${single_rule_dirs}" != *" ${own_dir} "* ]]; then
-          violations+="${rel}:${lineno}:${line}"$'\n'
-        fi
-      fi
-    done < "${file}"
-  done < <(find src/optimizer/rules -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | sort -z)
+for dp, dirnames, fns in os.walk("src/optimizer/rules"):
+    dirnames.sort()
+    rel_dir = os.path.normpath(dp).replace(os.sep, "/")
+    key_dir = rel_dir[len("src/"):]
+    for fn in sorted(fns):
+        if not fn.endswith(".hpp"):
+            continue
+        full = os.path.join(dp, fn)
+        rel = os.path.normpath(full).replace(os.sep, "/")[len("src/"):]
+        text = open(full, "r", encoding="utf-8", errors="replace").read()
+        if rule_cls_pat.search(text):
+            rule_headers.add(rel)
+            dir_rule_counts[key_dir] = dir_rule_counts.get(key_dir, 0) + 1
 
-  if [[ -n "${violations}" ]]; then
-    echo "FAIL: Individual rules in src/optimizer/rules/ must not include peer rule headers or cross rule subdirectories" >&2
-    printf '%s' "${violations}" >&2
-    return 1
-  fi
-  return 0
+single_rule_dirs = {d for d, c in dir_rule_counts.items() if c == 1}
+violations = []
+
+for dp, dirnames, fns in os.walk("src/optimizer/rules"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".hpp", ".cpp")):
+            continue
+        full = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        if full in ("src/optimizer/rules/logical_optimizer.hpp",
+                    "src/optimizer/rules/logical_optimizer.cpp"):
+            continue
+        own_rel = full[len("src/"):]
+        own_hdr = (own_rel[:-4] + ".hpp") if own_rel.endswith(".cpp") else own_rel
+        own_dir = os.path.dirname(own_hdr).replace(os.sep, "/")
+        lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+        for lineno, line in enumerate(lines, 1):
+            m = inc_pat.match(line)
+            if not m:
+                continue
+            raw_inc = m.group(1)
+            if raw_inc.startswith("optimizer/"):
+                resolved = os.path.normpath(raw_inc).replace(os.sep, "/")
+            else:
+                cand = os.path.normpath(os.path.join(own_dir, raw_inc)).replace(os.sep, "/")
+                if os.path.exists(os.path.join("src", cand)):
+                    resolved = cand
+                else:
+                    continue
+            if not resolved.startswith("optimizer/rules/"):
+                continue
+            if resolved in ("optimizer/rules/optimizer_rule.hpp",
+                            "optimizer/rules/subtree_rewrite.hpp",
+                            own_hdr):
+                continue
+            inc_dir = os.path.dirname(resolved).replace(os.sep, "/")
+            if inc_dir != own_dir:
+                violations.append(f"{full}:{lineno}:{line}")
+            elif resolved in rule_headers and own_dir not in single_rule_dirs:
+                violations.append(f"{full}:{lineno}:{line}")
+
+if violations:
+    sys.stderr.write("FAIL: Individual rules in src/optimizer/rules/ must not include peer rule headers or cross rule subdirectories\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
 }
 
 check_peer_rule_isolation
@@ -505,6 +528,12 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
+  "PG_ENSURE_ERROR_CLEANUP is forbidden in src/executor/ (use C++ RAII scope guards + InvokePgKernelCall so errors unwind cleanly through C++ destructors)" \
+  '\bPG_(END_)?ENSURE_ERROR_CLEANUP\b' \
+  --glob '*.{h,hpp,cpp}' \
+  src/executor/
+
+check_zero_matches \
   "Retired PG-18 planner-emulation / eval-order / ACL-in-optimizer hacks must not be reintroduced in src/ (see AGENTS.md Invariant #8)" \
   '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl)\b' \
   --glob '*.{h,hpp,c,cpp}' \
@@ -529,5 +558,38 @@ check_plan_time_validator_budget() {
 }
 
 check_plan_time_validator_budget
+
+check_c_header_extern_c_guards() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+pg_inc = re.compile(r'^\s*#include\s+"postgres\.h"')
+extern_c = re.compile(r'extern\s+"C"\s*\{')
+violations = []
+
+for dp, dirnames, fns in os.walk("src"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith(".h"):
+            continue
+        full = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+        saw_extern_c = False
+        for lineno, line in enumerate(lines, 1):
+            if extern_c.search(line):
+                saw_extern_c = True
+            if pg_inc.match(line) and not saw_extern_c:
+                violations.append(f"{full}:{lineno}:{line}")
+                break
+
+if violations:
+    sys.stderr.write('FAIL: Every .h header in src/ that includes "postgres.h" must wrap PostgreSQL headers inside extern "C" so C++ TUs never emit C++-mangled PG symbol references\n')
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_c_header_extern_c_guards
 
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

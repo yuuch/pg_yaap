@@ -40,6 +40,7 @@ struct OptimizerPlanBundle {
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
 	PlanCompileTimings timings{};
 	bool requires_leader_only = false;
+	bool transient_plan = false;
 };
 
 }  // namespace pg_yaap

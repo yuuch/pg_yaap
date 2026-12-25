@@ -254,10 +254,18 @@ DecimalFitsBank128(NumericWideInt value) noexcept
 namespace decimal_special {
 void Attach(uint32_t *shared_flag) noexcept;
 void Detach() noexcept;
+bool IsAttached() noexcept;
+
+struct SavedState {
+	uint32_t *shared_flag = nullptr;
+	uint32_t thread_flag = 0;
+};
+SavedState CaptureState() noexcept;
+void RestoreState(SavedState s) noexcept;
 
 /* RAII guard that attaches to a query's shared flag and restores/detaches on
  * scope exit (nesting-safe).  Note: PostgreSQL PG_RE_THROW() longjmps over
- * C++ destructors, so PG_CATCH blocks must still call Detach() explicitly. */
+ * C++ destructors, so PG_CATCH blocks must restore outer SavedState or Detach(). */
 class ScopedAttach {
 public:
 	explicit ScopedAttach(uint32_t *shared_flag) noexcept;

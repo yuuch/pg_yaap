@@ -12,5 +12,6 @@ namespace yaap {
  * 3. Performs physical column pruning across the operator tree.
  */
 void NormalizePhysicalPlan(PhysicalOperator &root);
+void PrunePhysicalColumns(PhysicalOperator &root);
 
 }  // namespace yaap

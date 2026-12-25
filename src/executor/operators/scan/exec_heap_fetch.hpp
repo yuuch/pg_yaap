@@ -33,9 +33,9 @@ public:
 
 	bool                                        current_input_drained = false;
 	PartFetchCache                              single_cache{};
-	std::vector<PartFetchCache>                 part_caches;
-	std::vector<void *>                         cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> cols_validity;
+	PgVector<PartFetchCache>                    part_caches;
+	PgVector<void *>                            cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> cols_validity;
 
 	~HeapFetchOperatorState() override;
 };

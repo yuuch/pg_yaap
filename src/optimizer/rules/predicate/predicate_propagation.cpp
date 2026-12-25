@@ -12,40 +12,6 @@ namespace yaap {
 
 namespace {
 
-bool
-CanPropagateNativeEquality(const BoundFunctionExpression *fn)
-{
-	if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
-		!fn->children[0] || !fn->children[1])
-	{
-		return false;
-	}
-	const auto &t0 = fn->children[0]->return_type;
-	const auto &t1 = fn->children[1]->return_type;
-	const bool is_cross_width_int_eq =
-		t0.IsIntegral() && t1.IsIntegral() &&
-		t0.id != core::LogicalTypeId::BOOLEAN &&
-		t1.id != core::LogicalTypeId::BOOLEAN;
-	if (fn->bound_fn.IsValid() &&
-		fn->bound_fn.provider != core::FunctionProviderKind::NATIVE &&
-		!is_cross_width_int_eq)
-	{
-		return false;
-	}
-	if (fn->children[0]->return_type.TrimsTrailingSpaces() !=
-		fn->children[1]->return_type.TrimsTrailingSpaces())
-	{
-		return false;
-	}
-	for (const auto &ch : fn->children)
-	{
-		const auto &t = ch->return_type;
-		if (t.IsStringLike() && !t.SupportsByteHashEq())
-			return false;
-	}
-	return true;
-}
-
 template <typename Callback>
 void
 VisitSafePredicateChildren(LogicalOperator *op, Callback &&cb)

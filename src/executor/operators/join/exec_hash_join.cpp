@@ -666,7 +666,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 				return row;
 			}
 			/* A spiller may have claimed the segment just before this reader. */
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			continue;
 		}
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -678,7 +678,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
 			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING))
 		{
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			ctx.PollLeaderWork();
 			pg_usleep(kHashJoinSegmentWaitPollUs);
 			continue;
@@ -718,7 +718,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		const bool evicted = EvictOneHashJoinSegment(ctx, ref->segment, 0);
 		if (evicted)
 			continue; /* Retry now that a resident victim has been spilled. */
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		ctx.PollLeaderWork();
 		pg_usleep(kHashJoinSegmentWaitPollUs);
 	}
@@ -2091,50 +2091,44 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		std::memset(heads, 0xFF, static_cast<size_t>(capacity) * sizeof(uint32_t));
 
 		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
-		PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+		uint32_t row_idx = 0;
+		for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 		{
-			yaap::postgres::InvokeWithCppToPgBridge([&]() {
-				uint32_t row_idx = 0;
-				for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
-				{
-					if (!DsaPointerIsValid(registry[slot].partition_state_dp))
-						continue;
-					const auto *local_parts = static_cast<const HashJoinLocalPartitionState *>(
-						dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
-					const auto &local_part = local_parts[partition_id];
-					if (!DsaPointerIsValid(local_part.build_key_refs_dp))
-						continue;
-					/* Same slot-major order as the row mapping above. Resolve the
-					 * local block once instead of redoing the mapping for every key. */
-					for (uint32_t local_idx = 0; local_idx < local_part.row_count; ++local_idx, ++row_idx)
-					{
-						if ((local_idx & 1023u) == 0)
-							CHECK_FOR_INTERRUPTS();
-						TupleDataCollection *key_store = nullptr;
-						const uint8_t *key_row = AcquireSegmentedHashJoinRowFromRefs(ctx,
-							payload, local_part.build_key_refs_dp, local_idx, &window, true, &key_store);
-						if (key_store == nullptr || key_row == nullptr || row_idx >= part.row_count)
-							YAAP_ERROR("pg_yaap: partitioned segmented hash join key row unavailable");
-						uint64_t hash = 0;
-						if (!TryHashSingleJoinKeyRow(global.build_key_layout, key_store, key_row, hash))
-							hash = HashGroupRow(global.build_key_layout, key_store, key_row);
-						if (HashJoinPartitionIndex(hash, payload) != partition_id)
-							YAAP_ERROR("pg_yaap: build row assigned to the wrong radix partition");
-						if (cache_keys)
-							std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col_width,
-								key_row + key_col_offset, key_col_width);
-						else
-							salts[row_idx] = HashJoinSalt(hash);
-						const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);
-						links[row_idx] = heads[bucket];
-						heads[bucket] = row_idx;
-					}
-				}
-				if (row_idx != part.row_count)
-					YAAP_ERROR("pg_yaap: hash join finalize row count mismatch");
-			});
+			if (!DsaPointerIsValid(registry[slot].partition_state_dp))
+				continue;
+			const auto *local_parts = static_cast<const HashJoinLocalPartitionState *>(
+				dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+			const auto &local_part = local_parts[partition_id];
+			if (!DsaPointerIsValid(local_part.build_key_refs_dp))
+				continue;
+			/* Same slot-major order as the row mapping above. Resolve the
+			 * local block once instead of redoing the mapping for every key. */
+			for (uint32_t local_idx = 0; local_idx < local_part.row_count; ++local_idx, ++row_idx)
+			{
+				if ((local_idx & 1023u) == 0)
+					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				TupleDataCollection *key_store = nullptr;
+				const uint8_t *key_row = AcquireSegmentedHashJoinRowFromRefs(ctx,
+					payload, local_part.build_key_refs_dp, local_idx, &window, true, &key_store);
+				if (key_store == nullptr || key_row == nullptr || row_idx >= part.row_count)
+					YAAP_ERROR("pg_yaap: partitioned segmented hash join key row unavailable");
+				uint64_t hash = 0;
+				if (!TryHashSingleJoinKeyRow(global.build_key_layout, key_store, key_row, hash))
+					hash = HashGroupRow(global.build_key_layout, key_store, key_row);
+				if (HashJoinPartitionIndex(hash, payload) != partition_id)
+					YAAP_ERROR("pg_yaap: build row assigned to the wrong radix partition");
+				if (cache_keys)
+					std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col_width,
+						key_row + key_col_offset, key_col_width);
+				else
+					salts[row_idx] = HashJoinSalt(hash);
+				const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);
+				links[row_idx] = heads[bucket];
+				heads[bucket] = row_idx;
+			}
 		}
-		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+		if (row_idx != part.row_count)
+			YAAP_ERROR("pg_yaap: hash join finalize row count mismatch");
 		window.Release();
 		/* Finalize has to read spilled build segments to compute hashes. Keep
 		 * those reloads transient so the completed radix partition still leaves
@@ -2380,30 +2374,26 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			auto *refs = static_cast<const buffer::YaapSegmentRowRefTable *>(
 				dsa_get_address(ctx.dsa, global.payload->build_key_refs_dp));
 			HashJoinReadWindow window(ctx, global.payload->segment_arena_dp);
-			PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+			for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 			{
-				yaap::postgres::InvokeWithCppToPgBridge([&]() {
-					for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
-					{
-						const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, refs, row_idx);
-						if (ref == nullptr)
-							YAAP_ERROR("pg_yaap: direct segmented hash join key ref missing during finalize");
-						TupleDataCollection *tdc = nullptr;
-						const uint8_t *row = AcquireSegmentedHashJoinRow(ctx, global.payload, row_idx,
-							true, &window, &tdc);
-						if (tdc == nullptr || row == nullptr)
-							YAAP_ERROR("pg_yaap: direct segmented hash join key row missing during finalize");
-						uint64_t hash = 0;
-						if (!TryHashSingleJoinKeyRow(global.build_key_layout, tdc, row, hash))
-							hash = HashGroupRow(global.build_key_layout, tdc, row);
-						salts[row_idx] = HashJoinSalt(hash);
-						const uint32_t bucket = static_cast<uint32_t>(hash) & (hash_capacity - 1u);
-						links[row_idx] = heads[bucket];
-						heads[bucket] = row_idx;
-					}
-				});
+				if ((row_idx & 1023u) == 0)
+					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, refs, row_idx);
+				if (ref == nullptr)
+					YAAP_ERROR("pg_yaap: direct segmented hash join key ref missing during finalize");
+				TupleDataCollection *tdc = nullptr;
+				const uint8_t *row = AcquireSegmentedHashJoinRow(ctx, global.payload, row_idx,
+					true, &window, &tdc);
+				if (tdc == nullptr || row == nullptr)
+					YAAP_ERROR("pg_yaap: direct segmented hash join key row missing during finalize");
+				uint64_t hash = 0;
+				if (!TryHashSingleJoinKeyRow(global.build_key_layout, tdc, row, hash))
+					hash = HashGroupRow(global.build_key_layout, tdc, row);
+				salts[row_idx] = HashJoinSalt(hash);
+				const uint32_t bucket = static_cast<uint32_t>(hash) & (hash_capacity - 1u);
+				links[row_idx] = heads[bucket];
+				heads[bucket] = row_idx;
 			}
-			PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 			window.Release();
 		}
 		global.payload->combined = true;

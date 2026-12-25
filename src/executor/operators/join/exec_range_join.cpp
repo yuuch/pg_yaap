@@ -73,7 +73,9 @@ FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
 {
 	if (dp != nullptr && DsaPointerIsValid(*dp))
 	{
-		dsa_free(dsa, *dp);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			dsa_free(dsa, *dp);
+		});
 		*dp = InvalidDsaPointer;
 	}
 }

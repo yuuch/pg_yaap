@@ -1,15 +1,15 @@
 #ifndef PG_YAAP_STATE_H
 #define PG_YAAP_STATE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "postgres.h"
 #include "executor/executor.h"
 
 /* Opaque pointer for both C and C++ */
 typedef struct PgYaapQueryState PgYaapQueryState;
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 void pg_yaap_init_state_table(void);
 void pg_yaap_register_state(QueryDesc *queryDesc, PgYaapQueryState *state);

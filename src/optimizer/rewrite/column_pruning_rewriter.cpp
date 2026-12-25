@@ -575,7 +575,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 								proj->output_semantic_keys[idx] ==
 									proj->output_semantic_keys[first_old_idx];
 							if (first_cref &&
-								first_cref->return_type == cref->return_type &&
+								first_cref->return_type.ExactEquals(cref->return_type) &&
 								first_cref->not_null == cref->not_null &&
 								same_key)
 							{

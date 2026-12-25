@@ -2,7 +2,11 @@
 #include "expression/expression.hpp"
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
+#include "optimizer/analysis/expression_identity.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/logical_operator.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
 #include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
@@ -6256,6 +6260,174 @@ TestSlicedPerRowScratchReuseAndSelect()
 	}
 }
 
+void
+TestArchAuditRemediationInvariants()
+{
+	/* 1. CanonicalizeExpr distinguishes HOST_ADAPTER payloads and LogicalType traits */
+	{
+		LogicalType vc_c = LogicalType::Varchar(/*coll_tag=*/100, kCapByteHashEq);
+		LogicalType vc_icu = LogicalType::Varchar(/*coll_tag=*/12345, /*caps=*/0);
+		LogicalType bpchar_c = vc_c;
+		bpchar_c.flags |= kFlagTrimSpaces;
+		assert(vc_c == vc_icu && !vc_c.ExactEquals(vc_icu));
+		assert(vc_c.ExactToString() != vc_icu.ExactToString());
+		assert(vc_c.ExactToString() != bpchar_c.ExactToString());
+
+		std::map<size_t, size_t> canon_map{{1, 0}};
+		auto col_c = std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}, "t", "s", vc_c);
+		auto col_icu = std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}, "t", "s", vc_icu);
+		bool ok1 = true, ok2 = true;
+		assert(yaap::CanonicalizeExpr(col_c.get(), canon_map, ok1) !=
+			   yaap::CanonicalizeExpr(col_icu.get(), canon_map, ok2));
+		assert(ok1 && ok2);
+
+		BoundFunction host1;
+		host1.provider = FunctionProviderKind::HOST_ADAPTER;
+		host1.host_payload = {0x01, 0x02, 0x03, 0x04};
+		host1.properties.deterministic = true;
+
+		BoundFunction host2 = host1;
+		host2.host_payload = {0x01, 0x02, 0x03, 0x99};
+
+		auto fn1 = std::make_unique<yaap::BoundFunctionExpression>("udf", host1, vc_c);
+		fn1->children.push_back(col_c->Copy());
+		auto fn2 = std::make_unique<yaap::BoundFunctionExpression>("udf", host2, vc_c);
+		fn2->children.push_back(col_c->Copy());
+
+		ok1 = true;
+		ok2 = true;
+		const std::string k1 = yaap::CanonicalizeExpr(fn1.get(), canon_map, ok1);
+		const std::string k2 = yaap::CanonicalizeExpr(fn2.get(), canon_map, ok2);
+		assert(ok1 && ok2 && k1 != k2);
+	}
+
+	/* 2. Equality constant derivation rejects HOST_ADAPTER / cross-collation / BPCHAR mismatch */
+	{
+		LogicalType vc_c = LogicalType::Varchar(/*coll_tag=*/100, kCapByteHashEq);
+		LogicalType vc_casefold = LogicalType::Varchar(/*coll_tag=*/9999, /*caps=*/0);
+		LogicalType bpchar_c = vc_c;
+		bpchar_c.flags |= kFlagTrimSpaces;
+
+		BoundFunction host_eq;
+		host_eq.provider = FunctionProviderKind::HOST_ADAPTER;
+		host_eq.host_payload = {0x10, 0x20};
+		host_eq.properties.deterministic = true;
+
+		auto host_eq_expr = std::make_unique<yaap::BoundFunctionExpression>(
+			"=", host_eq, LogicalType::Boolean());
+		host_eq_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}, "t", "s", vc_casefold));
+		host_eq_expr->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("abc")));
+		host_eq_expr->children[1]->return_type = vc_casefold;
+		assert(!yaap::CanPropagateNativeEquality(host_eq_expr.get()));
+
+		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1000, "t");
+		get->filters.push_back(host_eq_expr->Copy());
+		std::map<yaap::BindingKey, const yaap::BoundConstantExpression *> known;
+		yaap::CollectKnownOutputConstants(get.get(), known);
+		assert(known.empty());
+
+		/* Cross-collation / BPCHAR-vs-VARCHAR join equality must not derive RHS filter */
+		auto c_lit = std::make_unique<yaap::BoundConstantExpression>(Value::Varchar("abc"));
+		c_lit->return_type = vc_c;
+		std::map<yaap::BindingKey, const yaap::BoundConstantExpression *> left_consts{
+			{{1, 0}, c_lit.get()}};
+		std::set<size_t> right_tables{2};
+
+		auto join_eq_mismatch = std::make_unique<yaap::BoundFunctionExpression>("=");
+		join_eq_mismatch->return_type = LogicalType::Boolean();
+		join_eq_mismatch->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}, "t1", "s", vc_c));
+		join_eq_mismatch->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}}, "t2", "s", bpchar_c));
+		assert(yaap::TryDeriveRightFilterFromLeftConstant(
+				   join_eq_mismatch.get(), left_consts, right_tables, nullptr) == nullptr);
+
+		auto join_eq_exact = std::make_unique<yaap::BoundFunctionExpression>("=");
+		join_eq_exact->return_type = LogicalType::Boolean();
+		join_eq_exact->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}, "t1", "s", vc_c));
+		join_eq_exact->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}}, "t2", "s", vc_c));
+		assert(yaap::TryDeriveRightFilterFromLeftConstant(
+				   join_eq_exact.get(), left_consts, right_tables, nullptr) != nullptr);
+	}
+
+	/* 3. decimal_special nested ScopedAttach + CaptureState/RestoreState + EvalCtx preservation */
+	{
+		decimal_special::Detach();
+		assert(!decimal_special::IsAttached());
+
+		uint32_t outer_flag = 0;
+		uint32_t inner_flag = 0;
+		{
+			decimal_special::ScopedAttach outer_scope(&outer_flag);
+			assert(decimal_special::IsAttached());
+			decimal_special::Note();
+			assert(decimal_special::Seen());
+			assert(outer_flag == 1u);
+
+			const auto saved = decimal_special::CaptureState();
+			{
+				decimal_special::ScopedAttach inner_scope(&inner_flag);
+				assert(decimal_special::IsAttached());
+				assert(!decimal_special::Seen()); /* inner query starts clean */
+				decimal_special::RestoreState(saved); /* simulate PG_CATCH restore */
+				assert(decimal_special::Seen());
+				assert(inner_flag == 0u);
+			}
+			decimal_special::RestoreState(saved);
+			assert(decimal_special::IsAttached());
+			assert(decimal_special::Seen());
+		}
+		assert(!decimal_special::IsAttached());
+
+		/* ExprExecutor::Execute reads decimal_special::Seen() at entry (keeping finite
+		 * fast path active when false) and monotonically ORs after host_fn calls */
+		struct DetachingNoopHostFn final : public HostScalarFunction {
+			DetachingNoopHostFn() : HostScalarFunction(FunctionProperties{}) {}
+			void Execute(EvalCtx &, EvalBatch &b, const SerializedExprStep &st,
+						 const ExprProgram &) const override
+			{
+				/* Simulate a misbehaving host callback clearing thread flag mid-program */
+				decimal_special::Detach();
+				int32_t *dst = b.arena->EnsureInt32Slot(st.out.slot);
+				b.arena->EnsureValiditySlot(st.out.slot)->set_all_valid();
+				for (uint16_t r = 0; r < b.physical_count; ++r)
+					dst[r] = 7;
+			}
+		};
+
+		DetachingNoopHostFn host_fn_obj;
+		ExprProgram host_prog;
+		SerializedExprStep hs{};
+		hs.kind = StepKind::CALL_SCALAR;
+		hs.func_binding_idx = 0;
+		hs.out = MakeStepOperand(1, LogicalType::Integer());
+		host_prog.AppendStep(hs);
+		host_prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		ResolvedFuncTarget rft{};
+		rft.host_fn = &host_fn_obj;
+		host_prog.resolved_funcs.push_back(rft);
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		decimal_special::Detach();
+		ExprExecutor::Execute(ctx, batch, host_prog);
+		assert(!ctx.decimal_special_seen); /* finite-only fast path preserved */
+
+		decimal_special::Note();
+		ExprExecutor::Execute(ctx, batch, host_prog);
+		assert(ctx.decimal_special_seen); /* mid-program Detach() did not clobber true */
+		decimal_special::Detach();
+	}
+}
+
 }  // namespace
 
 int
@@ -6292,6 +6464,7 @@ main()
 	TestCrossTableOrEnvelopeAndUniqueKeyJoinStats();
 	TestReviewFixesPass0FusionAndNonThrowing();
 	TestSlicedPerRowScratchReuseAndSelect();
+	TestArchAuditRemediationInvariants();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }
