@@ -7,6 +7,7 @@
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 
 extern "C" {
 #include "utils/errcodes.h"
@@ -286,6 +287,10 @@ CompareSerializedOrderVal(const SerializedValRef &a,
 			{
 				cmp = yaap::core::CompareTimetzBytes(pa, la, pb, lb);
 			}
+			else if ((ok.flags & kTdcColFlagIsVarNumeric) != 0)
+			{
+				cmp = yaap::core::CompareVarNumericBytes(pa, la, pb, lb);
+			}
 			else
 			{
 				if ((ok.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
@@ -447,10 +452,14 @@ struct ListUnpackedEntry {
 static inline bool
 CanPrefixEncodeOrderKey(const TdcAggOrderKeyDesc &ok) noexcept
 {
-	if (ok.col_kind == TdcColumnKind::STRING_REF &&
-	    (ok.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
-	    OidIsValid(ok.collation_oid))
-		return false;
+	if (ok.col_kind == TdcColumnKind::STRING_REF)
+	{
+		if ((ok.flags & kTdcColFlagIsVarNumeric) != 0)
+			return false;
+		if ((ok.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
+		    OidIsValid(ok.collation_oid))
+			return false;
+	}
 	return true;
 }
 
@@ -644,6 +653,54 @@ UpdateAggListState(const TupleDataLayout *layout,
 	AggListBlock *tail_blk = nullptr;
 	if (DsaPointerIsValid(st.tail_block_dp))
 		tail_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, st.tail_block_dp));
+
+	/* O(1) in-block partial-sum compaction for unordered VARNUMERIC SUM/AVG over STRING_REF */
+	if (tail_blk != nullptr && tail_blk->used + need > tail_blk->capacity &&
+	    tail_blk->entry_cnt >= 2 && n_stored_keys == 0 && !has_delim &&
+	    val_kind == TdcColumnKind::STRING_REF &&
+	    (agg.list_subkind == TdcListAggSubkind::VARNUMERIC_SUM ||
+	     agg.list_subkind == TdcListAggSubkind::VARNUMERIC_AVG))
+	{
+		PgVector<const void *> c_ptrs;
+		PgVector<uint32_t> c_lens;
+		c_ptrs.reserve(tail_blk->entry_cnt);
+		c_lens.reserve(tail_blk->entry_cnt);
+		const uint8_t *cur = reinterpret_cast<const uint8_t *>(tail_blk) + sizeof(AggListBlock);
+		for (uint32_t e = 0; e < tail_blk->entry_cnt; ++e)
+		{
+			const bool vn = (*cur++ != 0);
+			(void) (*cur++);
+			const SerializedValRef sv = ReadSerializedSlot(cur, val_kind, vn);
+			if (!sv.is_null)
+			{
+				c_ptrs.push_back(sv.raw);
+				c_lens.push_back(sv.len);
+			}
+		}
+		std::vector<char> sum_body;
+		if (!c_ptrs.empty() &&
+		    PgEdgeCodec::EvalVarNumericStatAgg(
+		        yaap::postgres::VarNumericAggOp::kSum,
+		        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
+		        c_ptrs.data(), c_lens.data(), c_ptrs.size(), sum_body))
+		{
+			const uint32_t sum_len = static_cast<uint32_t>(sum_body.size());
+			const uint32_t compacted_used =
+				static_cast<uint32_t>(sizeof(AggListBlock)) + 2u + 4u + sum_len;
+			if (compacted_used <= tail_blk->capacity)
+			{
+				uint8_t *cdst = reinterpret_cast<uint8_t *>(tail_blk) + sizeof(AggListBlock);
+				*cdst++ = 0;
+				*cdst++ = 0;
+				std::memcpy(cdst, &sum_len, 4);
+				cdst += 4;
+				if (sum_len > 0)
+					std::memcpy(cdst, sum_body.data(), sum_len);
+				tail_blk->used = compacted_used;
+				tail_blk->entry_cnt = 1;
+			}
+		}
+	}
 
 	if (tail_blk == nullptr || tail_blk->used + need > tail_blk->capacity)
 	{
@@ -1070,6 +1127,74 @@ GatherAggListState(const TupleDataLayout *layout,
 				}
 			}
 			WriteSerializedValueToChunk(agg, entries[best_start].val, chunk, out_col, row_idx);
+			return;
+		}
+		case TdcListAggSubkind::VARNUMERIC_SUM:
+		case TdcListAggSubkind::VARNUMERIC_AVG:
+		case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP:
+		case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:
+		case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:
+		case TdcListAggSubkind::VARNUMERIC_VAR_POP:
+		{
+			PgVector<const void *> ptrs;
+			PgVector<uint32_t> lens;
+			ptrs.reserve(entries.size());
+			lens.reserve(entries.size());
+			for (const auto &ent : entries)
+			{
+				if (!ent.val.is_null)
+				{
+					ptrs.push_back(ent.val.raw);
+					lens.push_back(ent.val.len);
+				}
+			}
+			if (ptrs.empty())
+			{
+				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+				return;
+			}
+			std::vector<char> body;
+			bool has_val = false;
+			if (agg.list_subkind == TdcListAggSubkind::VARNUMERIC_AVG &&
+			    ptrs.size() != static_cast<size_t>(st.count))
+			{
+				std::vector<char> sum_body;
+				if (PgEdgeCodec::EvalVarNumericStatAgg(
+				        yaap::postgres::VarNumericAggOp::kSum,
+				        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
+				        ptrs.data(), lens.data(), ptrs.size(), sum_body))
+				{
+					PgEdgeCodec::DivVarNumericPayloadByCount(
+						sum_body.data(), static_cast<uint32_t>(sum_body.size()),
+						static_cast<int64_t>(st.count), body);
+					has_val = true;
+				}
+			}
+			else
+			{
+				yaap::postgres::VarNumericAggOp op = yaap::postgres::VarNumericAggOp::kSum;
+				switch (agg.list_subkind)
+				{
+					case TdcListAggSubkind::VARNUMERIC_SUM:         op = yaap::postgres::VarNumericAggOp::kSum; break;
+					case TdcListAggSubkind::VARNUMERIC_AVG:         op = yaap::postgres::VarNumericAggOp::kAvg; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP: op = yaap::postgres::VarNumericAggOp::kStddevSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:  op = yaap::postgres::VarNumericAggOp::kStddevPop; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:    op = yaap::postgres::VarNumericAggOp::kVarSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = yaap::postgres::VarNumericAggOp::kVarPop; break;
+					default: break;
+				}
+				has_val = PgEdgeCodec::EvalVarNumericStatAgg(
+					op, agg.input_phys, agg.input_numeric_scale, agg.input_flags,
+					ptrs.data(), lens.data(), ptrs.size(), body);
+			}
+			if (!has_val)
+			{
+				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+				return;
+			}
+			chunk.string_col(out_col)[row_idx] =
+				chunk.store_column_string_bytes(out_col, body.data(), static_cast<uint32_t>(body.size()));
+			chunk.set_valid(out_col, row_idx);
 			return;
 		}
 		default:

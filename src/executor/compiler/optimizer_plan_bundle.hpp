@@ -39,6 +39,7 @@ struct OptimizerPlanBundle {
 	std::shared_ptr<PreCompiledPlanCache> precompiled_cache;
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
 	PlanCompileTimings timings{};
+	uint8_t compiled_numeric_mode = 0;
 	bool requires_leader_only = false;
 	bool transient_plan = false;
 };

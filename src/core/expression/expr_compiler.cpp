@@ -1771,6 +1771,8 @@ private:
 		const PhysicalType lhs_bank = lhs_lt.StoragePhysicalType();
 		if (lhs_bank == PhysicalType::STRING || lhs_lt.IsSingleByteChar())
 		{
+			if (!lhs_lt.SupportsByteHashEq())
+				return false;
 			elem_kind = InConstSetElemKind::BYTES;
 			const bool trims = lhs_lt.TrimsTrailingSpaces();
 			rtrim_spaces = trims ? 1 : 0;
@@ -2958,10 +2960,9 @@ InferExprType(const Expression *expr,
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-		if (IsSynthesizedComparisonName(fn->function_name) ||
+		if ((fn->bound_fn.IsNative() && IsNativeLikeKernel(fn->bound_fn.native_kernel_id)) ||
+			IsSynthesizedComparisonName(fn->function_name) ||
 			fn->function_name == "is_null" || fn->function_name == "is_not_null" ||
-			fn->function_name == "~~" || fn->function_name == "!~~" ||
-			fn->function_name == "~~*" || fn->function_name == "!~~*" ||
 			fn->function_name == "like" || fn->function_name == "not_like" ||
 			fn->function_name == "ilike" || fn->function_name == "not_ilike")
 		{

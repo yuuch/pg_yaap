@@ -39,6 +39,12 @@ bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
 bool CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept;
 
+bool IsBoolNotFunctionExpr(const BoundFunctionExpression *fn) noexcept;
+bool IsFunctionNonStrict(const BoundFunctionExpression *fn) noexcept;
+
+bool TryEvalStaticBool3Val(const Expression *cond, bool &out_is_null, bool &out_val) noexcept;
+bool TryEvalStaticBoolWhen(const Expression *cond, bool &out_truth) noexcept;
+
 enum class NullEvalState : uint8_t {
 	ALWAYS_NULL = 0,
 	ALWAYS_FALSE,

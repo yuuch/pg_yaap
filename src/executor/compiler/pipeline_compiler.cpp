@@ -1,4 +1,5 @@
 #include "compiler/pipeline_compiler_internal.hpp"
+#include "compiler/lower_recursive_cte.hpp"
 #include "optimizer/physical/physical_plan_printer.hpp"
 
 namespace pg_yaap {
@@ -38,7 +39,17 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 	RuntimeParamCollector collector;
 	CollectParamsFromPlan(bundle.physical_plan.get(), collector);
 
-	if (!PlanRequiresRuntimeCompile(bundle.physical_plan.get()))
+	const bool has_recursive_cte = PlanContainsRecursiveCte(bundle);
+	const bool requires_runtime_compile =
+		has_recursive_cte || PlanRequiresRuntimeCompile(bundle.physical_plan.get());
+
+	if (has_recursive_cte)
+	{
+		if (!compiler_detail::DryRunValidateRecursiveCtePlan(
+				bundle, collector, out_failure_reason))
+			return false;
+	}
+	else
 	{
 		auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
 			&yaap::core::DefaultChunkAllocatorOps(), nullptr);
@@ -66,20 +77,15 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			&compile_reason,
 			multi_worker,
 			partition_probe,
-			bundle.runtime_partition_prune_fn};
+			requires_runtime_compile ? nullptr : bundle.runtime_partition_prune_fn};
+		yaap::core::FrozenCompiledPlan frozen;
 		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, root_stream) &&
 		    root_stream.valid() &&
 		    compiler_detail::AttachOutputSink(root_stream, lctx))
 		{
-			auto frozen = builder.Finalize(root_stream.pipeline_id);
-			if (!frozen.empty())
-			{
-				cache->cached_plan = std::move(frozen);
-				cache->cached_multi_worker = multi_worker;
-				cache->cached_partition_probe = partition_probe;
-			}
+			frozen = builder.Finalize(root_stream.pipeline_id);
 		}
-		if (cache->cached_plan.empty())
+		if (frozen.empty())
 		{
 			if (out_failure_reason != nullptr)
 			{
@@ -88,6 +94,12 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 					: "plan-time pipeline lowering produced empty FrozenCompiledPlan";
 			}
 			return false;
+		}
+		if (!requires_runtime_compile)
+		{
+			cache->cached_plan = std::move(frozen);
+			cache->cached_multi_worker = multi_worker;
+			cache->cached_partition_probe = partition_probe;
 		}
 	}
 

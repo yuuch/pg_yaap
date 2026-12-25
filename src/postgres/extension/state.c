@@ -104,10 +104,9 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 {
 	PgYaapQueryState *state;
 	Plan *plan = queryDesc->plannedstmt->planTree;
-	void *optimizer_bundle = pg_yaap_lookup_optimizer_plan(queryDesc->plannedstmt);
 	(void) eflags;
 
-	if (optimizer_bundle != NULL)
+	if (pg_yaap_has_optimizer_plan(queryDesc->plannedstmt))
 	{
 		MemoryContext parent_cxt;
 		StateCleanupCallback *cleanup;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "optimizer/analysis/expression_properties.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 
 #include <cstdint>
@@ -92,18 +93,13 @@ void CollectImmutableConstTreeExprNodes(
 	std::vector<const ::Node *> &out,
 	int depth = 0);
 
-::Node *FoldAndVerifyConstNodeBottomUp(
-	const ::Node *n,
-	bool allow_scale_round,
-	bool allow_builtin_stable,
-	bool &fits_128);
-
 bool ContainsPgSubLinkOnlyWalker(::Node *node, void *context);
 
 FoldedPgConstCopy FoldAndCopyConstNodeInPgTry(
 	::Node *pg_expr,
 	bool allow_scale_round,
-	bool allow_builtin_stable);
+	bool allow_builtin_stable,
+	bool check_numeric_128 = true);
 
 bool IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0);
 
@@ -111,24 +107,7 @@ bool PgArgListHasVolatile(const ::List *args);
 
 bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
 
-bool TryEvalStaticBool3Val(
-	const yaap::Expression *cond,
-	bool &out_is_null,
-	bool &out_val) noexcept;
-
-bool TryEvalStaticBoolWhen(const yaap::Expression *cond, bool &out_truth) noexcept;
-
-bool TryFoldDateIntervalConst(
-	const char *date_str,
-	const char *interval_str,
-	bool is_add,
-	Oid &out_type_oid,
-	Datum &out_datum);
-
-bool TryFoldDateIntConst(
-	const char *date_str,
-	int64_t days_in,
-	bool is_add,
-	Datum &out_datum);
+using yaap::TryEvalStaticBool3Val;
+using yaap::TryEvalStaticBoolWhen;
 
 }  // namespace yaap::postgres::binder_detail

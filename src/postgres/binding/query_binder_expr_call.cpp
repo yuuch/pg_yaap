@@ -1,5 +1,5 @@
 #include "postgres/binding/decimal_bounds_analysis.hpp"
-#include "postgres/binding/pg_const_eval_sandbox.hpp"
+#include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
@@ -94,10 +94,10 @@ BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 						 const std::string &prefix)
 {
 	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		NativeKernelId::kStrLike, "~~",
+		NativeKernelId::kStrLike, "like",
 		{column.return_type, LogicalType::Varchar(0, LogicalType::kFullCaps)},
 		LogicalType::Boolean());
-	auto like = std::make_unique<yaap::BoundFunctionExpression>("~~", std::move(bf), LogicalType::Boolean());
+	auto like = std::make_unique<yaap::BoundFunctionExpression>("like", std::move(bf), LogicalType::Boolean());
 	like->children.push_back(column.Clone());
 	std::string pat;
 	pat.reserve(prefix.size() + 1);
@@ -361,7 +361,7 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 
 	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
 	const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
-		pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+		pg_expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 
 	out_evaluated = true;
 	if (!folded_copy.eval_ok)
@@ -434,8 +434,9 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   const ::List *args,
 												   bool delegate_eval_error)
 {
+	const bool check_128 = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
 	if (pg_expr == nullptr ||
-		(!delegate_eval_error && static_cast<Oid>(result_type_oid) != NUMERICOID) ||
+		(!delegate_eval_error && (!check_128 || static_cast<Oid>(result_type_oid) != NUMERICOID)) ||
 		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
 		!PgArgListIsAllConsts(args))
 	{
@@ -448,68 +449,10 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 		  (provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId)))
 		return;
 
-	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
-	bool eval_ok = false;
-	bool fits_128 = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-	::Node *volatile raw_expr = pg_expr;
-	PG_TRY();
-	{
-		tmp_mcxt = AllocSetContextCreate(
-			saved_mcxt, "yaap_const_num_verify", ALLOCSET_SMALL_SIZES);
-		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_num_verify");
-		CurrentResourceOwner = tmp_resowner;
-		MemoryContextSwitchTo(tmp_mcxt);
-		(void)FoldAndVerifyConstNodeBottomUp(
-			raw_expr, allow_scale_round, /*allow_builtin_stable=*/true, fits_128);
-		MemoryContextSwitchTo(saved_mcxt);
-		CurrentResourceOwner = saved_resowner;
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-		ResourceOwnerDelete(tmp_resowner);
-		tmp_resowner = nullptr;
-		MemoryContextDelete(tmp_mcxt);
-		tmp_mcxt = nullptr;
-		eval_ok = true;
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		eval_ok = false;
-	}
-	PG_END_TRY();
-	if (rethrow_edata != nullptr)
-		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-
-	if (!eval_ok)
+	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
+		pg_expr, check_128, /*allow_builtin_stable=*/true, check_128);
+	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+	if (!folded.eval_ok)
 	{
 		if (delegate_eval_error)
 		{
@@ -518,7 +461,7 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 		}
 		return;
 	}
-	if (!fits_128)
+	if (!folded.fits_128)
 	{
 		throw yaap::UnsupportedQueryException(
 			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
@@ -634,12 +577,8 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 				else if (raw_arg != nullptr &&
 						 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
 				{
-					bool dummy_fits = true;
-					::Node *folded = FoldAndVerifyConstNodeBottomUp(
-						raw_arg,
-						/*allow_scale_round=*/true,
-						/*allow_builtin_stable=*/false,
-						dummy_fits);
+					::Node *folded = eval_const_expressions(
+						nullptr, static_cast<::Node *>(copyObjectImpl(raw_arg)));
 					if (folded != nullptr && IsA(folded, Const))
 						arg_node = folded;
 				}
@@ -1135,31 +1074,23 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 									   (rhs->return_type.id == LogicalTypeId::EXTERNAL &&
 										type_registry_.Find(rhs->return_type.ext_handle) &&
 										type_registry_.Find(rhs->return_type.ext_handle)->host_type_tag == INTERVALOID));
-					if (lhs->return_type.id == LogicalTypeId::DATE && r_iv)
+					if (((lhs->return_type.id == LogicalTypeId::DATE && (r_iv || rhs->return_type.IsIntegral())) ||
+						 (is_add && rhs->return_type.id == LogicalTypeId::DATE && (l_iv || lhs->return_type.IsIntegral()))) &&
+						PgArgListIsAllConsts(op->args, /*allow_builtin_stable=*/false, /*max_nodes=*/64))
 					{
-						Oid out_oid = InvalidOid;
-						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntervalConst(lhs->Text().c_str(), rhs->Text().c_str(), is_add, out_oid, out_d))
-							return BindConstDatum(out_oid, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
-					}
-					else if (is_add && l_iv && rhs->return_type.id == LogicalTypeId::DATE)
-					{
-						Oid out_oid = InvalidOid;
-						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntervalConst(rhs->Text().c_str(), lhs->Text().c_str(), true, out_oid, out_d))
-							return BindConstDatum(out_oid, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
-					}
-					else if (lhs->return_type.id == LogicalTypeId::DATE && rhs->return_type.IsIntegral() && rhs->val.HasInt64())
-					{
-						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntConst(lhs->Text().c_str(), rhs->val.GetInt64(), is_add, out_d))
-							return BindConstDatum(DATEOID, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
-					}
-					else if (is_add && lhs->return_type.IsIntegral() && lhs->val.HasInt64() && rhs->return_type.id == LogicalTypeId::DATE)
-					{
-						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntConst(rhs->Text().c_str(), lhs->val.GetInt64(), true, out_d))
-							return BindConstDatum(DATEOID, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
+						const FoldedPgConstCopy folded_dt = FoldAndCopyConstNodeInPgTry(
+							pg_expr, false, /*allow_builtin_stable=*/false, /*check_numeric_128=*/false);
+						ScopedCopiedDatum datum_guard{
+							folded_dt.datum, !folded_dt.isnull && !folded_dt.byval};
+						if (folded_dt.eval_ok && folded_dt.got_const)
+						{
+							return BindConstDatum(
+								static_cast<uint32_t>(folded_dt.type),
+								folded_dt.typmod,
+								static_cast<uint32_t>(folded_dt.coll),
+								static_cast<uintptr_t>(folded_dt.datum),
+								folded_dt.isnull);
+						}
 					}
 				}
 				if (lhs->val.HasInt64() && rhs->val.HasInt64() &&
@@ -1184,8 +1115,8 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 							return BindConstDatum(INT8OID, -1, InvalidOid, static_cast<uintptr_t>(Int64GetDatum(res)), false);
 					}
 				}
-				if (lhs->return_type.id == LogicalTypeId::DECIMAL &&
-					rhs->return_type.id == LogicalTypeId::DECIMAL &&
+				if ((lhs->return_type.id == LogicalTypeId::DECIMAL || lhs->return_type.id == LogicalTypeId::VARNUMERIC) &&
+					(rhs->return_type.id == LogicalTypeId::DECIMAL || rhs->return_type.id == LogicalTypeId::VARNUMERIC) &&
 					op->opresulttype == NUMERICOID &&
 					(op->opfuncid == F_NUMERIC_ADD ||
 					 op->opfuncid == F_NUMERIC_SUB ||
@@ -1194,7 +1125,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				{
 					const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
 					const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
-						pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+						pg_expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 					ScopedCopiedDatum datum_guard{
 						folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
 					if (folded_copy.eval_ok && folded_copy.fits_128 && folded_copy.got_const)
@@ -1283,6 +1214,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				case NativeKernelId::kCmpI64:
 				case NativeKernelId::kCmpU32:
 				case NativeKernelId::kCmpDec:
+				case NativeKernelId::kCmpVarNumeric:
 				case NativeKernelId::kCmpF32:
 				case NativeKernelId::kCmpF64:
 				case NativeKernelId::kCmpStrEqNe:
@@ -1322,7 +1254,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			{
 				const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
 				const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
-					pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+					pg_expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 				ScopedCopiedDatum datum_guard{
 					folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
 				if (!folded_copy.eval_ok)

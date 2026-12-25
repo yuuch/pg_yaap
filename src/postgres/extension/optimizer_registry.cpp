@@ -33,6 +33,7 @@ extern "C" {
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/functions/pg_scalar_function.hpp"
 
@@ -59,13 +60,9 @@ OptimizerPlans()
 
 static uint64_t g_next_plan_id = 1;
 
-OptimizerPlanBundle *
-LookupOptimizerPlanBundle(PlannedStmt *plannedstmt)
+static OptimizerPlanBundle *
+LookupOptimizerPlanBundleById(uint64 plan_id)
 {
-	if (plannedstmt == nullptr)
-		return nullptr;
-
-	const uint64 plan_id = pg_yaap_extract_plan_id(plannedstmt);
 	if (plan_id == 0)
 		return nullptr;
 	auto &plans = OptimizerPlans();
@@ -73,7 +70,104 @@ LookupOptimizerPlanBundle(PlannedStmt *plannedstmt)
 	return it == plans.end() ? nullptr : it->second.bundle.get();
 }
 
+OptimizerPlanBundle *
+LookupOptimizerPlanBundle(PlannedStmt *plannedstmt)
+{
+	if (plannedstmt == nullptr)
+		return nullptr;
+	return LookupOptimizerPlanBundleById(pg_yaap_extract_plan_id(plannedstmt));
+}
+
 namespace {
+
+struct PlanRefCallbackArg {
+	uint64_t plan_id;
+	MemoryContext owner_mcxt;
+};
+
+void
+OnPlanTagMemoryContextReset(void *arg) noexcept
+{
+	auto *cb_arg = static_cast<PlanRefCallbackArg *>(arg);
+	if (cb_arg == nullptr || cb_arg->plan_id == 0)
+		return;
+	try
+	{
+		auto &plans = OptimizerPlans();
+		auto it = plans.find(cb_arg->plan_id);
+		if (it == plans.end())
+			return;
+		it->second.registered_mcxts.erase(cb_arg->owner_mcxt);
+		if (it->second.refcount > 1)
+		{
+			--it->second.refcount;
+			return;
+		}
+		plans.erase(it);
+	}
+	catch (...)
+	{
+	}
+}
+
+uint64
+RegisterOwnedOptimizerPlanBundle(std::unique_ptr<OptimizerPlanBundle> owned_bundle,
+								 MemoryContext owner_mcxt)
+{
+	if (!owned_bundle)
+		return 0;
+	const uint64_t plan_id = g_next_plan_id;
+	if (owner_mcxt == nullptr)
+	{
+		auto &plans = OptimizerPlans();
+		auto &entry = plans[plan_id];
+		entry.bundle = std::move(owned_bundle);
+		entry.refcount = 1;
+		++g_next_plan_id;
+		return static_cast<uint64>(plan_id);
+	}
+
+	PlanRefCallbackArg *cb_arg = nullptr;
+	MemoryContextCallback *cb = nullptr;
+	yaap::postgres::InvokePgKernelCall([&]() {
+		cb_arg = static_cast<PlanRefCallbackArg *>(
+			MemoryContextAlloc(owner_mcxt, sizeof(PlanRefCallbackArg)));
+		cb = static_cast<MemoryContextCallback *>(
+			MemoryContextAlloc(owner_mcxt, sizeof(MemoryContextCallback)));
+	});
+
+	try
+	{
+		auto &plans = OptimizerPlans();
+		auto &entry = plans[plan_id];
+		entry.registered_mcxts.insert(owner_mcxt);
+		entry.bundle = std::move(owned_bundle);
+		entry.refcount = 1;
+	}
+	catch (...)
+	{
+		try
+		{
+			OptimizerPlans().erase(plan_id);
+		}
+		catch (...)
+		{
+		}
+		yaap::postgres::InvokePgKernelCall([&]() {
+			pfree(cb_arg);
+			pfree(cb);
+		});
+		throw;
+	}
+
+	++g_next_plan_id;
+	cb_arg->plan_id = plan_id;
+	cb_arg->owner_mcxt = owner_mcxt;
+	cb->func = OnPlanTagMemoryContextReset;
+	cb->arg = cb_arg;
+	MemoryContextRegisterResetCallback(owner_mcxt, cb);
+	return static_cast<uint64>(plan_id);
+}
 
 enum class BuildPlanOutcome : uint8_t {
 	BUILT = 0,
@@ -87,7 +181,8 @@ enum class BuildPlanOutcome : uint8_t {
 BuildPlanOutcome
 TryBuildOptimizerPlanCpp(Query *parse,
 						 ParamListInfo bound_params,
-						 void **out_bundle,
+						 MemoryContext owner_mcxt,
+						 uint64 *out_plan_id,
 						 ErrorData **out_pg_edata,
 						 char *error_buf,
 						 size_t error_buf_len) noexcept
@@ -95,6 +190,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	try
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
+		bundle->compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
 		bundle->runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
 		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
@@ -209,8 +305,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 				elog(LOG, "pg_yaap: built optimizer physical plan %s", desc_cstr);
 			});
 		}
-		*out_bundle = bundle.release();
-		return BuildPlanOutcome::BUILT;
+		*out_plan_id = RegisterOwnedOptimizerPlanBundle(std::move(bundle), owner_mcxt);
+		return (*out_plan_id != 0) ? BuildPlanOutcome::BUILT : BuildPlanOutcome::FATAL_ERROR;
 	}
 	catch (yaap::postgres::PgKernelErrorException &e)
 	{
@@ -258,36 +354,6 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	}
 }
 
-struct PlanRefCallbackArg {
-	uint64_t plan_id;
-	MemoryContext owner_mcxt;
-};
-
-void
-OnPlanTagMemoryContextReset(void *arg) noexcept
-{
-	auto *cb_arg = static_cast<PlanRefCallbackArg *>(arg);
-	if (cb_arg == nullptr || cb_arg->plan_id == 0)
-		return;
-	try
-	{
-		auto &plans = OptimizerPlans();
-		auto it = plans.find(cb_arg->plan_id);
-		if (it == plans.end())
-			return;
-		it->second.registered_mcxts.erase(cb_arg->owner_mcxt);
-		if (it->second.refcount > 1)
-		{
-			--it->second.refcount;
-			return;
-		}
-		plans.erase(it);
-	}
-	catch (...)
-	{
-	}
-}
-
 }  // namespace
 
 }  // namespace pg_yaap
@@ -295,12 +361,15 @@ OnPlanTagMemoryContextReset(void *arg) noexcept
 extern "C" {
 
 bool
-pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void **out_bundle)
+pg_yaap_try_build_optimizer_plan(Query *parse,
+								 ParamListInfo bound_params,
+								 MemoryContext owner_mcxt,
+								 uint64 *out_plan_id)
 {
-	if (out_bundle == nullptr)
+	if (out_plan_id == nullptr)
 		return false;
 
-	*out_bundle = nullptr;
+	*out_plan_id = 0;
 	if (parse == nullptr || parse->commandType != CMD_SELECT)
 		return false;
 
@@ -308,7 +377,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void 
 	char error_buf[2048];
 	error_buf[0] = '\0';
 	const auto outcome = pg_yaap::TryBuildOptimizerPlanCpp(
-		parse, bound_params, out_bundle, &pg_edata, error_buf, sizeof(error_buf));
+		parse, bound_params, owner_mcxt, out_plan_id, &pg_edata, error_buf, sizeof(error_buf));
 	if (outcome == pg_yaap::BuildPlanOutcome::BUILT)
 		return true;
 	if (outcome == pg_yaap::BuildPlanOutcome::UNSUPPORTED)
@@ -321,7 +390,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void 
 }
 
 void
-pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *bundle_ptr)
+pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64 plan_id)
 {
 	if (plannedstmt == nullptr)
 		return;
@@ -356,9 +425,8 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *
 			});
 		}
 
-		if (bundle_ptr != nullptr)
+		if (auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id))
 		{
-			auto *bundle = static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr);
 			for (uint32_t relid_u32 : bundle->relation_oids)
 			{
 				const Oid relid = static_cast<Oid>(relid_u32);
@@ -395,61 +463,6 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *
 			for (uint32_t coll_u32 : bundle->inval_collation_oids)
 				append_inval_oid(COLLOID, coll_u32);
 		}
-	});
-}
-
-uint64
-pg_yaap_register_optimizer_plan_id(void *bundle_ptr, MemoryContext owner_mcxt)
-{
-	if (bundle_ptr == nullptr)
-		return 0;
-
-	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> uint64 {
-		std::unique_ptr<pg_yaap::OptimizerPlanBundle> owned_bundle(
-			static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr));
-		MemoryContext target_mcxt = (owner_mcxt != nullptr) ? owner_mcxt : CurrentMemoryContext;
-
-		pg_yaap::PlanRefCallbackArg *cb_arg = nullptr;
-		MemoryContextCallback *cb = nullptr;
-		yaap::postgres::InvokePgKernelCall([&]() {
-			cb_arg = static_cast<pg_yaap::PlanRefCallbackArg *>(
-				MemoryContextAlloc(target_mcxt, sizeof(pg_yaap::PlanRefCallbackArg)));
-			cb = static_cast<MemoryContextCallback *>(
-				MemoryContextAlloc(target_mcxt, sizeof(MemoryContextCallback)));
-		});
-
-		const uint64_t plan_id = pg_yaap::g_next_plan_id;
-		try
-		{
-			auto &plans = pg_yaap::OptimizerPlans();
-			auto &entry = plans[plan_id];
-			entry.registered_mcxts.insert(target_mcxt);
-			entry.bundle = std::move(owned_bundle);
-			entry.refcount = 1;
-		}
-		catch (...)
-		{
-			try
-			{
-				pg_yaap::OptimizerPlans().erase(plan_id);
-			}
-			catch (...)
-			{
-			}
-			yaap::postgres::InvokePgKernelCall([&]() {
-				pfree(cb_arg);
-				pfree(cb);
-			});
-			throw;
-		}
-
-		++pg_yaap::g_next_plan_id;
-		cb_arg->plan_id = plan_id;
-		cb_arg->owner_mcxt = target_mcxt;
-		cb->func = pg_yaap::OnPlanTagMemoryContextReset;
-		cb->arg = cb_arg;
-		MemoryContextRegisterResetCallback(target_mcxt, cb);
-		return static_cast<uint64>(plan_id);
 	});
 }
 
@@ -524,75 +537,109 @@ pg_yaap_check_explain_table_permissions(Query *parse)
 }
 
 void
-pg_yaap_check_optimizer_plan_acls(void *bundle_ptr)
-{
-	if (bundle_ptr == nullptr)
-		return;
-	yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		auto *bundle = static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr);
-		yaap::postgres::CheckHostFunctionExecuteAcls(bundle->acl_check_func_oids);
-	});
-}
-
-bool
-pg_yaap_optimizer_plan_is_transient(void *bundle_ptr)
-{
-	if (bundle_ptr == nullptr)
-		return false;
-	return static_cast<const pg_yaap::OptimizerPlanBundle *>(bundle_ptr)->transient_plan;
-}
-
-void *
-pg_yaap_lookup_optimizer_plan_by_id(uint64 plan_id)
+pg_yaap_release_optimizer_plan_id(uint64 plan_id)
 {
 	if (plan_id == 0)
-		return nullptr;
+		return;
 	try
 	{
 		auto &plans = pg_yaap::OptimizerPlans();
 		auto it = plans.find(static_cast<uint64_t>(plan_id));
-		return it == plans.end() ? nullptr : it->second.bundle.get();
+		if (it == plans.end())
+			return;
+		if (it->second.refcount > 1)
+		{
+			--it->second.refcount;
+			return;
+		}
+		plans.erase(it);
 	}
 	catch (...)
 	{
-		return nullptr;
-	}
-}
-
-void *
-pg_yaap_lookup_optimizer_plan(PlannedStmt *plannedstmt)
-{
-	try
-	{
-		return pg_yaap::LookupOptimizerPlanBundle(plannedstmt);
-	}
-	catch (...)
-	{
-		return nullptr;
 	}
 }
 
 void
-pg_yaap_discard_optimizer_plan(void *bundle)
+pg_yaap_verify_optimizer_plan_gucs(uint64 plan_id)
 {
+	if (plan_id == 0)
+		return;
+	const auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
+	if (bundle != nullptr &&
+		bundle->compiled_numeric_mode != static_cast<uint8_t>(pg_yaap_numeric_mode))
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_yaap: cached plan numeric_mode does not match active session pg_yaap.numeric_mode")));
+	}
+}
+
+void
+pg_yaap_check_optimizer_plan_acls(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return;
+	pg_yaap_verify_optimizer_plan_gucs(plan_id);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
+		if (bundle != nullptr)
+			yaap::postgres::CheckHostFunctionExecuteAcls(bundle->acl_check_func_oids);
+	});
+}
+
+bool
+pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return false;
 	try
 	{
-		delete static_cast<pg_yaap::OptimizerPlanBundle *>(bundle);
+		const auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
+		return bundle != nullptr && bundle->transient_plan;
 	}
 	catch (...)
 	{
+		return false;
+	}
+}
+
+bool
+pg_yaap_has_optimizer_plan_id(uint64 plan_id)
+{
+	try
+	{
+		return pg_yaap::LookupOptimizerPlanBundleById(plan_id) != nullptr;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+bool
+pg_yaap_has_optimizer_plan(const PlannedStmt *plannedstmt)
+{
+	try
+	{
+		return pg_yaap::LookupOptimizerPlanBundle(const_cast<PlannedStmt *>(plannedstmt)) != nullptr;
+	}
+	catch (...)
+	{
+		return false;
 	}
 }
 
 char *
-pg_yaap_describe_optimizer_plan(void *bundle)
+pg_yaap_describe_optimizer_plan(uint64 plan_id)
 {
-	if (bundle == nullptr)
+	if (plan_id == 0)
 		return nullptr;
 
 	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> char * {
-		const std::string text = pg_yaap::DescribeOptimizerPlan(
-			*static_cast<pg_yaap::OptimizerPlanBundle *>(bundle));
+		auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
+		if (bundle == nullptr)
+			return nullptr;
+		const std::string text = pg_yaap::DescribeOptimizerPlan(*bundle);
 		const char *cstr = text.c_str();
 		return yaap::postgres::InvokePgKernelCall([&]() { return pstrdup(cstr); });
 	});

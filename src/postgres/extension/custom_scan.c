@@ -79,7 +79,7 @@ yaap_plan_tag_read(ExtensibleNode *node)
 			memcpy(buf, token, copy_len);
 			buf[copy_len] = '\0';
 			n->plan_id = (uint64) strtoull(buf, NULL, 10);
-			if (pg_yaap_lookup_optimizer_plan_by_id(n->plan_id) != NULL)
+			if (pg_yaap_has_optimizer_plan_id(n->plan_id))
 				pg_yaap_retain_optimizer_plan_id(n->plan_id, CurrentMemoryContext);
 			return;
 		}
@@ -243,13 +243,13 @@ yaap_plan_rescan_custom_scan(CustomScanState *node)
 }
 
 void
-pg_yaap_explain_optimizer_properties(void *optimizer_bundle, ExplainState *es)
+pg_yaap_explain_optimizer_properties(uint64 plan_id, ExplainState *es)
 {
 	ExplainPropertyText("Planner", "YAAP optimizer", es);
 	pg_yaap_explain_jit_properties(es);
-	if (optimizer_bundle != NULL)
+	if (plan_id != 0)
 	{
-		char *plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
+		char *plan_text = pg_yaap_describe_optimizer_plan(plan_id);
 
 		ExplainPropertyText("YAAP Physical Plan",
 							plan_text != NULL ? plan_text : "<null>",
@@ -264,7 +264,7 @@ yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainSta
 {
 	CustomScan *cscan;
 	ExtensibleNode *ext;
-	void	   *optimizer_bundle = NULL;
+	uint64		plan_id = 0;
 
 	(void) ancestors;
 	if (node == NULL || es == NULL || node->ss.ps.plan == NULL ||
@@ -279,12 +279,11 @@ yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainSta
 			ext->extnodename != NULL &&
 			strcmp(ext->extnodename, "YaapPlanTag") == 0)
 		{
-			optimizer_bundle = pg_yaap_lookup_optimizer_plan_by_id(
-				((const YaapPlanTagNode *) ext)->plan_id);
+			plan_id = ((const YaapPlanTagNode *) ext)->plan_id;
 		}
 	}
 
-	pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
+	pg_yaap_explain_optimizer_properties(plan_id, es);
 	if (es->analyze && ((YaapScanState *) node)->explain_analyze_stats != NULL)
 		ExplainPropertyText("YAAP Execution Stats",
 							((YaapScanState *) node)->explain_analyze_stats,
@@ -379,8 +378,7 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->hasReturning = (parse->returningList != NIL);
 	result->hasModifyingCTE = parse->hasModifyingCTE;
 	result->canSetTag = parse->canSetTag;
-	result->transientPlan = pg_yaap_optimizer_plan_is_transient(
-		pg_yaap_lookup_optimizer_plan_by_id(plan_id));
+	result->transientPlan = pg_yaap_optimizer_plan_is_transient(plan_id);
 	result->dependsOnRole = false;
 	result->parallelModeNeeded = false;
 	result->jitFlags = PGJIT_NONE;

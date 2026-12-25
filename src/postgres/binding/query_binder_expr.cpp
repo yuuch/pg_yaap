@@ -1,5 +1,5 @@
 #include "postgres/binding/decimal_bounds_analysis.hpp"
-#include "postgres/binding/pg_const_eval_sandbox.hpp"
+#include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
@@ -7,6 +7,7 @@
 #include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
+#include "access/transam.h"
 #include "utils/fmgroids.h"
 }
 
@@ -75,6 +76,7 @@ IsSupportedMinMaxType(const LogicalType &lt) noexcept
 		case LogicalTypeId::REAL:
 		case LogicalTypeId::DOUBLE:
 		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::VARNUMERIC:
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::TIME:
 		case LogicalTypeId::TIMESTAMP:
@@ -203,6 +205,13 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 			static_cast<yaap::BoundConstantExpression *>(args[2].get())->val = core::Value::Null(a0);
 		return;
 	}
+	if (a0.id == LogicalTypeId::VARNUMERIC || a2.id == LogicalTypeId::VARNUMERIC)
+	{
+		const LogicalType target = LogicalType::VarNumeric();
+		args[0] = CastOrAdoptType(std::move(args[0]), target, reg);
+		args[2] = CastOrAdoptType(std::move(args[2]), target, reg);
+		return;
+	}
 	if (a0.id == LogicalTypeId::DECIMAL && a2.id == LogicalTypeId::DECIMAL)
 	{
 		const int8_t target_s = std::max(a0.scale, a2.scale);
@@ -254,16 +263,14 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 							uintptr_t datum_bits,
 							bool is_null)
 {
-	if (!is_null && typmod < VARHDRSZ)
+	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT && !is_null && typmod < VARHDRSZ)
 	{
 		const Oid raw_oid = static_cast<Oid>(type_oid);
 		const Oid base_oid = (raw_oid == NUMERICOID || raw_oid < FirstNormalObjectId)
 			? raw_oid
 			: InvokePgKernelCall([raw_oid]() { return getBaseType(raw_oid); });
 		if (base_oid == NUMERICOID &&
-			!PgNumericDatumFits128Bit(
-				static_cast<Datum>(datum_bits),
-				pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT))
+			!PgNumericDatumFits128Bit(static_cast<Datum>(datum_bits), true))
 		{
 			throw yaap::UnsupportedQueryException(
 				"NUMERIC constant literal exceeds 128-bit fixed-point capacity");
@@ -659,7 +666,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		 * integer at another scale (values off by a power of ten), and rescaling
 		 * would round away digits beyond scale 3.
 		 */
-		if (inner->return_type.id == LogicalTypeId::DECIMAL && dst.id == LogicalTypeId::DECIMAL)
+		if (inner->return_type.id == LogicalTypeId::DECIMAL &&
+			(dst.id == LogicalTypeId::DECIMAL ||
+			 (dst.id == LogicalTypeId::VARNUMERIC && relabel->resulttypmod < VARHDRSZ)))
 			return inner;
 		if (IsPlanTimeNullBoundExpr(inner.get()) && dst.IsValid())
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
@@ -1098,6 +1107,28 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 			aggregate->bound_agg.return_type = aggregate->return_type;
 		}
+		else if (aggregate->return_type.id == LogicalTypeId::VARNUMERIC &&
+				 !aggregate->children.empty() && aggregate->children[0] != nullptr)
+		{
+			const LogicalType ct = aggregate->children[0]->return_type;
+			if (aggregate->bound_agg.IsSum() &&
+				(ct.id == LogicalTypeId::DECIMAL || ct.id == LogicalTypeId::BIGINT))
+			{
+				const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
+				aggregate->return_type = LogicalType::Decimal(38, in_scale);
+				aggregate->bound_agg.return_type = aggregate->return_type;
+			}
+			else if ((aggregate->bound_agg.IsMin() ||
+					  aggregate->bound_agg.IsMax() ||
+					  aggregate->bound_agg.IsPercentileDisc() ||
+					  aggregate->bound_agg.IsMode()) &&
+					 ct.id == LogicalTypeId::DECIMAL)
+			{
+				aggregate->return_type = LogicalType::Decimal(
+					(ct.precision > 18 || ct.scale > 6) ? 38 : 18, ct.scale);
+				aggregate->bound_agg.return_type = aggregate->return_type;
+			}
+		}
 		return aggregate;
 	}
 
@@ -1105,7 +1136,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	{
 		WindowFunc *window = reinterpret_cast<WindowFunc *>(pg_expr);
 		const std::string fname = LookupProcNameStr(window->winfnoid);
-		const yaap::WindowFunctionKind kind = FunctionBinder::ClassifyWindow(fname);
+		const yaap::WindowFunctionKind kind =
+			(window->winfnoid < static_cast<Oid>(FirstNormalObjectId))
+				? FunctionBinder::ClassifyWindow(fname)
+				: yaap::WindowFunctionKind::UNKNOWN;
 		if (!IsExecutorSupportedWindowKind(kind))
 			throw yaap::UnsupportedQueryException("Unsupported window function: " + fname);
 		if (window->aggfilter != nullptr &&
@@ -1396,6 +1430,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			bf.bind_data.flags |= 0x4;
 		else if (ret_lt.id == LogicalTypeId::TIMETZ)
 			bf.bind_data.flags |= 0x8;
+		else if (ret_lt.id == LogicalTypeId::VARNUMERIC)
+			bf.bind_data.flags |= 0x10;
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), ret_lt);
 		fn->children = std::move(children);
 		return fn;
@@ -1451,7 +1487,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						prm->isnull);
 				}
 			}
-			if (param->paramtype == NUMERICOID && param->paramtypmod < VARHDRSZ)
+			if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
+				param->paramtype == NUMERICOID && param->paramtypmod < VARHDRSZ)
 				throw yaap::UnsupportedQueryException(
 					"Unsupported query shape: unconstrained NUMERIC generic Param");
 			const LogicalType plt = TypeBinder::BindType(
@@ -1559,7 +1596,7 @@ QueryBinder::CollectPulledUpSubqueryConsts(int rtindex,
 			continue;
 		}
 		const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
-			expr, allow_scale_round, /*allow_builtin_stable=*/false);
+			expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 		ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
 		if (!folded.eval_ok || !folded.fits_128 || !folded.got_const)
 			continue;

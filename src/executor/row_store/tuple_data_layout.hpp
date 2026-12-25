@@ -121,12 +121,18 @@ enum TdcAggFlag : uint16_t {
 };
 
 enum class TdcListAggSubkind : uint8_t {
-	NONE            = 0,
-	STRING_AGG      = 1,
-	ARRAY_AGG       = 2,
-	PERCENTILE_CONT = 3,
-	PERCENTILE_DISC = 4,
-	MODE            = 5,
+	NONE                   = 0,
+	STRING_AGG             = 1,
+	ARRAY_AGG              = 2,
+	PERCENTILE_CONT        = 3,
+	PERCENTILE_DISC        = 4,
+	MODE                   = 5,
+	VARNUMERIC_SUM         = 6,
+	VARNUMERIC_AVG         = 7,
+	VARNUMERIC_STDDEV_SAMP = 8,
+	VARNUMERIC_STDDEV_POP  = 9,
+	VARNUMERIC_VAR_SAMP    = 10,
+	VARNUMERIC_VAR_POP     = 11,
 };
 
 struct AggListState {
@@ -231,6 +237,7 @@ enum TdcColFlags : uint8_t {
 	kTdcColFlagIsDecimal           = 1 << 2,
 	kTdcColFlagIsInterval          = 1 << 3,
 	kTdcColFlagIsTimetz            = 1 << 4,
+	kTdcColFlagIsVarNumeric        = 1 << 5,
 };
 
 struct TdcColumnDesc {

@@ -1,7 +1,6 @@
 #include "postgres/binding/decimal_bounds_analysis.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
 #include "types/decimal.hpp"
 
 #include <algorithm>
@@ -412,7 +411,7 @@ LogicalType
 ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 								const std::vector<const yaap::Expression *> &branches)
 {
-	if (base_ret.id != LogicalTypeId::DECIMAL)
+	if (base_ret.id != LogicalTypeId::DECIMAL && base_ret.id != LogicalTypeId::VARNUMERIC)
 		return base_ret;
 	bool saw_dec = false;
 	int8_t max_scale = 0;
@@ -422,11 +421,28 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	int max_int_digits = 0;
 	for (const yaap::Expression *b : branches)
 	{
-		if (b != nullptr && b->return_type.id == LogicalTypeId::DECIMAL)
+		if (b == nullptr)
+			continue;
+		const yaap::Expression *unwrapped = b;
+		while (unwrapped != nullptr && unwrapped->type == yaap::ExpressionType::BOUND_CAST)
 		{
-			if (b->type == yaap::ExpressionType::BOUND_CONSTANT &&
-				static_cast<const yaap::BoundConstantExpression *>(b)->IsNull() &&
-				b->return_type.IsUnconstrainedDecimal())
+			const auto *ce = static_cast<const yaap::BoundCastExpression *>(unwrapped);
+			if (ce->try_cast)
+				break;
+			unwrapped = ce->child.get();
+		}
+		const bool is_null_const =
+			(unwrapped != nullptr && unwrapped->type == yaap::ExpressionType::BOUND_CONSTANT &&
+			 static_cast<const yaap::BoundConstantExpression *>(unwrapped)->IsNull());
+		if (b->return_type.id == LogicalTypeId::VARNUMERIC)
+		{
+			if (is_null_const)
+				continue;
+			return LogicalType::VarNumeric();
+		}
+		if (b->return_type.id == LogicalTypeId::DECIMAL)
+		{
+			if (is_null_const && b->return_type.IsUnconstrainedDecimal())
 			{
 				continue;
 			}
@@ -454,20 +470,15 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	}
 	if (!saw_dec)
 		return base_ret;
-	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
-		(max_int_digits + static_cast<int>(max_scale)) > 38)
+	if ((max_int_digits + static_cast<int>(max_scale)) > 38 || max_scale > 18 || max_scale < 0)
 	{
+		if (base_ret.id == LogicalTypeId::VARNUMERIC)
+			return LogicalType::VarNumeric();
 		const int8_t floor_scale = (max_scale >= 16 && has_scale_lt_16)
 			? max_scale_lt_16
 			: max_scale;
 		max_scale = static_cast<int8_t>(
 			std::clamp(38 - max_int_digits, static_cast<int>(floor_scale), 18));
-	}
-	if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT &&
-		(max_int_digits + static_cast<int>(max_scale)) > 38)
-	{
-		throw yaap::UnsupportedQueryException(
-			"Combined DECIMAL branches exceed 38-digit 128-bit fixed-point envelope under pg_yaap.numeric_mode = 'strict'");
 	}
 	const uint8_t out_prec =
 		(max_scale > 6 || max_prec > 18 || (max_int_digits + static_cast<int>(max_scale)) > 18)

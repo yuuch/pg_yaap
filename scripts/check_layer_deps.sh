@@ -627,4 +627,55 @@ PYEOF
 
 check_c_header_extern_c_guards
 
+check_zero_matches \
+  "src/core/, src/optimizer/, and src/executor/ must stay free of PostgreSQL pg_proc/pg_operator string literals and dead BOUND_COMPARISON (normalize at src/postgres/ boundary)" \
+  '("~~"|"!~~"|"~~\\*"|"!~~\\*"|"float8um"|"numeric_uminus"|"int2"|"int4"|"int8"|"float4"|"float8"|"bpchar"|\bBOUND_COMPARISON\b|ExpressionType::OPAQUE)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/ src/optimizer/ src/executor/
+
+check_zero_matches \
+  "SingleJoinPlacement must remain a pure relational-algebra placement rule (no LogicalDummyScan gate synthesis or TableIndex allocation; use OnetimeGateExtraction)" \
+  '(\bLogicalDummyScan\b|\bnext_table_index\b|\bAllocTableIndex\b)' \
+  src/optimizer/rules/subquery/single_join_placement.hpp \
+  src/optimizer/rules/subquery/single_join_placement.cpp
+
+check_zero_matches \
+  "optimizer_registry.h C ABI must use typed uint64 plan_id handles instead of raw void* OptimizerPlanBundle pointers" \
+  '\bvoid\s*\*' \
+  src/postgres/extension/optimizer_registry.h
+
+check_module_line_budget() {
+  local target="$1"
+  local max_lines="$2"
+  local line_count
+  line_count="$(wc -l < "${target}" | tr -d ' ')"
+  
+# ---------------------------------------------------------------------------
+# Guardrail: pg_yaap.numeric_mode is sealed at src/postgres/ bind/plan entry
+# ---------------------------------------------------------------------------
+NUMERIC_MODE_LEAKS="$(grep -rnE 'pg_yaap_numeric_mode|YAAP_NUMERIC_(STRICT|BOUNDED)' src/ \
+  | grep -vE '^src/postgres/(compat/pg_yaap_guc\.h|extension/guc\.c|extension/optimizer_registry\.cpp|types/type_binder\.cpp|functions/function_binder\.cpp|binding/query_binder_expr\.cpp|binding/query_binder_expr_call\.cpp):' || true)"
+if [[ -n "$NUMERIC_MODE_LEAKS" ]]; then
+  echo "ERROR: pg_yaap_numeric_mode leaked outside sealed src/postgres/ entry files:" >&2
+  echo "$NUMERIC_MODE_LEAKS" >&2
+  FAIL=1
+fi
+
+SANDBOX_LEGACY="$(grep -rn 'pg_const_eval_sandbox' src/ || true)"
+if [[ -n "$SANDBOX_LEGACY" ]]; then
+  echo "ERROR: removed pg_const_eval_sandbox referenced in src/:" >&2
+  echo "$SANDBOX_LEGACY" >&2
+  FAIL=1
+fi
+
+if [[ "${line_count}" -gt "${max_lines}" ]]; then
+    echo "FAIL: ${target} has ${line_count} lines (budget <= ${max_lines})" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
+check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

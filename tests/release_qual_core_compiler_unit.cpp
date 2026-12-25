@@ -1,3 +1,4 @@
+#include "types/varnumeric_compare.hpp"
 /*
  * tests/release_qual_core_compiler_unit.cpp
  *
@@ -73,6 +74,7 @@
 #include "optimizer/rules/predicate/empty_result_pullup.hpp"
 #include "optimizer/rules/projection/empty_projection_elimination.hpp"
 #include "optimizer/rules/simplification/constant_simplification.hpp"
+#include "optimizer/rules/subquery/onetime_gate_extraction.hpp"
 #include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/predicate/filter_pushdown.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
@@ -1056,7 +1058,7 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 			yaap::ProjectionIndex{3},
 		};
 
-		auto like_fn = std::make_unique<yaap::BoundFunctionExpression>("~~");
+		auto like_fn = std::make_unique<yaap::BoundFunctionExpression>("like");
 		like_fn->return_type = LogicalType::Boolean();
 		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
@@ -1115,7 +1117,7 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[1].get())->function_name == ">");
 		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[1].get())->children[0]->type ==
 		       yaap::ExpressionType::BOUND_COLUMN_REF);
-		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[2].get())->function_name == "~~");
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[2].get())->function_name == "like");
 		/* Throwing division predicate must remain LAST after all non-throwing filters */
 		const auto *last_fn = static_cast<const yaap::BoundFunctionExpression *>(og->filters[3].get());
 		assert(last_fn->function_name == ">" &&
@@ -6355,8 +6357,11 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 		outer_flt->children.push_back(std::move(inner_flt));
 
 		yaap::FilterPushdown fp;
+		yaap::OnetimeGateExtraction oge;
 		yaap::SingleJoinPlacement sjp;
-		auto out = fp.Optimize(sjp.Optimize(fp.Optimize(std::move(outer_flt))));
+		assert(oge.Pass() == yaap::OptimizerPass::ONETIME_GATE_EXTRACTION);
+		assert(sjp.Pass() == yaap::OptimizerPass::SINGLE_JOIN_PLACEMENT);
+		auto out = fp.Optimize(sjp.Optimize(oge.Optimize(fp.Optimize(std::move(outer_flt)))));
 		assert(out != nullptr);
 		verify_all_bindings(out.get());
 	}
@@ -7339,11 +7344,200 @@ TestSingleResponsibilityOptimizerPassDecoupling()
 	}
 }
 
+static void
+TestRound2HostBoundaryAndTypedSemanticsInvariants()
+{
+	const auto &freg = FunctionRegistry::Instance();
+
+	/* 1. Value::FromText binary canonicalization matches typed constructors on Equals() & Hash(). */
+	{
+		const Value bt = Value::FromText(LogicalType::Boolean(), "true");
+		const Value bf = Value::FromText(LogicalType::Boolean(), "f");
+		assert(bt.HasInt64() && bt.GetInt64() == 1 && bt.Equals(Value::Boolean(true)));
+		assert(bt.Hash() == Value::Boolean(true).Hash());
+		assert(bf.HasInt64() && bf.GetInt64() == 0 && bf.Equals(Value::Boolean(false)));
+		assert(bf.Hash() == Value::Boolean(false).Hash());
+
+		const Value i32 = Value::FromText(LogicalType::Integer(), " -42 ");
+		assert(i32.HasInt64() && i32.GetInt64() == -42 && i32.Equals(Value::Integer(-42)));
+		assert(i32.Hash() == Value::Integer(-42).Hash());
+
+		const Value u32 = Value::FromText(LogicalType::UInteger(), "4000000000");
+		assert(u32.HasInt64() && u32.Equals(Value::UInteger(4000000000U)));
+		assert(u32.Hash() == Value::UInteger(4000000000U).Hash());
+
+		const Value d64 = Value::FromText(LogicalType::Double(), "3.5");
+		assert(d64.HasFloat64() && d64.Equals(Value::Double(3.5)));
+		assert(d64.Hash() == Value::Double(3.5).Hash());
+
+		const Value dnan = Value::FromText(LogicalType::Double(), "NaN");
+		assert(dnan.HasFloat64() &&
+			   dnan.Equals(Value::Double(std::numeric_limits<double>::quiet_NaN())));
+	}
+
+	/* 2. Typed IsFunctionNonStrict, IsBoundCastLikeFunction, and TryEvalStaticBool3Val. */
+	{
+		auto cmp_lt = std::make_unique<yaap::BoundFunctionExpression>("<");
+		cmp_lt->return_type = LogicalType::Boolean();
+		cmp_lt->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "<",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT));
+		cmp_lt->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1)));
+		cmp_lt->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(2)));
+		assert(!yaap::IsFunctionNonStrict(cmp_lt.get()));
+
+		auto cmp_dist = std::make_unique<yaap::BoundFunctionExpression>("is_distinct");
+		cmp_dist->return_type = LogicalType::Boolean();
+		cmp_dist->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "is_distinct",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::IS_DISTINCT));
+		cmp_dist->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1)));
+		cmp_dist->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+		assert(yaap::IsFunctionNonStrict(cmp_dist.get()));
+
+		BoundFunction host_nonstrict;
+		host_nonstrict.provider = FunctionProviderKind::HOST_ADAPTER;
+		host_nonstrict.host_payload = {1};
+		host_nonstrict.signature.name = "custom_nonstrict";
+		host_nonstrict.signature.arg_types = {LogicalType::Integer()};
+		host_nonstrict.signature.return_type = LogicalType::Integer();
+		host_nonstrict.properties.default_null_behavior = false;
+		auto host_fn = std::make_unique<yaap::BoundFunctionExpression>("custom_nonstrict");
+		host_fn->bound_fn = host_nonstrict;
+		host_fn->return_type = LogicalType::Integer();
+		host_fn->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+		assert(yaap::IsFunctionNonStrict(host_fn.get()));
+
+		auto typed_cast_fn = std::make_unique<yaap::BoundFunctionExpression>("any_host_cast_alias");
+		typed_cast_fn->return_type = LogicalType::Bigint();
+		typed_cast_fn->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastIntToInt, "cast_i32_i64",
+			{LogicalType::Integer()}, LogicalType::Bigint());
+		typed_cast_fn->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7)));
+		assert(IsBoundCastLikeFunction(typed_cast_fn.get()));
+		assert(IsTransparentCastExprNode(typed_cast_fn.get()));
+
+		/* Static 3-valued boolean short-circuit: FALSE AND <deterministic col_ref> -> FALSE */
+		auto and_short = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+		and_short->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
+		and_short->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"t", "b", LogicalType::Boolean()));
+		bool is_null = true, val = true;
+		assert(yaap::TryEvalStaticBool3Val(and_short.get(), is_null, val));
+		assert(!is_null && !val);
+	}
+
+	/* 3. OnetimeGateExtraction owns LogicalDummyScan gate extraction separately from SingleJoinPlacement. */
+	{
+		size_t next_tid = 10;
+		yaap::OnetimeGateExtraction oge(&next_tid);
+		yaap::SingleJoinPlacement sjp;
+		assert(oge.Pass() == yaap::OptimizerPass::ONETIME_GATE_EXTRACTION);
+		assert(sjp.Pass() == yaap::OptimizerPass::SINGLE_JOIN_PLACEMENT);
+
+		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9951u, "gate_base");
+		base->SetBaseCardinality(100);
+		base->output_names = {"x"};
+		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		base->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
+		proj->estimated_cardinality = 100;
+		proj->output_names = {"c_zero", "x"};
+		proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0)));
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"gate_base", "x", LogicalType::Integer()));
+		proj->children.push_back(std::move(base));
+
+		auto throw_div = std::make_unique<yaap::BoundFunctionExpression>("/");
+		throw_div->return_type = LogicalType::Integer();
+		throw_div->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		throw_div->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1)));
+		throw_div->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"proj", "c_zero", LogicalType::Integer()));
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->estimated_cardinality = 100;
+		flt->expressions.push_back(yaap::MakeBoundComparison(
+			">", std::move(throw_div),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0))));
+		flt->children.push_back(std::move(proj));
+
+		auto gated = oge.Optimize(std::move(flt));
+		assert(gated && gated->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(gated->children.size() == 1 &&
+			   gated->children[0]->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+		assert(next_tid > 10);
+	}
+}
+
 }  // namespace
+
+
+static void
+TestVarNumericCompareAndHash()
+{
+	using yaap::core::CompareVarNumericBytes;
+	using yaap::core::HashVarNumericBytes;
+	using yaap::core::IsVarNumericNaNBytes;
+
+	auto make_short = [](uint16_t header, std::initializer_list<uint16_t> digits) {
+		std::string b(2 + digits.size() * 2, '\0');
+		std::memcpy(&b[0], &header, 2);
+		size_t off = 2;
+		for (uint16_t d : digits)
+		{
+			std::memcpy(&b[off], &d, 2);
+			off += 2;
+		}
+		return b;
+	};
+
+	const std::string pos_1_2   = make_short(static_cast<uint16_t>(0x8000u | (1u << 7) | 0u), {1, 2000});
+	const std::string pos_1_200 = make_short(static_cast<uint16_t>(0x8000u | (3u << 7) | 0u), {1, 2000, 0});
+	const std::string pos_zero  = make_short(static_cast<uint16_t>(0x8000u | (2u << 7) | 0u), {});
+	const std::string neg_zero  = make_short(static_cast<uint16_t>(0x8000u | 0x2000u | (4u << 7) | 0u), {0});
+	const std::string neg_5     = make_short(static_cast<uint16_t>(0x8000u | 0x2000u | 0u), {5});
+	const std::string nan_v     = make_short(0xC000u, {});
+	const std::string pinf_v    = make_short(0xD000u, {});
+	const std::string ninf_v    = make_short(0xF000u, {});
+
+	if (CompareVarNumericBytes(pos_1_2.data(), pos_1_2.size(), pos_1_200.data(), pos_1_200.size()) != 0 ||
+		HashVarNumericBytes(pos_1_2.data(), pos_1_2.size()) != HashVarNumericBytes(pos_1_200.data(), pos_1_200.size()))
+		throw std::runtime_error("VarNumeric 1.2 vs 1.200 equality/hash failed");
+	if (CompareVarNumericBytes(pos_zero.data(), pos_zero.size(), neg_zero.data(), neg_zero.size()) != 0 ||
+		HashVarNumericBytes(pos_zero.data(), pos_zero.size()) != HashVarNumericBytes(neg_zero.data(), neg_zero.size()))
+		throw std::runtime_error("VarNumeric +0 vs -0 equality/hash failed");
+	if (!(CompareVarNumericBytes(ninf_v.data(), ninf_v.size(), neg_5.data(), neg_5.size()) < 0 &&
+		  CompareVarNumericBytes(neg_5.data(), neg_5.size(), pos_zero.data(), pos_zero.size()) < 0 &&
+		  CompareVarNumericBytes(pos_zero.data(), pos_zero.size(), pos_1_2.data(), pos_1_2.size()) < 0 &&
+		  CompareVarNumericBytes(pos_1_2.data(), pos_1_2.size(), pinf_v.data(), pinf_v.size()) < 0 &&
+		  CompareVarNumericBytes(pinf_v.data(), pinf_v.size(), nan_v.data(), nan_v.size()) < 0 &&
+		  CompareVarNumericBytes(nan_v.data(), nan_v.size(), nan_v.data(), nan_v.size()) == 0 &&
+		  IsVarNumericNaNBytes(nan_v.data(), nan_v.size()) &&
+		  !IsVarNumericNaNBytes(pinf_v.data(), pinf_v.size())))
+		throw std::runtime_error("VarNumeric total ordering / NaN check failed");
+}
 
 int
 main()
 {
+	TestVarNumericCompareAndHash();
 	TestFrozenPlanRelocationImmutabilityAndMultiWorkerAttach();
 	TestDataChunkBoundarySizesReuseAndOwnership();
 	TestOptimizerRewriteInvariants();
@@ -7366,6 +7560,7 @@ main()
 	TestSqlsmithRun51108224250Remediation();
 	TestPostPr166ArchitectureCleanupRegressions();
 	TestSingleResponsibilityOptimizerPassDecoupling();
+	TestRound2HostBoundaryAndTypedSemanticsInvariants();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -1,5 +1,6 @@
 #include "functions/kernels/comparison_common.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -911,6 +912,12 @@ void CmpTimetzKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 }
 uint16_t CmpTimetzSelectFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program, uint16_t *out_sel) {
 	return TemporalBytesCmpSelectFn<CompareTimetzBytes>(ctx, batch, step, program, out_sel);
+}
+void CmpVarNumericKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program) {
+	TemporalBytesCmpKernelFn<CompareVarNumericBytes>(ctx, batch, step, program);
+}
+uint16_t CmpVarNumericSelectFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program, uint16_t *out_sel) {
+	return TemporalBytesCmpSelectFn<CompareVarNumericBytes>(ctx, batch, step, program, out_sel);
 }
 
 }  // namespace detail

@@ -247,6 +247,8 @@ CollectJoinKeys(const Expression *expr,
 	auto same_join_key_storage = [](const ColumnSchema &a, const ColumnSchema &b) noexcept {
 		if (a.storage_phys != b.storage_phys ||
 			pg_yaap::pipeline::ColumnSchemaIsDecimal(a) != pg_yaap::pipeline::ColumnSchemaIsDecimal(b) ||
+			(a.logical_type.id == LogicalTypeId::VARNUMERIC) !=
+				(b.logical_type.id == LogicalTypeId::VARNUMERIC) ||
 			pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(a) !=
 				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(b))
 			return false;

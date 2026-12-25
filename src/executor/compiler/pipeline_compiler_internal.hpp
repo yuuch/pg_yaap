@@ -126,7 +126,6 @@ using yaap::core::kProjectionConstDivisionScale;
 using yaap::core::kProjectionDivisionScale;
 
 using yaap::core::IsTransparentCastExprNode;
-using yaap::core::IsTransparentCastFunctionName;
 using yaap::core::IsTransparentCastSpec;
 using yaap::core::UnwrapTransparentCastColumn;
 using yaap::core::UnwrapTransparentCastExpr;
@@ -442,6 +441,10 @@ CompileOptimizerPlanWithExternalCtes(
 bool CompileOptimizerNode(const PhysicalOperator &op,
                           LoweringContext &lctx,
                           CompiledStream &out);
+
+bool DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
+                                    RuntimeParamCollector &collector,
+                                    std::string *out_failure_reason);
 
 }  // namespace compiler_detail
 }  // namespace pg_yaap

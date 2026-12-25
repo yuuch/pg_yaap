@@ -1347,7 +1347,7 @@ IsLayoutDirectShortStringEligible(const TupleDataLayout *layout) noexcept
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		if (col.kind != TdcColumnKind::STRING_REF ||
-		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0 ||
+		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz | kTdcColFlagIsVarNumeric)) != 0 ||
 		    col.src_col_idx >= kDataChunkMaxSlots)
 			return false;
 	}

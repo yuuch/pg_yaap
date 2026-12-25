@@ -1,4 +1,5 @@
 #include "optimizer/analysis/expression_properties.hpp"
+#include "types/varnumeric_compare.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
 
@@ -142,6 +143,12 @@ IsNanConstant(const BoundConstantExpression *c) noexcept
 			return true;
 		if (c->val.HasInt64() &&
 			core::DecimalClassify(c->val.GetInt64()) == core::DecimalSpecial::kNaN)
+			return true;
+	}
+	if (c->return_type.id == core::LogicalTypeId::VARNUMERIC && c->val.HasRawBytes())
+	{
+		const auto &b = c->val.GetRawBytes();
+		if (core::IsVarNumericNaNBytes(b.data(), static_cast<uint32_t>(b.size())))
 			return true;
 	}
 	return EqualsIgnoreCaseAscii(c->Text(), "nan");
@@ -318,7 +325,7 @@ UnwrapConstantExpr(const Expression *expr) noexcept
 		if (expr->type == ExpressionType::BOUND_FUNCTION)
 		{
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			if (fn->children.size() == 1 && core::IsStringCastFunctionName(fn->function_name))
+			if (core::IsTransparentCastExprNode(fn) && fn->return_type.IsStringLike())
 			{
 				expr = fn->children[0].get();
 				continue;
@@ -844,6 +851,199 @@ ExprUsesHostAdapterFunction(const Expression *expr) noexcept
 	}
 }
 
+bool
+IsBoolNotFunctionExpr(const BoundFunctionExpression *fn) noexcept
+{
+	if (!fn || fn->children.size() != 1 || fn->winref != 0 || fn->filter_expr != nullptr)
+		return false;
+	if (fn->bound_fn.IsValid())
+	{
+		return fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+			   fn->bound_fn.native_kernel_id == core::NativeKernelId::kBoolNot;
+	}
+	return EqualsIgnoreCaseAscii(fn->function_name, "bool_not") ||
+		   EqualsIgnoreCaseAscii(fn->function_name, "not");
+}
+
+bool
+IsFunctionNonStrict(const BoundFunctionExpression *fn) noexcept
+{
+	if (!fn)
+		return false;
+	if (fn->bound_fn.IsValid())
+	{
+		if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE)
+		{
+			return core::IsNativeNonStrictKernel(
+				fn->bound_fn.native_kernel_id, fn->bound_fn.bind_data);
+		}
+		return !fn->bound_fn.properties.default_null_behavior;
+	}
+	const std::string_view name = fn->function_name;
+	return EqualsIgnoreCaseAscii(name, "is_null") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_null") ||
+		   EqualsIgnoreCaseAscii(name, "is_false") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_false") ||
+		   EqualsIgnoreCaseAscii(name, "is_distinct") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_distinct") ||
+		   EqualsIgnoreCaseAscii(name, "coalesce") ||
+		   EqualsIgnoreCaseAscii(name, "nullif") ||
+		   EqualsIgnoreCaseAscii(name, "and") ||
+		   EqualsIgnoreCaseAscii(name, "or") ||
+		   EqualsIgnoreCaseAscii(name, "in") ||
+		   EqualsIgnoreCaseAscii(name, "not_in") ||
+		   EqualsIgnoreCaseAscii(name, "in_const_set");
+}
+
+namespace {
+
+bool
+ExprIsDeterministicForBoolShortCircuit(const Expression *e) noexcept
+{
+	if (e == nullptr)
+		return true;
+	switch (e->type)
+	{
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_COLUMN_REF:
+		case ExpressionType::BOUND_PARAM:
+			return true;
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(e);
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
+				return false;
+			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+			for (const auto &ch : conj->children)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(chk.when_expr.get()) ||
+					!ExprIsDeterministicForBoolShortCircuit(chk.then_expr.get()))
+				{
+					return false;
+				}
+			}
+			return ExprIsDeterministicForBoolShortCircuit(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+				return false;
+			for (const auto &ch : fn->children)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					return false;
+			}
+			return ExprIsDeterministicForBoolShortCircuit(fn->filter_expr.get());
+		}
+		default:
+			return false;
+	}
+}
+
+}  // namespace
+
+bool
+TryEvalStaticBool3Val(const Expression *cond, bool &out_is_null, bool &out_val) noexcept
+{
+	if (cond == nullptr)
+		return false;
+	if (cond->type == ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(cond);
+		if (c->IsNull())
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		bool bval = false;
+		if (TryGetBoolConstantValue(cond, bval))
+		{
+			out_is_null = false;
+			out_val = bval;
+			return true;
+		}
+		return false;
+	}
+	if (cond->type == ExpressionType::BOUND_CONJUNCTION)
+	{
+		const auto *conj = static_cast<const BoundConjunctionExpression *>(cond);
+		if (conj->conjunction_kind == ConjunctionKind::NOT)
+		{
+			if (conj->children.size() != 1)
+				return false;
+			bool cn = false, cv = false;
+			if (!TryEvalStaticBool3Val(conj->children[0].get(), cn, cv))
+				return false;
+			out_is_null = cn;
+			out_val = cn ? false : !cv;
+			return true;
+		}
+		if (conj->children.empty())
+			return false;
+		const bool is_and = (conj->conjunction_kind == ConjunctionKind::AND);
+		bool saw_null = false;
+		bool saw_short = false;
+		bool has_unknown = false;
+		bool all_unknown_deterministic = true;
+		for (const auto &ch : conj->children)
+		{
+			bool cn = false, cv = false;
+			if (!TryEvalStaticBool3Val(ch.get(), cn, cv))
+			{
+				has_unknown = true;
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					all_unknown_deterministic = false;
+				continue;
+			}
+			if (cn)
+				saw_null = true;
+			else if (cv == !is_and)
+				saw_short = true;
+		}
+		if (saw_short && all_unknown_deterministic)
+		{
+			out_is_null = false;
+			out_val = !is_and;
+			return true;
+		}
+		if (has_unknown)
+			return false;
+		if (saw_null)
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		out_is_null = false;
+		out_val = is_and;
+		return true;
+	}
+	return false;
+}
+
+bool
+TryEvalStaticBoolWhen(const Expression *cond, bool &out_truth) noexcept
+{
+	bool is_null = false;
+	bool val = false;
+	if (!TryEvalStaticBool3Val(cond, is_null, val))
+		return false;
+	out_truth = (!is_null && val);
+	return true;
+}
+
 NullEvalState
 EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null_tables)
 {
@@ -988,9 +1188,9 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->winref != 0 || fn->filter_expr != nullptr)
 				return NullEvalState::UNKNOWN;
+			const bool is_bound = fn->bound_fn.IsValid();
 			const bool is_native =
-				fn->bound_fn.IsValid() &&
-				fn->bound_fn.provider == core::FunctionProviderKind::NATIVE;
+				is_bound && fn->bound_fn.provider == core::FunctionProviderKind::NATIVE;
 			const core::NativeKernelId kid = is_native
 				? fn->bound_fn.native_kernel_id
 				: core::NativeKernelId::kNone;
@@ -999,8 +1199,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 			{
 				const NullEvalState a0 = EvaluateExprUnderNullTables(fn->children[0].get(), null_tables);
 				if (kid == core::NativeKernelId::kIsNull ||
-					EqualsIgnoreCaseAscii(fname, "is_null") ||
-					EqualsIgnoreCaseAscii(fname, "is_unknown"))
+					(!is_bound && EqualsIgnoreCaseAscii(fname, "is_null")))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_TRUE;
@@ -1009,8 +1208,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 					return NullEvalState::UNKNOWN;
 				}
 				if (kid == core::NativeKernelId::kIsNotNull ||
-					EqualsIgnoreCaseAscii(fname, "is_not_null") ||
-					EqualsIgnoreCaseAscii(fname, "is_not_unknown"))
+					(!is_bound && EqualsIgnoreCaseAscii(fname, "is_not_null")))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_FALSE;
@@ -1018,24 +1216,8 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_TRUE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (EqualsIgnoreCaseAscii(fname, "is_true"))
-				{
-					if (a0 == NullEvalState::ALWAYS_TRUE)
-						return NullEvalState::ALWAYS_TRUE;
-					if (IsNeverTrueNullState(a0))
-						return NullEvalState::ALWAYS_FALSE;
-					return NullEvalState::UNKNOWN;
-				}
-				if (EqualsIgnoreCaseAscii(fname, "is_not_true"))
-				{
-					if (a0 == NullEvalState::ALWAYS_TRUE)
-						return NullEvalState::ALWAYS_FALSE;
-					if (IsNeverTrueNullState(a0))
-						return NullEvalState::ALWAYS_TRUE;
-					return NullEvalState::UNKNOWN;
-				}
 				if (kid == core::NativeKernelId::kIsFalse ||
-					EqualsIgnoreCaseAscii(fname, "is_false"))
+					(!is_bound && EqualsIgnoreCaseAscii(fname, "is_false")))
 				{
 					if (a0 == NullEvalState::ALWAYS_FALSE)
 						return NullEvalState::ALWAYS_TRUE;
@@ -1044,7 +1226,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 					return NullEvalState::UNKNOWN;
 				}
 				if (kid == core::NativeKernelId::kIsNotFalse ||
-					EqualsIgnoreCaseAscii(fname, "is_not_false"))
+					(!is_bound && EqualsIgnoreCaseAscii(fname, "is_not_false")))
 				{
 					if (a0 == NullEvalState::ALWAYS_FALSE)
 						return NullEvalState::ALWAYS_FALSE;
@@ -1052,9 +1234,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 						return NullEvalState::ALWAYS_TRUE;
 					return NullEvalState::UNKNOWN;
 				}
-				if (kid == core::NativeKernelId::kBoolNot ||
-					EqualsIgnoreCaseAscii(fname, "bool_not") ||
-					EqualsIgnoreCaseAscii(fname, "not"))
+				if (IsBoolNotFunctionExpr(fn))
 				{
 					if (a0 == NullEvalState::ALWAYS_NULL)
 						return NullEvalState::ALWAYS_NULL;
@@ -1066,7 +1246,7 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 				}
 			}
 			if (kid == core::NativeKernelId::kCoalesce ||
-				EqualsIgnoreCaseAscii(fname, "coalesce"))
+				(!is_bound && EqualsIgnoreCaseAscii(fname, "coalesce")))
 			{
 				bool all_null = true;
 				bool all_never_true = true;
@@ -1087,28 +1267,12 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 					return NullEvalState::NEVER_TRUE;
 				return NullEvalState::UNKNOWN;
 			}
-			const bool is_distinct_cmp =
-				is_native &&
-				fn->bound_fn.bind_data.kind == core::BindDataKind::CMP &&
-				(fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_DISTINCT ||
-				 fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_NOT_DISTINCT);
-			const bool is_non_strict_special =
-				is_distinct_cmp ||
-				kid == core::NativeKernelId::kNullIf ||
-				kid == core::NativeKernelId::kMinMax ||
-				kid == core::NativeKernelId::kInConstSet ||
-				EqualsIgnoreCaseAscii(fname, "is_distinct") ||
-				EqualsIgnoreCaseAscii(fname, "is_not_distinct") ||
-				EqualsIgnoreCaseAscii(fname, "is_distinct_from") ||
-				EqualsIgnoreCaseAscii(fname, "is_not_distinct_from") ||
-				EqualsIgnoreCaseAscii(fname, "nullif");
 			const bool is_strict_op_sym =
 				fname == "=" || fname == "<>" || fname == "!=" ||
 				fname == "<" || fname == "<=" || fname == ">" || fname == ">=";
 			const bool is_strict =
-				!is_non_strict_special &&
-				(is_strict_op_sym ||
-				 (fn->bound_fn.IsValid() && fn->bound_fn.properties.default_null_behavior));
+				!IsFunctionNonStrict(fn) &&
+				(is_bound || is_strict_op_sym);
 			if (is_strict)
 			{
 				for (const auto &ch : fn->children)
