@@ -254,7 +254,6 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
                                  uint32_t rehash_depth,
                                  PgVector<WindowPendingSubPart> &out_sub_parts)
 {
-	static constexpr uint32_t kSubParts = 16u;
 	auto *budget = ResolveWindowBufferState(ctx);
 	const TupleDataLayout *layout = global.layout;
 	const dsa_pointer out_arena_dp =
@@ -265,6 +264,21 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
 	const size_t usable = out_arena->segment_size > offsetof(TupleDataCollection, rows)
 		? out_arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
+
+	/* Bound sub-bucket fanout by soft_limit/hard_limit so tight spill budgets do
+	 * not thrash-spill nearly-empty tail segments on every row. */
+	uint32_t kSubParts = 16u;
+	if (budget != nullptr && budget->hard_limit > 0 && out_arena != nullptr && out_arena->segment_size > 0)
+	{
+		uint64_t tail_budget = budget->hard_limit / 4u;
+		if (budget->soft_limit > 0 && budget->soft_limit < tail_budget)
+			tail_budget = budget->soft_limit;
+		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
+		const uint64_t denom = workers * static_cast<uint64_t>(out_arena->segment_size);
+		const uint64_t fit = denom > 0 ? (tail_budget / denom) : kSubParts;
+		while (kSubParts > 2u && kSubParts > fit)
+			kSubParts >>= 1;
+	}
 
 	WindowLocalSinkState sub_sink;
 	sub_sink.dsa = ctx.dsa;

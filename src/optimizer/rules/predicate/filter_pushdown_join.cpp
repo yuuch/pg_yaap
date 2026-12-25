@@ -95,7 +95,12 @@ GetJoinConditionPushPolicy(const LogicalOperator &join_plan)
 			return {false, false, false};
 		if (dep.join_type == JOIN_MARK && dep.null_aware_mark)
 			return {false, false, false};
-		return {false, true, false};
+		const bool push_left =
+			(join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+			 !dep.dependent &&
+			 dep.join_type == JOIN_SEMI &&
+			 !static_cast<const LogicalDependentJoin &>(dep).has_branch_guard);
+		return {push_left, true, false};
 	}
 	if (join_plan.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 		return {};
