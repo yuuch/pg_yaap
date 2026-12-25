@@ -21,6 +21,15 @@ void AppendUniqueFilter(std::vector<std::unique_ptr<Expression>> &filters,
 
 void SplitConjunctionList(std::vector<std::unique_ptr<Expression>> &expressions);
 
+void SplitFiltersByChildTables(
+	std::vector<std::unique_ptr<Expression>> &expressions,
+	const std::set<size_t> &left_tables,
+	const std::set<size_t> &right_tables,
+	bool route_non_left_to_right,
+	std::vector<std::unique_ptr<Expression>> &keep_filters,
+	std::vector<std::unique_ptr<Expression>> &left_filters,
+	std::vector<std::unique_ptr<Expression>> &right_filters);
+
 std::unique_ptr<LogicalOperator> MakeFilterNode(
 	std::unique_ptr<LogicalOperator> child,
 	std::vector<std::unique_ptr<Expression>> expressions);
@@ -36,7 +45,5 @@ std::unique_ptr<Expression> TryDeriveRightFilterFromLeftConstant(
 	const std::map<BindingKey, const BoundConstantExpression *> &left_const_eqs,
 	const std::set<size_t> &right_tables,
 	const std::map<BindingKey, const BoundConstantExpression *> *right_const_eqs = nullptr);
-
-void FoldResidualInnerJoinFiltersInPlan(std::unique_ptr<LogicalOperator> &plan);
 
 }  // namespace yaap

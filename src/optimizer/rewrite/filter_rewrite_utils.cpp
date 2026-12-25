@@ -219,6 +219,7 @@ HasExactPartitionValueIdentity(const core::LogicalType &t) noexcept
 	switch (t.id)
 	{
 		case core::LogicalTypeId::BOOLEAN:
+		case core::LogicalTypeId::CHAR1:
 		case core::LogicalTypeId::TINYINT:
 		case core::LogicalTypeId::SMALLINT:
 		case core::LogicalTypeId::INTEGER:
@@ -556,48 +557,46 @@ TryDeriveRightFilterFromLeftConstant(
 }
 
 void
-FoldResidualInnerJoinFiltersInPlan(std::unique_ptr<LogicalOperator> &plan)
+SplitFiltersByChildTables(std::vector<std::unique_ptr<Expression>> &expressions,
+						  const std::set<size_t> &left_tables,
+						  const std::set<size_t> &right_tables,
+						  bool route_non_left_to_right,
+						  std::vector<std::unique_ptr<Expression>> &keep_filters,
+						  std::vector<std::unique_ptr<Expression>> &left_filters,
+						  std::vector<std::unique_ptr<Expression>> &right_filters)
 {
-	if (!plan)
-		return;
-	for (auto &child : plan->children)
-		FoldResidualInnerJoinFiltersInPlan(child);
-
-	if (plan->type != LogicalOperatorType::LOGICAL_FILTER ||
-		plan->children.size() != 1 ||
-		!plan->children[0])
+	for (auto &expression : expressions)
 	{
-		return;
-	}
+		std::set<size_t> referenced_tables;
+		CollectReferencedTables(expression.get(), referenced_tables);
 
-	auto *filter = static_cast<LogicalFilter *>(plan.get());
-	LogicalOperator *child = plan->children[0].get();
-	if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-		child->children.size() == 2 &&
-		child->children[0] &&
-		child->children[1])
-	{
-		auto join = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
-		join->estimated_cardinality = filter->estimated_cardinality;
-		join->conditions = std::move(filter->expressions);
-		join->children.push_back(std::move(child->children[0]));
-		join->children.push_back(std::move(child->children[1]));
-		plan = std::move(join);
-		return;
-	}
-
-	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
-	{
-		auto *join = static_cast<LogicalComparisonJoin *>(child);
-		if (join->join_type == JOIN_INNER && !join->dependent)
+		if (!referenced_tables.empty() && IsSubset(referenced_tables, left_tables))
 		{
-			for (auto &expr : filter->expressions)
+			left_filters.push_back(std::move(expression));
+		}
+		else if (!referenced_tables.empty() && IsSubset(referenced_tables, right_tables))
+		{
+			right_filters.push_back(std::move(expression));
+		}
+		else if (route_non_left_to_right && !referenced_tables.empty())
+		{
+			bool references_left = false;
+			for (auto table_index : referenced_tables)
 			{
-				if (expr)
-					join->conditions.push_back(std::move(expr));
+				if (left_tables.find(table_index) != left_tables.end())
+				{
+					references_left = true;
+					break;
+				}
 			}
-			join->estimated_cardinality = filter->estimated_cardinality;
-			plan = std::move(plan->children[0]);
+			if (!references_left)
+				right_filters.push_back(std::move(expression));
+			else
+				keep_filters.push_back(std::move(expression));
+		}
+		else
+		{
+			keep_filters.push_back(std::move(expression));
 		}
 	}
 }

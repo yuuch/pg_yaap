@@ -197,4 +197,19 @@ OrderFilterConjunctsInPlan(LogicalOperator *op)
 		OrderFilterConjunctsInPlan(ch.get());
 }
 
+OptimizerPass
+PredicateOrdering::Pass() const
+{
+	return OptimizerPass::PREDICATE_ORDERING;
+}
+
+std::unique_ptr<LogicalOperator>
+PredicateOrdering::Optimize(std::unique_ptr<LogicalOperator> plan)
+{
+	if (!plan)
+		return nullptr;
+	OrderFilterConjunctsInPlan(plan.get());
+	return plan;
+}
+
 }  // namespace yaap

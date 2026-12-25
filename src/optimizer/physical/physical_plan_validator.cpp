@@ -183,7 +183,7 @@ bool
 IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
 {
 	return op.type == PhysicalOperatorType::PROJECTION &&
-		   static_cast<const PhysicalProjection &>(op).is_onetime_gate;
+		   static_cast<const PhysicalProjection &>(op).guards.is_onetime_gate;
 }
 
 bool
@@ -197,7 +197,7 @@ IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 			case PhysicalOperatorType::DUMMY_SCAN:
 				return true;
 			case PhysicalOperatorType::PROJECTION:
-				if (static_cast<const PhysicalProjection *>(cur)->is_onetime_gate)
+				if (static_cast<const PhysicalProjection *>(cur)->guards.is_onetime_gate)
 					return true;
 				if (cur->children.size() != 1 || cur->children[0] == nullptr)
 					return false;

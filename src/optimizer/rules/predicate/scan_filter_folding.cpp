@@ -1,8 +1,7 @@
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 
-#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/logical_operator.hpp"
-#include "optimizer/rules/predicate/predicate_ordering.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 
 #include <utility>
 
@@ -52,9 +51,7 @@ ScanFilterFolding::Optimize(std::unique_ptr<LogicalOperator> plan)
 {
 	if (!plan)
 		return nullptr;
-	plan = Rewrite(std::move(plan));
-	OrderFilterConjunctsInPlan(plan.get());
-	return plan;
+	return Rewrite(std::move(plan));
 }
 
 }  // namespace yaap

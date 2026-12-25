@@ -73,4 +73,8 @@ bool SubtreeReferencesBinding(const LogicalOperator *op, const ColumnBinding &ta
 
 bool IsSubset(const std::set<size_t> &candidate, const std::set<size_t> &container);
 
+const LogicalOperator *UnwrapPositionalOutputProducer(const LogicalOperator *op) noexcept;
+void CollectOperatorAncestorTables(const LogicalOperator &op, std::set<size_t> &ancestor_tables);
+std::set<size_t> CollectRootPositionalAncestorTables(const LogicalOperator *root);
+
 }  // namespace yaap

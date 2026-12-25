@@ -299,9 +299,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalProje
 		std::vector<Expression *>{},
 		op.output_names,
 		op.estimated_cardinality);
-	projection->preserve_throwing_expressions = op.preserve_throwing_expressions;
-	projection->is_onetime_gate = op.is_onetime_gate;
-	projection->pinned_expression_indices = op.pinned_expression_indices;
+	projection->guards = op.guards;
 	projection->select_list = projection->OwnExpressions(op.expressions);
 	projection->outputs.reserve(projection->select_list.size());
 	for (size_t idx = 0; idx < projection->select_list.size(); ++idx) {

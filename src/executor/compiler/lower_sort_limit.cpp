@@ -340,14 +340,19 @@ CompileLimitNode(const PhysicalLimit &limit,
 	       limit_input->type == PhysicalOperatorType::PROJECTION)
 	{
 		const auto &proj = static_cast<const PhysicalProjection &>(*limit_input);
-		if (proj.is_onetime_gate || proj.children.size() != 1 || proj.children[0] == nullptr)
+		if (proj.guards.is_onetime_gate || proj.children.size() != 1 || proj.children[0] == nullptr)
 			break;
 		peeled_projs.push_back(&proj);
 		limit_input = proj.children[0].get();
 	}
 	CompiledStream child;
-	if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
-		return false;
+	{
+		ScopedBoolOverride streaming_guard(
+			lctx.under_streaming_limit,
+			lctx.under_streaming_limit || has_limit);
+		if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
+			return false;
+	}
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::LIMIT;
 	desc.body.limit.limit_count = limit_count;

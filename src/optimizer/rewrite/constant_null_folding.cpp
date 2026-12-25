@@ -10,12 +10,33 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace yaap {
 
 namespace {
+
+bool
+EqualsIgnoreCaseAscii(std::string_view s, const char *lit) noexcept
+{
+	if (lit == nullptr)
+		return false;
+	size_t i = 0;
+	for (; i < s.size() && lit[i] != '\0'; ++i)
+	{
+		unsigned char c = static_cast<unsigned char>(s[i]);
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<unsigned char>(c + ('a' - 'A'));
+		unsigned char l = static_cast<unsigned char>(lit[i]);
+		if (l >= 'A' && l <= 'Z')
+			l = static_cast<unsigned char>(l + ('a' - 'A'));
+		if (c != l)
+			return false;
+	}
+	return i == s.size() && lit[i] == '\0';
+}
 
 bool
 IsNonVolatileFunction(const BoundFunctionExpression *fn)
@@ -27,9 +48,9 @@ IsNonVolatileFunction(const BoundFunctionExpression *fn)
 }
 
 bool
-MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
+MayValidateConstArgOnNull(const BoundFunctionExpression *fn)
 {
-	if (!fn || !fn->bound_fn.IsValid() || !fn->bound_fn.properties.has_support_fn)
+	if (!fn || !fn->bound_fn.IsValid() || !fn->bound_fn.properties.validates_const_args_on_null)
 		return false;
 	auto unwrap_const = [](const Expression *e) -> const BoundConstantExpression * {
 		while (e && e->type == ExpressionType::BOUND_CAST)
@@ -104,7 +125,7 @@ IsPureFoldableExpr(const Expression *expr)
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->winref != 0 || fn->filter_expr != nullptr)
 				return false;
-			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
+			if (MayValidateConstArgOnNull(fn) || !IsNonVolatileFunction(fn))
 				return false;
 			for (const auto &ch : fn->children)
 			{
@@ -129,27 +150,67 @@ IsBoolNotFunction(const BoundFunctionExpression *fn)
 	{
 		return true;
 	}
-	return fn->function_name == "bool_not" || fn->function_name == "not";
+	return EqualsIgnoreCaseAscii(fn->function_name, "bool_not") ||
+		   EqualsIgnoreCaseAscii(fn->function_name, "not");
 }
 
 bool
-IsNonStrictFunctionName(const std::string &raw_name)
+IsNonStrictFunction(const BoundFunctionExpression *fn) noexcept
 {
-	std::string name = raw_name;
-	std::transform(name.begin(), name.end(), name.begin(),
-				   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	return name == "is_null" || name == "is_not_null" ||
-		   name == "is_false" || name == "is_not_false" ||
-		   name == "is_true" || name == "is_not_true" ||
-		   name == "is_unknown" || name == "is_not_unknown" ||
-		   name == "is_distinct" || name == "is_not_distinct" ||
-		   name == "is_distinct_from" || name == "is_not_distinct_from" ||
-		   name == "coalesce" || name == "nullif" ||
-		   name == "greatest" || name == "least" ||
-		   name == "concat" || name == "concat_ws" ||
-		   name == "and" || name == "or" ||
-		   name == "in" || name == "not_in" || name == "in_const_set" ||
-		   name == "array_agg" || name == "string_agg";
+	if (fn->bound_fn.IsValid())
+	{
+		if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE)
+		{
+			switch (fn->bound_fn.native_kernel_id)
+			{
+				case core::NativeKernelId::kIsNull:
+				case core::NativeKernelId::kIsNotNull:
+				case core::NativeKernelId::kIsFalse:
+				case core::NativeKernelId::kIsNotFalse:
+				case core::NativeKernelId::kNullIf:
+				case core::NativeKernelId::kCoalesce:
+				case core::NativeKernelId::kMinMax:
+				case core::NativeKernelId::kBoolAnd:
+				case core::NativeKernelId::kBoolOr:
+				case core::NativeKernelId::kInConstSet:
+					return true;
+				default:
+					break;
+			}
+			if (fn->bound_fn.bind_data.kind == core::BindDataKind::CMP &&
+				(fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_DISTINCT ||
+				 fn->bound_fn.bind_data.AsCmpKind() == core::CmpKind::IS_NOT_DISTINCT))
+			{
+				return true;
+			}
+		}
+	}
+	const std::string_view name = fn->function_name;
+	return EqualsIgnoreCaseAscii(name, "is_null") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_null") ||
+		   EqualsIgnoreCaseAscii(name, "is_false") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_false") ||
+		   EqualsIgnoreCaseAscii(name, "is_true") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_true") ||
+		   EqualsIgnoreCaseAscii(name, "is_unknown") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_unknown") ||
+		   EqualsIgnoreCaseAscii(name, "is_distinct") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_distinct") ||
+		   EqualsIgnoreCaseAscii(name, "is_distinct_from") ||
+		   EqualsIgnoreCaseAscii(name, "is_not_distinct_from") ||
+		   EqualsIgnoreCaseAscii(name, "coalesce") ||
+		   EqualsIgnoreCaseAscii(name, "nullif") ||
+		   EqualsIgnoreCaseAscii(name, "greatest") ||
+		   EqualsIgnoreCaseAscii(name, "least") ||
+		   EqualsIgnoreCaseAscii(name, "concat") ||
+		   EqualsIgnoreCaseAscii(name, "concat_ws") ||
+		   EqualsIgnoreCaseAscii(name, "and") ||
+		   EqualsIgnoreCaseAscii(name, "or") ||
+		   EqualsIgnoreCaseAscii(name, "in") ||
+		   EqualsIgnoreCaseAscii(name, "not_in") ||
+		   EqualsIgnoreCaseAscii(name, "in_const_set") ||
+		   EqualsIgnoreCaseAscii(name, "array_agg") ||
+		   EqualsIgnoreCaseAscii(name, "string_agg");
 }
 
 bool
@@ -164,22 +225,17 @@ IsStrictFoldableFunction(const BoundFunctionExpression *fn)
 {
 	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr)
 		return false;
-	if (IsNonStrictFunctionName(fn->function_name))
+	if (IsNonStrictFunction(fn))
 		return false;
 	if (IsStrictComparisonName(fn->function_name))
-		return IsNonVolatileFunction(fn) && !MayTriggerProsupportOnConstArg(fn);
+		return IsNonVolatileFunction(fn) && !MayValidateConstArgOnNull(fn);
 	if (!fn->return_type.IsValid())
 		return false;
 	if (fn->bound_fn.IsValid())
 	{
 		if (!IsNonVolatileFunction(fn) ||
 			!fn->bound_fn.properties.default_null_behavior ||
-			MayTriggerProsupportOnConstArg(fn))
-		{
-			return false;
-		}
-		if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
-			fn->bound_fn.native_kernel_id == core::NativeKernelId::kInConstSet)
+			MayValidateConstArgOnNull(fn))
 		{
 			return false;
 		}
@@ -636,6 +692,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					switch (t.id)
 					{
 						case core::LogicalTypeId::BOOLEAN:
+						case core::LogicalTypeId::CHAR1:
 						case core::LogicalTypeId::TINYINT:
 						case core::LogicalTypeId::SMALLINT:
 						case core::LogicalTypeId::INTEGER:
@@ -664,7 +721,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (!is_param_or_nan(c0) && !is_param_or_nan(c1) &&
 					is_reflexive_native_scalar_type(c0->return_type) &&
 					c0->return_type.ExactEquals(c1->return_type) &&
-					c0->Text() == c1->Text())
+					((c0->val.type().IsValid() && c1->val.type().IsValid() && c0->val.Equals(c1->val)) ||
+					 c0->Text() == c1->Text()))
 				{
 					expr = MakeFoldedConst(core::Value::Boolean(true));
 					return;

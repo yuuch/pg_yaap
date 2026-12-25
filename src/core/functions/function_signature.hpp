@@ -345,7 +345,9 @@ struct FunctionProperties {
 	bool default_null_behavior = true;
 	bool can_throw_on_active_row = false;
 	bool leakproof = false;
-	bool has_support_fn = false;
+	/* True when static/plan-time domain validation on non-null constant
+	 * arguments may reject the call even when another argument is NULL. */
+	bool validates_const_args_on_null = false;
 	uint8_t env_deps = kFuncEnvDepNone;
 	ExecutionPlacement placement = ExecutionPlacement::ANY_WORKER;
 };

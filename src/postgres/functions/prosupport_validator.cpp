@@ -80,8 +80,13 @@ bool
 VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 {
 	if (fn.bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER ||
-		!fn.bound_fn.properties.has_support_fn ||
 		fn.bound_fn.host_payload.size() != sizeof(PgFuncBindingPayload))
+	{
+		return true;
+	}
+	PgFuncBindingPayload payload_probe{};
+	std::memcpy(&payload_probe, fn.bound_fn.host_payload.data(), sizeof(payload_probe));
+	if (payload_probe.has_pg_prosupport == 0)
 	{
 		return true;
 	}

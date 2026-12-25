@@ -72,6 +72,7 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
+	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ctx);
 	std::unique_ptr<yaap::Expression> BindFilterExpression(::Node *pg_expr);
 	void VerifyImmutableConstNumericFits128Bit(
 		::Node *pg_expr,

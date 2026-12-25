@@ -398,8 +398,14 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 			}
 		}
 	}
-	buf.row_bytes.clear();
-	buf.str_heap.clear();
+	if (buf.row_bytes.capacity() > 64u * 1024u)
+		PgVector<uint8_t>().swap(buf.row_bytes);
+	else
+		buf.row_bytes.clear();
+	if (buf.str_heap.capacity() > 64u * 1024u)
+		PgVector<char>().swap(buf.str_heap);
+	else
+		buf.str_heap.clear();
 	buf.row_count = 0;
 }
 

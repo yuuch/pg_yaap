@@ -2119,11 +2119,18 @@ class SqlsmithHarness:
                 )
                 is_yaap_host_pg_builtin_nd_xx000 = (
                     actual_path == "yaap"
+                    and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
                     and _is_known_pg_data_dependent_xx000(yaap_res.error_msg)
                     and (
                         props.has_non_repeatable_tablesample
                         or props.has_volatile_hint
-                        or props.has_subquery_or_window
+                        or has_unordered_limit
+                        or (
+                            pg_res.ok
+                            and len(pg_res.rows) == 0
+                            and (props.has_subquery_or_window or props.has_join)
+                            and (not props.has_case_or_coalesce)
+                        )
                         or (
                             (not pg_res.ok)
                             and _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)

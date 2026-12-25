@@ -412,16 +412,16 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 }
 
 buffer::YaapSpillStore *
-EnsureWindowSpillStore(ExecCtx &ctx, std::unique_ptr<buffer::YaapSpillStore> &slot)
+EnsureWindowSpillStore(ExecCtx &ctx, std::optional<buffer::YaapSpillStore> &slot)
 {
 	if (ctx.control == nullptr)
 		return nullptr;
-	if (!slot)
+	if (!slot.has_value())
 	{
-		slot = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		slot.emplace(ctx.mcxt);
 		slot->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	}
-	return slot.get();
+	return &(*slot);
 }
 
 void

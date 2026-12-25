@@ -61,7 +61,7 @@ void RepartitionOversizedWindowBucket(ExecCtx &ctx,
                                       PgVector<WindowPendingSubPart> &out_sub_parts);
 
 buffer::YaapSpillStore *EnsureWindowSpillStore(ExecCtx &ctx,
-                                               std::unique_ptr<buffer::YaapSpillStore> &slot);
+                                               std::optional<buffer::YaapSpillStore> &slot);
 
 void SpillWindowSegments(ExecCtx &ctx,
                          dsa_pointer arena_dp,

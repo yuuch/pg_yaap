@@ -23,6 +23,7 @@ using namespace window_detail;
 
 WindowLocalSinkState::~WindowLocalSinkState()
 {
+	unordered_key_counts.Release();
 	if (dsa == nullptr)
 		return;
 	for (size_t p = 0; p < writers.size() && p < initialized.size(); ++p)
@@ -293,10 +294,8 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 							default:
 								break;
 						}
-						uint64_t &cnt = local.unordered_key_counts[key_bits];
-						if (cnt >= global.rank_limit)
+						if (!local.unordered_key_counts.TryAdmit(key_bits, global.rank_limit, budget))
 							continue;
-						++cnt;
 					}
 					const uint32_t part = static_cast<uint32_t>(
 						HashChunkPartitionKeys(layout, global.partition_keys, 1, in, i) & mask);
@@ -312,6 +311,15 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		}
 		const size_t base_prune_thresh = std::max<size_t>(
 			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+		const uint64_t budget_ref =
+			(budget != nullptr) ? ((budget->soft_limit > 0) ? budget->soft_limit : budget->hard_limit) : 0u;
+		const size_t max_part_buf_bytes = (budget_ref > 0)
+			? static_cast<size_t>(std::max<uint64_t>(
+				  32u * 1024u,
+				  std::min<uint64_t>(
+					  2u * 1024u * 1024u,
+					  budget_ref / (std::max<uint64_t>(1u, global.payload->partition_count) * 8u))))
+			: (2u * 1024u * 1024u);
 		for (uint16_t i = 0; i < in.count; ++i)
 		{
 			if (PipelineCancelRequestedEvery(ctx, i))
@@ -335,11 +343,11 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			}
 			ScatterChunkRowToLocalBuffer(layout, in, i, buf);
 			if (buf.row_count >= buf.next_prune_at ||
-			    buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
+			    buf.row_bytes.size() + buf.str_heap.size() >= max_part_buf_bytes)
 			{
 				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
 					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
-				if (buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
+				if (buf.row_bytes.size() + buf.str_heap.size() >= max_part_buf_bytes)
 				{
 					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
 					buf.next_prune_at = base_prune_thresh;
@@ -376,6 +384,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	auto &global = static_cast<WindowGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
+	local.unordered_key_counts.Release();
 	const uint32_t nparts = global.payload->partition_count;
 	const dsa_pointer arena_dp =
 		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
@@ -412,6 +421,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
+	PgVector<WindowLocalTopKBuffer>().swap(local.topk_bufs);
 	if (local.spill_store)
 		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;

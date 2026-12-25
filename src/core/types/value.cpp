@@ -70,6 +70,22 @@ Value::Tinyint(int8_t val, std::string text)
 }
 
 Value
+Value::SingleByteChar(uint8_t val, std::string text)
+{
+	Value v;
+	v.type_ = LogicalType::SingleByteChar();
+	v.is_null_ = false;
+	v.SetInt64(static_cast<int64_t>(val));
+	if (!text.empty())
+		v.text_ = std::move(text);
+	else if (val == 0)
+		v.text_.clear();
+	else
+		v.text_.assign(1, static_cast<char>(val));
+	return v;
+}
+
+Value
 Value::Smallint(int16_t val, std::string text)
 {
 	Value v;

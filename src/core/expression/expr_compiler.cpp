@@ -1227,7 +1227,7 @@ private:
 			LogicalType src_lt = lt;
 			switch (phys)
 			{
-				case PhysicalType::INT8:    src_lt = LogicalType::Tinyint(); break;
+				case PhysicalType::INT8:    src_lt = lt.IsSingleByteChar() ? LogicalType::SingleByteChar() : LogicalType::Tinyint(); break;
 				case PhysicalType::INT16:   src_lt = LogicalType::Smallint(); break;
 				case PhysicalType::INT32:   src_lt = LogicalType::Integer(); break;
 				case PhysicalType::UINT32:  src_lt = LogicalType::UInteger(); break;
@@ -1364,6 +1364,11 @@ private:
 				{
 					const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
 					v = bytes.empty() ? static_cast<uint8_t>(' ') : static_cast<uint8_t>(bytes[0]);
+				}
+				else if (lt.id == LogicalTypeId::CHAR1)
+				{
+					const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
+					v = bytes.empty() ? uint8_t{0} : static_cast<uint8_t>(bytes[0]);
 				}
 				else if (lt.id == LogicalTypeId::BOOLEAN)
 				{
@@ -1647,6 +1652,12 @@ private:
 				{
 					const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
 					out_v = bytes.empty() ? static_cast<int64_t>(' ') : static_cast<int64_t>(static_cast<uint8_t>(bytes[0]));
+					return true;
+				}
+				if (lt.id == LogicalTypeId::CHAR1)
+				{
+					const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
+					out_v = bytes.empty() ? 0 : static_cast<int64_t>(static_cast<uint8_t>(bytes[0]));
 					return true;
 				}
 				return TryParseInt64Text(c->Text(), out_v);

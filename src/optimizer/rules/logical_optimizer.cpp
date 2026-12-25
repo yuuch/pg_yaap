@@ -1,21 +1,28 @@
 #include "optimizer/rules/logical_optimizer.hpp"
 
 #include "optimizer/analysis/output_schema.hpp"
-#include "optimizer/rewrite/constant_null_folding.hpp"
-#include "optimizer/rewrite/constant_propagation.hpp"
-#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
 #include "optimizer/rules/aggregation/eager_aggregation.hpp"
 #include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
 #include "optimizer/rules/aggregation/self_join_aggregate_rewrite.hpp"
 #include "optimizer/rules/column_pruning.hpp"
 #include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
+#include "optimizer/rules/join/mark_join_simplification.hpp"
+#include "optimizer/rules/join/outer_join_simplification.hpp"
+#include "optimizer/rules/join/residual_join_filter_folding.hpp"
 #include "optimizer/rules/join_order/join_order_optimizer.hpp"
+#include "optimizer/rules/limit/limit_pushdown.hpp"
+#include "optimizer/rules/predicate/empty_result_pullup.hpp"
 #include "optimizer/rules/predicate/filter_pushdown.hpp"
 #include "optimizer/rules/predicate/join_predicate_extraction.hpp"
+#include "optimizer/rules/predicate/predicate_ordering.hpp"
 #include "optimizer/rules/predicate/predicate_propagation.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
+#include "optimizer/rules/projection/empty_projection_elimination.hpp"
+#include "optimizer/rules/simplification/constant_simplification.hpp"
+#include "optimizer/rules/subquery/single_join_placement.hpp"
+#include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <algorithm>
@@ -74,51 +81,59 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
 	 * counter through all TableIndex-allocating optimizer passes
-	 * (FilterPushdown, EagerAggregation, ScalarAggregateFusion,
-	 * CorrelatedAggregateReuse, SelfJoinAggregateRewrite, and
-	 * CommonSubplanElimination).
+	 * (SingleJoinPlacement, WindowRankPushdown, EagerAggregation,
+	 * ScalarAggregateFusion, CorrelatedAggregateReuse,
+	 * SelfJoinAggregateRewrite, and CommonSubplanElimination).
 	 */
 	size_t next_table_index = FindMaxTableIndex(plan.get()) + 1;
 
+	ConstantSimplification constant_simplification;
+	MarkJoinSimplification mark_join_simplification;
+	OuterJoinSimplification outer_join_simplification;
 	JoinPredicateExtraction join_predicate_extraction;
-	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
-
-	FilterPushdown filter_pushdown(&next_table_index);
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
-
+	FilterPushdown filter_pushdown;
+	SingleJoinPlacement single_join_placement(&next_table_index);
+	EmptyResultPullup empty_result_pullup;
 	PredicatePropagation predicate_propagation;
-	RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
-
-	/*
-	 * Push newly propagated predicates down and detect cross-table contradictions
-	 * (e.g. a = 5000 AND a = b AND b <> 5000) before cardinality estimation.
-	 */
-	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-
+	WindowRankPushdown window_rank_pushdown(&next_table_index);
 	ScanFilterFolding scan_filter_folding;
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-
 	RemoveUnusedColumns remove_unused_columns;
-	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
-
-	/*
-	 * Column pruning can expose new FILTER -> GET shapes after the initial
-	 * pushdown/folding pass. Fold once more so later cardinality/join-order
-	 * work does not double-count scan-local predicates.
-	 */
-	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
-
+	EmptyProjectionElimination empty_projection_elimination;
 	SemiJoinSimplification semi_join_simplification;
-	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
+	LimitPushdown limit_pushdown;
+	ResidualJoinFilterFolding residual_join_filter_folding;
+	PredicateOrdering predicate_ordering;
 
-	/*
-	 * Prune static partitions on LogicalGet right after scan-filter folding so
-	 * CardinalityEstimator and JoinOrderOptimizer observe surviving-partition
-	 * cardinalities rather than whole-table cardinalities.
-	 */
+	/* Phase 1: Initial expression simplification, join reduction, predicate pushdown & subquery placement. */
+	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
+	RunOptimizer(OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification, plan);
+	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
+	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
+	RunOptimizer(OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification, plan);
+	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
+	RunOptimizer(OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
+
+	/* Phase 2: Equivalence & cross-side constant propagation, contradiction pruning & window rank bounds. */
+	RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
+	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
+
+	/* Phase 3: Scan filter folding, column & pass-through projection pruning, semi-join & partition pruning. */
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
+	RunOptimizer(OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination, plan);
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
 	PrunePartitionsInPlan(plan.get(), partition_pruner_);
 
+	/* Phase 4: Cost-based DP Join Ordering & post-join-order cleanup. */
 	CardinalityEstimator cardinality_estimator(stats_provider_);
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
@@ -127,11 +142,12 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	JoinOrderOptimizer join_order_optimizer(stats_provider_);
 	RunOptimizer(OptimizerPass::JOIN_ORDER, join_order_optimizer, plan);
 
-	/*
-	 * Join-order reconstruction can surface residual filters above rebuilt
-	 * special joins; push them back to the owning child before physical planning.
-	 */
+	RunOptimizer(OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification, plan);
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
+	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
 	PrunePartitionsInPlan(plan.get(), partition_pruner_);
@@ -141,6 +157,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		next_table_index = std::max(next_table_index, FindMaxTableIndex(plan.get()) + 1);
 	}
 
+	/* Phase 5: Aggregation rewrites & Common Subplan Elimination. */
 	EagerAggregation eager_aggregation(stats_provider_, &next_table_index);
 	RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
 
@@ -160,24 +177,16 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	CommonSubplanElimination common_subplan_elimination(&next_table_index);
 	RunOptimizer(OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination, plan);
 
-	/*
-	 * JoinOrderOptimizer, EagerAggregation, aggregate rewrites, and
-	 * CommonSubplanElimination can introduce or expose new Filter/Order ->
-	 * constant-Projection shapes after LogicalPlanner finishes. Re-run
-	 * constant propagation + folding, final column pruning, and residual
-	 * inner-join filter folding here so PhysicalPlanGenerator and
-	 * PhysicalPlanNormalizer remain purely physical.
-	 */
-	bool const_prop_changed = false;
-	PropagateNonNullableProjectionConstants(plan.get(), const_prop_changed);
-	if (const_prop_changed) {
-		FoldConstantNullExpressionsInPlan(plan.get());
-		PruneConstantOrderKeysInPlan(plan);
-		RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
-	}
-
+	/* Phase 6: Final constant simplification, limit pushdown, projection cleanup, residual join folding & cost ordering. */
+	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
+	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
+	RunOptimizer(OptimizerPass::LIMIT_PUSHDOWN, limit_pushdown, plan);
 	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
-	FoldResidualInnerJoinFiltersInPlan(plan);
+	RunOptimizer(OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination, plan);
+	RunOptimizer(OptimizerPass::RESIDUAL_JOIN_FILTER_FOLDING, residual_join_filter_folding, plan);
+	RunOptimizer(OptimizerPass::PREDICATE_ORDERING, predicate_ordering, plan);
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);

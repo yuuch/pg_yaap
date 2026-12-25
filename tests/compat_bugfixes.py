@@ -5772,6 +5772,55 @@ ANALYZE r513_ext;
         workers_list=(1, 2),
     )
 
+    # Post-PR #175 architectural review regressions:
+    # (a) Untyped CASE mixing 32-integer-digit NUMERIC(38, 6) and 10-scale NUMERIC(20, 10)
+    #     exceeds 38 combined fixed-point digits (42 > 38) and must delegate cleanly
+    #     rather than overflowing 128-bit or truncating scale.
+    assert_parity(
+        'r513_post_review_case_32int_plus_10scale_delegates_without_overflow_or_truncation',
+        'SELECT id, '
+        '       CASE WHEN id = 1 '
+        '            THEN 12345678901234567890123456789012.123456::numeric(38, 6) '
+        '            ELSE 1.1234567899::numeric(20, 10) END AS v '
+        'FROM r513_ext ORDER BY id;',
+        expect_yaap=False,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    # (b) numeric lcm scaled-digit bound: (19 + 18) + (0 + 18) = 55 > 38 must delegate
+    #     cleanly in bounded mode instead of overflowing 128-bit at runtime, while
+    #     bounded-scale lcm within 38 scaled digits runs on YAAP.
+    assert_parity(
+        'r513_post_review_lcm_cross_scale_54digits_delegates',
+        'SELECT pg_catalog.lcm(1000000000000000000::numeric(19, 0), '
+        '                      0.123456789012345679::numeric(18, 18));',
+        expect_yaap=False,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r513_post_review_lcm_bounded_columns_runs_on_yaap',
+        'SELECT ref_0.id, pg_catalog.lcm(ref_0.s_acctbal, 10.25::numeric(12, 2)) '
+        'FROM r511_sup AS ref_0 ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+    # (c) Derived-table pass-through projection over FILTER -> CROSS_PRODUCT + EXISTS
+    assert_parity(
+        'r513_post_review_inline_proj_over_filtered_cross_product',
+        'SELECT count(*) FROM r511_a AS ref_0 '
+        'INNER JOIN ( '
+        '  SELECT ref_1.val AS c2, ref_2.status AS c4 '
+        '  FROM r511_b AS ref_1 INNER JOIN r511_c AS ref_2 ON TRUE '
+        '  WHERE ref_1.val > 0 '
+        '    AND EXISTS (SELECT 1 FROM r511_r WHERE ref_2.qty > ref_2.disc LIMIT 5) '
+        ') AS subq_0 ON subq_0.c4 ~ ref_0.payload;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+
 
 if __name__ == '__main__':
     main()
