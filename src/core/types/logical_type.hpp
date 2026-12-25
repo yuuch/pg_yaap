@@ -455,6 +455,7 @@ struct LogicalType {
 	}
 
 	std::string ToString() const;
+	std::string ExactToString() const;
 };
 
 static_assert(sizeof(LogicalType) == 16, "LogicalType must stay compact 16-byte POD");

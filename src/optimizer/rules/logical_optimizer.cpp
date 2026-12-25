@@ -177,9 +177,11 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	CommonSubplanElimination common_subplan_elimination(&next_table_index);
 	RunOptimizer(OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination, plan);
 
-	/* Phase 6: Final constant simplification, limit pushdown, projection cleanup, residual join folding & cost ordering. */
+	/* Phase 6: Final constant simplification, scan/partition folding, limit pushdown, projection cleanup, residual join folding & cost ordering. */
 	RunOptimizer(OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification, plan);
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+	PrunePartitionsInPlan(plan.get(), partition_pruner_);
 	RunOptimizer(OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup, plan);
 	RunOptimizer(OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown, plan);
 	RunOptimizer(OptimizerPass::LIMIT_PUSHDOWN, limit_pushdown, plan);

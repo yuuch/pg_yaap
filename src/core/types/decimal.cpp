@@ -491,11 +491,42 @@ Detach() noexcept
 	tls_thread_flag = 0;
 }
 
+bool
+IsAttached() noexcept
+{
+	return tls_shared_flag != nullptr;
+}
+
+SavedState
+CaptureState() noexcept
+{
+	return SavedState{tls_shared_flag, tls_thread_flag};
+}
+
+void
+RestoreState(SavedState s) noexcept
+{
+	tls_shared_flag = s.shared_flag;
+	tls_thread_flag = s.thread_flag;
+}
+
 ScopedAttach::ScopedAttach(uint32_t *shared_flag) noexcept
 	: prev_shared_flag_(tls_shared_flag), prev_thread_flag_(tls_thread_flag)
 {
-	if (prev_shared_flag_ == nullptr && tls_thread_flag != 0 && shared_flag != nullptr)
-		__atomic_store_n(shared_flag, 1u, __ATOMIC_RELEASE);
+	if (prev_shared_flag_ == nullptr)
+	{
+		if (tls_thread_flag != 0 && shared_flag != nullptr)
+			__atomic_store_n(shared_flag, 1u, __ATOMIC_RELEASE);
+	}
+	else if (shared_flag != prev_shared_flag_)
+	{
+		/* Nested query attach: isolate the inner query's thread flag from the
+		 * outer query's state; ~ScopedAttach restores the outer query's state. */
+		tls_thread_flag = (shared_flag != nullptr &&
+						   __atomic_load_n(shared_flag, __ATOMIC_ACQUIRE) != 0)
+			? 1u
+			: 0u;
+	}
 	tls_shared_flag = shared_flag;
 }
 

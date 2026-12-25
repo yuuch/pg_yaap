@@ -15,7 +15,6 @@ namespace pg_yaap
 
 using ::yaap::core::DEFAULT_CHUNK_SIZE;
 static constexpr int DEFAULT_NUMERIC_SCALE = ::yaap::core::kDefaultNumericScale;
-using ::yaap::core::kDataChunkInlineSlots;
 using ::yaap::core::kDataChunkMaxSlots;
 using ::yaap::core::kMaxDataChunkStringBytes;
 using ::yaap::core::kVectorSimdAlignment;

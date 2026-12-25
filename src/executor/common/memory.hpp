@@ -15,6 +15,7 @@ extern "C" {
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -163,6 +164,13 @@ template <typename Key,
 using PgUnorderedMap = std::unordered_map<
     Key, Value, Hash, Eq,
     PgMemoryContextAllocator<std::pair<const Key, Value>>>;
+
+template <typename Key,
+          typename Hash = std::hash<Key>,
+          typename Eq   = std::equal_to<Key>>
+using PgUnorderedSet = std::unordered_set<
+    Key, Hash, Eq,
+    PgMemoryContextAllocator<Key>>;
 
 template <typename T, typename... Args>
 inline std::shared_ptr<T> AllocatePgShared(Args &&...args)

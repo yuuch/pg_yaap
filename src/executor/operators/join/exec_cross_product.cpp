@@ -15,6 +15,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
 #include "runtime/pipeline.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -235,6 +236,34 @@ TdcNeedsGrowForStoredRow(const TupleDataLayout *layout,
 		TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row));
 }
 
+static dsa_pointer
+AllocateChargedCrossProductTdc(ExecCtx &ctx,
+                               uint32_t row_capacity,
+                               uint32_t row_width,
+                               uint32_t heap_capacity,
+                               uint64_t *out_bytes,
+                               const char *what)
+{
+	const uint64_t bytes = TupleDataCollectionCheckedAllocSize(
+		row_capacity, row_width, heap_capacity);
+	RuntimeAcquireExternalBytes(ctx, bytes, what);
+	dsa_pointer dp = InvalidDsaPointer;
+	try
+	{
+		dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionAllocate(ctx.dsa, row_capacity, row_width, heap_capacity);
+		});
+	}
+	catch (...)
+	{
+		RuntimeReleaseExternalBytes(ctx, bytes);
+		throw;
+	}
+	if (out_bytes != nullptr)
+		*out_bytes = bytes;
+	return dp;
+}
+
 static TupleDataCollection *
 GrowTdcCopyRows(ExecCtx &ctx,
 	           const TupleDataLayout *layout,
@@ -242,7 +271,8 @@ GrowTdcCopyRows(ExecCtx &ctx,
 	           TupleDataCollection *old_tdc,
 	           uint32_t minimum_row_capacity,
 	           uint32_t required_heap_bytes,
-	           dsa_pointer *root_dp)
+	           dsa_pointer *root_dp,
+	           uint64_t *charged_bytes)
 {
 	if (layout == nullptr || old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: cross product grow TDC missing layout/state");
@@ -263,24 +293,44 @@ GrowTdcCopyRows(ExecCtx &ctx,
 		: 0;
 	if (new_capacity == old_tdc->row_capacity && heap_capacity == old_tdc->heap_capacity)
 		YAAP_ERROR("pg_yaap: cross product TDC cannot grow further");
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+	uint64_t new_bytes = 0;
+	dsa_pointer new_tdc_dp = AllocateChargedCrossProductTdc(ctx,
 		new_capacity,
 		layout->row_width,
-		heap_capacity);
+		heap_capacity,
+		&new_bytes,
+		"cross product build TDC");
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
-	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
+	try
 	{
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		uint8_t *dst = nullptr;
-		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: cross product grow TDC capacity copy failed");
-		CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
+		for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
+		{
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			uint8_t *dst = nullptr;
+			if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
+				YAAP_ERROR("pg_yaap: cross product grow TDC capacity copy failed");
+			CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
+		}
 	}
-	yaap::postgres::InvokePgKernelCall([&]() {
-		dsa_free(ctx.dsa, *root_dp);
-	});
+	catch (...)
+	{
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, new_tdc_dp); });
+		RuntimeReleaseExternalBytes(ctx, new_bytes);
+		throw;
+	}
+	const dsa_pointer old_dp = *root_dp;
+	const uint64_t old_bytes = charged_bytes != nullptr ? *charged_bytes : 0;
 	*root_dp = new_tdc_dp;
+	if (charged_bytes != nullptr)
+		*charged_bytes = new_bytes;
+	if (DsaPointerIsValid(old_dp))
+	{
+		yaap::postgres::InvokePgKernelCall([&]() {
+			dsa_free(ctx.dsa, old_dp);
+		});
+	}
+	RuntimeReleaseExternalBytes(ctx, old_bytes);
 	return new_tdc;
 }
 
@@ -356,10 +406,12 @@ ExecCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 	{
 		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(right_layout,
 			global_row_capacity);
-		payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
+		payload->build_rows_dp = AllocateChargedCrossProductTdc(ctx,
 			global_row_capacity,
 			right_layout->row_width,
-			heap_capacity);
+			heap_capacity,
+			&payload->build_rows_charged_bytes,
+			"cross product global build TDC");
 		TupleDataCollectionInit(ResolveTdc(ctx.dsa, payload->build_rows_dp),
 			global_row_capacity,
 			right_layout->row_width,
@@ -410,6 +462,7 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (DsaPointerIsValid(registry[slot].build_rows_dp))
 	{
 		state->build_rows_dp = registry[slot].build_rows_dp;
+		state->charged_bytes = registry[slot].charged_bytes;
 		state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 		if (state->build_rows == nullptr)
 			YAAP_ERROR("pg_yaap: cross product registered local build rows missing");
@@ -421,10 +474,12 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		TupleDataCollectionInitialRowCapacity(max_rows_, local_slot_count, kInitialCrossProductRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_row_capacity);
-	state->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
+	state->build_rows_dp = AllocateChargedCrossProductTdc(ctx,
 		local_row_capacity,
 		state->build_layout->row_width,
-		heap_capacity);
+		heap_capacity,
+		&state->charged_bytes,
+		"cross product local build TDC");
 	state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 	TupleDataCollectionInit(state->build_rows,
 		local_row_capacity,
@@ -435,6 +490,7 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		YAAP_ERROR("pg_yaap: cross product local build rows allocation failed");
 
 	registry[slot].build_rows_dp = state->build_rows_dp;
+	registry[slot].charged_bytes = state->charged_bytes;
 	return state;
 }
 
@@ -454,13 +510,15 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 				local.build_layout, in, row_idx);
 			const uint32_t cur_rows = pg_atomic_read_u32(&local.build_rows->row_count);
 			local.build_rows = GrowTdcCopyRows(ctx, local.build_layout, local.build_layout_dp,
-				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp);
+				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp,
+				&local.charged_bytes);
 			auto &global = static_cast<CrossProductGlobalSinkState &>(input.global_state);
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 			const uint32_t slot = ExecutionPartialSlot(ctx);
 			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 				YAAP_ERROR("pg_yaap: cross product local registry missing after growth");
 			registry[slot].build_rows_dp = local.build_rows_dp;
+			registry[slot].charged_bytes = local.charged_bytes;
 		}
 		uint8_t *row_ptr = nullptr;
 		if (TupleDataCollectionAppendRow(local.build_rows, &row_ptr) == TDC_INVALID_ROW_INDEX)
@@ -577,7 +635,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						const uint32_t cur_rows = pg_atomic_read_u32(&global.build_rows->row_count);
 						global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
 							global.build_rows, cur_rows + 1u, req_heap,
-							&global.payload->build_rows_dp);
+							&global.payload->build_rows_dp,
+							&global.payload->build_rows_charged_bytes);
 					}
 					uint8_t *dst_row = nullptr;
 					if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
@@ -731,7 +790,12 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	if (registry != nullptr)
 	{
 		for (uint32_t i = 0; i < payload->local_state_slot_count; ++i)
+		{
+			const uint64_t lbytes = registry[i].charged_bytes;
+			registry[i].charged_bytes = 0;
 			FreeDsaPointerIfValid(ctx.dsa, &registry[i].build_rows_dp);
+			RuntimeReleaseExternalBytes(ctx, lbytes);
+		}
 	}
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 	if (payload->segment_backed)
@@ -751,7 +815,12 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			     unretired);
 	}
 	else
+	{
+		const uint64_t gbytes = payload->build_rows_charged_bytes;
+		payload->build_rows_charged_bytes = 0;
 		FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
+		RuntimeReleaseExternalBytes(ctx, gbytes);
+	}
 	ClearSharedPayloadOnDescriptor(this);
 	shared_payload_dp_ = InvalidDsaPointer;
 	pg_atomic_write_u32(&payload->release_state, 2);

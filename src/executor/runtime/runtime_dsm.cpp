@@ -307,7 +307,7 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 	uint32_t empty_retries = 0;
 	while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
 	{
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		uint64_t freed = 0;
 		const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
 		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))

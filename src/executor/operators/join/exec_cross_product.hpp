@@ -18,7 +18,9 @@ struct OpDescriptor;
 
 struct CrossProductLocalBuildRegistryEntry {
 	dsa_pointer build_rows_dp;
+	uint64_t    charged_bytes;
 	uint32_t    row_count;
+	uint32_t    _pad;
 };
 
 struct CrossProductSharedPayload {
@@ -30,6 +32,7 @@ struct CrossProductSharedPayload {
 	uint32_t         combined_row_count;
 	dsa_pointer      local_build_registry_dp;
 	dsa_pointer      build_rows_dp;
+	uint64_t         build_rows_charged_bytes;
 	dsa_pointer      segment_arena_dp;
 	dsa_pointer      segment_first_desc_dp;
 	dsa_pointer      segment_desc_dp;
@@ -54,6 +57,7 @@ class CrossProductLocalSinkState final : public LocalSinkState {
 public:
 	dsa_pointer            build_layout_dp = InvalidDsaPointer;
 	dsa_pointer            build_rows_dp = InvalidDsaPointer;
+	uint64_t               charged_bytes = 0;
 	const TupleDataLayout *build_layout = nullptr;
 	TupleDataCollection   *build_rows = nullptr;
 	uint64_t               build_input_rows = 0;

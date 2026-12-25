@@ -15,7 +15,10 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+
+#include <algorithm>
 
 namespace pg_yaap::pipeline {
 
@@ -65,6 +68,7 @@ WindowLocalSourceState::~WindowLocalSourceState()
 void
 WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget)
 {
+	buffer::YaapBufferSharedState *eff_budget = budget != nullptr ? budget : budget_;
 	for (auto &seg : pinned_segs)
 	{
 		if (seg.leased)
@@ -72,14 +76,20 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 			buffer::YaapSharedSegmentReleaseRead(dsa_, seg.arena_dp, &seg.lease);
 			seg.leased = false;
 		}
-		if (retire_segments && budget != nullptr && DsaPointerIsValid(seg.arena_dp))
+		if (retire_segments && eff_budget != nullptr && DsaPointerIsValid(seg.arena_dp))
 		{
-			(void) buffer::YaapSharedSegmentRetire(dsa_, budget, seg.arena_dp, seg.handle, true);
+			(void) buffer::YaapSharedSegmentRetire(dsa_, eff_budget, seg.arena_dp, seg.handle, true);
 		}
 	}
-	pinned_segs.clear();
-	rows.clear();
-	func_outputs.clear();
+	PgVector<WindowPinnedSeg>(pinned_segs.get_allocator()).swap(pinned_segs);
+	PgVector<WindowRowPtr>(rows.get_allocator()).swap(rows);
+	PgVector<WindowFuncOutputCol>(func_outputs.get_allocator()).swap(func_outputs);
+	if (charged_working_bytes_ > 0)
+	{
+		if (eff_budget != nullptr)
+			buffer::YaapBufferReleaseExternalBytes(eff_budget, charged_working_bytes_);
+		charged_working_bytes_ = 0;
+	}
 	emit_cursor = 0;
 	active = false;
 	if (holding_pinner_ && payload_ != nullptr)
@@ -210,10 +220,22 @@ ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (global.use_local_topk)
 	{
 		local->topk_bufs.resize(nparts);
-		const size_t init_thresh = std::max<size_t>(
-			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
+		const uint64_t hard = (local->budget != nullptr && local->budget->hard_limit > 0)
+			? local->budget->hard_limit
+			: (256ULL * 1024ULL * 1024ULL);
+		const uint64_t per_bucket_cap =
+			hard / (workers * std::max<uint64_t>(1u, nparts) * 4u);
+		local->topk_bucket_max_bytes = static_cast<size_t>(
+			std::clamp<uint64_t>(per_bucket_cap, 64ULL * 1024ULL, 8ULL * 1024ULL * 1024ULL));
+		const size_t row_w = std::max<size_t>(
+			16u, global.layout != nullptr ? global.layout->row_width : 32u);
+		const size_t budget_rows = std::max<size_t>(256u, local->topk_bucket_max_bytes / row_w);
+		const size_t rank_thresh = std::max<size_t>(
+			256u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+		local->topk_base_prune_thresh = std::min<size_t>(rank_thresh, budget_rows);
 		for (auto &b : local->topk_bufs)
-			b.next_prune_at = init_thresh;
+			b.next_prune_at = local->topk_base_prune_thresh;
 	}
 	return local;
 }
@@ -261,7 +283,8 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			{
 				const uint16_t pk_slot = pk_col.src_col_idx;
 				auto *local_spill = EnsureWindowSpillStore(ctx, local.spill_store);
-				for (uint16_t i = 0; i < in.count; ++i)
+				uint16_t i = 0;
+				for (; i < in.count; ++i)
 				{
 					if (PipelineCancelRequestedEvery(ctx, i))
 						return SinkResultType::FINISHED;
@@ -309,17 +332,8 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 				return SinkResultType::NEED_MORE_INPUT;
 			}
 		}
-		const size_t base_prune_thresh = std::max<size_t>(
-			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
-		const uint64_t budget_ref =
-			(budget != nullptr) ? ((budget->soft_limit > 0) ? budget->soft_limit : budget->hard_limit) : 0u;
-		const size_t max_part_buf_bytes = (budget_ref > 0)
-			? static_cast<size_t>(std::max<uint64_t>(
-				  32u * 1024u,
-				  std::min<uint64_t>(
-					  2u * 1024u * 1024u,
-					  budget_ref / (std::max<uint64_t>(1u, global.payload->partition_count) * 8u))))
-			: (2u * 1024u * 1024u);
+		const size_t base_prune_thresh = local.topk_base_prune_thresh;
+		const size_t bucket_cap_bytes = local.topk_bucket_max_bytes;
 		for (uint16_t i = 0; i < in.count; ++i)
 		{
 			if (PipelineCancelRequestedEvery(ctx, i))
@@ -343,11 +357,11 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			}
 			ScatterChunkRowToLocalBuffer(layout, in, i, buf);
 			if (buf.row_count >= buf.next_prune_at ||
-			    buf.row_bytes.size() + buf.str_heap.size() >= max_part_buf_bytes)
+			    buf.row_bytes.size() + buf.str_heap.size() >= bucket_cap_bytes)
 			{
 				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
 					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
-				if (buf.row_bytes.size() + buf.str_heap.size() >= max_part_buf_bytes)
+				if (buf.row_bytes.size() + buf.str_heap.size() >= bucket_cap_bytes)
 				{
 					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
 					buf.next_prune_at = base_prune_thresh;
@@ -543,13 +557,34 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			}
 			local.ReleaseCurrentPartition(false, nullptr);
 
+			uint64_t per_row_working_bytes = sizeof(WindowRowPtr);
+			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+			{
+				const auto bank = yaap::core::CanonicalBankType(
+					global.window_funcs[w].out_storage_phys);
+				const bool is_dec = (bank == yaap::core::PhysicalType::INT128 ||
+									 (bank == yaap::core::PhysicalType::INT64 &&
+									  global.window_funcs[w].out_is_decimal != 0));
+				per_row_working_bytes += 1u; /* nulls */
+				if (bank == yaap::core::PhysicalType::STRING)
+					per_row_working_bytes += sizeof(std::pair<const char *, uint32_t>);
+				else if (is_dec)
+					per_row_working_bytes += sizeof(NumericWideInt);
+				else
+					per_row_working_bytes += sizeof(int64_t);
+			}
+			const uint64_t est_rows_in_part = part_bytes /
+				std::max<uint64_t>(8u, layout != nullptr ? layout->row_width : 16u);
+			const uint64_t est_total_part_bytes =
+				part_bytes + est_rows_in_part * per_row_working_bytes;
+
 			/* If an oversized hash bucket exceeds 3/4 of the hard memory limit
 			 * (e.g. multiple partition keys hash-colliding into one bucket),
 			 * stream-repartition it one segment at a time using an independent
 			 * hash seed so each sub-bucket fits cleanly in memory. */
 			if (budget != nullptr && global.n_partition_keys > 0 &&
 				rehash_depth < 3u &&
-				part_bytes > (budget->hard_limit * 3u) / 4u)
+				est_total_part_bytes > (budget->hard_limit * 3u) / 4u)
 			{
 				PgVector<WindowPendingSubPart> split_parts;
 				RepartitionOversizedWindowBucket(
@@ -573,9 +608,14 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				}
 			}
 
+			const uint64_t final_est_rows = part_bytes /
+				std::max<uint64_t>(8u, layout != nullptr ? layout->row_width : 16u);
+			const uint64_t final_est_bytes =
+				part_bytes + final_est_rows * per_row_working_bytes;
+
 			/* Fail fast with ERRCODE_OUT_OF_MEMORY instead of spinning on reload
 			 * if a single unsplittable partition exceeds the hard memory limit. */
-			if (budget != nullptr && part_bytes > budget->hard_limit)
+			if (budget != nullptr && final_est_bytes > budget->hard_limit)
 			{
 				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 				{
@@ -595,7 +635,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				}
 				YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
 				                "pg_yaap: window partition (%llu bytes) exceeds memory_limit (%llu bytes)",
-				                static_cast<unsigned long long>(part_bytes),
+				                static_cast<unsigned long long>(final_est_bytes),
 				                static_cast<unsigned long long>(budget->hard_limit));
 			}
 
@@ -610,24 +650,24 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					if (pg_atomic_compare_exchange_u32(&global.payload->active_pinners,
 						&expected_pinners, 1u))
 					{
-						pg_atomic_add_fetch_u64(&global.payload->pinned_bytes, part_bytes);
+						pg_atomic_add_fetch_u64(&global.payload->pinned_bytes, final_est_bytes);
 						local.holding_pinner_ = true;
-						local.reserved_pin_bytes_ = part_bytes;
+						local.reserved_pin_bytes_ = final_est_bytes;
 						break;
 					}
 					continue;
 				}
 				const uint64_t cur_pinned = pg_atomic_read_u64(&global.payload->pinned_bytes);
 				const bool under_pressure = budget != nullptr && buffer::YaapBufferOverSoftLimit(budget);
-				if (!under_pressure && cur_pinned + part_bytes <= pin_cap)
+				if (!under_pressure && cur_pinned + final_est_bytes <= pin_cap)
 				{
 					uint64_t expected_bytes = cur_pinned;
 					if (pg_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
-						&expected_bytes, cur_pinned + part_bytes))
+						&expected_bytes, cur_pinned + final_est_bytes))
 					{
 						pg_atomic_add_fetch_u32(&global.payload->active_pinners, 1);
 						local.holding_pinner_ = true;
-						local.reserved_pin_bytes_ = part_bytes;
+						local.reserved_pin_bytes_ = final_est_bytes;
 						break;
 					}
 					continue;
@@ -693,8 +733,12 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				                    local.rows.size());
 			}
 
-			/* Allocate window function output arrays */
+			/* Allocate window function output arrays and charge working buffers */
 			const size_t nrows = local.rows.size();
+			const uint64_t actual_working_bytes =
+				static_cast<uint64_t>(nrows) * per_row_working_bytes;
+			RuntimeAcquireExternalBytes(ctx, actual_working_bytes, "window partition working buffers");
+			local.charged_working_bytes_ = actual_working_bytes;
 			local.func_outputs.resize(global.n_window_funcs);
 			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
 			{
@@ -898,15 +942,22 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 								seg_dp = next_seg;
 							}
 						}
-						dsa_free(ctx.dsa, node->data_desc);
+						yaap::postgres::InvokePgKernelCall([&]() {
+							dsa_free(ctx.dsa, node->data_desc);
+						});
 					}
-					dsa_free(ctx.dsa, node_dp);
+					yaap::postgres::InvokePgKernelCall([&]() {
+						dsa_free(ctx.dsa, node_dp);
+					});
 					node_dp = next_node;
 				}
 			}
 		}
-		dsa_free(ctx.dsa, wp->partitions_dp);
+		const dsa_pointer pdp = wp->partitions_dp;
 		wp->partitions_dp = InvalidDsaPointer;
+		yaap::postgres::InvokePgKernelCall([&]() {
+			dsa_free(ctx.dsa, pdp);
+		});
 	}
 }
 

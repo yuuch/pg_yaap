@@ -2,6 +2,7 @@
 #include "functions/host_runtime_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace yaap::core {
@@ -13,7 +14,9 @@ HostRuntimeBridge::CompareTextCollation(const char *a,
 										uint32_t blen,
 										uint32_t collation_tag) const
 {
-	(void) collation_tag;
+	if (collation_tag != 0)
+		throw CoreEvalError(CoreErrorCode::INTERNAL,
+							"host runtime bridge missing non-C collation comparison implementation");
 	const uint32_t min_len = std::min(alen, blen);
 	const int cmp = min_len > 0 ? std::memcmp(a, b, min_len) : 0;
 	if (cmp != 0)
@@ -30,19 +33,19 @@ ThrowCoreEvalError(CoreErrorCode code, const char *msg, int host_sqlstate)
 }
 
 namespace {
-const HostRuntimeBridge *g_host_runtime_bridge = nullptr;
+std::atomic<const HostRuntimeBridge *> g_host_runtime_bridge{nullptr};
 }  // namespace
 
 void
 RegisterHostRuntimeBridge(const HostRuntimeBridge *bridge) noexcept
 {
-	g_host_runtime_bridge = bridge;
+	g_host_runtime_bridge.store(bridge, std::memory_order_release);
 }
 
 const HostRuntimeBridge *
 GetHostRuntimeBridge() noexcept
 {
-	return g_host_runtime_bridge;
+	return g_host_runtime_bridge.load(std::memory_order_acquire);
 }
 
 }  // namespace yaap::core

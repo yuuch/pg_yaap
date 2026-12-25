@@ -28,7 +28,13 @@ YaapSpillStore::YaapSpillStore(MemoryContext context)
 
 YaapSpillStore::~YaapSpillStore()
 {
-	Close();
+	try
+	{
+		Close();
+	}
+	catch (...)
+	{
+	}
 }
 
 void
@@ -53,8 +59,9 @@ YaapSpillStore::SetSharedFileName(const char *file_name)
 		YAAP_ERROR("pg_yaap: invalid shared spill file name update");
 	if (shared_file_ >= 0)
 	{
-		FileClose(shared_file_);
+		const File to_close = shared_file_;
 		shared_file_ = -1;
+		yaap::postgres::InvokePgKernelCall([&]() { FileClose(to_close); });
 	}
 	std::snprintf(shared_file_name_, sizeof(shared_file_name_), "%s", file_name);
 	shared_write_offset_ = 0;
@@ -64,7 +71,11 @@ void
 YaapSpillStore::DeleteSharedFile(const char *file_name)
 {
 	if (shared_fileset_ != nullptr && file_name != nullptr && file_name[0] != '\0')
-		(void) FileSetDelete(&shared_fileset_->fs, file_name, false);
+	{
+		yaap::postgres::InvokePgKernelCall([&]() {
+			(void) FileSetDelete(&shared_fileset_->fs, file_name, false);
+		});
+	}
 }
 
 bool
@@ -83,19 +94,28 @@ YaapSpillStore::Close()
 {
 	if (local_file_ != nullptr)
 	{
-		BufFileClose(local_file_);
+		BufFile *bf = local_file_;
 		local_file_ = nullptr;
+		yaap::postgres::InvokePgKernelCall([&]() { BufFileClose(bf); });
 	}
 	if (shared_file_ >= 0)
 	{
-		FileClose(shared_file_);
+		const File sf = shared_file_;
 		shared_file_ = -1;
+		yaap::postgres::InvokePgKernelCall([&]() { FileClose(sf); });
 	}
 	for (auto &entry : read_file_cache_)
 	{
 		if (entry.file >= 0)
-			FileClose(entry.file);
-		entry = ReadFileCacheEntry{};
+		{
+			const File cf = entry.file;
+			entry = ReadFileCacheEntry{};
+			yaap::postgres::InvokePgKernelCall([&]() { FileClose(cf); });
+		}
+		else
+		{
+			entry = ReadFileCacheEntry{};
+		}
 	}
 	read_cache_clock_ = 0;
 }
@@ -105,7 +125,9 @@ YaapSpillStore::EnsureLocalFile()
 {
 	if (local_file_ != nullptr)
 		return;
-	local_file_ = BufFileCreateTemp(true);
+	local_file_ = yaap::postgres::InvokePgKernelCall([]() {
+		return BufFileCreateTemp(true);
+	});
 }
 
 void
@@ -123,7 +145,9 @@ YaapSpillStore::EnsureSharedFile()
 			static_cast<int>(getpid()),
 			static_cast<unsigned long long>(seq));
 	}
-	shared_file_ = FileSetCreate(&shared_fileset_->fs, shared_file_name_);
+	shared_file_ = yaap::postgres::InvokePgKernelCall([&]() {
+		return FileSetCreate(&shared_fileset_->fs, shared_file_name_);
+	});
 	if (shared_file_ <= 0)
 		YAAP_ERROR("pg_yaap: failed to create shared spill file");
 }
@@ -156,10 +180,13 @@ YaapSpillStore::OpenSharedReadFile(const char *file_name)
 	}
 	if (victim->file >= 0)
 	{
-		FileClose(victim->file);
+		const File old_f = victim->file;
 		*victim = ReadFileCacheEntry{};
+		yaap::postgres::InvokePgKernelCall([&]() { FileClose(old_f); });
 	}
-	File file = FileSetOpen(&shared_fileset_->fs, file_name, O_RDONLY | PG_BINARY);
+	File file = yaap::postgres::InvokePgKernelCall([&]() {
+		return FileSetOpen(&shared_fileset_->fs, file_name, O_RDONLY | PG_BINARY);
+	});
 	if (file <= 0)
 		YAAP_ERROR("pg_yaap: failed to open shared spill file");
 	victim->file = file;
@@ -176,11 +203,13 @@ YaapSpillStore::WriteFileExact(File file, const void *data, size_t size, off_t o
 	off_t write_offset = offset;
 	while (remaining > 0)
 	{
-		const ssize_t written = FileWrite(file,
-			cursor,
-			remaining,
-			write_offset,
-			WAIT_EVENT_BUFFILE_WRITE);
+		const ssize_t written = yaap::postgres::InvokePgKernelCall([&]() {
+			return FileWrite(file,
+				cursor,
+				remaining,
+				write_offset,
+				WAIT_EVENT_BUFFILE_WRITE);
+		});
 		if (written <= 0)
 			YAAP_ERROR("pg_yaap: failed to write shared spill file");
 		cursor += written;
@@ -197,11 +226,13 @@ YaapSpillStore::ReadFileExact(File file, void *data, size_t size, off_t offset)
 	off_t read_offset = offset;
 	while (remaining > 0)
 	{
-		const ssize_t read = FileRead(file,
-			cursor,
-			remaining,
-			read_offset,
-			WAIT_EVENT_BUFFILE_READ);
+		const ssize_t read = yaap::postgres::InvokePgKernelCall([&]() {
+			return FileRead(file,
+				cursor,
+				remaining,
+				read_offset,
+				WAIT_EVENT_BUFFILE_READ);
+		});
 		if (read <= 0)
 			YAAP_ERROR("pg_yaap: failed to read shared spill file");
 		cursor += read;
@@ -245,10 +276,12 @@ YaapSpillStore::WriteBlock(const void *header,
 	EnsureLocalFile();
 	int fileno = 0;
 	off_t offset = 0;
-	BufFileTell(local_file_, &fileno, &offset);
-	BufFileWrite(local_file_, header, header_size);
-	if (payload_size > 0)
-		BufFileWrite(local_file_, payload, static_cast<size_t>(payload_size));
+	yaap::postgres::InvokePgKernelCall([&]() {
+		BufFileTell(local_file_, &fileno, &offset);
+		BufFileWrite(local_file_, header, header_size);
+		if (payload_size > 0)
+			BufFileWrite(local_file_, payload, static_cast<size_t>(payload_size));
+	});
 	extent->fileno = fileno;
 	extent->offset = static_cast<uint64_t>(offset);
 	extent->bytes = header_size + payload_size;
@@ -270,8 +303,10 @@ YaapSpillStore::PrefetchBlock(const YaapSpillExtent &extent)
 		pipeline::YaapTraceWaitKind::SPILL_PREFETCH,
 		extent.bytes);
 	const File file = OpenSharedReadFile(extent.file_name);
-	const bool ok = FilePrefetch(file, static_cast<off_t>(extent.offset),
-		static_cast<off_t>(extent.bytes), WAIT_EVENT_BUFFILE_READ) == 0;
+	const bool ok = yaap::postgres::InvokePgKernelCall([&]() {
+		return FilePrefetch(file, static_cast<off_t>(extent.offset),
+			static_cast<off_t>(extent.bytes), WAIT_EVENT_BUFFILE_READ) == 0;
+	});
 	pipeline::YaapTraceWaitEnd(&wait_scope);
 	return ok;
 }
@@ -309,11 +344,16 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 
 	if (local_file_ == nullptr)
 		YAAP_ERROR("pg_yaap: attempted to read local spill without an open file");
-	if (BufFileSeek(local_file_, extent.fileno, static_cast<off_t>(extent.offset), SEEK_SET) != 0)
+	const int seek_rc = yaap::postgres::InvokePgKernelCall([&]() {
+		return BufFileSeek(local_file_, extent.fileno, static_cast<off_t>(extent.offset), SEEK_SET);
+	});
+	if (seek_rc != 0)
 		YAAP_ERROR("pg_yaap: failed to seek local spill file");
-	BufFileReadExact(local_file_, header, header_size);
-	if (payload_size > 0)
-		BufFileReadExact(local_file_, payload, static_cast<size_t>(payload_size));
+	yaap::postgres::InvokePgKernelCall([&]() {
+		BufFileReadExact(local_file_, header, header_size);
+		if (payload_size > 0)
+			BufFileReadExact(local_file_, payload, static_cast<size_t>(payload_size));
+	});
 	pipeline::YaapTraceWaitEnd(&wait_scope);
 }
 

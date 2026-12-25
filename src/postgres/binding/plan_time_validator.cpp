@@ -18,25 +18,16 @@ extern "C" {
 #include "postgres/binding/plan_time_validator.h"
 
 /*
- * pg_yaap_flatten_subquery_permissions
- *
- * PostgreSQL's planner copies the rangetable entries and RTEPermissionInfos of
- * every query level (derived tables, CTE bodies, set-operation arms, expanded
- * views, SubLink subqueries) into PlannedStmt->rtable / ->permInfos, and the
- * executor checks that flat list once in ExecutorStart.
- *
- * YAAP flattens all nested rangetable entries and permission infos uniformly
- * without emulating PostgreSQL version-specific IS_DUMMY_REL / subquery pull-up
- * heuristics that might skip checking privileges on syntactically referenced
- * relations. Top-level RTE indexes are preserved intact so every top-level
- * varno remains valid.
+ * Flatten nested rangetable entries and RTEPermissionInfos uniformly across
+ * derived tables, CTEs, set-operation arms, views, and SubLinks so
+ * ExecCheckPermissions enforces table ACLs without PG planner pull-up skips.
  */
 typedef struct YaapPermissionFlattenContext
 {
-	List	  **rtable;				/* PlannedStmt->rtable being extended */
-	List	  **permInfos;			/* PlannedStmt->permInfos being extended */
-	List	   *current_rteperminfos;	/* rteperminfos of the active Query level */
-	int			query_level;		/* 1 = top-level query */
+	List	  **rtable;
+	List	  **permInfos;
+	List	   *current_rteperminfos;
+	int			query_level;
 } YaapPermissionFlattenContext;
 
 static bool
@@ -55,10 +46,8 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 
 		ctx->current_rteperminfos = query->rteperminfos;
 		ctx->query_level++;
-		stop = query_tree_walker(query,
-								 pg_yaap_flatten_permissions_walker,
-								 context,
-								 QTW_EXAMINE_RTES_BEFORE);
+		stop = query_tree_walker(query, pg_yaap_flatten_permissions_walker,
+								 context, QTW_EXAMINE_RTES_BEFORE);
 		ctx->current_rteperminfos = saved_rteperminfos;
 		ctx->query_level = saved_level;
 		return stop;
@@ -67,21 +56,16 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	{
 		RangeTblEntry *rte = (RangeTblEntry *) node;
 
-		if (ctx->rtable != NULL &&
-			ctx->permInfos != NULL &&
-			ctx->query_level > 1 &&
-			rte->perminfoindex > 0 &&
+		if (ctx->rtable != NULL && ctx->permInfos != NULL &&
+			ctx->query_level > 1 && rte->perminfoindex > 0 &&
 			rte->perminfoindex <= (Index) list_length(ctx->current_rteperminfos))
 		{
-			RTEPermissionInfo *perminfo = list_nth_node(RTEPermissionInfo,
-														ctx->current_rteperminfos,
-														rte->perminfoindex - 1);
-			RangeTblEntry  *flat_rte = static_cast<RangeTblEntry *>(copyObjectImpl(rte));
+			RTEPermissionInfo *perminfo = list_nth_node(
+				RTEPermissionInfo, ctx->current_rteperminfos, rte->perminfoindex - 1);
+			RangeTblEntry *flat_rte = static_cast<RangeTblEntry *>(copyObjectImpl(rte));
 			RTEPermissionInfo *flat_perminfo =
 				static_cast<RTEPermissionInfo *>(copyObjectImpl(perminfo));
 
-			/* Only ExecCheckPermissions reads these appended entries: strip
-			 * heavy sub-structures just like PostgreSQL's flat rangetable. */
 			flat_rte->subquery = NULL;
 			flat_rte->joinaliasvars = NIL;
 			flat_rte->joinleftcols = NIL;
@@ -103,14 +87,6 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	return expression_tree_walker(node, pg_yaap_flatten_permissions_walker, context);
 }
 
-/*
- * pg_yaap_verify_plan_time_const_eval
- *
- * When a query binds PostgreSQL HOST_ADAPTER functions, validate immutable
- * constant subexpressions via PostgreSQL's eval_const_expressions inside a
- * short-lived sandbox so plan-time constant evaluation errors (e.g. invalid
- * range bounds or type casts) delegate cleanly to PostgreSQL.
- */
 typedef struct YaapConstEvalVerifyContext
 {
 	bool		eval_const_error;
@@ -142,6 +118,17 @@ pg_yaap_eval_const_jointree_quals(Node *jtnode)
 		pg_yaap_eval_const_jointree_quals(je->larg);
 		pg_yaap_eval_const_jointree_quals(je->rarg);
 	}
+}
+
+static void
+pg_yaap_store_or_rethrow_const_eval_error(YaapConstEvalVerifyContext *ctx, ErrorData *ed)
+{
+	if (!ctx->capture_rethrow)
+		yaap::postgres::ReThrowTopMemoryErrorData(ed);
+	if (ctx->rethrow_edata != NULL)
+		FreeErrorData(ctx->rethrow_edata);
+	ctx->rethrow_edata = ed;
+	ctx->eval_const_error = true;
 }
 
 static bool
@@ -179,24 +166,29 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 		if (!ok)
 		{
 			if (rethrow_edata != NULL)
-			{
-				if (!ctx->capture_rethrow)
-					yaap::postgres::ReThrowTopMemoryErrorData(rethrow_edata);
-				ctx->rethrow_edata = rethrow_edata;
-			}
+				pg_yaap_store_or_rethrow_const_eval_error(ctx, rethrow_edata);
 			ctx->eval_const_error = true;
 			return true;
 		}
 
+		MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 		PG_TRY();
 		{
 			stop = query_tree_walker(qcopy, pg_yaap_verify_const_eval_walker, context, 0);
 		}
 		PG_CATCH();
 		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			ErrorData *walk_ed = CopyErrorData();
+			MemoryContextSwitchTo(saved_mcxt);
+			FlushErrorState();
 			if (tmp_cxt != NULL)
+			{
 				MemoryContextDelete(tmp_cxt);
-			PG_RE_THROW();
+				tmp_cxt = NULL;
+			}
+			pg_yaap_store_or_rethrow_const_eval_error(ctx, walk_ed);
+			stop = true;
 		}
 		PG_END_TRY();
 		if (tmp_cxt != NULL)
@@ -209,9 +201,7 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 extern "C" void
 pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
 {
-	YaapPermissionFlattenContext ctx;
-
-	memset(&ctx, 0, sizeof(ctx));
+	YaapPermissionFlattenContext ctx{};
 	ctx.rtable = &result->rtable;
 	ctx.permInfos = &result->permInfos;
 	ctx.current_rteperminfos = NIL;
@@ -221,15 +211,26 @@ pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
 extern "C" bool
 pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
 {
-	YaapConstEvalVerifyContext ctx;
-
+	YaapConstEvalVerifyContext ctx{};
 	if (out_rethrow_edata != NULL)
 		*out_rethrow_edata = NULL;
 	if (parse == NULL)
 		return true;
-	memset(&ctx, 0, sizeof(ctx));
 	ctx.capture_rethrow = (out_rethrow_edata != NULL);
-	(void) pg_yaap_verify_const_eval_walker((Node *) parse, &ctx);
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	PG_TRY();
+	{
+		(void) pg_yaap_verify_const_eval_walker((Node *) parse, &ctx);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(TopMemoryContext);
+		ErrorData *ed = CopyErrorData();
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		pg_yaap_store_or_rethrow_const_eval_error(&ctx, ed);
+	}
+	PG_END_TRY();
 	if (ctx.rethrow_edata != NULL && out_rethrow_edata != NULL)
 		*out_rethrow_edata = ctx.rethrow_edata;
 	return !ctx.eval_const_error;
@@ -242,24 +243,32 @@ namespace {
 struct ParseFuncAclCollectContext {
 	std::vector<uint32_t> *out_oids = nullptr;
 	std::unordered_set<uint32_t> *seen = nullptr;
+	std::exception_ptr cpp_exc;
 };
 
-inline void
-RecordParseFuncOid(ParseFuncAclCollectContext *ctx, Oid oid)
+inline bool
+RecordParseFuncOid(ParseFuncAclCollectContext *ctx, Oid oid) noexcept
 {
 	if (!OidIsValid(oid))
-		return;
-	const uint32_t u = static_cast<uint32_t>(oid);
-	if (ctx->seen->insert(u).second)
-		ctx->out_oids->push_back(u);
+		return false;
+	try
+	{
+		const uint32_t u = static_cast<uint32_t>(oid);
+		if (ctx->seen->insert(u).second)
+			ctx->out_oids->push_back(u);
+		return false;
+	}
+	catch (...)
+	{
+		ctx->cpp_exc = std::current_exception();
+		return true;
+	}
 }
 
 inline Oid
 ResolveOpFuncOidReadOnly(Oid opno, Oid opfuncid)
 {
-	if (OidIsValid(opfuncid))
-		return opfuncid;
-	return OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
+	return OidIsValid(opfuncid) ? opfuncid : (OidIsValid(opno) ? get_opcode(opno) : InvalidOid);
 }
 
 bool
@@ -271,44 +280,32 @@ CollectParseFuncAclsWalker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Query:
-			return query_tree_walker(reinterpret_cast<Query *>(node),
-									 CollectParseFuncAclsWalker,
-									 context,
-									 0);
+			return query_tree_walker(reinterpret_cast<Query *>(node), CollectParseFuncAclsWalker, context, 0);
 		case T_FuncExpr:
-			RecordParseFuncOid(ctx, reinterpret_cast<const FuncExpr *>(node)->funcid);
+			if (RecordParseFuncOid(ctx, reinterpret_cast<const FuncExpr *>(node)->funcid)) return true;
 			break;
-		case T_OpExpr: {
-			const auto *oe = reinterpret_cast<const OpExpr *>(node);
-			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(oe->opno, oe->opfuncid));
+		case T_OpExpr:
+			if (RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(reinterpret_cast<const OpExpr *>(node)->opno, reinterpret_cast<const OpExpr *>(node)->opfuncid))) return true;
 			break;
-		}
-		case T_DistinctExpr: {
-			const auto *de = reinterpret_cast<const DistinctExpr *>(node);
-			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(de->opno, de->opfuncid));
+		case T_DistinctExpr:
+			if (RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(reinterpret_cast<const DistinctExpr *>(node)->opno, reinterpret_cast<const DistinctExpr *>(node)->opfuncid))) return true;
 			break;
-		}
-		case T_NullIfExpr: {
-			const auto *ne = reinterpret_cast<const NullIfExpr *>(node);
-			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(ne->opno, ne->opfuncid));
+		case T_NullIfExpr:
+			if (RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(reinterpret_cast<const NullIfExpr *>(node)->opno, reinterpret_cast<const NullIfExpr *>(node)->opfuncid))) return true;
 			break;
-		}
-		case T_ScalarArrayOpExpr: {
-			const auto *sa = reinterpret_cast<const ScalarArrayOpExpr *>(node);
-			RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(sa->opno, sa->opfuncid));
+		case T_ScalarArrayOpExpr:
+			if (RecordParseFuncOid(ctx, ResolveOpFuncOidReadOnly(reinterpret_cast<const ScalarArrayOpExpr *>(node)->opno, reinterpret_cast<const ScalarArrayOpExpr *>(node)->opfuncid))) return true;
 			break;
-		}
 		case T_Aggref:
-			RecordParseFuncOid(ctx, reinterpret_cast<const Aggref *>(node)->aggfnoid);
+			if (RecordParseFuncOid(ctx, reinterpret_cast<const Aggref *>(node)->aggfnoid)) return true;
 			break;
 		case T_WindowFunc:
-			RecordParseFuncOid(ctx, reinterpret_cast<const WindowFunc *>(node)->winfnoid);
+			if (RecordParseFuncOid(ctx, reinterpret_cast<const WindowFunc *>(node)->winfnoid)) return true;
 			break;
 		case T_RowCompareExpr: {
-			const auto *rc = reinterpret_cast<const RowCompareExpr *>(node);
 			ListCell *lc = nullptr;
-			foreach(lc, rc->opnos)
-				RecordParseFuncOid(ctx, get_opcode(lfirst_oid(lc)));
+			foreach(lc, reinterpret_cast<const RowCompareExpr *>(node)->opnos)
+				if (RecordParseFuncOid(ctx, get_opcode(lfirst_oid(lc)))) return true;
 			break;
 		}
 		default:
@@ -320,16 +317,21 @@ CollectParseFuncAclsWalker(Node *node, void *context)
 }  // namespace
 
 void
-CollectParseFuncAcls(const Query *parse, std::vector<uint32_t> &out_func_oids)
+CollectNodeFuncAcls(const Node *node, std::vector<uint32_t> &out_func_oids)
 {
-	if (parse == nullptr)
+	if (node == nullptr)
 		return;
 	std::unordered_set<uint32_t> seen(out_func_oids.begin(), out_func_oids.end());
-	ParseFuncAclCollectContext ctx{&out_func_oids, &seen};
-	InvokePgKernelCall([parse, &ctx]() {
-		(void) CollectParseFuncAclsWalker(
-			reinterpret_cast<Node *>(const_cast<Query *>(parse)), &ctx);
-	});
+	ParseFuncAclCollectContext ctx{&out_func_oids, &seen, nullptr};
+	InvokePgKernelCall([node, &ctx]() { (void) CollectParseFuncAclsWalker(const_cast<Node *>(node), &ctx); });
+	if (ctx.cpp_exc)
+		std::rethrow_exception(ctx.cpp_exc);
+}
+
+void
+CollectParseFuncAcls(const Query *parse, std::vector<uint32_t> &out_func_oids)
+{
+	CollectNodeFuncAcls(reinterpret_cast<const Node *>(parse), out_func_oids);
 }
 
 }  // namespace yaap::postgres

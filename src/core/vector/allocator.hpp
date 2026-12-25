@@ -18,7 +18,6 @@ namespace yaap::core {
 
 inline constexpr uint16_t DEFAULT_CHUNK_SIZE = kDefaultChunkCapacity;
 inline constexpr size_t kVectorSimdAlignment = 64;
-inline constexpr uint16_t kDataChunkInlineSlots = 16;
 /*
  * Bit 15 (0x8000) of a 16-bit expression/chunk slot index is reserved as the
  * scratch-register tag (`kExprScratchSlotTag`), leaving [0, 0x7FFF) = 32767

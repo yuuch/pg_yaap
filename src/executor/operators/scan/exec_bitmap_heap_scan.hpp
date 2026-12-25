@@ -142,12 +142,12 @@ public:
 	JitDeformFunc                        residual_jit_func = nullptr;
 	JitDeformBatchFunc                   residual_jit_batch_func = nullptr;
 
-	std::vector<void *>                  proj_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
-	std::vector<void *>                  residual_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> residual_cols_validity;
-	std::vector<void *>                  recheck_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> recheck_cols_validity;
+	PgVector<void *>                     proj_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
+	PgVector<void *>                     residual_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> residual_cols_validity;
+	PgVector<void *>                     recheck_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> recheck_cols_validity;
 
 	void ResetPartitionState();
 

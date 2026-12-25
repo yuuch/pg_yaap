@@ -443,7 +443,10 @@ CollectBigintColumnLineage(const yaap::PhysicalOperator &op, BigintLineageMap &l
 }
 
 bool
-TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int64_t cap)
+TableScanColExceedsCap(const yaap::PhysicalTableScan &scan,
+					   size_t col_idx,
+					   int64_t cap,
+					   bool &used_live_sample)
 {
 	if (!scan.is_partitioned)
 	{
@@ -455,7 +458,13 @@ TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int6
 		if (PgStatsProvider::RelAttrBigintExceedsCap(static_cast<uint32_t>(relid), attno, false, cap, found_stats))
 			return true;
 		if (!found_stats)
-			return PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(static_cast<uint32_t>(relid), attno, cap);
+		{
+			const bool exceeds = PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(
+				static_cast<uint32_t>(relid), attno, cap);
+			if (!exceeds)
+				used_live_sample = true;
+			return exceeds;
+		}
 		return false;
 	}
 
@@ -483,10 +492,11 @@ TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int6
 		bool found_leaf_stats = false;
 		if (PgStatsProvider::RelAttrBigintExceedsCap(static_cast<uint32_t>(leaf_oid), leaf_att, false, cap, found_leaf_stats))
 			return true;
-		if (!found_leaf_stats && !found_parent_stats &&
-			PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(static_cast<uint32_t>(leaf_oid), leaf_att, cap))
+		if (!found_leaf_stats && !found_parent_stats)
 		{
-			return true;
+			if (PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(static_cast<uint32_t>(leaf_oid), leaf_att, cap))
+				return true;
+			used_live_sample = true;
 		}
 	}
 	return false;
@@ -497,14 +507,16 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 						 int64_t cap,
 						 const BigintLineageMap &lineage,
 						 std::map<ColBindingKey, bool> &memo,
-						 std::set<ColBindingKey> &visiting);
+						 std::set<ColBindingKey> &visiting,
+						 bool &used_live_sample);
 
 bool
 ColBindingBigintExceedsCap(const ColBindingKey &key,
 						   int64_t cap,
 						   const BigintLineageMap &lineage,
 						   std::map<ColBindingKey, bool> &memo,
-						   std::set<ColBindingKey> &visiting)
+						   std::set<ColBindingKey> &visiting,
+						   bool &used_live_sample)
 {
 	auto mit = memo.find(key);
 	if (mit != memo.end())
@@ -521,15 +533,15 @@ ColBindingBigintExceedsCap(const ColBindingKey &key,
 	{
 		case BigintLineageNode::Kind::TABLE_SCAN_COL:
 			exceeds = (node.scan == nullptr) ||
-					  TableScanColExceedsCap(*node.scan, node.col_idx, cap);
+					  TableScanColExceedsCap(*node.scan, node.col_idx, cap, used_live_sample);
 			break;
 		case BigintLineageNode::Kind::EXPR:
-			exceeds = ExprBigintExceedsCapImpl(node.expr, cap, lineage, memo, visiting);
+			exceeds = ExprBigintExceedsCapImpl(node.expr, cap, lineage, memo, visiting, used_live_sample);
 			break;
 		case BigintLineageNode::Kind::MULTI_EXPR:
 			for (const yaap::Expression *e : node.exprs)
 			{
-				if (ExprBigintExceedsCapImpl(e, cap, lineage, memo, visiting))
+				if (ExprBigintExceedsCapImpl(e, cap, lineage, memo, visiting, used_live_sample))
 				{
 					exceeds = true;
 					break;
@@ -545,7 +557,7 @@ ColBindingBigintExceedsCap(const ColBindingKey &key,
 			{
 				for (const auto &src : node.sources)
 				{
-					if (ColBindingBigintExceedsCap(src, cap, lineage, memo, visiting))
+					if (ColBindingBigintExceedsCap(src, cap, lineage, memo, visiting, used_live_sample))
 					{
 						exceeds = true;
 						break;
@@ -564,7 +576,8 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 						 int64_t cap,
 						 const BigintLineageMap &lineage,
 						 std::map<ColBindingKey, bool> &memo,
-						 std::set<ColBindingKey> &visiting)
+						 std::set<ColBindingKey> &visiting,
+						 bool &used_live_sample)
 {
 	if (!expr)
 		return false;
@@ -589,7 +602,7 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 			const auto &cr = static_cast<const yaap::BoundColumnRefExpression &>(*expr);
 			return ColBindingBigintExceedsCap(
 				{cr.binding.table_index.index, cr.binding.column_index.index},
-				cap, lineage, memo, visiting);
+				cap, lineage, memo, visiting, used_live_sample);
 		}
 		case yaap::ExpressionType::BOUND_CONSTANT:
 		{
@@ -620,7 +633,7 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 				case LogicalTypeId::UINTEGER:
 					return false;
 				case LogicalTypeId::BIGINT:
-					return ExprBigintExceedsCapImpl(ch, cap, lineage, memo, visiting);
+					return ExprBigintExceedsCapImpl(ch, cap, lineage, memo, visiting, used_live_sample);
 				default:
 					return expr->return_type.id == LogicalTypeId::BIGINT;
 			}
@@ -636,7 +649,7 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 				return expr->return_type.id == LogicalTypeId::BIGINT;
 			for (const auto &ch : fn.children)
 			{
-				if (ExprBigintExceedsCapImpl(ch.get(), cap, lineage, memo, visiting))
+				if (ExprBigintExceedsCapImpl(ch.get(), cap, lineage, memo, visiting, used_live_sample))
 					return true;
 			}
 			return false;
@@ -646,15 +659,17 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 			const auto &ce = static_cast<const yaap::BoundCaseExpression &>(*expr);
 			for (const auto &chk : ce.case_checks)
 			{
-				if (ExprBigintExceedsCapImpl(chk.then_expr.get(), cap, lineage, memo, visiting))
+				if (ExprBigintExceedsCapImpl(chk.then_expr.get(), cap, lineage, memo, visiting, used_live_sample))
 					return true;
 			}
-			return ExprBigintExceedsCapImpl(ce.else_expr.get(), cap, lineage, memo, visiting);
+			return ExprBigintExceedsCapImpl(ce.else_expr.get(), cap, lineage, memo, visiting, used_live_sample);
 		}
 		default:
 			return expr->return_type.id == LogicalTypeId::BIGINT;
 	}
 }
+
+thread_local bool tls_bigint_used_live_sample = false;
 
 bool
 ExprBigintExceedsCap(const yaap::Expression *expr,
@@ -663,7 +678,11 @@ ExprBigintExceedsCap(const yaap::Expression *expr,
 {
 	std::map<ColBindingKey, bool> memo;
 	std::set<ColBindingKey> visiting;
-	return ExprBigintExceedsCapImpl(expr, cap, lineage, memo, visiting);
+	bool used_live_sample = false;
+	const bool exceeds = ExprBigintExceedsCapImpl(expr, cap, lineage, memo, visiting, used_live_sample);
+	if (!exceeds && used_live_sample)
+		tls_bigint_used_live_sample = true;
+	return exceeds;
 }
 
 CapabilityValidationResult
@@ -671,9 +690,8 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 {
 	if (expr == nullptr)
 		return Reject("null expression node");
-	if (expr->type == yaap::ExpressionType::OPAQUE ||
-		expr->type == yaap::ExpressionType::BOUND_SUBQUERY)
-		return Reject("unsupported expression type (OPAQUE or BOUND_SUBQUERY)");
+	if (expr->type == yaap::ExpressionType::BOUND_SUBQUERY)
+		return Reject("unsupported expression type (BOUND_SUBQUERY)");
 	if (!expr->return_type.IsValid())
 		return Reject("expression missing bound LogicalType");
 
@@ -2046,9 +2064,14 @@ PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const Type
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
+	tls_bigint_used_live_sample = false;
 	BigintLineageMap bigint_lineage;
 	CollectBigintColumnLineage(root, bigint_lineage);
-	return ValidateNode(root, reg, bigint_lineage);
+	auto res = ValidateNode(root, reg, bigint_lineage);
+	if (res.supported)
+		res.used_live_heap_sample = tls_bigint_used_live_sample;
+	tls_bigint_used_live_sample = false;
+	return res;
 }
 
 }  // namespace yaap::postgres

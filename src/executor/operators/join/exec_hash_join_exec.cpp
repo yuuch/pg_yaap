@@ -81,7 +81,7 @@ ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
 		uint32_t attempts = 0;
 		while (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, arena_dp, handle, discard_resident))
 		{
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			if (!discard_resident || ++attempts >= 100000)
 				YAAP_ERROR("pg_yaap: hash join segmented chain retire failed");
 			ctx.PollLeaderWork();
@@ -887,7 +887,8 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 		if ((batch->partition_mask >> next) & 1u) { row_end = batch->partition_offsets[next]; break; }
 	auto ingest_chain = [&](ChainCursor keys, ChainCursor rows, uint32_t chain_rows) {
 		for (uint32_t local_idx = 0; local_idx < chain_rows; ++local_idx, ++row_idx) {
-			if ((local_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+			if ((local_idx & 1023u) == 0)
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			if (row_idx >= row_end || row_idx >= batch->row_count)
 				YAAP_ERROR("pg_yaap: batch hash join global row out of bounds");
 			buffer::YaapSegmentRowRef key_ref, row_ref;
@@ -1587,20 +1588,14 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			if (payload->segmented_build)
 			{
 				HashJoinReadWindow window(ctx, payload->segment_arena_dp);
-				PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
-				{
-					yaap::postgres::InvokeWithCppToPgBridge([&]() {
-						TupleDataCollection *resolved_store = nullptr;
-						const uint8_t *b_row = needs_build_row
-							? AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
-								selected_row_refs_dp, 0, &window, false, &resolved_store, true)
-							: nullptr;
-						if (needs_build_row && b_row == nullptr)
-							YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
-						emit_single_row_batch(resolved_store, b_row);
-					});
-				}
-				PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+				TupleDataCollection *resolved_store = nullptr;
+				const uint8_t *b_row = needs_build_row
+					? AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
+						selected_row_refs_dp, 0, &window, false, &resolved_store, true)
+					: nullptr;
+				if (needs_build_row && b_row == nullptr)
+					YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
+				emit_single_row_batch(resolved_store, b_row);
 				window.Release();
 			}
 			else
@@ -2276,11 +2271,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	if (batch == nullptr && payload->segmented_build)
 	{
 		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
-		PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
-		{
-			yaap::postgres::InvokeWithCppToPgBridge([&]() { run_probe_loop(&window); });
-		}
-		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+		run_probe_loop(&window);
 		window.Release();
 	}
 	else

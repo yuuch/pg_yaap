@@ -84,7 +84,7 @@ struct BoundAggregateFunction {
 			   state_align == other.state_align &&
 			   is_generic_callback == other.is_generic_callback &&
 			   num_args == other.num_args &&
-			   return_type == other.return_type;
+			   return_type.ExactEquals(other.return_type);
 	}
 
 	uint64_t Hash() const noexcept
@@ -97,7 +97,9 @@ struct BoundAggregateFunction {
 		h *= 1099511628211ULL;
 		h ^= static_cast<uint64_t>(return_type.id) ^
 			 (static_cast<uint64_t>(return_type.scale) << 8) ^
-			 (static_cast<uint64_t>(return_type.precision) << 16);
+			 (static_cast<uint64_t>(return_type.precision) << 16) ^
+			 (static_cast<uint64_t>(return_type.flags) << 24) ^
+			 (static_cast<uint64_t>(return_type.collation_tag) << 32);
 		h *= 1099511628211ULL;
 		return h;
 	}

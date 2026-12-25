@@ -132,7 +132,7 @@ struct MaskFramePool {
  * ensures any string or dictionary slab shared from a scratch slot into an
  * output DataChunk column belongs to the same VectorBufferPool.
  */
-struct ExprScratchBank {
+struct ExprScratchBank : public CoreHostObject {
 	static constexpr uint16_t kScratchSlotBase = kExprScratchSlotBase;
 	static constexpr uint16_t kMaxScratchSlots = kExprMaxScratchSlots;
 	static constexpr uint16_t kSlotCapacity = kDefaultChunkCapacity;

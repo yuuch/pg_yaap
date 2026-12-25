@@ -153,10 +153,10 @@ public:
 	JitDeformFunc                          filter_jit_func = nullptr;
 	JitDeformBatchFunc                     filter_jit_batch_func = nullptr;
 
-	std::vector<void *>                    proj_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
-	std::vector<void *>                    filter_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> filter_cols_validity;
+	PgVector<void *>                       proj_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
+	PgVector<void *>                       filter_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> filter_cols_validity;
 
 	/* Two-stage PREWHERE deform split: when leading filter conjuncts touch only
 	 * fixed-offset scalar columns while trailing conjuncts require varlena strings,
@@ -171,8 +171,8 @@ public:
 	std::unique_ptr<DataChunkDeformer>     late_filter_deformer;
 	ExprEvalScratchState                   prewhere_eval{};
 	ExprEvalScratchState                   late_filter_eval{};
-	std::vector<FilterInputDesc>           prewhere_inputs;
-	std::vector<FilterInputDesc>           late_filter_inputs;
+	PgVector<FilterInputDesc>              prewhere_inputs;
+	PgVector<FilterInputDesc>              late_filter_inputs;
 	void                                  *prewhere_jit_context = nullptr;
 	JitDeformFunc                          prewhere_jit_func = nullptr;
 	JitDeformBatchFunc                     prewhere_jit_batch_func = nullptr;
@@ -196,9 +196,9 @@ public:
 	DeformProgram                          single_pass_deform_program{};
 	std::unique_ptr<DataChunkDeformer>     single_pass_deformer;
 	ExprEvalScratchState                   single_pass_filter_eval{};
-	std::vector<SinglePassExtraBinding>    single_pass_extra_bindings;
-	std::vector<void *>                    single_pass_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> single_pass_cols_validity;
+	PgVector<SinglePassExtraBinding>       single_pass_extra_bindings;
+	PgVector<void *>                       single_pass_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> single_pass_cols_validity;
 	void                                  *single_pass_jit_context = nullptr;
 	JitDeformFunc                          single_pass_jit_func = nullptr;
 	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;

@@ -695,13 +695,33 @@ ExprMayThrow(const Expression *expr) noexcept
 		}
 		case ExpressionType::BOUND_AGGREGATE: {
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			if (agg->bound_agg.is_generic_callback ||
+				(agg->bound_agg.IsValid() &&
+				 !core::IsBoundAggregateKernelNonThrowing(*agg, false)))
+			{
+				return true;
+			}
 			for (const auto &ch : agg->children)
 			{
 				if (ExprMayThrow(ch.get()))
 					return true;
 			}
-			return ExprMayThrow(agg->filter_expr.get());
+			if (ExprMayThrow(agg->filter_expr.get()))
+				return true;
+			for (const auto &ok : agg->order_by)
+			{
+				if (ExprMayThrow(ok.expr.get()))
+					return true;
+			}
+			for (const auto &da : agg->direct_args)
+			{
+				if (ExprMayThrow(da.get()))
+					return true;
+			}
+			return false;
 		}
+		case ExpressionType::BOUND_SUBQUERY:
+			return true;
 		default:
 			return false;
 	}
@@ -712,6 +732,41 @@ IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept
 {
 	return core::IsGuaranteedNonThrowingExpr(
 		expr, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+}
+
+bool
+CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept
+{
+	if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
+		!fn->children[0] || !fn->children[1])
+	{
+		return false;
+	}
+	if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+		return false;
+	const auto &t0 = fn->children[0]->return_type;
+	const auto &t1 = fn->children[1]->return_type;
+	const bool is_cross_width_int_eq =
+		t0.IsIntegral() && t1.IsIntegral() &&
+		t0.id != core::LogicalTypeId::BOOLEAN &&
+		t1.id != core::LogicalTypeId::BOOLEAN;
+	if (fn->bound_fn.IsValid() &&
+		fn->bound_fn.provider != core::FunctionProviderKind::NATIVE &&
+		!is_cross_width_int_eq)
+	{
+		return false;
+	}
+	if (t0.TrimsTrailingSpaces() != t1.TrimsTrailingSpaces())
+		return false;
+	if (t0.collation_tag != t1.collation_tag)
+		return false;
+	for (const auto &ch : fn->children)
+	{
+		const auto &t = ch->return_type;
+		if (t.IsStringLike() && !t.SupportsByteHashEq())
+			return false;
+	}
+	return true;
 }
 
 bool

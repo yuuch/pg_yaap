@@ -10,6 +10,7 @@ namespace yaap::postgres {
 struct CapabilityValidationResult {
 	bool supported = true;
 	std::string reason;
+	bool used_live_heap_sample = false;
 };
 
 class PlanCapabilityValidator {

@@ -107,12 +107,6 @@ struct ProbeSourceLocal final : LocalSourceState {
 	}
 };
 
-void ErrorRelease(int, Datum arg) {
-	auto *local = reinterpret_cast<ProbeSourceLocal *>(DatumGetPointer(arg));
-	local->ReleaseReads();
-	local->spill.Close();
-}
-
 void CompletePair(ExecCtx &ctx, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	local.ReleaseReads();
 	/* The batch owns its table and Build leases until every worker finishes. */
@@ -745,39 +739,53 @@ ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 		return SourceResultType::FINISHED;
 
 	SourceResultType result = SourceResultType::FINISHED;
-	PG_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
-	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-			for (;;) {
-				CHECK_FOR_INTERRUPTS();
-				if (!HybridLive(ctx, p))
-					break;
-				if (local.partition == UINT32_MAX) {
-					const auto claim = ClaimPair(ctx, *join_, global, local);
-					if (claim == PairClaimResult::EXHAUSTED)
-						break;
-					if (Pairs(ctx, p)[local.partition].rows == 0) {
-						CompletePair(ctx, global, local);
-						continue;
-					}
+	struct ProbeSourceErrorGuard {
+		ProbeSourceLocal *local_ptr = nullptr;
+		bool committed = false;
+		~ProbeSourceErrorGuard() noexcept
+		{
+			if (!committed && local_ptr != nullptr)
+			{
+				try
+				{
+					local_ptr->ReleaseReads();
+					local_ptr->spill.Close();
 				}
-				if (local.have_input) {
-					const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
-					if (r == OperatorResultType::HAVE_MORE_OUTPUT) {
-						result = SourceResultType::HAVE_MORE_OUTPUT;
-						break;
-					}
-					local.have_input = false;
+				catch (...)
+				{
 				}
-				if (ReadProbeChunk(ctx, *join_, global, local)) {
-					local.have_input = true;
-					continue;
-				}
-				CompletePair(ctx, global, local);
 			}
-		});
+		}
+	} err_guard{&local, false};
+
+	for (;;) {
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+		if (!HybridLive(ctx, p))
+			break;
+		if (local.partition == UINT32_MAX) {
+			const auto claim = ClaimPair(ctx, *join_, global, local);
+			if (claim == PairClaimResult::EXHAUSTED)
+				break;
+			if (Pairs(ctx, p)[local.partition].rows == 0) {
+				CompletePair(ctx, global, local);
+				continue;
+			}
+		}
+		if (local.have_input) {
+			const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
+			if (r == OperatorResultType::HAVE_MORE_OUTPUT) {
+				result = SourceResultType::HAVE_MORE_OUTPUT;
+				break;
+			}
+			local.have_input = false;
+		}
+		if (ReadProbeChunk(ctx, *join_, global, local)) {
+			local.have_input = true;
+			continue;
+		}
+		CompletePair(ctx, global, local);
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
+	err_guard.committed = true;
 	return result;
 }
 

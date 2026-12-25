@@ -173,7 +173,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							for (int p = 0; p < partdesc->nparts; ++p)
 							{
 								const Oid child_oid = partdesc->oids[p];
-								ScopedRelation child_guard = ScopedRelation::Open(child_oid, AccessShareLock);
+								ScopedRelation child_guard = ScopedRelation::OpenRetainLock(child_oid, AccessShareLock);
 								Relation child_rel = child_guard.get();
 								if (child_rel == nullptr || child_rel->rd_rel == nullptr)
 									throw yaap::UnsupportedQueryException("Failed to open child partition relation");

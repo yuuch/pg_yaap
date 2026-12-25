@@ -1,5 +1,7 @@
 #include "types/external_type.hpp"
 
+#include <stdexcept>
+
 namespace yaap::core {
 
 size_t
@@ -41,6 +43,8 @@ TypeRegistry::RegisterExternal(const std::string &name,
 			it->second, physical_type, fixed_byte_len, capabilities, collation_tag, flags);
 	}
 
+	if (descriptors_.size() >= (kFirstNestedTypeHandle - kFirstExternalTypeHandle))
+		throw std::overflow_error("TypeRegistry::RegisterExternal handle space exhausted");
 	const TypeHandle handle = kFirstExternalTypeHandle + static_cast<TypeHandle>(descriptors_.size());
 	ExternalTypeDescriptor desc;
 	desc.handle = handle;

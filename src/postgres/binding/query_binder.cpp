@@ -215,6 +215,7 @@ QueryBinder::QueryBinder(TypeRegistry &type_registry,
 	  parent_(parent),
 	  bound_params_(parent != nullptr ? parent->bound_params_ : bound_params),
 	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_),
+	  extra_func_acls_(parent != nullptr ? parent->extra_func_acls_ : &owned_extra_func_acls_),
 	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_),
 	  saw_host_adapter_(parent != nullptr ? parent->saw_host_adapter_ : &owned_saw_host_adapter_)
 {
@@ -227,6 +228,7 @@ QueryBinder::MakeUncorrelatedSubBinder()
 {
 	QueryBinder sub(type_registry_, nullptr, bound_params_);
 	sub.referenced_relids_ = referenced_relids_;
+	sub.extra_func_acls_ = extra_func_acls_;
 	sub.uses_temp_table_ = uses_temp_table_;
 	sub.saw_host_adapter_ = saw_host_adapter_;
 	sub.next_table_index_ = next_table_index_;
@@ -425,9 +427,6 @@ QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::Log
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
-	if (pg_query->targetList == nullptr)
-		return input;
-
 	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 	projection->guards.preserve_throwing_expressions =
 		preserve_targetlist_throwing_exprs_ && pg_query->setOperations == nullptr;
@@ -510,6 +509,15 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(
 			tle->resname ? tle->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
+	}
+
+	if (projection->expressions.empty())
+	{
+		if (pg_query->setOperations != nullptr)
+			throw yaap::UnsupportedQueryException("Unsupported zero-column set operation");
+		projection->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Boolean(true)));
+		projection->output_names.push_back("__yaap_zero_col");
 	}
 
 	projection->children.push_back(std::move(input));

@@ -229,7 +229,6 @@ struct WindowExprNode {
 	WindowFunctionKind kind = WindowFunctionKind::UNKNOWN;
 	core::LogicalType return_type = core::LogicalType::Invalid();
 	std::string output_name;
-	std::string semantic_key;
 	std::vector<std::unique_ptr<Expression>> args;
 	std::vector<std::string> raw_arg_keys;
 	std::unique_ptr<Expression> filter_expr;
@@ -451,7 +450,7 @@ public:
 		const auto &o = static_cast<const BoundSubqueryExpression &>(other);
 		if (sublink_type != o.sublink_type ||
 			sublink_name != o.sublink_name ||
-			return_type != o.return_type ||
+			!return_type.ExactEquals(o.return_type) ||
 			subquery_plan.get() != o.subquery_plan.get() ||
 			children.size() != o.children.size())
 			return false;

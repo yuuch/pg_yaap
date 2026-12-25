@@ -32,6 +32,7 @@ public:
 class PerfectHashAggLocalSinkState final : public LocalSinkState {
 public:
 	dsa_pointer              local_tdc_dp = InvalidDsaPointer;
+	uint64_t                 local_charged_bytes = 0;
 	TupleDataCollection     *local_tdc = nullptr;
 	const TupleDataLayout   *layout = nullptr;
 	dsa_pointer              layout_dp = InvalidDsaPointer;

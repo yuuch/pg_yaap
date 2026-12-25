@@ -177,6 +177,15 @@ OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
 {
 	if (!op)
 		return false;
+	if (op->type == LogicalOperatorType::LOGICAL_GET)
+	{
+		for (const auto &f : static_cast<const LogicalGet *>(op)->filters)
+		{
+			if (f && !IsGuaranteedNonThrowingOptimizerExpr(f.get()))
+				return true;
+		}
+		return false;
+	}
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER)
 	{
 		for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
@@ -191,6 +200,11 @@ OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
 		const auto *lim = static_cast<const LogicalLimit *>(op);
 		return (lim->limit_count && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get())) ||
 			   (lim->limit_offset && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get()));
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS)
+	{
+		const auto *exp = static_cast<const LogicalExpandRows *>(op);
+		return exp->repeat_count && !IsGuaranteedNonThrowingOptimizerExpr(exp->repeat_count.get());
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 		op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
@@ -799,7 +813,7 @@ CollectKnownOutputConstants(
 			if (e->type != ExpressionType::BOUND_FUNCTION)
 				return;
 			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
-			if (fn->function_name != "=" || fn->children.size() != 2)
+			if (!CanPropagateNativeEquality(fn))
 				return;
 			const BoundColumnRefExpression *col = nullptr;
 			const BoundConstantExpression *con = nullptr;
@@ -814,7 +828,14 @@ CollectKnownOutputConstants(
 				con = UnwrapConstantExpr(fn->children[0].get());
 			}
 			if (col && con && !con->IsNull())
-				out[ToBindingKey(col->binding)] = con;
+			{
+				const bool cross_int =
+					col->return_type.IsIntegral() && con->return_type.IsIntegral() &&
+					col->return_type.id != core::LogicalTypeId::BOOLEAN &&
+					con->return_type.id != core::LogicalTypeId::BOOLEAN;
+				if (col->return_type.ExactEquals(con->return_type) || cross_int)
+					out[ToBindingKey(col->binding)] = con;
+			}
 		};
 		for (const auto &expr : exprs)
 			visit(expr.get());

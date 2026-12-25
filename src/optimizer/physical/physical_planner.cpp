@@ -2,6 +2,8 @@
 
 #include "optimizer/physical/access_path_selection.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
+#include "optimizer/physical/physical_plan_normalizer.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 
 #include <utility>
 
@@ -19,7 +21,7 @@ PhysicalPlanner::CreatePlan(
 	PhysicalPlanGenerator generator;
 	auto plan = generator.Plan(std::move(op));
 	if (plan != nullptr && access_path_provider != nullptr) {
-		SelectPhysicalAccessPaths(plan, *access_path_provider, type_registry);
+		SelectAccessPaths(plan, *access_path_provider, type_registry);
 	}
 	return plan;
 }
@@ -34,6 +36,10 @@ PhysicalPlanner::SelectAccessPaths(
 		return;
 	}
 	SelectPhysicalAccessPaths(root, access_path_provider, type_registry);
+	if (root != nullptr) {
+		PrunePhysicalColumns(*root);
+		ValidatePhysicalPlanBindings(*root);
+	}
 }
 
 }  // namespace yaap

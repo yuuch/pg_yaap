@@ -10,9 +10,19 @@ namespace yaap {
 namespace {
 
 void
+AppendHexBytes(std::ostream &ss, const std::vector<uint8_t> &bytes)
+{
+	static constexpr char kHex[] = "0123456789abcdef";
+	for (uint8_t b : bytes)
+	{
+		ss << kHex[(b >> 4) & 0x0f] << kHex[b & 0x0f];
+	}
+}
+
+void
 AppendCanonicalLiteralKey(std::ostream &ss, const BoundConstantExpression &c)
 {
-	ss << "K:" << c.return_type.ToString() << ":" << c.Hash() << ":";
+	ss << "K:" << c.return_type.ExactToString() << ":" << c.Hash() << ":";
 	if (c.IsNull())
 		ss << "NULL";
 	else
@@ -163,7 +173,8 @@ CanonicalizeExpr(const Expression *expr,
 				ok = false;
 				return {};
 			}
-			ss << "C:" << it->second << "." << col->binding.column_index.index;
+			ss << "C:" << it->second << "." << col->binding.column_index.index
+			   << ":" << col->return_type.ExactToString();
 			break;
 		}
 		case ExpressionType::BOUND_CONSTANT: {
@@ -199,13 +210,20 @@ CanonicalizeExpr(const Expression *expr,
 			}
 			if ((fn->function_name == "=" || fn->function_name == "<>" ||
 				 fn->function_name == "+" || fn->function_name == "*") &&
-				args.size() == 2 && args[1] < args[0])
+				args.size() == 2 && fn->children.size() == 2 &&
+				fn->children[0] && fn->children[1] &&
+				fn->children[0]->return_type.ExactEquals(fn->children[1]->return_type) &&
+				args[1] < args[0])
 			{
 				std::swap(args[0], args[1]);
 			}
-			ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
-			   << fn->bound_fn.bind_data.Hash() << ":" << fn->winref << ":"
-			   << fn->return_type.ToString() << "(";
+			ss << "F:" << fn->function_name << ":"
+			   << static_cast<unsigned>(fn->bound_fn.provider) << ":"
+			   << fn->bound_fn.kernel_hash << ":"
+			   << fn->bound_fn.bind_data.Hash() << ":";
+			AppendHexBytes(ss, fn->bound_fn.host_payload);
+			ss << ":" << fn->winref << ":"
+			   << fn->return_type.ExactToString() << "(";
 			for (size_t i = 0; i < args.size(); ++i)
 			{
 				if (i > 0)
@@ -223,7 +241,7 @@ CanonicalizeExpr(const Expression *expr,
 		}
 		case ExpressionType::BOUND_CASE: {
 			const auto *c = static_cast<const BoundCaseExpression *>(expr);
-			ss << "CASE:" << c->return_type.ToString() << "(";
+			ss << "CASE:" << c->return_type.ExactToString() << "(";
 			for (size_t i = 0; i < c->case_checks.size(); ++i)
 			{
 				if (i > 0)
@@ -252,15 +270,21 @@ CanonicalizeExpr(const Expression *expr,
 				ok = false;
 				return {};
 			}
-			ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash
-			   << "(" << CanonicalizeExpr(cast->child.get(), table_to_canon, ok) << ")";
+			ss << "CAST:" << cast->return_type.ExactToString() << ":"
+			   << (cast->try_cast ? 1 : 0) << ":"
+			   << static_cast<unsigned>(cast->bound_fn.provider) << ":"
+			   << cast->bound_fn.kernel_hash << ":"
+			   << cast->bound_fn.bind_data.Hash() << ":";
+			AppendHexBytes(ss, cast->bound_fn.host_payload);
+			ss << "(" << CanonicalizeExpr(cast->child.get(), table_to_canon, ok) << ")";
 			if (!ok)
 				return {};
 			break;
 		}
 		case ExpressionType::BOUND_AGGREGATE: {
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
-			ss << "A:" << agg->function_name << ":" << agg->bound_agg.agg_hash << ":"
+			ss << "A:" << agg->function_name << ":" << agg->bound_agg.Hash() << ":"
+			   << agg->return_type.ExactToString() << ":"
 			   << (agg->is_distinct ? "D" : "A")
 			   << (agg->is_ordered_set ? ":O" : "")
 			   << (agg->distinct_keep_nulls ? ":N" : "") << "(";

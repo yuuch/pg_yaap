@@ -27,7 +27,7 @@ struct DeformTarget {
 struct DeformProgram {
 	int ntargets = 0;
 	int last_att_index = -1;
-	std::vector<DeformTarget> targets;
+	PgVector<DeformTarget> targets;
 
 	void reset()
 	{
@@ -119,11 +119,11 @@ public:
 private:
 	TupleDesc desc_;
 	DeformProgram program_;
-	std::vector<int32_t> target_cacheoff_;
+	PgVector<int32_t> target_cacheoff_;
 	/* Declared precision/scale of each numeric target, resolved once from the
 	 * attribute's effective (domain-peeled) typmod in the constructor. */
-	std::vector<int32_t> target_num_prec_;
-	std::vector<int32_t> target_num_scale_;
+	PgVector<int32_t> target_num_prec_;
+	PgVector<int32_t> target_num_scale_;
 	bool all_targets_fixed_off_ = false;
 	JitDeformFunc jit_func_ = nullptr;
 	JitDeformBatchFunc jit_batch_func_ = nullptr;

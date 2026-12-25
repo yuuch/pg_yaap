@@ -37,6 +37,23 @@ pg_yaap_has_unsupported_cursor_options(int cursorOptions)
 }
 
 extern "C" bool
+pg_yaap_has_nonjunk_targetlist(const Query *parse)
+{
+	ListCell   *lc;
+
+	if (parse == NULL || parse->targetList == NIL)
+		return false;
+	foreach(lc, parse->targetList)
+	{
+		const TargetEntry *tle = (const TargetEntry *) lfirst(lc);
+
+		if (tle != NULL && !tle->resjunk)
+			return true;
+	}
+	return false;
+}
+
+extern "C" bool
 pg_yaap_is_simple_table_free_query(const Query *parse)
 {
 	if (parse == NULL || parse->commandType != CMD_SELECT)

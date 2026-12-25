@@ -34,6 +34,7 @@ extern "C" {
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
+#include "postgres/functions/pg_scalar_function.hpp"
 
 #include "optimizer_registry.hpp"
 
@@ -144,8 +145,10 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		bundle->timings.logical_opt_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_phys_start - t_log_start).count());
 
+		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
 		yaap::PhysicalPlanner physical_planner;
-		auto physical_plan = physical_planner.CreatePlan(std::move(optimized_plan));
+		auto physical_plan = physical_planner.CreatePlan(
+			std::move(optimized_plan), &access_path_provider, &bundle->type_registry);
 		if (!physical_plan)
 		{
 			std::snprintf(error_buf, error_buf_len,
@@ -160,12 +163,10 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
 
-		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
-		physical_planner.SelectAccessPaths(
-			bundle->physical_plan, access_path_provider, &bundle->type_registry);
-
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
 		yaap::postgres::CollectParseFuncAcls(parse, bundle->acl_check_func_oids);
+		for (uint32_t fn_oid : binder.ExtraFuncAcls())
+			AppendUniquePlanOid(bundle->acl_check_func_oids, fn_oid);
 		if (binder.UsesTempTable())
 			bundle->requires_leader_only = true;
 
@@ -183,6 +184,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
+		if (cap.used_live_heap_sample)
+			bundle->transient_plan = true;
 		std::string precompile_err;
 		if (!PreCompileOptimizerPlan(*bundle, &precompile_err))
 		{
@@ -495,26 +498,48 @@ pg_yaap_retain_optimizer_plan_id(uint64 plan_id, MemoryContext owner_mcxt)
 }
 
 void
-pg_yaap_release_optimizer_plan_id(uint64 plan_id)
+pg_yaap_check_explain_table_permissions(Query *parse)
 {
-	if (plan_id == 0)
+	if (parse == nullptr)
 		return;
-	try
+	MemoryContext old_mcxt = CurrentMemoryContext;
+	MemoryContext tmp_mcxt = AllocSetContextCreate(old_mcxt, "yaap_explain_acl", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(tmp_mcxt);
+	PlannedStmt *dummy = makeNode(PlannedStmt);
+	dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
+	dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
+	pg_yaap_flatten_subquery_permissions(parse, dummy);
+	MemoryContextSwitchTo(old_mcxt);
+	PG_TRY();
 	{
-		auto &plans = pg_yaap::OptimizerPlans();
-		auto it = plans.find(static_cast<uint64_t>(plan_id));
-		if (it == plans.end())
-			return;
-		if (it->second.refcount > 1)
-		{
-			--it->second.refcount;
-			return;
-		}
-		plans.erase(it);
+		(void) ExecCheckPermissions(dummy->rtable, dummy->permInfos, true);
 	}
-	catch (...)
+	PG_CATCH();
 	{
+		MemoryContextDelete(tmp_mcxt);
+		PG_RE_THROW();
 	}
+	PG_END_TRY();
+	MemoryContextDelete(tmp_mcxt);
+}
+
+void
+pg_yaap_check_optimizer_plan_acls(void *bundle_ptr)
+{
+	if (bundle_ptr == nullptr)
+		return;
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		auto *bundle = static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr);
+		yaap::postgres::CheckHostFunctionExecuteAcls(bundle->acl_check_func_oids);
+	});
+}
+
+bool
+pg_yaap_optimizer_plan_is_transient(void *bundle_ptr)
+{
+	if (bundle_ptr == nullptr)
+		return false;
+	return static_cast<const pg_yaap::OptimizerPlanBundle *>(bundle_ptr)->transient_plan;
 }
 
 void *

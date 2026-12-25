@@ -116,7 +116,7 @@ public:
 	IndexScanDesc           iscan = nullptr;
 	TupleDesc               heap_tupdesc = nullptr;
 	TupleDesc               index_tupdesc = nullptr;
-	std::vector<ScanKeyData> scan_keys;
+	PgVector<ScanKeyData>   scan_keys;
 
 	Buffer                  cached_heap_buf = InvalidBuffer;
 	BlockNumber             cached_heap_blk = InvalidBlockNumber;
@@ -160,16 +160,16 @@ public:
 	JitDeformFunc                        residual_jit_func = nullptr;
 	JitDeformBatchFunc                   residual_jit_batch_func = nullptr;
 
-	std::vector<void *>                  proj_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
-	std::vector<void *>                  residual_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> residual_cols_validity;
-	std::vector<void *>                  recheck_cols_data;
-	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> recheck_cols_validity;
+	PgVector<void *>                     proj_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
+	PgVector<void *>                     residual_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> residual_cols_validity;
+	PgVector<void *>                     recheck_cols_data;
+	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> recheck_cols_validity;
 
 	/* Scratch arena for staging compact IndexTuple copies across leaf pages so
 	 * residual filters evaluate in vectorized SIMD batches. */
-	std::vector<uint8_t>                 itup_staging_buf;
+	PgVector<uint8_t>                    itup_staging_buf;
 
 	void ReleaseCachedHeapBuffer() noexcept;
 	void ResetPartitionState();

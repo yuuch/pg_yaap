@@ -91,8 +91,7 @@ ExpressionContainsUnloweredNode(const Expression *expression)
 	if (expression == nullptr) {
 		return false;
 	}
-	if (expression->type == ExpressionType::BOUND_SUBQUERY ||
-		expression->type == ExpressionType::OPAQUE) {
+	if (expression->type == ExpressionType::BOUND_SUBQUERY) {
 		return true;
 	}
 	if (expression->type == ExpressionType::BOUND_PARAM) {

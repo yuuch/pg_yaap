@@ -128,6 +128,7 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 
 	const char *volatile cstr = constant->Text().c_str();
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	ErrorData *volatile fatal_edata = nullptr;
 	Datum parsed = 0;
 	bool ok = false;
 	PG_TRY();
@@ -140,11 +141,21 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 	}
 	PG_CATCH();
 	{
+		const int err = geterrcode();
+		if (err == ERRCODE_QUERY_CANCELED ||
+			err == ERRCODE_ADMIN_SHUTDOWN ||
+			err == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			fatal_edata = CopyErrorData();
+		}
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		ok = false;
 	}
 	PG_END_TRY();
+	if (fatal_edata != nullptr)
+		throw PgKernelErrorException(fatal_edata);
 	if (!ok)
 		return false;
 	value = parsed;
@@ -188,6 +199,7 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 			double converted = 0.0;
 			bool ok = false;
 			MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+			ErrorData *volatile fatal_edata = nullptr;
 			PG_TRY();
 			{
 				converted = DatumGetFloat8(DirectFunctionCall1(numeric_float8, value));
@@ -195,11 +207,21 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 			}
 			PG_CATCH();
 			{
+				const int err = geterrcode();
+				if (err == ERRCODE_QUERY_CANCELED ||
+					err == ERRCODE_ADMIN_SHUTDOWN ||
+					err == ERRCODE_OUT_OF_MEMORY)
+				{
+					MemoryContextSwitchTo(TopMemoryContext);
+					fatal_edata = CopyErrorData();
+				}
 				MemoryContextSwitchTo(saved_mcxt);
 				FlushErrorState();
 				ok = false;
 			}
 			PG_END_TRY();
+			if (fatal_edata != nullptr)
+				throw PgKernelErrorException(fatal_edata);
 			if (ok)
 				out = converted;
 			return ok;

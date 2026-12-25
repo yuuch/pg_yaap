@@ -96,6 +96,12 @@ struct HashAggSharedPayload
 	pg_atomic_uint32 distinct_saw_input;
 };
 
+struct PerfectHashLocalRegistryEntry
+{
+	dsa_pointer tdc_dp;
+	uint64_t    charged_bytes;
+};
+
 struct PerfectHashAggSharedPayload
 {
 	uint32_t    max_groups;
@@ -104,6 +110,8 @@ struct PerfectHashAggSharedPayload
 	bool        finalized;
 	uint8_t     _pad[3];
 	dsa_pointer global_tdc_dp;                 /* TupleDataCollection */
+	uint64_t    global_tdc_charged_bytes;
+	uint64_t    global_index_charged_bytes;
 	dsa_pointer segment_arena_dp;
 	dsa_pointer segment_desc_dp;
 	uint32_t    segment_id;
@@ -112,7 +120,7 @@ struct PerfectHashAggSharedPayload
 	bool        segment_retired;
 	uint8_t     _segment_pad[2];
 	dsa_pointer global_index_dp;               /* uint32_t[perfect_hash_capacity] */
-	dsa_pointer local_partitions_registry_dp;  /* dsa_pointer[local_state_slot_count] */
+	dsa_pointer local_partitions_registry_dp;  /* PerfectHashLocalRegistryEntry[local_state_slot_count] */
 };
 
 inline uint32_t

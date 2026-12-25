@@ -93,7 +93,7 @@ public:
 	uint32_t             bypass_slab_capacity = 0;
 	uint64_t             bypass_slab_bytes = 0;
 	PgVector<uint64_t>   topn_distinct_heap;
-	std::unordered_set<uint64_t> topn_seen_w0;
+	PgUnorderedSet<uint64_t> topn_seen_w0;
 	uint64_t             topn_cached_bound = UINT64_MAX;
 	bool                 topn_can_record = true;
 	bool                 topn_seen_w0_seeded = false;

@@ -563,9 +563,11 @@ PgEdgeCodec::CompareTextDefaultCollation(const char *a,
 {
 	const char *sa = a != nullptr ? a : "";
 	const char *sb = b != nullptr ? b : "";
-	return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
-					  const_cast<char *>(sb), static_cast<int>(blen),
-					  DEFAULT_COLLATION_OID);
+	return InvokePgKernelCall([&]() {
+		return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
+						  const_cast<char *>(sb), static_cast<int>(blen),
+						  DEFAULT_COLLATION_OID);
+	});
 }
 
 int
@@ -577,11 +579,19 @@ PgEdgeCodec::CompareTextCollation(const char *a,
 {
 	const char *sa = a != nullptr ? a : "";
 	const char *sb = b != nullptr ? b : "";
-	if (OidIsValid(collation_oid) && !pg_yaap_compat_collation_is_c(collation_oid))
+	if (OidIsValid(collation_oid))
 	{
-		return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
-						  const_cast<char *>(sb), static_cast<int>(blen),
-						  collation_oid);
+		const bool is_c = InvokePgKernelCall([&]() {
+			return pg_yaap_compat_collation_is_c(collation_oid);
+		});
+		if (!is_c)
+		{
+			return InvokePgKernelCall([&]() {
+				return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
+								  const_cast<char *>(sb), static_cast<int>(blen),
+								  collation_oid);
+			});
+		}
 	}
 	const uint32_t min_len = std::min(alen, blen);
 	const int cmp = min_len > 0 ? std::memcmp(sa, sb, min_len) : 0;
@@ -1820,7 +1830,8 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 		const int sign = PgNumericInfinitySign(packed_vl);
 		const yaap::core::DecimalSpecial kind = (sign > 0) ? yaap::core::DecimalSpecial::kPosInf
 				: (sign < 0) ? yaap::core::DecimalSpecial::kNegInf : yaap::core::DecimalSpecial::kNaN;
-		yaap::core::decimal_special::Note();
+		if (yaap::core::decimal_special::IsAttached())
+			yaap::core::decimal_special::Note();
 		return yaap::core::DecimalSpecialValue(kind);
 	}
 

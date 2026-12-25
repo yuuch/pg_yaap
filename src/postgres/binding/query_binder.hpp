@@ -58,6 +58,7 @@ public:
 	yaap::TableIndex GenerateTableIndex();
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
+	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return *extra_func_acls_; }
 	bool UsesTempTable() const noexcept { return *uses_temp_table_; }
 	bool SawHostAdapterBound() const noexcept { return saw_host_adapter_ != nullptr && *saw_host_adapter_; }
 	void NoteHostAdapterBound() noexcept { if (saw_host_adapter_ != nullptr) *saw_host_adapter_ = true; }
@@ -133,6 +134,8 @@ private:
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	std::vector<uint32_t> owned_referenced_relids_;
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
+	std::vector<uint32_t> owned_extra_func_acls_;
+	std::vector<uint32_t> *extra_func_acls_ = &owned_extra_func_acls_;
 	bool owned_uses_temp_table_ = false;
 	bool *uses_temp_table_ = &owned_uses_temp_table_;
 	bool owned_saw_host_adapter_ = false;

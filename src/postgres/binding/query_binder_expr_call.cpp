@@ -1,5 +1,6 @@
 #include "postgres/binding/decimal_bounds_analysis.hpp"
 #include "postgres/binding/pg_const_eval_sandbox.hpp"
+#include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
@@ -712,6 +713,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 					return expand_function_arguments(
 						copied, false, func->funcresulttype, proc_tup.get());
 				});
+				CollectNodeFuncAcls(reinterpret_cast<const ::Node *>(effective_args), *extra_func_acls_);
 			}
 			proc_tup.Reset();
 		}

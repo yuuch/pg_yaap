@@ -79,6 +79,8 @@ public:
 	PgVector<WindowLocalTopKBuffer> topk_bufs;
 	WindowUnorderedKeyCounter unordered_key_counts;
 	uint64_t unordered_null_count = 0;
+	size_t topk_bucket_max_bytes = 8u * 1024u * 1024u;
+	size_t topk_base_prune_thresh = 4096u;
 	std::optional<buffer::YaapSpillStore> spill_store;
 };
 
@@ -139,6 +141,7 @@ public:
 	buffer::YaapBufferSharedState *budget_ = nullptr;
 	bool holding_pinner_ = false;
 	uint64_t reserved_pin_bytes_ = 0;
+	uint64_t charged_working_bytes_ = 0;
 	PgVector<WindowPinnedSeg> pinned_segs;
 	PgVector<WindowPendingSubPart> pending_sub_parts;
 	PgVector<WindowRowPtr> rows;

@@ -207,6 +207,20 @@ struct HashJoinReadWindow
 			spill_store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	}
 
+	~HashJoinReadWindow() noexcept
+	{
+		try
+		{
+			Release();
+		}
+		catch (...)
+		{
+		}
+	}
+
+	HashJoinReadWindow(const HashJoinReadWindow &) = delete;
+	HashJoinReadWindow &operator=(const HashJoinReadWindow &) = delete;
+
 	buffer::YaapSharedSegmentReadLease *Lease(bool key_row,
 											 const buffer::YaapSegmentHandle &handle)
 	{
@@ -225,12 +239,6 @@ struct HashJoinReadWindow
 		spill_store.Close();
 	}
 };
-
-inline void
-ReleaseHashJoinReadWindow(int, Datum arg)
-{
-	reinterpret_cast<HashJoinReadWindow *>(DatumGetPointer(arg))->Release();
-}
 
 
 inline bool

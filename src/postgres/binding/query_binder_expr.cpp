@@ -1,6 +1,7 @@
 #include "postgres/binding/decimal_bounds_analysis.hpp"
 #include "postgres/binding/pg_const_eval_sandbox.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
@@ -394,6 +395,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							if (var->varlevelsup > 0)
 								IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
 						});
+						CollectNodeFuncAcls(gen_expr, *extra_func_acls_);
 						return BindExpression(gen_expr);
 					}
 					attr_not_null = attr->attnotnull && !nullable_by_outer_join;

@@ -281,13 +281,22 @@ OrientJoinConditionExpr(Expression *expr,
 			fn->bound_fn.signature.return_type,
 			core::KernelBindData::Cmp(flipped_kind),
 			&found);
-		if (!found) {
+		if (found) {
+			resolved.properties = fn->bound_fn.properties;
+			std::swap(fn->children[0], fn->children[1]);
+			fn->function_name = std::move(flipped_op);
+			fn->bound_fn = std::move(resolved);
 			return;
 		}
-		resolved.properties = fn->bound_fn.properties;
-		std::swap(fn->children[0], fn->children[1]);
-		fn->function_name = std::move(flipped_op);
-		fn->bound_fn = std::move(resolved);
+		if (fn->bound_fn.signature.arg_types.size() == 2 &&
+			fn->bound_fn.signature.arg_types[0].ExactEquals(
+				fn->bound_fn.signature.arg_types[1])) {
+			std::swap(fn->children[0], fn->children[1]);
+			fn->bound_fn.signature.name = flipped_op;
+			fn->function_name = std::move(flipped_op);
+			fn->bound_fn.bind_data = core::KernelBindData::Cmp(flipped_kind);
+			return;
+		}
 		return;
 	}
 

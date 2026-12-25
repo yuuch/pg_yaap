@@ -135,6 +135,16 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		local_program.ResolveBindings(nullptr, buf_mcxt);
 		initialized = true;
 	}
+	catch (yaap::postgres::PgKernelErrorException &)
+	{
+		Destroy();
+		throw;
+	}
+	catch (const yaap::postgres::YaapPgError &)
+	{
+		Destroy();
+		throw;
+	}
 	catch (const CoreEvalError &e)
 	{
 		ok = false;
@@ -212,6 +222,14 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		}
 		scratch.ResetScratchEphemeralState();
 	}
+	catch (yaap::postgres::PgKernelErrorException &)
+	{
+		throw;
+	}
+	catch (const yaap::postgres::YaapPgError &)
+	{
+		throw;
+	}
 	catch (const CoreEvalError &e)
 	{
 		ok = false;
@@ -273,6 +291,14 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	{
 		scratch.ResetScratchEphemeralState();
 		out_count = ExprExecutor::Select(eval_ctx, batch, scratch.local_program, out_rows);
+	}
+	catch (yaap::postgres::PgKernelErrorException &)
+	{
+		throw;
+	}
+	catch (const yaap::postgres::YaapPgError &)
+	{
+		throw;
 	}
 	catch (const CoreEvalError &e)
 	{

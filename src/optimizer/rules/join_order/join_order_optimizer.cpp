@@ -102,6 +102,9 @@ RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &project
 			for (auto &child : function->children)
 				if (!RemapSemiProjectionReferences(child.get(), projection))
 					return false;
+			if (function->filter_expr &&
+				!RemapSemiProjectionReferences(function->filter_expr.get(), projection))
+				return false;
 			return true;
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
@@ -150,9 +153,6 @@ RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &project
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
 			return true;
-		case ExpressionType::BOUND_COMPARISON:
-		case ExpressionType::OPAQUE:
-			return false;
 		default:
 			return false;
 	}
@@ -173,6 +173,9 @@ CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 			const auto *function = static_cast<const BoundFunctionExpression *>(expr);
 			for (const auto &child : function->children)
 				if (!CollectSemiBindings(child.get(), bindings)) return false;
+			if (function->filter_expr &&
+				!CollectSemiBindings(function->filter_expr.get(), bindings))
+				return false;
 			return true;
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
@@ -218,9 +221,6 @@ CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
 			return true;
-		case ExpressionType::BOUND_COMPARISON:
-		case ExpressionType::OPAQUE:
-			return false;
 		default:
 			return false;
 	}
