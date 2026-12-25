@@ -1,5 +1,4 @@
 #include "postgres/binding/query_binder_internal.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
 
 namespace yaap::postgres {
 
@@ -736,6 +735,9 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 		{
 			if (!args.empty() && args[0] && args[0]->return_type.IsFloatingPoint())
 				return LogicalType::Double();
+			if (pg_bound_ret.id == LogicalTypeId::VARNUMERIC ||
+				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::VARNUMERIC))
+				return LogicalType::VarNumeric();
 			const bool is_dec_in =
 				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL);
 			const int8_t in_scale = is_dec_in ? args[0]->return_type.scale : int8_t{0};
@@ -749,6 +751,8 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 			if (!args.empty() && args[0])
 			{
 				const LogicalType &arg_lt = args[0]->return_type;
+				if (arg_lt.id == LogicalTypeId::VARNUMERIC)
+					return LogicalType::VarNumeric();
 				if (arg_lt.IsFloatingPoint())
 					return LogicalType::Double();
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
@@ -908,8 +912,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					return false;
 				if (agg->bound_agg.IsAvg())
 				{
-					if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
-						return false;
 					if (agg->return_type.id != LogicalTypeId::DECIMAL ||
 						agg->return_type.scale < 0 ||
 						agg->return_type.scale > 17)

@@ -1,6 +1,7 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
@@ -110,6 +111,8 @@ CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen
 		return yaap::core::CompareIntervalBytes(a, alen, b, blen);
 	if ((input_flags & kTdcColFlagIsTimetz) != 0)
 		return yaap::core::CompareTimetzBytes(a, alen, b, blen);
+	if ((input_flags & kTdcColFlagIsVarNumeric) != 0)
+		return yaap::core::CompareVarNumericBytes(a, alen, b, blen);
 	if ((input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
 	{
 		alen = TrimAggTrailingSpacesLen(a, alen);

@@ -765,7 +765,10 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 									  global.window_funcs[w].out_is_decimal != 0));
 				fo.nulls.assign(nrows, 0);
 				if (bank == yaap::core::PhysicalType::STRING)
+				{
+					fo.owned_blobs.clear();
 					fo.str_vals.resize(nrows);
+				}
 				else if (bank == yaap::core::PhysicalType::FLOAT32 ||
 				         bank == yaap::core::PhysicalType::FLOAT64)
 					fo.double_vals.resize(nrows, 0.0);

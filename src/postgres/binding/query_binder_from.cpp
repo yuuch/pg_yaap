@@ -645,14 +645,29 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				if (coltype == NUMERICOID && coltypmod < VARHDRSZ)
 				{
 					int8_t max_scale = 0;
+					int max_int_digits = 0;
 					bool saw_dec = false;
+					bool saw_varnum = false;
 					bool wide = false;
 					for (const auto &row_cells : bound_rows)
 					{
-						const LogicalType &cell_lt = row_cells[c]->return_type;
-						if (cell_lt.id == LogicalTypeId::DECIMAL)
+						const auto *cell_expr = row_cells[c].get();
+						const LogicalType &cell_lt = cell_expr->return_type;
+						if (cell_lt.id == LogicalTypeId::VARNUMERIC)
+						{
+							if (!(cell_expr->type == yaap::ExpressionType::BOUND_CONSTANT &&
+								  static_cast<const yaap::BoundConstantExpression *>(cell_expr)->IsNull()))
+							{
+								saw_varnum = true;
+								break;
+							}
+						}
+						else if (cell_lt.id == LogicalTypeId::DECIMAL)
 						{
 							max_scale = saw_dec ? std::max(max_scale, cell_lt.scale) : cell_lt.scale;
+							max_int_digits = std::max(
+								max_int_digits,
+								std::max<int>(0, static_cast<int>(cell_lt.precision) - static_cast<int>(cell_lt.scale)));
 							saw_dec = true;
 							if (cell_lt.precision > 18 || cell_lt.physical_type == PhysicalType::INT128)
 								wide = true;
@@ -663,6 +678,11 @@ QueryBinder::BindFromNode(::Node *pg_node)
 								 cell_lt.id == LogicalTypeId::DOUBLE ||
 								 cell_lt.id == LogicalTypeId::REAL)
 						{
+							if (cell_lt.id == LogicalTypeId::BIGINT)
+							{
+								max_int_digits = std::max(max_int_digits, 19);
+								wide = true;
+							}
 							if (!saw_dec)
 							{
 								max_scale = yaap::core::kDefaultNumericScale;
@@ -670,8 +690,12 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							}
 						}
 					}
-					if (saw_dec)
+					if (!saw_varnum && saw_dec &&
+						(col_lt.id != LogicalTypeId::VARNUMERIC ||
+						 (max_scale >= 0 && max_scale <= 18 && (max_int_digits + static_cast<int>(max_scale)) <= 38)))
 					{
+						if ((max_int_digits + static_cast<int>(max_scale)) > 18 || max_scale > 6)
+							wide = true;
 						for (const auto &row_cells : bound_rows)
 						{
 							const auto *cell = row_cells[c].get();
@@ -849,7 +873,9 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				common.capabilities &= static_cast<uint8_t>(
 					~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
 			}
-			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ)
+			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
+				left_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC &&
+				right_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC)
 			{
 				auto branch_dec_digits = [](const LogicalType &t, int &out_int, int8_t &out_scale) -> bool {
 					if (t.id == yaap::core::LogicalTypeId::DECIMAL)
@@ -875,13 +901,17 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				{
 					const int8_t ms = (l_ok && r_ok) ? std::max(ls, rs) : (l_ok ? ls : rs);
 					const int mi = (l_ok && r_ok) ? std::max(li, ri) : (l_ok ? li : ri);
-					const bool any_wide =
-						(left_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
-						 left_outputs[idx].logical_type.precision > 18) ||
-						(right_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
-						 right_outputs[idx].logical_type.precision > 18);
-					const uint8_t out_prec = (ms > 6 || any_wide || mi + static_cast<int>(ms) > 18) ? 38 : 18;
-					common = LogicalType::Decimal(out_prec, ms);
+					if (common.id != yaap::core::LogicalTypeId::VARNUMERIC ||
+						(ms >= 0 && ms <= 18 && (mi + static_cast<int>(ms)) <= 38))
+					{
+						const bool any_wide =
+							(left_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+							 left_outputs[idx].logical_type.precision > 18) ||
+							(right_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+							 right_outputs[idx].logical_type.precision > 18);
+						const uint8_t out_prec = (ms > 6 || any_wide || mi + static_cast<int>(ms) > 18) ? 38 : 18;
+						common = LogicalType::Decimal(out_prec, ms);
+					}
 				}
 			}
 		}

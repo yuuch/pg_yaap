@@ -33,6 +33,7 @@ extern "C" {
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/functions/pg_scalar_function.hpp"
 
@@ -189,6 +190,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	try
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
+		bundle->compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
 		bundle->runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
 		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
@@ -558,10 +560,26 @@ pg_yaap_release_optimizer_plan_id(uint64 plan_id)
 }
 
 void
+pg_yaap_verify_optimizer_plan_gucs(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return;
+	const auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
+	if (bundle != nullptr &&
+		bundle->compiled_numeric_mode != static_cast<uint8_t>(pg_yaap_numeric_mode))
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_yaap: cached plan numeric_mode does not match active session pg_yaap.numeric_mode")));
+	}
+}
+
+void
 pg_yaap_check_optimizer_plan_acls(uint64 plan_id)
 {
 	if (plan_id == 0)
 		return;
+	pg_yaap_verify_optimizer_plan_gucs(plan_id);
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
 		if (bundle != nullptr)

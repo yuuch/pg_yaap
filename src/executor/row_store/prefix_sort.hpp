@@ -333,7 +333,8 @@ struct PrefixSortPlan {
 
 			const bool is_var_str = (col.kind == TdcColumnKind::STRING_REF) &&
 				((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0);
-			const bool non_c_coll = is_var_str && OidIsValid(sk.collation_oid);
+			const bool non_c_coll = is_var_str &&
+				(OidIsValid(sk.collation_oid) || (col.flags & kTdcColFlagIsVarNumeric) != 0);
 
 			if (non_c_coll)
 			{

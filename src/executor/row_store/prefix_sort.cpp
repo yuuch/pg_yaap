@@ -12,6 +12,7 @@ extern "C" {
 #include "functions/kernels/kernel_common.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -28,6 +29,8 @@ CompareSortStringsPg(const char *lhs_ptr,
 		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	if ((col_flags & kTdcColFlagIsTimetz) != 0)
 		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsVarNumeric) != 0)
+		return yaap::core::CompareVarNumericBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
@@ -323,7 +326,7 @@ BuildAdaptivePlanByScan(const TupleDataLayout *layout,
 			continue;
 		const TdcColumnDesc &col = layout->columns[cidx];
 		if (col.kind == TdcColumnKind::STRING_REF &&
-		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
+		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz | kTdcColFlagIsVarNumeric)) == 0 &&
 		    !OidIsValid(sort_keys[k].collation_oid))
 		{
 			any_var_str = true;
@@ -347,7 +350,7 @@ BuildAdaptivePlanByScan(const TupleDataLayout *layout,
 				}
 				const TdcColumnDesc &col = layout->columns[cidx];
 				if (col.kind == TdcColumnKind::STRING_REF &&
-				    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
+				    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz | kTdcColFlagIsVarNumeric)) == 0 &&
 				    !OidIsValid(sort_keys[k].collation_oid))
 				{
 					TdcStringRef ref{};

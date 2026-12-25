@@ -576,10 +576,19 @@ CompileWindowNode(const PhysicalWindow &window,
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::AVG)
 		{
 			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
+			const bool want_varnum =
+				(w < window.window_exprs.size() &&
+				 window.window_exprs[w].return_type.id == yaap::core::LogicalTypeId::VARNUMERIC) ||
+				arg_cs.logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC;
 			if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT32 ||
 				arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT64)
 			{
 				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, out_slot, 0, out_cs))
+					return false;
+			}
+			else if (want_varnum)
+			{
+				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::VarNumeric(), reg, out_slot, 0, out_cs))
 					return false;
 			}
 			else
@@ -607,7 +616,16 @@ CompileWindowNode(const PhysicalWindow &window,
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM)
 		{
 			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
-			if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT64)
+			const bool want_varnum =
+				(w < window.window_exprs.size() &&
+				 window.window_exprs[w].return_type.id == yaap::core::LogicalTypeId::VARNUMERIC) ||
+				arg_cs.logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC;
+			if (want_varnum)
+			{
+				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::VarNumeric(), reg, out_slot, 0, out_cs))
+					return false;
+			}
+			else if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT64)
 			{
 				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, out_slot, 0, out_cs))
 					return false;
@@ -727,8 +745,11 @@ CompileWindowNode(const PhysicalWindow &window,
 						return false;
 					break;
 				case pg_yaap::pipeline::WindowFuncKind::SUM:
-				case pg_yaap::pipeline::WindowFuncKind::COUNT:
 				case pg_yaap::pipeline::WindowFuncKind::AVG:
+					if (yaap::core::CanonicalBankType(wf.out_storage_phys) == yaap::core::PhysicalType::STRING)
+						return false;
+					[[fallthrough]];
+				case pg_yaap::pipeline::WindowFuncKind::COUNT:
 				case pg_yaap::pipeline::WindowFuncKind::MIN:
 				case pg_yaap::pipeline::WindowFuncKind::MAX:
 					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS ||

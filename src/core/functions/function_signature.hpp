@@ -106,6 +106,7 @@ enum class NativeKernelId : uint16_t {
 	kCmpBytesOrder,
 	kCmpInterval,
 	kCmpTimetz,
+	kCmpVarNumeric,
 	kInConstSet,
 
 	/* Three-valued boolean & NULL helpers */
@@ -424,6 +425,7 @@ IsNativeComparisonKernel(NativeKernelId kid) noexcept
 		case NativeKernelId::kCmpBytesOrder:
 		case NativeKernelId::kCmpInterval:
 		case NativeKernelId::kCmpTimetz:
+		case NativeKernelId::kCmpVarNumeric:
 			return true;
 		default:
 			return false;

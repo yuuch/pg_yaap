@@ -2,6 +2,7 @@
 
 #include <limits>
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 
@@ -377,6 +378,64 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				return;
 			}
 		}
+		if (is_string_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG))
+		{
+			const TdcColumnDesc &col = layout->columns[wf.arg_col_idx];
+			yaap::core::PhysicalType arg_phys = yaap::core::PhysicalType::VAR_BYTES;
+			switch (col.kind)
+			{
+				case TdcColumnKind::INT16:      arg_phys = yaap::core::PhysicalType::INT16; break;
+				case TdcColumnKind::INT32:      arg_phys = yaap::core::PhysicalType::INT32; break;
+				case TdcColumnKind::UINT32:     arg_phys = yaap::core::PhysicalType::UINT32; break;
+				case TdcColumnKind::INT64:      arg_phys = yaap::core::PhysicalType::INT64; break;
+				case TdcColumnKind::INT128:     arg_phys = yaap::core::PhysicalType::INT128; break;
+				case TdcColumnKind::STRING_REF: arg_phys = yaap::core::PhysicalType::VAR_BYTES; break;
+				default: break;
+			}
+			PgVector<const void *> ptrs;
+			PgVector<uint32_t> lens;
+			for (uint8_t s = 0; s < ns; ++s)
+			{
+				for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+				{
+					if (!row_passes_filter(rows[k].row) ||
+					    TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+						continue;
+					if (col.kind == TdcColumnKind::STRING_REF)
+					{
+						TdcStringRef ref{};
+						std::memcpy(&ref, rows[k].row + col.offset, sizeof(ref));
+						const char *heap = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
+						ptrs.push_back(TdcStringRefDataPtr(ref, heap));
+						lens.push_back(ref.len);
+					}
+					else
+					{
+						ptrs.push_back(rows[k].row + col.offset);
+						lens.push_back(col.width);
+					}
+				}
+			}
+			if (ptrs.empty())
+			{
+				out.nulls[dst_idx] = 1;
+				return;
+			}
+			std::vector<char> body;
+			const auto op = (wf.kind == WindowFuncKind::AVG)
+				? yaap::postgres::VarNumericAggOp::kAvg
+				: yaap::postgres::VarNumericAggOp::kSum;
+			if (!yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
+			        op, arg_phys, col.numeric_scale, col.flags,
+			        ptrs.data(), lens.data(), ptrs.size(), body))
+			{
+				out.nulls[dst_idx] = 1;
+				return;
+			}
+			out.str_vals[dst_idx] = out.StoreOwnedBytes(body.data(), static_cast<uint32_t>(body.size()));
+			out.nulls[dst_idx] = 0;
+			return;
+		}
 		if (is_string_out && (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX))
 		{
 			bool found = false;
@@ -665,6 +724,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		DecimalFrameSum special_i;
 		size_t best_str_idx = run_start;
 		bool has_best_str = false;
+		std::vector<char> varnum_acc;
+		std::vector<char> varnum_tmp;
 
 		auto fold_one = [&](size_t k) {
 			if (!row_passes_filter(rows[k].row))
@@ -680,6 +741,55 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			{
 				if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
 					return;
+				if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+				{
+					const TdcColumnDesc &col = layout->columns[wf.arg_col_idx];
+					const char *one_ptr = nullptr;
+					uint32_t one_len = 0;
+					if (col.kind == TdcColumnKind::STRING_REF)
+					{
+						TdcStringRef ref{};
+						std::memcpy(&ref, rows[k].row + col.offset, sizeof(ref));
+						const char *heap = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
+						one_ptr = TdcStringRefDataPtr(ref, heap);
+						one_len = ref.len;
+					}
+					else
+					{
+						yaap::core::PhysicalType arg_phys = yaap::core::PhysicalType::INT64;
+						switch (col.kind)
+						{
+							case TdcColumnKind::INT16:  arg_phys = yaap::core::PhysicalType::INT16; break;
+							case TdcColumnKind::INT32:  arg_phys = yaap::core::PhysicalType::INT32; break;
+							case TdcColumnKind::UINT32: arg_phys = yaap::core::PhysicalType::UINT32; break;
+							case TdcColumnKind::INT64:  arg_phys = yaap::core::PhysicalType::INT64; break;
+							case TdcColumnKind::INT128: arg_phys = yaap::core::PhysicalType::INT128; break;
+							default: break;
+						}
+						const void *raw_p = rows[k].row + col.offset;
+						const uint32_t raw_l = col.width;
+						yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
+							yaap::postgres::VarNumericAggOp::kSum,
+							arg_phys, col.numeric_scale, col.flags,
+							&raw_p, &raw_l, 1, varnum_tmp);
+						one_ptr = varnum_tmp.data();
+						one_len = static_cast<uint32_t>(varnum_tmp.size());
+					}
+					if (cnt == 0)
+					{
+						varnum_acc.assign(one_ptr, one_ptr + one_len);
+					}
+					else
+					{
+						std::vector<char> next_acc;
+						yaap::postgres::PgEdgeCodec::AddVarNumericPayloads(
+							varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
+							one_ptr, one_len, next_acc);
+						varnum_acc.swap(next_acc);
+					}
+					++cnt;
+					return;
+				}
 				if (!has_best_str)
 				{
 					best_str_idx = k;
@@ -794,8 +904,26 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else if (is_string_out)
 			{
-				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_str_idx],
-					wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+				if (wf.kind == WindowFuncKind::SUM)
+				{
+					out.str_vals[dst_idx] = out.StoreOwnedBytes(
+						varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()));
+					out.nulls[dst_idx] = 0;
+				}
+				else if (wf.kind == WindowFuncKind::AVG)
+				{
+					yaap::postgres::PgEdgeCodec::DivVarNumericPayloadByCount(
+						varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
+						cnt, varnum_tmp);
+					out.str_vals[dst_idx] = out.StoreOwnedBytes(
+						varnum_tmp.data(), static_cast<uint32_t>(varnum_tmp.size()));
+					out.nulls[dst_idx] = 0;
+				}
+				else
+				{
+					CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_str_idx],
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+				}
 			}
 			else if (is_double_out)
 			{

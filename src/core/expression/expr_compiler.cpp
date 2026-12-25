@@ -1771,6 +1771,8 @@ private:
 		const PhysicalType lhs_bank = lhs_lt.StoragePhysicalType();
 		if (lhs_bank == PhysicalType::STRING || lhs_lt.IsSingleByteChar())
 		{
+			if (!lhs_lt.SupportsByteHashEq())
+				return false;
 			elem_kind = InConstSetElemKind::BYTES;
 			const bool trims = lhs_lt.TrimsTrailingSpaces();
 			rtrim_spaces = trims ? 1 : 0;

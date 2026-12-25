@@ -34,6 +34,7 @@ LogicalTypeIdName(LogicalTypeId id) noexcept
 		case LogicalTypeId::STRUCT:       return "STRUCT";
 		case LogicalTypeId::ARRAY:        return "ARRAY";
 		case LogicalTypeId::CHAR1:        return "CHAR1";
+		case LogicalTypeId::VARNUMERIC:   return "VARNUMERIC";
 	}
 	return "UNKNOWN";
 }

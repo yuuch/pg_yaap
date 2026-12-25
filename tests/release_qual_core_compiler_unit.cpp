@@ -1,3 +1,4 @@
+#include "types/varnumeric_compare.hpp"
 /*
  * tests/release_qual_core_compiler_unit.cpp
  *
@@ -7487,9 +7488,56 @@ TestRound2HostBoundaryAndTypedSemanticsInvariants()
 
 }  // namespace
 
+
+static void
+TestVarNumericCompareAndHash()
+{
+	using yaap::core::CompareVarNumericBytes;
+	using yaap::core::HashVarNumericBytes;
+	using yaap::core::IsVarNumericNaNBytes;
+
+	auto make_short = [](uint16_t header, std::initializer_list<uint16_t> digits) {
+		std::string b(2 + digits.size() * 2, '\0');
+		std::memcpy(&b[0], &header, 2);
+		size_t off = 2;
+		for (uint16_t d : digits)
+		{
+			std::memcpy(&b[off], &d, 2);
+			off += 2;
+		}
+		return b;
+	};
+
+	const std::string pos_1_2   = make_short(static_cast<uint16_t>(0x8000u | (1u << 7) | 0u), {1, 2000});
+	const std::string pos_1_200 = make_short(static_cast<uint16_t>(0x8000u | (3u << 7) | 0u), {1, 2000, 0});
+	const std::string pos_zero  = make_short(static_cast<uint16_t>(0x8000u | (2u << 7) | 0u), {});
+	const std::string neg_zero  = make_short(static_cast<uint16_t>(0x8000u | 0x2000u | (4u << 7) | 0u), {0});
+	const std::string neg_5     = make_short(static_cast<uint16_t>(0x8000u | 0x2000u | 0u), {5});
+	const std::string nan_v     = make_short(0xC000u, {});
+	const std::string pinf_v    = make_short(0xD000u, {});
+	const std::string ninf_v    = make_short(0xF000u, {});
+
+	if (CompareVarNumericBytes(pos_1_2.data(), pos_1_2.size(), pos_1_200.data(), pos_1_200.size()) != 0 ||
+		HashVarNumericBytes(pos_1_2.data(), pos_1_2.size()) != HashVarNumericBytes(pos_1_200.data(), pos_1_200.size()))
+		throw std::runtime_error("VarNumeric 1.2 vs 1.200 equality/hash failed");
+	if (CompareVarNumericBytes(pos_zero.data(), pos_zero.size(), neg_zero.data(), neg_zero.size()) != 0 ||
+		HashVarNumericBytes(pos_zero.data(), pos_zero.size()) != HashVarNumericBytes(neg_zero.data(), neg_zero.size()))
+		throw std::runtime_error("VarNumeric +0 vs -0 equality/hash failed");
+	if (!(CompareVarNumericBytes(ninf_v.data(), ninf_v.size(), neg_5.data(), neg_5.size()) < 0 &&
+		  CompareVarNumericBytes(neg_5.data(), neg_5.size(), pos_zero.data(), pos_zero.size()) < 0 &&
+		  CompareVarNumericBytes(pos_zero.data(), pos_zero.size(), pos_1_2.data(), pos_1_2.size()) < 0 &&
+		  CompareVarNumericBytes(pos_1_2.data(), pos_1_2.size(), pinf_v.data(), pinf_v.size()) < 0 &&
+		  CompareVarNumericBytes(pinf_v.data(), pinf_v.size(), nan_v.data(), nan_v.size()) < 0 &&
+		  CompareVarNumericBytes(nan_v.data(), nan_v.size(), nan_v.data(), nan_v.size()) == 0 &&
+		  IsVarNumericNaNBytes(nan_v.data(), nan_v.size()) &&
+		  !IsVarNumericNaNBytes(pinf_v.data(), pinf_v.size())))
+		throw std::runtime_error("VarNumeric total ordering / NaN check failed");
+}
+
 int
 main()
 {
+	TestVarNumericCompareAndHash();
 	TestFrozenPlanRelocationImmutabilityAndMultiWorkerAttach();
 	TestDataChunkBoundarySizesReuseAndOwnership();
 	TestOptimizerRewriteInvariants();

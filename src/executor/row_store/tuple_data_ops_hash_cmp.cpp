@@ -1,5 +1,6 @@
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 #include "util/simd_dispatch.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
@@ -49,6 +50,8 @@ HashStringBytes(const StringRefT &ref, const char *ptr, uint8_t col_flags = 0)
 {
 	if ((col_flags & kTdcColFlagIsInterval) != 0)
 		return yaap::core::HashIntervalBytes(ptr, ref.len);
+	if ((col_flags & kTdcColFlagIsVarNumeric) != 0)
+		return yaap::core::HashVarNumericBytes(ptr, ref.len);
 	const bool trim_spaces = (col_flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 	const uint32_t eff_len = (trim_spaces && ref.len > 0)
 		? TrimTrailingSpacesLen(ptr, ref.len)
@@ -97,6 +100,12 @@ MatchStringBytes(const RefA &ref_a,
 		if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
 			YAAP_ERROR("%s", err_msg);
 		return yaap::core::CompareIntervalBytes(ptr_a, ref_a.len, ptr_b, ref_b.len) == 0;
+	}
+	if (((flags_a | flags_b) & kTdcColFlagIsVarNumeric) != 0)
+	{
+		if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
+			YAAP_ERROR("%s", err_msg);
+		return yaap::core::CompareVarNumericBytes(ptr_a, ref_a.len, ptr_b, ref_b.len) == 0;
 	}
 	const bool trim_a = (flags_a & kTdcColFlagTrimsTrailingSpaces) != 0;
 	const bool trim_b = (flags_b & kTdcColFlagTrimsTrailingSpaces) != 0;

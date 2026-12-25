@@ -2166,7 +2166,7 @@ ANALYZE rv_rollup_avg_empty;
     assert_parity(
         'rv_rollup_avg_strict_mode_fallback',
         'SELECT c1, AVG(i4) FROM rv_rollup_avg GROUP BY ROLLUP(c1) ORDER BY c1 NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
         extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
     )
 
@@ -5860,16 +5860,16 @@ ANALYZE r516_c4097, r516_reg;
 
     # Post-PR #175 architectural review regressions:
     # (a) Untyped CASE mixing 32-integer-digit NUMERIC(38, 6) and 10-scale NUMERIC(20, 10)
-    #     exceeds 38 combined fixed-point digits (42 > 38) and must delegate cleanly
-    #     rather than overflowing 128-bit or truncating scale.
+    #     exceeds 38 combined fixed-point digits (42 > 38) and in strict mode promotes
+    #     to VARNUMERIC on YAAP without 128-bit overflow or scale truncation.
     assert_parity(
-        'r513_post_review_case_32int_plus_10scale_delegates_without_overflow_or_truncation',
+        'r513_post_review_case_32int_plus_10scale_strict_varnumeric_exact',
         'SELECT id, '
         '       CASE WHEN id = 1 '
         '            THEN 12345678901234567890123456789012.123456::numeric(38, 6) '
         '            ELSE 1.1234567899::numeric(20, 10) END AS v '
         'FROM r513_ext ORDER BY id;',
-        expect_yaap=False,
+        expect_yaap=True,
         extra_setup=force_strict,
         workers_list=(1, 2),
     )

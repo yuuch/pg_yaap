@@ -1,4 +1,5 @@
 #include "optimizer/rewrite/constant_null_folding.hpp"
+#include "types/varnumeric_compare.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
@@ -608,6 +609,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 						case core::LogicalTypeId::INTERVAL:
 						case core::LogicalTypeId::UUID:
 						case core::LogicalTypeId::VARBINARY:
+						case core::LogicalTypeId::VARNUMERIC:
 							return true;
 						case core::LogicalTypeId::VARCHAR:
 						case core::LogicalTypeId::BPCHAR:

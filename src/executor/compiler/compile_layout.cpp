@@ -230,9 +230,16 @@ ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 	if (ColumnSchemaIsSingleByteChar(cs) ||
 		PgEdgeCodec::IsPgSingleByteCharType(cs.type_oid, cs.typmod))
 		flags |= kTdcColFlagIsSingleByteChar;
-	if (ColumnSchemaIsDecimal(cs) ||
-		PgEdgeCodec::IsPgNumericOid(cs.type_oid))
+	if (cs.logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC)
+	{
+		flags |= kTdcColFlagIsVarNumeric;
+	}
+	else if (ColumnSchemaIsDecimal(cs) ||
+			 (yaap::core::CanonicalBankType(cs.storage_phys) != yaap::core::PhysicalType::STRING &&
+			  PgEdgeCodec::IsPgNumericOid(cs.type_oid)))
+	{
 		flags |= kTdcColFlagIsDecimal;
+	}
 	if (cs.logical_type.id == yaap::core::LogicalTypeId::INTERVAL)
 		flags |= kTdcColFlagIsInterval;
 	else if (cs.logical_type.id == yaap::core::LogicalTypeId::TIMETZ)

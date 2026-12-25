@@ -24,6 +24,7 @@ uint64 pg_yaap_extract_plan_id(const PlannedStmt *plannedstmt);
 char *pg_yaap_describe_optimizer_plan(uint64 plan_id);
 void pg_yaap_check_explain_table_permissions(Query *parse);
 void pg_yaap_check_optimizer_plan_acls(uint64 plan_id);
+void pg_yaap_verify_optimizer_plan_gucs(uint64 plan_id);
 bool pg_yaap_optimizer_plan_is_transient(uint64 plan_id);
 
 static inline bool

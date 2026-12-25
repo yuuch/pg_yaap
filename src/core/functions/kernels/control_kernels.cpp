@@ -3,6 +3,7 @@
 #include "functions/kernels/unary_executor.hpp"
 #include "functions/host_runtime_bridge.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 #include "util/bitmask_util.hpp"
 
 #include <algorithm>
@@ -812,6 +813,8 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 	const bool use_collation = ((step.bind_data.flags & 0x2u) != 0);
 	const bool is_interval = ((step.bind_data.flags & 0x4u) != 0);
 	const bool is_timetz = ((step.bind_data.flags & 0x8u) != 0);
+	const bool is_varnumeric = ((step.bind_data.flags & 0x10u) != 0) ||
+		(step.out.type.id == LogicalTypeId::VARNUMERIC);
 	const uint32_t coll_tag = static_cast<uint32_t>(step.bind_data.i64);
 	const HostRuntimeBridge *bridge = use_collation ? GetHostRuntimeBridge() : nullptr;
 
@@ -882,6 +885,8 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 					return CompareIntervalBytes(ap, aref.len, bp, bref.len);
 				if (is_timetz)
 					return CompareTimetzBytes(ap, aref.len, bp, bref.len);
+				if (is_varnumeric)
+					return CompareVarNumericBytes(ap, aref.len, bp, bref.len);
 				const uint32_t alen = trim_spaces ? TrimTrailingSpacesLen(ap, aref.len) : aref.len;
 				const uint32_t blen = trim_spaces ? TrimTrailingSpacesLen(bp, bref.len) : bref.len;
 				if (use_collation)

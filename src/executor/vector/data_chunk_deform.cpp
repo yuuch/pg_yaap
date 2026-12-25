@@ -96,8 +96,6 @@ TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 {
 	if (yaap::postgres::TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &out_wide))
 		return true;
-	if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
-		return false;
 
 	return yaap::postgres::InvokePgKernelCall([&]() -> bool {
 		Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));

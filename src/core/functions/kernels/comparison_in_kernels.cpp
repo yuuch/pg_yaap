@@ -567,6 +567,7 @@ RegisterComparisonKernels(FunctionRegistry &reg)
 	reg.RegisterKernel(NativeKernelId::kCmpBytesOrder, "cmp.bytes_order", detail::CmpStringBytesKernelFn, kCmpProps, detail::CmpStringBytesSelectFn);
 	reg.RegisterKernel(NativeKernelId::kCmpInterval, "cmp.interval", detail::CmpIntervalKernelFn, kCmpProps, detail::CmpIntervalSelectFn);
 	reg.RegisterKernel(NativeKernelId::kCmpTimetz, "cmp.timetz", detail::CmpTimetzKernelFn, kCmpProps, detail::CmpTimetzSelectFn);
+	reg.RegisterKernel(NativeKernelId::kCmpVarNumeric, "cmp.varnumeric", detail::CmpVarNumericKernelFn, kCmpProps, detail::CmpVarNumericSelectFn);
 	reg.RegisterKernel(NativeKernelId::kInConstSet, "cmp.in_const_set", InConstSetKernelFn, kCmpProps, InConstSetSelectFn);
 
 	auto reg_cmp_ops = [&](LogicalTypeId tid, NativeKernelId eq_kid, NativeKernelId ord_kid) {
@@ -587,6 +588,7 @@ RegisterComparisonKernels(FunctionRegistry &reg)
 	reg_cmp_ops(LogicalTypeId::VARCHAR, NativeKernelId::kCmpStrEqNe, NativeKernelId::kCmpStrOrder);
 	reg_cmp_ops(LogicalTypeId::INTERVAL, NativeKernelId::kCmpInterval, NativeKernelId::kCmpInterval);
 	reg_cmp_ops(LogicalTypeId::TIMETZ, NativeKernelId::kCmpTimetz, NativeKernelId::kCmpTimetz);
+	reg_cmp_ops(LogicalTypeId::VARNUMERIC, NativeKernelId::kCmpVarNumeric, NativeKernelId::kCmpVarNumeric);
 }
 
 }  // namespace yaap::core::kernels

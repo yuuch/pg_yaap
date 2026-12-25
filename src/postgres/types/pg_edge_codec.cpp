@@ -4,10 +4,12 @@ extern "C" {
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
+#include "nodes/execnodes.h"
 #include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -20,7 +22,6 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
@@ -79,7 +80,9 @@ ClassifyPgTypeOidCodec(uint32_t pg_type_oid,
 			return PgCodecKind::kUInt32Oid;
 		case FLOAT4OID:      return PgCodecKind::kFloat4;
 		case FLOAT8OID:      return PgCodecKind::kFloat8;
-		case NUMERICOID:     return PgCodecKind::kNumericScaled;
+		case NUMERICOID:     return (phys == PhysicalType::VAR_BYTES || phys == PhysicalType::STRING)
+			? PgCodecKind::kVarlenaPassThrough
+			: PgCodecKind::kNumericScaled;
 		case DATEOID:        return PgCodecKind::kDate;
 		case TIMEOID:        return PgCodecKind::kTime;
 		case TIMESTAMPOID:   return PgCodecKind::kTimestamp;
@@ -109,6 +112,8 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 	PgColumnCodecSpec spec{};
 	spec.physical_type = static_cast<uint8_t>(type.physical_type);
 	spec.scale = type.scale;
+	if (type.IsUnconstrainedDecimal())
+		spec.flags |= kPgCodecFlagAllowNumericRound;
 	spec.fixed_len = type.fixed_byte_len;
 	spec.byval_len = static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(type.physical_type));
 
@@ -163,6 +168,7 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 				spec.fixed_len = UUID_LEN;
 				break;
 			case LogicalTypeId::VARBINARY:   spec.pg_type_oid = BYTEAOID; break;
+			case LogicalTypeId::VARNUMERIC:  spec.pg_type_oid = NUMERICOID; break;
 			default: break;
 		}
 	}
@@ -312,6 +318,10 @@ BuildPgDeformSpec(const PgColumnCodecSpec &codec,
 				out_spec.kind = PgDeformKind::kFixedBytes;
 				out_spec.fixed_byte_len = 16;
 			}
+			else if (pg_type_oid == NUMERICOID)
+			{
+				out_spec.kind = PgDeformKind::kVarlenaRaw;
+			}
 			else
 			{
 				out_spec.kind = PgDeformKind::kStringRef;
@@ -378,9 +388,11 @@ BuildPgDeformSpecFromAttr(uint32_t attr_type_oid,
 				out_spec.kind = PgDeformKind::kUInt32;
 				return true;
 			case NUMERICOID:
-				out_spec.kind = (bank_phys == PhysicalType::INT128)
-					? PgDeformKind::kNumeric128
-					: PgDeformKind::kNumeric;
+				out_spec.kind = (bank_phys == PhysicalType::STRING)
+					? PgDeformKind::kVarlenaRaw
+					: ((bank_phys == PhysicalType::INT128)
+						? PgDeformKind::kNumeric128
+						: PgDeformKind::kNumeric);
 				return true;
 			case FLOAT4OID:
 				out_spec.kind = PgDeformKind::kFloat4;
@@ -491,6 +503,7 @@ PgEdgeCodec::PgTypeOidForLogicalType(const LogicalType &type) noexcept
 		case LogicalTypeId::BPCHAR:      return BPCHAROID;
 		case LogicalTypeId::UUID:        return UUIDOID;
 		case LogicalTypeId::VARBINARY:   return BYTEAOID;
+		case LogicalTypeId::VARNUMERIC:  return NUMERICOID;
 		default:                         return InvalidOid;
 	}
 }
@@ -829,6 +842,16 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 				}
 				return false;
 			}
+			if (vt.id == LogicalTypeId::VARNUMERIC && val.HasRawBytes())
+			{
+				const std::string &b = val.GetRawBytes();
+				bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
+				SET_VARSIZE(res, VARHDRSZ + b.size());
+				if (!b.empty())
+					std::memcpy(VARDATA(res), b.data(), b.size());
+				out_datum = PointerGetDatum(res);
+				return true;
+			}
 			if (vt.IsIntegral() && val.HasInt64())
 			{
 				out_datum = NumericGetDatum(::int64_div_fast_to_numeric(val.GetInt64(), 0));
@@ -1021,6 +1044,8 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 		case PhysicalType::FLOAT64:
 			return LogicalType::Double();
 		case PhysicalType::STRING:
+			if (type_oid == NUMERICOID)
+				return LogicalType::VarNumeric();
 			if (type_oid == BPCHAROID)
 				return LogicalType::Bpchar(typmod >= VARHDRSZ ? static_cast<uint16_t>(typmod - VARHDRSZ) : 0);
 			if (type_oid == UUIDOID)
@@ -1344,6 +1369,220 @@ PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid)
 	return InvokePgKernelCall([&]() { return get_element_type(array_oid); });
 }
 
+
+namespace {
+
+static inline void
+ExtractNumericPayloadBytes(Datum num_datum, std::vector<char> &out_body)
+{
+	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(num_datum));
+	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
+		? PG_DETOAST_DATUM_PACKED(num_datum)
+		: raw_vl;
+	const char *data = VARDATA_ANY(packed);
+	const size_t len = static_cast<size_t>(VARSIZE_ANY_EXHDR(packed));
+	out_body.assign(data, data + len);
+	if (packed != raw_vl)
+		pfree(packed);
+}
+
+static inline Datum
+MakeTempNumericDatumFromPayload(const char *ptr, uint32_t len, char *inline_buf, size_t inline_cap)
+{
+	const size_t total = VARHDRSZ + static_cast<size_t>(len);
+	char *buf = (total <= inline_cap) ? inline_buf : static_cast<char *>(palloc(total));
+	SET_VARSIZE(buf, total);
+	if (len > 0 && ptr != nullptr)
+		std::memcpy(VARDATA(buf), ptr, len);
+	return PointerGetDatum(buf);
+}
+
+}  // namespace
+
+void
+PgEdgeCodec::AddVarNumericPayloads(const char *lhs_ptr,
+								   uint32_t lhs_len,
+								   const char *rhs_ptr,
+								   uint32_t rhs_len,
+								   std::vector<char> &out_varlena_body)
+{
+	ScopedTempMemoryContext tmp_ctx("yaap_varnum_add");
+	InvokePgKernelCall([&]() {
+		alignas(8) char lbuf[256];
+		alignas(8) char rbuf[256];
+		const Datum ld = MakeTempNumericDatumFromPayload(lhs_ptr, lhs_len, lbuf, sizeof(lbuf));
+		const Datum rd = MakeTempNumericDatumFromPayload(rhs_ptr, rhs_len, rbuf, sizeof(rbuf));
+		const Datum sum_d = DirectFunctionCall2(numeric_add, ld, rd);
+		ExtractNumericPayloadBytes(sum_d, out_varlena_body);
+	});
+}
+
+void
+PgEdgeCodec::DivVarNumericPayloadByCount(const char *sum_ptr,
+										 uint32_t sum_len,
+										 int64_t count,
+										 std::vector<char> &out_varlena_body)
+{
+	ScopedTempMemoryContext tmp_ctx("yaap_varnum_div");
+	InvokePgKernelCall([&]() {
+		alignas(8) char sbuf[256];
+		const Datum sd = MakeTempNumericDatumFromPayload(sum_ptr, sum_len, sbuf, sizeof(sbuf));
+		if (PgNumericIsSpecial(DatumGetPointer(sd)))
+		{
+			out_varlena_body.assign(sum_ptr, sum_ptr + sum_len);
+			return;
+		}
+		const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(count));
+		const Datum avg_d = DirectFunctionCall2(numeric_div, sd, cd);
+		ExtractNumericPayloadBytes(avg_d, out_varlena_body);
+	});
+}
+
+bool
+PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
+								   PhysicalType input_phys,
+								   int16_t input_scale,
+								   uint8_t input_flags,
+								   const void *const *ptrs,
+								   const uint32_t *lens,
+								   size_t count,
+								   std::vector<char> &out_varlena_body)
+{
+	out_varlena_body.clear();
+	if (count == 0)
+		return false;
+
+	const PhysicalType bank = CanonicalBankType(input_phys);
+	const bool is_dec_fixed = ((input_flags & 0x4u) != 0);
+	PgColumnCodecSpec dec_spec{};
+	dec_spec.pg_type_oid = NUMERICOID;
+	dec_spec.kind = PgCodecKind::kNumericScaled;
+	dec_spec.scale = static_cast<int8_t>(input_scale);
+
+	ScopedTempMemoryContext tmp_ctx("yaap_varnum_stat");
+	return InvokePgKernelCall([&]() -> bool {
+		auto elem_to_numeric = [&](size_t idx, char *sbuf, size_t scap) -> Datum {
+			const void *p = ptrs[idx];
+			const uint32_t len = lens[idx];
+			switch (bank)
+			{
+				case PhysicalType::STRING:
+					return MakeTempNumericDatumFromPayload(
+						static_cast<const char *>(p), len, sbuf, scap);
+				case PhysicalType::INT16:
+				{
+					int16_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					return DirectFunctionCall1(int8_numeric, Int64GetDatum(v));
+				}
+				case PhysicalType::INT32:
+				{
+					int32_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					return DirectFunctionCall1(int8_numeric, Int64GetDatum(v));
+				}
+				case PhysicalType::UINT32:
+				{
+					uint32_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					return DirectFunctionCall1(int8_numeric, Int64GetDatum(static_cast<int64_t>(v)));
+				}
+				case PhysicalType::INT64:
+				{
+					int64_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					if (is_dec_fixed)
+						return EncodeScaledInt64SlotDatum(dec_spec, v, input_scale);
+					return DirectFunctionCall1(int8_numeric, Int64GetDatum(v));
+				}
+				case PhysicalType::INT128:
+				{
+					NumericWideInt v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					return EncodeWideDecimalDatum(v, input_scale);
+				}
+				default:
+					return DirectFunctionCall1(int8_numeric, Int64GetDatum(0));
+			}
+		};
+
+		if (op == VarNumericAggOp::kSum || op == VarNumericAggOp::kAvg)
+		{
+			alignas(8) char sbuf[256];
+			Datum sum_d = elem_to_numeric(0, sbuf, sizeof(sbuf));
+			if (DatumGetPointer(sum_d) == static_cast<const void *>(sbuf))
+			{
+				const size_t sz = VARSIZE(sbuf);
+				void *copy = palloc(sz);
+				std::memcpy(copy, sbuf, sz);
+				sum_d = PointerGetDatum(copy);
+			}
+			for (size_t i = 1; i < count; ++i)
+			{
+				alignas(8) char ibuf[256];
+				const Datum item_d = elem_to_numeric(i, ibuf, sizeof(ibuf));
+				sum_d = DirectFunctionCall2(numeric_add, sum_d, item_d);
+			}
+			if (op == VarNumericAggOp::kAvg && !PgNumericIsSpecial(DatumGetPointer(sum_d)))
+			{
+				const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(static_cast<int64_t>(count)));
+				sum_d = DirectFunctionCall2(numeric_div, sum_d, cd);
+			}
+			ExtractNumericPayloadBytes(sum_d, out_varlena_body);
+			return true;
+		}
+
+		WindowAggState dummy_win{};
+		NodeSetTag(&dummy_win, T_WindowAggState);
+		dummy_win.curaggcontext = CurrentMemoryContext;
+
+		FmgrInfo trans_flinfo{};
+		fmgr_info(F_NUMERIC_AVG_ACCUM, &trans_flinfo);
+		LOCAL_FCINFO(trans_fcinfo, 2);
+		InitFunctionCallInfoData(
+			*trans_fcinfo, &trans_flinfo, 2, InvalidOid, reinterpret_cast<Node *>(&dummy_win), nullptr);
+
+		Datum state_d = static_cast<Datum>(0);
+		bool state_null = true;
+		for (size_t i = 0; i < count; ++i)
+		{
+			alignas(8) char ibuf[256];
+			trans_fcinfo->args[0].value = state_d;
+			trans_fcinfo->args[0].isnull = state_null;
+			trans_fcinfo->args[1].value = elem_to_numeric(i, ibuf, sizeof(ibuf));
+			trans_fcinfo->args[1].isnull = false;
+			trans_fcinfo->isnull = false;
+			state_d = FunctionCallInvoke(trans_fcinfo);
+			state_null = trans_fcinfo->isnull;
+		}
+		if (state_null)
+			return false;
+
+		Oid fin_oid = F_NUMERIC_STDDEV_SAMP;
+		switch (op)
+		{
+			case VarNumericAggOp::kStddevSamp: fin_oid = F_NUMERIC_STDDEV_SAMP; break;
+			case VarNumericAggOp::kStddevPop:  fin_oid = F_NUMERIC_STDDEV_POP; break;
+			case VarNumericAggOp::kVarSamp:    fin_oid = F_NUMERIC_VAR_SAMP; break;
+			case VarNumericAggOp::kVarPop:     fin_oid = F_NUMERIC_VAR_POP; break;
+			default: break;
+		}
+		FmgrInfo fin_flinfo{};
+		fmgr_info(fin_oid, &fin_flinfo);
+		LOCAL_FCINFO(fin_fcinfo, 1);
+		InitFunctionCallInfoData(
+			*fin_fcinfo, &fin_flinfo, 1, InvalidOid, reinterpret_cast<Node *>(&dummy_win), nullptr);
+		fin_fcinfo->args[0].value = state_d;
+		fin_fcinfo->args[0].isnull = false;
+		fin_fcinfo->isnull = false;
+		const Datum fin_d = FunctionCallInvoke(fin_fcinfo);
+		if (fin_fcinfo->isnull)
+			return false;
+		ExtractNumericPayloadBytes(fin_d, out_varlena_body);
+		return true;
+	});
+}
+
 void
 PgEdgeCodec::LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16])
 {
@@ -1566,6 +1805,10 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 
 	switch (spec.kind)
 	{
+		case PgCodecKind::kCString:
+			return InvokePgKernelCall([&]() {
+				return CStringGetDatum(pnstrdup(safe_ptr, len));
+			});
 		case PgCodecKind::kText:
 			return InvokePgKernelCall([&]() {
 				return PointerGetDatum(cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
@@ -1814,7 +2057,7 @@ DecodeUInt32Payload(const PgColumnCodecSpec &spec, Datum datum) noexcept
 }
 
 static inline NumericWideInt
-DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
+DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale, bool allow_scale_round)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
 	struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
@@ -1837,7 +2080,7 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 
 	NumericWideInt w{};
 	bool ok = TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
-	if (!ok && pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT)
+	if (!ok && allow_scale_round)
 	{
 		ok = InvokePgKernelCall([&]() -> bool {
 			Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
@@ -1858,7 +2101,7 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 }
 
 static inline int64_t
-DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
+DecodeNumericScaled64Payload(Datum datum, int8_t target_scale, bool allow_scale_round)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
 	struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
@@ -1871,7 +2114,7 @@ DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
 	if (TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
 		return s64;
 
-	const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale);
+	const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale, allow_scale_round);
 	/* NaN / Infinity have a code of their own in the 64-bit bank as well. */
 	if (yaap::core::IsDecimalSpecial(w))
 	{
@@ -1896,7 +2139,8 @@ DecodeInt64Payload(const PgColumnCodecSpec &spec, const StepOperand &out, Datum 
 	if (spec.kind == PgCodecKind::kNumericScaled)
 	{
 		const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
-		return DecodeNumericScaled64Payload(datum, target_scale);
+		const bool allow_round = (spec.flags & kPgCodecFlagAllowNumericRound) != 0 || out.type.IsUnconstrainedDecimal();
+		return DecodeNumericScaled64Payload(datum, target_scale, allow_round);
 	}
 	switch (spec.kind)
 	{
@@ -1958,7 +2202,8 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			if (spec.kind == PgCodecKind::kNumericScaled)
 			{
 				const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
-				const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale);
+				const bool allow_round = (spec.flags & kPgCodecFlagAllowNumericRound) != 0 || out.type.IsUnconstrainedDecimal();
+				const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale, allow_round);
 				arena.EnsureInt128Slot(out.slot)[row] = w;
 				if (yaap::core::IsDecimalSpecial(w))
 					arena.SetDecimalMayHaveSpecial(out.slot, true);
@@ -2028,7 +2273,10 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 		case PhysicalType::INT128:
 		{
 			const NumericWideInt w = (spec.kind == PgCodecKind::kNumericScaled)
-				? DecodeNumericScaledWidePayload(datum, out.type.scale >= 0 ? out.type.scale : spec.scale)
+				? DecodeNumericScaledWidePayload(
+					datum,
+					out.type.scale >= 0 ? out.type.scale : spec.scale,
+					(spec.flags & kPgCodecFlagAllowNumericRound) != 0 || out.type.IsUnconstrainedDecimal())
 				: yaap::core::WideIntFromInt64(DecodeInt64Payload(spec, out, datum));
 			arena.SetInt128Constant(out.slot, w, false);
 			break;
@@ -2134,6 +2382,37 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		return true;
 	}
 
+	/* Keep exact <=38-digit, 0..18-scale untyped NUMERIC constants on the
+	 * fixed-width DECIMAL fast path while leaving wider literals as VARNUMERIC. */
+	if (fixed_target_type == nullptr && canonical_oid == NUMERICOID &&
+		canonical_typmod < VARHDRSZ && lt.id == LogicalTypeId::VARNUMERIC)
+	{
+		struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
+		if (raw_vl != nullptr)
+		{
+			struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
+				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); })
+				: raw_vl;
+			ScopedPallocPtr<struct varlena> cleanup(packed_vl, raw_vl);
+			if (PgNumericIsSpecial(packed_vl))
+			{
+				lt = LogicalType::Decimal(18, yaap::core::kDefaultNumericScale);
+				lt.flags |= yaap::core::kFlagUnconstrainedDecimal;
+			}
+			else
+			{
+				const int actual_dscale = PgNumericDscale(packed_vl);
+				NumericWideInt probe_cw{};
+				if (actual_dscale >= 0 && actual_dscale <= 18 &&
+					TryFastNumericToScaledWideInt(PointerGetDatum(packed_vl), actual_dscale, &probe_cw))
+				{
+					lt = LogicalType::Decimal(18, static_cast<int8_t>(actual_dscale));
+					lt.flags |= yaap::core::kFlagUnconstrainedDecimal;
+				}
+			}
+		}
+	}
+
 	std::string text_val;
 	if (canonical_oid == BOOLOID)
 	{
@@ -2233,8 +2512,6 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 					return fail("Unsupported query shape: NUMERIC constant scale out of range");
 				if (actual_dscale > 18)
 				{
-					if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
-						return fail("Unsupported query shape: NUMERIC constant scale out of range");
 					const bool round_fits = InvokePgKernelCall([&]() -> bool {
 						Datum rounded = DirectFunctionCall2(
 							numeric_round, unpacked_datum, Int32GetDatum(18));
@@ -2288,6 +2565,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		case LogicalTypeId::VARCHAR:
 		case LogicalTypeId::BPCHAR:
 		case LogicalTypeId::VARBINARY:
+		case LogicalTypeId::VARNUMERIC:
 		{
 			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 			struct varlena *packed = InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); });

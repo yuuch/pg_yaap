@@ -1,14 +1,13 @@
-#include "postgres/binding/pg_const_eval_sandbox.hpp"
+#include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
+#include "nodes/nodeFuncs.h"
 #include "utils/fmgroids.h"
 }
 
 #include <cctype>
-#include <unordered_map>
 
 namespace yaap::postgres::binder_detail {
 
@@ -546,253 +545,92 @@ EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 		makeConst(res_type, res_typmod, res_coll, typlen, res, is_null, typbyval));
 }
 
+
+namespace {
+
+struct NativeConstFoldMutatorCtx {
+	bool check_numeric_128 = true;
+	bool allow_scale_round = false;
+	bool allow_builtin_stable = false;
+	bool fits_128 = true;
+};
+
+bool
+IsNumericOrNumericDomainInPg(Oid oid)
+{
+	if (oid == NUMERICOID)
+		return true;
+	if (oid < FirstNormalObjectId)
+		return false;
+	return getBaseType(oid) == NUMERICOID;
+}
+
+void
+CheckFoldedNumericConst(::Node *node, NativeConstFoldMutatorCtx &ctx)
+{
+	if (!ctx.check_numeric_128 || !ctx.fits_128 || node == nullptr || !IsA(node, Const))
+		return;
+	const auto *con = reinterpret_cast<const Const *>(node);
+	if (!con->constisnull && IsNumericOrNumericDomainInPg(con->consttype) &&
+		!PgNumericDatumFits128BitInPgTry(con->constvalue, ctx.allow_scale_round))
+	{
+		ctx.fits_128 = false;
+	}
+}
+
 ::Node *
-FoldAndVerifyConstNodeBottomUp(const ::Node *n,
-							   bool allow_scale_round,
-							   bool allow_builtin_stable,
-							   bool &fits_128)
+FoldConstTreeWithPgMutator(::Node *node, void *context)
+{
+	if (node == nullptr)
+		return nullptr;
+	auto *ctx = static_cast<NativeConstFoldMutatorCtx *>(context);
+	if (!ctx->fits_128)
+		return nullptr;
+	if (IsA(node, Const))
+	{
+		CheckFoldedNumericConst(node, *ctx);
+		return static_cast<::Node *>(copyObjectImpl(node));
+	}
+	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) || IsA(node, BoolExpr))
+	{
+		::Node *pre = eval_const_expressions(nullptr, node);
+		if (pre == nullptr || IsA(pre, Const))
+		{
+			CheckFoldedNumericConst(pre, *ctx);
+			return pre;
+		}
+		node = pre;
+	}
+	::Node *mutated = expression_tree_mutator(node, FoldConstTreeWithPgMutator, context);
+	if (!ctx->fits_128 || mutated == nullptr)
+		return nullptr;
+	::Node *folded = EvalShallowConstOrStableNode(mutated, ctx->allow_builtin_stable);
+	CheckFoldedNumericConst(folded, *ctx);
+	return folded;
+}
+
+::Node *
+FoldConstNodeNativeInSandbox(const ::Node *n,
+							 bool check_numeric_128,
+							 bool allow_scale_round,
+							 bool allow_builtin_stable,
+							 bool &fits_128)
 {
 	if (n == nullptr || !fits_128)
 		return nullptr;
-	if (IsA(n, Const))
-		return static_cast<::Node *>(copyObjectImpl(n));
-
-	auto is_numeric_or_numeric_domain = [](Oid oid) -> bool {
-		if (oid == NUMERICOID)
-			return true;
-		if (oid < FirstNormalObjectId)
-			return false;
-		return getBaseType(oid) == NUMERICOID;
-	};
-
-	auto check_folded_numeric = [&](::Node *folded) {
-		if (folded != nullptr && IsA(folded, Const))
-		{
-			const Const *con = reinterpret_cast<const Const *>(folded);
-			if (!con->constisnull && is_numeric_or_numeric_domain(con->consttype) &&
-				!PgNumericDatumFits128BitInPgTry(con->constvalue, allow_scale_round))
-			{
-				fits_128 = false;
-			}
-		}
-	};
-
-	if (IsA(n, RelabelType))
-	{
-		const auto *rt = reinterpret_cast<const RelabelType *>(n);
-		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(rt->arg), allow_scale_round, allow_builtin_stable, fits_128);
-		if (!fits_128 || child == nullptr)
-			return nullptr;
-		RelabelType *shallow = makeNode(RelabelType);
-		*shallow = *rt;
-		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, CoerceToDomain))
-	{
-		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
-		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(ctd->arg), allow_scale_round, allow_builtin_stable, fits_128);
-		if (!fits_128 || child == nullptr)
-			return nullptr;
-		CoerceToDomain *shallow = makeNode(CoerceToDomain);
-		*shallow = *ctd;
-		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, CoerceViaIO))
-	{
-		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
-		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(cio->arg), allow_scale_round, allow_builtin_stable, fits_128);
-		if (!fits_128 || child == nullptr)
-			return nullptr;
-		CoerceViaIO *shallow = makeNode(CoerceViaIO);
-		*shallow = *cio;
-		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, FuncExpr))
-	{
-		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
-		::List *folded_args = NIL;
-		const ListCell *lc = nullptr;
-		foreach(lc, fe->args)
-		{
-			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
-			if (!fits_128 || fa == nullptr)
-				return nullptr;
-			folded_args = lappend(folded_args, fa);
-		}
-		FuncExpr *shallow = makeNode(FuncExpr);
-		*shallow = *fe;
-		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, OpExpr))
-	{
-		const auto *oe = reinterpret_cast<const OpExpr *>(n);
-		::List *folded_args = NIL;
-		const ListCell *lc = nullptr;
-		foreach(lc, oe->args)
-		{
-			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
-			if (!fits_128 || fa == nullptr)
-				return nullptr;
-			folded_args = lappend(folded_args, fa);
-		}
-		OpExpr *shallow = makeNode(OpExpr);
-		*shallow = *oe;
-		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, NullIfExpr))
-	{
-		const auto *nie = reinterpret_cast<const NullIfExpr *>(n);
-		::List *folded_args = NIL;
-		const ListCell *lc = nullptr;
-		foreach(lc, nie->args)
-		{
-			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
-			if (!fits_128 || fa == nullptr)
-				return nullptr;
-			folded_args = lappend(folded_args, fa);
-		}
-		NullIfExpr *shallow = makeNode(NullIfExpr);
-		*shallow = *nie;
-		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, CaseExpr))
-	{
-		const auto *ce = reinterpret_cast<const CaseExpr *>(n);
-		if (ce->arg == nullptr)
-		{
-			::List *folded_whens = NIL;
-			const ListCell *lc = nullptr;
-			foreach(lc, ce->args)
-			{
-				const auto *cw = static_cast<const CaseWhen *>(lfirst(lc));
-				::Node *fe = FoldAndVerifyConstNodeBottomUp(
-					reinterpret_cast<const ::Node *>(cw->expr), allow_scale_round, allow_builtin_stable, fits_128);
-				if (!fits_128 || fe == nullptr)
-					return nullptr;
-				::Node *fr = FoldAndVerifyConstNodeBottomUp(
-					reinterpret_cast<const ::Node *>(cw->result), allow_scale_round, allow_builtin_stable, fits_128);
-				if (!fits_128 || fr == nullptr)
-					return nullptr;
-				CaseWhen *sw = makeNode(CaseWhen);
-				*sw = *cw;
-				sw->expr = reinterpret_cast<Expr *>(fe);
-				sw->result = reinterpret_cast<Expr *>(fr);
-				folded_whens = lappend(folded_whens, sw);
-			}
-			::Node *fdef = nullptr;
-			if (ce->defresult != nullptr)
-			{
-				fdef = FoldAndVerifyConstNodeBottomUp(
-					reinterpret_cast<const ::Node *>(ce->defresult), allow_scale_round, allow_builtin_stable, fits_128);
-				if (!fits_128 || fdef == nullptr)
-					return nullptr;
-			}
-			CaseExpr *shallow = makeNode(CaseExpr);
-			*shallow = *ce;
-			shallow->args = folded_whens;
-			shallow->defresult = reinterpret_cast<Expr *>(fdef);
-			::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-			check_folded_numeric(folded);
-			return folded;
-		}
-	}
-	if (IsA(n, CoalesceExpr))
-	{
-		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
-		::List *folded_args = NIL;
-		const ListCell *lc = nullptr;
-		foreach(lc, ce->args)
-		{
-			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
-			if (!fits_128 || fa == nullptr)
-				return nullptr;
-			folded_args = lappend(folded_args, fa);
-		}
-		CoalesceExpr *shallow = makeNode(CoalesceExpr);
-		*shallow = *ce;
-		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, BoolExpr))
-	{
-		const auto *be = reinterpret_cast<const BoolExpr *>(n);
-		::List *folded_args = NIL;
-		const ListCell *lc = nullptr;
-		foreach(lc, be->args)
-		{
-			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
-			if (!fits_128 || fa == nullptr)
-				return nullptr;
-			folded_args = lappend(folded_args, fa);
-		}
-		BoolExpr *shallow = makeNode(BoolExpr);
-		*shallow = *be;
-		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, NullTest))
-	{
-		const auto *nt = reinterpret_cast<const NullTest *>(n);
-		::Node *fa = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(nt->arg), allow_scale_round, allow_builtin_stable, fits_128);
-		if (!fits_128 || fa == nullptr)
-			return nullptr;
-		NullTest *shallow = makeNode(NullTest);
-		*shallow = *nt;
-		shallow->arg = reinterpret_cast<Expr *>(fa);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	if (IsA(n, BooleanTest))
-	{
-		const auto *bt = reinterpret_cast<const BooleanTest *>(n);
-		::Node *fa = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(bt->arg), allow_scale_round, allow_builtin_stable, fits_128);
-		if (!fits_128 || fa == nullptr)
-			return nullptr;
-		BooleanTest *shallow = makeNode(BooleanTest);
-		*shallow = *bt;
-		shallow->arg = reinterpret_cast<Expr *>(fa);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
-		check_folded_numeric(folded);
-		return folded;
-	}
-	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
-	::Node *folded = EvalShallowConstOrStableNode(copied, allow_builtin_stable);
-	check_folded_numeric(folded);
-	return folded;
+	if (!allow_builtin_stable && !check_numeric_128)
+		return eval_const_expressions(nullptr, const_cast<::Node *>(n));
+	NativeConstFoldMutatorCtx ctx{};
+	ctx.check_numeric_128 = check_numeric_128;
+	ctx.allow_scale_round = allow_scale_round;
+	ctx.allow_builtin_stable = allow_builtin_stable;
+	ctx.fits_128 = true;
+	::Node *res = FoldConstTreeWithPgMutator(const_cast<::Node *>(n), &ctx);
+	fits_128 = ctx.fits_128;
+	return fits_128 ? res : nullptr;
 }
+
+}  // namespace
 
 static bool
 ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
@@ -816,104 +654,44 @@ ContainsPgSubLinkOnlyWalker(::Node *node, void *context)
 	return expression_tree_walker(node, ContainsPgSubLinkOnlyWalker, context);
 }
 
+
 FoldedPgConstCopy
 FoldAndCopyConstNodeInPgTry(::Node *pg_expr,
 							bool allow_scale_round,
-							bool allow_builtin_stable)
+							bool allow_builtin_stable,
+							bool check_numeric_128)
 {
 	FoldedPgConstCopy out{};
-	volatile bool eval_ok = false;
-	volatile bool fits_128 = true;
-	volatile bool got_const = false;
-	volatile Oid out_type = InvalidOid;
-	volatile int32 out_typmod = -1;
-	volatile Oid out_coll = InvalidOid;
-	volatile Datum out_datum = static_cast<Datum>(0);
-	volatile bool out_isnull = false;
-	volatile bool out_byval = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-	::Node *volatile raw_expr = pg_expr;
-	PG_TRY();
-	{
-		tmp_mcxt = AllocSetContextCreate(
-			saved_mcxt, "yaap_const_fold", ALLOCSET_SMALL_SIZES);
-		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_fold");
-		CurrentResourceOwner = tmp_resowner;
-		MemoryContextSwitchTo(tmp_mcxt);
-		bool local_fits = true;
-		::Node *folded = FoldAndVerifyConstNodeBottomUp(
-			raw_expr, allow_scale_round, allow_builtin_stable, local_fits);
-		fits_128 = local_fits;
-		if (local_fits && folded != nullptr && IsA(folded, Const))
-		{
-			const Const *con = reinterpret_cast<const Const *>(folded);
-			MemoryContextSwitchTo(saved_mcxt);
-			out_type = con->consttype;
-			out_typmod = con->consttypmod;
-			out_coll = con->constcollid;
-			out_isnull = con->constisnull;
-			out_byval = con->constbyval;
-			out_datum = (!con->constisnull && !con->constbyval)
-				? datumCopy(con->constvalue, con->constbyval, con->constlen)
-				: con->constvalue;
-			got_const = true;
-		}
-		MemoryContextSwitchTo(saved_mcxt);
-		CurrentResourceOwner = saved_resowner;
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-		ResourceOwnerDelete(tmp_resowner);
-		tmp_resowner = nullptr;
-		MemoryContextDelete(tmp_mcxt);
-		tmp_mcxt = nullptr;
-		eval_ok = true;
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		eval_ok = false;
-	}
-	PG_END_TRY();
+	if (pg_expr == nullptr)
+		return out;
+
+	ErrorData *rethrow_edata = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		"yaap_const_fold_probe",
+		[&](MemoryContext saved_mcxt) {
+			bool local_fits = true;
+			::Node *folded = FoldConstNodeNativeInSandbox(
+				pg_expr, check_numeric_128, allow_scale_round, allow_builtin_stable, local_fits);
+			out.fits_128 = local_fits;
+			if (local_fits && folded != nullptr && IsA(folded, Const))
+			{
+				const auto *con = reinterpret_cast<const Const *>(folded);
+				MemoryContextSwitchTo(saved_mcxt);
+				out.type = con->consttype;
+				out.typmod = con->consttypmod;
+				out.coll = con->constcollid;
+				out.isnull = con->constisnull;
+				out.byval = con->constbyval;
+				out.datum = (!con->constisnull && !con->constbyval)
+					? datumCopy(con->constvalue, con->constbyval, con->constlen)
+					: con->constvalue;
+				out.got_const = true;
+			}
+		},
+		&rethrow_edata);
 	if (rethrow_edata != nullptr)
 		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-
-	out.eval_ok = eval_ok;
-	out.fits_128 = fits_128;
-	out.got_const = got_const;
-	out.type = out_type;
-	out.typmod = out_typmod;
-	out.coll = out_coll;
-	out.datum = out_datum;
-	out.isnull = out_isnull;
-	out.byval = out_byval;
+	out.eval_ok = ok;
 	return out;
 }
 
@@ -1085,196 +863,42 @@ PgArgListHasVolatile(const ::List *args)
 	return false;
 }
 
-static bool
-TryEvalStaticPgBool3Val(const ::Node *n,
-						bool &out_is_null,
-						bool &out_val,
-						bool &out_skipped_unknown)
-{
-	if (n == nullptr)
-		return false;
-	if (IsA(n, RelabelType))
-		return TryEvalStaticPgBool3Val(
-			reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(n)->arg),
-			out_is_null, out_val, out_skipped_unknown);
-	if (IsA(n, Const))
-	{
-		const auto *c = reinterpret_cast<const ::Const *>(n);
-		if (c->constisnull)
-		{
-			out_is_null = true;
-			out_val = false;
-			return true;
-		}
-		if (c->consttype != BOOLOID)
-			return false;
-		out_is_null = false;
-		out_val = DatumGetBool(c->constvalue);
-		return true;
-	}
-	if (IsA(n, Boolean))
-	{
-		out_is_null = false;
-		out_val = reinterpret_cast<const ::Boolean *>(n)->boolval;
-		return true;
-	}
-	if (IsA(n, BoolExpr))
-	{
-		const auto *be = reinterpret_cast<const ::BoolExpr *>(n);
-		if (be->boolop == NOT_EXPR)
-		{
-			if (list_length(be->args) != 1)
-				return false;
-			bool cn = false, cv = false;
-			if (!TryEvalStaticPgBool3Val(
-					static_cast<const ::Node *>(linitial(be->args)),
-					cn, cv, out_skipped_unknown))
-				return false;
-			out_is_null = cn;
-			out_val = cn ? false : !cv;
-			return true;
-		}
-		if ((be->boolop != AND_EXPR && be->boolop != OR_EXPR) || be->args == NIL)
-			return false;
-		const bool is_and = (be->boolop == AND_EXPR);
-		bool saw_null = false;
-		bool saw_short = false;
-		bool has_unknown = false;
-		bool any_const_only_unknown = false;
-		bool child_skipped = false;
-		const ListCell *lc = nullptr;
-		foreach(lc, be->args)
-		{
-			const ::Node *sub = static_cast<const ::Node *>(lfirst(lc));
-			bool cn = false, cv = false, sub_skip = false;
-			if (!TryEvalStaticPgBool3Val(sub, cn, cv, sub_skip))
-			{
-				has_unknown = true;
-				const bool has_runtime_or_sublink = InvokePgKernelCall([sub]() {
-					return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(sub), nullptr);
-				});
-				if (!has_runtime_or_sublink)
-					any_const_only_unknown = true;
-				continue;
-			}
-			if (sub_skip)
-				child_skipped = true;
-			if (cn)
-				saw_null = true;
-			else if (cv == !is_and)
-				saw_short = true;
-		}
-		if (saw_short && !any_const_only_unknown)
-		{
-			if (has_unknown || child_skipped)
-				out_skipped_unknown = true;
-			out_is_null = false;
-			out_val = !is_and;
-			return true;
-		}
-		if (has_unknown || any_const_only_unknown)
-			return false;
-		if (child_skipped)
-			out_skipped_unknown = true;
-		if (saw_null)
-		{
-			out_is_null = true;
-			out_val = false;
-			return true;
-		}
-		out_is_null = false;
-		out_val = is_and;
-		return true;
-	}
-	return false;
-}
-
 bool
 TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
 {
-	bool is_null = false;
-	bool val = false;
-	bool skipped_unknown = false;
-	if (!TryEvalStaticPgBool3Val(n, is_null, val, skipped_unknown))
+	out_truth = false;
+	if (n == nullptr)
 		return false;
-	if (skipped_unknown &&
-		InvokePgKernelCall([n]() { return contain_volatile_functions(const_cast<::Node *>(n)); }))
-		return false;
-	out_truth = (!is_null && val);
-	return true;
-}
-
-bool
-TryFoldDateIntervalConst(const char *date_str,
-						 const char *interval_str,
-						 bool is_add,
-						 Oid &out_type_oid,
-						 Datum &out_datum)
-{
-	if (date_str == nullptr || interval_str == nullptr)
+	const bool has_runtime_or_sublink = InvokePgKernelCall([n]() {
+		return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), nullptr) ||
+			   contain_volatile_functions(const_cast<::Node *>(n));
+	});
+	if (has_runtime_or_sublink)
 		return false;
 
-	Oid result_oid = InvalidOid;
-	Datum result_datum = (Datum) 0;
-	ErrorData *rethrow_ed = nullptr;
+	ErrorData *rethrow_edata = nullptr;
+	bool folded_to_bool = false;
+	bool truth_val = false;
 	const bool ok = RunInPgPlannerSandbox(
-		"yaap_fold_date_interval",
+		"yaap_static_when_probe",
 		[&](MemoryContext /*saved_mcxt*/) {
-			Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(date_str)));
-			Datum iv = DirectFunctionCall3(interval_in,
-										   CStringGetDatum(const_cast<char *>(interval_str)),
-										   InvalidOid,
-										   -1);
-			/*
-			 * The type of date +/- interval is timestamp whatever the value is.  A
-			 * midnight result used to be folded to a date instead, and everything
-			 * that goes by the operator's declared type read the day number as
-			 * microseconds: `select date '2020-01-02' + interval '1 day'` printed
-			 * `2000-01-01 00:00:00.007307`.
-			 */
-			result_oid = TIMESTAMPOID;
-			result_datum = is_add
-				? DirectFunctionCall2(date_pl_interval, d, iv)
-				: DirectFunctionCall2(date_mi_interval, d, iv);
+			::Node *folded = eval_const_expressions(nullptr, const_cast<::Node *>(n));
+			if (folded != nullptr && IsA(folded, Const))
+			{
+				const auto *con = reinterpret_cast<const Const *>(folded);
+				if (con->consttype == BOOLOID)
+				{
+					truth_val = (!con->constisnull && DatumGetBool(con->constvalue));
+					folded_to_bool = true;
+				}
+			}
 		},
-		&rethrow_ed);
-	if (rethrow_ed != nullptr)
-		throw PgKernelErrorException(rethrow_ed);
-	if (!ok)
+		&rethrow_edata);
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+	if (!ok || !folded_to_bool)
 		return false;
-	out_type_oid = result_oid;
-	out_datum = result_datum;
-	return true;
-}
-
-bool
-TryFoldDateIntConst(const char *date_str, int64_t days_in, bool is_add, Datum &out_datum)
-{
-	if (date_str == nullptr)
-		return false;
-	if (days_in < std::numeric_limits<int32_t>::min() ||
-		days_in > std::numeric_limits<int32_t>::max())
-		return false;
-	const int64_t signed_delta = is_add ? days_in : -days_in;
-	if (signed_delta < std::numeric_limits<int32_t>::min() ||
-		signed_delta > std::numeric_limits<int32_t>::max())
-		return false;
-
-	Datum result_datum = (Datum) 0;
-	const int32 delta = static_cast<int32>(signed_delta);
-	ErrorData *rethrow_ed = nullptr;
-	const bool ok = RunInPgPlannerSandbox(
-		"yaap_fold_date_int",
-		[&](MemoryContext /*saved_mcxt*/) {
-			Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char *>(date_str)));
-			result_datum = DirectFunctionCall2(date_pli, d, Int32GetDatum(delta));
-		},
-		&rethrow_ed);
-	if (rethrow_ed != nullptr)
-		throw PgKernelErrorException(rethrow_ed);
-	if (!ok)
-		return false;
-	out_datum = result_datum;
+	out_truth = truth_val;
 	return true;
 }
 

@@ -328,9 +328,10 @@ def main():
             "SELECT COUNT(*), SUM(n2 + 0.05::numeric + (id::bigint)::numeric) FROM num_tbl WHERE id <= 100;",
             test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_analyzed_unconstrained_numeric_exact_fallback',
             "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;",
+            test_jit_modes=True,
         )
         checked_sql(
             f"SET search_path TO {SCHEMA}, public;\n"
@@ -341,9 +342,10 @@ def main():
             f"FROM generate_series(1, 6000) g;\n"
         )
         # Under default 'strict', unanalyzed bare numeric also falls back to PG with exact digits!
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_unanalyzed_unconstrained_numeric_exact_fallback',
             "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;",
+            test_jit_modes=True,
         )
         got_s5_strict = checked_sql(
             setup_prefix(workers=4, enabled=True, jit_deform=True)
@@ -353,29 +355,35 @@ def main():
             f'S5 strict expected exact PG digits, got {got_s5_strict}'
         )
         # Unconstrained float/text::numeric casts and 1e50 column also fall back cleanly under 'strict'
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_unconstrained_text_cast_exact_fallback',
             "SELECT ('123.456789' || '')::numeric FROM num_tbl WHERE id = 1;",
+            test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_numeric_division_arbitrary_scale_fallback',
             "SELECT n2 / 3.00::numeric(10, 2) FROM num_tbl WHERE id = 1;",
+            test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_numeric_avg_arbitrary_scale_fallback',
             "SELECT AVG(n2) FROM num_tbl WHERE id <= 10;",
+            test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_numeric_window_avg_arbitrary_scale_fallback',
             "SELECT id, AVG(n2) OVER (ORDER BY id) FROM num_tbl WHERE id <= 5 ORDER BY id;",
+            test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S5_strict_numeric_mul_scale_over_18_fallback',
             "SELECT (nwide::numeric(24, 12)) * (nwide::numeric(24, 12)) FROM num_tbl WHERE id = 1;",
+            test_jit_modes=True,
         )
-        assert_pg_rejected(
+        assert_parity(
             'S6_strict_numeric_1e50_exact_pg_fallback',
             'SELECT SUM(val) FROM num_ovf;',
+            test_jit_modes=True,
         )
         # Switching numeric_mode from 'bounded' to 'strict' invalidates cached prepared plans
         # so EXECUTE replans cleanly onto PostgreSQL with exact precision instead of throwing.
@@ -389,6 +397,20 @@ def main():
         ).strip().splitlines()
         assert mode_switch_out == ['1.235', '1.2345'], (
             f'Expected bounded 1.235 then strict 1.2345 across mode switch, got {mode_switch_out}'
+        )
+        local_switch_out = checked_sql(
+            setup_prefix(workers=2, enabled=True, extra="SET pg_yaap.numeric_mode = 'strict';\n")
+            + "PREPARE p_local_mode(int) AS SELECT nunc FROM num_tbl_noanalyze WHERE id = $1;\n"
+            + "EXECUTE p_local_mode(1);\n"
+            + "BEGIN;\n"
+            + "SET LOCAL pg_yaap.numeric_mode = 'bounded';\n"
+            + "EXECUTE p_local_mode(1);\n"
+            + "ROLLBACK;\n"
+            + "EXECUTE p_local_mode(1);\n"
+            + "DEALLOCATE p_local_mode;\n"
+        ).strip().splitlines()
+        assert local_switch_out == ['1.2345', '1.235', '1.2345'], (
+            f'Expected strict -> SET LOCAL bounded -> ROLLBACK strict, got {local_switch_out}'
         )
         # Under explicit 'bounded', unanalyzed bare numeric accelerates as DECIMAL(18, 3) with JIT/interpreter parity
         bounded_extra = "SET pg_yaap.numeric_mode = 'bounded';\n"

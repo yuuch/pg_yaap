@@ -337,6 +337,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		out.input_flags |= static_cast<uint8_t>(pipeline::kTdcColFlagIsInterval);
 	else if (compiled.type.id == yaap::core::LogicalTypeId::TIMETZ)
 		out.input_flags |= static_cast<uint8_t>(pipeline::kTdcColFlagIsTimetz);
+	else if (compiled.type.id == yaap::core::LogicalTypeId::VARNUMERIC)
+		out.input_flags |= static_cast<uint8_t>(pipeline::kTdcColFlagIsVarNumeric);
 	out.collation_oid = NormalizeSortCollationOid(agg->return_type, arg0->return_type);
 
 	ExprCompileResult compiled2{};
@@ -470,7 +472,23 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	}
 	if (agg->bound_agg.IsSum())
 	{
-		if (has_arg2 || !is_sum_avg_int_or_dec(compiled.phys))
+		if (has_arg2)
+			return false;
+		if (agg->return_type.id == LogicalTypeId::VARNUMERIC ||
+			compiled.type.id == LogicalTypeId::VARNUMERIC)
+		{
+			if (!is_sum_avg_int_or_dec(compiled.phys) &&
+				compiled.type.id != LogicalTypeId::VARNUMERIC)
+				return false;
+			out.kind = TdcAggKind::LIST_AGG;
+			out.list_subkind = TdcListAggSubkind::VARNUMERIC_SUM;
+			out.input_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
+				? compiled.type.scale : int16_t{0};
+			out.out_type = LogicalType::VarNumeric();
+			out.output_phys = PhysicalType::VAR_BYTES;
+			return true;
+		}
+		if (!is_sum_avg_int_or_dec(compiled.phys))
 			return false;
 		if (agg->return_type.id == LogicalTypeId::BIGINT &&
 			compiled.type.id != LogicalTypeId::DECIMAL &&
@@ -497,7 +515,32 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		agg->bound_agg.IsVarSamp() ||
 		agg->bound_agg.IsVarPop())
 	{
-		if (has_arg2 || !is_sum_avg_int_or_dec(compiled.phys))
+		if (has_arg2)
+			return false;
+		if (agg->return_type.id == LogicalTypeId::VARNUMERIC ||
+			compiled.type.id == LogicalTypeId::VARNUMERIC)
+		{
+			if (!is_sum_avg_int_or_dec(compiled.phys) &&
+				compiled.type.id != LogicalTypeId::VARNUMERIC)
+				return false;
+			out.kind = TdcAggKind::LIST_AGG;
+			if (agg->bound_agg.IsAvg())
+				out.list_subkind = TdcListAggSubkind::VARNUMERIC_AVG;
+			else if (agg->bound_agg.IsStddevSamp())
+				out.list_subkind = TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP;
+			else if (agg->bound_agg.IsStddevPop())
+				out.list_subkind = TdcListAggSubkind::VARNUMERIC_STDDEV_POP;
+			else if (agg->bound_agg.IsVarSamp())
+				out.list_subkind = TdcListAggSubkind::VARNUMERIC_VAR_SAMP;
+			else
+				out.list_subkind = TdcListAggSubkind::VARNUMERIC_VAR_POP;
+			out.input_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
+				? compiled.type.scale : int16_t{0};
+			out.out_type = LogicalType::VarNumeric();
+			out.output_phys = PhysicalType::VAR_BYTES;
+			return true;
+		}
+		if (!is_sum_avg_int_or_dec(compiled.phys))
 			return false;
 		if (agg->bound_agg.IsAvg())
 			out.kind = TdcAggKind::AVG_NUMERIC;
@@ -556,7 +599,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			}
 			return true;
 		}
-		if (compiled.phys == PhysicalType::STRING)
+		if (yaap::core::CanonicalBankType(compiled.phys) == PhysicalType::STRING)
 		{
 			out.kind = is_min ? TdcAggKind::MIN_STRING : TdcAggKind::MAX_STRING;
 			out.input_is_string = true;
@@ -568,7 +611,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			}
 			if (out.out_type.IsSingleByteChar())
 				out.out_type.flags &= ~yaap::core::kFlagBpcharSingleByte;
-			out.output_phys = PhysicalType::STRING;
+			out.output_phys = out.out_type.physical_type;
 			return true;
 		}
 		if (compiled.phys == PhysicalType::INT128)

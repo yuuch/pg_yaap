@@ -1,4 +1,5 @@
 #include "optimizer/analysis/expression_properties.hpp"
+#include "types/varnumeric_compare.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
 
@@ -142,6 +143,12 @@ IsNanConstant(const BoundConstantExpression *c) noexcept
 			return true;
 		if (c->val.HasInt64() &&
 			core::DecimalClassify(c->val.GetInt64()) == core::DecimalSpecial::kNaN)
+			return true;
+	}
+	if (c->return_type.id == core::LogicalTypeId::VARNUMERIC && c->val.HasRawBytes())
+	{
+		const auto &b = c->val.GetRawBytes();
+		if (core::IsVarNumericNaNBytes(b.data(), static_cast<uint32_t>(b.size())))
 			return true;
 	}
 	return EqualsIgnoreCaseAscii(c->Text(), "nan");

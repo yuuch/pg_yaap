@@ -273,6 +273,9 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_yaap: backward scan, rewind, and mark/restore are not supported")));
 
+	if (optimizer_only)
+		pg_yaap_verify_optimizer_plan_gucs(pg_yaap_extract_plan_id(queryDesc->plannedstmt));
+
 	if (optimizer_only && (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0)
 	{
 		pg_yaap_check_optimizer_plan_acls(pg_yaap_extract_plan_id(queryDesc->plannedstmt));

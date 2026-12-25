@@ -1,4 +1,5 @@
 #include "types/value.hpp"
+#include "types/varnumeric_compare.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -453,8 +454,17 @@ Value::Equals(const Value &other) const noexcept
 		return false;
 	if (has_f64_ && NormalizeDoubleBits(f64_) != NormalizeDoubleBits(other.f64_))
 		return false;
-	if (has_raw_bytes_ && raw_bytes_ != other.raw_bytes_)
-		return false;
+	if (has_raw_bytes_)
+	{
+		if (type_.id == LogicalTypeId::VARNUMERIC)
+		{
+			return CompareVarNumericBytes(
+				raw_bytes_.data(), static_cast<uint32_t>(raw_bytes_.size()),
+				other.raw_bytes_.data(), static_cast<uint32_t>(other.raw_bytes_.size())) == 0;
+		}
+		if (raw_bytes_ != other.raw_bytes_)
+			return false;
+	}
 	if (!has_i128_ && !has_i64_ && !has_f64_ && !has_raw_bytes_)
 		return text_ == other.text_;
 	return true;
@@ -491,6 +501,11 @@ Value::Hash() const noexcept
 	{
 		HashCombineU64(h, 0xF64U);
 		HashCombineU64(h, NormalizeDoubleBits(f64_));
+	}
+	else if (has_raw_bytes_ && type_.id == LogicalTypeId::VARNUMERIC)
+	{
+		HashCombineU64(h, 0xDEC0U);
+		HashCombineU64(h, HashVarNumericBytes(raw_bytes_.data(), static_cast<uint32_t>(raw_bytes_.size())));
 	}
 	else if (has_raw_bytes_)
 	{

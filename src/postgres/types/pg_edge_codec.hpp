@@ -69,6 +69,17 @@ enum class PgCodecKind : uint8_t {
 	kCString,
 };
 
+inline constexpr uint8_t kPgCodecFlagAllowNumericRound = 1u << 0;
+
+enum class VarNumericAggOp : uint8_t {
+	kSum = 0,
+	kAvg = 1,
+	kStddevSamp = 2,
+	kStddevPop = 3,
+	kVarSamp = 4,
+	kVarPop = 5,
+};
+
 struct PgColumnCodecSpec {
 	uint32_t pg_type_oid = 0;
 	int32_t  pg_typmod = -1;
@@ -77,7 +88,8 @@ struct PgColumnCodecSpec {
 	uint8_t  byval_len = 0;
 	int8_t   scale = 0;
 	uint16_t fixed_len = 0;
-	uint16_t _pad = 0;
+	uint8_t  flags = 0;
+	uint8_t  _pad = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<PgColumnCodecSpec>);
@@ -207,6 +219,23 @@ public:
 	static Datum EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval);
 	static Oid PgElementOidForArrayOid(Oid array_oid);
 	static void LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16]);
+	static bool EvalVarNumericStatAgg(VarNumericAggOp op,
+									  yaap::core::PhysicalType input_phys,
+									  int16_t input_scale,
+									  uint8_t input_flags,
+									  const void *const *ptrs,
+									  const uint32_t *lens,
+									  size_t count,
+									  std::vector<char> &out_varlena_body);
+	static void AddVarNumericPayloads(const char *lhs_ptr,
+									  uint32_t lhs_len,
+									  const char *rhs_ptr,
+									  uint32_t rhs_len,
+									  std::vector<char> &out_varlena_body);
+	static void DivVarNumericPayloadByCount(const char *sum_ptr,
+											uint32_t sum_len,
+											int64_t count,
+											std::vector<char> &out_varlena_body);
 	static bool BuildArray1DBytes(Oid elem_oid,
 								  int32_t elem_typmod,
 								  yaap::core::PhysicalType elem_phys,

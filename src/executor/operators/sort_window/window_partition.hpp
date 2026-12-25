@@ -23,6 +23,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "types/temporal_compare.hpp"
+#include "types/varnumeric_compare.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 
@@ -103,6 +104,8 @@ CompareSortStrings(const char *lhs_ptr,
 		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	if ((col_flags & kTdcColFlagIsTimetz) != 0)
 		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsVarNumeric) != 0)
+		return yaap::core::CompareVarNumericBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)

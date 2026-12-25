@@ -11,6 +11,7 @@ extern "C" {
 
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
 #include "expression/expression.hpp"
@@ -106,6 +107,16 @@ TypeBinder::TryBindType(uint32_t type_oid,
 		{
 			uint8_t prec = 0;
 			int8_t scale = kDefaultNumericScale;
+			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
+			{
+				if (peeled_typmod < VARHDRSZ || !ExtractNumericPrecScale(peeled_typmod, prec, scale))
+				{
+					lt = LogicalType::VarNumeric();
+					break;
+				}
+				lt = LogicalType::Decimal(prec, scale);
+				break;
+			}
 			if (!ExtractNumericPrecScale(peeled_typmod, prec, scale))
 				return false;
 			lt = LogicalType::Decimal(prec, scale);

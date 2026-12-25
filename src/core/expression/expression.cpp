@@ -746,6 +746,10 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 	{
 		kid = core::NativeKernelId::kCmpTimetz;
 	}
+	else if (common.id == core::LogicalTypeId::VARNUMERIC)
+	{
+		kid = core::NativeKernelId::kCmpVarNumeric;
+	}
 	else if (common.id == core::LogicalTypeId::UUID ||
 			 common.id == core::LogicalTypeId::VARBINARY ||
 			 common.id == core::LogicalTypeId::EXTERNAL)

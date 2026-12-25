@@ -622,5 +622,7 @@ void CmpIntervalKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprSte
 uint16_t CmpIntervalSelectFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program, uint16_t *out_sel);
 void CmpTimetzKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program);
 uint16_t CmpTimetzSelectFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program, uint16_t *out_sel);
+void CmpVarNumericKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program);
+uint16_t CmpVarNumericSelectFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program, uint16_t *out_sel);
 
 }  // namespace yaap::core::kernels::detail

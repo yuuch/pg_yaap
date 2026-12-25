@@ -98,6 +98,11 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 					h = MixHash64(h, yaap::core::HashIntervalBytes(ptr, ref.len));
 					break;
 				}
+				if ((col.flags & kTdcColFlagIsVarNumeric) != 0)
+				{
+					h = MixHash64(h, yaap::core::HashVarNumericBytes(ptr, ref.len));
+					break;
+				}
 				uint32_t len = ref.len;
 				if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
 				{
@@ -219,6 +224,11 @@ HashTdcRowPartitionKeys(const TupleDataLayout *layout,
 				if ((col.flags & kTdcColFlagIsInterval) != 0)
 				{
 					h = MixHash64(h, yaap::core::HashIntervalBytes(ptr, ref.len));
+					break;
+				}
+				if ((col.flags & kTdcColFlagIsVarNumeric) != 0)
+				{
+					h = MixHash64(h, yaap::core::HashVarNumericBytes(ptr, ref.len));
 					break;
 				}
 				uint32_t len = ref.len;

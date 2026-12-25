@@ -93,18 +93,13 @@ void CollectImmutableConstTreeExprNodes(
 	std::vector<const ::Node *> &out,
 	int depth = 0);
 
-::Node *FoldAndVerifyConstNodeBottomUp(
-	const ::Node *n,
-	bool allow_scale_round,
-	bool allow_builtin_stable,
-	bool &fits_128);
-
 bool ContainsPgSubLinkOnlyWalker(::Node *node, void *context);
 
 FoldedPgConstCopy FoldAndCopyConstNodeInPgTry(
 	::Node *pg_expr,
 	bool allow_scale_round,
-	bool allow_builtin_stable);
+	bool allow_builtin_stable,
+	bool check_numeric_128 = true);
 
 bool IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0);
 
@@ -114,18 +109,5 @@ bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
 
 using yaap::TryEvalStaticBool3Val;
 using yaap::TryEvalStaticBoolWhen;
-
-bool TryFoldDateIntervalConst(
-	const char *date_str,
-	const char *interval_str,
-	bool is_add,
-	Oid &out_type_oid,
-	Datum &out_datum);
-
-bool TryFoldDateIntConst(
-	const char *date_str,
-	int64_t days_in,
-	bool is_add,
-	Datum &out_datum);
 
 }  // namespace yaap::postgres::binder_detail

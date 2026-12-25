@@ -10,7 +10,6 @@ extern "C" {
 #include "postgres/binding/decimal_bounds_analysis.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/functions/prosupport_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
@@ -637,13 +636,9 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 	if (!expr->return_type.IsValid())
 		return Reject("expression missing bound LogicalType");
 
-	const bool strict_numeric = (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT);
-
 	switch (expr->type)
 	{
 		case yaap::ExpressionType::BOUND_COLUMN_REF:
-			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
-				return Reject("unconstrained NUMERIC column requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
 			return {true, ""};
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
@@ -659,8 +654,6 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		{
 			if (!expr->return_type.IsPassThroughSafe())
 				return Reject("unsupported runtime parameter or SQLValueFunction return type");
-			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
-				return Reject("unconstrained NUMERIC parameter requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
 			return {true, ""};
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
@@ -674,47 +667,6 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 				return Reject("unbound scalar function: " + fn.function_name);
 			if (!VerifyBoundFuncProsupportSimplify(fn))
 				return Reject("PostgreSQL prosupport rejected constant arguments for: " + fn.function_name);
-			if (strict_numeric && !IsStructuralControlFunction(fn) &&
-				fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-				expr->return_type.IsUnconstrainedDecimal())
-				return Reject("host function returning unconstrained NUMERIC requires pg_yaap.numeric_mode = 'bounded'");
-			if (strict_numeric && !IsStructuralControlFunction(fn) && fn.bound_fn.IsNative())
-			{
-				const auto kid = fn.bound_fn.native_kernel_id;
-				if (kid == yaap::core::NativeKernelId::kDivDec)
-					return Reject("NUMERIC division requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
-				if ((kid == yaap::core::NativeKernelId::kMulDec ||
-					 kid == yaap::core::NativeKernelId::kAddDec ||
-					 kid == yaap::core::NativeKernelId::kSubDec) &&
-					fn.children.size() == 2 && fn.children[0] && fn.children[1])
-				{
-					int li = 0, ls = 0, ri = 0, rs = 0;
-					if (!InferTightDecimalBounds(fn.children[0].get(), li, ls))
-					{
-						const auto &lt = fn.children[0]->return_type;
-						ls = std::max<int>(0, lt.scale);
-						li = std::max(0, static_cast<int>(lt.precision) - ls);
-					}
-					if (!InferTightDecimalBounds(fn.children[1].get(), ri, rs))
-					{
-						const auto &rt = fn.children[1]->return_type;
-						rs = std::max<int>(0, rt.scale);
-						ri = std::max(0, static_cast<int>(rt.precision) - rs);
-					}
-					if (kid == yaap::core::NativeKernelId::kMulDec)
-					{
-						const int exact_scale = ls + rs;
-						if (exact_scale > 18 || (li + ri + exact_scale) > 38)
-							return Reject("NUMERIC multiplication exceeds 128-bit exact scale/precision bounds under pg_yaap.numeric_mode = 'strict'");
-					}
-					else
-					{
-						const int exact_scale = std::max(ls, rs);
-						if ((std::max(li, ri) + 1 + exact_scale) > 38)
-							return Reject("NUMERIC addition/subtraction may exceed 38-digit 128-bit bounds under pg_yaap.numeric_mode = 'strict'");
-					}
-				}
-			}
 			for (const auto &ch : fn.children)
 			{
 				auto r = ValidateExpression(ch.get(), false);
@@ -796,16 +748,6 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
 			if (!cast.bound_fn.IsValid())
 				return Reject("unbound cast expression");
-			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
-			{
-				const bool exact_int_to_dec =
-					cast.bound_fn.IsNative() &&
-					(cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToDec ||
-					 cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret) &&
-					expr->return_type.scale == 0;
-				if (!exact_int_to_dec)
-					return Reject("unconstrained NUMERIC cast requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
-			}
 			return ValidateExpression(cast.child.get(), false);
 		}
 		default:
@@ -836,7 +778,8 @@ IsOrderableOutputType(const LogicalType &t) noexcept
 inline bool
 IsIntOrDecimalAggInput(const LogicalType &t) noexcept
 {
-	return t.IsValid() && (t.IsIntegral() || t.id == LogicalTypeId::DECIMAL);
+	return t.IsValid() &&
+		   (t.IsIntegral() || t.id == LogicalTypeId::DECIMAL || t.id == LogicalTypeId::VARNUMERIC);
 }
 
 inline bool
@@ -850,6 +793,7 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 		   t.IsFloatingPoint() ||
 		   t.id == LogicalTypeId::UINTEGER ||
 		   t.id == LogicalTypeId::DECIMAL ||
+		   t.id == LogicalTypeId::VARNUMERIC ||
 		   t.id == LogicalTypeId::DATE ||
 		   t.id == LogicalTypeId::TIME ||
 		   t.id == LogicalTypeId::TIMETZ ||
@@ -940,8 +884,6 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			const LogicalType &lt = scan.column_types[attidx].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
 				return Reject("table scan projects unsupported column type");
-			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && lt.IsUnconstrainedDecimal())
-				return Reject("table scan projects unconstrained NUMERIC column under pg_yaap.numeric_mode = 'strict'");
 		}
 		if (non_dropped == 0)
 			return Reject("table scan relation has no non-dropped columns");
@@ -960,8 +902,6 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			const LogicalType &lt = scan.column_types[proj.index].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
 				return Reject("table scan projects unsupported column type");
-			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && lt.IsUnconstrainedDecimal())
-				return Reject("table scan projects unconstrained NUMERIC column under pg_yaap.numeric_mode = 'strict'");
 		}
 	}
 	if (scan.is_partitioned)
@@ -1264,9 +1204,6 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg,
 							  "' unsupported on type " +
 							  (ba.children.empty() ? std::string("none")
 												   : ba.children[0]->return_type.ToString()));
-			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && !ba.bound_agg.IsSum())
-				return Reject("NUMERIC/integer statistical aggregate '" + ba.function_name +
-							  "' requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
 			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
 				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
 				ba.return_type.id == LogicalTypeId::DECIMAL &&
@@ -1553,11 +1490,6 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const Bi
 					!IsOrderableOutputType(we.args[0]->return_type))
 					return Reject("WINDOW MIN/MAX argument type is not orderable in engine: " +
 								  we.args[0]->return_type.ToString());
-				if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT &&
-					we.kind == yaap::WindowFunctionKind::AVG &&
-					!we.args.empty() && we.args[0] != nullptr &&
-					!we.args[0]->return_type.IsFloatingPoint())
-					return Reject("WINDOW AVG over integer/NUMERIC requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
 				for (const yaap::Expression *a : we.args)
 				{
 					auto r = ValidateExpression(a);

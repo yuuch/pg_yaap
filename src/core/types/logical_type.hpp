@@ -36,6 +36,7 @@ enum class LogicalTypeId : uint8_t {
 	STRUCT = 24,
 	ARRAY = 25,
 	CHAR1 = 26,
+	VARNUMERIC = 27,
 };
 
 enum TypeCapabilityFlags : uint8_t {
@@ -285,6 +286,15 @@ struct LogicalType {
 		return t;
 	}
 
+	static constexpr LogicalType VarNumeric() noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::VARNUMERIC;
+		t.physical_type = PhysicalType::VAR_BYTES;
+		t.capabilities = kCapPassThroughSafe;
+		return t;
+	}
+
 	static constexpr LogicalType Interval(uint8_t caps = kCapPassThroughSafe) noexcept
 	{
 		LogicalType t;
@@ -364,13 +374,15 @@ struct LogicalType {
 	{
 		return SupportsByteHashEq() ||
 			   id == LogicalTypeId::INTERVAL ||
-			   id == LogicalTypeId::TIMETZ;
+			   id == LogicalTypeId::TIMETZ ||
+			   id == LogicalTypeId::VARNUMERIC;
 	}
 	constexpr bool SupportsOrder() const noexcept
 	{
 		return SupportsByteOrder() ||
 			   id == LogicalTypeId::INTERVAL ||
-			   id == LogicalTypeId::TIMETZ;
+			   id == LogicalTypeId::TIMETZ ||
+			   id == LogicalTypeId::VARNUMERIC;
 	}
 	constexpr bool IsStringLike() const noexcept
 	{
