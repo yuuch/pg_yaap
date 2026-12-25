@@ -134,7 +134,7 @@ AttachHashJoinRuntimeFilters(
 						const uint8_t hj_rf_idx = hj_desc.body.hash_join.n_runtime_filters++;
 						hj_desc.body.hash_join.runtime_filter_ids[hj_rf_idx] = rf_id;
 						hj_desc.body.hash_join.runtime_filter_key_idx[hj_rf_idx] = static_cast<uint8_t>(key_idx);
-						if (pg_yaap_trace_hooks)
+						if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 							elog(LOG,
 								 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d bmp=%d idx=%d",
 								 src_relid,

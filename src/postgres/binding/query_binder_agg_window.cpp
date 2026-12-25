@@ -431,7 +431,8 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 					CloneExprWithBindingMap(ok.expr.get(), bmap),
 					ok.ascending,
 					ok.nulls_first,
-					ok.collation_tag});
+					ok.collation_tag,
+					ok.byte_orderable});
 			}
 			copy->direct_args.reserve(agg->direct_args.size());
 			for (const auto &da : agg->direct_args)

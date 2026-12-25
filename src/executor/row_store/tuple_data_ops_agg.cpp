@@ -118,7 +118,7 @@ CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen
 		alen = TrimAggTrailingSpacesLen(a, alen);
 		blen = TrimAggTrailingSpacesLen(b, blen);
 	}
-	return yaap::postgres::PgEdgeCodec::CompareTextCollation(a, alen, b, blen, collation_oid);
+	return pg_yaap::host_ops::CompareTextCollation(a, alen, b, blen, static_cast<uint32_t>(collation_oid));
 }
 
 

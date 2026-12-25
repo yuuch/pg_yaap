@@ -15,7 +15,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 #include "eval/eval_batch.hpp"
 
 namespace pg_yaap
@@ -403,7 +403,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 									   uint32 row_idx,
 									   const DeformBindings &bindings)
 {
-	if (!jit_path_logged_ && pg_yaap_trace_hooks)
+	if (!jit_path_logged_ && pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
 		jit_path_logged_ = true;
 		elog(LOG,
@@ -531,7 +531,7 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 	if (n == 0 || program_.ntargets == 0)
 		return;
 
-	if (!jit_path_logged_ && pg_yaap_trace_hooks)
+	if (!jit_path_logged_ && pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
 		jit_path_logged_ = true;
 		elog(LOG,

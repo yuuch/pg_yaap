@@ -1,6 +1,6 @@
 #pragma once
 
-#include "postgres/types/pg_edge_codec.hpp"
+#include "common/exec_host_ops.hpp"
 #include "functions/aggregate_function.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "row_store/tuple_data_layout.hpp"

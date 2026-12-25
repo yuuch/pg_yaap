@@ -55,7 +55,8 @@ extern "C" {
 #include "tcop/dest.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
+#include "vector/llvmjit_deform_datachunk.h"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -421,7 +422,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			wait_event_id = WaitEventExtensionNew("pg_yaap leader");
 		cleanup.wait_event_id = wait_event_id;
 
-		const int bgworker_count = pg_yaap_parallel_max_workers;
+		const int bgworker_count = pg_yaap::GetExecRuntimeConfig().parallel_max_workers;
 		if (bgworker_count < 0)
 			return FailEarly(failure_reason, "pg_yaap: pg_yaap.parallel_max_workers must be >= 0", cleanup, state);
 		if (state->runtime_dsm == nullptr || state->runtime_dsa == nullptr)
@@ -481,16 +482,16 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		ExecCtx base_leader_ctx{leader_mcxt, dsa, LEADER_WORKER_INDEX, control};
 		pg_atomic_write_u32(&control->trace_execution_path,
-							 pg_yaap_trace_execution_path ? 1u : 0u);
+							 pg_yaap::GetExecRuntimeConfig().trace_execution_path ? 1u : 0u);
 		YaapTraceInitQuery(control, dsa, static_cast<uint32_t>(control->num_workers));
 		YaapTraceScope query_trace_scope = YaapTraceBegin(
 			YaapTraceEventType::QUERY_EXECUTE, YaapTraceCategory::EXECUTION);
 
 		const int target_bgworkers = force_leader_only
 			? 0
-			: (pg_yaap_leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
-		const char *lib_path = (pg_yaap_bgworker_library_path[0] != '\0')
-			? pg_yaap_bgworker_library_path
+			: (pg_yaap::GetExecRuntimeConfig().leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
+		const char *lib_path = (pg_yaap::GetExecRuntimeConfig().bgworker_library_path[0] != '\0')
+			? pg_yaap::GetExecRuntimeConfig().bgworker_library_path
 			: "pg_yaap";
 
 		if (!initial_plan.empty())
@@ -619,7 +620,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			}
 		}
 
-		const bool leader_participates = force_leader_only || pg_yaap_leader_participation ||
+		const bool leader_participates = force_leader_only || pg_yaap::GetExecRuntimeConfig().leader_participation ||
 			handles.empty();
 		leader_session.SetRingNeeded(!handles.empty());
 
@@ -631,7 +632,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 
 		control->num_workers = static_cast<int>(registered_pids.size());
-		if (pg_yaap_trace_execution_path)
+		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			elog(LOG, "pg_yaap pipeline leader: workers requested=%d ready=%d leader_exec=%d",
 				bgworker_count, control->num_workers, leader_participates ? 1 : 0);
 
@@ -1029,7 +1030,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		leader_session.Shutdown();
 
 
-		if (pg_yaap_trace_execution_path)
+		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		{
 			const uint32 jit_compiled = pg_atomic_read_u32(&control->jit_compiled_count);
 			const uint32 jit_cache_hits = pg_atomic_read_u32(&control->jit_cache_hit_count);

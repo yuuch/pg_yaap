@@ -82,7 +82,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 								  child.cols, child.schema, nullptr,
 								  comp_res, false, lctx.runtime_resolver, lctx.runtime_param_binder))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			{
 				if (expr->type == ExpressionType::BOUND_COLUMN_REF)
 				{
@@ -121,7 +121,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 			if (!LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, source_col) ||
 				source_col == nullptr)
 			{
-				if (pg_yaap_trace_hooks)
+				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 					elog(LOG,
 						 "pg_yaap: optimizer projection rejected: missing source schema for bound col=(%zu,%zu)",
 						 col_expr->binding.table_index.index,
@@ -133,7 +133,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 		}
 		else if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: optimizer projection rejected: schema mapping failed type=%s slot=%u scale=%d",
 					 comp_res.type.ToString().c_str(), comp_res.slot, comp_res.numeric_scale);
 			return false;
@@ -165,14 +165,14 @@ CompileProjectionNode(const PhysicalProjection &projection,
 	if (projection.children.size() != 1 || projection.children[0] == nullptr ||
 	    lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child/output shape");
 		return false;
 	}
 	CompiledStream child;
 	if (!CompileOptimizerNode(*projection.children[0], lctx, child) || !child.valid())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer projection rejected: child translation failed");
 		return false;
 	}

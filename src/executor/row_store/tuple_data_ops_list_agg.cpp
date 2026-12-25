@@ -22,7 +22,6 @@ namespace pg_yaap {
 namespace pipeline {
 
 using namespace tuple_ops_detail;
-using yaap::postgres::PgEdgeCodec;
 
 namespace {
 
@@ -299,7 +298,7 @@ CompareSerializedOrderVal(const SerializedValRef &a,
 					lb = TrimTrailingAsciiSpaces(pb, lb);
 				}
 				cmp = yaap::postgres::InvokePgKernelCall([&]() {
-					return PgEdgeCodec::CompareTextCollation(pa, la, pb, lb, ok.collation_oid);
+					return pg_yaap::host_ops::CompareTextCollation(pa, la, pb, lb, static_cast<uint32_t>(ok.collation_oid));
 				});
 			}
 			break;
@@ -679,7 +678,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		}
 		std::vector<char> sum_body;
 		if (!c_ptrs.empty() &&
-		    PgEdgeCodec::EvalVarNumericStatAgg(
+		    pg_yaap::host_ops::EvalVarNumericStatAgg(
 		        yaap::postgres::VarNumericAggOp::kSum,
 		        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 		        c_ptrs.data(), c_lens.data(), c_ptrs.size(), sum_body))
@@ -1018,7 +1017,7 @@ GatherAggListState(const TupleDataLayout *layout,
 			}
 			std::vector<char> body;
 			const bool built = yaap::postgres::InvokePgKernelCall([&]() {
-				return PgEdgeCodec::BuildArray1DBytes(agg.elem_type_oid,
+				return pg_yaap::host_ops::BuildArray1DBytes(static_cast<uint32_t>(agg.elem_type_oid),
 													  agg.elem_typmod,
 													  agg.input_phys,
 													  agg.input_numeric_scale,
@@ -1082,7 +1081,7 @@ GatherAggListState(const TupleDataLayout *layout,
 				{
 					char out16[16]{};
 					yaap::postgres::InvokePgKernelCall([&]() {
-						PgEdgeCodec::LerpIntervalBytes(
+						pg_yaap::host_ops::LerpIntervalBytes(
 							reinterpret_cast<const char *>(lo_ent->val.raw),
 							reinterpret_cast<const char *>(hi_ent->val.raw),
 							prop,
@@ -1159,12 +1158,12 @@ GatherAggListState(const TupleDataLayout *layout,
 			    ptrs.size() != static_cast<size_t>(st.count))
 			{
 				std::vector<char> sum_body;
-				if (PgEdgeCodec::EvalVarNumericStatAgg(
+				if (pg_yaap::host_ops::EvalVarNumericStatAgg(
 				        yaap::postgres::VarNumericAggOp::kSum,
 				        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 				        ptrs.data(), lens.data(), ptrs.size(), sum_body))
 				{
-					PgEdgeCodec::DivVarNumericPayloadByCount(
+					pg_yaap::host_ops::DivVarNumericPayloadByCount(
 						sum_body.data(), static_cast<uint32_t>(sum_body.size()),
 						static_cast<int64_t>(st.count), body);
 					has_val = true;
@@ -1183,7 +1182,7 @@ GatherAggListState(const TupleDataLayout *layout,
 					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = yaap::postgres::VarNumericAggOp::kVarPop; break;
 					default: break;
 				}
-				has_val = PgEdgeCodec::EvalVarNumericStatAgg(
+				has_val = pg_yaap::host_ops::EvalVarNumericStatAgg(
 					op, agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 					ptrs.data(), lens.data(), ptrs.size(), body);
 			}

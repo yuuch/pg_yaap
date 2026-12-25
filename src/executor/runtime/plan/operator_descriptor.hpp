@@ -22,7 +22,7 @@ extern "C" {
 
 #include "expression/expr_executor.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_codec_spec.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/plan/runtime_filter_state.hpp"
@@ -488,6 +488,9 @@ struct IndexScanKeySpec {
 	RegProcedure                          op_func_oid;
 	Oid                                   rhs_type_oid;
 	Oid                                   array_type_oid;
+	int16_t                               rhs_typlen;
+	uint8_t                               rhs_typbyval;
+	char                                  rhs_typalign;
 	yaap::core::RelSlice<IndexKeyArgSpec> args;
 };
 

@@ -2,7 +2,7 @@
 
 #include <limits>
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/types/pg_edge_codec.hpp"
+#include "common/exec_host_ops.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 
@@ -425,7 +425,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			const auto op = (wf.kind == WindowFuncKind::AVG)
 				? yaap::postgres::VarNumericAggOp::kAvg
 				: yaap::postgres::VarNumericAggOp::kSum;
-			if (!yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
+			if (!pg_yaap::host_ops::EvalVarNumericStatAgg(
 			        op, arg_phys, col.numeric_scale, col.flags,
 			        ptrs.data(), lens.data(), ptrs.size(), body))
 			{
@@ -768,7 +768,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						}
 						const void *raw_p = rows[k].row + col.offset;
 						const uint32_t raw_l = col.width;
-						yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
+						pg_yaap::host_ops::EvalVarNumericStatAgg(
 							yaap::postgres::VarNumericAggOp::kSum,
 							arg_phys, col.numeric_scale, col.flags,
 							&raw_p, &raw_l, 1, varnum_tmp);
@@ -782,7 +782,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					else
 					{
 						std::vector<char> next_acc;
-						yaap::postgres::PgEdgeCodec::AddVarNumericPayloads(
+						pg_yaap::host_ops::AddVarNumericPayloads(
 							varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
 							one_ptr, one_len, next_acc);
 						varnum_acc.swap(next_acc);
@@ -912,7 +912,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				}
 				else if (wf.kind == WindowFuncKind::AVG)
 				{
-					yaap::postgres::PgEdgeCodec::DivVarNumericPayloadByCount(
+					pg_yaap::host_ops::DivVarNumericPayloadByCount(
 						varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
 						cnt, varnum_tmp);
 					out.str_vals[dst_idx] = out.StoreOwnedBytes(

@@ -37,7 +37,8 @@ extern "C" {
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
+#include "vector/llvmjit_deform_datachunk.h"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
@@ -93,6 +94,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   int32_t worker_index,
 						   volatile bool *dsm_detached_out)
 {
+	pg_yaap::SetExecRuntimeConfig(ctl->runtime_config);
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
 	if (DsaPointerIsValid(ctl->buffer_state_root))
 	{

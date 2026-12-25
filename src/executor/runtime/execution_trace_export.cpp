@@ -8,7 +8,7 @@ extern "C" {
 #include "postgres/compat/pg_server_priv.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1223,7 +1223,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		if (pg_yaap_trace_output_dir == nullptr || pg_yaap_trace_output_dir[0] == '\0')
+		if (pg_yaap::GetExecRuntimeConfig().trace_output_dir[0] == '\0')
 		{
 			elog(NOTICE,
 			     "pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
@@ -1236,7 +1236,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 		else
 		{
 			char dir_clean[MAXPGPATH];
-			strlcpy(dir_clean, pg_yaap_trace_output_dir, sizeof(dir_clean));
+			strlcpy(dir_clean, pg_yaap::GetExecRuntimeConfig().trace_output_dir, sizeof(dir_clean));
 			size_t dir_len = std::strlen(dir_clean);
 			while (dir_len > 1 && dir_clean[dir_len - 1] == '/')
 				dir_clean[--dir_len] = '\0';

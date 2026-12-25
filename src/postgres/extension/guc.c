@@ -163,6 +163,7 @@ pg_yaap_warn_if_jit_deform_unavailable(const char *when_label)
 
 	if (pg_yaap_jit_mode == YAAP_JIT_OFF)
 		return;
+	pg_yaap_sync_exec_runtime_config();
 	if (pg_yaap_jit_deform_is_available(&reason, NULL))
 		return;
 	ereport(WARNING,
@@ -182,6 +183,7 @@ pg_yaap_check_jit_mode(int *newval, void **extra, GucSource source)
 	{
 		const char *reason = NULL;
 
+		pg_yaap_sync_exec_runtime_config();
 		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
 			ereport(WARNING,
 					(errmsg("pg_yaap.jit set to '%s', but LLVM deform JIT is unavailable (%s); %s",
@@ -207,7 +209,10 @@ pg_yaap_assign_jit_provider(const char *newval, void *extra)
 	(void) newval;
 	(void) extra;
 	if (pg_yaap_jit_gucs_initialized)
+	{
+		pg_yaap_sync_exec_runtime_config();
 		pg_yaap_jit_invalidate_cache();
+	}
 }
 
 void
@@ -223,6 +228,7 @@ pg_yaap_explain_jit_properties(ExplainState *es)
 		return;
 	}
 
+	pg_yaap_sync_exec_runtime_config();
 	if (pg_yaap_jit_deform_is_available(&reason, &backend))
 	{
 		ExplainPropertyText("Deform Method", "LLVM JIT", es);
@@ -246,6 +252,7 @@ pg_yaap_jit_check_required_or_error(void)
 	{
 		const char *reason = NULL;
 
+		pg_yaap_sync_exec_runtime_config();
 		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
 			ereport(ERROR,
 					(errmsg("pg_yaap.jit = 'required', but LLVM deform JIT is unavailable (%s)",
@@ -262,6 +269,7 @@ pg_yaap_jit_warn_once_if_unavailable(void)
 	{
 		const char *reason = NULL;
 
+		pg_yaap_sync_exec_runtime_config();
 		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
 		{
 			session_warned_jit_unavailable = true;

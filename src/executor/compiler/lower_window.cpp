@@ -109,7 +109,7 @@ CompileWindowNode(const PhysicalWindow &window,
 	CompiledStream child;
 	if (!CompileOptimizerNode(*window.children[0], lctx, child) || !child.valid())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
 		return false;
 	}
@@ -292,7 +292,7 @@ CompileWindowNode(const PhysicalWindow &window,
 				}
 			}
 		}
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
 				 col_expr->binding.table_index.index, col_expr->binding.column_index.index);
 		return false;
@@ -342,7 +342,7 @@ CompileWindowNode(const PhysicalWindow &window,
 			: MapCanonicalWindowFuncName(fname, kind);
 		if (!mapped)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: optimizer window rejected: unsupported function %s", fname.c_str());
 			return false;
 		}

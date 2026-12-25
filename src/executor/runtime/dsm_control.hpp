@@ -10,6 +10,7 @@ extern "C" {
 #include <sys/types.h>  /* pid_t */
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
+#include "common/exec_runtime_config.hpp"
 #include "runtime/dsm_task_queue.hpp"
 
 struct PGPROC;
@@ -82,6 +83,7 @@ struct PipelineSharedControl
 
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
+	pg_yaap::ExecRuntimeConfig runtime_config;
 	uint8            jit_mode;
 	uint8            instrument_enabled;
 	uint8            instrument_timing;

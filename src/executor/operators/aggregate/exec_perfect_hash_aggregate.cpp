@@ -5,7 +5,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <array>
 #include <cstring>

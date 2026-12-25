@@ -21,9 +21,8 @@ extern "C" {
 #include "storage/bufpage.h"
 #include "utils/array.h"
 #include "utils/elog.h"
-#include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 }
 
 #include <algorithm>
@@ -54,7 +53,7 @@ ResolveScanJitMode(const ExecCtx &ctx) noexcept
 {
 	const int raw = ctx.control != nullptr
 		? static_cast<int>(ctx.control->jit_mode)
-		: pg_yaap_jit_mode;
+		: static_cast<int>(pg_yaap::GetExecRuntimeConfig().jit_mode);
 	if (raw == YAAP_JIT_REQUIRED)
 		return YAAP_JIT_REQUIRED;
 	if (raw == YAAP_JIT_OFF)
@@ -641,15 +640,11 @@ MaterializeIndexScanKeys(const void *plan_image_base,
 						args[k], plan_image_base, plan_image_bytes, ctx, elems[k], nulls[k]);
 				}
 
-				int16 elmlen = 0;
-				bool elmbyval = false;
-				char elmalign = 'i';
-				get_typlenbyvalalign(ks.rhs_type_oid, &elmlen, &elmbyval, &elmalign);
-
 				int dims[1] = {static_cast<int>(m)};
 				int lbs[1] = {1};
 				ArrayType *arr = construct_md_array(
-					elems, nulls, 1, dims, lbs, ks.rhs_type_oid, elmlen, elmbyval, elmalign);
+					elems, nulls, 1, dims, lbs, ks.rhs_type_oid,
+					ks.rhs_typlen, ks.rhs_typbyval != 0, ks.rhs_typalign);
 				pfree(elems);
 				pfree(nulls);
 

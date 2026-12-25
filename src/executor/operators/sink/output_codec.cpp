@@ -6,7 +6,6 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
-#include "utils/lsyscache.h"
 }
 
 #include "row_store/tuple_data_ops.hpp"

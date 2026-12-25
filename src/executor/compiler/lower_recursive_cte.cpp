@@ -110,7 +110,7 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 		                                src_ref, src_col) ||
 		    src_col == nullptr)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: recursive CTE branch failed to resolve binding (%zu,%zu)",
 				     expected_bindings[c].table_index.index,
 				     expected_bindings[c].column_index.index);
@@ -147,7 +147,7 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 		const uint16_t dst_slot = next_slot++;
 		if (!AppendColumnCastStep(src, dst, dst_slot, cast_prog))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: recursive CTE unsupported column cast phys %d -> %d on col %zu",
 				     static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 			return false;
@@ -170,7 +170,7 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 		return false;
 	if (!LayoutsCompatible(branch_layout, scan_layout))
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: recursive CTE branch layout mismatch (row_width %u vs %u)",
 			     branch_layout.row_width, scan_layout.row_width);
 		return false;
@@ -238,8 +238,8 @@ CompileBranchPlan(const yaap::PhysicalOperator &branch_op,
 		&param_binder,
 		sess.bundle.precompiled_cache.get(),
 		&sess.compile_error,
-		pg_yaap_parallel_max_workers > 1,
-		pg_yaap_hash_join_partition_probe,
+		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
+		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -311,8 +311,8 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte,
 		&param_binder,
 		sess.bundle.precompiled_cache.get(),
 		&sess.compile_error,
-		pg_yaap_parallel_max_workers > 1,
-		pg_yaap_hash_join_partition_probe,
+		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
+		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return false;
@@ -687,8 +687,8 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 	auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
 		&yaap::core::DefaultChunkAllocatorOps(), nullptr);
 	const bool multi_worker =
-		!bundle.requires_leader_only && pg_yaap_parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap_hash_join_partition_probe;
+		!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
+	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::map<size_t, ExternalCteSpool> dry_external_ctes;
 	std::string compile_err;
 

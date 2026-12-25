@@ -4,7 +4,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 #include <sys/resource.h>
@@ -151,9 +151,9 @@ GucTraceModeToLevel(int guc_mode) noexcept
 {
 	switch (guc_mode)
 	{
-		case YAAP_TRACE_BASIC:  return YaapTraceLevel::BASIC;
-		case YAAP_TRACE_DETAIL: return YaapTraceLevel::DETAIL;
-		case YAAP_TRACE_OFF:
+		case static_cast<int>(pg_yaap::ExecTraceMode::BASIC):  return YaapTraceLevel::BASIC;
+		case static_cast<int>(pg_yaap::ExecTraceMode::DETAIL): return YaapTraceLevel::DETAIL;
+		case static_cast<int>(pg_yaap::ExecTraceMode::OFF):
 		default:                return YaapTraceLevel::OFF;
 	}
 }
@@ -420,7 +420,7 @@ YaapTraceInitQuery(PipelineSharedControl *control,
                    dsa_area *dsa,
                    uint32_t num_workers)
 {
-	const YaapTraceLevel mode = GucTraceModeToLevel(pg_yaap_trace_mode);
+	const YaapTraceLevel mode = GucTraceModeToLevel(static_cast<int>(pg_yaap::GetExecRuntimeConfig().trace_mode));
 	if (mode == YaapTraceLevel::OFF)
 	{
 		g_yaap_trace_local = nullptr;
@@ -434,7 +434,7 @@ YaapTraceInitQuery(PipelineSharedControl *control,
 	}
 
 	const uint64_t per_slot_bytes =
-		static_cast<uint64_t>(std::max(1, pg_yaap_trace_buffer_mb)) * 1024u * 1024u;
+		static_cast<uint64_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().trace_buffer_mb)) * 1024u * 1024u;
 	const uint32_t capacity_per_slot =
 		static_cast<uint32_t>(per_slot_bytes / sizeof(YaapTraceEvent));
 

@@ -6,7 +6,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 
@@ -232,7 +232,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	auto &global = static_cast<DelimScanGlobalSourceState &>(input.global_state);
 	auto &local = static_cast<DelimScanLocalSourceState &>(input.local_state);
 	out.reset();
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		elog(LOG,
 			 "pg_yaap delim scan enter op=%p source_partition=%u partition_count=%u finalized=%d",
 			 static_cast<void *>(this),

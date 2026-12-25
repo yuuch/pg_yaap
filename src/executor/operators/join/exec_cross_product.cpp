@@ -7,7 +7,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -36,7 +36,7 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 {
 	if (ctx.control != nullptr && ctx.control->num_workers > 0)
 		return ExecutionWorkerCount(ctx);
-	return static_cast<uint32_t>(std::max(1, pg_yaap_parallel_max_workers));
+	return static_cast<uint32_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers));
 }
 
 static CrossProductSharedPayload *
@@ -728,7 +728,7 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	global.payload->finalized = true;
 	if (global.payload->combined_row_count == 0 && shared_channel() != nullptr)
 		pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 	{
 		yaap::postgres::InvokePgKernelCall([&]() {
 			ereport(LOG,
@@ -1083,7 +1083,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		op_state.current_input_drained = out.count > 0;
 	}
 
-	if (out.count > 0 && pg_yaap_trace_execution_path)
+	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap crossproduct execute worker=%d probe_rows=%u out_rows=%u build_rows=%u",
 				ctx.worker_index,
