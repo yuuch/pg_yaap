@@ -18,6 +18,8 @@ extern "C" {
 #include "runtime/runtime_dsm.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
+#include <algorithm>
+
 namespace pg_yaap::pipeline {
 
 using namespace window_detail;

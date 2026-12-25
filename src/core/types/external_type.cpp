@@ -1,5 +1,7 @@
 #include "types/external_type.hpp"
 
+#include <stdexcept>
+
 namespace yaap::core {
 
 size_t

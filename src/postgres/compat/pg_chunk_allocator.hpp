@@ -2,6 +2,8 @@
 
 #include "core/vector/data_chunk.hpp"
 
+#include <new>
+
 extern "C" {
 #include "utils/memutils.h"
 }
