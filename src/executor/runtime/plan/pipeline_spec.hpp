@@ -63,7 +63,10 @@ LookupChannelPayload(const SharedChannelState *channels,
 			const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
 }
 
-/* Per-pipeline scheduling flags packed inside PipelineSpec. */
+/* Per-pipeline scheduling flags packed inside PipelineSpec.
+ * kPipelineFlagExclusiveRun is not armed by any compiler lowering today;
+ * it drives the TaskScheduler's generic exclusive-run mutual exclusion and
+ * is exercised via PipelineGraphBuilder in tests/pipeline_event_dag.cpp. */
 inline constexpr uint8_t kPipelineFlagExclusiveRun = 1u << 0;
 
 /* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */

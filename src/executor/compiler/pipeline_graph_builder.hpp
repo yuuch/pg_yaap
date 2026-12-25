@@ -286,6 +286,11 @@ public:
 			gc.push_back(cid);
 	}
 
+	/* Caps worker parallelism for an entire MetaPipeline and optionally arms
+	 * exclusive-run scheduling (kPipelineFlagExclusiveRun).  No compiler
+	 * lowering arms this today; the capability and its TaskScheduler support
+	 * are kept generic and are exercised by tests/pipeline_event_dag.cpp
+	 * (TestPerPipelineConcurrencyCapAndExclusiveFlag). */
 	void SetMetaPipelineConcurrencyCap(uint32_t pid,
 	                                   uint32_t max_workers,
 	                                   uint8_t flags)

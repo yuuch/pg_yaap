@@ -612,7 +612,7 @@ private:
 };
 
 enum class RuntimeParamSourceKind : uint8_t {
-	PARAM_EXTERN   = 0,  /* PostgreSQL $1 .. $N (ParamListInfo) */
+	PARAM_EXTERN   = 0,  /* host session parameters, $1 .. $N */
 	SQL_VALUE_FUNC = 1,  /* CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_USER, etc. */
 };
 
@@ -620,8 +620,8 @@ struct RuntimeParamSpec {
 	RuntimeParamSourceKind kind = RuntimeParamSourceKind::PARAM_EXTERN;
 	uint8_t                _pad0 = 0;
 	uint16_t               slot_idx = 0;
-	uint32_t               param_id_or_op = 0;  /* 1-based paramid or SQLValueFunctionOp */
-	uint32_t               pg_type_tag = 0;
+	uint32_t               param_id_or_op = 0;  /* 1-based param id, or host SQL-value-function op tag */
+	uint32_t               host_type_tag = 0;   /* opaque ExternalTypeDesc::host_type_tag; interpreted by the host layer only */
 	int32_t                typmod = -1;
 	uint32_t               collation_tag = 0;
 	LogicalType            target_type{};

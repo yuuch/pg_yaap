@@ -29,13 +29,13 @@ inline constexpr int64_t kPgTimestampInfinity = std::numeric_limits<int64_t>::ma
 inline constexpr int64_t kPgTimestampNegInfinity = std::numeric_limits<int64_t>::min();
 
 inline bool
-PgDateIsInfinite(int32_t pg_date) noexcept
+DateIsInfinite(int32_t pg_date) noexcept
 {
 	return pg_date == kPgDateInfinity || pg_date == kPgDateNegInfinity;
 }
 
 inline bool
-PgTimestampIsInfinite(int64_t ts) noexcept
+TimestampIsInfinite(int64_t ts) noexcept
 {
 	return ts == kPgTimestampInfinity || ts == kPgTimestampNegInfinity;
 }
@@ -51,7 +51,7 @@ inline constexpr int64_t kPgDateMin = -static_cast<int64_t>(kPostgresEpochJDate)
 inline constexpr int64_t kPgDateEnd = 2147483494LL - kPostgresEpochJDate; /* exclusive */
 
 inline bool
-PgDateIsInValidRange(int64_t pg_date) noexcept
+DateIsInValidRange(int64_t pg_date) noexcept
 {
 	return pg_date >= kPgDateMin && pg_date < kPgDateEnd;
 }
@@ -255,7 +255,7 @@ inline int64_t
 DateTruncTimestampVal(int64_t ts, DateTruncUnit unit)
 {
 	/* date_trunc() of an infinite timestamp is the timestamp itself. */
-	if (PgTimestampIsInfinite(ts))
+	if (TimestampIsInfinite(ts))
 		return ts;
 	int64_t unit_us = 0;
 	switch (unit)
@@ -332,11 +332,11 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool n_const = arena.IsConstant(days_op.slot);
 	auto eval_scalar = [](int32_t d, int32_t delta) -> int32_t {
 		/* Adding or subtracting days leaves an infinite date unchanged. */
-		if (PgDateIsInfinite(d))
+		if (DateIsInfinite(d))
 			return d;
 		int32_t out = 0;
 		if (YAAP_UNLIKELY(Op::Overflow(d, delta, &out)) ||
-			YAAP_UNLIKELY(!PgDateIsInValidRange(out)))
+			YAAP_UNLIKELY(!DateIsInValidRange(out)))
 			Op::ThrowOverflow();
 		return out;
 	};
@@ -385,12 +385,12 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		operand_range(date_op, d_const, d_lo, d_hi) &&
 		operand_range(days_op, n_const, n_lo, n_hi) &&
 		d_lo <= d_hi && n_lo <= n_hi &&
-		PgDateIsInValidRange(d_lo) && PgDateIsInValidRange(d_hi))
+		DateIsInValidRange(d_lo) && DateIsInValidRange(d_hi))
 	{
 		const bool is_add = std::is_same_v<Op, DateAddOp>;
 		const int64_t lo = is_add ? d_lo + n_lo : d_lo - n_hi;
 		const int64_t hi = is_add ? d_hi + n_hi : d_hi - n_lo;
-		if (PgDateIsInValidRange(lo) && PgDateIsInValidRange(hi))
+		if (DateIsInValidRange(lo) && DateIsInValidRange(hi))
 		{
 			BinaryExecuteChecked<Op, int32_t>(ctx, batch, date_op, days_op, step.out);
 			return;
@@ -460,8 +460,8 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
 	auto input_is_infinite = [](int64_t in_v) {
-		return IsTimestamp ? PgTimestampIsInfinite(in_v)
-						   : PgDateIsInfinite(static_cast<int32_t>(in_v));
+		return IsTimestamp ? TimestampIsInfinite(in_v)
+						   : DateIsInfinite(static_cast<int32_t>(in_v));
 	};
 	/* Whole-unit value, used by the non-decimal output banks. */
 	auto whole_val = [field](int64_t in_v) -> int64_t {
@@ -564,7 +564,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 				if (in_has && !out_v->row_is_valid(row))
 					continue;
 				const int32_t dv = d_ptr[row];
-				if (YAAP_UNLIKELY(PgDateIsInfinite(dv)))
+				if (YAAP_UNLIKELY(DateIsInfinite(dv)))
 				{
 					/* EXTRACT from an infinite date: year is infinite, month/day are NULL. */
 					if (field != DatetimeField::YEAR)
@@ -587,7 +587,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 				if (in_has && !out_v->row_is_valid(row))
 					continue;
 				const int32_t dv = d_ptr[row];
-				if (YAAP_UNLIKELY(PgDateIsInfinite(dv)))
+				if (YAAP_UNLIKELY(DateIsInfinite(dv)))
 				{
 					if (field != DatetimeField::YEAR)
 					{

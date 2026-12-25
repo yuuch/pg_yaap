@@ -407,7 +407,7 @@ RuntimeParamCollector::Bind(const yaap::Expression &expr,
 			return false;
 		spec.kind = yaap::core::RuntimeParamSourceKind::PARAM_EXTERN;
 		spec.param_id_or_op = p->param_id;
-		spec.pg_type_tag = p->type_tag;
+		spec.host_type_tag = p->type_tag;
 		spec.typmod = p->typmod;
 		spec.collation_tag = p->collation_tag;
 		spec.target_type = p->return_type;
@@ -417,7 +417,7 @@ RuntimeParamCollector::Bind(const yaap::Expression &expr,
 		const auto *sv = static_cast<const yaap::BoundSqlValueExpression *>(&expr);
 		spec.kind = yaap::core::RuntimeParamSourceKind::SQL_VALUE_FUNC;
 		spec.param_id_or_op = sv->op_tag;
-		spec.pg_type_tag = sv->type_tag;
+		spec.host_type_tag = sv->type_tag;
 		spec.typmod = sv->typmod;
 		spec.collation_tag = 0;
 		spec.target_type = sv->return_type;
@@ -439,7 +439,7 @@ RuntimeParamCollector::Bind(const yaap::Expression &expr,
 	{
 		if (existing.kind == spec.kind &&
 			existing.param_id_or_op == spec.param_id_or_op &&
-			existing.pg_type_tag == spec.pg_type_tag &&
+			existing.host_type_tag == spec.host_type_tag &&
 			existing.typmod == spec.typmod &&
 			existing.collation_tag == spec.collation_tag &&
 			existing.target_type.ExactEquals(spec.target_type))
@@ -505,7 +505,7 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 		{
 			eval_ok = EvalBoundParamSpec(
 				spec.param_id_or_op,
-				spec.pg_type_tag,
+				spec.host_type_tag,
 				spec.typmod,
 				spec.collation_tag,
 				spec.target_type,
@@ -517,7 +517,7 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 		{
 			eval_ok = EvalSqlValueFunctionSpec(
 				spec.param_id_or_op,
-				spec.pg_type_tag,
+				spec.host_type_tag,
 				spec.typmod,
 				spec.target_type,
 				reg,
