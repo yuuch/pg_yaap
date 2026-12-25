@@ -150,10 +150,26 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	uint32_t parts = 1;
 	if (n_part_keys > 0)
 	{
-		/* Keep 64 hash buckets even under tight memory_limit to minimize
-		 * partition-key hash collisions; AcquireWindowTdcAppendSlot bounds
-		 * resident writable tails via LRU tail spilling under pressure. */
 		parts = 64u;
+		auto *budget = ResolveWindowBufferState(ctx);
+		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
+		if (budget != nullptr && budget->hard_limit > 0 && ctx.control != nullptr)
+		{
+			/* Bound worst-case concurrent writable tails (workers * parts * seg_bytes)
+			 * to <= 25% of hard_limit while preserving 64 buckets whenever headroom allows. */
+			const dsa_pointer base_arena = ctx.control->shared_segment_arena_root;
+			const auto *arena = DsaPointerIsValid(base_arena)
+				? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, base_arena)
+				: nullptr;
+			const uint64_t seg_bytes = (arena != nullptr && arena->segment_size > 0)
+				? static_cast<uint64_t>(arena->segment_size)
+				: (256ULL * 1024ULL);
+			const uint64_t max_tail_bytes = budget->hard_limit / 4u;
+			const uint64_t denom = workers * seg_bytes;
+			const uint64_t fit_parts = (denom > 0) ? (max_tail_bytes / denom) : 64u;
+			while (parts > 4u && parts > fit_parts)
+				parts >>= 1;
+		}
 	}
 	payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
 	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));

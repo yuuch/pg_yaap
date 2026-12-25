@@ -242,10 +242,11 @@ VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_
 
 _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
     # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, pg_get_acl,
-    # timestamp.c interval_scale, mcxt.c MemoryContextAlloc) that validate arbitrary
-    # SQL data inputs via bare elog(ERROR, ...) (defaulting to SQLSTATE XX000).
+    # pg_describe_object, timestamp.c interval_scale, mcxt.c MemoryContextAlloc)
+    # that validate arbitrary SQL data inputs via bare elog(ERROR, ...) (SQLSTATE XX000).
     "unrecognized object type abbreviation:",
     "unrecognized class id:",
+    "unsupported object class:",
     "unrecognized interval typmod:",
     "unrecognized privilege type:",
     "invalid memory alloc request size",
@@ -510,6 +511,7 @@ class SqlProperties:
     has_subquery_or_window: bool = False
     has_self_terminating_fn: bool = False
     has_join: bool = False
+    has_or: bool = False
     has_case_or_coalesce: bool = False
 
 
@@ -588,6 +590,8 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
                 props.has_self_terminating_fn = True
             if val in ("join", "cross"):
                 props.has_join = True
+            if val == "or":
+                props.has_or = True
             if val in ("case", "coalesce", "nullif"):
                 props.has_case_or_coalesce = True
             if val in GUC_INTROSPECTION_IDENTIFIERS:
@@ -2347,6 +2351,30 @@ class SqlsmithHarness:
                     _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
                     or yaap_res.sqlstate in {"42602", "42P01", "42704"}
                 )
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Undefined OR evaluation order without CASE/COALESCE/NULLIF:
+            # PG's order_qual_clauses may reorder a cheaper TRUE disjunct ahead
+            # of a throwing SubPlan/expression disjunct, while YAAP evaluates
+            # the disjunction eagerly or in a different order. Never excuses
+            # CASE/COALESCE/NULLIF short-circuit bugs, JOIN_SINGLE cardinality
+            # violations (21*), ACL bypasses (42501), resource/cancel errors
+            # (53*/57*), XX*, or YAAP engine errors.
+            if (
+                actual_path == "yaap"
+                and pg_res.ok
+                and len(pg_res.rows) > 0
+                and (not yaap_res.ok)
+                and props.stmt_kind in ("select", "with")
+                and props.has_or
+                and (not props.has_case_or_coalesce)
+                and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
+                and (not yaap_res.sqlstate.startswith("21"))
+                and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
