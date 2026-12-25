@@ -585,9 +585,57 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 		}
 	}
 	/* Full segments are already spilled immediately on seal when over soft_limit.
-	 * Only seal/spill partially-filled active tails below if allocating a new
-	 * segment actually hits the hard memory budget; eager tail eviction would
-	 * fragment partitions into many mostly-empty 256 KB segments. */
+	 * Under soft/hard memory pressure, proactively cap this worker's concurrent
+	 * WRITABLE_LOCAL tails (and evict published segments when nearing hard_limit)
+	 * BEFORE allocating a new segment, because YaapSharedSegmentArenaAllocate
+	 * raises ERRCODE_OUT_OF_MEMORY directly when its hard charge fails. */
+	bool needs_new_seg = !writer.active.IsValid();
+	if (!needs_new_seg)
+	{
+		auto *cur_seg = buffer::YaapSharedSegmentResolve(
+			ctx.dsa, writer.arena_dp, writer.active);
+		needs_new_seg = (cur_seg == nullptr ||
+			pg_atomic_read_u32(&cur_seg->state) !=
+				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL));
+	}
+	if (needs_new_seg && budget != nullptr && ctx.control != nullptr &&
+	    buffer::YaapBufferOverSoftLimit(budget))
+	{
+		uint32_t active_tails = 0;
+		for (uint32_t p = 0; p < local.writers.size(); ++p)
+		{
+			if (p == part || !local.initialized[p] || !local.writers[p].active.IsValid())
+				continue;
+			auto *seg = buffer::YaapSharedSegmentResolve(
+				ctx.dsa, local.writers[p].arena_dp, local.writers[p].active);
+			if (seg != nullptr &&
+				pg_atomic_read_u32(&seg->state) ==
+					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			{
+				++active_tails;
+			}
+		}
+		const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
+		const uint64_t hard = budget->hard_limit;
+		uint32_t max_other_tails = 4u;
+		if (hard > 0 && resident * 4u >= hard * 3u)
+			max_other_tails = 0u;
+		else if (hard > 0 && resident * 2u >= hard)
+			max_other_tails = 1u;
+		while (active_tails > max_other_tails && evict_oldest_other_tail())
+			--active_tails;
+		if (max_other_tails == 0u)
+		{
+			(void) buffer::YaapSegmentEvictFromArenas(
+				ctx.dsa,
+				budget,
+				ctx.control->large_shared_segment_arena_root,
+				ctx.control->shared_segment_arena_root,
+				&ctx.control->spill_fileset,
+				ctx.mcxt,
+				1024u * 1024u);
+		}
+	}
 	buffer::YaapSegmentedRowHandle handle{};
 	if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
 	{

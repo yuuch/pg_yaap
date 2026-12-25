@@ -5772,6 +5772,53 @@ ANALYZE r513_ext;
         workers_list=(1, 2),
     )
 
+    # #189: scale() inspects PG's dynamic varlena dscale; delegate unconstrained/synthetic-scale args to PG
+    assert_parity(
+        'r516_issue189_scale_of_bounded_variance_delegates',
+        'SELECT pg_catalog.scale(CAST(pg_catalog.numeric_uminus('
+        '         CAST((SELECT pg_catalog.variance(i4) FROM r513_ext) AS numeric)) AS numeric)) '
+        'FROM r513_ext AS ref_0 '
+        'ORDER BY ref_0.id LIMIT 3;',
+        expect_yaap=False,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r516_issue189_scale_of_declared_column_stays_yaap',
+        'SELECT ref_0.id, pg_catalog.scale(ref_0.d38) '
+        'FROM r513_ext AS ref_0 '
+        'ORDER BY ref_0.id;',
+        expect_yaap=True,
+        extra_setup=force_bounded,
+        workers_list=(1, 2),
+    )
+
+    # #191: Partitioned rank-limit WINDOW under tight memory_limit/soft_limit spills tails cleanly (no 53200)
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS r516_c4097, r516_reg CASCADE;
+CREATE TABLE r516_c4097 (id int NOT NULL, grp int NOT NULL, val bigint);
+INSERT INTO r516_c4097 SELECT g, g % 16, g * 5 FROM generate_series(1, 4097) g;
+CREATE TABLE r516_reg (r_regionkey int NOT NULL, r_name text);
+INSERT INTO r516_reg VALUES (0,'AFRICA'),(1,'AMERICA'),(2,'ASIA'),(3,'EUROPE'),(4,'MIDDLE EAST');
+ANALYZE r516_c4097, r516_reg;
+""")
+    assert_parity(
+        'r516_issue191_window_tight_memory_spill_no_oom',
+        'SELECT count(*) FROM r516_c4097 AS ref_0, '
+        'LATERAL (SELECT ref_1.r_regionkey FROM r516_reg AS ref_1 '
+        '         WHERE ref_1.r_regionkey <> ref_0.id LIMIT 92) AS subq_0;',
+        expect_yaap=True,
+        extra_setup=(
+            force_bounded
+            + "SET pg_yaap.memory_limit = '64';\n"
+            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
+            + "SET pg_yaap.leader_participation = 'off';\n"
+        ),
+        workers_list=(1, 4),
+    )
+
     # Post-PR #175 architectural review regressions:
     # (a) Untyped CASE mixing 32-integer-digit NUMERIC(38, 6) and 10-scale NUMERIC(20, 10)
     #     exceeds 38 combined fixed-point digits (42 > 38) and must delegate cleanly

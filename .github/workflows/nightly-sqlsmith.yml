@@ -44,7 +44,7 @@ jobs:
   build:
     name: Build pg_yaap (Release+JIT & Debug) and SQLsmith
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     outputs:
       base_seed: ${{ steps.resolve-seed.outputs.base_seed }}
     steps:

@@ -1241,6 +1241,49 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         out_case = h_case.evaluate_statement(sql_case_join, analyze_sql_determinism(sql_case_join), recover_on_crash=False)
         self.assertEqual(out_case.category, BUG_ERROR_MISMATCH)
 
+        # #188: pg_describe_object() bare elog(ERROR) XX000 ("unsupported object class: <n>") skips cleanly.
+        sql_desc_xx = (
+            "SELECT NULL FROM pg_catalog.pg_ts_config_map s TABLESAMPLE system(9.9) "
+            "WHERE (SELECT NULL::jsonb) ? pg_catalog.pg_describe_object(s.mapcfg, s.mapcfg, s.maptokentype)"
+        )
+        h_desc_xx = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unsupported object class: 13274"),
+        )
+        out_desc_xx = h_desc_xx.evaluate_statement(sql_desc_xx, analyze_sql_determinism(sql_desc_xx), recover_on_crash=False)
+        self.assertEqual(out_desc_xx.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_desc_xx.bug_status)
+
+        # #190: Undefined OR evaluation order without CASE/COALESCE/NULLIF skips cleanly,
+        # while broken CASE short-circuiting with OR and 21000 cardinality violations still fail.
+        sql_or_eval = (
+            "SELECT NULL FROM rq.fanout_j1 r0 "
+            "WHERE pg_catalog.tsrange(NULL, (SELECT ts FROM rq.type_extremes)) @> pg_catalog.tsmultirange() "
+            "OR r0.k1 IS NOT NULL"
+        )
+        h_or = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)]),
+            yaap_res=SessionResult(ok=False, sqlstate="42601", error_msg="invalid range bound flags"),
+        )
+        out_or = h_or.evaluate_statement(sql_or_eval, analyze_sql_determinism(sql_or_eval), recover_on_crash=False)
+        self.assertEqual(out_or.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_or.bug_status)
+
+        h_or_card = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)]),
+            yaap_res=SessionResult(ok=False, sqlstate="21000", error_msg="more than one row returned by a subquery"),
+        )
+        out_or_card = h_or_card.evaluate_statement(sql_or_eval, analyze_sql_determinism(sql_or_eval), recover_on_crash=False)
+        self.assertEqual(out_or_card.category, BUG_ERROR_MISMATCH)
+
+        sql_or_case = "SELECT NULL FROM t WHERE (CASE WHEN t.id = 0 THEN 1 / t.id > 0 ELSE false END) OR t.id > 0"
+        h_or_case = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)]),
+            yaap_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+        )
+        out_or_case = h_or_case.evaluate_statement(sql_or_case, analyze_sql_determinism(sql_or_case), recover_on_crash=False)
+        self.assertEqual(out_or_case.category, BUG_ERROR_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()
