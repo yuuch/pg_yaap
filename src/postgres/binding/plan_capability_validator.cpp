@@ -1763,15 +1763,18 @@ ValidateWithTiesLimits(const yaap::PhysicalOperator &op)
 }  // namespace
 
 CapabilityValidationResult
-PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const TypeRegistry &reg)
+PlanCapabilityValidator::Validate(const yaap::PhysicalPlan &plan)
 {
+	if (plan.Empty())
+		return Reject("null physical plan");
+	const yaap::PhysicalOperator &root = *plan.root;
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
 	bool used_live_sample = false;
 	BigintLineageMap bigint_lineage;
 	CollectBigintColumnLineage(root, bigint_lineage);
-	auto res = ValidateNode(root, reg, bigint_lineage, used_live_sample);
+	auto res = ValidateNode(root, plan.type_registry, bigint_lineage, used_live_sample);
 	if (res.supported)
 		res.used_live_heap_sample = used_live_sample;
 	return res;

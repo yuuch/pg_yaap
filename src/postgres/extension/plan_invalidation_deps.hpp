@@ -3,11 +3,17 @@
 #include <cstdint>
 #include <vector>
 
-#include "compiler/optimizer_plan_bundle.hpp"
+#include "optimizer/physical/physical_plan.hpp"
 
 namespace pg_yaap {
 
+struct PgPlanHostMetadata;
+
 void AppendUniquePlanOid(std::vector<uint32_t> &dst, uint32_t oid);
-void CollectOptimizerPlanDeps(yaap::PhysicalOperator *root, OptimizerPlanBundle &bundle);
+
+/* Populates invalidation & ACL OIDs in `host_meta` from `plan`.
+ * Returns true if any expression in `plan` requires LEADER_ONLY execution. */
+bool CollectOptimizerPlanDeps(const yaap::PhysicalPlan &plan,
+                              PgPlanHostMetadata &host_meta);
 
 }  // namespace pg_yaap

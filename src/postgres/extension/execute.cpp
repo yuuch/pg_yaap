@@ -100,24 +100,26 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		state->plan_physical_compile_ns = 0;
 		state->exec_runtime_bind_ns = 0;
 
-		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
-			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
-		if (optimizer_bundle == nullptr)
+		pg_yaap::RegisteredOptimizerPlan *registered_plan =
+			pg_yaap::LookupRegisteredOptimizerPlan(queryDesc->plannedstmt);
+		if (registered_plan == nullptr)
 			YAAP_ERROR("pg_yaap: no optimizer physical plan bundle registered for execution");
+		pg_yaap::OptimizerPlanBundle &optimizer_bundle = registered_plan->bundle;
+		const pg_yaap::PgPlanHostMetadata &host_meta = registered_plan->host_meta;
 
 		MemoryContextSwitchTo(old_context);
-		yaap::postgres::CheckHostFunctionExecuteAcls(optimizer_bundle->acl_check_func_oids);
+		yaap::postgres::CheckHostFunctionExecuteAcls(host_meta.acl_check_func_oids);
 		MemoryContextSwitchTo(state->context);
 
-		state->requires_leader_only = optimizer_bundle->requires_leader_only;
-		state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
-		state->plan_physical_plan_ns = optimizer_bundle->timings.physical_plan_ns;
-		state->plan_physical_compile_ns = optimizer_bundle->timings.physical_compile_ns;
-		if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
+		state->requires_leader_only = optimizer_bundle.requires_leader_only;
+		state->plan_logical_opt_ns = host_meta.timings.logical_opt_ns;
+		state->plan_physical_plan_ns = host_meta.timings.physical_plan_ns;
+		state->plan_physical_compile_ns = host_meta.timings.physical_compile_ns;
+		if (pg_yaap::PlanContainsRecursiveCte(optimizer_bundle))
 		{
 			if (pg_yaap_trace_hooks)
 			{
-				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
+				const std::string desc = pg_yaap::DescribeOptimizerPlan(optimizer_bundle);
 				const char *desc_cstr = desc.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
 					elog(LOG,
@@ -144,7 +146,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		{
 			if (pg_yaap_trace_hooks)
 			{
-				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
+				const std::string desc = pg_yaap::DescribeOptimizerPlan(optimizer_bundle);
 				const char *desc_cstr = desc.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
 					elog(LOG,
@@ -157,11 +159,11 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			yaap::core::RuntimeValueResolver runtime_resolver =
 				[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
 					return pg_yaap::EvalOptimizerRuntimeExpr(
-						queryDesc, optimizer_bundle->type_registry, expr, out_val);
+						queryDesc, optimizer_bundle.physical_plan.type_registry, expr, out_val);
 				};
 			std::vector<yaap::core::RuntimeParamSpec> param_specs;
 			compiled_plan = pg_yaap::CompileOptimizerPlan(
-				*optimizer_bundle,
+				optimizer_bundle,
 				state->requires_leader_only,
 				&runtime_resolver,
 				param_specs,
@@ -169,7 +171,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			if (!compiled_plan.empty())
 			{
 				if (!pg_yaap::BindAndPublishRuntimeParams(
-						queryDesc, state, optimizer_bundle->type_registry, param_specs))
+						queryDesc, state, optimizer_bundle.physical_plan.type_registry, param_specs))
 				{
 					compiled_plan = yaap::core::FrozenCompiledPlan{};
 					if (compile_error.empty())
