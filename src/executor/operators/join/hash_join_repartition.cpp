@@ -149,7 +149,7 @@ CreateSubPartitionBatch(ExecCtx &ctx,
 	batch->hash_capacity = plan.capacity;
 	batch->segment_count = plan.segments;
 	batch->segment_map_count = plan.map_count;
-	batch->is_subpartition = 1;
+	batch->batch_kind = HashJoinBatchKind::SUB_PARTITION;
 	batch->sub_build_key_first_dp = item.build_key_first_dp;
 	batch->sub_build_row_first_dp = build->build_rows_use_keys
 		? item.build_key_first_dp
@@ -240,6 +240,7 @@ CreateSubPartitionBatch(ExecCtx &ctx,
 	}
 	auto *pairs = Pairs(ctx, p);
 	pairs[part] = ProbePair{0, 0, 0, item.probe_rows};
+	ValidateHashJoinBatch(batch);
 	return dp;
 }
 
@@ -249,9 +250,9 @@ ReleaseActiveSkewWindow(ExecCtx &ctx,
                         ProbePayload *p,
                         bool retire_remaining)
 {
-	if (p == nullptr || !p->skew_active)
+	if (!IsSkewWindowActive(p))
 		return;
-	if (retire_remaining && build != nullptr && DsaPointerIsValid(p->skew_chunks_dp)) {
+	if (retire_remaining && build != nullptr) {
 		auto *chunks = static_cast<SkewBuildChunkDesc *>(dsa_get_address(ctx.dsa, p->skew_chunks_dp));
 		for (uint32_t i = p->skew_chunk_idx; i < p->skew_chunk_count; ++i)
 			RetireSubPartitionBuild(ctx, build, chunks[i].build_key_first_dp, chunks[i].build_row_first_dp);
@@ -288,7 +289,6 @@ ReleaseActiveSkewWindow(ExecCtx &ctx,
 	p->skew_chunk_idx = 0;
 	p->skew_chunk_count = 0;
 	p->skew_probe_rows = 0;
-	p->skew_active = false;
 }
 
 void
@@ -598,7 +598,7 @@ StartSkewedSubPartitionChunks(ExecCtx &ctx,
 		p->skew_probe_state_words = 0;
 		p->skew_state_charged_bytes = 0;
 	}
-	p->skew_active = true;
+	Assert(DsaPointerIsValid(p->skew_chunks_dp));
 	yaap::postgres::InvokePgKernelCall([&]() {
 		elog(DEBUG1,
 			 "pg_yaap: hash join chunked skewed build part=%u total_build_rows=%u -> %u bounded windows",
@@ -612,7 +612,7 @@ CreateSkewChunkBatch(ExecCtx &ctx,
                      HashJoinSharedPayload *build,
                      ProbePayload *p)
 {
-	Assert(p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
+	Assert(IsSkewWindowActive(p) && p->skew_chunk_idx < p->skew_chunk_count);
 	const uint32_t idx = p->skew_chunk_idx++;
 	const bool is_final = (p->skew_chunk_idx >= p->skew_chunk_count);
 	const auto *chunks = static_cast<const SkewBuildChunkDesc *>(
@@ -632,10 +632,11 @@ CreateSkewChunkBatch(ExecCtx &ctx,
 	const dsa_pointer dp = CreateSubPartitionBatch(ctx, join, build, p, chunk_item);
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
 	batch->batch_kind = (p->skew_chunk_count <= 1)
-		? HashJoinBatchKind::NORMAL
+		? HashJoinBatchKind::SUB_PARTITION
 		: (is_final ? HashJoinBatchKind::SKEW_FINAL : HashJoinBatchKind::SKEW_INTERMEDIATE);
 	batch->skew_probe_state_dp = (p->skew_chunk_count > 1) ? p->skew_probe_state_dp : InvalidDsaPointer;
 	batch->skew_probe_state_words = (p->skew_chunk_count > 1) ? p->skew_probe_state_words : 0;
+	ValidateHashJoinBatch(batch);
 
 	auto *chains = Chains(ctx, p);
 	auto *saved_chains = static_cast<ProbeChain *>(dsa_get_address(ctx.dsa, p->skew_saved_chains_dp));

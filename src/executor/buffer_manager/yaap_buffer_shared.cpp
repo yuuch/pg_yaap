@@ -183,7 +183,6 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
 	state->global_hard_limit = global_hard_limit;
 	pg_atomic_init_u64(&state->resident_bytes, 0);
 	pg_atomic_init_u64(&state->global_charged_bytes, 0);
-	pg_atomic_init_u64(&state->committed_bytes, 0);
 	pg_atomic_init_u64(&state->spill_bytes, 0);
 	pg_atomic_init_u64(&state->peak_resident_bytes, 0);
 	pg_atomic_init_u64(&state->allocation_count, 0);

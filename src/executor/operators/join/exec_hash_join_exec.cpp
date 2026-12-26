@@ -776,6 +776,7 @@ void
 ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id)
 {
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+	ValidateHashJoinBatch(batch);
 	auto *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
 	if (payload == nullptr || !IsHashJoinPairedProbeBuild(payload) || partition_id >= payload->build_partition_count || partition_id >= 64 ||
 		((batch->partition_mask >> partition_id) & 1u) == 0 || batch->hash_capacity == 0 ||
@@ -946,7 +947,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			YAAP_ERROR("pg_yaap: batch hash join chain has excess rows");
 	};
 	uint64_t expected_rows = 0;
-	if (batch->is_subpartition != 0) {
+	if (IsSubPartitionBatch(batch)) {
 		expected_rows = batch->row_count;
 		if (batch->row_count > 0) {
 			ChainCursor keys;
@@ -1626,6 +1627,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		YAAP_ERROR("pg_yaap: hash join payload used after release");
 	auto *batch = DsaPointerIsValid(op_state.batch_dp)
 		? static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, op_state.batch_dp)) : nullptr;
+	if (batch != nullptr)
+		ValidateHashJoinBatch(batch);
 	const HashJoinProbeMode probe_mode = ResolveHashJoinProbeMode(payload, batch);
 	const bool partitioned_build = IsPartitionedProbeMode(probe_mode);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)

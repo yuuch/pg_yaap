@@ -222,7 +222,8 @@ void ResizeAhtForTdc(ExecCtx &ctx,
     TupleDataCollection *tdc,
     const TupleDataLayout *layout,
     dsa_pointer *aht_dp,
-    uint32_t extra_rows = 0);
+    uint32_t extra_rows = 0,
+    dsa_pointer segment_arena_dp = InvalidDsaPointer);
 void GrowTdcForPartition(ExecCtx &ctx,
     dsa_pointer layout_dp,
     const TupleDataLayout *layout,

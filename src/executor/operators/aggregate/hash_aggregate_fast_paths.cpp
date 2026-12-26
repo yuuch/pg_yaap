@@ -1092,7 +1092,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, group_part.aht_dp),
 				group_tdc, local.layout, in, inputs.data(), count, results.data());
 			if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, group_part.aht_dp), group_tdc))
-				ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, local.layout, &group_part.aht_dp);
+				ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, local.layout, &group_part.aht_dp,
+					0, group_part.segment_arena_dp);
 
 			const bool decimal_special_input = DecimalAggInputMayHaveSpecial(local.layout, in);
 			/* Update all non-distinct aggregates on the canonical group rows. */
@@ -1181,13 +1182,15 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 						ctx, d_layout_dp, d_layout, distinct_part,
 						in, distinct_rows.data(), distinct_count, "shared distinct-key");
 					ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-						d_layout, &distinct_part.aht_dp, distinct_count);
+						d_layout, &distinct_part.aht_dp, distinct_count,
+						distinct_part.segment_arena_dp);
 					AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, distinct_part.aht_dp),
 						distinct_tdc, d_layout, in, distinct_inputs.data(),
 						distinct_count, distinct_results.data());
 					if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, distinct_part.aht_dp), distinct_tdc))
 						ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-							d_layout, &distinct_part.aht_dp);
+							d_layout, &distinct_part.aht_dp, 0,
+							distinct_part.segment_arena_dp);
 
 					group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
 					for (uint16_t i = 0; i < distinct_count; ++i)
@@ -1867,7 +1870,9 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 				part.tdc_dp,
 				tdc,
 				local.distinct_layout,
-				&part.aht_dp);
+				&part.aht_dp,
+				0,
+				part.segment_arena_dp);
 		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -2263,7 +2268,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			}
 			const uint16_t hits = AggregateHashTableProbeOnlyBatch(
 				aht, tdc, local.layout, in, probe_inputs.data(), probe_count, probe_results.data());
-			if (!local.local_aht_frozen_verified)
+			if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN)
 			{
 				local.frozen_probe_count += probe_count;
 				local.frozen_hit_count += hits;
@@ -2354,7 +2359,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 					RecordInsertedHashAggTopNKey(topn_filter, global, local, in, key_slot, probe_results[i].row_idx);
 			}
 		}
-		if (!local.local_aht_checked)
+		if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED)
 		{
 			local.local_probe_count += probe_count;
 			for (uint16_t i = 0; i < probe_count; ++i)
@@ -2366,7 +2371,9 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				part.tdc_dp,
 				tdc,
 				local.layout,
-				&part.aht_dp);
+				&part.aht_dp,
+				0,
+				part.segment_arena_dp);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
 				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
@@ -2409,8 +2416,8 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 		local.direct_code_to_slot.swap(empty);
 	};
 
-	if (local.local_aht_bypassed ||
-	    local.local_aht_frozen ||
+	if ((local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED &&
+	     local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::PREAGGREGATE) ||
 	    DecimalAggInputMayHaveSpecial(local.layout, in))
 	{
 		disable_fast_path();
@@ -2625,7 +2632,8 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 					aht->capacity,
 					static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + 1u))
 			{
-				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp);
+				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp,
+					0, part.segment_arena_dp);
 				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 				aht = ResolveAht(ctx.dsa, part.aht_dp);
 			}
@@ -2635,7 +2643,8 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			AggregateHashTableFindOrInsertBatch(
 				aht, tdc, local.layout, in, &probe_in, 1u, &probe_out);
 			if (AggregateHashTableShouldResize(aht, tdc))
-				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp);
+				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp,
+					0, part.segment_arena_dp);
 
 			slot = local.direct_short_str_count++;
 			local.direct_short_str_slots[slot] = {part_idx, probe_out.canonical_row_idx};

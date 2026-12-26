@@ -8,10 +8,10 @@ namespace pg_yaap::pipeline::hash_agg_detail {
 void
 MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t min_probes)
 {
-	if (local.local_aht_checked || local.local_aht_bypassed || local.local_aht_frozen ||
+	if (local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED ||
 		local.local_probe_count < min_probes)
 		return;
-	local.local_aht_checked = true;
+	local.local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::PREAGGREGATE;
 	if (local.has_distinct_count ||
 		local.partition_count == 0 || local.local_partitions == nullptr ||
 		local.layout == nullptr || local.layout->row_width == 0 ||
@@ -39,7 +39,7 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 	if (local.local_insert_count * 20u >= local.local_probe_count * 19u)
 	{
 		local.topn_can_record = false;
-		local.local_aht_bypassed = true;
+		local.local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::BYPASS;
 		for (uint32_t p = 0; p < local.partition_count; ++p)
 		{
 			HashAggPartition &part = local.local_partitions[p];
@@ -79,25 +79,25 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 				}
 			}
 		}
-		local.local_aht_frozen = any_frozen;
-		local.local_aht_bypassed = !any_frozen;
+		local.local_aht_state = any_frozen
+			? HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN
+			: HashAggLocalSinkState::HashAggLocalAdaptiveState::BYPASS;
 	}
 }
 
 void
 MaybePromoteFrozenLocalAhtToBypass(ExecCtx &ctx, HashAggLocalSinkState &local)
 {
-	if (!local.local_aht_frozen || local.local_aht_frozen_verified ||
+	if (local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN ||
 		local.frozen_probe_count < 65536u)
 		return;
-	local.local_aht_frozen_verified = true;
+	local.local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN_VERIFIED;
 	/* If hit rate on the frozen working set falls below 5% (e.g. clustered/sorted
 	 * stream whose warmup keys never recur), drop probe overhead and promote to
 	 * pure bypass while keeping the already-accumulated unique local TDC rows. */
 	if (local.frozen_hit_count * 20u >= local.frozen_probe_count)
 		return;
-	local.local_aht_frozen = false;
-	local.local_aht_bypassed = true;
+	local.local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::BYPASS;
 	for (uint32_t p = 0; p < local.partition_count; ++p)
 	{
 		HashAggPartition &part = local.local_partitions[p];

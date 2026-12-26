@@ -898,7 +898,6 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->partitions_dp = InvalidDsaPointer;
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
 	pg_atomic_init_u32(&payload->finalize_partitions_done, 0);
-	payload->combined = false;
 	const HashJoinOutputColumnDesc *output_columns = output_columns_;
 	const uint16_t output_column_count = output_column_count_;
 	const uint16_t n_filter_inputs = n_filter_inputs_;
@@ -1961,7 +1960,6 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			LWLockRelease(&global.payload->mutex);
 		}
 
-		global.payload->combined = true;
 		return SinkCombineResultType::FINISHED;
 	}
 
@@ -2172,7 +2170,6 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		if (combined_total_rows > UINT32_MAX)
 			YAAP_ERROR("pg_yaap: partitioned segmented hash join row count overflow");
 		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
-		payload->combined = true;
 		FinalizeAllHashJoinRuntimeFilters(global);
 		payload->finalized = true;
 		global.finalized = true;
@@ -2203,7 +2200,6 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			}
 			if (rows > UINT32_MAX) YAAP_ERROR("pg_yaap: paired build row count overflow");
 			global.payload->segmented_row_count = static_cast<uint32_t>(rows);
-			global.payload->combined = true;
 			FinalizeAllHashJoinRuntimeFilters(global);
 			global.payload->finalized = true;
 			global.finalized = true;
@@ -2269,7 +2265,6 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		uint64_t part_total_rows = 0;
 		for (uint32_t partition_id = 0; partition_id < global.payload->build_partition_count; ++partition_id)
 			part_total_rows += partitions[partition_id].row_count;
-		global.payload->combined = true;
 		FinalizeAllHashJoinRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
@@ -2407,7 +2402,6 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			}
 			window.Release();
 		}
-		global.payload->combined = true;
 		FinalizeAllHashJoinRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;

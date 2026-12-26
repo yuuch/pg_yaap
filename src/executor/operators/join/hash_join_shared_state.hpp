@@ -58,9 +58,10 @@ struct HashJoinBatchSegment {
 };
 
 enum class HashJoinBatchKind : uint8_t {
-	NORMAL            = 0,
-	SKEW_INTERMEDIATE = 1,
-	SKEW_FINAL        = 2,
+	NORMAL            = 0,  /* top-level paired batch from root partitions */
+	SUB_PARTITION     = 1,  /* repartitioned sub-partition or single-chunk skew window */
+	SKEW_INTERMEDIATE = 2,  /* non-final chunk of a multi-chunk skew window */
+	SKEW_FINAL        = 3,  /* final chunk of a multi-chunk skew window */
 };
 
 struct HashJoinBatch {
@@ -85,9 +86,8 @@ struct HashJoinBatch {
 	dsa_pointer       matched_bitmap_dp;
 	pg_atomic_uint32  unmatched_cursor;
 	pg_atomic_uint32  matched_build_rows;
-	uint8_t           is_subpartition;
 	HashJoinBatchKind batch_kind;
-	uint8_t           _sub_pad[6];
+	uint8_t           _sub_pad[7];
 	dsa_pointer      sub_build_key_first_dp;
 	dsa_pointer      sub_build_row_first_dp;
 	dsa_pointer      skew_probe_state_dp;
@@ -140,11 +140,10 @@ struct HashJoinSharedPayload {
 	uint32_t          build_partition_count;
 	uint32_t          hash_table_capacity;
 	uint8_t           radix_bits;
-	bool              combined;
 	bool              build_rows_use_keys;
 	bool              finalized;
 	HashJoinBuildMode build_mode;
-	uint8_t           _pad0[3];
+	uint8_t           _pad0[4];
 	pg_atomic_uint32  release_state;
 	pg_atomic_uint32  build_has_null_key;
 	pg_atomic_uint32  combine_prepare_state;
@@ -201,9 +200,17 @@ IsHashJoinPairedProbeBuild(const HashJoinSharedPayload *payload) noexcept
 }
 
 inline bool
-IsSkewBatch(const HashJoinBatch *batch) noexcept
+IsSubPartitionBatch(const HashJoinBatch *batch) noexcept
 {
 	return batch != nullptr && batch->batch_kind != HashJoinBatchKind::NORMAL;
+}
+
+inline bool
+IsSkewBatch(const HashJoinBatch *batch) noexcept
+{
+	return batch != nullptr &&
+	       (batch->batch_kind == HashJoinBatchKind::SKEW_INTERMEDIATE ||
+	        batch->batch_kind == HashJoinBatchKind::SKEW_FINAL);
 }
 
 inline bool
@@ -212,12 +219,39 @@ IsFinalSkewBatch(const HashJoinBatch *batch) noexcept
 	return batch == nullptr || batch->batch_kind != HashJoinBatchKind::SKEW_INTERMEDIATE;
 }
 
+inline void
+ValidateHashJoinBatch(const HashJoinBatch *batch) noexcept
+{
+	Assert(batch != nullptr);
+	switch (batch->batch_kind)
+	{
+		case HashJoinBatchKind::NORMAL:
+			Assert(!DsaPointerIsValid(batch->sub_build_key_first_dp));
+			Assert(!DsaPointerIsValid(batch->sub_build_row_first_dp));
+			Assert(!DsaPointerIsValid(batch->skew_probe_state_dp));
+			Assert(batch->skew_probe_state_words == 0);
+			break;
+		case HashJoinBatchKind::SUB_PARTITION:
+			Assert(!DsaPointerIsValid(batch->skew_probe_state_dp));
+			Assert(batch->skew_probe_state_words == 0);
+			break;
+		case HashJoinBatchKind::SKEW_INTERMEDIATE:
+		case HashJoinBatchKind::SKEW_FINAL:
+			Assert(DsaPointerIsValid(batch->skew_probe_state_dp) ==
+			       (batch->skew_probe_state_words > 0));
+			break;
+		default:
+			Assert(false);
+			break;
+	}
+}
+
 inline HashJoinProbeMode
 ResolveHashJoinProbeMode(const HashJoinSharedPayload *payload,
                          const HashJoinBatch *batch) noexcept
 {
 	if (batch != nullptr)
-		return (batch->batch_kind != HashJoinBatchKind::NORMAL)
+		return IsSkewBatch(batch)
 			? HashJoinProbeMode::PAIRED_SKEW_BATCH
 			: HashJoinProbeMode::PAIRED_BATCH;
 	switch (payload->build_mode)

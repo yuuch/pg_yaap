@@ -333,9 +333,14 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		}
 		if (any_bypass || any_frozen)
 		{
-			state->local_aht_frozen = any_frozen;
-			state->local_aht_bypassed = !any_frozen && any_bypass;
-			state->local_aht_checked = true;
+			if (any_frozen)
+				state->local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN;
+			else
+			{
+				state->local_aht_state = HashAggLocalSinkState::HashAggLocalAdaptiveState::BYPASS;
+				for (uint32_t p = 0; p < state->partition_count; ++p)
+					Assert(state->local_partitions[p].local_mode == HashAggLocalMode::BYPASS_AHT);
+			}
 			if (auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
 				slabs != nullptr && slot < global.payload->local_state_slot_count)
 			{
@@ -377,8 +382,8 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		}
 		state->direct_short_str_eligible =
 			!state->has_distinct_count &&
-			!state->local_aht_bypassed &&
-			!state->local_aht_frozen &&
+			(state->local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED ||
+			 state->local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::PREAGGREGATE) &&
 			!any_segment_backed &&
 			IsLayoutDirectShortStringEligible(state->layout);
 		return state;
@@ -464,8 +469,8 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	registry[slot] = state->local_partitions_dp;
 	state->direct_short_str_eligible =
 		!state->has_distinct_count &&
-		!state->local_aht_bypassed &&
-		!state->local_aht_frozen &&
+		(state->local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED ||
+		 state->local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::PREAGGREGATE) &&
 		!any_segment_backed &&
 		IsLayoutDirectShortStringEligible(state->layout);
 
@@ -800,7 +805,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			}
 			const uint16_t hits = AggregateHashTableProbeOnlyBatch(
 				aht, tdc, local.layout, in, probe_inputs.data(), probe_count, probe_results.data());
-			if (!local.local_aht_frozen_verified)
+			if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN)
 			{
 				local.frozen_probe_count += probe_count;
 				local.frozen_hit_count += hits;
@@ -915,7 +920,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 					RecordInsertedHashAggTopNKey(topn_filter_, global, local, in, tf_slot, probe_results[i].row_idx);
 			}
 		}
-		if (!local.local_aht_checked)
+		if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED)
 		{
 			local.local_probe_count += probe_count;
 			for (uint16_t i = 0; i < probe_count; ++i)
@@ -927,7 +932,9 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				part.tdc_dp,
 				tdc,
 				local.layout,
-				&part.aht_dp);
+				&part.aht_dp,
+				0,
+				part.segment_arena_dp);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
 				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
