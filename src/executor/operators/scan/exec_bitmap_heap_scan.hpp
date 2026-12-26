@@ -149,9 +149,9 @@ public:
 	PgVector<void *>                     recheck_cols_data;
 	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> recheck_cols_validity;
 
-	void ResetPartitionState();
+	void ResetPartitionState() noexcept;
 
-	~BitmapHeapScanLocalState() override
+	~BitmapHeapScanLocalState() noexcept override
 	{
 		ResetPartitionState();
 	}

@@ -43,20 +43,22 @@ IndexScanLocalState::ReleaseCachedHeapBuffer() noexcept
 {
 	if (BufferIsValid(cached_heap_buf))
 	{
-		ReleaseBuffer(cached_heap_buf);
+		const Buffer buf = cached_heap_buf;
 		cached_heap_buf = InvalidBuffer;
+		yaap::postgres::InvokePgCleanupNoThrow([buf]() { ReleaseBuffer(buf); });
 	}
 	cached_heap_blk = InvalidBlockNumber;
 }
 
 void
-IndexScanLocalState::ResetPartitionState()
+IndexScanLocalState::ResetPartitionState() noexcept
 {
 	ReleaseCachedHeapBuffer();
 	if (BufferIsValid(vmbuf))
 	{
-		ReleaseBuffer(vmbuf);
+		const Buffer buf = vmbuf;
 		vmbuf = InvalidBuffer;
+		yaap::postgres::InvokePgCleanupNoThrow([buf]() { ReleaseBuffer(buf); });
 	}
 	if (proj_jit_context != nullptr)
 	{
@@ -100,24 +102,28 @@ IndexScanLocalState::ResetPartitionState()
 
 	if (iscan != nullptr)
 	{
-		index_endscan(iscan);
+		IndexScanDesc s = iscan;
 		iscan = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([s]() { index_endscan(s); });
 	}
 	if (index_rel != nullptr)
 	{
-		index_close(index_rel, AccessShareLock);
+		Relation ir = index_rel;
 		index_rel = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([ir]() { index_close(ir, AccessShareLock); });
 	}
 	if (heap_rel != nullptr)
 	{
-		relation_close(heap_rel, AccessShareLock);
+		Relation hr = heap_rel;
 		heap_rel = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([hr]() { relation_close(hr, AccessShareLock); });
 	}
 	scan_keys.clear();
 	if (key_mcxt != nullptr)
 	{
-		MemoryContextDelete(key_mcxt);
+		MemoryContext mc = key_mcxt;
 		key_mcxt = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
 	}
 	heap_tupdesc = nullptr;
 	index_tupdesc = nullptr;
@@ -678,7 +684,6 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 					const uint16_t base_row = out.count;
 					local.heap_proj_deformer->deform_tuple_headers_batch(
 						cand_hdrs, cand_n, base_row, proj_bindings);
-					NoteDeformDecimalSpecial(out, local.heap_proj_program);
 					out.count = static_cast<uint16_t>(base_row + cand_n);
 				}
 			}
@@ -710,7 +715,6 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 						*local.filter_chunk,
 						live_fbindings);
 					fdeformer->deform_tuple_headers_batch(cand_hdrs, cand_n, 0, live_fbindings);
-					NoteDeformDecimalSpecial(*local.filter_chunk, fprog);
 				}
 				else
 				{
@@ -735,7 +739,6 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 						const uint16_t base_row = out.count;
 						local.heap_proj_deformer->deform_tuple_headers_batch(
 							surv_hdrs, surviving_n, base_row, proj_bindings);
-						NoteDeformDecimalSpecial(out, local.heap_proj_program);
 						out.count = static_cast<uint16_t>(base_row + surviving_n);
 					}
 				}
@@ -941,7 +944,6 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 					live_fbindings);
 				local.idx_residual_deformer->deform_index_tuples_batch(
 					staged_itups, staged_n, 0, live_fbindings);
-				NoteDeformDecimalSpecial(*local.filter_chunk, local.idx_residual_program);
 			}
 			else
 			{
@@ -966,7 +968,6 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 					const uint16_t base_row = out.count;
 					local.idx_proj_deformer->deform_index_tuples_batch(
 						surv_itups, surviving_n, base_row, proj_bindings);
-					NoteDeformDecimalSpecial(out, local.idx_proj_program);
 					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}
@@ -1058,8 +1059,6 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 
 		if (local_heap_fetches > 0)
 			pg_atomic_fetch_add_u64(&global.shared->heap_fetches, local_heap_fetches);
-		if (!has_residual && !zero_col_output && out.count > 0)
-			NoteDeformDecimalSpecial(out, local.idx_proj_program);
 
 		flush_staged_itups();
 		local.ReleaseCachedHeapBuffer();

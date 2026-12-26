@@ -66,7 +66,7 @@ RecursiveSpoolTracker::RetireSpoolNow(dsa_pointer dp)
 }
 
 void
-RecursiveSpoolTracker::RetireAllTracked()
+RecursiveSpoolTracker::RetireAllTracked() noexcept
 {
 	dsa_area *dsa = runner_.dsa();
 	for (size_t i = tracked_spools_.size(); i-- > 0;)
@@ -74,17 +74,26 @@ RecursiveSpoolTracker::RetireAllTracked()
 		const auto &ts = tracked_spools_[i];
 		if (!DsaPointerIsValid(ts.payload_dp))
 			continue;
-		if (ts.owns_segments)
-			ops_.retire_spool_segments(runner_.leader_ctx(), ts.payload_dp);
-		else
-			ops_.free_chain_nodes_only(dsa, ts.payload_dp);
-		dsa_free(dsa, ts.payload_dp);
+		try
+		{
+			yaap::postgres::InvokePgCleanupNoThrow([&]() {
+				if (ts.owns_segments)
+					ops_.retire_spool_segments(runner_.leader_ctx(), ts.payload_dp);
+				else
+					ops_.free_chain_nodes_only(dsa, ts.payload_dp);
+				dsa_free(dsa, ts.payload_dp);
+			});
+		}
+		catch (...)
+		{
+		}
 	}
 	tracked_spools_.clear();
 	for (size_t i = tracked_dsa_allocs_.size(); i-- > 0;)
 	{
-		if (DsaPointerIsValid(tracked_dsa_allocs_[i]))
-			dsa_free(dsa, tracked_dsa_allocs_[i]);
+		const dsa_pointer dp = tracked_dsa_allocs_[i];
+		if (DsaPointerIsValid(dp))
+			yaap::postgres::InvokePgCleanupNoThrow([dsa, dp]() { dsa_free(dsa, dp); });
 	}
 	tracked_dsa_allocs_.clear();
 }
@@ -191,10 +200,10 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 		});
 		struct DedupMcxtGuard {
 			MemoryContext ctx = nullptr;
-			~DedupMcxtGuard()
+			~DedupMcxtGuard() noexcept
 			{
 				if (ctx != nullptr)
-					MemoryContextDelete(ctx);
+					yaap::postgres::InvokePgCleanupNoThrow([mc = ctx]() { MemoryContextDelete(mc); });
 			}
 		} dedup_guard{dedup_mcxt};
 

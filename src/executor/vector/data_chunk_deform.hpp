@@ -86,26 +86,28 @@ typedef void (*JitDeformBatchFunc)(const HeapTupleHeader *tuphdrs,
 void DecodeNumeric64ToSlot(const char *attptr,
 						   int target_prec,
 						   int target_scale,
-						   int64_t *dst_i64);
+						   int64_t *dst_i64,
+						   DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk = nullptr,
+						   uint16_t chunk_slot = UINT16_MAX);
 
 void DecodeNumeric128ToSlot(const char *attptr,
 							int target_scale,
-							NumericWideInt *dst_i128);
+							NumericWideInt *dst_i128,
+							DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk = nullptr,
+							uint16_t chunk_slot = UINT16_MAX);
 
 /*
  * Special NUMERIC values in a deformed batch.
  *
  * The two decoders above store -Infinity / Infinity / NaN as the codes of
- * their DECIMAL bank and leave a note with the thread.  The scan operator
- * states, for each new output chunk, that the deformer's numeric vectors hold
- * no special value (ResetDeformDecimalSpecial) and takes the note right after
- * every deform call (NoteDeformDecimalSpecial): a taken note marks the numeric
- * vectors of the deformer that ran and the query.
+ * their DECIMAL bank and directly mark the target chunk_slot on owner_chunk
+ * (as well as yaap::core::decimal_special::Note()), eliminating any
+ * thread-local handoff flag. The scan operator clears the deformer's numeric
+ * slot bits on each fresh output chunk via ResetDeformDecimalSpecial.
  */
 void ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 							   const DeformProgram &first,
 							   const DeformProgram &second);
-void NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgram &program);
 
 class DataChunkDeformer : public PgMemoryContextObject {
 public:

@@ -77,14 +77,13 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 
 namespace {
 
-/* Set by the decoders of this thread for -Infinity / Infinity / NaN; taken by
- * NoteDeformDecimalSpecial right after the deform call. */
-thread_local bool tls_deform_decimal_special = false;
-
 inline void
-DeformDecimalSpecialSeen() noexcept
+MarkDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk,
+                         uint16_t chunk_slot) noexcept
 {
-	tls_deform_decimal_special = true;
+	if (owner_chunk != nullptr && chunk_slot < kDataChunkMaxSlots)
+		owner_chunk->set_dec_may_have_special(chunk_slot);
+	yaap::core::decimal_special::Note();
 }
 
 static inline bool
@@ -113,20 +112,24 @@ TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 
 /* The special value of a NUMERIC datum as the code of its DECIMAL bank. */
 inline int64_t
-DeformSpecial64(const struct varlena *num) noexcept
+DeformSpecial64(const struct varlena *num,
+                DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk,
+                uint16_t chunk_slot) noexcept
 {
 	using yaap::core::kDecimal64Infinity;
 	using yaap::core::kDecimal64NegInfinity;
 	using yaap::core::kDecimal64NaN;
-	DeformDecimalSpecialSeen();
+	MarkDeformDecimalSpecial(owner_chunk, chunk_slot);
 	const int sign = yaap::postgres::PgNumericInfinitySign(num);
 	return (sign > 0) ? kDecimal64Infinity : (sign < 0) ? kDecimal64NegInfinity : kDecimal64NaN;
 }
 
 inline NumericWideInt
-DeformSpecialWide(const struct varlena *num) noexcept
+DeformSpecialWide(const struct varlena *num,
+                  DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk,
+                  uint16_t chunk_slot) noexcept
 {
-	DeformDecimalSpecialSeen();
+	MarkDeformDecimalSpecial(owner_chunk, chunk_slot);
 	const int sign = yaap::postgres::PgNumericInfinitySign(num);
 	return (sign > 0) ? yaap::core::kDecimalInfinity
 					  : (sign < 0) ? yaap::core::kDecimalNegInfinity : yaap::core::kDecimalNaN;
@@ -150,31 +153,15 @@ ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 				chunk.clear_dec_special_bit(t.chunk_slot);
 		}
 	}
-	tls_deform_decimal_special = false;
-}
-
-void
-NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgram &program)
-{
-	if (!tls_deform_decimal_special)
-		return;
-	tls_deform_decimal_special = false;
-	for (int i = 0; i < program.ntargets; ++i)
-	{
-		const DeformTarget &t = program.targets[i];
-		if (t.chunk_slot < kDataChunkMaxSlots &&
-			(t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
-			 t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128))
-			chunk.set_dec_may_have_special(t.chunk_slot);
-	}
-	yaap::core::decimal_special::Note();
 }
 
 void
 DecodeNumeric64ToSlot(const char *attptr,
                       int target_prec,
                       int target_scale,
-                      int64_t *dst_i64)
+                      int64_t *dst_i64,
+                      DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk,
+                      uint16_t chunk_slot)
 {
 	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
 	struct varlena *detoasted = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
@@ -192,7 +179,7 @@ DecodeNumeric64ToSlot(const char *attptr,
 
 	if (yaap::postgres::PgNumericIsSpecial(detoasted))
 	{
-		*dst_i64 = DeformSpecial64(detoasted);
+		*dst_i64 = DeformSpecial64(detoasted, owner_chunk, chunk_slot);
 		return;
 	}
 
@@ -222,7 +209,9 @@ DecodeNumeric64ToSlot(const char *attptr,
 void
 DecodeNumeric128ToSlot(const char *attptr,
                        int target_scale,
-                       NumericWideInt *dst_i128)
+                       NumericWideInt *dst_i128,
+                       DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk,
+                       uint16_t chunk_slot)
 {
 	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
 	struct varlena *detoasted = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
@@ -244,7 +233,7 @@ DecodeNumeric128ToSlot(const char *attptr,
 
 	if (yaap::postgres::PgNumericIsSpecial(detoasted))
 	{
-		*dst_i128 = DeformSpecialWide(detoasted);
+		*dst_i128 = DeformSpecialWide(detoasted, owner_chunk, chunk_slot);
 		return;
 	}
 
@@ -329,7 +318,9 @@ DecodeDeformTarget(TupleDesc desc,
 				attptr,
 				num_prec,
 				num_scale,
-				&((int64_t *) bindings.columns_data[t.dst_col])[row_idx]);
+				&((int64_t *) bindings.columns_data[t.dst_col])[row_idx],
+				bindings.owner_chunk,
+				t.chunk_slot);
 			break;
 		}
 
@@ -338,7 +329,9 @@ DecodeDeformTarget(TupleDesc desc,
 			DecodeNumeric128ToSlot(
 				attptr,
 				num_scale,
-				&((NumericWideInt *) bindings.columns_data[t.dst_col])[row_idx]);
+				&((NumericWideInt *) bindings.columns_data[t.dst_col])[row_idx],
+				bindings.owner_chunk,
+				t.chunk_slot);
 			break;
 		}
 

@@ -97,25 +97,29 @@ LeaderOutputSession::ReleaseSlotAndRowContext()
 	MemoryContext prev = CurrentMemoryContext;
 	if (slot_ != nullptr)
 	{
-		ExecDropSingleTupleTableSlot(slot_);
+		TupleTableSlot *s = slot_;
 		slot_ = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([s]() { ExecDropSingleTupleTableSlot(s); });
 	}
 	if (row_context_ != nullptr)
 	{
-		if (prev == row_context_)
-			MemoryContextSwitchTo(receiver_mcxt_ != nullptr ? receiver_mcxt_ : TopMemoryContext);
-		MemoryContextDelete(row_context_);
+		MemoryContext rc = row_context_;
 		row_context_ = nullptr;
+		if (prev == rc)
+			MemoryContextSwitchTo(receiver_mcxt_ != nullptr ? receiver_mcxt_ : TopMemoryContext);
+		yaap::postgres::InvokePgCleanupNoThrow([rc]() { MemoryContextDelete(rc); });
 	}
 	if (out_specs_ != nullptr)
 	{
-		pfree(out_specs_);
+		auto *p = out_specs_;
 		out_specs_ = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([p]() { pfree(p); });
 	}
 	if (out_scales_ != nullptr)
 	{
-		pfree(out_scales_);
+		auto *p = out_scales_;
 		out_scales_ = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([p]() { pfree(p); });
 	}
 }
 

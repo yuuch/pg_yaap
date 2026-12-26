@@ -109,70 +109,13 @@ ClassifyPgTypeOidCodec(uint32_t pg_type_oid,
 PgColumnCodecSpec
 BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 {
-	PgColumnCodecSpec spec{};
-	spec.physical_type = static_cast<uint8_t>(type.physical_type);
-	spec.scale = type.scale;
-	if (type.IsUnconstrainedDecimal())
-		spec.flags |= kPgCodecFlagAllowNumericRound;
-	spec.fixed_len = type.fixed_byte_len;
-	spec.byval_len = static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(type.physical_type));
-
-	if (type.ext_handle != kInvalidTypeHandle && !type.IsNested())
-	{
-		if (const ExternalTypeDescriptor *ext = reg.Find(type.ext_handle))
-		{
-			spec.host_type_tag = ext->host_type_tag;
-			spec.host_type_mod = ext->host_type_mod;
-		}
-	}
-
+	PgColumnCodecSpec spec = yaap::core::BuildDefaultColumnCodecSpec(type, reg);
 	if (spec.host_type_tag == 0)
 	{
-		switch (type.id)
-		{
-			case LogicalTypeId::BOOLEAN:     spec.host_type_tag = BOOLOID; break;
-			case LogicalTypeId::CHAR1:       spec.host_type_tag = CHAROID; break;
-			case LogicalTypeId::TINYINT:     spec.host_type_tag = INT2OID; break;
-			case LogicalTypeId::SMALLINT:    spec.host_type_tag = INT2OID; break;
-			case LogicalTypeId::INTEGER:     spec.host_type_tag = INT4OID; break;
-			case LogicalTypeId::BIGINT:      spec.host_type_tag = INT8OID; break;
-			case LogicalTypeId::UINTEGER:    spec.host_type_tag = OIDOID; break;
-			case LogicalTypeId::REAL:        spec.host_type_tag = FLOAT4OID; break;
-			case LogicalTypeId::DOUBLE:      spec.host_type_tag = FLOAT8OID; break;
-			case LogicalTypeId::DECIMAL:
-				spec.host_type_tag = NUMERICOID;
-				if (type.precision > 0)
-					spec.host_type_mod = ((static_cast<int32_t>(type.precision) << 16) |
-									  (static_cast<int32_t>(type.scale) & 0x7FF)) + VARHDRSZ;
-				break;
-			case LogicalTypeId::DATE:        spec.host_type_tag = DATEOID; break;
-			case LogicalTypeId::TIME:        spec.host_type_tag = TIMEOID; break;
-			case LogicalTypeId::TIMETZ:
-				spec.host_type_tag = TIMETZOID;
-				spec.fixed_len = 12;
-				break;
-			case LogicalTypeId::TIMESTAMP:   spec.host_type_tag = TIMESTAMPOID; break;
-			case LogicalTypeId::TIMESTAMPTZ: spec.host_type_tag = TIMESTAMPTZOID; break;
-			case LogicalTypeId::INTERVAL:
-				spec.host_type_tag = INTERVALOID;
-				spec.fixed_len = 16;
-				break;
-			case LogicalTypeId::VARCHAR:     spec.host_type_tag = TEXTOID; break;
-			case LogicalTypeId::BPCHAR:
-				spec.host_type_tag = BPCHAROID;
-				if (type.fixed_byte_len > 0)
-					spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + VARHDRSZ;
-				break;
-			case LogicalTypeId::UUID:
-				spec.host_type_tag = UUIDOID;
-				spec.fixed_len = UUID_LEN;
-				break;
-			case LogicalTypeId::VARBINARY:   spec.host_type_tag = BYTEAOID; break;
-			case LogicalTypeId::VARNUMERIC:  spec.host_type_tag = NUMERICOID; break;
-			default: break;
-		}
+		const Oid oid = PgEdgeCodec::PgTypeOidForLogicalType(type);
+		if (OidIsValid(oid))
+			spec.host_type_tag = static_cast<uint32_t>(oid);
 	}
-
 	spec.kind = ClassifyPgTypeOidCodec(
 		spec.host_type_tag, type.physical_type, spec.fixed_len, spec.byval_len);
 	return spec;
@@ -1337,8 +1280,13 @@ public:
 	{
 		if (tmp_mcxt_ != nullptr)
 		{
-			MemoryContextSwitchTo(old_mcxt_);
-			MemoryContextDelete(tmp_mcxt_);
+			MemoryContext mcxt = tmp_mcxt_;
+			MemoryContext prev = old_mcxt_;
+			tmp_mcxt_ = nullptr;
+			InvokePgCleanupNoThrow([mcxt, prev]() {
+				MemoryContextSwitchTo(prev);
+				MemoryContextDelete(mcxt);
+			});
 		}
 	}
 
@@ -2305,8 +2253,13 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 			arena.SetUInt32Constant(out.slot, DecodeUInt32Payload(spec, datum), false);
 			break;
 		case PhysicalType::INT64:
-			arena.SetInt64Constant(out.slot, DecodeInt64Payload(spec, out, datum), false);
+		{
+			const int64_t v = DecodeInt64Payload(spec, out, datum);
+			arena.SetInt64Constant(out.slot, v, false);
+			if (spec.kind == PgCodecKind::kNumericScaled && yaap::core::IsDecimalSpecial(v))
+				MarkDecimalVectorSpecial(arena, out.slot);
 			break;
+		}
 		case PhysicalType::INT128:
 		{
 			const NumericWideInt w = (spec.kind == PgCodecKind::kNumericScaled)
@@ -2316,6 +2269,8 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 					(spec.flags & kPgCodecFlagAllowNumericRound) != 0 || out.type.IsUnconstrainedDecimal())
 				: yaap::core::WideIntFromInt64(DecodeInt64Payload(spec, out, datum));
 			arena.SetInt128Constant(out.slot, w, false);
+			if (spec.kind == PgCodecKind::kNumericScaled && yaap::core::IsDecimalSpecial(w))
+				MarkDecimalVectorSpecial(arena, out.slot);
 			break;
 		}
 		case PhysicalType::FLOAT32:

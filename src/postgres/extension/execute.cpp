@@ -24,6 +24,7 @@ extern "C" {
 #include "optimizer_registry.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_server_priv.h"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/pg_scalar_function.hpp"
 #include "recursive_plan_driver.hpp"
@@ -42,6 +43,7 @@ pg_yaap_sync_exec_runtime_config(void)
 	cfg.leader_participation = pg_yaap_leader_participation;
 	cfg.jit_mode = static_cast<pg_yaap::ExecJitMode>(pg_yaap_jit_mode);
 	cfg.trace_mode = static_cast<pg_yaap::ExecTraceMode>(pg_yaap_trace_mode);
+	cfg.can_write_server_files = pg_yaap_compat_can_write_server_files();
 	cfg.parallel_max_workers = pg_yaap_parallel_max_workers;
 	cfg.trace_buffer_mb = pg_yaap_trace_buffer_mb;
 	cfg.memory_limit_mb = pg_yaap_memory_limit_mb;

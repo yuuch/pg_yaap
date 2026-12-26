@@ -114,9 +114,12 @@ HeapFetchOperatorState::~HeapFetchOperatorState()
 	}
 	if (single_cache.rel != nullptr)
 	{
-		relation_close(single_cache.rel, AccessShareLock);
+		Relation rel = single_cache.rel;
 		single_cache.rel = nullptr;
 		single_cache.tupdesc = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
+			relation_close(rel, AccessShareLock);
+		});
 	}
 	for (auto &pc : part_caches)
 	{
@@ -128,9 +131,12 @@ HeapFetchOperatorState::~HeapFetchOperatorState()
 		}
 		if (pc.rel != nullptr)
 		{
-			relation_close(pc.rel, AccessShareLock);
+			Relation rel = pc.rel;
 			pc.rel = nullptr;
 			pc.tupdesc = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([&]() {
+				relation_close(rel, AccessShareLock);
+			});
 		}
 	}
 }
@@ -388,7 +394,6 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 				}
 				for (uint16_t m = 0; m < page_n; ++m)
 					pc.deformer->deform_tuple_header(page_hdrs[m], page_rows[m], bindings);
-				NoteDeformDecimalSpecial(chunk, pc.deform_program);
 			
 
 			ReleaseBuffer(buf);

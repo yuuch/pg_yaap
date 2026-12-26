@@ -76,7 +76,21 @@ private:
 		~Holder() noexcept
 		{
 			if (edata != nullptr)
-				FreeErrorData(edata);
+			{
+				ErrorData *ed = edata;
+				edata = nullptr;
+				MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+				PG_TRY();
+				{
+					FreeErrorData(ed);
+				}
+				PG_CATCH();
+				{
+					FlushErrorState();
+					MemoryContextSwitchTo(saved_mcxt);
+				}
+				PG_END_TRY();
+			}
 		}
 	};
 
@@ -306,6 +320,35 @@ InvokePgKernelCall(Fn &&fn)
 	}
 }
 
+/*
+ * Executes a PostgreSQL cleanup call inside an isolated PG_TRY() + try/catch
+ * frame that NEVER throws C++ exceptions and NEVER lets PG ereport(ERROR)
+ * longjmp out. Designed for C++ destructors (which are noexcept(true) in
+ * C++17) and noexcept teardown paths.
+ */
+template <typename Fn>
+inline void
+InvokePgCleanupNoThrow(Fn &&fn) noexcept
+{
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	PG_TRY();
+	{
+		try
+		{
+			fn();
+		}
+		catch (...)
+		{
+		}
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		MemoryContextSwitchTo(saved_mcxt);
+	}
+	PG_END_TRY();
+}
+
 template <typename BodyFn, typename CleanupFn>
 inline void
 InvokePgTryWithCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
@@ -530,7 +573,13 @@ public:
 	void Reset() noexcept
 	{
 		if (ptr_ != nullptr && ptr_ != unowned_alias_)
-			pfree(ptr_);
+		{
+			T *p = ptr_;
+			ptr_ = nullptr;
+			unowned_alias_ = nullptr;
+			InvokePgCleanupNoThrow([&]() { pfree(p); });
+			return;
+		}
 		ptr_ = nullptr;
 		unowned_alias_ = nullptr;
 	}

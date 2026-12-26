@@ -808,7 +808,6 @@ RUNTIME_ALLOWED_PG_HEADERS = {
     "access/xact.h",
     "catalog/namespace.h",
     "executor/execdesc.h",
-    "executor/executor.h",
     "executor/instrument.h",
     "libpq/pqsignal.h",
     "miscadmin.h",
@@ -818,7 +817,6 @@ RUNTIME_ALLOWED_PG_HEADERS = {
     "postgres.h",
     "postgres/compat/pg_chunk_allocator.hpp",
     "postgres/compat/pg_cpp_guard.hpp",
-    "postgres/compat/pg_server_priv.h",
     "postgres/compat/pg_yaap_postgres.h",
     "postmaster/bgworker.h",
     "storage/dsm.h",
@@ -846,6 +844,79 @@ RUNTIME_ALLOWED_PG_HEADERS = {
     "utils/wait_event.h",
 }
 
+RUNTIME_RECURSIVE_ALLOWED_PG_HEADERS = {
+    "executor/executor.h",
+    "miscadmin.h",
+    "postgres.h",
+    "postgres/compat/pg_cpp_guard.hpp",
+    "utils/dsa.h",
+    "utils/memutils.h",
+}
+
+EDGE_EXEC_ALLOWED_PG_HEADERS = {
+    "access/amapi.h",
+    "access/genam.h",
+    "access/heapam.h",
+    "access/htup.h",
+    "access/htup_details.h",
+    "access/itup.h",
+    "access/relscan.h",
+    "access/sdir.h",
+    "access/skey.h",
+    "access/tableam.h",
+    "access/tupdesc.h",
+    "access/tupdesc_details.h",
+    "access/tupmacs.h",
+    "access/visibilitymap.h",
+    "common/hashfn.h",
+    "common/pg_prng.h",
+    "datatype/timestamp.h",
+    "dlfcn.h",
+    "executor/execdesc.h",
+    "executor/executor.h",
+    "executor/tstoreReceiver.h",
+    "executor/tuptable.h",
+    "fmgr.h",
+    "miscadmin.h",
+    "nodes/tidbitmap.h",
+    "port/atomics.h",
+    "port/pg_bitutils.h",
+    "postgres.h",
+    "postgres/compat/pg_chunk_allocator.hpp",
+    "postgres/compat/pg_compat.h",
+    "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/types/pg_edge_codec.hpp",
+    "postgres/types/pg_numeric_layout.h",
+    "stdbool.h",
+    "storage/block.h",
+    "storage/buf.h",
+    "storage/bufmgr.h",
+    "storage/bufpage.h",
+    "storage/fd.h",
+    "storage/io_worker.h",
+    "storage/ipc.h",
+    "storage/latch.h",
+    "storage/lwlock.h",
+    "storage/off.h",
+    "storage/predicate.h",
+    "storage/proc.h",
+    "storage/procarray.h",
+    "storage/read_stream.h",
+    "tcop/dest.h",
+    "utils/array.h",
+    "utils/builtins.h",
+    "utils/dsa.h",
+    "utils/elog.h",
+    "utils/fmgrprotos.h",
+    "utils/memutils.h",
+    "utils/numeric.h",
+    "utils/rel.h",
+    "utils/snapmgr.h",
+    "utils/snapshot.h",
+    "utils/wait_event.h",
+    "varatt.h",
+}
+
 def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
     if inc.startswith("postgres/") or inc == "postgres.h":
         return False
@@ -870,9 +941,14 @@ TIERS = [
         ],
     ),
     (
-        "executor runtime orchestrator (src/executor/runtime excluding plan/)",
+        "executor runtime orchestrator (src/executor/runtime excluding plan/ and recursive/)",
         RUNTIME_ALLOWED_PG_HEADERS,
         ["src/executor/runtime"],
+    ),
+    (
+        "executor recursive runtime (src/executor/runtime/recursive)",
+        RUNTIME_RECURSIVE_ALLOWED_PG_HEADERS,
+        ["src/executor/runtime/recursive"],
     ),
     (
         "non-edge executor modules (common, buffer_manager, row_store, operators/{filter_proj,join,aggregate,sort_window})",
@@ -887,6 +963,15 @@ TIERS = [
             "src/executor/operators/sort_window",
         ],
     ),
+    (
+        "edge executor modules (vector excluding yaap_llvmjit.cpp, operators/scan, operators/sink)",
+        EDGE_EXEC_ALLOWED_PG_HEADERS,
+        [
+            "src/executor/vector",
+            "src/executor/operators/scan",
+            "src/executor/operators/sink",
+        ],
+    ),
 ]
 
 violations = []
@@ -898,12 +983,17 @@ for tier_name, allowed_pg, targets in TIERS:
             candidate_files = []
             for dp, dirnames, fns in os.walk(target):
                 norm_dp = os.path.normpath(dp).replace(os.sep, "/")
-                if target == "src/executor/runtime" and norm_dp == "src/executor/runtime" and "plan" in dirnames:
-                    dirnames.remove("plan")
+                if target == "src/executor/runtime" and norm_dp == "src/executor/runtime":
+                    for skip_sub in ("plan", "recursive"):
+                        if skip_sub in dirnames:
+                            dirnames.remove(skip_sub)
                 dirnames.sort()
                 for fn in sorted(fns):
                     if fn.endswith((".h", ".hpp", ".c", ".cpp")):
-                        candidate_files.append(os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/"))
+                        full_path = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+                        if full_path == "src/executor/vector/yaap_llvmjit.cpp":
+                            continue
+                        candidate_files.append(full_path)
         for full in candidate_files:
             file_dir = os.path.dirname(full)
             lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
@@ -920,7 +1010,7 @@ for tier_name, allowed_pg, targets in TIERS:
                     violations.append(f"[{tier_name}] {full}:{lineno}: {line.strip()} (disallowed PG/external header '{inc}')")
 
 if violations:
-    sys.stderr.write("FAIL: Positive PostgreSQL header allowlist violated in non-edge executor / runtime / compiler modules\n")
+    sys.stderr.write("FAIL: Positive PostgreSQL header allowlist violated in executor / runtime / compiler modules\n")
     for v in violations:
         sys.stderr.write(v + "\n")
     sys.exit(1)
@@ -928,5 +1018,113 @@ PYEOF
 }
 
 check_non_edge_executor_pg_headers
+
+check_no_throwing_pg_calls_in_destructors() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+dtor_sig_pat = re.compile(r'~\s*[A-Za-z_][A-Za-z0-9_]*\s*\(\s*(?:void)?\s*\)\s*(?:noexcept(?:\s*\([^)]*\))?)?\s*(?:override\s*)?\{')
+forbidden_pat = re.compile(r'\b(InvokePgKernelCall|YAAP_ERROR|YAAP_ERROR_CODE|ereport\s*\(\s*ERROR|elog\s*\(\s*ERROR)\b')
+
+def strip_comments_and_strings(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        repl,
+        src,
+        flags=re.S,
+    )
+
+violations = []
+for root in ("src/executor", "src/postgres"):
+    for dp, dirnames, fns in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(fns):
+            if not fn.endswith((".hpp", ".cpp")):
+                continue
+            rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+            raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+            cleaned = strip_comments_and_strings(raw)
+            raw_lines = raw.splitlines()
+            for m in dtor_sig_pat.finditer(cleaned):
+                brace_start = m.end() - 1
+                depth = 0
+                pos = brace_start
+                n = len(cleaned)
+                while pos < n:
+                    ch = cleaned[pos]
+                    if ch == '{':
+                        depth += 1
+                    elif ch == '}':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    pos += 1
+                body = cleaned[brace_start:pos + 1]
+                start_line = cleaned.count('\n', 0, brace_start) + 1
+                for fm in forbidden_pat.finditer(body):
+                    lineno = start_line + body.count('\n', 0, fm.start())
+                    violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+
+if violations:
+    sys.stderr.write("FAIL: Throwing PG calls / YAAP_ERROR are forbidden inside C++17 noexcept destructors (use InvokePgCleanupNoThrow instead)\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_throwing_pg_calls_in_destructors
+
+check_no_bare_stl_in_executor() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+EXEMPT_FILES = {
+    "src/executor/common/memory.hpp",
+    "src/executor/row_store/tuple_data_layout.hpp",
+    "src/executor/runtime/pipeline_dsm_lookup.hpp",
+    "src/executor/vector/deform_jit_host.cpp",
+    "src/executor/vector/yaap_llvmjit.cpp",
+}
+
+bare_stl_pat = re.compile(r'\bstd::(vector|unordered_map|unordered_set|map|set|list|deque)\s*<')
+
+def strip_comments(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(r'//[^\n]*|/\*.*?\*/', repl, src, flags=re.S)
+
+violations = []
+for dp, dirnames, fns in os.walk("src/executor"):
+    norm_dp = os.path.normpath(dp).replace(os.sep, "/")
+    if norm_dp == "src/executor" and "compiler" in dirnames:
+        dirnames.remove("compiler")
+    if norm_dp == "src/executor/runtime" and "plan" in dirnames:
+        dirnames.remove("plan")
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        if rel in EXEMPT_FILES:
+            continue
+        raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+        cleaned = strip_comments(raw)
+        raw_lines = raw.splitlines()
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if bare_stl_pat.search(line):
+                violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+
+if violations:
+    sys.stderr.write("FAIL: Bare heap-allocated std::{vector,unordered_map,unordered_set,map,set,list,deque} is forbidden in runtime/operator executor code (use PgVector / PgUnorderedMap / PgUnorderedSet)\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_bare_stl_in_executor
 
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

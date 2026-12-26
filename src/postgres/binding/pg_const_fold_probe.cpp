@@ -26,10 +26,10 @@ PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round)
 	struct Guard {
 		const struct varlena *raw;
 		struct varlena *det;
-		~Guard()
+		~Guard() noexcept
 		{
 			if (det != nullptr && det != raw)
-				InvokePgKernelCall([p = det]() { pfree(p); });
+				InvokePgCleanupNoThrow([p = det]() { pfree(p); });
 		}
 	} guard{raw_vl, packed};
 

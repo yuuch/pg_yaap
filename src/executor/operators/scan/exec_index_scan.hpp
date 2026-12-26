@@ -172,9 +172,9 @@ public:
 	PgVector<uint8_t>                    itup_staging_buf;
 
 	void ReleaseCachedHeapBuffer() noexcept;
-	void ResetPartitionState();
+	void ResetPartitionState() noexcept;
 
-	~IndexScanLocalState() override
+	~IndexScanLocalState() noexcept override
 	{
 		ResetPartitionState();
 	}
