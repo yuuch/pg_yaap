@@ -6,7 +6,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,7 +40,7 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 {
 	if (ctx.control != nullptr && ctx.control->num_workers > 0)
 		return ExecutionWorkerCount(ctx);
-	return static_cast<uint32_t>(std::max(1, pg_yaap_parallel_max_workers));
+	return static_cast<uint32_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers));
 }
 
 static RangeJoinSharedPayload *
@@ -1108,7 +1108,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	pg_write_barrier();
 	global.payload->finalized = true;
 
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 		        (errmsg("pg_yaap rangejoin finalize mode=%u build_rows=%u payload_width=%u",
 		                static_cast<unsigned>(n_preds_),

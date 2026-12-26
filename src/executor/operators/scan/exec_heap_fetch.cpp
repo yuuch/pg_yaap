@@ -13,7 +13,7 @@ extern "C" {
 #include <algorithm>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
@@ -355,7 +355,7 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 					pc.jit_checked = true;
 					const YaapJitMode mode = (ctx.control != nullptr)
 						? static_cast<YaapJitMode>(ctx.control->jit_mode)
-						: static_cast<YaapJitMode>(pg_yaap_jit_mode);
+						: static_cast<YaapJitMode>(static_cast<int>(pg_yaap::GetExecRuntimeConfig().jit_mode));
 					if (mode != YAAP_JIT_OFF && pc.deform_program.ntargets >= 2)
 					{
 						JitDeformFunc fn = nullptr;

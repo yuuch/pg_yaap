@@ -1297,7 +1297,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	}
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin release op=%p global_keys=" UINT64_FORMAT " global_rows=" UINT64_FORMAT " local_keys=" UINT64_FORMAT " local_rows=" UINT64_FORMAT " hash=" UINT64_FORMAT " links=" UINT64_FORMAT,
 				static_cast<void *>(this),
@@ -1398,7 +1398,7 @@ OperatorResultType
 ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state)
 {
 	auto &op_state = static_cast<HashJoinOperatorState &>(state);
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		elog(LOG,
 			 "pg_yaap hashjoin enter op=%p in_count=%u current_drained=%d join_mode=%u",
 			 static_cast<void *>(this),
@@ -1426,7 +1426,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	auto *batch = DsaPointerIsValid(op_state.batch_dp)
 		? static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, op_state.batch_dp)) : nullptr;
 	const bool partitioned_build = batch == nullptr && payload->build_partition_count > 1;
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		elog(LOG,
 			 "pg_yaap hashjoin payload ready op=%p build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
 			 static_cast<void *>(this),
@@ -2288,7 +2288,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		op_state.cursor.probe_matched = false;
 		op_state.cursor.probe_key_null = false;
 	}
-	if (out.count > 0 && pg_yaap_trace_execution_path)
+	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin execute worker=%d probe_rows=%u out_rows=%u matched_rows=%u build_rows=%u key_width=%u payload_width=%u",
 				ctx.worker_index,

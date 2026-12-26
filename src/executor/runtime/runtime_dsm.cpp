@@ -20,7 +20,7 @@ extern "C" {
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
@@ -65,7 +65,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	Assert(state != nullptr);
 	Assert(state->runtime_dsm == nullptr);
 	Assert(state->runtime_dsa == nullptr);
-	const uint64_t configured_bytes = static_cast<uint64_t>(pg_yaap_memory_limit_mb) *
+	const uint64_t configured_bytes = static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().memory_limit_mb) *
 		1024u * 1024u;
 	if (configured_bytes > static_cast<uint64_t>(SIZE_MAX))
 	{
@@ -79,14 +79,14 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	 * DSA add segments on demand instead of zero-filling the query limit. */
 	const size_t runtime_dsa_size = std::min(runtime_dsa_limit,
 		std::max<size_t>(dsa_minimum_size(), 4u * 1024u * 1024u));
-	const uint64_t configured_soft_bytes = pg_yaap_memory_soft_limit_mb >= 0
-		? static_cast<uint64_t>(pg_yaap_memory_soft_limit_mb) * 1024u * 1024u : 0;
-	const uint64_t soft_limit = pg_yaap_memory_soft_limit_mb >= 0 &&
+	const uint64_t configured_soft_bytes = pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb >= 0
+		? static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb) * 1024u * 1024u : 0;
+	const uint64_t soft_limit = pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb >= 0 &&
 		configured_soft_bytes <= runtime_dsa_limit
 		? configured_soft_bytes
 		: runtime_dsa_limit * 3 / 4;
 
-	const int num_workers = std::max(1, pg_yaap_parallel_max_workers);
+	const int num_workers = std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers);
 	shm_toc_estimator estimator;
 	shm_toc_initialize_estimator(&estimator);
 	shm_toc_estimate_chunk(&estimator, sizeof(PipelineSharedControl));
@@ -104,11 +104,11 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	const size_t control_bytes = segsize - runtime_dsa_size;
 	const uint64_t dsa_headroom = std::min<uint64_t>(
 		runtime_dsa_limit / 2, UINT64CONST(4) * 1024u * 1024u * 1024u);
-	const uint64_t dsa_limit = pg_yaap_dsa_memory_limit_mb >= 0
-		? static_cast<uint64_t>(pg_yaap_dsa_memory_limit_mb) * 1024u * 1024u
+	const uint64_t dsa_limit = pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb >= 0
+		? static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb) * 1024u * 1024u
 		: runtime_dsa_limit + dsa_headroom - control_bytes;
 	if (dsa_limit > static_cast<uint64_t>(SIZE_MAX) ||
-		(pg_yaap_dsa_memory_limit_mb >= 0 && dsa_limit < runtime_dsa_limit))
+		(pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb >= 0 && dsa_limit < runtime_dsa_limit))
 	{
 		if (error_out != nullptr)
 			*error_out = "pg_yaap: dsa_memory_limit must be addressable and at least memory_limit";
@@ -156,7 +156,8 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->event_drain_order_root = InvalidDsaPointer;
 	control->event_count = 0;
 	control->num_workers = num_workers;
-	control->jit_mode = static_cast<uint8>(pg_yaap_jit_mode);
+	control->runtime_config = pg_yaap::GetExecRuntimeConfig();
+	control->jit_mode = static_cast<uint8>(pg_yaap::GetExecRuntimeConfig().jit_mode);
 	pg_atomic_init_u64(&control->jit_compile_ns, 0);
 	pg_atomic_init_u32(&control->jit_compiled_count, 0);
 	pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
@@ -179,7 +180,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_WORKER_READY, ready_mem);
 
 	void *dsa_place = shm_toc_allocate(toc, runtime_dsa_size);
-	int tranche_id = pg_yaap_runtime_dsa_tranche_id();
+	int tranche_id = pg_yaap::GetExecRuntimeConfig().runtime_dsa_tranche_id;
 	dsa_area *area = dsa_create_in_place(dsa_place,
 										 runtime_dsa_size,
 										 tranche_id,
@@ -189,8 +190,8 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	dsa_set_size_limit(area, static_cast<size_t>(dsa_limit));
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_DSA, dsa_place);
 
-	const uint64_t global_hard_limit = pg_yaap_global_memory_limit_mb > 0
-		? static_cast<uint64_t>(pg_yaap_global_memory_limit_mb) * 1024u * 1024u
+	const uint64_t global_hard_limit = pg_yaap::GetExecRuntimeConfig().global_memory_limit_mb > 0
+		? static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().global_memory_limit_mb) * 1024u * 1024u
 		: 0;
 	if (global_hard_limit > 0)
 		buffer::YaapBufferPreattachGlobalBudget();
@@ -242,7 +243,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 						dsa_get_address(state->runtime_dsa, control->buffer_state_root))
 					: nullptr;
 				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
-				if (buffer_state != nullptr && pg_yaap_trace_execution_path)
+				if (buffer_state != nullptr && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 				{
 					auto *small_arena = buffer::YaapSharedSegmentArenaResolve(
 						state->runtime_dsa, control->shared_segment_arena_root);

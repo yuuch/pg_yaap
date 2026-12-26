@@ -674,8 +674,17 @@ TryBindAtomToIndexKey(const ParsedAtomPredicate &atom,
 		: static_cast<uint32_t>(atom.rhs_type_oid);
 	out_bound.collation_tag = static_cast<uint32_t>(km.collation);
 	out_bound.op_func_id = static_cast<uint32_t>(opfunc);
+	int16 rhs_typlen = 0;
+	bool rhs_typbyval = false;
+	char rhs_typalign = 'i';
+	InvokePgKernelCall([&]() {
+		get_typlenbyvalalign(atom.rhs_type_oid, &rhs_typlen, &rhs_typbyval, &rhs_typalign);
+	});
 	out_bound.rhs_type_tag = static_cast<uint32_t>(atom.rhs_type_oid);
 	out_bound.rhs_typmod = atom.rhs_typmod;
+	out_bound.rhs_typlen = rhs_typlen;
+	out_bound.rhs_typbyval = rhs_typbyval;
+	out_bound.rhs_typalign = rhs_typalign;
 	out_bound.array_type_tag = static_cast<uint32_t>(arr_oid);
 	out_bound.args = atom.args;
 	return true;

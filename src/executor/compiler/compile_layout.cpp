@@ -1,5 +1,4 @@
 #include "postgres/types/pg_edge_codec.hpp"
-#include "postgres/types/pg_numeric_layout.h"
 #include "compiler/compile_layout.hpp"
 #include "vector/pg_data_chunk.hpp"
 
@@ -9,7 +8,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -29,7 +28,7 @@ LookupRawColumn(const ColumnRef &ref,
 {
 	if (raw_cols_ref.size() != raw_cols.size())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG,
 				 "pg_yaap: LookupRawColumn mismatched vectors refs=%zu schema=%zu target=(%zu,%zu)",
 				 raw_cols_ref.size(),
@@ -362,7 +361,7 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 			side = HashJoinOutputSide::RIGHT;
 		else
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG,
 					 "pg_yaap: hash join output mapping missing ref=(%zu,%zu) left_cols=%zu right_cols=%zu",
 					 ref.table_index.index,
@@ -376,7 +375,7 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 		out_col.chunk_slot = next_output_slot++;
 		if (out_col.chunk_slot >= kDataChunkMaxSlots)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG,
 					 "pg_yaap: hash join output mapping slot overflow ref=(%zu,%zu) slot=%u phys=%u",
 					 ref.table_index.index,

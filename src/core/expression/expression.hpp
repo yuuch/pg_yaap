@@ -310,6 +310,7 @@ struct AggregateOrderKey {
 	bool ascending = true;
 	bool nulls_first = false;
 	uint32_t collation_tag = 0;
+	bool byte_orderable = false;
 };
 
 class BoundAggregateExpression : public Expression {

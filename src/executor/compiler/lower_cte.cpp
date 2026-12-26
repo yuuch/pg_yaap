@@ -75,7 +75,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 		selected_cols = std::move(candidate_cols);
 		selected_schema = std::move(candidate_schema);
 		selected_outputs = std::move(candidate_outputs);
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		{
 			elog(LOG,
 				 "pg_yaap: delim producer selected via required=%d candidate_cols=%zu candidate_outputs=%zu",
@@ -163,7 +163,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 	}
 	out.schema = std::move(selected_schema);
 	out.outputs = std::move(selected_outputs);
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
 		elog(LOG,
 			 "pg_yaap: delim scan table_index=%zu corr=%zu producer_cols=%zu out_cols=%zu out_outputs=%zu",
@@ -233,7 +233,7 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 										src_col) ||
 			src_col == nullptr)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: MATERIALIZED_CTE failed to resolve output binding (%zu,%zu)",
 					 binding.table_index.index, binding.column_index.index);
 			return false;
@@ -301,7 +301,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 				const auto &ext = it->second;
 				if (ext.output_schema.size() != scan.outputs.size())
 				{
-					if (pg_yaap_trace_hooks)
+					if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 						elog(LOG, "pg_yaap: CTE_SCAN '%s' external schema size mismatch (%zu vs %zu)",
 							 scan.cte_name.c_str(), ext.output_schema.size(), scan.outputs.size());
 					return false;
@@ -336,7 +336,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 
 	if (context->output_schema.size() != scan.outputs.size())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: CTE_SCAN '%s' schema size mismatch (%zu vs %zu)",
 				 scan.cte_name.c_str(), context->output_schema.size(), scan.outputs.size());
 		return false;

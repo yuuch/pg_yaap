@@ -32,12 +32,43 @@ extern "C" {
 #include "compiler/pipeline_compiler.hpp"
 
 #include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
+
+extern "C" void
+pg_yaap_sync_exec_runtime_config(void)
+{
+	pg_yaap::ExecRuntimeConfig cfg{};
+	cfg.trace_hooks = pg_yaap_trace_hooks;
+	cfg.trace_execution_path = pg_yaap_trace_execution_path;
+	cfg.hash_join_partition_probe = pg_yaap_hash_join_partition_probe;
+	cfg.leader_participation = pg_yaap_leader_participation;
+	cfg.jit_mode = static_cast<pg_yaap::ExecJitMode>(pg_yaap_jit_mode);
+	cfg.trace_mode = static_cast<pg_yaap::ExecTraceMode>(pg_yaap_trace_mode);
+	cfg.parallel_max_workers = pg_yaap_parallel_max_workers;
+	cfg.trace_buffer_mb = pg_yaap_trace_buffer_mb;
+	cfg.memory_limit_mb = pg_yaap_memory_limit_mb;
+	cfg.memory_soft_limit_mb = pg_yaap_memory_soft_limit_mb;
+	cfg.dsa_memory_limit_mb = pg_yaap_dsa_memory_limit_mb;
+	cfg.global_memory_limit_mb = pg_yaap_global_memory_limit_mb;
+	cfg.runtime_dsa_tranche_id = pg_yaap_runtime_dsa_tranche_id();
+	if (pg_yaap_jit_provider != nullptr && pg_yaap_jit_provider[0] != '\0')
+		strlcpy(cfg.jit_provider, pg_yaap_jit_provider, sizeof(cfg.jit_provider));
+	else
+		strlcpy(cfg.jit_provider, YAAP_JIT_DEFAULT_PROVIDER, sizeof(cfg.jit_provider));
+	if (pg_yaap_trace_output_dir != nullptr)
+		strlcpy(cfg.trace_output_dir, pg_yaap_trace_output_dir, sizeof(cfg.trace_output_dir));
+	else
+		cfg.trace_output_dir[0] = '\0';
+	strlcpy(cfg.bgworker_library_path, pg_yaap_bgworker_library_path, sizeof(cfg.bgworker_library_path));
+	pg_yaap::SetExecRuntimeConfig(cfg);
+}
 
 extern "C" {
 
 bool
 pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 {
+	pg_yaap_sync_exec_runtime_config();
 	if (state == nullptr || queryDesc == nullptr || queryDesc->plannedstmt == nullptr)
 		return false;
 
@@ -190,6 +221,7 @@ bool
 pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 						ScanDirection direction, uint64 count)
 {
+	pg_yaap_sync_exec_runtime_config();
 	const char *failure_reason = nullptr;
 
 	if (state == nullptr)

@@ -40,6 +40,9 @@ struct IndexScanKeyBound {
 	uint32_t          op_func_id = 0;    /* host operator procedure OID */
 	uint32_t          rhs_type_tag = 0;  /* host scalar RHS type OID (or element type OID for IN_LIST) */
 	int32_t           rhs_typmod = -1;
+	int16_t           rhs_typlen = 0;    /* host scalar/element typlen resolved at catalog boundary */
+	bool              rhs_typbyval = false;
+	char              rhs_typalign = 'i';
 	uint32_t          array_type_tag = 0; /* host 1D array type OID when kind == IN_LIST */
 	/* Non-owning pointers into PhysicalTableScan::expression_storage (Const / Param / SqlValue). */
 	std::vector<const Expression *> args;

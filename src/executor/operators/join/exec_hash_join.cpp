@@ -18,7 +18,7 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 {
 	if (ctx.control != nullptr && ctx.control->num_workers > 0)
 		return ExecutionWorkerCount(ctx);
-	return static_cast<uint32_t>(std::max(1, pg_yaap_parallel_max_workers));
+	return static_cast<uint32_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers));
 }
 
 static uint32_t
@@ -403,7 +403,7 @@ GrowJoinTdc(ExecCtx &ctx,
 		old_tdc,
 		new_capacity,
 		required_heap_bytes);
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin tdc grow old_count=%u old_capacity=%u new_capacity=%u row_width=%u heap_capacity=%u required_heap=%u",
 				old_count,
@@ -938,7 +938,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		CanUseDirectSegmentedHashJoin(ctx, init_state, selected_arena_dp, eff_max_rows);
 	payload->partition_probe_mode = has_partition_probe &&
 		payload->direct_segmented_build && payload->build_partition_count > 1;
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin partitions=%u radix_bits=%u workers=%u segmented=%d",
 				payload->build_partition_count,
@@ -1241,7 +1241,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		registry[slot].global_row_offset = 0;
 		registry[slot].global_key_heap_offset = 0;
 		registry[slot].global_row_heap_offset = 0;
-		if (pg_yaap_trace_execution_path)
+		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			ereport(LOG,
 				(errmsg("pg_yaap hashjoin registry slot=%d keys=" UINT64_FORMAT " rows=" UINT64_FORMAT,
 					ctx.worker_index,
@@ -2415,7 +2415,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (!global.payload->build_rows_use_keys &&
 		row_count != pg_atomic_read_u32(&global.build_rows->row_count))
 		YAAP_ERROR("pg_yaap: hash join finalize key/payload row counts diverged");
-	if (pg_yaap_trace_execution_path)
+	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin finalize build_rows=%u key_width=%u payload_width=%u hash_capacity_pre=%u",
 				row_count,

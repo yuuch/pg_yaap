@@ -655,26 +655,7 @@ check_module_line_budget() {
   local max_lines="$2"
   local line_count
   line_count="$(wc -l < "${target}" | tr -d ' ')"
-  
-# ---------------------------------------------------------------------------
-# Guardrail: pg_yaap.numeric_mode is sealed at src/postgres/ bind/plan entry
-# ---------------------------------------------------------------------------
-NUMERIC_MODE_LEAKS="$(grep -rnE 'pg_yaap_numeric_mode|YAAP_NUMERIC_(STRICT|BOUNDED)' src/ \
-  | grep -vE '^src/postgres/(compat/pg_yaap_guc\.h|extension/guc\.c|extension/optimizer_registry\.cpp|types/type_binder\.cpp|functions/function_binder\.cpp|binding/query_binder_expr\.cpp|binding/query_binder_expr_call\.cpp):' || true)"
-if [[ -n "$NUMERIC_MODE_LEAKS" ]]; then
-  echo "ERROR: pg_yaap_numeric_mode leaked outside sealed src/postgres/ entry files:" >&2
-  echo "$NUMERIC_MODE_LEAKS" >&2
-  FAIL=1
-fi
-
-SANDBOX_LEGACY="$(grep -rn 'pg_const_eval_sandbox' src/ || true)"
-if [[ -n "$SANDBOX_LEGACY" ]]; then
-  echo "ERROR: removed pg_const_eval_sandbox referenced in src/:" >&2
-  echo "$SANDBOX_LEGACY" >&2
-  FAIL=1
-fi
-
-if [[ "${line_count}" -gt "${max_lines}" ]]; then
+  if [[ "${line_count}" -gt "${max_lines}" ]]; then
     echo "FAIL: ${target} has ${line_count} lines (budget <= ${max_lines})" >&2
     return 1
   fi
@@ -683,5 +664,55 @@ if [[ "${line_count}" -gt "${max_lines}" ]]; then
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+
+check_zero_matches \
+  "pg_yaap.numeric_mode must remain sealed at src/postgres/ bind/plan entry" \
+  '(pg_yaap_numeric_mode|YAAP_NUMERIC_(STRICT|BOUNDED))' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/compat/pg_yaap_guc.h' \
+  --glob '!src/postgres/extension/guc.c' \
+  --glob '!src/postgres/extension/optimizer_registry.cpp' \
+  --glob '!src/postgres/types/type_binder.cpp' \
+  --glob '!src/postgres/functions/function_binder.cpp' \
+  --glob '!src/postgres/binding/query_binder_expr.cpp' \
+  --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
+  src/
+
+check_zero_matches \
+  "Removed pg_const_eval_sandbox must not be referenced in src/" \
+  'pg_const_eval_sandbox' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "src/executor/compiler/ and exec_index_scan_common.hpp must not perform PG catalog lookups (use bound/plan metadata)" \
+  '(utils/lsyscache\.h|utils/syscache\.h|\bScopedRelation\b|\bget_typlenbyval|\bpg_yaap_compat_collation_is_c\b)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/compiler/ src/executor/operators/scan/exec_index_scan_common.hpp
+
+check_zero_matches \
+  "src/executor/ must not include postgres/compat/pg_yaap_guc.h (read immutable ExecRuntimeConfig snapshot instead)" \
+  'postgres/compat/pg_yaap_guc\.h' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/
+
+check_zero_matches \
+  "src/executor/{row_store,runtime,operators/aggregate,operators/sort_window} must not include postgres/types/pg_edge_codec.hpp (use pg_codec_spec.hpp or exec_host_ops.hpp)" \
+  'postgres/types/pg_edge_codec\.hpp' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/row_store/ src/executor/runtime/ src/executor/operators/aggregate/ src/executor/operators/sort_window/
+
+check_zero_matches \
+  "src/executor/{row_store,runtime,compiler,operators/aggregate,operators/sort_window} must not include postgres/types/pg_numeric_layout.h (use pg_codec_spec.hpp)" \
+  'postgres/types/pg_numeric_layout\.h' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/row_store/ src/executor/runtime/ src/executor/compiler/ src/executor/operators/aggregate/ src/executor/operators/sort_window/
+
+check_zero_matches \
+  "Host-neutral contract headers (pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp) must not include PostgreSQL backend headers" \
+  '#include\s+[<"](postgres\.h|varatt\.h|utils/|catalog/|access/)' \
+  src/postgres/types/pg_codec_spec.hpp \
+  src/executor/common/exec_runtime_config.hpp \
+  src/executor/common/exec_host_ops.hpp
 
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

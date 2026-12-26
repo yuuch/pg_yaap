@@ -123,7 +123,7 @@ EvalBoundParamSpec(uint32_t param_id,
 		out_val,
 		&err,
 		&return_type);
-	if (!ok && pg_yaap_trace_hooks)
+	if (!ok && pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG, "pg_yaap: failed to convert runtime param $%u: %s", param_id, err.c_str());
 	return ok;
 }

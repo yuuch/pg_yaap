@@ -1,5 +1,17 @@
 #pragma once
 
+/*
+ * core/types/varnumeric_compare.hpp
+ *
+ * Self-contained total-order comparison and canonical hashing for the
+ * VARNUMERIC compact base-10000 wire payload (matching PostgreSQL's detoasted
+ * numeric varlena body format without requiring any PG backend headers):
+ *   - Special header (bits [15:14] == 11): nibble 0xF = -Inf, 0xD = +Inf, else NaN.
+ *   - Short header   (bits [15:14] == 10): 2-byte header (bit 13 = sign, bits [6:0] = signed weight).
+ *   - Long header    (bits [15:14] == 00/01): 4-byte header (0x4000 = negative, int16 weight at +2).
+ *   - Followed by little-endian int16 base-10000 digits (NBASE = 10000, DEC_DIGITS = 4).
+ */
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +19,16 @@
 namespace yaap::core {
 
 namespace varnumeric_detail {
+
+inline constexpr uint16_t kVarNumericWireSignMask      = 0xC000u;
+inline constexpr uint16_t kVarNumericWireSpecialTag    = 0xC000u;
+inline constexpr uint16_t kVarNumericWireShortTag      = 0x8000u;
+inline constexpr uint16_t kVarNumericWireLongNegTag    = 0x4000u;
+inline constexpr uint16_t kVarNumericWireShortNegBit   = 0x2000u;
+inline constexpr uint16_t kVarNumericWireShortWtMask   = 0x003Fu;
+inline constexpr uint16_t kVarNumericWireShortWtSign   = 0x0040u;
+inline constexpr uint16_t kVarNumericWirePosInfNibble  = 0xDu;
+inline constexpr uint16_t kVarNumericWireNegInfNibble  = 0xFu;
 
 struct ParsedVarNumericView {
 	/* Total-order rank class:
@@ -45,7 +67,7 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 	const char *digits_ptr = nullptr;
 	int32_t raw_ndigits = 0;
 
-	if ((hdr & 0xC000u) == 0xC000u)
+	if ((hdr & kVarNumericWireSignMask) == kVarNumericWireSpecialTag)
 	{
 		/* Short-format header with a special-value nibble in the top bits
 		 * (wire format of the host's fixed-width numeric short header):
@@ -53,23 +75,23 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 		 * Finite short headers instead set bit 0x8000 and pack sign/weight
 		 * below, so 0xC000 on both top bits can only mean a special value. */
 		const uint16_t nibble = static_cast<uint16_t>(hdr >> 12);
-		if (nibble == 0xFu)
+		if (nibble == kVarNumericWireNegInfNibble)
 			out.rank = -2;
-		else if (nibble == 0xDu)
+		else if (nibble == kVarNumericWirePosInfNibble)
 			out.rank = 2;
 		else
 			out.rank = 3;
 		return out;
 	}
-	else if ((hdr & 0xC000u) == 0x8000u)
+	else if ((hdr & kVarNumericWireSignMask) == kVarNumericWireShortTag)
 	{
 		/* Short header: sign in bit 0x2000, 7-bit two's-complement weight in
 		 * bits 0x0040 (weight sign) / 0x003F (weight magnitude); digit array
 		 * (base-10000, one int16 each) follows the header immediately. */
-		is_neg = (hdr & 0x2000u) != 0;
-		weight = static_cast<int32_t>(hdr & 0x003Fu);
-		if ((hdr & 0x0040u) != 0)
-			weight |= ~0x003F;
+		is_neg = (hdr & kVarNumericWireShortNegBit) != 0;
+		weight = static_cast<int32_t>(hdr & kVarNumericWireShortWtMask);
+		if ((hdr & kVarNumericWireShortWtSign) != 0)
+			weight |= ~static_cast<int32_t>(kVarNumericWireShortWtMask);
 		digits_ptr = bytes + sizeof(uint16_t);
 		raw_ndigits = static_cast<int32_t>((len - sizeof(uint16_t)) / sizeof(int16_t));
 	}
@@ -80,7 +102,7 @@ ParseVarNumericBytes(const char *bytes, uint32_t len) noexcept
 		 * array.  Digit semantics match the short header. */
 		if (len < 2 * sizeof(uint16_t))
 			return out;
-		is_neg = (hdr & 0xC000u) == 0x4000u;
+		is_neg = (hdr & kVarNumericWireSignMask) == kVarNumericWireLongNegTag;
 		int16_t w16 = 0;
 		std::memcpy(&w16, bytes + sizeof(uint16_t), sizeof(w16));
 		weight = static_cast<int32_t>(w16);

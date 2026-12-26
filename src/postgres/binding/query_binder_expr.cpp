@@ -1028,11 +1028,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				Oid key_coll = SafeExprCollation(reinterpret_cast<const ::Node *>(it->second->expr));
 				if (!OidIsValid(key_coll))
 					key_coll = DEFAULT_COLLATION_OID;
+				const bool is_c_coll = InvokePgKernelCall([&]() {
+					return pg_yaap_compat_collation_is_c(key_coll);
+				});
 				yaap::AggregateOrderKey key;
 				key.expr = std::move(ok_expr);
 				key.ascending = asc;
 				key.nulls_first = sgc->nulls_first;
-				key.collation_tag = static_cast<uint32_t>(key_coll);
+				key.collation_tag = is_c_coll ? 0u : static_cast<uint32_t>(key_coll);
+				key.byte_orderable = is_c_coll;
 				order_by.push_back(std::move(key));
 			}
 		}

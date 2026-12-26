@@ -21,7 +21,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		uint16_t output_col_idx = UINT16_MAX;
 		if (col_expr == nullptr)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: optimizer order rejected: order expr %zu is not a column ref", i);
 			return false;
 		}
@@ -40,7 +40,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		}
 		if (col == nullptr || output_col_idx == UINT16_MAX)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			{
 				elog(LOG,
 				     "pg_yaap: optimizer order rejected: order expr %zu binding=(%zu,%zu) not found in output cols=%zu schema=%zu",
@@ -83,7 +83,7 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	CompiledStream child;
 	if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
 		return false;
 	}
@@ -330,7 +330,7 @@ CompileLimitNode(const PhysicalLimit &limit,
 
 	if (limit.with_ties)
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
 		return false;
 	}

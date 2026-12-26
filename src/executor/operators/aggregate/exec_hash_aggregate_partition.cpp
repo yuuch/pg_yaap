@@ -2426,7 +2426,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		TupleDataCollection *tdc = ResolveTdc(global.dsa, part.tdc_dp);
 		if (tdc != nullptr)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG,
 					 "pg_yaap: HashAgg.Finalize part=%u rows=%u",
 					 part_idx,

@@ -10,7 +10,7 @@ extern "C" {
 #include "utils/varlena.h"
 }
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@ extern "C" {
 #include <cstdio>
 #include <cstring>
 
-#include "postgres/types/pg_edge_codec.hpp"
+#include "common/exec_host_ops.hpp"
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
@@ -140,7 +140,7 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 {
 	if (ctx.control != nullptr && ctx.control->num_workers > 0)
 		return ExecutionWorkerCount(ctx);
-	return static_cast<uint32_t>(std::max(1, pg_yaap_parallel_max_workers));
+	return static_cast<uint32_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers));
 }
 
 inline dsa_pointer *

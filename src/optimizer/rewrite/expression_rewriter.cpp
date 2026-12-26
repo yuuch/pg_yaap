@@ -65,7 +65,8 @@ CloneExpressionWithExpressionReplacements(
 					CloneExpressionWithExpressionReplacements(ok.expr.get(), replacements),
 					ok.ascending,
 					ok.nulls_first,
-					ok.collation_tag});
+					ok.collation_tag,
+					ok.byte_orderable});
 			}
 			clone->direct_args.reserve(aggregate->direct_args.size());
 			for (const auto &da : aggregate->direct_args)
@@ -192,7 +193,8 @@ CloneExpressionWithBindingReplacements(
 					CloneExpressionWithBindingReplacements(ok.expr.get(), replacements),
 					ok.ascending,
 					ok.nulls_first,
-					ok.collation_tag});
+					ok.collation_tag,
+					ok.byte_orderable});
 			}
 			clone->direct_args.reserve(aggregate->direct_args.size());
 			for (const auto &da : aggregate->direct_args)
@@ -332,7 +334,8 @@ SubstituteBindingsWithExprMap(
 					SubstituteBindingsWithExprMap(ord.expr.get(), subst_map, ok),
 					ord.ascending,
 					ord.nulls_first,
-					ord.collation_tag});
+					ord.collation_tag,
+					ord.byte_orderable});
 				if (!ok)
 					return nullptr;
 			}

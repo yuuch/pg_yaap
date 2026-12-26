@@ -272,7 +272,7 @@ CollectJoinKeys(const Expression *expr,
 		right_keys.push_back(lhs_right_ref);
 		return true;
 	}
-	if (pg_yaap_trace_hooks &&
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks &&
 		((lhs_left || lhs_right) && (rhs_left || rhs_right)))
 		elog(LOG,
 			 "pg_yaap: collect join keys schema mismatch lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d) lhs_left_phys=%d lhs_right_phys=%d rhs_left_phys=%d rhs_right_phys=%d",
@@ -288,7 +288,7 @@ CollectJoinKeys(const Expression *expr,
 			 lhs_right_schema != nullptr ? static_cast<int>(lhs_right_schema->storage_phys) : -1,
 			 rhs_left_schema != nullptr ? static_cast<int>(rhs_left_schema->storage_phys) : -1,
 			 rhs_right_schema != nullptr ? static_cast<int>(rhs_right_schema->storage_phys) : -1);
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG,
 			 "pg_yaap: collect join keys side miss lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d)",
 			 lhs->binding.table_index.index,

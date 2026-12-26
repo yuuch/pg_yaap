@@ -62,8 +62,8 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 				return collector.Bind(expr, out_slot_idx, out_type);
 			};
 		const bool multi_worker =
-			!bundle.requires_leader_only && pg_yaap_parallel_max_workers > 1;
-		const bool partition_probe = pg_yaap_hash_join_partition_probe;
+			!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
+		const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
 			bundle.type_registry,
@@ -141,8 +141,8 @@ CompileOptimizerPlanWithExternalCtes(
 	const bool multi_worker =
 		!bundle.requires_leader_only &&
 		!state->requires_leader_only &&
-		pg_yaap_parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap_hash_join_partition_probe;
+		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
+	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
@@ -164,7 +164,7 @@ CompileOptimizerPlanWithExternalCtes(
 		return frozen;
 	}
 
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG, "pg_yaap: optimizer plan matched direct pipeline compiler path");
 
 	PipelineGraphBuilder builder;
@@ -208,7 +208,7 @@ CompileOptimizerPlanWithExternalCtes(
 		lctx.Fail("failed to attach root OutputSink matching target TupleDesc");
 		return yaap::core::FrozenCompiledPlan{};
 	}
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG, "pg_yaap: pipeline compiler finalized root_pid=%u cols=%zu schema=%zu",
 		     node.pipeline_id, node.cols.size(), node.schema.size());
 	auto frozen = builder.Finalize(node.pipeline_id);
@@ -230,7 +230,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 {
 	if (lctx.builder == nullptr)
 		return false;
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG,
 		     "pg_yaap: CompileOptimizerNode op_type=%d outputs=%zu",
 		     static_cast<int>(op.type),

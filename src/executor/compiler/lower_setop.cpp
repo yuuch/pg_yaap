@@ -62,7 +62,7 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 				!LookupNamedExprInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) ||
 				col == nullptr)
 			{
-				if (pg_yaap_trace_hooks)
+				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 					elog(LOG, "pg_yaap: optimizer distinct rejected: group expr not found in child");
 				return false;
 			}
@@ -189,7 +189,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			branch_outs[b].schema.size() != ncols ||
 			branch_outs[b].cols.size() != ncols)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG, "pg_yaap: optimizer union rejected: branch %zu translation/width mismatch (got %zu expected %zu)",
 					 b, branch_outs[b].schema.size(), ncols);
 			return false;
@@ -296,7 +296,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 				{
 					if (!AppendColumnCastStep(src, dst, stg, norm_prog))
 					{
-						if (pg_yaap_trace_hooks)
+						if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 							elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
 								 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 						return false;
@@ -389,7 +389,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			const uint16_t dst_slot = next_slot++;
 			if (!AppendColumnCastStep(src, dst, dst_slot, cast_prog))
 			{
-				if (pg_yaap_trace_hooks)
+				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 					elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
 						 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 				return false;

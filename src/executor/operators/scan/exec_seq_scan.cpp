@@ -8,7 +8,7 @@ extern "C" {
 #include "access/tableam.h"
 #include "common/hashfn.h"
 #include "common/pg_prng.h"
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
 #include "storage/read_stream.h"
@@ -949,7 +949,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			OpenNextPartition(local, global, ctx);
 			if (out.count > 0)
 			{
-				if (first_call && pg_yaap_trace_execution_path)
+				if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 					elog(LOG,
 					     "pg_yaap: SeqScan.GetData first_call part_eof out_count=%u exhausted=%d has_filter=%d total_blocks=%u",
 					     out.count,
@@ -973,7 +973,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			local.page_visible_index < local.scan_desc->rs_ntuples;
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE || (out.count > 0 && has_unread_on_page))
 		{
-			if (first_call && pg_yaap_trace_execution_path)
+			if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			{
 				elog(LOG,
 				     "pg_yaap: SeqScan.GetData first_call full_chunk=%u exhausted=%d has_filter=%d total_blocks=%u",
@@ -986,7 +986,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 		}
 
 		ReleaseSeqScanPage(local);
-		if (first_call && pg_yaap_trace_execution_path)
+		if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			elog(LOG,
 			     "pg_yaap: SeqScan.GetData first_call out_count=%u exhausted=%d has_filter=%d total_blocks=%u",
 			     out.count,

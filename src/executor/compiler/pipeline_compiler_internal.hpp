@@ -2,9 +2,6 @@
 
 extern "C" {
 #include "postgres.h"
-#include "access/table.h"
-#include "access/tableam.h"
-#include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
 #include "executor/executor.h"
@@ -13,10 +10,7 @@ extern "C" {
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/dsa.h"
-#include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "utils/rel.h"
-#include "postgres/compat/pg_compat.h"
 }
 
 #include <algorithm>
@@ -43,8 +37,8 @@ extern "C" {
 #include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_yaap_guc.h"
-#include "postgres/types/pg_numeric_layout.h"
+#include "common/exec_runtime_config.hpp"
+#include "postgres/types/pg_codec_spec.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -53,7 +47,6 @@ extern "C" {
 
 namespace pg_yaap {
 
-extern "C" bool pg_yaap_trace_hooks;
 
 namespace compiler_detail {
 
@@ -132,16 +125,23 @@ using yaap::core::UnwrapTransparentCastExpr;
 
 inline Oid
 NormalizeSortCollationOid(const yaap::core::LogicalType &expr_lt,
-						  const yaap::core::LogicalType &col_lt)
+						  const yaap::core::LogicalType &col_lt) noexcept
 {
-	Oid coll_oid = InvalidOid;
-	if (expr_lt.IsStringLike() && expr_lt.collation_tag != 0)
-		coll_oid = static_cast<Oid>(expr_lt.collation_tag);
-	else if (col_lt.IsStringLike() && col_lt.collation_tag != 0)
-		coll_oid = static_cast<Oid>(col_lt.collation_tag);
-	if (OidIsValid(coll_oid) && pg_yaap_compat_collation_is_c(coll_oid))
-		coll_oid = InvalidOid;
-	return coll_oid;
+	if (expr_lt.IsStringLike())
+	{
+		if (expr_lt.SupportsByteOrder())
+			return InvalidOid;
+		if (expr_lt.collation_tag != 0)
+			return static_cast<Oid>(expr_lt.collation_tag);
+	}
+	if (col_lt.IsStringLike())
+	{
+		if (col_lt.SupportsByteOrder())
+			return InvalidOid;
+		if (col_lt.collation_tag != 0)
+			return static_cast<Oid>(col_lt.collation_tag);
+	}
+	return InvalidOid;
 }
 
 struct CompiledStream {
@@ -309,8 +309,10 @@ bool TryParseLimitCountSpec(const Expression *expr,
 bool TryParseLimitOffsetSpec(const Expression *expr,
                              uint64_t &out_offset,
                              const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
-bool BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols);
-bool BuildProjectedTableColumnRefs(Oid relid,
+bool BuildAllTableColumnRefs(const std::vector<yaap::ColumnTypeInfo> &column_types,
+                             yaap::TableIndex table_index,
+                             std::vector<ColumnRef> &out_cols);
+bool BuildProjectedTableColumnRefs(const std::vector<yaap::ColumnTypeInfo> &column_types,
                                    yaap::TableIndex table_index,
                                    const std::vector<yaap::ProjectionIndex> &projected_columns,
                                    std::vector<ColumnRef> &out_cols);

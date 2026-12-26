@@ -4,7 +4,7 @@
 #include <vector>
 
 extern "C" {
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_runtime_config.hpp"
 #include "utils/elog.h"
 }
 
@@ -28,7 +28,7 @@ SeqScanJitMode(const ExecCtx &ctx)
 	/* The session GUC is not propagated to PostgreSQL bgworker processes. */
 	const int raw = ctx.control != nullptr
 		? static_cast<int>(ctx.control->jit_mode)
-		: pg_yaap_jit_mode;
+		: static_cast<int>(pg_yaap::GetExecRuntimeConfig().jit_mode);
 	if (raw == YAAP_JIT_REQUIRED)
 		return YAAP_JIT_REQUIRED;
 	if (raw == YAAP_JIT_OFF)
@@ -59,7 +59,7 @@ LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 							 bool cache_hit,
 							 const char *reason)
 {
-	if (!pg_yaap_trace_hooks && !SeqScanTraceEnabled(ctx))
+	if (!pg_yaap::GetExecRuntimeConfig().trace_hooks && !SeqScanTraceEnabled(ctx))
 		return;
 	elog(LOG,
 		 "pg_yaap: SeqScan %s deformer worker=%d targets=%d last_att=%d method=%s compile_ms=%.2f cache_hit=%d%s%s",

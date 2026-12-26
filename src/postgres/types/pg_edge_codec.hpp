@@ -1,5 +1,6 @@
 #pragma once
 
+#include "postgres/types/pg_codec_spec.hpp"
 #include "eval/eval_batch.hpp"
 #include "types/decimal.hpp"
 #include "types/external_type.hpp"
@@ -7,7 +8,6 @@
 #include "types/value.hpp"
 
 #include <cstdint>
-#include <type_traits>
 #include <vector>
 
 namespace yaap::core {
@@ -15,84 +15,6 @@ struct StepOperand;
 }  // namespace yaap::core
 
 namespace yaap::postgres {
-
-enum class PgDeformKind : uint8_t {
-	kInt16 = 0,
-	kInt32,
-	kInt64,
-	kDate32,
-	kFloat8,
-	kNumeric,
-	kNumeric128,
-	kStringRef,
-	kName,
-	kBpchar1,
-	kBool1,
-	kChar1,
-	kUInt32,
-	kFloat4,
-	kFixedBytes,
-	kVarlenaRaw,
-};
-
-struct PgDeformSpec {
-	PgDeformKind kind = PgDeformKind::kInt64;
-	uint16_t     fixed_byte_len = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<PgDeformSpec>);
-
-enum class PgCodecKind : uint8_t {
-	kNone = 0,
-	kBool,
-	kChar1,
-	kInt2,
-	kInt4,
-	kInt8,
-	kUInt32Oid,
-	kFloat4,
-	kFloat8,
-	kNumericScaled,
-	kDate,
-	kTime,
-	kTimestamp,
-	kTimestamptz,
-	kText,
-	kVarchar,
-	kBpchar,
-	kName,
-	kUuid,
-	kBytea,
-	kByValPassThrough,
-	kFixedPassThrough,
-	kVarlenaPassThrough,
-	kCString,
-};
-
-inline constexpr uint8_t kPgCodecFlagAllowNumericRound = 1u << 0;
-
-enum class VarNumericAggOp : uint8_t {
-	kSum = 0,
-	kAvg = 1,
-	kStddevSamp = 2,
-	kStddevPop = 3,
-	kVarSamp = 4,
-	kVarPop = 5,
-};
-
-struct PgColumnCodecSpec {
-	uint32_t pg_type_oid = 0;
-	int32_t  pg_typmod = -1;
-	PgCodecKind kind = PgCodecKind::kNone;
-	uint8_t  physical_type = 0; /* yaap::core::PhysicalType */
-	uint8_t  byval_len = 0;
-	int8_t   scale = 0;
-	uint16_t fixed_len = 0;
-	uint8_t  flags = 0;
-	uint8_t  _pad = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<PgColumnCodecSpec>);
 
 PgColumnCodecSpec BuildColumnCodecSpec(const yaap::core::LogicalType &type,
 									   const yaap::core::TypeRegistry &reg) noexcept;

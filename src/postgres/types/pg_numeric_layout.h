@@ -10,6 +10,7 @@ extern "C" {
 #include "varatt.h"
 }
 
+#include "postgres/types/pg_codec_spec.hpp"
 #include "types/decimal.hpp"
 
 #include <algorithm>
@@ -19,8 +20,7 @@ extern "C" {
 
 namespace yaap::postgres {
 
-inline constexpr int kPgNumericDecDigits = 4;
-inline constexpr int kPgNumericNBase = 10000;
+static_assert(kPgVarHdrSz == VARHDRSZ, "kPgVarHdrSz must match PostgreSQL VARHDRSZ");
 
 /*
  * Typmod that governs the on-disk representation of an attribute.
@@ -40,47 +40,6 @@ PgEffectiveAttTypmod(Oid atttypid, int32_t atttypmod)
 	if (typmod < 0 && atttypid != NUMERICOID)
 		(void) getBaseTypeAndTypmod(atttypid, &typmod);
 	return typmod;
-}
-
-inline int
-PgGetNumericScaleFromTypmod(int32 typmod) noexcept
-{
-	if (typmod < static_cast<int32>(VARHDRSZ))
-		return yaap::core::kDefaultNumericScale;
-	return ((((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024);
-}
-
-inline int
-PgGetNumericPrecisionFromTypmod(int32 typmod) noexcept
-{
-	if (typmod < static_cast<int32>(VARHDRSZ))
-		return -1;
-	return ((typmod - VARHDRSZ) >> 16) & 0xffff;
-}
-
-inline bool
-PgDecodeNumericTypmod(int32_t typmod, uint8_t &prec, int8_t &scale) noexcept
-{
-	if (typmod < static_cast<int32_t>(VARHDRSZ))
-	{
-		prec = static_cast<uint8_t>(yaap::core::kDefaultNumericPrecision);
-		scale = static_cast<int8_t>(yaap::core::kDefaultNumericScale);
-		return true;
-	}
-	const uint32_t raw = static_cast<uint32_t>(typmod - VARHDRSZ);
-	const int raw_prec = static_cast<int>((raw >> 16) & 0xFFFF);
-	const int raw_scale = static_cast<int>(((raw & 0x7FF) ^ 1024) - 1024);
-	if (raw_scale < 0 || raw_scale > 18 || raw_prec > 38)
-		return false;
-	prec = static_cast<uint8_t>(std::max(0, raw_prec));
-	scale = static_cast<int8_t>(raw_scale);
-	return true;
-}
-
-inline int32
-PgMakeNumericTypmod(int precision, int scale) noexcept
-{
-	return ((precision << 16) | (scale & 0x7ff)) + VARHDRSZ;
 }
 
 inline uint16

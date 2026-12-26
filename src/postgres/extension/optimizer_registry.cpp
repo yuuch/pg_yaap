@@ -366,6 +366,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse,
 								 MemoryContext owner_mcxt,
 								 uint64 *out_plan_id)
 {
+	pg_yaap_sync_exec_runtime_config();
 	if (out_plan_id == nullptr)
 		return false;
 

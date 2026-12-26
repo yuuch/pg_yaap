@@ -345,7 +345,8 @@ BoundAggregateExpression::Copy() const
 			ok.expr ? ok.expr->Copy() : nullptr,
 			ok.ascending,
 			ok.nulls_first,
-			ok.collation_tag});
+			ok.collation_tag,
+			ok.byte_orderable});
 	copy->direct_args.reserve(direct_args.size());
 	for (const auto &da : direct_args)
 		copy->direct_args.push_back(da ? da->Copy() : nullptr);

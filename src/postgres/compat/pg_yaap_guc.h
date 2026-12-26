@@ -72,6 +72,7 @@ extern char pg_yaap_bgworker_library_path[];
 int pg_yaap_runtime_dsa_tranche_id(void);
 void pg_yaap_register_gucs(void);
 void pg_yaap_resolve_bgworker_library_path(void);
+void pg_yaap_sync_exec_runtime_config(void);
 
 bool pg_yaap_jit_deform_is_available(const char **failure_reason,
 									 const char **backend_name);

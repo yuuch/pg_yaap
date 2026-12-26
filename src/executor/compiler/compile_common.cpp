@@ -24,7 +24,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 {
 	if (raw_refs.size() != raw_outputs.size())
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG,
 				 "pg_yaap: output binding alignment size mismatch requested=%zu raw_refs=%zu raw_outputs=%zu",
 				 requested_refs.size(),
@@ -40,7 +40,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		{
 			if (requested_refs[i] != raw_refs[i])
 			{
-				if (pg_yaap_trace_hooks)
+				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 					elog(LOG,
 						 "pg_yaap: output binding alignment order mismatch idx=%zu requested=(%zu,%zu) raw=(%zu,%zu)",
 						 i,
@@ -76,7 +76,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		}
 		if (!matched)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 				elog(LOG,
 					 "pg_yaap: output binding alignment missing requested=(%zu,%zu) raw_refs=%zu",
 					 ref.table_index.index,
@@ -430,43 +430,34 @@ TryParseLimitOffsetSpec(const Expression *expr,
 
 
 bool
-BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols)
+BuildAllTableColumnRefs(const std::vector<yaap::ColumnTypeInfo> &column_types,
+						yaap::TableIndex table_index,
+						std::vector<ColumnRef> &out_cols)
 {
-	yaap::postgres::ScopedRelation rel = yaap::postgres::ScopedRelation::Open(relid, AccessShareLock);
-	TupleDesc tupdesc = RelationGetDescr(rel.get());
 	out_cols.clear();
-	for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
+	for (size_t attidx = 0; attidx < column_types.size(); ++attidx)
 	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
-		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+		if (!column_types[attidx].logical_type.IsValid())
 			continue;
-		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{static_cast<size_t>(attidx)}});
+		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{attidx}});
 	}
 	return !out_cols.empty();
 }
 
 bool
-BuildProjectedTableColumnRefs(Oid relid,
+BuildProjectedTableColumnRefs(const std::vector<yaap::ColumnTypeInfo> &column_types,
 							  yaap::TableIndex table_index,
 							  const std::vector<yaap::ProjectionIndex> &projected_columns,
 							  std::vector<ColumnRef> &out_cols)
 {
 	if (projected_columns.empty())
-		return BuildAllTableColumnRefs(relid, table_index, out_cols);
+		return BuildAllTableColumnRefs(column_types, table_index, out_cols);
 
-	yaap::postgres::ScopedRelation rel = yaap::postgres::ScopedRelation::Open(relid, AccessShareLock);
-	TupleDesc tupdesc = RelationGetDescr(rel.get());
 	out_cols.clear();
 	for (const auto &projected : projected_columns)
 	{
 		const size_t attidx = projected.index;
-		if (attidx >= static_cast<size_t>(tupdesc->natts))
-		{
-			out_cols.clear();
-			return false;
-		}
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(attidx));
-		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+		if (attidx >= column_types.size() || !column_types[attidx].logical_type.IsValid())
 		{
 			out_cols.clear();
 			return false;

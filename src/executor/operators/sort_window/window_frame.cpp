@@ -1,6 +1,6 @@
 #include "operators/sort_window/window_frame.hpp"
 
-#include "postgres/types/pg_edge_codec.hpp"
+#include "common/exec_host_ops.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 
@@ -174,8 +174,8 @@ WindowRowInRange(const TupleDataLayout *layout,
 		{
 			const int64_t v = ReadRowAsInt64(layout, ord_col_idx, val_row, val_null);
 			const int64_t b = ReadRowAsInt64(layout, ord_col_idx, base_row, base_null);
-			return yaap::postgres::PgEdgeCodec::WindowKeyInRangeInterval(
-				wf.order_key_type_oid, v, b, off.interval_bytes, sub, less);
+			return pg_yaap::host_ops::WindowKeyInRangeInterval(
+				static_cast<uint32_t>(wf.order_key_type_oid), v, b, off.interval_bytes, sub, less);
 		}
 		default:
 			return false;

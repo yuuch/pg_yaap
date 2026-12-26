@@ -322,7 +322,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	ColumnSchema cs0{};
 	if (!compile_subexpr(arg0, compiled, cs0))
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			elog(LOG, "pg_yaap: classify aggregate compile failed fn=%s hash=%llu",
 				 agg->function_name.c_str(),
 				 static_cast<unsigned long long>(agg->bound_agg.agg_hash));
@@ -412,11 +412,13 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			Oid kcoll = InvalidOid;
 			if (ocs.logical_type.IsStringLike() || ok.expr->return_type.IsStringLike())
 			{
-				if (ok.collation_tag != 0)
+				if (ok.byte_orderable)
+				{
+					kcoll = InvalidOid;
+				}
+				else if (ok.collation_tag != 0)
 				{
 					kcoll = static_cast<Oid>(ok.collation_tag);
-					if (OidIsValid(kcoll) && pg_yaap_compat_collation_is_c(kcoll))
-						kcoll = InvalidOid;
 				}
 				else
 				{

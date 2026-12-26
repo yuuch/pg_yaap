@@ -645,7 +645,7 @@ TryAttachSamePipelineTopNFilter(const PhysicalOrderBy &order,
 	tf.nulls_first = sort_keys[0].nulls_first ? 1 : 0;
 	tf.has_null = (payload_layout.validity_width > 0) ? 1 : 0;
 	tf.enabled = 1;
-	if (pg_yaap_trace_hooks)
+	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		elog(LOG,
 		     "pg_yaap: attached TopN dynamic filter relid=%u attno=%u bank=%u asc=%u nf=%u ch=%u",
 		     src_pipe.source.body.seq_scan.relid,

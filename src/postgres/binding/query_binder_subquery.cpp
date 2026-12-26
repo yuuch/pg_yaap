@@ -1397,9 +1397,10 @@ WrapArraySublinkPlan(QueryBinder &binder,
 			auto expr = clone
 				? (ord.expression ? ord.expression->Copy() : nullptr)
 				: std::move(const_cast<yaap::OrderByNode &>(ord).expression);
-			const uint32_t coll_tag = expr ? expr->return_type.collation_tag : 0u;
+			const bool byte_ord = expr ? expr->return_type.SupportsByteOrder() : false;
+			const uint32_t coll_tag = (expr && !byte_ord) ? expr->return_type.collation_tag : 0u;
 			out.push_back(yaap::AggregateOrderKey{
-				std::move(expr), ord.ascending, ord.nulls_first, coll_tag});
+				std::move(expr), ord.ascending, ord.nulls_first, coll_tag, byte_ord});
 		}
 		return out;
 	};
