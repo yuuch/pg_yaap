@@ -71,7 +71,7 @@ InitSeqScanActiveTopNFilter(SeqScanLocalState &local,
 		atf.asc = topn_filter.asc;
 		atf.nulls_first = topn_filter.nulls_first;
 		atf.has_null = topn_filter.has_null;
-		atf.active = true;
+		atf.state = SeqScanLocalState::TopNFilterState::ACTIVE;
 	}
 }
 
@@ -182,7 +182,7 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
                               dsa_area *dsa)
 {
 	auto &tf = local.active_topn_filter;
-	if (n == 0 || !tf.active)
+	if (n == 0 || tf.state == SeqScanLocalState::TopNFilterState::OFF)
 		return n;
 
 	if (unlikely(tf.global_worst_w0 == nullptr))
@@ -212,12 +212,12 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 
 	constexpr uint32_t kTopNFilterSampleWindow = 4096u;
 	constexpr uint32_t kTopNFilterSleepRows    = 65536u;
-	if (tf.sleeping)
+	if (tf.state == SeqScanLocalState::TopNFilterState::SLEEPING)
 	{
 		tf.skip_rows += n;
 		if (tf.skip_rows < kTopNFilterSleepRows)
 			return n;
-		tf.sleeping = false;
+		tf.state = SeqScanLocalState::TopNFilterState::ACTIVE;
 		tf.skip_rows = 0;
 		tf.eval_rows = 0;
 		tf.pass_rows = 0;
@@ -266,7 +266,7 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 		if (static_cast<uint64_t>(tf.pass_rows) * 100ull >
 		    static_cast<uint64_t>(tf.eval_rows) * 90ull)
 		{
-			tf.sleeping = true;
+			tf.state = SeqScanLocalState::TopNFilterState::SLEEPING;
 			tf.skip_rows = 0;
 		}
 		tf.eval_rows = 0;
