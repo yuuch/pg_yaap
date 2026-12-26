@@ -2263,7 +2263,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			}
 			const uint16_t hits = AggregateHashTableProbeOnlyBatch(
 				aht, tdc, local.layout, in, probe_inputs.data(), probe_count, probe_results.data());
-			if (!local.local_aht_frozen_verified)
+			if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::FROZEN)
 			{
 				local.frozen_probe_count += probe_count;
 				local.frozen_hit_count += hits;
@@ -2354,7 +2354,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 					RecordInsertedHashAggTopNKey(topn_filter, global, local, in, key_slot, probe_results[i].row_idx);
 			}
 		}
-		if (!local.local_aht_checked)
+		if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED)
 		{
 			local.local_probe_count += probe_count;
 			for (uint16_t i = 0; i < probe_count; ++i)
@@ -2409,8 +2409,8 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 		local.direct_code_to_slot.swap(empty);
 	};
 
-	if (local.local_aht_bypassed ||
-	    local.local_aht_frozen ||
+	if ((local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED &&
+	     local.local_aht_state != HashAggLocalSinkState::HashAggLocalAdaptiveState::PREAGGREGATE) ||
 	    DecimalAggInputMayHaveSpecial(local.layout, in))
 	{
 		disable_fast_path();
