@@ -226,7 +226,7 @@ ComputeNextStringSlabBytes(const BufferPtr &current_primary, uint32_t needed)
 {
 	if (needed > kMaxDataChunkStringBytes)
 		throw std::length_error(
-			"pg_yaap string length exceeds PostgreSQL varlena limit while allocating StringBuffer");
+			"pg_yaap string length exceeds maximum string payload limit while allocating StringBuffer");
 	if (!current_primary)
 		return std::max<uint32_t>(needed, 8192u);
 	const uint32_t prev_cap = current_primary->capacity_bytes;

@@ -3,8 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "postgres/compat/pg_yaap_postgres.h"
+
 extern "C" {
-#include "postgres.h"
 #include "port/atomics.h"
 #include <sys/types.h>
 }

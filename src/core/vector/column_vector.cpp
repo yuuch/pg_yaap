@@ -998,7 +998,7 @@ ColumnVector::StoreString(const char *data, uint32_t len)
 		return YaapStringView::MakeEmpty();
 	if (len > kMaxDataChunkStringBytes)
 		throw std::length_error(
-			"pg_yaap string length exceeds PostgreSQL varlena limit while materializing ColumnVector");
+			"pg_yaap string length exceeds maximum string payload limit while materializing ColumnVector");
 	if (len <= YaapStringView::kInlineLength)
 		return YaapStringView::MakeInline(data, len);
 	char *stored = string_bufs_.AppendBytes(EnsurePool(), data, len);
@@ -1011,7 +1011,7 @@ ColumnVector::ReserveStringHeap(uint32_t min_bytes, uint32_t &out_avail)
 {
 	if (min_bytes > kMaxDataChunkStringBytes)
 		throw std::length_error(
-			"pg_yaap string length exceeds PostgreSQL varlena limit while reserving StringBuffer");
+			"pg_yaap string length exceeds maximum string payload limit while reserving StringBuffer");
 	return string_bufs_.ReserveContiguous(EnsurePool(), min_bytes, out_avail);
 }
 

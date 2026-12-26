@@ -3,25 +3,58 @@
 /*
  * executor/common/exec_host_ops.hpp
  *
- * Host-registered type/collation/varnumeric/array runtime operations invoked
- * by executor kernels (row_store, aggregate, sort_window) without coupling
- * those modules directly to postgres/types/pg_edge_codec.hpp.
+ * Host-registered type, collation, varnumeric, array, index-constant, and
+ * trace-logging operations invoked by executor kernels and the pipeline
+ * compiler without coupling them to PostgreSQL backend headers or PgEdgeCodec.
  *
  * Registered once at extension startup by the host adapter initializer.
  */
 
-#include "postgres/types/pg_codec_spec.hpp"
-#include "types/logical_type.hpp"
 #include "eval/eval_batch.hpp"
+#include "types/codec_spec.hpp"
+#include "types/external_type.hpp"
+#include "types/logical_type.hpp"
+#include "types/value.hpp"
+#include "core/vector/allocator.hpp"
 
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <cstdio>
+
+extern "C++" {
 
 namespace pg_yaap {
 
 struct ExecHostTypeOps {
-	uint32_t (*pg_type_oid_for_logical_type)(const yaap::core::LogicalType &type) noexcept = nullptr;
+	void (*trace_log)(const char *msg) noexcept = nullptr;
+
+	yaap::core::ColumnCodecSpec (*build_column_codec_spec)(
+		const yaap::core::LogicalType &type,
+		const yaap::core::TypeRegistry &reg) noexcept = nullptr;
+
+	uint32_t (*pg_type_oid_for_logical_type)(
+		const yaap::core::LogicalType &type) noexcept = nullptr;
+
+	uint32_t (*element_oid_for_array_oid)(uint32_t array_oid) = nullptr;
+
+	yaap::core::LogicalType (*bind_logical_type_fallback)(
+		uint32_t type_oid,
+		int32_t typmod,
+		yaap::core::PhysicalType storage_phys,
+		bool is_single_byte_char,
+		bool is_decimal) noexcept = nullptr;
+
+	bool (*encode_index_key_const)(
+		const yaap::core::Value &val,
+		uint32_t rhs_type_oid,
+		int32_t rhs_typmod,
+		int16_t typlen,
+		bool typbyval,
+		const yaap::core::TypeRegistry &reg,
+		bool &out_isnull,
+		uint64_t &out_inline_datum,
+		yaap::core::CoreHostVector<uint8_t> &out_raw_bytes) = nullptr;
 
 	int (*compare_text_collation)(const char *a,
 	                              uint32_t alen,
@@ -41,25 +74,25 @@ struct ExecHostTypeOps {
 	                            double prop,
 	                            char out[16]) = nullptr;
 
-	bool (*eval_varnumeric_stat_agg)(yaap::postgres::VarNumericAggOp op,
+	bool (*eval_varnumeric_stat_agg)(yaap::core::VarNumericAggOp op,
 	                                 yaap::core::PhysicalType input_phys,
 	                                 int16_t input_scale,
 	                                 uint8_t input_flags,
 	                                 const void *const *ptrs,
 	                                 const uint32_t *lens,
 	                                 size_t count,
-	                                 std::vector<char> &out_varlena_body) = nullptr;
+	                                 yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr;
 
 	void (*add_varnumeric_payloads)(const char *lhs_ptr,
 	                                uint32_t lhs_len,
 	                                const char *rhs_ptr,
 	                                uint32_t rhs_len,
-	                                std::vector<char> &out_varlena_body) = nullptr;
+	                                yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr;
 
 	void (*div_varnumeric_payload_by_count)(const char *sum_ptr,
 	                                        uint32_t sum_len,
 	                                        int64_t count,
-	                                        std::vector<char> &out_varlena_body) = nullptr;
+	                                        yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr;
 
 	bool (*build_array_1d_bytes)(uint32_t elem_oid,
 	                             int32_t elem_typmod,
@@ -70,7 +103,7 @@ struct ExecHostTypeOps {
 	                             const uint32_t *elem_lens,
 	                             const uint8_t *elem_nulls,
 	                             size_t n_elems,
-	                             std::vector<char> &out_varlena_body) = nullptr;
+	                             yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr;
 };
 
 inline ExecHostTypeOps &
@@ -94,11 +127,75 @@ RegisterExecHostTypeOps(const ExecHostTypeOps &ops) noexcept
 
 namespace host_ops {
 
+__attribute__((format(printf, 1, 2))) inline void
+TraceLogf(const char *fmt, ...) noexcept
+{
+	const auto fn = GetExecHostTypeOps().trace_log;
+	if (fn == nullptr || fmt == nullptr)
+		return;
+	char buf[2048];
+	va_list ap;
+	va_start(ap, fmt);
+#ifdef vsnprintf
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+#else
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+#endif
+	va_end(ap);
+	fn(buf);
+}
+
+inline yaap::core::ColumnCodecSpec
+BuildColumnCodecSpec(const yaap::core::LogicalType &type,
+                     const yaap::core::TypeRegistry &reg) noexcept
+{
+	const auto fn = GetExecHostTypeOps().build_column_codec_spec;
+	return fn != nullptr ? fn(type, reg) : yaap::core::ColumnCodecSpec{};
+}
+
 inline uint32_t
 PgTypeOidForLogicalType(const yaap::core::LogicalType &type) noexcept
 {
 	const auto fn = GetExecHostTypeOps().pg_type_oid_for_logical_type;
 	return fn != nullptr ? fn(type) : 0u;
+}
+
+inline uint32_t
+ElementOidForArrayOid(uint32_t array_oid)
+{
+	const auto fn = GetExecHostTypeOps().element_oid_for_array_oid;
+	return fn != nullptr ? fn(array_oid) : 0u;
+}
+
+inline yaap::core::LogicalType
+BindLogicalTypeFallback(uint32_t type_oid,
+                        int32_t typmod,
+                        yaap::core::PhysicalType storage_phys,
+                        bool is_single_byte_char,
+                        bool is_decimal) noexcept
+{
+	const auto fn = GetExecHostTypeOps().bind_logical_type_fallback;
+	return fn != nullptr
+		? fn(type_oid, typmod, storage_phys, is_single_byte_char, is_decimal)
+		: yaap::core::LogicalType::Invalid();
+}
+
+inline bool
+EncodeIndexKeyConst(const yaap::core::Value &val,
+                    uint32_t rhs_type_oid,
+                    int32_t rhs_typmod,
+                    int16_t typlen,
+                    bool typbyval,
+                    const yaap::core::TypeRegistry &reg,
+                    bool &out_isnull,
+                    uint64_t &out_inline_datum,
+                    yaap::core::CoreHostVector<uint8_t> &out_raw_bytes)
+{
+	const auto fn = GetExecHostTypeOps().encode_index_key_const;
+	if (fn == nullptr)
+		return false;
+	return fn(val, rhs_type_oid, rhs_typmod, typlen, typbyval, reg,
+	          out_isnull, out_inline_datum, out_raw_bytes);
 }
 
 inline int
@@ -144,14 +241,14 @@ LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16
 }
 
 inline bool
-EvalVarNumericStatAgg(yaap::postgres::VarNumericAggOp op,
+EvalVarNumericStatAgg(yaap::core::VarNumericAggOp op,
                       yaap::core::PhysicalType input_phys,
                       int16_t input_scale,
                       uint8_t input_flags,
                       const void *const *ptrs,
                       const uint32_t *lens,
                       size_t count,
-                      std::vector<char> &out_varlena_body)
+                      yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	const auto fn = GetExecHostTypeOps().eval_varnumeric_stat_agg;
 	if (fn == nullptr)
@@ -166,7 +263,7 @@ AddVarNumericPayloads(const char *lhs_ptr,
                       uint32_t lhs_len,
                       const char *rhs_ptr,
                       uint32_t rhs_len,
-                      std::vector<char> &out_varlena_body)
+                      yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	const auto fn = GetExecHostTypeOps().add_varnumeric_payloads;
 	if (fn == nullptr)
@@ -180,7 +277,7 @@ inline void
 DivVarNumericPayloadByCount(const char *sum_ptr,
                             uint32_t sum_len,
                             int64_t count,
-                            std::vector<char> &out_varlena_body)
+                            yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	const auto fn = GetExecHostTypeOps().div_varnumeric_payload_by_count;
 	if (fn == nullptr)
@@ -200,7 +297,7 @@ BuildArray1DBytes(uint32_t elem_oid,
                   const uint32_t *elem_lens,
                   const uint8_t *elem_nulls,
                   size_t n_elems,
-                  std::vector<char> &out_varlena_body)
+                  yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	const auto fn = GetExecHostTypeOps().build_array_1d_bytes;
 	if (fn == nullptr)
@@ -222,3 +319,5 @@ BuildArray1DBytes(uint32_t elem_oid,
 }  // namespace host_ops
 
 }  // namespace pg_yaap
+
+}  // extern "C++"

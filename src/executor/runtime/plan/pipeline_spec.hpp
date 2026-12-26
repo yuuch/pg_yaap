@@ -7,8 +7,9 @@
  * a frozen CompiledPlanImage, plus per-stage and per-channel DSA runtime slots.
  */
 
+#include "postgres/compat/pg_yaap_postgres.h"
+
 extern "C" {
-#include "postgres.h"
 #include "port/atomics.h"
 #include "utils/dsa.h"
 }
@@ -102,6 +103,8 @@ static_assert(std::is_standard_layout_v<MetaPipelineSpec>);
 /* Declarative runtime shared-payload kind materialized by PublishPlanImage.
  * Operator-private payloads use NONE and initialize their own shared state
  * inside InitializeShared{Source,Operator,Sink}State. */
+inline constexpr uint64_t kEpochOutputSpoolExternalKey = UINT64_MAX;
+
 enum class SharedPayloadKind : uint8_t {
 	NONE                 = 0,
 	MATERIALIZE          = 1,

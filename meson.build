@@ -253,6 +253,14 @@ if host_machine.system() == 'darwin'
   pg_yaap_link_args += pg_ldflags + ['-bundle_loader', join_paths(pg_bindir, 'postgres')]
 endif
 
+yaap_executor_compiler = static_library(
+  'yaap_executor_compiler',
+  yaap_executor_compiler_sources,
+  include_directories: pg_yaap_inc,
+  cpp_args: common_cpp_args_no_force_inc,
+  install: false,
+)
+
 yaap_executor_hot = static_library(
   'yaap_executor_hot',
   pg_yaap_hot_sources,
@@ -267,7 +275,7 @@ pg_yaap = shared_module(
   pg_yaap_sources,
   include_directories: pg_yaap_inc,
   link_whole: [yaap_executor_hot],
-  link_with: [yaap_core, yaap_optimizer],
+  link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler],
   c_args: common_c_args,
   cpp_args: common_cpp_args_no_force_inc,
   cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',

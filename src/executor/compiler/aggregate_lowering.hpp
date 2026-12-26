@@ -16,7 +16,7 @@
 #include "expression/expr_compiler.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 #include "row_store/tuple_data_layout.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 
 namespace pg_yaap::compiler_detail {
 

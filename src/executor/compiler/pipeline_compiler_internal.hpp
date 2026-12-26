@@ -1,16 +1,8 @@
 #pragma once
 
+#include "postgres/compat/pg_yaap_postgres.h"
 extern "C" {
-#include "postgres.h"
-#include "catalog/pg_type_d.h"
-#include "datatype/timestamp.h"
-#include "executor/executor.h"
-#include "fmgr.h"
-#include "nodes/miscnodes.h"
-#include "utils/builtins.h"
-#include "utils/date.h"
 #include "utils/dsa.h"
-#include "utils/memutils.h"
 }
 
 #include <algorithm>
@@ -26,6 +18,8 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#include "common/exec_host_ops.hpp"
+#include "common/exec_runtime_config.hpp"
 #include "compiler/aggregate_lowering.hpp"
 #include "compiler/compiled_expr_cache.hpp"
 #include "compiler/compile_layout.hpp"
@@ -36,24 +30,19 @@ extern "C" {
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-#include "common/exec_runtime_config.hpp"
-#include "postgres/types/pg_codec_spec.hpp"
-#include "row_store/tuple_data_collection.hpp"
-#include "row_store/tuple_data_ops.hpp"
-#include "runtime/pipeline_descriptor.hpp"
-#include "runtime/pipeline_expr_eval.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
+#include "types/codec_spec.hpp"
 #include "types/decimal.hpp"
+#include "vector/allocator.hpp"
 
 namespace pg_yaap {
-
 
 namespace compiler_detail {
 
 inline int32
 MakeNumericTypmod(int precision, int scale)
 {
-	return yaap::postgres::PgMakeNumericTypmod(precision, scale);
+	return yaap::core::MakePackedNumericTypmod(precision, scale);
 }
 
 using yaap::BoundAggregateExpression;
@@ -89,17 +78,13 @@ using yaap::PhysicalWindow;
 using yaap::SetOperationType;
 
 using pg_yaap::pipeline::ColumnSchema;
-using pg_yaap::pipeline::ExprEvalScratchState;
 using pg_yaap::pipeline::FilterInputDesc;
 using pg_yaap::pipeline::HashJoinFilterInputDesc;
 using pg_yaap::pipeline::HashJoinOutputColumnDesc;
 using pg_yaap::pipeline::HashJoinOutputSide;
-template <typename T>
-using PgVector = pg_yaap::PgVector<T>;
 using pg_yaap::pipeline::SortKeyDesc;
 using pg_yaap::pipeline::TdcAggKind;
 using pg_yaap::pipeline::PackTupleDataLayout;
-using pg_yaap::pipeline::TupleDataCollection;
 using pg_yaap::pipeline::TupleDataLayout;
 using pg_yaap::pipeline::TupleDataLayoutSpec;
 using pg_yaap::pipeline::compiler_layout::BuildColumnOnlyLayout;
@@ -115,6 +100,7 @@ using pg_yaap::pipeline::compiler_layout::LookupRawColumn;
 using pg_yaap::pipeline::compiler_layout::MapLogicalTypeToColumnSchema;
 using pg_yaap::pipeline::compiler_layout::MapProjectedExprSchema;
 
+using yaap::core::kDataChunkMaxSlots;
 using yaap::core::kProjectionConstDivisionScale;
 using yaap::core::kProjectionDivisionScale;
 
@@ -125,7 +111,7 @@ using yaap::core::UnwrapTransparentCastExpr;
 
 inline Oid
 NormalizeSortCollationOid(const yaap::core::LogicalType &expr_lt,
-						  const yaap::core::LogicalType &col_lt) noexcept
+                          const yaap::core::LogicalType &col_lt) noexcept
 {
 	if (expr_lt.IsStringLike())
 	{
@@ -173,14 +159,6 @@ struct CteScopeEntry {
 	CteScopeEntry *previous = nullptr;
 };
 
-struct ExternalCteSpool {
-	TupleDataLayoutSpec layout{};
-	dsa_pointer payload_dp = InvalidDsaPointer;
-	uint64_t external_key = 0;
-	std::vector<ColumnSchema> output_schema;
-	uint32_t estimated_groups = 0;
-};
-
 struct LoweringContext {
 	const yaap::core::TypeRegistry &type_registry;
 	PipelineGraphBuilder *builder = nullptr;
@@ -218,11 +196,11 @@ struct ScopedDelimScope {
 	DelimScopeEntry entry;
 
 	ScopedDelimScope(LoweringContext &ctx,
-					 const yaap::PhysicalOperator *outer,
-					 const CompiledStream *stream,
-					 uint32_t producer_pipeline_id,
-					 yaap::core::RelOffset layout_off,
-					 pipeline::SharedChannelId channel_id)
+	                 const yaap::PhysicalOperator *outer,
+	                 const CompiledStream *stream,
+	                 uint32_t producer_pipeline_id,
+	                 yaap::core::RelOffset layout_off,
+	                 pipeline::SharedChannelId channel_id)
 		: lctx(ctx),
 		  entry{outer, stream, producer_pipeline_id, layout_off, channel_id, ctx.delim_head}
 	{
@@ -243,20 +221,20 @@ struct ScopedCteScope {
 	CteScopeEntry entry;
 
 	ScopedCteScope(LoweringContext &ctx,
-				   size_t cte_index,
-				   std::vector<ColumnSchema> output_schema,
-				   uint32_t estimated_groups,
-				   uint32_t producer_pipeline_id,
-				   yaap::core::RelOffset layout_off,
-				   pipeline::SharedChannelId channel_id)
+	               size_t cte_index,
+	               std::vector<ColumnSchema> output_schema,
+	               uint32_t estimated_groups,
+	               uint32_t producer_pipeline_id,
+	               yaap::core::RelOffset layout_off,
+	               pipeline::SharedChannelId channel_id)
 		: lctx(ctx),
 		  entry{cte_index,
-				std::move(output_schema),
-				estimated_groups,
-				producer_pipeline_id,
-				layout_off,
-				channel_id,
-				ctx.cte_head}
+		        std::move(output_schema),
+		        estimated_groups,
+		        producer_pipeline_id,
+		        layout_off,
+		        channel_id,
+		        ctx.cte_head}
 	{
 		lctx.cte_head = &entry;
 	}
@@ -377,7 +355,7 @@ bool CollectJoinKeys(const Expression *expr,
 bool AttachOutputSink(CompiledStream &node,
                       LoweringContext &lctx);
 
-/* Per-node compilers (compile_scan_agg.cpp, compile_join.cpp, pipeline_compiler.cpp). */
+/* Per-node compilers. */
 bool CompileProjectionFromStream(const PhysicalProjection &projection,
                                  LoweringContext &lctx,
                                  CompiledStream &child,
@@ -431,14 +409,6 @@ bool CompileLimitNode(const PhysicalLimit &limit,
 bool CompileExpandRowsNode(const PhysicalExpandRows &expand,
                            LoweringContext &lctx,
                            CompiledStream &out);
-
-yaap::core::FrozenCompiledPlan
-CompileOptimizerPlanWithExternalCtes(
-    QueryDesc *queryDesc,
-    PgYaapQueryState *state,
-    const OptimizerPlanBundle &bundle,
-    const std::map<size_t, ExternalCteSpool> *external_ctes,
-    std::string *out_failure_reason = nullptr);
 
 bool CompileOptimizerNode(const PhysicalOperator &op,
                           LoweringContext &lctx,

@@ -58,7 +58,7 @@ extern "C" {
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "postgres/compat/pg_compat.h"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"

@@ -8,8 +8,9 @@
  * ExecHashJoin, and probed by upstream scan operators.
  */
 
+#include "postgres/compat/pg_yaap_postgres.h"
+
 extern "C" {
-#include "postgres.h"
 #include "port/atomics.h"
 #include "storage/s_lock.h"
 #include "utils/dsa.h"

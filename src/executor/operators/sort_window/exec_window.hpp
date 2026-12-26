@@ -116,12 +116,14 @@ struct WindowFuncOutputCol {
 	PgVector<NumericWideInt> wide_vals;
 	PgVector<double> double_vals;
 	PgVector<std::pair<const char *, uint32_t>> str_vals;
-	std::vector<std::vector<char>> owned_blobs;
+	PgVector<PgVector<char>> owned_blobs;
 	PgVector<uint8_t> nulls;
 
 	std::pair<const char *, uint32_t> StoreOwnedBytes(const char *data, uint32_t len)
 	{
-		owned_blobs.emplace_back(data, data + len);
+		PgVector<char> blob;
+		blob.assign(data, data + len);
+		owned_blobs.push_back(std::move(blob));
 		const auto &b = owned_blobs.back();
 		return {b.empty() ? "" : b.data(), static_cast<uint32_t>(b.size())};
 	}

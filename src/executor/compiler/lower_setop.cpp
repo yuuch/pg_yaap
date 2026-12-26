@@ -63,7 +63,7 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 				col == nullptr)
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: optimizer distinct rejected: group expr not found in child");
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer distinct rejected: group expr not found in child");
 				return false;
 			}
 			const yaap::PhysicalOperator::OutputColumn *matched_output = nullptr;
@@ -190,7 +190,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			branch_outs[b].cols.size() != ncols)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer union rejected: branch %zu translation/width mismatch (got %zu expected %zu)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer union rejected: branch %zu translation/width mismatch (got %zu expected %zu)",
 					 b, branch_outs[b].schema.size(), ncols);
 			return false;
 		}
@@ -201,7 +201,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			return 0;
 		if (s.logical_type.IsValid() && s.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 			return s.logical_type.scale;
-		return static_cast<int8_t>(yaap::postgres::PgGetNumericScaleFromTypmod(s.typmod));
+		return static_cast<int8_t>(yaap::core::GetNumericScaleFromPackedTypmod(s.typmod));
 	};
 
 	const auto &reg = lctx.type_registry;
@@ -297,7 +297,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 					if (!AppendColumnCastStep(src, dst, stg, norm_prog))
 					{
 						if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-							elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
+							pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
 								 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 						return false;
 					}
@@ -379,7 +379,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			if (!column_needs_cast(src, dst))
 			{
 				effective_schema[c].typmod = dst.typmod;
-				effective_schema[c].codec.pg_typmod = dst.typmod;
+				effective_schema[c].codec.host_type_mod = dst.typmod;
 				effective_schema[c].logical_type.precision = dst.logical_type.precision;
 				continue;
 			}
@@ -390,7 +390,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			if (!AppendColumnCastStep(src, dst, dst_slot, cast_prog))
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
 						 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 				return false;
 			}

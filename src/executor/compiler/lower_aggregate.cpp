@@ -12,14 +12,14 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 	if (agg.children.size() != 1 || agg.children[0] == nullptr || lctx.builder == nullptr)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: invalid child/builder");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer agg rejected: invalid child/builder");
 		return false;
 	}
 	CompiledStream child;
 	if (!CompileOptimizerNode(*agg.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: child translation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer agg rejected: child translation failed");
 		return false;
 	}
 	AggBuildState agg_state;
@@ -78,7 +78,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 										lctx.runtime_param_binder))
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer agg rejected: aggregate classify failed fn=%s",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer agg rejected: aggregate classify failed fn=%s",
 					 bound_agg != nullptr ? bound_agg->function_name.c_str() : "<null>");
 			return false;
 		}
@@ -146,7 +146,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 							  &agg_state.agg_hashes))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: BuildHashGroupLayout failed groups=%zu aggs=%zu",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer agg rejected: BuildHashGroupLayout failed groups=%zu aggs=%zu",
 				 group_cols.size(), agg_state.agg_input_cols.size());
 		return false;
 	}
@@ -224,7 +224,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		if (!LookupRawColumn(ref, effective_cols, effective_schema, col) || col == nullptr)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer agg rejected: missing group key column");
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer agg rejected: missing group key column");
 			return false;
 		}
 	}

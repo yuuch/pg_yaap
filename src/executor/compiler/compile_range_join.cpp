@@ -319,8 +319,7 @@ TryCompileRangeJoinNode(
 	lctx.builder->AppendMidOpPrebuilt(probe_pid, rj_desc);
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
-			 "pg_yaap: compiled RANGE_JOIN (%s) n_preds=%zu remaining_residuals=%zu build_cols=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: compiled RANGE_JOIN (%s) n_preds=%zu remaining_residuals=%zu build_cols=%zu",
 			 extracted.size() == 2 ? "IEJoin" : "PMJ",
 			 extracted.size(),
 			 remaining_residuals.size(),

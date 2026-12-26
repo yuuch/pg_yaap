@@ -10,7 +10,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"

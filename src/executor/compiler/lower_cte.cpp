@@ -77,21 +77,18 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 		selected_outputs = std::move(candidate_outputs);
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		{
-			elog(LOG,
-				 "pg_yaap: delim producer selected via required=%d candidate_cols=%zu candidate_outputs=%zu",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: delim producer selected via required=%d candidate_cols=%zu candidate_outputs=%zu",
 				 required_ptr != nullptr ? 1 : 0,
 				 producer_child.cols.size(),
 				 producer_child.outputs.size());
 			for (size_t i = 0; i < producer_child.cols.size(); ++i)
-				elog(LOG,
-					 "pg_yaap: delim producer col[%zu]=(%zu,%zu) phys=%d",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: delim producer col[%zu]=(%zu,%zu) phys=%d",
 					 i,
 					 producer_child.cols[i].table_index.index,
 					 producer_child.cols[i].column_index.index,
 					 static_cast<int>(producer_child.schema[i].storage_phys));
 			for (size_t i = 0; i < producer_child.outputs.size(); ++i)
-				elog(LOG,
-					 "pg_yaap: delim producer output[%zu] binding=(%zu,%zu) name=%s.%s",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: delim producer output[%zu] binding=(%zu,%zu) name=%s.%s",
 					 i,
 					 producer_child.outputs[i].binding.table_index.index,
 					 producer_child.outputs[i].binding.column_index.index,
@@ -165,22 +162,19 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 	out.outputs = std::move(selected_outputs);
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
-		elog(LOG,
-			 "pg_yaap: delim scan table_index=%zu corr=%zu producer_cols=%zu out_cols=%zu out_outputs=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: delim scan table_index=%zu corr=%zu producer_cols=%zu out_cols=%zu out_outputs=%zu",
 			 scan.table_index.index,
 			 scan.correlated_columns.size(),
 			 producer_child.cols.size(),
 			 out.cols.size(),
 			 out.outputs.size());
 		for (size_t i = 0; i < out.cols.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: delim scan out_col[%zu]=(%zu,%zu)",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: delim scan out_col[%zu]=(%zu,%zu)",
 				 i,
 				 out.cols[i].table_index.index,
 				 out.cols[i].column_index.index);
 		for (size_t i = 0; i < out.outputs.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: delim scan out_output[%zu] binding=(%zu,%zu) name=%s.%s",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: delim scan out_output[%zu] binding=(%zu,%zu) name=%s.%s",
 				 i,
 				 out.outputs[i].binding.table_index.index,
 				 out.outputs[i].binding.column_index.index,
@@ -234,7 +228,7 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 			src_col == nullptr)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: MATERIALIZED_CTE failed to resolve output binding (%zu,%zu)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: MATERIALIZED_CTE failed to resolve output binding (%zu,%zu)",
 					 binding.table_index.index, binding.column_index.index);
 			return false;
 		}
@@ -302,7 +296,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 				if (ext.output_schema.size() != scan.outputs.size())
 				{
 					if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-						elog(LOG, "pg_yaap: CTE_SCAN '%s' external schema size mismatch (%zu vs %zu)",
+						pg_yaap::host_ops::TraceLogf("pg_yaap: CTE_SCAN '%s' external schema size mismatch (%zu vs %zu)",
 							 scan.cte_name.c_str(), ext.output_schema.size(), scan.outputs.size());
 					return false;
 				}
@@ -337,7 +331,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 	if (context->output_schema.size() != scan.outputs.size())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: CTE_SCAN '%s' schema size mismatch (%zu vs %zu)",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: CTE_SCAN '%s' schema size mismatch (%zu vs %zu)",
 				 scan.cte_name.c_str(), context->output_schema.size(), scan.outputs.size());
 		return false;
 	}

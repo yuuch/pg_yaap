@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "common/pipeline_types.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 

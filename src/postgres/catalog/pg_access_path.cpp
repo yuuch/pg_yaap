@@ -22,7 +22,7 @@ extern "C" {
 
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 
@@ -293,8 +293,8 @@ ResolveScalarOperandPgTypeOid(const yaap::Expression *expr,
 	if (type_registry != nullptr)
 	{
 		const PgColumnCodecSpec spec = BuildColumnCodecSpec(expr->return_type, *type_registry);
-		if (OidIsValid(static_cast<Oid>(spec.pg_type_oid)))
-			return static_cast<Oid>(spec.pg_type_oid);
+		if (OidIsValid(static_cast<Oid>(spec.host_type_tag)))
+			return static_cast<Oid>(spec.host_type_tag);
 	}
 	return PgEdgeCodec::PgTypeOidForLogicalType(expr->return_type);
 }

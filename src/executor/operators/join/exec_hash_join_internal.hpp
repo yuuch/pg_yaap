@@ -19,7 +19,7 @@ extern "C" {
 #include <cstring>
 #include <string_view>
 
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

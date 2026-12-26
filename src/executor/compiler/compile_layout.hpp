@@ -1,14 +1,14 @@
 #pragma once
 
+#include "postgres/compat/pg_yaap_postgres.h"
 extern "C" {
-#include "postgres.h"
 #include "utils/dsa.h"
 }
 
 #include <vector>
 
 #include "expression/expression.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"

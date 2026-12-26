@@ -1,9 +1,4 @@
 #include "compiler/pipeline_compiler_internal.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-#include "runtime/pipeline_descriptor.hpp"
-#include "buffer_manager/yaap_buffer_shared.hpp"
-#include "row_store/yaap_segmented_tdc.hpp"
-#include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "expression/expr_compiler.hpp"
 
 extern "C" {
@@ -25,8 +20,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 	if (raw_refs.size() != raw_outputs.size())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG,
-				 "pg_yaap: output binding alignment size mismatch requested=%zu raw_refs=%zu raw_outputs=%zu",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: output binding alignment size mismatch requested=%zu raw_refs=%zu raw_outputs=%zu",
 				 requested_refs.size(),
 				 raw_refs.size(),
 				 raw_outputs.size());
@@ -41,8 +35,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 			if (requested_refs[i] != raw_refs[i])
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG,
-						 "pg_yaap: output binding alignment order mismatch idx=%zu requested=(%zu,%zu) raw=(%zu,%zu)",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: output binding alignment order mismatch idx=%zu requested=(%zu,%zu) raw=(%zu,%zu)",
 						 i,
 						 requested_refs[i].table_index.index,
 						 requested_refs[i].column_index.index,
@@ -77,8 +70,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		if (!matched)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG,
-					 "pg_yaap: output binding alignment missing requested=(%zu,%zu) raw_refs=%zu",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: output binding alignment missing requested=(%zu,%zu) raw_refs=%zu",
 					 ref.table_index.index,
 					 ref.column_index.index,
 					 raw_refs.size());

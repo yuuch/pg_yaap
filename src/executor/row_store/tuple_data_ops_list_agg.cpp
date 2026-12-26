@@ -676,10 +676,10 @@ UpdateAggListState(const TupleDataLayout *layout,
 				c_lens.push_back(sv.len);
 			}
 		}
-		std::vector<char> sum_body;
+		yaap::core::CoreHostVector<char> sum_body;
 		if (!c_ptrs.empty() &&
 		    pg_yaap::host_ops::EvalVarNumericStatAgg(
-		        yaap::postgres::VarNumericAggOp::kSum,
+		        yaap::core::VarNumericAggOp::kSum,
 		        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 		        c_ptrs.data(), c_lens.data(), c_ptrs.size(), sum_body))
 		{
@@ -1015,7 +1015,7 @@ GatherAggListState(const TupleDataLayout *layout,
 					lens[i] = entries[i].val.len;
 				}
 			}
-			std::vector<char> body;
+			yaap::core::CoreHostVector<char> body;
 			const bool built = yaap::postgres::InvokePgKernelCall([&]() {
 				return pg_yaap::host_ops::BuildArray1DBytes(static_cast<uint32_t>(agg.elem_type_oid),
 													  agg.elem_typmod,
@@ -1152,14 +1152,14 @@ GatherAggListState(const TupleDataLayout *layout,
 				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
 				return;
 			}
-			std::vector<char> body;
+			yaap::core::CoreHostVector<char> body;
 			bool has_val = false;
 			if (agg.list_subkind == TdcListAggSubkind::VARNUMERIC_AVG &&
 			    ptrs.size() != static_cast<size_t>(st.count))
 			{
-				std::vector<char> sum_body;
+				yaap::core::CoreHostVector<char> sum_body;
 				if (pg_yaap::host_ops::EvalVarNumericStatAgg(
-				        yaap::postgres::VarNumericAggOp::kSum,
+				        yaap::core::VarNumericAggOp::kSum,
 				        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 				        ptrs.data(), lens.data(), ptrs.size(), sum_body))
 				{
@@ -1171,15 +1171,15 @@ GatherAggListState(const TupleDataLayout *layout,
 			}
 			else
 			{
-				yaap::postgres::VarNumericAggOp op = yaap::postgres::VarNumericAggOp::kSum;
+				yaap::core::VarNumericAggOp op = yaap::core::VarNumericAggOp::kSum;
 				switch (agg.list_subkind)
 				{
-					case TdcListAggSubkind::VARNUMERIC_SUM:         op = yaap::postgres::VarNumericAggOp::kSum; break;
-					case TdcListAggSubkind::VARNUMERIC_AVG:         op = yaap::postgres::VarNumericAggOp::kAvg; break;
-					case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP: op = yaap::postgres::VarNumericAggOp::kStddevSamp; break;
-					case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:  op = yaap::postgres::VarNumericAggOp::kStddevPop; break;
-					case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:    op = yaap::postgres::VarNumericAggOp::kVarSamp; break;
-					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = yaap::postgres::VarNumericAggOp::kVarPop; break;
+					case TdcListAggSubkind::VARNUMERIC_SUM:         op = yaap::core::VarNumericAggOp::kSum; break;
+					case TdcListAggSubkind::VARNUMERIC_AVG:         op = yaap::core::VarNumericAggOp::kAvg; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP: op = yaap::core::VarNumericAggOp::kStddevSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:  op = yaap::core::VarNumericAggOp::kStddevPop; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:    op = yaap::core::VarNumericAggOp::kVarSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = yaap::core::VarNumericAggOp::kVarPop; break;
 					default: break;
 				}
 				has_val = pg_yaap::host_ops::EvalVarNumericStatAgg(

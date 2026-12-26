@@ -121,60 +121,60 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 	{
 		if (const ExternalTypeDescriptor *ext = reg.Find(type.ext_handle))
 		{
-			spec.pg_type_oid = ext->host_type_tag;
-			spec.pg_typmod = ext->host_type_mod;
+			spec.host_type_tag = ext->host_type_tag;
+			spec.host_type_mod = ext->host_type_mod;
 		}
 	}
 
-	if (spec.pg_type_oid == 0)
+	if (spec.host_type_tag == 0)
 	{
 		switch (type.id)
 		{
-			case LogicalTypeId::BOOLEAN:     spec.pg_type_oid = BOOLOID; break;
-			case LogicalTypeId::CHAR1:       spec.pg_type_oid = CHAROID; break;
-			case LogicalTypeId::TINYINT:     spec.pg_type_oid = INT2OID; break;
-			case LogicalTypeId::SMALLINT:    spec.pg_type_oid = INT2OID; break;
-			case LogicalTypeId::INTEGER:     spec.pg_type_oid = INT4OID; break;
-			case LogicalTypeId::BIGINT:      spec.pg_type_oid = INT8OID; break;
-			case LogicalTypeId::UINTEGER:    spec.pg_type_oid = OIDOID; break;
-			case LogicalTypeId::REAL:        spec.pg_type_oid = FLOAT4OID; break;
-			case LogicalTypeId::DOUBLE:      spec.pg_type_oid = FLOAT8OID; break;
+			case LogicalTypeId::BOOLEAN:     spec.host_type_tag = BOOLOID; break;
+			case LogicalTypeId::CHAR1:       spec.host_type_tag = CHAROID; break;
+			case LogicalTypeId::TINYINT:     spec.host_type_tag = INT2OID; break;
+			case LogicalTypeId::SMALLINT:    spec.host_type_tag = INT2OID; break;
+			case LogicalTypeId::INTEGER:     spec.host_type_tag = INT4OID; break;
+			case LogicalTypeId::BIGINT:      spec.host_type_tag = INT8OID; break;
+			case LogicalTypeId::UINTEGER:    spec.host_type_tag = OIDOID; break;
+			case LogicalTypeId::REAL:        spec.host_type_tag = FLOAT4OID; break;
+			case LogicalTypeId::DOUBLE:      spec.host_type_tag = FLOAT8OID; break;
 			case LogicalTypeId::DECIMAL:
-				spec.pg_type_oid = NUMERICOID;
+				spec.host_type_tag = NUMERICOID;
 				if (type.precision > 0)
-					spec.pg_typmod = ((static_cast<int32_t>(type.precision) << 16) |
+					spec.host_type_mod = ((static_cast<int32_t>(type.precision) << 16) |
 									  (static_cast<int32_t>(type.scale) & 0x7FF)) + VARHDRSZ;
 				break;
-			case LogicalTypeId::DATE:        spec.pg_type_oid = DATEOID; break;
-			case LogicalTypeId::TIME:        spec.pg_type_oid = TIMEOID; break;
+			case LogicalTypeId::DATE:        spec.host_type_tag = DATEOID; break;
+			case LogicalTypeId::TIME:        spec.host_type_tag = TIMEOID; break;
 			case LogicalTypeId::TIMETZ:
-				spec.pg_type_oid = TIMETZOID;
+				spec.host_type_tag = TIMETZOID;
 				spec.fixed_len = 12;
 				break;
-			case LogicalTypeId::TIMESTAMP:   spec.pg_type_oid = TIMESTAMPOID; break;
-			case LogicalTypeId::TIMESTAMPTZ: spec.pg_type_oid = TIMESTAMPTZOID; break;
+			case LogicalTypeId::TIMESTAMP:   spec.host_type_tag = TIMESTAMPOID; break;
+			case LogicalTypeId::TIMESTAMPTZ: spec.host_type_tag = TIMESTAMPTZOID; break;
 			case LogicalTypeId::INTERVAL:
-				spec.pg_type_oid = INTERVALOID;
+				spec.host_type_tag = INTERVALOID;
 				spec.fixed_len = 16;
 				break;
-			case LogicalTypeId::VARCHAR:     spec.pg_type_oid = TEXTOID; break;
+			case LogicalTypeId::VARCHAR:     spec.host_type_tag = TEXTOID; break;
 			case LogicalTypeId::BPCHAR:
-				spec.pg_type_oid = BPCHAROID;
+				spec.host_type_tag = BPCHAROID;
 				if (type.fixed_byte_len > 0)
-					spec.pg_typmod = static_cast<int32_t>(type.fixed_byte_len) + VARHDRSZ;
+					spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + VARHDRSZ;
 				break;
 			case LogicalTypeId::UUID:
-				spec.pg_type_oid = UUIDOID;
+				spec.host_type_tag = UUIDOID;
 				spec.fixed_len = UUID_LEN;
 				break;
-			case LogicalTypeId::VARBINARY:   spec.pg_type_oid = BYTEAOID; break;
-			case LogicalTypeId::VARNUMERIC:  spec.pg_type_oid = NUMERICOID; break;
+			case LogicalTypeId::VARBINARY:   spec.host_type_tag = BYTEAOID; break;
+			case LogicalTypeId::VARNUMERIC:  spec.host_type_tag = NUMERICOID; break;
 			default: break;
 		}
 	}
 
 	spec.kind = ClassifyPgTypeOidCodec(
-		spec.pg_type_oid, type.physical_type, spec.fixed_len, spec.byval_len);
+		spec.host_type_tag, type.physical_type, spec.fixed_len, spec.byval_len);
 	return spec;
 }
 
@@ -1455,7 +1455,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 	const PhysicalType bank = CanonicalBankType(input_phys);
 	const bool is_dec_fixed = ((input_flags & 0x4u) != 0);
 	PgColumnCodecSpec dec_spec{};
-	dec_spec.pg_type_oid = NUMERICOID;
+	dec_spec.host_type_tag = NUMERICOID;
 	dec_spec.kind = PgCodecKind::kNumericScaled;
 	dec_spec.scale = static_cast<int8_t>(input_scale);
 
@@ -1630,8 +1630,8 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 	});
 
 	PgColumnCodecSpec spec{};
-	spec.pg_type_oid = elem_oid;
-	spec.pg_typmod = elem_typmod;
+	spec.host_type_tag = elem_oid;
+	spec.host_type_mod = elem_typmod;
 	spec.physical_type = static_cast<uint8_t>(elem_phys);
 	spec.scale = elem_scale;
 	spec.fixed_len = (typlen > 0) ? static_cast<uint16_t>(typlen) : 0;
@@ -1821,7 +1821,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 			});
 		case PgCodecKind::kBpchar:
 			return InvokePgKernelCall([&]() {
-				if (spec.pg_typmod < VARHDRSZ)
+				if (spec.host_type_mod < VARHDRSZ)
 				{
 					BpChar *bp = reinterpret_cast<BpChar *>(
 						cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
@@ -1831,7 +1831,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 				Datum res = DirectFunctionCall3(bpcharin,
 												CStringGetDatum(cstr),
 												ObjectIdGetDatum(InvalidOid),
-												Int32GetDatum(spec.pg_typmod));
+												Int32GetDatum(spec.host_type_mod));
 				pfree(cstr);
 				return res;
 			});
@@ -1877,7 +1877,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 			throw CoreEvalError(
 				CoreErrorCode::INTERNAL,
 				"pg_yaap: unsupported string codec " + std::to_string(static_cast<unsigned>(spec.kind)) +
-				" for PG oid " + std::to_string(spec.pg_type_oid));
+				" for PG oid " + std::to_string(spec.host_type_tag));
 	}
 }
 

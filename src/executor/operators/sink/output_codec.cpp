@@ -76,12 +76,12 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 	const Oid out_oid = attr->atttypid;
 	const int32 out_typmod = attr->atttypmod;
 	if (spec.kind != PgCodecKind::kNone &&
-	    spec.pg_type_oid == static_cast<uint32_t>(out_oid) &&
-	    spec.pg_typmod == out_typmod)
+	    spec.host_type_tag == static_cast<uint32_t>(out_oid) &&
+	    spec.host_type_mod == out_typmod)
 		return spec;
 
-	spec.pg_type_oid = static_cast<uint32_t>(out_oid);
-	spec.pg_typmod = out_typmod;
+	spec.host_type_tag = static_cast<uint32_t>(out_oid);
+	spec.host_type_mod = out_typmod;
 	if (attr->attbyval && attr->attlen > 0)
 		spec.byval_len = static_cast<uint8_t>(attr->attlen);
 	else if (!attr->attbyval && attr->attlen > 0)
@@ -108,8 +108,8 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 		Oid base_oid = getBaseTypeAndTypmod(out_oid, &base_mod);
 		if (OidIsValid(base_oid) && base_oid != out_oid)
 		{
-			spec.pg_type_oid = static_cast<uint32_t>(base_oid);
-			spec.pg_typmod = base_mod;
+			spec.host_type_tag = static_cast<uint32_t>(base_oid);
+			spec.host_type_mod = base_mod;
 			spec.kind = ClassifyPgTypeOidCodec(
 				static_cast<uint32_t>(base_oid), phys, spec.fixed_len, spec.byval_len);
 		}

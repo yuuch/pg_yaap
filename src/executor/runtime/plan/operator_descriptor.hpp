@@ -9,8 +9,9 @@
  * Contains ZERO mutable operator-private DSA shared payload structs.
  */
 
+#include "postgres/compat/pg_yaap_postgres.h"
+
 extern "C" {
-#include "postgres.h"
 #include "storage/block.h"
 #include "storage/off.h"
 #include "utils/dsa.h"
@@ -22,7 +23,7 @@ extern "C" {
 
 #include "expression/expr_executor.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "postgres/types/pg_codec_spec.hpp"
+#include "types/codec_spec.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/plan/runtime_filter_state.hpp"
@@ -97,7 +98,7 @@ struct ColumnSchema {
 	int16_t                           src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
 	yaap::core::PhysicalType          storage_phys; /* canonical PhysicalType storage bank */
 	yaap::core::LogicalType           logical_type{};
-	yaap::postgres::PgColumnCodecSpec codec{};
+	yaap::core::ColumnCodecSpec       codec{};
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
@@ -129,9 +130,9 @@ ColumnSchemaIsWideNumeric(const ColumnSchema &cs)
 		return true;
 	if (cs.logical_type.IsValid() && cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 		return cs.logical_type.precision > 18;
-	if (cs.typmod < VARHDRSZ)
+	if (cs.typmod < yaap::core::kPackedTypmodHeaderBias)
 		return false;
-	const int32_t precision = ((cs.typmod - VARHDRSZ) >> 16) & 0xFFFF;
+	const int32_t precision = yaap::core::GetNumericPrecisionFromPackedTypmod(cs.typmod);
 	return precision > 18;
 }
 
@@ -474,7 +475,7 @@ struct IndexKeyArgSpec {
 	int8_t                            decimal_scale;
 	uint8_t                           is_decimal;
 	uint8_t                           _pad[4];
-	yaap::postgres::PgColumnCodecSpec codec;
+	yaap::core::ColumnCodecSpec       codec;
 };
 
 struct IndexScanKeySpec {

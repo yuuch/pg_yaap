@@ -23,6 +23,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/routing/query_router.h"
@@ -789,7 +790,9 @@ pg_yaap_collect_oltp_quals(const Node *qual, YaapOltpRelPreds *rels, int nrels)
 			return;
 		lhs = (const Node *) linitial(op->args);
 		rhs = (const Node *) lsecond(op->args);
-		opname = get_opname(op->opno);
+		yaap::postgres::ScopedPallocPtr<char> opname_guard(
+			yaap::postgres::InvokePgKernelCall([&]() { return get_opname(op->opno); }));
+		opname = opname_guard.get();
 		if (opname == NULL)
 			return;
 
@@ -871,7 +874,6 @@ pg_yaap_collect_oltp_quals(const Node *qual, YaapOltpRelPreds *rels, int nrels)
 			}
 		}
 
-		pfree(opname);
 	}
 }
 
@@ -984,8 +986,6 @@ static void
 pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 							YaapOltpRelIndexSummary *out_sum)
 {
-	Relation	rel;
-	List	   *index_oids;
 	ListCell   *lc;
 
 	memset(out_sum, 0, sizeof(*out_sum));
@@ -997,14 +997,17 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 	 * pages) so a selective indexed lookup on a large table joined against a
 	 * small PK lookup table is also recognized as an OLTP point join.
 	 */
-	rel = table_open(rp->relid, NoLock);
+	auto rel_guard = yaap::postgres::ScopedRelation::OpenTable(rp->relid, NoLock);
+	Relation rel = rel_guard.get();
 	out_sum->is_large = (rel->rd_rel->relpages >= YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES);
 
-	index_oids = RelationGetIndexList(rel);
-	foreach(lc, index_oids)
+	yaap::postgres::ScopedPgList index_oids_guard(
+		yaap::postgres::InvokePgKernelCall([&]() { return RelationGetIndexList(rel); }));
+	foreach(lc, index_oids_guard.get())
 	{
 		Oid			idx_oid = lfirst_oid(lc);
-		Relation	idx_rel = relation_open(idx_oid, AccessShareLock);
+		auto		idx_guard = yaap::postgres::ScopedRelation::Open(idx_oid, AccessShareLock);
+		Relation	idx_rel = idx_guard.get();
 		Form_pg_index idx_form = idx_rel->rd_index;
 		int			nkeys;
 		int			k;
@@ -1014,21 +1017,23 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		uint8		join_key_partners[INDEX_MAX_KEYS];
 		int			num_join_keys = 0;
 
+		List *idx_pred = yaap::postgres::InvokePgKernelCall([&]() {
+			return RelationGetIndexPredicate(idx_rel);
+		});
+		yaap::postgres::ScopedPgList idx_pred_guard(idx_pred);
 		if (idx_form == NULL ||
 			idx_rel->rd_rel->relam != BTREE_AM_OID ||
 			!idx_form->indisvalid ||
 			!idx_form->indisready ||
 			!idx_form->indislive ||
-			RelationGetIndexPredicate(idx_rel) != NIL)
+			idx_pred != NIL)
 		{
-			relation_close(idx_rel, AccessShareLock);
 			continue;
 		}
 
 		nkeys = idx_form->indnkeyatts;
 		if (nkeys <= 0 || nkeys > INDEX_MAX_KEYS)
 		{
-			relation_close(idx_rel, AccessShareLock);
 			continue;
 		}
 
@@ -1075,11 +1080,7 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		if (idx_form->indisunique && all_covered_by_join_or_const && num_join_keys > 0)
 			pg_yaap_record_unique_req_masks(out_sum, join_key_partners, num_join_keys, 0, 0);
 
-		relation_close(idx_rel, AccessShareLock);
 	}
-
-	list_free(index_oids);
-	table_close(rel, NoLock);
 }
 
 /*
@@ -1230,7 +1231,9 @@ pg_yaap_user_rels_below_min_pages(const YaapQueryTreeProfile *profile)
 
 	for (i = 0; i < profile->num_unique_user_relids; i++)
 	{
-		Relation	rel = table_open(profile->user_relids[i], AccessShareLock);
+		auto		rel_guard = yaap::postgres::ScopedRelation::OpenTable(
+			profile->user_relids[i], AccessShareLock);
+		Relation	rel = rel_guard.get();
 		char		relkind = rel->rd_rel->relkind;
 		bool		has_subclass = rel->rd_rel->relhassubclass;
 		int64		pages = (int64) Max(rel->rd_rel->relpages, 0);
@@ -1238,17 +1241,18 @@ pg_yaap_user_rels_below_min_pages(const YaapQueryTreeProfile *profile)
 		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
 			has_subclass)
 		{
-			table_close(rel, AccessShareLock);
 			return false;
 		}
 		if (RELKIND_HAS_STORAGE(relkind))
 		{
-			BlockNumber phys_blocks = RelationGetNumberOfBlocks(rel);
+			BlockNumber phys_blocks = yaap::postgres::InvokePgKernelCall([&]() {
+				return RelationGetNumberOfBlocks(rel);
+			});
 
 			if ((int64) phys_blocks > pages)
 				pages = (int64) phys_blocks;
 		}
-		table_close(rel, AccessShareLock);
+		rel_guard.Close();
 
 		total_pages += pages;
 		if (total_pages >= (int64) pg_yaap_auto_routing_min_pages)
@@ -1260,19 +1264,22 @@ pg_yaap_user_rels_below_min_pages(const YaapQueryTreeProfile *profile)
 extern "C" bool
 pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams)
 {
-	YaapQueryTreeProfile profile;
-	int			total_sources;
-
 	if (parse == NULL || parse->commandType != CMD_SELECT)
 		return false;
 	if (pg_yaap_routing_mode == YAAP_ROUTING_FORCE)
 		return true;
 
+	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
+	YaapQueryTreeProfile profile;
+	int			total_sources;
+
 	memset(&profile, 0, sizeof(profile));
 	profile.bound_params = boundParams;
-	(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
-	if (profile.extra_visited_ctes != NIL)
-		list_free(profile.extra_visited_ctes);
+	yaap::postgres::InvokePgKernelCall([&]() {
+		(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
+	});
+	yaap::postgres::ScopedPgList extra_ctes_guard(profile.extra_visited_ctes);
+	profile.extra_visited_ctes = NIL;
 
 	if (profile.has_pg_only_feature)
 	{
@@ -1323,6 +1330,7 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 	}
 
 	return true;
+	});
 }
 
 

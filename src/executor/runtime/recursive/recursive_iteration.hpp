@@ -31,7 +31,7 @@ extern "C" {
 
 namespace pg_yaap::pipeline::recursive {
 
-constexpr uint64_t kEpochOutputSpoolExternalKey = UINT64_MAX;
+using pg_yaap::pipeline::kEpochOutputSpoolExternalKey;
 
 class AbstractSpoolWriter {
 public:

@@ -1,4 +1,5 @@
 #include "compiler/aggregate_lowering.hpp"
+#include "common/exec_host_ops.hpp"
 #include "compiler/pipeline_compiler_internal.hpp"
 
 #include <algorithm>
@@ -145,7 +146,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	using pg_yaap::pipeline::compiler_layout::ColumnNumericScale;
 	using pg_yaap::pipeline::compiler_layout::ColumnSchemaToTdc;
 	using pg_yaap::pipeline::compiler_layout::ColumnSchemaToTdcFlags;
-	using yaap::postgres::PgEdgeCodec;
 
 	if (agg == nullptr)
 		return false;
@@ -323,7 +323,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	if (!compile_subexpr(arg0, compiled, cs0))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: classify aggregate compile failed fn=%s hash=%llu",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: classify aggregate compile failed fn=%s hash=%llu",
 				 agg->function_name.c_str(),
 				 static_cast<unsigned long long>(agg->bound_agg.agg_hash));
 		return false;
@@ -652,9 +652,10 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	{
 		if (has_arg2)
 			return false;
-		const auto ret_spec = yaap::postgres::BuildColumnCodecSpec(agg->return_type, reg);
-		const Oid ret_oid = static_cast<Oid>(ret_spec.pg_type_oid);
-		const Oid elem_oid = PgEdgeCodec::PgElementOidForArrayOid(ret_oid);
+		const auto ret_spec = pg_yaap::host_ops::BuildColumnCodecSpec(agg->return_type, reg);
+		const Oid ret_oid = static_cast<Oid>(ret_spec.host_type_tag);
+		const Oid elem_oid = static_cast<Oid>(
+			pg_yaap::host_ops::ElementOidForArrayOid(static_cast<uint32_t>(ret_oid)));
 		if (!OidIsValid(elem_oid))
 			return false;
 		out.kind = TdcAggKind::LIST_AGG;
@@ -771,7 +772,7 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 				cs.storage_phys = PhysicalType::INT128;
 				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
 				cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
-				cs.codec.pg_typmod = cs.typmod;
+				cs.codec.host_type_mod = cs.typmod;
 				cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
 				cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
 				break;
@@ -780,7 +781,7 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 				cs.storage_phys = PhysicalType::INT64;
 				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
 				cs.typmod = MakeNumericTypmod(18, agg_state.agg_numeric_scales[i]);
-				cs.codec.pg_typmod = cs.typmod;
+				cs.codec.host_type_mod = cs.typmod;
 				cs.logical_type = LogicalType::Decimal(18, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
 				cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
 				break;
@@ -791,7 +792,7 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 				{
 					cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
 					cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
-					cs.codec.pg_typmod = cs.typmod;
+					cs.codec.host_type_mod = cs.typmod;
 					cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
 					cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
 				}

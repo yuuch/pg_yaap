@@ -1,5 +1,6 @@
 #include "runtime/pipeline_expr_eval.hpp"
 #include "runtime/dsm_control.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 extern "C" {
@@ -123,7 +124,7 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		? local_program.max_scratch_slots
 		: local_program.ComputeMaxScratchSlots();
 	local_program.max_scratch_slots = needed_scratch;
-	bank.Init(&PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr), needed_scratch);
+	bank.Init(&yaap::postgres::PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr), needed_scratch);
 
 	bool ok = true;
 	CoreErrorCode err_code = CoreErrorCode::INTERNAL;

@@ -257,6 +257,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet &
 		op.projected_columns,
 		std::vector<Expression *>{},
 		op.estimated_cardinality);
+	scan->column_names = op.output_names;
 	scan->filters = scan->OwnExpressions(op.filters);
 	scan->is_partitioned = op.is_partitioned;
 	scan->partitions = op.partitions;

@@ -285,7 +285,7 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|execute\.h|state\.h)")' \
+  '(postgres/extension/|#include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
@@ -686,7 +686,7 @@ check_zero_matches \
 
 check_zero_matches \
   "src/executor/compiler/ and exec_index_scan_common.hpp must not perform PG catalog lookups (use bound/plan metadata)" \
-  '(utils/lsyscache\.h|utils/syscache\.h|\bScopedRelation\b|\bget_typlenbyval|\bpg_yaap_compat_collation_is_c\b)' \
+  '(utils/lsyscache\.h|utils/syscache\.h|\bScopedRelation\b|\bget_typlenbyval|\bget_attname\b|\bpg_yaap_compat_collation_is_c\b)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/ src/executor/operators/scan/exec_index_scan_common.hpp
 
@@ -697,22 +697,168 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
-  "src/executor/{row_store,runtime,operators/aggregate,operators/sort_window} must not include postgres/types/pg_edge_codec.hpp (use pg_codec_spec.hpp or exec_host_ops.hpp)" \
-  'postgres/types/pg_edge_codec\.hpp' \
+  "src/executor/ must not include postgres/compat/pg_catalog_raii.hpp or use catalog RAII wrappers (ScopedRelation, ScopedSysCacheTuple, ScopedPgList)" \
+  '(postgres/compat/pg_catalog_raii\.hpp|\b(ScopedRelation|ScopedSysCacheTuple|ScopedPgList)\b)' \
   --glob '*.{h,hpp,c,cpp}' \
-  src/executor/row_store/ src/executor/runtime/ src/executor/operators/aggregate/ src/executor/operators/sort_window/
+  src/executor/
 
 check_zero_matches \
-  "src/executor/{row_store,runtime,compiler,operators/aggregate,operators/sort_window} must not include postgres/types/pg_numeric_layout.h (use pg_codec_spec.hpp)" \
-  'postgres/types/pg_numeric_layout\.h' \
+  "Edge deform/codec headers (vector/pg_data_chunk.hpp, vector/data_chunk_deform.hpp) are restricted to executor/vector/ and executor/operators/{scan,sink}/" \
+  '#include\s+[<"](\.\./)*(executor/)?vector/(pg_data_chunk|data_chunk_deform)\.hpp[>"]' \
   --glob '*.{h,hpp,c,cpp}' \
-  src/executor/row_store/ src/executor/runtime/ src/executor/compiler/ src/executor/operators/aggregate/ src/executor/operators/sort_window/
+  --glob '!src/executor/vector/**' \
+  --glob '!src/executor/operators/scan/**' \
+  --glob '!src/executor/operators/sink/**' \
+  src/
 
 check_zero_matches \
-  "Host-neutral contract headers (pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp) must not include PostgreSQL backend headers" \
-  '#include\s+[<"](postgres\.h|varatt\.h|utils/|catalog/|access/)' \
+  "postgres/types/pg_codec_spec.hpp is restricted to src/postgres/ (use core/types/codec_spec.hpp in executor/)" \
+  'postgres/types/pg_codec_spec\.hpp' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/**' \
+  src/
+
+check_zero_matches \
+  "Non-edge executor modules and compiler/ must not include postgres/types/* (use core/types/codec_spec.hpp or common/exec_host_ops.hpp)" \
+  '#include\s+[<"](\.\./)*postgres/types/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/ \
+  src/executor/buffer_manager/ \
+  src/executor/row_store/ \
+  src/executor/runtime/ \
+  src/executor/compiler/ \
+  src/executor/operators/filter_proj/ \
+  src/executor/operators/join/ \
+  src/executor/operators/aggregate/ \
+  src/executor/operators/sort_window/
+
+check_zero_matches \
+  "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, or mutable runtime/row_store/buffer_manager headers)" \
+  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/compiler/
+
+check_zero_matches \
+  "Host-neutral contract headers (codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
+  '#include\s+[<"](postgres\.h|postgres/compat/pg_yaap_postgres\.h|varatt\.h|utils/|catalog/|access/|storage/|nodes/)' \
+  src/core/types/codec_spec.hpp \
   src/postgres/types/pg_codec_spec.hpp \
   src/executor/common/exec_runtime_config.hpp \
-  src/executor/common/exec_host_ops.hpp
+  src/executor/common/exec_host_ops.hpp \
+  src/executor/vector/pipeline_chunk.hpp
+
+check_non_edge_executor_pg_headers() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+inc_pat = re.compile(r'^\s*#include\s+[<"]([^>"]+)[>"]')
+
+STD_SYSTEM_HEADERS = {
+    "algorithm", "arm_neon.h", "array", "atomic", "cassert", "cctype",
+    "cerrno", "cfenv", "cfloat", "charconv", "chrono", "cinttypes",
+    "climits", "cmath", "cstdarg", "cstddef", "cstdint", "cstdio",
+    "cstdlib", "cstring", "ctime", "deque", "emmintrin.h", "errno.h",
+    "exception", "fcntl.h", "functional", "immintrin.h", "initializer_list",
+    "iterator", "limits", "list", "map", "memory", "mutex", "new",
+    "numeric", "optional", "pthread.h", "queue", "set", "sstream",
+    "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
+    "string", "string.h", "string_view", "sys/mman.h", "sys/stat.h",
+    "sys/time.h", "sys/types.h", "time.h", "tuple", "type_traits",
+    "unistd.h", "unordered_map", "unordered_set", "utility", "variant",
+    "vector",
+}
+
+PROJECT_INCLUDE_ROOTS = ("src", "src/executor", "src/optimizer", "src/core")
+
+COMPILER_ALLOWED_PG_HEADERS = {
+    "postgres.h",
+    "postgres/compat/pg_yaap_postgres.h",
+    "utils/dsa.h",
+    "utils/errcodes.h",
+}
+
+NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
+    "postgres.h",
+    "postgres/compat/pg_yaap_postgres.h",
+    "postgres/compat/pg_cpp_guard.hpp",
+    "miscadmin.h",
+    "port/atomics.h",
+    "utils/dsa.h",
+    "utils/elog.h",
+    "utils/errcodes.h",
+    "utils/memutils.h",
+    "utils/palloc.h",
+    "utils/wait_event.h",
+    "storage/buffile.h",
+    "storage/dsm_registry.h",
+    "storage/fd.h",
+    "storage/fileset.h",
+    "storage/ipc.h",
+    "storage/lwlock.h",
+    "storage/sharedfileset.h",
+    "storage/spin.h",
+}
+
+def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
+    if inc.startswith("postgres/") or inc == "postgres.h":
+        return False
+    rel_cand = os.path.normpath(os.path.join(file_dir, inc)).replace(os.sep, "/")
+    if rel_cand.startswith("src/") and not rel_cand.startswith("src/postgres/") and os.path.isfile(rel_cand):
+        return True
+    for root in PROJECT_INCLUDE_ROOTS:
+        cand = os.path.normpath(os.path.join(root, inc)).replace(os.sep, "/")
+        if not cand.startswith("src/postgres/") and os.path.isfile(cand):
+            return True
+    return False
+
+TIERS = [
+    ("src/executor/compiler", COMPILER_ALLOWED_PG_HEADERS, ["src/executor/compiler"]),
+    (
+        "non-edge executor modules (common, buffer_manager, row_store, operators/{filter_proj,join,aggregate,sort_window})",
+        NON_EDGE_EXEC_ALLOWED_PG_HEADERS,
+        [
+            "src/executor/common",
+            "src/executor/buffer_manager",
+            "src/executor/row_store",
+            "src/executor/operators/filter_proj",
+            "src/executor/operators/join",
+            "src/executor/operators/aggregate",
+            "src/executor/operators/sort_window",
+        ],
+    ),
+]
+
+violations = []
+for tier_name, allowed_pg, dirs in TIERS:
+    for d in dirs:
+        for dp, dirnames, fns in os.walk(d):
+            dirnames.sort()
+            for fn in sorted(fns):
+                if not fn.endswith((".h", ".hpp", ".c", ".cpp")):
+                    continue
+                full = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+                file_dir = os.path.dirname(full)
+                lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+                for lineno, line in enumerate(lines, 1):
+                    m = inc_pat.match(line)
+                    if not m:
+                        continue
+                    inc = m.group(1)
+                    if inc in STD_SYSTEM_HEADERS:
+                        continue
+                    if is_non_postgres_project_header(inc, file_dir):
+                        continue
+                    if inc not in allowed_pg:
+                        violations.append(f"[{tier_name}] {full}:{lineno}: {line.strip()} (disallowed PG/external header '{inc}')")
+
+if violations:
+    sys.stderr.write("FAIL: Positive PostgreSQL header allowlist violated in non-edge executor / compiler modules\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_non_edge_executor_pg_headers
 
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

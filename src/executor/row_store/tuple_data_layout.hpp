@@ -20,13 +20,13 @@
  * indirection and zero fixed-512 array bloat.
  */
 
+#include "postgres/compat/pg_yaap_postgres.h"
+
 extern "C" {
-#include "postgres.h"
 #include "utils/dsa.h"
-#include "utils/elog.h"
-#include "utils/errcodes.h"
 }
 
+#include "eval/eval_batch.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "types/decimal.hpp"
 #include "types/physical_type.hpp"
@@ -35,7 +35,6 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -211,7 +210,9 @@ inline yaap::core::NumericWideInt
 DecimalSumFiniteResult(yaap::core::NumericWideInt sum)
 {
 	if (!yaap::core::DecimalFitsBank128(sum))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+			"numeric value out of range for 128-bit decimal");
 	return sum;
 }
 
@@ -220,7 +221,9 @@ DecimalSumAverage(yaap::core::NumericWideInt sum, int64_t cnt, int64_t scale_fac
 {
 	yaap::core::NumericWideInt res = yaap::core::WideIntFromInt64(0);
 	if (!yaap::core::agg_kernels::DecimalSumStateOps::TryAverage(sum, cnt, scale_factor, res))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+			"numeric value out of range for 128-bit decimal");
 	return res;
 }
 

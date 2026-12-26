@@ -3,10 +3,6 @@
 #include <algorithm>
 #include <limits>
 
-extern "C" {
-#include "storage/lmgr.h"
-}
-
 namespace pg_yaap::compiler_detail {
 
 static bool
@@ -93,48 +89,12 @@ PackConstValueToKeyArg(const yaap::core::Value &val,
 {
 	out_arg = pipeline::IndexKeyArgSpec{};
 	out_arg.param_slot = UINT16_MAX;
-	Datum d = 0;
 	bool isnull = false;
-	std::vector<uint8_t> raw_bytes;
-	const bool ok = yaap::postgres::InvokePgKernelCall([&]() -> bool {
-		if (!yaap::postgres::PgEdgeCodec::ValueToDatum(val, rhs_oid, rhs_typmod, reg, d, isnull))
-			return false;
-		if (isnull)
-			return true;
-		if (typbyval)
-			return true;
-		const char *ptr = reinterpret_cast<const char *>(DatumGetPointer(d));
-		if (ptr == nullptr)
-			return false;
-		if (typlen > 0)
-		{
-			raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-							 reinterpret_cast<const uint8_t *>(ptr) + typlen);
-			return true;
-		}
-		if (typlen == -1)
-		{
-			const struct varlena *vl = reinterpret_cast<const struct varlena *>(ptr);
-			struct varlena *detoasted = VARATT_IS_EXTERNAL(vl)
-				? pg_detoast_datum(const_cast<struct varlena *>(vl))
-				: const_cast<struct varlena *>(vl);
-			const size_t vlen = VARSIZE_ANY(detoasted);
-			raw_bytes.assign(reinterpret_cast<const uint8_t *>(detoasted),
-							 reinterpret_cast<const uint8_t *>(detoasted) + vlen);
-			if (detoasted != vl)
-				pfree(detoasted);
-			return true;
-		}
-		if (typlen == -2)
-		{
-			const size_t slen = std::strlen(ptr) + 1;
-			raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-							 reinterpret_cast<const uint8_t *>(ptr) + slen);
-			return true;
-		}
-		return false;
-	});
-	if (!ok)
+	uint64_t inline_datum = 0;
+	yaap::core::CoreHostVector<uint8_t> raw_bytes;
+	if (!pg_yaap::host_ops::EncodeIndexKeyConst(
+			val, static_cast<uint32_t>(rhs_oid), rhs_typmod, typlen, typbyval,
+			reg, isnull, inline_datum, raw_bytes))
 		return false;
 	if (isnull)
 	{
@@ -144,7 +104,7 @@ PackConstValueToKeyArg(const yaap::core::Value &val,
 	if (typbyval)
 	{
 		out_arg.is_byval = 1;
-		out_arg.inline_datum = static_cast<uint64_t>(d);
+		out_arg.inline_datum = inline_datum;
 		return true;
 	}
 	const uint32_t blen = static_cast<uint32_t>(raw_bytes.size());
@@ -236,10 +196,10 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 						as.param_slot = static_cast<uint16_t>(slot);
 						as.is_decimal = (bound_lt.id == yaap::core::LogicalTypeId::DECIMAL) ? 1 : 0;
 						as.decimal_scale = bound_lt.scale;
-						as.codec = yaap::postgres::BuildColumnCodecSpec(bound_lt, lctx.type_registry);
-						as.codec.pg_type_oid = static_cast<uint32_t>(ks.rhs_type_oid);
+						as.codec = pg_yaap::host_ops::BuildColumnCodecSpec(bound_lt, lctx.type_registry);
+						as.codec.host_type_tag = static_cast<uint32_t>(ks.rhs_type_oid);
 						if (b.rhs_typmod >= 0)
-							as.codec.pg_typmod = b.rhs_typmod;
+							as.codec.host_type_mod = b.rhs_typmod;
 					}
 					else if (lctx.runtime_resolver != nullptr && (*lctx.runtime_resolver))
 					{
@@ -301,7 +261,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 									   projected_cols))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer scan rejected: failed to enumerate projected table columns relid=%u projected=%zu",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer scan rejected: failed to enumerate projected table columns relid=%u projected=%zu",
 				 scan.relid,
 				 scan.projected_columns.size());
 		return false;
@@ -319,7 +279,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 											 ordered_cols))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer scan rejected: BuildOrderedSeqScanColumnsFromTypes failed relid=%u", scan.relid);
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer scan rejected: BuildOrderedSeqScanColumnsFromTypes failed relid=%u", scan.relid);
 		return false;
 	}
 	std::vector<Expression *> filters = scan.filters;
@@ -738,20 +698,14 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 		if (ref.table_index != scan.table_index || !ref.IsValid())
 			continue;
 		const size_t column_idx = ref.column_index.index;
-		const AttrNumber pg_attno = static_cast<AttrNumber>(column_idx + 1);
-		std::string col_name;
-		yaap::postgres::InvokePgKernelCall([&]() {
-			char *attname = get_attname(scan.relid, pg_attno, true);
-			if (attname != nullptr)
-			{
-				col_name.assign(attname);
-				pfree(attname);
-			}
-		});
+		std::string col_name =
+			(column_idx < scan.column_names.size() && !scan.column_names[column_idx].empty())
+				? scan.column_names[column_idx]
+				: ("col" + std::to_string(column_idx + 1));
 		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
 			ref,
 			scan.table_name,
-			!col_name.empty() ? std::move(col_name) : ("col" + std::to_string(pg_attno)),
+			std::move(col_name),
 			column_idx < scan.column_types.size()
 				? scan.column_types[column_idx].logical_type
 				: yaap::core::LogicalType::Invalid()});
@@ -762,7 +716,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 		if (!ApplyCompiledFilters(std::move(out), deferred_scan_filters, lctx, out))
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer scan rejected: compiled filter lowering failed n_filters=%zu", deferred_scan_filters.size());
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer scan rejected: compiled filter lowering failed n_filters=%zu", deferred_scan_filters.size());
 			return false;
 		}
 	}
@@ -781,7 +735,7 @@ CompileDummyScanNode(const PhysicalDummyScan &scan,
 	if (!MapProjectedExprSchema(yaap::core::LogicalType::Boolean(), lctx.type_registry, 0, col))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer dummy scan rejected: schema mapping failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer dummy scan rejected: schema mapping failed");
 		return false;
 	}
 
@@ -816,7 +770,7 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 	if (scan.column_types.empty())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer values scan rejected: empty column_types");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer values scan rejected: empty column_types");
 		return false;
 	}
 
@@ -843,7 +797,7 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 	if (active_cols.size() > kDataChunkMaxSlots)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer values scan rejected: too many columns (%zu)", active_cols.size());
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer values scan rejected: too many columns (%zu)", active_cols.size());
 		return false;
 	}
 
@@ -862,7 +816,7 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 		if (!MapProjectedExprSchema(lt, lctx.type_registry, static_cast<uint16_t>(c), cs))
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer values scan rejected: MapProjectedExprSchema failed col=%zu", orig_col);
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer values scan rejected: MapProjectedExprSchema failed col=%zu", orig_col);
 			return false;
 		}
 		schema.push_back(cs);

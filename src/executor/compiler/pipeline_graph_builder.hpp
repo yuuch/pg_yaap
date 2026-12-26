@@ -9,10 +9,7 @@
  * trees or allocating compile-time DSA memory.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
+#include "postgres/compat/pg_yaap_postgres.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -22,7 +19,7 @@ extern "C" {
 #include <vector>
 
 #include "plan/compiled_plan_arena.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 
 namespace pg_yaap::compiler_detail {
 
