@@ -151,19 +151,23 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 				break;
 		}
 		ks.index_attno = b.index_attno;
-		ks.strategy_num = b.strategy_num;
-		ks.subtype_oid = b.subtype_tag;
-		ks.collation_oid = b.collation_tag;
-		ks.op_func_oid = b.op_func_id;
-		ks.rhs_type_oid = b.rhs_type_tag;
-		ks.array_type_oid = b.array_type_tag;
-		ks.rhs_typlen = b.rhs_typlen;
-		ks.rhs_typbyval = b.rhs_typbyval ? 1u : 0u;
-		ks.rhs_typalign = b.rhs_typalign;
 
 		if (b.kind == yaap::IndexKeyBoundKind::SCALAR_CMP ||
 			b.kind == yaap::IndexKeyBoundKind::IN_LIST)
 		{
+			pg_yaap::HostIndexKeyBindingInfo hinfo{};
+			if (!pg_yaap::host_ops::UnpackIndexKeyBinding(b.host_key_binding.get(), hinfo))
+				return false;
+			ks.strategy_num = hinfo.strategy_num;
+			ks.subtype_oid = hinfo.subtype_oid;
+			ks.collation_oid = hinfo.collation_oid;
+			ks.op_func_oid = hinfo.op_func_oid;
+			ks.rhs_type_oid = hinfo.rhs_type_oid;
+			ks.array_type_oid = hinfo.array_type_oid;
+			ks.rhs_typlen = hinfo.rhs_typlen;
+			ks.rhs_typbyval = hinfo.rhs_typbyval ? 1u : 0u;
+			ks.rhs_typalign = hinfo.rhs_typalign;
+
 			if (b.args.empty() || ks.op_func_oid == 0 || ks.rhs_type_oid == 0)
 				return false;
 			if (b.kind == yaap::IndexKeyBoundKind::IN_LIST && ks.array_type_oid == 0)
@@ -181,7 +185,7 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 				{
 					const auto *ce = static_cast<const BoundConstantExpression *>(arg_expr);
 					if (!PackConstValueToKeyArg(
-							ce->val, ks.rhs_type_oid, b.rhs_typmod, b.rhs_typlen, b.rhs_typbyval, lctx.type_registry, arena, as))
+							ce->val, ks.rhs_type_oid, hinfo.rhs_typmod, hinfo.rhs_typlen, hinfo.rhs_typbyval, lctx.type_registry, arena, as))
 						return false;
 				}
 				else if (arg_expr->type == ExpressionType::BOUND_PARAM ||
@@ -198,15 +202,15 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 						as.decimal_scale = bound_lt.scale;
 						as.codec = pg_yaap::host_ops::BuildColumnCodecSpec(bound_lt, lctx.type_registry);
 						as.codec.host_type_tag = static_cast<uint32_t>(ks.rhs_type_oid);
-						if (b.rhs_typmod >= 0)
-							as.codec.host_type_mod = b.rhs_typmod;
+						if (hinfo.rhs_typmod >= 0)
+							as.codec.host_type_mod = hinfo.rhs_typmod;
 					}
 					else if (lctx.runtime_resolver != nullptr && (*lctx.runtime_resolver))
 					{
 						yaap::core::Value rval;
 						if (!(*lctx.runtime_resolver)(*arg_expr, rval) ||
 							!PackConstValueToKeyArg(
-								rval, ks.rhs_type_oid, b.rhs_typmod, b.rhs_typlen, b.rhs_typbyval, lctx.type_registry, arena, as))
+								rval, ks.rhs_type_oid, hinfo.rhs_typmod, hinfo.rhs_typlen, hinfo.rhs_typbyval, lctx.type_registry, arena, as))
 							return false;
 					}
 					else

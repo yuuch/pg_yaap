@@ -8,6 +8,7 @@ extern "C" {
 
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
@@ -979,12 +980,13 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 				if (kb.kind == yaap::IndexKeyBoundKind::SCALAR_CMP ||
 					kb.kind == yaap::IndexKeyBoundKind::IN_LIST)
 				{
-					if (kb.args.empty() ||
-						!OidIsValid(static_cast<Oid>(kb.op_func_id)) ||
-						!OidIsValid(static_cast<Oid>(kb.rhs_type_tag)))
+					const auto *hkb = ExtractPgIndexKeyBinding(kb);
+					if (kb.args.empty() || hkb == nullptr ||
+						!OidIsValid(static_cast<Oid>(hkb->op_func_oid)) ||
+						!OidIsValid(static_cast<Oid>(hkb->rhs_type_oid)))
 						return Reject("index scan key bound missing operator proc, RHS type, or arguments");
 					if (kb.kind == yaap::IndexKeyBoundKind::IN_LIST &&
-						!OidIsValid(static_cast<Oid>(kb.array_type_tag)))
+						!OidIsValid(static_cast<Oid>(hkb->array_type_oid)))
 						return Reject("index IN_LIST key bound missing array type OID");
 					for (const yaap::Expression *arg : kb.args)
 					{

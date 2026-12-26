@@ -5,6 +5,7 @@
 
 #include "expression/expression.hpp"
 #include "physical/physical_plan.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/functions/function_binder.hpp"
 
 namespace pg_yaap {
@@ -155,12 +156,15 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			if (scan.access_path.IsIndexOrBitmap())
 			{
 				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
-					AppendUniquePlanOid(bundle.inval_func_oids, kb.op_func_id);
-					AppendUniquePlanOid(bundle.acl_check_func_oids, kb.op_func_id);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.rhs_type_tag);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.array_type_tag);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.subtype_tag);
-					AppendUniquePlanOid(bundle.inval_collation_oids, kb.collation_tag);
+					if (const auto *hkb = yaap::postgres::ExtractPgIndexKeyBinding(kb); hkb != nullptr)
+					{
+						AppendUniquePlanOid(bundle.inval_func_oids, hkb->op_func_oid);
+						AppendUniquePlanOid(bundle.acl_check_func_oids, hkb->op_func_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->rhs_type_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->array_type_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->subtype_oid);
+						AppendUniquePlanOid(bundle.inval_collation_oids, hkb->collation_oid);
+					}
 					for (const yaap::Expression *arg : kb.args)
 						CollectExprPlanDeps(arg, bundle);
 				};

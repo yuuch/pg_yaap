@@ -39,6 +39,7 @@
 #include "functions/function_registry.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "optimizer/access_path_provider.hpp"
+#include "optimizer/physical/access_path_cost_model.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
@@ -4705,6 +4706,253 @@ TestOptimizerArchitectureRefactorInvariants()
 		const auto *p_scan = static_cast<const yaap::PhysicalTableScan *>(p_mid->children[0].get());
 		assert(p_mid->select_list.size() == 1);
 		assert(p_scan->projected_columns.size() == 1 && p_scan->projected_columns[0].index == 0);
+
+		/* 9g. Host-neutral SelectOptimalTableAccessPath cost model & Bitmap AND/OR synthesis
+		 *     with opaque IndexScanKeyBound::host_key_binding (zero PG catalog dependencies). */
+		{
+			struct MockOpaqueKeyTag {
+				uint32_t tag = 0;
+			};
+			class MockAccessAdapter final : public yaap::AccessCatalogAdapter {
+			public:
+				const yaap::RelationAccessCatalogSnapshot *snap = nullptr;
+				bool TryBindIndexKey(
+					size_t cand_idx,
+					size_t key_pos,
+					const yaap::AccessAtomPredicate &atom,
+					yaap::IndexScanKeyBound &out_bound) const override
+				{
+					if (snap == nullptr || cand_idx >= snap->candidates.size() ||
+						key_pos >= snap->candidates[cand_idx].keys.size())
+						return false;
+					const auto &cand = snap->candidates[cand_idx];
+					if (cand.keys[key_pos].table_col_idx != atom.table_col_idx)
+						return false;
+					if (atom.kind == yaap::AccessAtomPredicate::Kind::IS_NULL ||
+						atom.kind == yaap::AccessAtomPredicate::Kind::IS_NOT_NULL)
+					{
+						if (!cand.supports_null_search)
+							return false;
+						out_bound = yaap::IndexScanKeyBound{};
+						out_bound.kind = (atom.kind == yaap::AccessAtomPredicate::Kind::IS_NULL)
+							? yaap::IndexKeyBoundKind::IS_NULL
+							: yaap::IndexKeyBoundKind::IS_NOT_NULL;
+						out_bound.index_attno = static_cast<uint16_t>(key_pos + 1);
+						out_bound.table_col_idx = atom.table_col_idx;
+						return true;
+					}
+					if (atom.kind == yaap::AccessAtomPredicate::Kind::IN_LIST &&
+						!cand.supports_array_search)
+						return false;
+					out_bound = yaap::IndexScanKeyBound{};
+					out_bound.kind = (atom.kind == yaap::AccessAtomPredicate::Kind::IN_LIST)
+						? yaap::IndexKeyBoundKind::IN_LIST
+						: yaap::IndexKeyBoundKind::SCALAR_CMP;
+					out_bound.index_attno = static_cast<uint16_t>(key_pos + 1);
+					out_bound.table_col_idx = atom.table_col_idx;
+					out_bound.args = atom.args;
+					out_bound.host_key_binding = std::make_shared<MockOpaqueKeyTag>(
+						MockOpaqueKeyTag{static_cast<uint32_t>(1000u + cand_idx * 10u + key_pos)});
+					return true;
+				}
+			};
+
+			yaap::RelationAccessCatalogSnapshot snap{};
+			snap.total_heap_pages = 50000.0;
+			snap.total_heap_tuples = 5000000.0;
+			snap.all_visible_fraction = 0.99;
+			snap.default_collation_tag = 100u;
+			snap.columns.resize(4);
+			for (size_t c = 0; c < 4; ++c)
+			{
+				snap.columns[c].not_null = true;
+				snap.columns[c].has_stats = true;
+				snap.columns[c].null_fraction = 0.0;
+				snap.columns[c].distinct_count = (c == 0) ? 5000000u : ((c == 3) ? 10000u : 50u);
+				snap.columns[c].correlation = (c == 0) ? 0.95 : 0.0;
+			}
+
+			auto make_btree_cand = [](uint32_t id, const char *name, uint16_t col, bool unique) {
+				yaap::CandidateIndexMeta m{};
+				m.index_id = id;
+				m.index_name = name;
+				m.is_unique = unique;
+				m.can_order = true;
+				m.can_backward = true;
+				m.can_parallel = true;
+				m.has_tuple_scan = true;
+				m.has_bitmap_scan = true;
+				m.supports_array_search = true;
+				m.supports_null_search = true;
+				m.index_pages = 4000u;
+				m.keys.push_back(yaap::CandidateIndexKeyMeta{col, 0u, false, false});
+				m.all_attrs.push_back(yaap::CandidateIndexAttrMeta{col, true});
+				return m;
+			};
+			snap.candidates.push_back(make_btree_cand(7001u, "idx_pk_c0", 0, true));
+			snap.candidates.push_back(make_btree_cand(7002u, "idx_c1", 1, false));
+			snap.candidates.push_back(make_btree_cand(7003u, "idx_c2", 2, false));
+			snap.candidates.push_back(make_btree_cand(7004u, "idx_c3", 3, false));
+
+			MockAccessAdapter adapter;
+			adapter.snap = &snap;
+
+			std::vector<yaap::ColumnTypeInfo> col_types{
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+			};
+
+			/* Case A: Selective point lookup projecting only c0 chooses INDEX_ONLY_SCAN with opaque key handle */
+			{
+				auto eq_c0 = yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+						"t", "c0", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(42, "42")));
+				std::vector<yaap::ProjectionIndex> proj_c0{yaap::ProjectionIndex{0}};
+				std::vector<yaap::Expression *> flts{eq_c0.get()};
+				yaap::TableAccessPathRequest req{};
+				req.relid = 9900u;
+				req.table_index = yaap::TableIndex{1};
+				req.column_types = &col_types;
+				req.projected_columns = &proj_c0;
+				req.filters = &flts;
+				req.estimated_output_rows = 1;
+
+				yaap::TableAccessPath chosen{};
+				assert(yaap::SelectOptimalTableAccessPath(req, snap, adapter, chosen));
+				assert(chosen.method == yaap::TableAccessMethod::INDEX_ONLY_SCAN);
+				assert(chosen.index_id == 7001u);
+				assert(chosen.index_keys.size() == 1);
+				assert(chosen.index_keys[0].host_key_binding != nullptr);
+				assert(static_cast<const MockOpaqueKeyTag *>(
+					chosen.index_keys[0].host_key_binding.get())->tag == 1000u);
+			}
+
+			/* Case B: Unfiltered ORDER BY c0 DESC LIMIT 10 projecting all columns chooses order-preserving BACKWARD INDEX_SCAN */
+			{
+				std::vector<yaap::ProjectionIndex> proj_all{
+					yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}, yaap::ProjectionIndex{2}};
+				yaap::IndexOrderRequirement ord_req{};
+				ord_req.has_limit = true;
+				ord_req.limit_rows = 10;
+				ord_req.keys.push_back(yaap::IndexOrderRequirement::OrderKey{
+					yaap::ProjectionIndex{0}, /*ascending=*/false, /*nulls_first=*/true, 0u});
+				yaap::TableAccessPathRequest req{};
+				req.relid = 9900u;
+				req.table_index = yaap::TableIndex{1};
+				req.column_types = &col_types;
+				req.projected_columns = &proj_all;
+				req.order_req = &ord_req;
+				req.estimated_output_rows = 10;
+
+				yaap::TableAccessPath chosen{};
+				assert(yaap::SelectOptimalTableAccessPath(req, snap, adapter, chosen));
+				assert(chosen.method == yaap::TableAccessMethod::INDEX_SCAN);
+				assert(chosen.preserves_order);
+				assert(chosen.direction == yaap::IndexScanDirection::BACKWARD);
+				assert(chosen.index_id == 7001u);
+			}
+
+			/* Case C: Multi-column selective conjunction (c1 = 7 AND c2 = 9) synthesizes BITMAP_AND */
+			{
+				auto eq_c1 = yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+						"t", "c1", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")));
+				auto eq_c2 = yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+						"t", "c2", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(9, "9")));
+				std::vector<yaap::ProjectionIndex> proj_all{
+					yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}, yaap::ProjectionIndex{2}};
+				std::vector<yaap::Expression *> flts{eq_c1.get(), eq_c2.get()};
+				yaap::TableAccessPathRequest req{};
+				req.relid = 9900u;
+				req.table_index = yaap::TableIndex{1};
+				req.column_types = &col_types;
+				req.projected_columns = &proj_all;
+				req.filters = &flts;
+				req.estimated_output_rows = 2000;
+
+				yaap::TableAccessPath chosen{};
+				assert(yaap::SelectOptimalTableAccessPath(req, snap, adapter, chosen));
+				assert(chosen.method == yaap::TableAccessMethod::BITMAP_HEAP_SCAN);
+				assert(chosen.bitmap_root < chosen.bitmap_nodes.size());
+				assert(chosen.bitmap_nodes[chosen.bitmap_root].kind == yaap::BitmapNodeKind::BITMAP_AND);
+				assert(chosen.bitmap_nodes[chosen.bitmap_root].children.size() == 2);
+				assert(chosen.residual_filters.empty());
+			}
+
+			/* Case D: Selective cross-column disjunction (c0 = 10 OR c3 = 7) synthesizes BITMAP_OR,
+			 *         while unselective disjunction touching >55% of heap pages (c0 = 10 OR c1 = 7) rejects bitmap */
+			{
+				std::vector<yaap::ProjectionIndex> proj_all{
+					yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1},
+					yaap::ProjectionIndex{2}, yaap::ProjectionIndex{3}};
+
+				auto unsel_or = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+				unsel_or->children.push_back(yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+						"t", "c0", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10"))));
+				unsel_or->children.push_back(yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+						"t", "c1", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7"))));
+				std::vector<yaap::Expression *> unsel_flts{unsel_or.get()};
+				yaap::TableAccessPathRequest unsel_req{};
+				unsel_req.relid = 9900u;
+				unsel_req.table_index = yaap::TableIndex{1};
+				unsel_req.column_types = &col_types;
+				unsel_req.projected_columns = &proj_all;
+				unsel_req.filters = &unsel_flts;
+				unsel_req.estimated_output_rows = 100001;
+				yaap::TableAccessPath unsel_chosen{};
+				assert(!yaap::SelectOptimalTableAccessPath(unsel_req, snap, adapter, unsel_chosen));
+
+				auto or_conj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+				or_conj->children.push_back(yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+						"t", "c0", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10"))));
+				or_conj->children.push_back(yaap::MakeBoundComparison(
+					"=",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{3}},
+						"t", "c3", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7"))));
+				std::vector<yaap::Expression *> flts{or_conj.get()};
+				yaap::TableAccessPathRequest req{};
+				req.relid = 9900u;
+				req.table_index = yaap::TableIndex{1};
+				req.column_types = &col_types;
+				req.projected_columns = &proj_all;
+				req.filters = &flts;
+				req.estimated_output_rows = 501;
+
+				yaap::TableAccessPath chosen{};
+				assert(yaap::SelectOptimalTableAccessPath(req, snap, adapter, chosen));
+				assert(chosen.method == yaap::TableAccessMethod::BITMAP_HEAP_SCAN);
+				assert(chosen.bitmap_root < chosen.bitmap_nodes.size());
+				assert(chosen.bitmap_nodes[chosen.bitmap_root].kind == yaap::BitmapNodeKind::BITMAP_OR);
+				assert(chosen.bitmap_nodes[chosen.bitmap_root].children.size() == 2);
+				assert(chosen.residual_filters.empty());
+			}
+		}
 	}
 }
 

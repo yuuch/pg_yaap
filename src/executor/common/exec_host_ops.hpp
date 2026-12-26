@@ -26,6 +26,19 @@ extern "C++" {
 
 namespace pg_yaap {
 
+struct HostIndexKeyBindingInfo {
+	int16_t  strategy_num = 0;
+	uint32_t subtype_oid = 0;
+	uint32_t collation_oid = 0;
+	uint32_t op_func_oid = 0;
+	uint32_t rhs_type_oid = 0;
+	int32_t  rhs_typmod = -1;
+	int16_t  rhs_typlen = 0;
+	bool     rhs_typbyval = false;
+	char     rhs_typalign = 'i';
+	uint32_t array_type_oid = 0;
+};
+
 struct ExecHostTypeOps {
 	void (*trace_log)(const char *msg) noexcept = nullptr;
 
@@ -41,6 +54,10 @@ struct ExecHostTypeOps {
 		yaap::core::PhysicalType storage_phys,
 		bool is_single_byte_char,
 		bool is_decimal) noexcept = nullptr;
+
+	bool (*unpack_index_key_binding)(
+		const void *host_key_binding,
+		HostIndexKeyBindingInfo &out_info) noexcept = nullptr;
 
 	bool (*encode_index_key_const)(
 		const yaap::core::Value &val,
@@ -176,6 +193,16 @@ BindLogicalTypeFallback(uint32_t type_oid,
 	return fn != nullptr
 		? fn(type_oid, typmod, storage_phys, is_single_byte_char, is_decimal)
 		: yaap::core::LogicalType::Invalid();
+}
+
+inline bool
+UnpackIndexKeyBinding(const void *host_key_binding,
+                      HostIndexKeyBindingInfo &out_info) noexcept
+{
+	const auto fn = GetExecHostTypeOps().unpack_index_key_binding;
+	if (fn == nullptr)
+		return false;
+	return fn(host_key_binding, out_info);
 }
 
 inline bool

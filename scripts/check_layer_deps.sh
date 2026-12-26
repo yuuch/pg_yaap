@@ -664,6 +664,12 @@ check_module_line_budget() {
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
+
+check_zero_matches \
+  "src/optimizer/access_path.hpp must use opaque host_key_binding instead of mirroring PostgreSQL ScanKeyData fields" \
+  '\b(strategy_num|subtype_tag|op_func_id|rhs_typlen|rhs_typbyval|rhs_typalign|array_type_tag)\b' \
+  src/optimizer/access_path.hpp
 
 check_zero_matches \
   "pg_yaap.numeric_mode must remain sealed at src/postgres/ bind/plan entry" \
