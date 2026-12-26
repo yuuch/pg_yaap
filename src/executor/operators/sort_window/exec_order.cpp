@@ -1442,17 +1442,18 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 	}
 
 	/* Resolve runtime LIMIT / OFFSET parameters to decide early exit or Merge Path eligibility */
-	bool eff_has_limit = has_limit_;
-	uint64_t eff_limit_count = has_limit_ ? limit_count_ : 0;
+	OrderLimitMode eff_limit_mode = limit_mode_;
+	uint64_t eff_limit_count = (limit_mode_ != OrderLimitMode::NONE) ? limit_count_ : 0;
 	uint64_t eff_limit_offset = limit_offset_;
 	if (limit_param_slot_ != UINT16_MAX)
 	{
 		bool is_null = false;
 		uint64_t val = 0;
 		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, false, is_null, val);
-		eff_has_limit = !is_null;
+		eff_limit_mode = is_null ? OrderLimitMode::NONE : limit_mode_;
 		eff_limit_count = is_null ? 0 : val;
 	}
+	const bool eff_has_limit = (eff_limit_mode != OrderLimitMode::NONE);
 	if (offset_param_slot_ != UINT16_MAX)
 	{
 		bool is_null = false;
@@ -1624,21 +1625,18 @@ ExecOrder::GetGlobalSourceState(ExecCtx &ctx)
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = shared_payload_dp_;
 
-	bool eff_has_limit = has_limit_;
-	uint64_t eff_limit_count = has_limit_ ? limit_count_ : 0;
+	OrderLimitMode eff_limit_mode = limit_mode_;
+	uint64_t eff_limit_count = (limit_mode_ != OrderLimitMode::NONE) ? limit_count_ : 0;
 	if (limit_param_slot_ != UINT16_MAX)
 	{
 		bool is_null = false;
 		uint64_t val = 0;
 		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, false, is_null, val);
-		eff_has_limit = !is_null;
+		eff_limit_mode = is_null ? OrderLimitMode::NONE : limit_mode_;
 		eff_limit_count = is_null ? 0 : val;
 	}
-	Assert(!limit_with_ties_ || has_limit_ || limit_param_slot_ != UINT16_MAX);
-	state->limit_mode = !eff_has_limit
-		? OrderLimitMode::NONE
-		: (limit_with_ties_ ? OrderLimitMode::WITH_TIES : OrderLimitMode::EXACT);
-	state->limit_count = eff_has_limit ? eff_limit_count : 0;
+	state->limit_mode = eff_limit_mode;
+	state->limit_count = (eff_limit_mode != OrderLimitMode::NONE) ? eff_limit_count : 0;
 	state->limit_offset = limit_offset_;
 	if (offset_param_slot_ != UINT16_MAX)
 	{

@@ -34,12 +34,23 @@ struct HashJoinResolvedOutputColumn {
 	}
 };
 
+enum class HashJoinFastProbeMode : uint8_t {
+	UNINITIALIZED   = 0,
+	DISABLED        = 1,
+	BATCH           = 2,
+	INNER_AND_BATCH = 3,
+};
+
+enum class HashJoinFastKeyKind : uint8_t {
+	NONE    = 0,
+	INT32_1 = 1,
+	INT64_1 = 2,
+	INT32_2 = 3,
+};
+
 struct HashJoinFastProbeState {
-	bool initialized = false;
-	bool fast_inner_enabled = false;
-	bool fast_batch_enabled = false;
-	bool probe_key_is_int32 = false;
-	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32 */
+	HashJoinFastProbeMode probe_mode = HashJoinFastProbeMode::UNINITIALIZED;
+	HashJoinFastKeyKind key_kind = HashJoinFastKeyKind::NONE;
 	uint16_t probe_chunk_slot = 0;
 	uint16_t probe_chunk_slot2 = 0;
 	uint16_t build_key_offset = 0;
@@ -49,6 +60,20 @@ struct HashJoinFastProbeState {
 	bool needs_build_row = true;
 	const TupleDataLayout *build_key_layout = nullptr;
 	PgVector<HashJoinResolvedOutputColumn> resolved_output_columns;
+
+	bool IsInitialized() const noexcept
+	{
+		return probe_mode != HashJoinFastProbeMode::UNINITIALIZED;
+	}
+	bool FastInnerEnabled() const noexcept
+	{
+		return probe_mode == HashJoinFastProbeMode::INNER_AND_BATCH;
+	}
+	bool FastBatchEnabled() const noexcept
+	{
+		return probe_mode == HashJoinFastProbeMode::BATCH ||
+		       probe_mode == HashJoinFastProbeMode::INNER_AND_BATCH;
+	}
 };
 
 struct HashJoinProbeCursorState {

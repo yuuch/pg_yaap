@@ -512,8 +512,8 @@ RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
 	{
 		auto aggregate_output = input_stats.aggregate_output_stats.find(MakeColumnBindingKey(binding));
 		if (aggregate_output != input_stats.aggregate_output_stats.end() &&
-			aggregate_output->second.has_stats &&
-			aggregate_output->second.is_count_like)
+			aggregate_output->second.HasStats() &&
+			aggregate_output->second.IsCountLike())
 		{
 			double constant_value = 0.0;
 			if (ParseNumericConstant(constant, constant_value))
@@ -622,7 +622,7 @@ RelationStatisticsHelper::EstimateCountFilter(const AggregateOutputStats &aggreg
 
 	if (op_name == "=")
 	{
-		if (aggregate_stats.is_count_star && constant_value < 1.0)
+		if (aggregate_stats.IsCountStar() && constant_value < 1.0)
 		{
 			estimated_cardinality = 0;
 			return true;
@@ -636,7 +636,7 @@ RelationStatisticsHelper::EstimateCountFilter(const AggregateOutputStats &aggreg
 		const double minimum_count = (op_name == ">")
 			? std::floor(constant_value) + 1.0
 			: std::ceil(constant_value);
-		if (aggregate_stats.is_count_star && minimum_count <= 1.0)
+		if (aggregate_stats.IsCountStar() && minimum_count <= 1.0)
 		{
 			estimated_cardinality = aggregate_stats.group_cardinality;
 			return true;
@@ -650,7 +650,7 @@ RelationStatisticsHelper::EstimateCountFilter(const AggregateOutputStats &aggreg
 		const double maximum_count = (op_name == "<")
 			? std::ceil(constant_value) - 1.0
 			: std::floor(constant_value);
-		if (maximum_count < 1.0 && aggregate_stats.is_count_star)
+		if (maximum_count < 1.0 && aggregate_stats.IsCountStar())
 		{
 			estimated_cardinality = 0;
 			return true;

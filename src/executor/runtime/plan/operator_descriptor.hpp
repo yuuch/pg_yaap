@@ -613,6 +613,12 @@ struct ValuesScanOpBody {
 	yaap::core::RelSlice<yaap::core::FlatExprProgramDesc> row_programs;
 };
 
+enum class OrderLimitMode : uint8_t {
+	NONE      = 0,
+	EXACT     = 1,
+	WITH_TIES = 2,
+};
+
 struct OrderOpBody {
 	yaap::core::RelSlice<SortKeyDesc> sort_keys;
 	yaap::core::RelOffset             key_layout;
@@ -623,9 +629,8 @@ struct OrderOpBody {
 	uint16_t                          n_sort_keys;
 	uint16_t                          limit_param_slot;
 	uint16_t                          offset_param_slot;
-	bool                              limit_with_ties;
-	bool                              has_limit;
-	uint8_t                           _pad0[2];
+	OrderLimitMode                    limit_mode;
+	uint8_t                           _pad0[3];
 };
 
 struct TopNOpBody {

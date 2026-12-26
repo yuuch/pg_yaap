@@ -581,7 +581,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			out.validity(rowref_chunk_slot_).set_range_valid(base_r, cnt);
 		};
 		const bool zero_col_output = (out_schema->n_columns == 0 || local.proj_deformer == nullptr);
-		if (zero_col_output && !emit_rowref_ && !has_filter && local.n_active_runtime_filters == 0 && !local.active_topn_filter.active)
+		if (zero_col_output && !emit_rowref_ && !has_filter && local.n_active_runtime_filters == 0 && local.active_topn_filter.state == SeqScanLocalState::TopNFilterState::OFF)
 		{
 			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 			{
@@ -667,7 +667,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (batch_n > 0 && local.n_active_runtime_filters > 0)
 						batch_n = FilterPageHeadersByRuntimeFilters(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
-					if (batch_n > 0 && local.active_topn_filter.active)
+					if (batch_n > 0 && local.active_topn_filter.state != SeqScanLocalState::TopNFilterState::OFF)
 						batch_n = FilterPageHeadersByTopNFilter(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (batch_n > 0)
@@ -760,7 +760,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (batch_n > 0 && local.n_active_runtime_filters > 0)
 						batch_n = FilterPageHeadersByRuntimeFilters(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
-					if (batch_n > 0 && local.active_topn_filter.active)
+					if (batch_n > 0 && local.active_topn_filter.state != SeqScanLocalState::TopNFilterState::OFF)
 						batch_n = FilterPageHeadersByTopNFilter(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (batch_n > 0)
@@ -809,7 +809,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (cand_n > 0 && local.n_active_runtime_filters > 0)
 						cand_n = FilterPageHeadersByRuntimeFilters(
 							cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local);
-					if (cand_n > 0 && local.active_topn_filter.active)
+					if (cand_n > 0 && local.active_topn_filter.state != SeqScanLocalState::TopNFilterState::OFF)
 						cand_n = FilterPageHeadersByTopNFilter(
 							cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (cand_n == 0)

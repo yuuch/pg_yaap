@@ -295,8 +295,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.order.max_rows,
 				op.body.order.limit_count,
 				op.body.order.limit_offset,
-				op.body.order.limit_with_ties,
-				op.body.order.has_limit,
+				op.body.order.limit_mode,
 				op.body.order.limit_param_slot,
 				op.body.order.offset_param_slot);
 

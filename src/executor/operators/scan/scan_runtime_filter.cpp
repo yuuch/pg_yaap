@@ -219,10 +219,9 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 		for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
 		{
 			auto &af = local.active_runtime_filters[rfi];
-			if (af.disabled)
+			if (af.state == SeqScanLocalState::RuntimeFilterState::DISABLED)
 			{
-				af.disabled = false;
-				af.decided = false;
+				af.state = SeqScanLocalState::RuntimeFilterState::UNDECIDED;
 				af.eval_rows = 0;
 				af.pass_rows = 0;
 				af.skip_rows = 0;
@@ -233,19 +232,18 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters && n > 0; ++rfi)
 	{
 		auto &af = local.active_runtime_filters[rfi];
-		if (af.disabled)
+		if (af.state == SeqScanLocalState::RuntimeFilterState::DISABLED)
 		{
 			af.skip_rows += n;
 			if (af.skip_rows < kRuntimeFilterReprobeRows)
 				continue;
-			af.disabled = false;
-			af.decided = false;
+			af.state = SeqScanLocalState::RuntimeFilterState::UNDECIDED;
 			af.eval_rows = 0;
 			af.pass_rows = 0;
 			af.skip_rows = 0;
 		}
 
-		if (af.decided && af.attcacheoff >= 0)
+		if (af.state == SeqScanLocalState::RuntimeFilterState::ACTIVE && af.attcacheoff >= 0)
 		{
 			auto filter_decided = [&](auto key_tag) {
 				using KeyT = decltype(key_tag);
@@ -342,17 +340,18 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 				if ((word & mask) != mask)
 					passed = false;
 			}
-			if (!af.decided)
+			if (af.state == SeqScanLocalState::RuntimeFilterState::UNDECIDED)
 			{
 				++af.eval_rows;
 				if (passed)
 					++af.pass_rows;
 				if (af.eval_rows == 4096u)
 				{
-					af.decided = true;
 					if (static_cast<uint64_t>(af.pass_rows) * 100ull >
 					    static_cast<uint64_t>(af.eval_rows) * 85ull)
-						af.disabled = true;
+						af.state = SeqScanLocalState::RuntimeFilterState::DISABLED;
+					else
+						af.state = SeqScanLocalState::RuntimeFilterState::ACTIVE;
 				}
 			}
 			if (passed)
@@ -361,7 +360,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 				offnums[out] = offnum;
 				++out;
 			}
-			if (af.disabled)
+			if (af.state == SeqScanLocalState::RuntimeFilterState::DISABLED)
 			{
 				const uint16_t rem = static_cast<uint16_t>(n - 1u - i);
 				if (rem > 0)
@@ -382,7 +381,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 	bool all_disabled = true;
 	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
 	{
-		if (!local.active_runtime_filters[rfi].disabled)
+		if (local.active_runtime_filters[rfi].state != SeqScanLocalState::RuntimeFilterState::DISABLED)
 		{
 			all_disabled = false;
 			break;

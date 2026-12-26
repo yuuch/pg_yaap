@@ -695,19 +695,27 @@ RelationStatisticsHelper::PropagateAggregateStats(const LogicalAggregate &aggreg
 		stats.column_stats[MakeColumnBindingKey(binding)] = column;
 
 		AggregateOutputStats output_stats;
-		output_stats.has_stats = true;
-		output_stats.is_count_like = agg_expr->function_name == "count";
-		output_stats.is_count_star = output_stats.is_count_like && agg_expr->children.empty();
-		output_stats.is_count_distinct = output_stats.is_count_like && agg_expr->is_distinct;
+		if (agg_expr->function_name == "count")
+		{
+			output_stats.kind = agg_expr->children.empty()
+				? AggregateOutputKind::COUNT_STAR
+				: (agg_expr->is_distinct
+					? AggregateOutputKind::COUNT_DISTINCT
+					: AggregateOutputKind::COUNT_EXPR);
+		}
+		else
+		{
+			output_stats.kind = AggregateOutputKind::OTHER;
+		}
 		output_stats.input_cardinality = input_cardinality;
 		output_stats.group_cardinality = stats.cardinality;
 		output_stats.effective_input_cardinality = input_cardinality;
-		if (output_stats.is_count_distinct)
+		if (output_stats.IsCountDistinct())
 		{
 			output_stats.effective_input_cardinality =
 				EstimateDistinctCardinality(input_stats, agg_expr->children);
 		}
-		else if (output_stats.is_count_like && !agg_expr->children.empty())
+		else if (output_stats.kind == AggregateOutputKind::COUNT_EXPR)
 		{
 			size_t effective = input_cardinality;
 			for (const auto &child : agg_expr->children)

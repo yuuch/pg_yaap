@@ -463,9 +463,9 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				 bool has_residual_filter,
 				 bool allow_simple_filter)
 {
-	if (state.initialized)
+	if (state.IsInitialized())
 		return;
-	state.initialized = true;
+	state.probe_mode = HashJoinFastProbeMode::DISABLED;
 	state.output_column_count = output_column_count;
 	state.resolved_output_columns.clear();
 	state.resolved_output_columns.resize(output_column_count);
@@ -530,13 +530,16 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		if (probe_col.kind != TdcColumnKind::INT32 && probe_col.kind != TdcColumnKind::INT64)
 			return;
 
-		state.fast_key_kind = (probe_col.kind == TdcColumnKind::INT32) ? 1 : 2;
-		state.probe_key_is_int32 = (probe_col.kind == TdcColumnKind::INT32);
+		state.key_kind = (probe_col.kind == TdcColumnKind::INT32)
+			? HashJoinFastKeyKind::INT32_1
+			: HashJoinFastKeyKind::INT64_1;
 		state.probe_chunk_slot = probe_col.src_col_idx;
 		state.build_key_offset = build_col.offset;
 		state.build_key_layout = build_key_layout;
-		state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
-		state.fast_batch_enabled = batch_mode_ok;
+		if (!has_filters && join_mode == HashJoinMatchMode::INNER)
+			state.probe_mode = HashJoinFastProbeMode::INNER_AND_BATCH;
+		else if (batch_mode_ok)
+			state.probe_mode = HashJoinFastProbeMode::BATCH;
 	}
 	else if (probe_layout->column_count == 2 && batch_mode_ok)
 	{
@@ -549,13 +552,13 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		    p0.width == 4 && p1.width == 4 && b0.width == 4 && b1.width == 4 &&
 		    p0.src_col_idx < kDataChunkMaxSlots && p1.src_col_idx < kDataChunkMaxSlots)
 		{
-			state.fast_key_kind = 3;
+			state.key_kind = HashJoinFastKeyKind::INT32_2;
 			state.probe_chunk_slot = p0.src_col_idx;
 			state.probe_chunk_slot2 = p1.src_col_idx;
 			state.build_key_offset = b0.offset;
 			state.build_key_offset2 = b1.offset;
 			state.build_key_layout = build_key_layout;
-			state.fast_batch_enabled = true;
+			state.probe_mode = HashJoinFastProbeMode::BATCH;
 		}
 	}
 }
@@ -918,7 +921,7 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 		      HashJoinProbeCursorState &cursor,
 		      uint32_t &matched_rows)
 {
-	if (!state.fast_inner_enabled)
+	if (!state.FastInnerEnabled())
 		return false;
 
 	if (!cursor.active_probe)
@@ -958,7 +961,7 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 				++cursor.probe_row_idx;
 				continue;
 			}
-			const uint64_t hash = state.probe_key_is_int32
+			const uint64_t hash = state.key_kind == HashJoinFastKeyKind::INT32_1
 				? HashSingleGroupInt32Value(in.get_int32(state.probe_chunk_slot, phys_row))
 				: HashSingleGroupInt64Value(in.get_int64(state.probe_chunk_slot, phys_row));
 			cursor.probe_salt = HashJoinSalt(hash);
@@ -983,7 +986,7 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 			if (state.build_key_layout != nullptr &&
 				TupleDataLayoutColumnIsNull(state.build_key_layout, build_key_row, 0))
 				continue;
-			const bool match = state.probe_key_is_int32
+			const bool match = state.key_kind == HashJoinFastKeyKind::INT32_1
 				? ([&]() {
 					int32_t build_v;
 					std::memcpy(&build_v, build_key_row + state.build_key_offset, sizeof(build_v));
@@ -1084,7 +1087,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
                           uint32_t perfect_range,
                           bool perfect_has_duplicates)
 {
-	if (!state.fast_batch_enabled)
+	if (!state.FastBatchEnabled())
 		return false;
 
 	const bool use_simple_filter = (simple_filter != nullptr && simple_filter->active);
@@ -1180,25 +1183,25 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	const bool flat_chunk =
 		!in.has_any_dictionary_on_slot(state.probe_chunk_slot) &&
 		!in.is_constant(state.probe_chunk_slot) &&
-		(state.fast_key_kind != 3 ||
+		(state.key_kind != HashJoinFastKeyKind::INT32_2 ||
 		 (!in.has_any_dictionary_on_slot(state.probe_chunk_slot2) &&
 		  !in.is_constant(state.probe_chunk_slot2)));
 	const bool no_sel = !in.has_selection;
 	const auto *const probe_vm0 = flat_chunk
 		? in.try_validity(state.probe_chunk_slot) : nullptr;
-	const auto *const probe_vm1 = (flat_chunk && state.fast_key_kind == 3)
+	const auto *const probe_vm1 = (flat_chunk && state.key_kind == HashJoinFastKeyKind::INT32_2)
 		? in.try_validity(state.probe_chunk_slot2) : nullptr;
 	const int32_t *const probe_i32_0 =
-		(flat_chunk && (state.fast_key_kind == 1 || state.fast_key_kind == 3))
+		(flat_chunk && (state.key_kind == HashJoinFastKeyKind::INT32_1 || state.key_kind == HashJoinFastKeyKind::INT32_2))
 			? in.try_int32_col(state.probe_chunk_slot) : nullptr;
 	const int32_t *const probe_i32_1 =
-		(flat_chunk && state.fast_key_kind == 3)
+		(flat_chunk && state.key_kind == HashJoinFastKeyKind::INT32_2)
 			? in.try_int32_col(state.probe_chunk_slot2) : nullptr;
 	const int64_t *const probe_i64_0 =
-		(flat_chunk && state.fast_key_kind == 2)
+		(flat_chunk && state.key_kind == HashJoinFastKeyKind::INT64_1)
 			? in.try_int64_col(state.probe_chunk_slot) : nullptr;
 
-	if (perfect_hash && (state.fast_key_kind == 1 || state.fast_key_kind == 2))
+	if (perfect_hash && (state.key_kind == HashJoinFastKeyKind::INT32_1 || state.key_kind == HashJoinFastKeyKind::INT64_1))
 	{
 		if (cursor.have_build_cursor && cursor.probe_row_idx < in_logical)
 		{
@@ -1308,7 +1311,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					in_range_arr[i] = false;
 					continue;
 				}
-				const int64_t pk0 = (state.fast_key_kind == 1)
+				const int64_t pk0 = (state.key_kind == HashJoinFastKeyKind::INT32_1)
 					? static_cast<int64_t>(probe_i32_0 != nullptr ? probe_i32_0[phys]
 					                                              : in.get_int32(state.probe_chunk_slot, phys))
 					: (probe_i64_0 != nullptr ? probe_i64_0[phys]
@@ -1538,17 +1541,17 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		{
 			if (TupleDataLayoutColumnIsNull(state.build_key_layout, kptr, 0))
 				return false;
-			if (state.fast_key_kind == 3 &&
+			if (state.key_kind == HashJoinFastKeyKind::INT32_2 &&
 			    TupleDataLayoutColumnIsNull(state.build_key_layout, kptr, 1))
 				return false;
 		}
-		if (state.fast_key_kind == 1)
+		if (state.key_kind == HashJoinFastKeyKind::INT32_1)
 		{
 			int32_t bk;
 			std::memcpy(&bk, kptr + state.build_key_offset, sizeof(bk));
 			return bk == static_cast<int32_t>(pk0);
 		}
-		if (state.fast_key_kind == 2)
+		if (state.key_kind == HashJoinFastKeyKind::INT64_1)
 		{
 			int64_t bk;
 			std::memcpy(&bk, kptr + state.build_key_offset, sizeof(bk));
@@ -1565,9 +1568,9 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		const uint16_t phys = in.physical_row(cursor.probe_row_idx);
 		int64_t pk0 = 0;
 		int32_t pk1 = 0;
-		if (state.fast_key_kind == 1)
+		if (state.key_kind == HashJoinFastKeyKind::INT32_1)
 			pk0 = probe_i32_0 != nullptr ? probe_i32_0[phys] : in.get_int32(state.probe_chunk_slot, phys);
-		else if (state.fast_key_kind == 2)
+		else if (state.key_kind == HashJoinFastKeyKind::INT64_1)
 			pk0 = probe_i64_0 != nullptr ? probe_i64_0[phys] : in.get_int64(state.probe_chunk_slot, phys);
 		else
 		{
@@ -1696,7 +1699,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			const bool key0_null = flat_chunk
 				? (probe_vm0 != nullptr && probe_vm0->row_is_null(phys))
 				: in.is_null(state.probe_chunk_slot, phys);
-			const bool key1_null = (state.fast_key_kind == 3) && (flat_chunk
+			const bool key1_null = (state.key_kind == HashJoinFastKeyKind::INT32_2) && (flat_chunk
 				? (probe_vm1 != nullptr && probe_vm1->row_is_null(phys))
 				: in.is_null(state.probe_chunk_slot2, phys));
 			const bool is_null = key0_null || key1_null;
@@ -1704,14 +1707,14 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			if (is_null)
 				continue;
 			uint64_t hash = 0;
-			if (state.fast_key_kind == 1)
+			if (state.key_kind == HashJoinFastKeyKind::INT32_1)
 			{
 				const int32_t v0 = probe_i32_0 != nullptr ? probe_i32_0[phys]
 				                                          : in.get_int32(state.probe_chunk_slot, phys);
 				pk0_arr[i] = v0;
 				hash = HashSingleGroupInt32Value(v0);
 			}
-			else if (state.fast_key_kind == 2)
+			else if (state.key_kind == HashJoinFastKeyKind::INT64_1)
 			{
 				const int64_t v0 = probe_i64_0 != nullptr ? probe_i64_0[phys]
 				                                          : in.get_int64(state.probe_chunk_slot, phys);

@@ -86,6 +86,12 @@ public:
 	uint64_t        sample_cutoff = 0;
 	uint32_t        sample_seed = 0;
 
+	enum class RuntimeFilterState : uint8_t {
+		UNDECIDED = 0,
+		ACTIVE    = 1,
+		DISABLED  = 2,
+	};
+
 	struct ActiveRuntimeFilter {
 		const pg_atomic_uint64 *words = nullptr;
 		uint32_t word_mask = 0;
@@ -99,8 +105,7 @@ public:
 		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
 		bool     bloom_usable = false;
 		bool     has_minmax = false;
-		bool     decided = false;
-		bool     disabled = false;
+		RuntimeFilterState state = RuntimeFilterState::UNDECIDED;
 	};
 	ActiveRuntimeFilter active_runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t          n_active_runtime_filters = 0;
@@ -110,6 +115,12 @@ public:
 	uint32_t         rf_word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint64_t         rf_word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint16_t         rf_cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
+
+	enum class TopNFilterState : uint8_t {
+		OFF      = 0,
+		ACTIVE   = 1,
+		SLEEPING = 2,
+	};
 
 	struct ActiveTopNFilter {
 		const pg_atomic_uint64  *global_worst_w0 = nullptr;
@@ -122,8 +133,7 @@ public:
 		bool                     asc = true;
 		bool                     nulls_first = false;
 		bool                     has_null = true;
-		bool                     active = false;
-		bool                     sleeping = false;
+		TopNFilterState          state = TopNFilterState::OFF;
 	};
 	ActiveTopNFilter active_topn_filter{};
 
