@@ -23,7 +23,7 @@ extern "C" {
 #include "core/expression/expr_compiler.hpp"
 #include "core/expression/expression.hpp"
 #include "core/types/decimal.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 

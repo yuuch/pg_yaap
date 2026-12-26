@@ -41,7 +41,7 @@ PipelineMidOpsSafeForTopNScanPushdown(const DraftPipeline &pipe) noexcept
 static bool
 TraceColumnRefToTableScan(const PhysicalOperator *root,
                           ColumnRef key_ref,
-                          Oid expected_relid,
+                          uint32_t expected_relid,
                           uint16_t &out_attno) noexcept
 {
 	const PhysicalOperator *cur = root;
@@ -428,7 +428,7 @@ TryAnalyzeLateMaterializedTopN(const PhysicalOrderBy &order,
 		uint16_t pre_sort_idx = UINT16_MAX;
 		bool     asc = true;
 		bool     nulls_first = false;
-		Oid      sort_coll = InvalidOid;
+		uint32_t sort_coll = 0;
 	};
 	std::vector<ResolvedOrderItem> resolved_orders;
 	std::vector<ColumnSchema> pre_sort_schemas;
@@ -646,8 +646,7 @@ TryAttachSamePipelineTopNFilter(const PhysicalOrderBy &order,
 	tf.has_null = (payload_layout.validity_width > 0) ? 1 : 0;
 	tf.enabled = 1;
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
-		     "pg_yaap: attached TopN dynamic filter relid=%u attno=%u bank=%u asc=%u nf=%u ch=%u",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: attached TopN dynamic filter relid=%u attno=%u bank=%u asc=%u nf=%u ch=%u",
 		     src_pipe.source.body.seq_scan.relid,
 		     static_cast<unsigned>(tf.attno),
 		     static_cast<unsigned>(tf.storage_phys),

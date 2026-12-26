@@ -102,7 +102,7 @@ AttachHashJoinRuntimeFilters(
 					break;
 				const bool is_bmp_src = (probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN);
 				const bool is_idx_src = (probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
-				const Oid src_relid = is_bmp_src
+				const uint32_t src_relid = is_bmp_src
 					? probe_pipe.source.body.bitmap_scan.relid
 					: (is_idx_src
 						? probe_pipe.source.body.index_scan.relid
@@ -135,8 +135,7 @@ AttachHashJoinRuntimeFilters(
 						hj_desc.body.hash_join.runtime_filter_ids[hj_rf_idx] = rf_id;
 						hj_desc.body.hash_join.runtime_filter_key_idx[hj_rf_idx] = static_cast<uint8_t>(key_idx);
 						if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-							elog(LOG,
-								 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d bmp=%d idx=%d",
+							pg_yaap::host_ops::TraceLogf("pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d bmp=%d idx=%d",
 								 src_relid,
 								 static_cast<unsigned>(desc.attno),
 								 key_idx,

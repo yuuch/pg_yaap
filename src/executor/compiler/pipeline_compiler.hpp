@@ -1,34 +1,48 @@
 #pragma once
 
+/*
+ * compiler/pipeline_compiler.hpp
+ *
+ * Direct PhysicalOperator -> FrozenCompiledPlan compiler interface.
+ * Strictly free of host executor descriptors and runtime DSM/DSA handles.
+ */
+
+#include <cstdint>
+#include <map>
 #include <string>
+#include <vector>
 
-extern "C" {
-#include "executor/execdesc.h"
-}
-
-#include "common/query_state.hpp"
 #include "compiler/optimizer_plan_bundle.hpp"
 #include "plan/compiled_plan_arena.hpp"
+#include "row_store/tuple_data_layout.hpp"
+#include "runtime/plan/operator_descriptor.hpp"
 
 namespace pg_yaap {
 
-/*
- * Direct optimizer->CompiledPhysicalPlan compiler entry. Consumes YAAP's
- * optimizer-owned PhysicalOperator tree and emits a 64B-aligned relocatable
- * FrozenCompiledPlan without constructing any intermediate runtime operator
- * tree.
- */
+struct ExternalCteSpool {
+	pipeline::TupleDataLayoutSpec       layout{};
+	uint64_t                            payload_dp = 0;
+	uint64_t                            external_key = 0;
+	std::vector<pipeline::ColumnSchema> output_schema;
+	uint32_t                            estimated_groups = 0;
+};
+
 yaap::core::FrozenCompiledPlan
-CompileOptimizerPlan(QueryDesc *queryDesc,
-                     pg_yaap::PgYaapQueryState *state,
-                     const OptimizerPlanBundle &bundle,
+CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
+                     bool force_leader_only,
+                     const yaap::core::RuntimeValueResolver *runtime_resolver,
+                     std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
                      std::string *out_failure_reason = nullptr);
 
-/*
- * Plan-time pre-compilation pass invoked from planner_hook
- * (TryBuildOptimizerPlanCpp). Populates bundle.cached_explain_text and
- * bundle.precompiled_cache (runtime param specs + precompiled expression cache).
- */
+yaap::core::FrozenCompiledPlan
+CompileOptimizerPlanWithExternalCtes(
+    const OptimizerPlanBundle &bundle,
+    bool force_leader_only,
+    const yaap::core::RuntimeValueResolver *runtime_resolver,
+    const std::map<size_t, ExternalCteSpool> *external_ctes,
+    std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
+    std::string *out_failure_reason = nullptr);
+
 bool
 PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
                         std::string *out_failure_reason = nullptr);

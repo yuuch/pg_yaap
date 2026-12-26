@@ -21,6 +21,8 @@ extern "C" {
 #include "runtime/plan/operator_descriptor.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/plan_publication.hpp"
+#include "runtime/runtime_filter_state.hpp"
+#include "runtime/shared_channel_state.hpp"
 
 namespace pg_yaap::pipeline {
 

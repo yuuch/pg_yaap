@@ -76,6 +76,7 @@ public:
     int host_rtindex;
     unsigned int relid;
     std::string table_name;
+    std::vector<std::string> column_names;
     std::vector<ColumnTypeInfo> column_types;
     std::vector<ProjectionIndex> projected_columns;
     std::vector<Expression*> filters;

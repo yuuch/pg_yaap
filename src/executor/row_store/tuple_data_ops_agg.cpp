@@ -105,7 +105,7 @@ TrimAggTrailingSpacesLen(const char *p, uint32_t len) noexcept
 
 static inline int
 CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen,
-                      uint8_t input_flags, Oid collation_oid)
+                      uint8_t input_flags, uint32_t collation_oid)
 {
 	if ((input_flags & kTdcColFlagIsInterval) != 0)
 		return yaap::core::CompareIntervalBytes(a, alen, b, blen);
@@ -113,12 +113,20 @@ CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen
 		return yaap::core::CompareTimetzBytes(a, alen, b, blen);
 	if ((input_flags & kTdcColFlagIsVarNumeric) != 0)
 		return yaap::core::CompareVarNumericBytes(a, alen, b, blen);
+	const char *sa = a != nullptr ? a : "";
+	const char *sb = b != nullptr ? b : "";
 	if ((input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
 	{
-		alen = TrimAggTrailingSpacesLen(a, alen);
-		blen = TrimAggTrailingSpacesLen(b, blen);
+		alen = TrimAggTrailingSpacesLen(sa, alen);
+		blen = TrimAggTrailingSpacesLen(sb, blen);
 	}
-	return pg_yaap::host_ops::CompareTextCollation(a, alen, b, blen, static_cast<uint32_t>(collation_oid));
+	if (collation_oid != 0)
+		return pg_yaap::host_ops::CompareTextCollation(sa, alen, sb, blen, collation_oid);
+	const uint32_t min_len = std::min(alen, blen);
+	const int cmp = min_len > 0 ? std::memcmp(sa, sb, min_len) : 0;
+	if (cmp != 0)
+		return cmp < 0 ? -1 : 1;
+	return (alen < blen) ? -1 : (alen > blen ? 1 : 0);
 }
 
 

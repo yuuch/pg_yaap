@@ -1,15 +1,23 @@
 #pragma once
 
+/*
+ * postgres/compat/pg_cpp_guard.hpp
+ *
+ * Minimal C++ <-> PostgreSQL ereport/siglongjmp exception bridge and
+ * palloc/pfree RAII pointer guard. Intentionally pulls in ONLY base
+ * error/memory headers (no relcache, syscache, or planner list headers).
+ * For catalog RAII wrappers (ScopedRelation, ScopedSysCacheTuple,
+ * ScopedPgList), include postgres/compat/pg_catalog_raii.hpp inside
+ * src/postgres/.
+ */
+
 #include "postgres/compat/pg_yaap_postgres.h"
 
 extern "C" {
-#include "access/relation.h"
-#include "nodes/pg_list.h"
 #include "utils/elog.h"
+#include "utils/errcodes.h"
 #include "utils/memutils.h"
 #include "utils/palloc.h"
-#include "utils/rel.h"
-#include "utils/syscache.h"
 }
 
 #include "eval/eval_batch.hpp"
@@ -28,8 +36,8 @@ namespace yaap::postgres {
 
 /*
  * Wraps a PostgreSQL ErrorData captured from PG_CATCH() in TopMemoryContext so
- * C++ stack frames (std::unique_ptr, std::vector, ScopedRelation,
- * ScopedSysCacheTuple, etc.) unwind cleanly before re-throwing to PostgreSQL.
+ * C++ stack frames (std::unique_ptr, PgVector, RAII handles, etc.) unwind
+ * cleanly before re-throwing to PostgreSQL.
  */
 class PgKernelErrorException : public std::exception {
 public:
@@ -163,6 +171,10 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
 			return ERRCODE_INVALID_TEXT_REPRESENTATION;
 		case yaap::core::CoreErrorCode::INVALID_ESCAPE_SEQUENCE:
 			return ERRCODE_INVALID_ESCAPE_SEQUENCE;
+		case yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE:
+			return ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE;
+		case yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE:
+			return ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE;
 		case yaap::core::CoreErrorCode::INTERNAL:
 		default:
 			return ERRCODE_INTERNAL_ERROR;
@@ -170,9 +182,9 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
 }
 
 /*
- * Transfers an ErrorData owned in TopMemoryContext into a temporary child of
- * ErrorContext (freed automatically on the outer FlushErrorState()), frees the
- * TopMemoryContext copy BEFORE siglongjmp, and calls ReThrowError().
+ * Transfers an ErrorData owned in TopMemoryContext into ErrorContext (freed
+ * automatically on the outer FlushErrorState()), frees the TopMemoryContext
+ * copy BEFORE siglongjmp, and calls ReThrowError().
  *
  * Must only be called after all C++ stack frames and catch blocks have unwound.
  */
@@ -186,8 +198,6 @@ ReThrowTopMemoryErrorData(ErrorData *top_edata)
 				 errmsg("pg_yaap: missing captured PostgreSQL ErrorData")));
 	}
 
-	/* Stage directly in ErrorContext (reset on outer FlushErrorState()) to
-	 * preserve ErrorContext's 8 KB OOM reserve without a child context header. */
 	MemoryContext old_mcxt = MemoryContextSwitchTo(ErrorContext);
 
 	auto *staged = static_cast<ErrorData *>(palloc(sizeof(ErrorData)));
@@ -222,10 +232,7 @@ ReThrowTopMemoryErrorData(ErrorData *top_edata)
 
 /*
  * Executes a PostgreSQL C API call inside an isolated PG_TRY() frame that has
- * zero non-trivial C++ objects on stack. Any PostgreSQL ereport(ERROR) is
- * captured into TopMemoryContext, ErrorContext is flushed, PG_exception_stack
- * is restored at PG_END_TRY(), and a C++ PgKernelErrorException is thrown so
- * surrounding C++ objects unwind cleanly.
+ * zero non-trivial C++ objects on stack.
  */
 template <typename Fn>
 inline decltype(auto)
@@ -299,12 +306,6 @@ InvokePgKernelCall(Fn &&fn)
 	}
 }
 
-/*
- * Executes `body` inside InvokePgKernelCall (capturing any PostgreSQL C
- * ereport(ERROR) into PgKernelErrorException while also catching C++
- * exceptions such as YaapPgError) and runs `on_error_cleanup` on any failure
- * before rethrowing as a C++ exception so outer C++ RAII frames unwind cleanly.
- */
 template <typename BodyFn, typename CleanupFn>
 inline void
 InvokePgTryWithCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
@@ -320,12 +321,6 @@ InvokePgTryWithCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
 	}
 }
 
-/*
- * C++-to-PostgreSQL exception firewall for extern "C" boundaries and PG_TRY()
- * blocks. Catches any C++ exception, lets all C++ locals AND the catch clause
- * itself (__cxa_end_catch) finish unwinding completely, and only then raises
- * the corresponding PostgreSQL error via ReThrowError() or ereport(ERROR).
- */
 template <typename Fn>
 inline decltype(auto)
 InvokeWithCppToPgBridge(Fn &&fn)
@@ -506,190 +501,6 @@ InvokeWithCppToPgBridge(Fn &&fn)
 		return result;
 	}
 }
-
-/* RAII guard for relation_open()/relation_close() and RelationIdGetRelation()/RelationClose(). */
-class ScopedRelation {
-public:
-	ScopedRelation() noexcept = default;
-
-	static ScopedRelation Open(Oid relid, LOCKMODE lockmode)
-	{
-		Relation rel = InvokePgKernelCall([&]() { return relation_open(relid, lockmode); });
-		return ScopedRelation(rel, lockmode, /*has_lock_mode=*/true);
-	}
-
-	/* Opens relid with lockmode and closes with NoLock so the lock is retained until EOX. */
-	static ScopedRelation OpenRetainLock(Oid relid, LOCKMODE lockmode)
-	{
-		Relation rel = InvokePgKernelCall([&]() { return relation_open(relid, lockmode); });
-		return ScopedRelation(rel, NoLock, /*has_lock_mode=*/true);
-	}
-
-	static ScopedRelation FromRelcache(Oid relid)
-	{
-		Relation rel = InvokePgKernelCall([&]() { return RelationIdGetRelation(relid); });
-		return ScopedRelation(rel, NoLock, /*has_lock_mode=*/false);
-	}
-
-	ScopedRelation(const ScopedRelation &) = delete;
-	ScopedRelation &operator=(const ScopedRelation &) = delete;
-
-	ScopedRelation(ScopedRelation &&other) noexcept
-		: rel_(other.rel_),
-		  lockmode_(other.lockmode_),
-		  has_lock_mode_(other.has_lock_mode_)
-	{
-		other.rel_ = nullptr;
-	}
-
-	ScopedRelation &operator=(ScopedRelation &&other) noexcept
-	{
-		if (this != &other)
-		{
-			Close();
-			rel_ = other.rel_;
-			lockmode_ = other.lockmode_;
-			has_lock_mode_ = other.has_lock_mode_;
-			other.rel_ = nullptr;
-		}
-		return *this;
-	}
-
-	~ScopedRelation() noexcept { Close(); }
-
-	Relation get() const noexcept { return rel_; }
-	explicit operator bool() const noexcept { return rel_ != nullptr; }
-
-	void Close() noexcept
-	{
-		if (rel_ == nullptr)
-			return;
-		Relation r = rel_;
-		const LOCKMODE lm = lockmode_;
-		const bool has_lm = has_lock_mode_;
-		rel_ = nullptr;
-		if (has_lm)
-			relation_close(r, lm);
-		else
-			RelationClose(r);
-	}
-
-private:
-	ScopedRelation(Relation rel, LOCKMODE lockmode, bool has_lock_mode) noexcept
-		: rel_(rel), lockmode_(lockmode), has_lock_mode_(has_lock_mode)
-	{
-	}
-
-	Relation rel_ = nullptr;
-	LOCKMODE lockmode_ = NoLock;
-	bool has_lock_mode_ = false;
-};
-
-/* RAII guard for SearchSysCache*() / ReleaseSysCache(). */
-class ScopedSysCacheTuple {
-public:
-	ScopedSysCacheTuple() noexcept = default;
-	explicit ScopedSysCacheTuple(HeapTuple tup) noexcept : tup_(tup) {}
-
-	static ScopedSysCacheTuple Search1(int cacheId, Datum key1)
-	{
-		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache1(cacheId, key1); }));
-	}
-
-	static ScopedSysCacheTuple Search2(int cacheId, Datum key1, Datum key2)
-	{
-		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache2(cacheId, key1, key2); }));
-	}
-
-	static ScopedSysCacheTuple Search3(int cacheId, Datum key1, Datum key2, Datum key3)
-	{
-		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache3(cacheId, key1, key2, key3); }));
-	}
-
-	ScopedSysCacheTuple(const ScopedSysCacheTuple &) = delete;
-	ScopedSysCacheTuple &operator=(const ScopedSysCacheTuple &) = delete;
-
-	ScopedSysCacheTuple(ScopedSysCacheTuple &&other) noexcept : tup_(other.tup_)
-	{
-		other.tup_ = nullptr;
-	}
-
-	ScopedSysCacheTuple &operator=(ScopedSysCacheTuple &&other) noexcept
-	{
-		if (this != &other)
-		{
-			Reset();
-			tup_ = other.tup_;
-			other.tup_ = nullptr;
-		}
-		return *this;
-	}
-
-	~ScopedSysCacheTuple() noexcept { Reset(); }
-
-	HeapTuple get() const noexcept { return tup_; }
-	bool valid() const noexcept { return tup_ != nullptr; }
-	explicit operator bool() const noexcept { return tup_ != nullptr; }
-
-	void Reset() noexcept
-	{
-		if (tup_ != nullptr)
-		{
-			HeapTuple t = tup_;
-			tup_ = nullptr;
-			ReleaseSysCache(t);
-		}
-	}
-
-private:
-	HeapTuple tup_ = nullptr;
-};
-
-/* RAII guard for PostgreSQL List* cell spines returned by RelationGetIndexList() etc. */
-class ScopedPgList {
-public:
-	ScopedPgList() noexcept = default;
-	explicit ScopedPgList(List *list) noexcept : list_(list) {}
-
-	ScopedPgList(const ScopedPgList &) = delete;
-	ScopedPgList &operator=(const ScopedPgList &) = delete;
-
-	ScopedPgList(ScopedPgList &&other) noexcept : list_(other.list_)
-	{
-		other.list_ = NIL;
-	}
-
-	ScopedPgList &operator=(ScopedPgList &&other) noexcept
-	{
-		if (this != &other)
-		{
-			Reset();
-			list_ = other.list_;
-			other.list_ = NIL;
-		}
-		return *this;
-	}
-
-	~ScopedPgList() noexcept { Reset(); }
-
-	List *get() const noexcept { return list_; }
-
-	void Reset() noexcept
-	{
-		if (list_ != NIL)
-		{
-			List *l = list_;
-			list_ = NIL;
-			list_free(l);
-		}
-	}
-
-private:
-	List *list_ = NIL;
-};
 
 /* RAII guard for palloc'd / detoasted buffers that must be pfree'd unless aliased. */
 template <typename T>

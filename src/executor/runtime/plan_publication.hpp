@@ -18,6 +18,8 @@ extern "C" {
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/runtime_filter_state.hpp"
+#include "runtime/shared_channel_state.hpp"
 
 namespace pg_yaap::pipeline {
 

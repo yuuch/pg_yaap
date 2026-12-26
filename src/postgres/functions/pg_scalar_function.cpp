@@ -339,12 +339,12 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		}
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
-		if (OidIsValid(static_cast<Oid>(payload_.return_codec.pg_type_oid)))
+		if (OidIsValid(static_cast<Oid>(payload_.return_codec.host_type_tag)))
 		{
 			MemoryContextSwitchTo(target_mcxt);
 			FuncExpr *fexpr = makeNode(FuncExpr);
 			fexpr->funcid = fn_oid;
-			fexpr->funcresulttype = static_cast<Oid>(payload_.return_codec.pg_type_oid);
+			fexpr->funcresulttype = static_cast<Oid>(payload_.return_codec.host_type_tag);
 			fexpr->funcretset = false;
 			fexpr->funcvariadic = (payload_.fn_variadic != 0);
 			fexpr->funcformat = COERCE_EXPLICIT_CALL;
@@ -357,8 +357,8 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 				Param *p = makeNode(Param);
 				p->paramkind = PARAM_EXTERN;
 				p->paramid = static_cast<int>(a + 1);
-				p->paramtype = static_cast<Oid>(payload_.arg_codecs[a].pg_type_oid);
-				p->paramtypmod = payload_.arg_codecs[a].pg_typmod;
+				p->paramtype = static_cast<Oid>(payload_.arg_codecs[a].host_type_tag);
+				p->paramtypmod = payload_.arg_codecs[a].host_type_mod;
 				p->paramcollid = static_cast<Oid>(payload_.input_collid);
 				p->location = -1;
 				fexpr->args = lappend(fexpr->args, p);
@@ -708,8 +708,8 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 			fn_oid,
 			BOOLOID,
 			payload_.input_collid,
-			static_cast<Oid>(payload_.lhs_codec.pg_type_oid),
-			payload_.lhs_codec.pg_typmod,
+			static_cast<Oid>(payload_.lhs_codec.host_type_tag),
+			payload_.lhs_codec.host_type_mod,
 			static_cast<Oid>(payload_.elem_type_oid),
 			-1);
 	}

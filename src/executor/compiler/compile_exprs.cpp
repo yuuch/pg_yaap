@@ -1,14 +1,7 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 
-extern "C" {
-#include "storage/dsm.h"
-#include "storage/shm_toc.h"
-}
-
 #include "expression/expr_compiler.hpp"
 #include "expression/expression.hpp"
-#include "runtime/dsm_control.hpp"
-#include "runtime/pipeline_descriptor.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,8 +25,8 @@ SchemaLogicalType(const ColumnSchema &col)
 			lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		return lt;
 	}
-	return yaap::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
-		col.type_oid,
+	return pg_yaap::host_ops::BindLogicalTypeFallback(
+		static_cast<uint32_t>(col.type_oid),
 		col.typmod,
 		col.storage_phys,
 		pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col),
@@ -274,8 +267,7 @@ CollectJoinKeys(const Expression *expr,
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks &&
 		((lhs_left || lhs_right) && (rhs_left || rhs_right)))
-		elog(LOG,
-			 "pg_yaap: collect join keys schema mismatch lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d) lhs_left_phys=%d lhs_right_phys=%d rhs_left_phys=%d rhs_right_phys=%d",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: collect join keys schema mismatch lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d) lhs_left_phys=%d lhs_right_phys=%d rhs_left_phys=%d rhs_right_phys=%d",
 			 lhs->binding.table_index.index,
 			 lhs->binding.column_index.index,
 			 lhs_left ? 1 : 0,
@@ -289,8 +281,7 @@ CollectJoinKeys(const Expression *expr,
 			 rhs_left_schema != nullptr ? static_cast<int>(rhs_left_schema->storage_phys) : -1,
 			 rhs_right_schema != nullptr ? static_cast<int>(rhs_right_schema->storage_phys) : -1);
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
-			 "pg_yaap: collect join keys side miss lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d)",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: collect join keys side miss lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d)",
 			 lhs->binding.table_index.index,
 			 lhs->binding.column_index.index,
 			 lhs_left ? 1 : 0,
@@ -356,7 +347,7 @@ AppendColumnCastStep(const ColumnSchema &src,
 	const int8_t dst_scale = dst_is_dec
 		? ((dst.logical_type.IsValid() && dst.logical_type.id == LogicalTypeId::DECIMAL)
 			   ? dst.logical_type.scale
-			   : static_cast<int8_t>(yaap::postgres::PgGetNumericScaleFromTypmod(dst.typmod)))
+			   : static_cast<int8_t>(yaap::core::GetNumericScaleFromPackedTypmod(dst.typmod)))
 		: int8_t{0};
 
 	yaap::core::SerializedExprStep step{};

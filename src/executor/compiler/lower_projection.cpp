@@ -87,26 +87,25 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 				if (expr->type == ExpressionType::BOUND_COLUMN_REF)
 				{
 					const auto *col_expr = static_cast<const BoundColumnRefExpression *>(expr);
-					elog(LOG,
-						 "pg_yaap: optimizer projection missing bound col=(%zu,%zu) child_cols=%zu",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection missing bound col=(%zu,%zu) child_cols=%zu",
 						 col_expr->binding.table_index.index,
 						 col_expr->binding.column_index.index,
 						 child.cols.size());
 				}
 				else if (expr->type == ExpressionType::BOUND_FUNCTION)
 				{
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr compile failed fn=%s children=%zu",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: expr compile failed fn=%s children=%zu",
 						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str(),
 						 static_cast<const BoundFunctionExpression *>(expr)->children.size());
 				}
 				else if (expr->type == ExpressionType::BOUND_AGGREGATE)
 				{
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr compile failed agg=%s",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: expr compile failed agg=%s",
 						 static_cast<const BoundAggregateExpression *>(expr)->function_name.c_str());
 				}
 				else
 				{
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr compile failed type=%d",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: expr compile failed type=%d",
 						 static_cast<int>(expr->type));
 				}
 			}
@@ -122,8 +121,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 				source_col == nullptr)
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG,
-						 "pg_yaap: optimizer projection rejected: missing source schema for bound col=(%zu,%zu)",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: missing source schema for bound col=(%zu,%zu)",
 						 col_expr->binding.table_index.index,
 						 col_expr->binding.column_index.index);
 				return false;
@@ -134,7 +132,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 		else if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer projection rejected: schema mapping failed type=%s slot=%u scale=%d",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: schema mapping failed type=%s slot=%u scale=%d",
 					 comp_res.type.ToString().c_str(), comp_res.slot, comp_res.numeric_scale);
 			return false;
 		}
@@ -166,14 +164,14 @@ CompileProjectionNode(const PhysicalProjection &projection,
 	    lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child/output shape");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: invalid child/output shape");
 		return false;
 	}
 	CompiledStream child;
 	if (!CompileOptimizerNode(*projection.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer projection rejected: child translation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer projection rejected: child translation failed");
 		return false;
 	}
 	return CompileProjectionFromStream(projection, lctx, child, out, 0);

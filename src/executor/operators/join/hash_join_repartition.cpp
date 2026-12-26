@@ -2,7 +2,7 @@
 
 #include "row_store/row_copy.hpp"
 #include "row_store/tuple_data_ops.hpp"
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::hash_join_hybrid {

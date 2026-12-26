@@ -3,20 +3,14 @@
 /*
  * compiler/runtime_param_binding.hpp
  *
- * Host parameter ($1, $2, ...) and SQLValueFunction (CURRENT_DATE,
- * CURRENT_USER, ...) plan-time slot collection, runtime evaluation, and DSA
- * parameter-table publication.
+ * Host-free AST runtime parameter and SQLValueFunction slot collector for
+ * PipelineCompiler. Contains zero PostgreSQL backend headers or runtime
+ * DSM/DSA dependencies.
  */
-
-extern "C" {
-#include "postgres.h"
-#include "executor/executor.h"
-}
 
 #include <cstdint>
 #include <vector>
 
-#include "common/query_state.hpp"
 #include "expression/expr_compiler.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 
@@ -34,15 +28,5 @@ void CollectParamsFromPlan(const yaap::PhysicalOperator *op,
                            RuntimeParamCollector &collector);
 
 bool PlanRequiresRuntimeCompile(const yaap::PhysicalOperator *op);
-
-bool EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
-                              const yaap::core::TypeRegistry &reg,
-                              const yaap::Expression &expr,
-                              yaap::core::Value &out_val);
-
-bool BindAndPublishRuntimeParams(QueryDesc *queryDesc,
-                                 PgYaapQueryState *state,
-                                 const yaap::core::TypeRegistry &reg,
-                                 const std::vector<yaap::core::RuntimeParamSpec> &specs);
 
 }  // namespace pg_yaap::compiler_detail

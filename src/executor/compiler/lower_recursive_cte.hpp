@@ -3,27 +3,56 @@
 /*
  * compiler/lower_recursive_cte.hpp
  *
- * Physical plan inspection and branch lowering bridge for WITH RECURSIVE
- * queries. Compiles anchor, recursive-step, external materialized CTE, and
- * outer consumer branches while delegating fixpoint iteration, deduplication,
- * and multi-epoch spool lifecycle to runtime/recursive/.
+ * Host-free physical plan inspection, dry-run validation, and per-branch
+ * FrozenCompiledPlan compilation helpers for WITH RECURSIVE queries.
+ * Multi-epoch runtime fixpoint orchestration lives in the host extension
+ * recursive driver + src/executor/runtime/recursive/.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "executor/executor.h"
-}
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
 
-#include "common/query_state.hpp"
 #include "compiler/optimizer_plan_bundle.hpp"
+#include "compiler/pipeline_compiler.hpp"
 
 namespace pg_yaap {
 
 bool PlanContainsRecursiveCte(const OptimizerPlanBundle &bundle);
 
-bool ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
-                                   PgYaapQueryState *state,
-                                   const OptimizerPlanBundle &bundle,
-                                   const char **failure_reason);
+bool NodeContainsRecursiveCte(const yaap::PhysicalOperator *op) noexcept;
+
+bool TryExtractDirectOuterCteRowCap(const yaap::PhysicalOperator *consumer,
+                                    yaap::TableIndex cte_table_idx,
+                                    uint64_t &out_row_cap) noexcept;
+
+bool BuildRecursiveCteScanSchemaAndLayout(
+    const yaap::PhysicalRecursiveCTE &rec,
+    const yaap::core::TypeRegistry &reg,
+    std::vector<pipeline::ColumnSchema> &out_schema,
+    pipeline::TupleDataLayoutSpec &out_layout);
+
+yaap::core::FrozenCompiledPlan CompileRecursiveBranchEpochPlan(
+    const yaap::PhysicalOperator &branch_op,
+    const std::vector<yaap::ColumnBinding> &expected_bindings,
+    const std::vector<pipeline::ColumnSchema> &target_schema,
+    const pipeline::TupleDataLayoutSpec &scan_layout,
+    const OptimizerPlanBundle &bundle,
+    const std::map<size_t, ExternalCteSpool> &external_ctes,
+    const yaap::core::RuntimeValueResolver *runtime_resolver,
+    std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
+    std::string *out_failure_reason = nullptr);
+
+yaap::core::FrozenCompiledPlan CompileExternalMaterializedCteEpochPlan(
+    const yaap::PhysicalMaterializedCTE &cte,
+    const OptimizerPlanBundle &bundle,
+    const std::map<size_t, ExternalCteSpool> &external_ctes,
+    const yaap::core::RuntimeValueResolver *runtime_resolver,
+    std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
+    pipeline::TupleDataLayoutSpec &out_layout,
+    std::vector<pipeline::ColumnSchema> &out_schema,
+    uint32_t &out_estimated_groups,
+    std::string *out_failure_reason = nullptr);
 
 }  // namespace pg_yaap

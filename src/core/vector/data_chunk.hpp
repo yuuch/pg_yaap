@@ -994,7 +994,7 @@ public:
 			return YaapStringView::MakeEmpty();
 		if (len > kMaxDataChunkStringBytes)
 			throw std::length_error(
-				"pg_yaap string length exceeds PostgreSQL varlena limit while materializing DataChunk");
+				"pg_yaap string length exceeds maximum string payload limit while materializing DataChunk");
 		if (len <= YaapStringView::kInlineLength)
 			return YaapStringView::MakeInline(data, len);
 

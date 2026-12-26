@@ -19,7 +19,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_compat.h"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
@@ -922,7 +922,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 			static_cast<uint32_t>(result_collid),
 			kCapPassThroughSafe | kCapByteHashEq);
 		ret_bind.codec = BuildColumnCodecSpec(ret_bind.logical_type, reg);
-		ret_bind.codec.pg_type_oid = CSTRINGOID;
+		ret_bind.codec.host_type_tag = CSTRINGOID;
 		ret_bind.codec.kind = PgCodecKind::kCString;
 	}
 	else
@@ -940,7 +940,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 			ret_bind = TypeBinder::BindType(
 				NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
 			ret_bind.logical_type.flags |= yaap::core::kFlagUnconstrainedDecimal;
-			ret_bind.codec.pg_typmod = -1;
+			ret_bind.codec.host_type_mod = -1;
 		}
 		if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
 			ret_bind.codec.kind == PgCodecKind::kNumericScaled)
@@ -1008,7 +1008,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 		payload.arg_codecs[i] = BuildColumnCodecSpec(arg_types[i], reg);
 		if (is_cstring_str_arg)
 		{
-			payload.arg_codecs[i].pg_type_oid = CSTRINGOID;
+			payload.arg_codecs[i].host_type_tag = CSTRINGOID;
 			payload.arg_codecs[i].kind = PgCodecKind::kCString;
 		}
 		payload.arg_phys[i] = static_cast<uint8_t>(arg_types[i].StoragePhysicalType());
@@ -2110,7 +2110,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		{
 			PgFuncBindingPayload patched{};
 			std::memcpy(&patched, bf.host_payload.data(), sizeof(PgFuncBindingPayload));
-			patched.return_codec.pg_typmod = -1;
+			patched.return_codec.host_type_mod = -1;
 			std::memcpy(bf.host_payload.data(), &patched, sizeof(PgFuncBindingPayload));
 		}
 	}

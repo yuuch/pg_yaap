@@ -10,7 +10,7 @@ extern "C" {
 #include <array>
 #include <cstring>
 
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/runtime_dsm.hpp"

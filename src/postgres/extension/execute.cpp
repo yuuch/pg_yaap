@@ -1,11 +1,6 @@
 /*
  * postgres/extension/execute.cpp — thin C++ shim between PostgreSQL executor
  * hooks and the pg_yaap pipeline runtime.
- *
- *   1. pg_yaap_initialize_plan: look up the OptimizerPlanBundle for the
- *      PlannedStmt and lower it via BuildPipelineFromOptimizerPlan.
- *   2. pg_yaap_delete_plan: tear down the PhysicalOperator tree and DSM/DSA.
- *   3. pg_yaap_execute_query: dispatch to pipeline::PgYaapPipelineRun.
  */
 
 extern "C" {
@@ -19,20 +14,23 @@ extern "C" {
 
 #include "execute.h"
 
+#include <chrono>
+#include <vector>
+
+#include "common/exec_runtime_config.hpp"
+#include "common/query_state.hpp"
+#include "compiler/lower_recursive_cte.hpp"
+#include "compiler/pipeline_compiler.hpp"
 #include "optimizer_registry.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/functions/pg_scalar_function.hpp"
-#include "runtime/pipeline_leader.hpp"
-#include "common/query_state.hpp"
-#include "runtime/runtime_dsm.hpp"
-#include "compiler/lower_recursive_cte.hpp"
-#include <chrono>
-
-#include "compiler/pipeline_compiler.hpp"
-
 #include "postgres/compat/pg_yaap_guc.h"
-#include "common/exec_runtime_config.hpp"
+#include "postgres/functions/pg_scalar_function.hpp"
+#include "recursive_plan_driver.hpp"
+#include "runtime/pipeline_leader.hpp"
+#include "runtime/plan_publication.hpp"
+#include "runtime/runtime_dsm.hpp"
+#include "runtime_param_publisher.hpp"
 
 extern "C" void
 pg_yaap_sync_exec_runtime_config(void)
@@ -154,8 +152,32 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			}
 			std::string compile_error;
 			const auto t_bind_start = std::chrono::steady_clock::now();
+			yaap::core::RuntimeValueResolver runtime_resolver =
+				[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
+					return pg_yaap::EvalOptimizerRuntimeExpr(
+						queryDesc, optimizer_bundle->type_registry, expr, out_val);
+				};
+			std::vector<yaap::core::RuntimeParamSpec> param_specs;
 			compiled_plan = pg_yaap::CompileOptimizerPlan(
-				queryDesc, state, *optimizer_bundle, &compile_error);
+				*optimizer_bundle,
+				state->requires_leader_only,
+				&runtime_resolver,
+				param_specs,
+				&compile_error);
+			if (!compiled_plan.empty())
+			{
+				if (!pg_yaap::BindAndPublishRuntimeParams(
+						queryDesc, state, optimizer_bundle->type_registry, param_specs))
+				{
+					compiled_plan = yaap::core::FrozenCompiledPlan{};
+					if (compile_error.empty())
+						compile_error = "failed to evaluate or publish runtime parameters into DSA";
+				}
+				else
+				{
+					pg_yaap::pipeline::AcquireCompiledPlanPartitionLocks(compiled_plan);
+				}
+			}
 			state->exec_runtime_bind_ns = static_cast<uint64_t>(
 				std::chrono::duration_cast<std::chrono::nanoseconds>(
 					std::chrono::steady_clock::now() - t_bind_start).count());
@@ -198,12 +220,6 @@ pg_yaap_delete_plan(PgYaapQueryState *state)
 		if (mode == PG_YAAP_PLAN_PIPELINE)
 		{
 			auto *holder = static_cast<pg_yaap::QueryCompiledPlanHolder *>(raw_plan);
-
-			/*
-			 * Never call FlushErrorState() here: pg_yaap_delete_plan runs inside a
-			 * MemoryContext reset callback during transaction abort, where
-			 * FlushErrorState() would clobber PostgreSQL's active errordata stack.
-			 */
 			try
 			{
 				delete holder;
@@ -219,7 +235,7 @@ pg_yaap_delete_plan(PgYaapQueryState *state)
 
 bool
 pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
-						ScanDirection direction, uint64 count)
+                      ScanDirection direction, uint64 count)
 {
 	pg_yaap_sync_exec_runtime_config();
 	const char *failure_reason = nullptr;

@@ -9,7 +9,7 @@ extern "C" {
 }
 
 #include "operators/scan/scan_deform_planner.hpp"
-#include "runtime/plan/runtime_filter_state.hpp"
+#include "runtime/runtime_filter_state.hpp"
 
 namespace pg_yaap::pipeline::seq_scan_detail {
 

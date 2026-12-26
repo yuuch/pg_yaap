@@ -491,18 +491,18 @@ TestPlanDescriptorInvariants()
 	assert(kCompiledPlanBinaryAbiTag != 0u);
 
 	const uint16_t parts[] = {0u, 1u, 32767u, 65535u};
-	const BlockNumber blks[] = {0u, 1u, 0x7FFFFFFFu, 0xFFFFFFFEu};
-	const OffsetNumber offs[] = {0u, 1u, 291u, 65535u};
+	const uint32_t blks[] = {0u, 1u, 0x7FFFFFFFu, 0xFFFFFFFEu};
+	const uint16_t offs[] = {0u, 1u, 291u, 65535u};
 	for (uint16_t p : parts)
 	{
-		for (BlockNumber b : blks)
+		for (uint32_t b : blks)
 		{
-			for (OffsetNumber o : offs)
+			for (uint16_t o : offs)
 			{
 				const int64_t packed = PackHeapRowRef(p, b, o);
 				uint16_t got_p = 0;
-				BlockNumber got_b = 0;
-				OffsetNumber got_o = 0;
+				uint32_t got_b = 0;
+				uint16_t got_o = 0;
 				UnpackHeapRowRef(packed, got_p, got_b, got_o);
 				assert(got_p == p && got_b == b && got_o == o);
 			}
