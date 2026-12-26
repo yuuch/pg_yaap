@@ -42,9 +42,10 @@ FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan)
 			if (stage.kind == pipeline::OpKind::ORDER)
 			{
 				const auto &ord = stage.body.order;
-				if (ord.limit_with_ties)
+				if (ord.limit_mode == pipeline::OrderLimitMode::WITH_TIES)
 					out += "LIMIT_WITH_TIES";
-				else if (ord.has_limit || ord.limit_offset > 0 ||
+				else if (ord.limit_mode == pipeline::OrderLimitMode::EXACT ||
+				         ord.limit_offset > 0 ||
 				         ord.limit_param_slot != UINT16_MAX ||
 				         ord.offset_param_slot != UINT16_MAX)
 					out += "ORDER_LIMIT";

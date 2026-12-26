@@ -90,12 +90,6 @@ struct OrderSharedPayload {
 	uint8_t          _pad1 = 0;
 };
 
-enum class OrderLimitMode : uint8_t {
-	NONE      = 0,
-	EXACT     = 1,
-	WITH_TIES = 2,
-};
-
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area              *dsa = nullptr;
@@ -146,8 +140,7 @@ public:
 	                   uint32_t max_rows = 256,
 	                   uint64_t limit_count = 0,
 	                   uint64_t limit_offset = 0,
-	                   bool limit_with_ties = false,
-	                   bool has_limit = false,
+	                   OrderLimitMode limit_mode = OrderLimitMode::NONE,
 	                   uint16_t limit_param_slot = UINT16_MAX,
 	                   uint16_t offset_param_slot = UINT16_MAX)
 		: ExecOperator(ExecOperatorType::ORDER)
@@ -162,8 +155,7 @@ public:
 		, limit_offset_(limit_offset)
 		, limit_param_slot_(limit_param_slot)
 		, offset_param_slot_(offset_param_slot)
-		, limit_with_ties_(limit_with_ties)
-		, has_limit_(has_limit)
+		, limit_mode_(limit_mode)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -208,8 +200,7 @@ public:
 	uint64_t                           limit_offset() const { return limit_offset_; }
 	uint16_t                           limit_param_slot() const { return limit_param_slot_; }
 	uint16_t                           offset_param_slot() const { return offset_param_slot_; }
-	bool                               limit_with_ties() const { return limit_with_ties_; }
-	bool                               has_limit() const { return has_limit_; }
+	OrderLimitMode                     limit_mode() const { return limit_mode_; }
 
 private:
 	const SortKeyDesc     *sort_keys_ = nullptr;
@@ -223,8 +214,7 @@ private:
 	uint64_t               limit_offset_;
 	uint16_t               limit_param_slot_;
 	uint16_t               offset_param_slot_;
-	bool                   limit_with_ties_;
-	bool                   has_limit_;
+	OrderLimitMode         limit_mode_;
 };
 
 }  /* namespace pipeline */

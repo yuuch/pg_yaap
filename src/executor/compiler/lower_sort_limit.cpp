@@ -111,8 +111,7 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	desc.body.order.limit_offset = 0;
 	desc.body.order.limit_param_slot = UINT16_MAX;
 	desc.body.order.offset_param_slot = UINT16_MAX;
-	desc.body.order.limit_with_ties = false;
-	desc.body.order.has_limit = false;
+	desc.body.order.limit_mode = pipeline::OrderLimitMode::NONE;
 	desc.body.order.max_rows = max_rows;
 	child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);
 	out = std::move(child);
@@ -318,8 +317,10 @@ CompileLimitNode(const PhysicalLimit &limit,
 		desc.body.order.limit_offset = limit_offset;
 		desc.body.order.limit_param_slot = limit_param_slot;
 		desc.body.order.offset_param_slot = offset_param_slot;
-		desc.body.order.limit_with_ties = limit.with_ties;
-		desc.body.order.has_limit = has_limit;
+		desc.body.order.limit_mode = (!has_limit && limit_param_slot == UINT16_MAX)
+			? pipeline::OrderLimitMode::NONE
+			: (limit.with_ties ? pipeline::OrderLimitMode::WITH_TIES
+			                   : pipeline::OrderLimitMode::EXACT);
 		desc.body.order.max_rows = max_rows;
 		child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);
 		out = std::move(child);

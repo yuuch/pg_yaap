@@ -818,10 +818,9 @@ CompileWindowNode(const PhysicalWindow &window,
 		order_desc.body.order.key_layout = input_layout_off;
 		order_desc.body.order.payload_layout = input_layout_off;
 		order_desc.body.order.n_sort_keys = combined_n_order_keys;
-		order_desc.body.order.has_limit = false;
+		order_desc.body.order.limit_mode = pipeline::OrderLimitMode::NONE;
 		order_desc.body.order.limit_count = 0;
 		order_desc.body.order.limit_offset = 0;
-		order_desc.body.order.limit_with_ties = false;
 		order_desc.body.order.limit_param_slot = UINT16_MAX;
 		order_desc.body.order.offset_param_slot = UINT16_MAX;
 		order_desc.body.order.max_rows = std::max<uint32_t>(
