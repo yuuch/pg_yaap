@@ -281,7 +281,9 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const bool scalar_delim_join = join.delim_join && single_join;
 	const bool semi_or_anti_join = join.join_type == yaap::JOIN_SEMI || join.join_type == yaap::JOIN_ANTI;
 	const bool mark_join = join.join_type == yaap::JOIN_MARK;
-	const ColumnRef mark_output_ref{join.mark_index, yaap::ProjectionIndex{0}};
+	const ColumnRef mark_output_ref{
+		join.mark_index.value_or(yaap::TableIndex{static_cast<size_t>(-1)}),
+		yaap::ProjectionIndex{0}};
 	bool mark_output_requested = false;
 	if (mark_join)
 	{
@@ -749,9 +751,9 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		output_from_build ? build_outputs : probe_outputs;
 	if (!semi_or_anti_join && !mark_join)
 		raw_output_bindings.insert(raw_output_bindings.end(), build_outputs.begin(), build_outputs.end());
-	if (mark_output_requested)
+	if (mark_output_requested && join.mark_index.has_value())
 		for (const auto &output : join.outputs)
-			if (output.binding.table_index.index == join.mark_index.index)
+			if (output.binding.table_index.index == join.mark_index->index)
 				raw_output_bindings.push_back(output);
 	if (!join.left_key_projections.empty() || !join.right_key_projections.empty())
 	{

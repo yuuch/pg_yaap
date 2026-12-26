@@ -332,10 +332,10 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 							   std::make_move_iterator(child_outputs.begin()),
 							   std::make_move_iterator(child_outputs.end()));
 			}
-			if (join != nullptr && join->has_mark_index)
+			if (join != nullptr && join->mark_index.has_value())
 			{
 				outputs.push_back(MakeProducedOutput(
-					yaap::ColumnBinding{join->mark_index, yaap::ProjectionIndex{0}},
+					yaap::ColumnBinding{*join->mark_index, yaap::ProjectionIndex{0}},
 					"subquery",
 					"mark",
 					LogicalType::Boolean()));
@@ -843,8 +843,8 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 						{
 							const auto *join = static_cast<const yaap::LogicalComparisonJoin *>(op);
-							if (join->has_mark_index)
-								local_tables.insert(join->mark_index.index);
+							if (join->mark_index.has_value())
+								local_tables.insert(join->mark_index->index);
 							break;
 						}
 						default:

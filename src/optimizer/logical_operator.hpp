@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -161,8 +162,7 @@ class LogicalComparisonJoin : public LogicalOperator {
 public:
 	int join_type;
 	bool dependent = false;
-	TableIndex mark_index{static_cast<size_t>(-1)};
-	bool has_mark_index = false;
+	std::optional<TableIndex> mark_index;
 	bool convert_mark_to_semi = true;
 	bool invert_result = false;
 	bool null_aware_mark = false;

@@ -482,7 +482,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 	hash_join->conditions = hash_join->OwnExpressions(op.conditions);
 	hash_join->dependent = op.dependent;
 	hash_join->mark_index = op.mark_index;
-	hash_join->has_mark_index = op.has_mark_index;
 	hash_join->invert_result = op.invert_result;
 	hash_join->null_keys_match = op.null_keys_match;
 	hash_join->null_aware_mark = op.null_aware_mark;
@@ -496,9 +495,9 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 	}
 	hash_join->build_left = mark_join ? false : ChooseHashJoinBuildLeft(*hash_join->children[0], *hash_join->children[1]);
 	hash_join->build_output = semi_or_anti && hash_join->build_left;
-	if (op.has_mark_index) {
+	if (op.mark_index.has_value()) {
 		hash_join->outputs.push_back(OutputColumn{
-			ColumnBinding{op.mark_index, ProjectionIndex{0}},
+			ColumnBinding{*op.mark_index, ProjectionIndex{0}},
 			"mark",
 			"mark",
 			core::LogicalType::Boolean()});
@@ -515,7 +514,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 		(op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
 		 (op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI || op.join_type == JOIN_SINGLE));
 	hash_join->mark_index = op.mark_index;
-	hash_join->has_mark_index = op.has_mark_index;
 	hash_join->invert_result = op.invert_result;
 	if (hash_join->delim_join &&
 		hash_join->children.size() == 2 &&

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -276,8 +277,7 @@ public:
     bool delim_join = false;
     bool build_left = false;
     bool build_output = false;
-    TableIndex mark_index{static_cast<size_t>(-1)};
-    bool has_mark_index = false;
+    std::optional<TableIndex> mark_index;
     bool invert_result = false;
     bool null_keys_match = false;
     bool null_aware_mark = false;

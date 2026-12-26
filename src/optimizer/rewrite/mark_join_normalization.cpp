@@ -74,8 +74,7 @@ ConvertMarkJoinToSemiOrAnti(std::unique_ptr<LogicalOperator> &plan, bool positiv
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
 	join->join_type = positive ? JOIN_SEMI : JOIN_ANTI;
 	join->invert_result = false;
-	join->has_mark_index = false;
-	join->mark_index = TableIndex{static_cast<size_t>(-1)};
+	join->mark_index.reset();
 
 	if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
@@ -215,8 +214,7 @@ MarkChanged(bool *changed)
 struct JoinShape {
 	LogicalOperatorType type;
 	int join_type;
-	bool has_mark_index;
-	size_t mark_index;
+	std::optional<size_t> mark_index;
 	bool invert_result;
 	bool any_join;
 };
@@ -227,8 +225,9 @@ CaptureJoinShape(LogicalOperator *plan)
 	auto *join = static_cast<LogicalComparisonJoin *>(plan);
 	JoinShape shape{plan->type,
 					join->join_type,
-					join->has_mark_index,
-					join->mark_index.index,
+					join->mark_index.has_value()
+						? std::optional<size_t>(join->mark_index->index)
+						: std::nullopt,
 					join->invert_result,
 					false};
 	if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
@@ -252,7 +251,6 @@ JoinShapeChanged(const JoinShape &before, LogicalOperator *after)
 	auto current = CaptureJoinShape(after);
 	return before.type != current.type ||
 		   before.join_type != current.join_type ||
-		   before.has_mark_index != current.has_mark_index ||
 		   before.mark_index != current.mark_index ||
 		   before.invert_result != current.invert_result ||
 		   before.any_join != current.any_join;
@@ -715,9 +713,9 @@ CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(plan);
-			if (join->join_type == JOIN_MARK && join->has_mark_index)
+			if (join->join_type == JOIN_MARK && join->mark_index.has_value())
 			{
-				const auto it = state.active_ancestor_filter_nodes.find(join->mark_index.index);
+				const auto it = state.active_ancestor_filter_nodes.find(join->mark_index->index);
 				const uint32_t anc =
 					(it != state.active_ancestor_filter_nodes.end()) ? it->second : 0u;
 				state.mark_joins.push_back(ObservedMarkJoin{join, anc});
@@ -844,7 +842,7 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 	CollectMarkJoinLivenessSinglePass(plan, allow_standalone_filter_marks, state);
 	for (const ObservedMarkJoin &obs : state.mark_joins)
 	{
-		const size_t mid = obs.join->mark_index.index;
+		const size_t mid = obs.join->mark_index->index;
 		if (state.consumed_tables.count(mid) != 0)
 		{
 			obs.join->convert_mark_to_semi = false;
@@ -934,7 +932,8 @@ SimplifyExistsStyleMarkJoinFilter(std::unique_ptr<LogicalOperator> &join_plan,
 	for (const auto &filter : filters)
 	{
 		bool positive = false;
-		if (!ExtractMarkerFilterPolarity(filter.get(), join->mark_index, positive))
+		if (!join->mark_index.has_value() ||
+		    !ExtractMarkerFilterPolarity(filter.get(), *join->mark_index, positive))
 			continue;
 		if (!marker_polarity.has_value())
 			marker_polarity = positive;
@@ -949,7 +948,8 @@ SimplifyExistsStyleMarkJoinFilter(std::unique_ptr<LogicalOperator> &join_plan,
 	for (auto &filter : filters)
 	{
 		bool positive = false;
-		if (ExtractMarkerFilterPolarity(filter.get(), join->mark_index, positive))
+		if (join->mark_index.has_value() &&
+		    ExtractMarkerFilterPolarity(filter.get(), *join->mark_index, positive))
 			continue;
 		keep_filters.push_back(std::move(filter));
 	}
