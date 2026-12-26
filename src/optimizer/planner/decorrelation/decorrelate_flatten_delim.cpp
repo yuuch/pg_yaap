@@ -908,7 +908,6 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                                 dep->correlated_columns.push_back(new_b);
                             }
                         }
-                        dep->perform_delim = !dep->correlated_columns.empty();
                         return true;
                     }
                     const bool left_corr = SubtreeReferencesAnyTable(join->children[0].get(), exposed_left_tables);
@@ -1162,7 +1161,6 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
         dependent_join->conditions.push_back(
             MakeBoundComparison("=", std::move(lref), std::move(rref)));
     }
-    dependent_join->perform_delim = true;
     dependent_join->dependent = false;
     dependent_join->null_keys_match = true;
     plan->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;

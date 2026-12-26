@@ -293,7 +293,7 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
             auto* dj = static_cast<LogicalDependentJoin*>(op);
-            if (!j->dependent && dj->perform_delim) {
+            if (!j->dependent && !dj->correlated_columns.empty()) {
                 break;
             }
             for (auto& e : j->conditions) WrapZeroOnNullCountExpr(e, table_filter);

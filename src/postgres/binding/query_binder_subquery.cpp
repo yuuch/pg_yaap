@@ -280,13 +280,11 @@ BuildDependentJoin(QueryBinder &binder,
 	join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
 	if (!join->correlated_columns.empty())
 	{
-		join->perform_delim = true;
 		join->any_join = (join->join_type == yaap::JOIN_MARK);
 	}
 	else
 	{
 		join->dependent = false;
-		join->perform_delim = false;
 		join->any_join = false;
 		join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 		if (subquery->sublink_name == "EXISTS" &&
@@ -849,14 +847,9 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			std::set<size_t> left_tables;
 			CollectOutputTables(join->children[0].get(), left_tables);
 			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
-			if (!join->correlated_columns.empty())
-			{
-				join->perform_delim = true;
-			}
-			else
+			if (join->correlated_columns.empty())
 			{
 				join->dependent = false;
-				join->perform_delim = false;
 				join->any_join = false;
 				join->has_branch_guard = false;
 				join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;

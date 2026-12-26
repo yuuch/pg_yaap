@@ -3149,7 +3149,6 @@ TestSqlsmithRun49334757102Remediation()
 		auto delim_j = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
 		delim_j->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
 		delim_j->dependent = false;
-		delim_j->perform_delim = true;
 		delim_j->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		delim_j->children.push_back(std::move(left_drv));
@@ -4379,7 +4378,6 @@ TestOptimizerArchitectureRefactorInvariants()
 
 			auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
 			dep->dependent = true;
-			dep->perform_delim = true;
 			dep->correlated_columns = {
 				yaap::ColumnBinding{yaap::TableIndex{310}, yaap::ProjectionIndex{0}},
 				yaap::ColumnBinding{yaap::TableIndex{311}, yaap::ProjectionIndex{0}},
@@ -4599,7 +4597,6 @@ TestOptimizerArchitectureRefactorInvariants()
 		auto delim_j = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_LEFT);
 		delim_j->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
 		delim_j->dependent = false;
-		delim_j->perform_delim = false;
 		/* Valid outer = exposed_right condition */
 		delim_j->conditions.push_back(yaap::MakeBoundComparison(
 			"=",
