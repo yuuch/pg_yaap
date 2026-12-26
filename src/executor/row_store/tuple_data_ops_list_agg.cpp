@@ -689,7 +689,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		yaap::core::CoreHostVector<char> sum_body;
 		if (!c_ptrs.empty() &&
 		    pg_yaap::host_ops::EvalVarNumericStatAgg(
-		        yaap::core::VarNumericAggOp::kSum,
+		        pg_yaap::VarNumericAggOp::kSum,
 		        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 		        c_ptrs.data(), c_lens.data(), c_ptrs.size(), sum_body))
 		{
@@ -1166,7 +1166,7 @@ GatherAggListState(const TupleDataLayout *layout,
 			{
 				yaap::core::CoreHostVector<char> sum_body;
 				if (pg_yaap::host_ops::EvalVarNumericStatAgg(
-				        yaap::core::VarNumericAggOp::kSum,
+				        pg_yaap::VarNumericAggOp::kSum,
 				        agg.input_phys, agg.input_numeric_scale, agg.input_flags,
 				        ptrs.data(), lens.data(), ptrs.size(), sum_body))
 				{
@@ -1178,15 +1178,15 @@ GatherAggListState(const TupleDataLayout *layout,
 			}
 			else
 			{
-				yaap::core::VarNumericAggOp op = yaap::core::VarNumericAggOp::kSum;
+				pg_yaap::VarNumericAggOp op = pg_yaap::VarNumericAggOp::kSum;
 				switch (agg.list_subkind)
 				{
-					case TdcListAggSubkind::VARNUMERIC_SUM:         op = yaap::core::VarNumericAggOp::kSum; break;
-					case TdcListAggSubkind::VARNUMERIC_AVG:         op = yaap::core::VarNumericAggOp::kAvg; break;
-					case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP: op = yaap::core::VarNumericAggOp::kStddevSamp; break;
-					case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:  op = yaap::core::VarNumericAggOp::kStddevPop; break;
-					case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:    op = yaap::core::VarNumericAggOp::kVarSamp; break;
-					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = yaap::core::VarNumericAggOp::kVarPop; break;
+					case TdcListAggSubkind::VARNUMERIC_SUM:         op = pg_yaap::VarNumericAggOp::kSum; break;
+					case TdcListAggSubkind::VARNUMERIC_AVG:         op = pg_yaap::VarNumericAggOp::kAvg; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_SAMP: op = pg_yaap::VarNumericAggOp::kStddevSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_STDDEV_POP:  op = pg_yaap::VarNumericAggOp::kStddevPop; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_SAMP:    op = pg_yaap::VarNumericAggOp::kVarSamp; break;
+					case TdcListAggSubkind::VARNUMERIC_VAR_POP:     op = pg_yaap::VarNumericAggOp::kVarPop; break;
 					default: break;
 				}
 				has_val = pg_yaap::host_ops::EvalVarNumericStatAgg(

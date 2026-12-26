@@ -169,7 +169,7 @@ HostWindowKeyInRangeInterval(uint32_t key_type_oid,
 }
 
 bool
-HostEvalVarNumericStatAgg(yaap::core::VarNumericAggOp op,
+HostEvalVarNumericStatAgg(pg_yaap::VarNumericAggOp op,
                           yaap::core::PhysicalType input_phys,
                           int16_t input_scale,
                           uint8_t input_flags,

@@ -25,7 +25,6 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
-#include "types/codec_spec.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/window_range_offset.hpp"
 #include "expression/expr_executor.hpp"
@@ -37,10 +36,10 @@ extern "C" {
 #include <stdexcept>
 #include <type_traits>
 
-/* Compile-time verification that PostgreSQL binary representations match the
- * host-neutral layout constants assumed in src/core/types/. */
-static_assert(yaap::core::kPackedTypmodHeaderBias == VARHDRSZ,
-			  "kPackedTypmodHeaderBias must match PostgreSQL VARHDRSZ");
+/* Compile-time verification that PostgreSQL binary representations match
+ * pg_codec_spec.hpp and the temporal layout constants in src/core/types/. */
+static_assert(yaap::postgres::kPgVarHdrSz == VARHDRSZ,
+			  "kPgVarHdrSz must match PostgreSQL VARHDRSZ");
 static_assert(UUID_LEN == 16,
 			  "PostgreSQL UUID_LEN must match 16-byte fixed UUID width");
 static_assert(sizeof(DateADT) == sizeof(int32_t) && std::is_same_v<DateADT, int32>,
@@ -143,12 +142,24 @@ ClassifyPgTypeOidCodec(uint32_t pg_type_oid,
 PgColumnCodecSpec
 BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 {
-	PgColumnCodecSpec spec = yaap::core::BuildDefaultColumnCodecSpec(type, reg);
+	PgColumnCodecSpec spec = pg_yaap::BuildDefaultColumnCodecSpec(type, reg);
 	if (spec.host_type_tag == 0)
 	{
 		const Oid oid = PgEdgeCodec::PgTypeOidForLogicalType(type);
 		if (OidIsValid(oid))
 			spec.host_type_tag = static_cast<uint32_t>(oid);
+	}
+	if (type.id == LogicalTypeId::DECIMAL &&
+		type.precision > 0 &&
+		spec.host_type_mod < kPgVarHdrSz)
+	{
+		spec.host_type_mod = PgMakeNumericTypmod(type.precision, type.scale);
+	}
+	else if (type.id == LogicalTypeId::BPCHAR &&
+			 type.fixed_byte_len > 0 &&
+			 spec.host_type_mod < kPgVarHdrSz)
+	{
+		spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + kPgVarHdrSz;
 	}
 	spec.kind = ClassifyPgTypeOidCodec(
 		spec.host_type_tag, type.physical_type, spec.fixed_len, spec.byval_len);

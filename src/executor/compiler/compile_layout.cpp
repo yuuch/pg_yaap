@@ -1,6 +1,6 @@
 #include "compiler/compile_layout.hpp"
+#include "common/codec_spec.hpp"
 #include "common/exec_host_ops.hpp"
-#include "types/codec_spec.hpp"
 #include "vector/allocator.hpp"
 
 #include <limits>
@@ -10,12 +10,6 @@
 namespace pg_yaap {
 namespace pipeline {
 namespace compiler_layout {
-
-static int32_t
-MakeNumericTypmod(int precision, int scale)
-{
-	return yaap::core::MakePackedNumericTypmod(precision, scale);
-}
 
 bool
 LookupRawColumn(const ColumnRef &ref,
@@ -44,24 +38,15 @@ LookupRawColumn(const ColumnRef &ref,
 	return false;
 }
 
-int16_t
-ExtractNumericTypmodScale(int32_t typmod)
-{
-	return static_cast<int16_t>(yaap::core::GetNumericScaleFromPackedTypmod(typmod));
-}
-
 bool
 ColumnNumericScale(const ColumnSchema &col, int8_t &out)
 {
 	if (ColumnSchemaIsDecimal(col))
 	{
-		if (col.logical_type.IsValid() &&
-			col.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
-		{
-			out = col.logical_type.scale;
-			return true;
-		}
-		out = static_cast<int8_t>(yaap::core::GetNumericScaleFromPackedTypmod(col.typmod));
+		out = (col.logical_type.IsValid() &&
+		       col.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+			? col.logical_type.scale
+			: col.codec.scale;
 		return true;
 	}
 	out = 0;
@@ -75,7 +60,7 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 			     int16_t src_attno,
 			     ColumnSchema &out)
 {
-	using yaap::core::ColumnCodecKind;
+	using pg_yaap::ColumnCodecKind;
 	using yaap::core::kDataChunkMaxSlots;
 	using yaap::core::LogicalType;
 	using yaap::core::LogicalTypeId;
@@ -85,9 +70,18 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	if (!type.IsValid() || slot >= yaap::core::kDataChunkMaxSlots)
 		return false;
 
+	LogicalType codec_type = type;
+	if (codec_type.id == LogicalTypeId::DECIMAL)
+	{
+		if (codec_type.precision > 18 || codec_type.physical_type == PhysicalType::INT128)
+			codec_type.precision = 38;
+		else if (codec_type.precision == 0)
+			codec_type.precision = 18;
+	}
+
 	ColumnSchema cs{};
 	cs.logical_type = type;
-	cs.codec = pg_yaap::host_ops::BuildColumnCodecSpec(type, reg);
+	cs.codec = pg_yaap::host_ops::BuildColumnCodecSpec(codec_type, reg);
 	if (type.id != LogicalTypeId::UNTYPED_NULL && cs.codec.kind == ColumnCodecKind::kNone)
 		return false;
 	if (type.id == LogicalTypeId::UNTYPED_NULL && cs.codec.host_type_tag == 0)
@@ -99,14 +93,6 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	{
 		cs.typlen = -1;
 		cs.typbyval = false;
-		if (cs.typmod < yaap::core::kPackedTypmodHeaderBias)
-		{
-			const int eff_p = (type.precision > 18 || type.physical_type == PhysicalType::INT128)
-				? 38
-				: (type.precision > 0 ? static_cast<int>(type.precision) : 18);
-			cs.typmod = MakeNumericTypmod(eff_p, static_cast<int>(type.scale));
-			cs.codec.host_type_mod = cs.typmod;
-		}
 	}
 	else if (PhysicalTypeUsesStringBank(type.physical_type) && !type.IsSingleByteChar())
 	{
@@ -146,11 +132,7 @@ MapProjectedExprSchema(const yaap::core::LogicalType &type,
 		effective.precision = out_prec;
 		effective.physical_type =
 			(out_prec > 18) ? yaap::core::PhysicalType::INT128 : yaap::core::PhysicalType::INT64;
-		if (!MapLogicalTypeToColumnSchema(effective, reg, slot, 0, out))
-			return false;
-		out.typmod = MakeNumericTypmod(out_prec, effective.scale);
-		out.codec.host_type_mod = out.typmod;
-		return true;
+		effective.ext_handle = yaap::core::kInvalidTypeHandle;
 	}
 	return MapLogicalTypeToColumnSchema(effective, reg, slot, 0, out);
 }
@@ -189,10 +171,12 @@ ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 {
 	uint8_t flags = kTdcColFlagNone;
 	if (cs.logical_type.TrimsTrailingSpaces() ||
-		(cs.codec.kind == yaap::core::ColumnCodecKind::kBpchar))
+		(cs.codec.kind == pg_yaap::ColumnCodecKind::kBpchar))
 		flags |= kTdcColFlagTrimsTrailingSpaces;
 	if (ColumnSchemaIsSingleByteChar(cs) ||
-		(cs.codec.kind == yaap::core::ColumnCodecKind::kChar1 || (cs.codec.kind == yaap::core::ColumnCodecKind::kBpchar && cs.typmod == yaap::core::kPackedTypmodHeaderBias + 1)))
+		cs.codec.kind == pg_yaap::ColumnCodecKind::kChar1 ||
+		(cs.codec.kind == pg_yaap::ColumnCodecKind::kBpchar &&
+		 cs.logical_type.IsSingleByteChar()))
 		flags |= kTdcColFlagIsSingleByteChar;
 	if (cs.logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC)
 	{
@@ -200,7 +184,7 @@ ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 	}
 	else if (ColumnSchemaIsDecimal(cs) ||
 			 (yaap::core::CanonicalBankType(cs.storage_phys) != yaap::core::PhysicalType::STRING &&
-			  (cs.codec.kind == yaap::core::ColumnCodecKind::kNumericScaled)))
+			  (cs.codec.kind == pg_yaap::ColumnCodecKind::kNumericScaled)))
 	{
 		flags |= kTdcColFlagIsDecimal;
 	}

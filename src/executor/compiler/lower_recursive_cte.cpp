@@ -57,7 +57,7 @@ SchemaNumericScale(const ColumnSchema &s)
 	if (s.logical_type.IsValid() &&
 	    s.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 		return s.logical_type.scale;
-	return static_cast<int8_t>(yaap::core::GetNumericScaleFromPackedTypmod(s.typmod));
+	return s.codec.scale;
 }
 
 bool

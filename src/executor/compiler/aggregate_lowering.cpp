@@ -737,11 +737,12 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 
 	for (size_t i = 0; i < agg_state.agg_kinds.size(); ++i)
 	{
+		const uint16_t out_slot = static_cast<uint16_t>(agg.groups.size() + i);
 		LogicalType out_lt = (i < agg_state.agg_out_types.size() && agg_state.agg_out_types[i].IsValid())
 			? agg_state.agg_out_types[i]
 			: LogicalType::Bigint();
 		ColumnSchema cs{};
-		if (!MapProjectedExprSchema(out_lt, reg, static_cast<uint16_t>(agg.groups.size() + i), cs))
+		if (!MapProjectedExprSchema(out_lt, reg, out_slot, cs))
 			return false;
 
 		switch (agg_state.agg_kinds[i])
@@ -764,35 +765,30 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 			case TdcAggKind::STDDEV_POP:
 			case TdcAggKind::VAR_SAMP:
 			case TdcAggKind::VAR_POP:
-				cs.storage_phys = PhysicalType::INT128;
-				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
-				cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
-				cs.codec.host_type_mod = cs.typmod;
-				cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
-				cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
+				if (!MapLogicalTypeToColumnSchema(
+						LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i])),
+						reg, out_slot, 0, cs))
+					return false;
 				break;
 			case TdcAggKind::MIN_NUMERIC:
 			case TdcAggKind::MAX_NUMERIC:
-				cs.storage_phys = PhysicalType::INT64;
-				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
-				cs.typmod = MakeNumericTypmod(18, agg_state.agg_numeric_scales[i]);
-				cs.codec.host_type_mod = cs.typmod;
-				cs.logical_type = LogicalType::Decimal(18, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
-				cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
+				if (!MapLogicalTypeToColumnSchema(
+						LogicalType::Decimal(18, static_cast<int8_t>(agg_state.agg_numeric_scales[i])),
+						reg, out_slot, 0, cs))
+					return false;
 				break;
 			case TdcAggKind::MIN_INT128:
 			case TdcAggKind::MAX_INT128:
-				cs.storage_phys = PhysicalType::INT128;
 				if (out_lt.id == LogicalTypeId::DECIMAL)
 				{
-					cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
-					cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
-					cs.codec.host_type_mod = cs.typmod;
-					cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
-					cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
+					if (!MapLogicalTypeToColumnSchema(
+							LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i])),
+							reg, out_slot, 0, cs))
+						return false;
 				}
 				else
 				{
+					cs.storage_phys = PhysicalType::INT128;
 					cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
 				}
 				break;

@@ -347,7 +347,7 @@ AppendColumnCastStep(const ColumnSchema &src,
 	const int8_t dst_scale = dst_is_dec
 		? ((dst.logical_type.IsValid() && dst.logical_type.id == LogicalTypeId::DECIMAL)
 			   ? dst.logical_type.scale
-			   : static_cast<int8_t>(yaap::core::GetNumericScaleFromPackedTypmod(dst.typmod)))
+			   : dst.codec.scale)
 		: int8_t{0};
 
 	yaap::core::SerializedExprStep step{};

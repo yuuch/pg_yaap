@@ -1,93 +1,20 @@
 #pragma once
 
 /*
- * core/types/codec_spec.hpp
+ * executor/common/codec_spec.hpp
  *
- * Host-neutral POD wire-codec descriptors and packed 32-bit numeric typmod
- * arithmetic shared across Core, Executor descriptors/compiler, and Host
- * edge codecs. Contains zero host backend headers.
+ * Host-neutral POD wire-codec descriptor contract shared between the pipeline
+ * compiler / frozen plan descriptors and the host edge codec adapter.
+ * Contains zero host backend headers and zero host wire/typmod bit-encodings.
  */
 
-#include "types/decimal.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
-namespace yaap::core {
-
-inline constexpr int kCompactNumericDecDigits = 4;
-inline constexpr int kCompactNumericNBase = 10000;
-inline constexpr int32_t kPackedTypmodHeaderBias = 4;
-
-inline int
-GetNumericScaleFromPackedTypmod(int32_t typmod) noexcept
-{
-	if (typmod < kPackedTypmodHeaderBias)
-		return kDefaultNumericScale;
-	return ((((typmod - kPackedTypmodHeaderBias) & 0x7ff) ^ 1024) - 1024);
-}
-
-inline int
-GetNumericPrecisionFromPackedTypmod(int32_t typmod) noexcept
-{
-	if (typmod < kPackedTypmodHeaderBias)
-		return -1;
-	return ((typmod - kPackedTypmodHeaderBias) >> 16) & 0xffff;
-}
-
-inline bool
-DecodePackedNumericTypmod(int32_t typmod, uint8_t &prec, int8_t &scale) noexcept
-{
-	if (typmod < kPackedTypmodHeaderBias)
-	{
-		prec = static_cast<uint8_t>(kDefaultNumericPrecision);
-		scale = static_cast<int8_t>(kDefaultNumericScale);
-		return true;
-	}
-	const uint32_t raw = static_cast<uint32_t>(typmod - kPackedTypmodHeaderBias);
-	const int raw_prec = static_cast<int>((raw >> 16) & 0xFFFF);
-	const int raw_scale = static_cast<int>(((raw & 0x7FF) ^ 1024) - 1024);
-	if (raw_scale < 0 || raw_scale > 18 || raw_prec > 38)
-		return false;
-	prec = static_cast<uint8_t>(std::max(0, raw_prec));
-	scale = static_cast<int8_t>(raw_scale);
-	return true;
-}
-
-inline int32_t
-MakePackedNumericTypmod(int precision, int scale) noexcept
-{
-	return ((precision << 16) | (scale & 0x7ff)) + kPackedTypmodHeaderBias;
-}
-
-enum class DeformDecodeKind : uint8_t {
-	kInt16 = 0,
-	kInt32,
-	kInt64,
-	kDate32,
-	kFloat8,
-	kNumeric,
-	kNumeric128,
-	kStringRef,
-	kName,
-	kBpchar1,
-	kBool1,
-	kChar1,
-	kUInt32,
-	kFloat4,
-	kFixedBytes,
-	kVarlenaRaw,
-};
-
-struct DeformDecodeSpec {
-	DeformDecodeKind kind = DeformDecodeKind::kInt64;
-	uint16_t         fixed_byte_len = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<DeformDecodeSpec>);
+namespace pg_yaap {
 
 enum class ColumnCodecKind : uint8_t {
 	kNone = 0,
@@ -142,15 +69,20 @@ struct ColumnCodecSpec {
 static_assert(std::is_trivially_copyable_v<ColumnCodecSpec>);
 
 inline ColumnCodecSpec
-BuildDefaultColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
+BuildDefaultColumnCodecSpec(const yaap::core::LogicalType &type,
+                            const yaap::core::TypeRegistry &reg) noexcept
 {
+	using yaap::core::ExternalTypeDescriptor;
+	using yaap::core::kInvalidTypeHandle;
+	using yaap::core::LogicalTypeId;
+
 	ColumnCodecSpec spec{};
 	spec.physical_type = static_cast<uint8_t>(type.physical_type);
 	spec.scale = type.scale;
 	if (type.IsUnconstrainedDecimal())
 		spec.flags |= kCodecFlagAllowNumericRound;
 	spec.fixed_len = type.fixed_byte_len;
-	spec.byval_len = static_cast<uint8_t>(PhysicalTypeByteWidth(type.physical_type));
+	spec.byval_len = static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(type.physical_type));
 
 	if (type.ext_handle != kInvalidTypeHandle && !type.IsNested())
 	{
@@ -172,11 +104,7 @@ BuildDefaultColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) no
 		case LogicalTypeId::UINTEGER:    spec.kind = ColumnCodecKind::kUInt32Oid; break;
 		case LogicalTypeId::REAL:        spec.kind = ColumnCodecKind::kFloat4; break;
 		case LogicalTypeId::DOUBLE:      spec.kind = ColumnCodecKind::kFloat8; break;
-		case LogicalTypeId::DECIMAL:
-			spec.kind = ColumnCodecKind::kNumericScaled;
-			if (type.precision > 0 && spec.host_type_mod < kPackedTypmodHeaderBias)
-				spec.host_type_mod = MakePackedNumericTypmod(type.precision, type.scale);
-			break;
+		case LogicalTypeId::DECIMAL:     spec.kind = ColumnCodecKind::kNumericScaled; break;
 		case LogicalTypeId::DATE:        spec.kind = ColumnCodecKind::kDate; break;
 		case LogicalTypeId::TIME:        spec.kind = ColumnCodecKind::kTime; break;
 		case LogicalTypeId::TIMETZ:
@@ -190,11 +118,7 @@ BuildDefaultColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) no
 			spec.fixed_len = 16;
 			break;
 		case LogicalTypeId::VARCHAR:     spec.kind = ColumnCodecKind::kText; break;
-		case LogicalTypeId::BPCHAR:
-			spec.kind = ColumnCodecKind::kBpchar;
-			if (type.fixed_byte_len > 0 && spec.host_type_mod < kPackedTypmodHeaderBias)
-				spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + kPackedTypmodHeaderBias;
-			break;
+		case LogicalTypeId::BPCHAR:      spec.kind = ColumnCodecKind::kBpchar; break;
 		case LogicalTypeId::UUID:
 			spec.kind = ColumnCodecKind::kUuid;
 			spec.fixed_len = 16;
@@ -211,4 +135,4 @@ BuildDefaultColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) no
 	return spec;
 }
 
-}  // namespace yaap::core
+}  // namespace pg_yaap

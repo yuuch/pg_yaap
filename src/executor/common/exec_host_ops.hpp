@@ -10,8 +10,8 @@
  * Registered once at extension startup by the host adapter initializer.
  */
 
+#include "common/codec_spec.hpp"
 #include "eval/eval_batch.hpp"
-#include "types/codec_spec.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
 #include "types/value.hpp"
@@ -42,7 +42,7 @@ struct HostIndexKeyBindingInfo {
 struct ExecHostTypeOps {
 	void (*trace_log)(const char *msg) noexcept = nullptr;
 
-	yaap::core::ColumnCodecSpec (*build_column_codec_spec)(
+	ColumnCodecSpec (*build_column_codec_spec)(
 		const yaap::core::LogicalType &type,
 		const yaap::core::TypeRegistry &reg) noexcept = nullptr;
 
@@ -88,7 +88,7 @@ struct ExecHostTypeOps {
 	                            double prop,
 	                            char out[16]) = nullptr;
 
-	bool (*eval_varnumeric_stat_agg)(yaap::core::VarNumericAggOp op,
+	bool (*eval_varnumeric_stat_agg)(VarNumericAggOp op,
 	                                 yaap::core::PhysicalType input_phys,
 	                                 int16_t input_scale,
 	                                 uint8_t input_flags,
@@ -159,20 +159,20 @@ TraceLogf(const char *fmt, ...) noexcept
 	fn(buf);
 }
 
-inline yaap::core::ColumnCodecSpec
+inline ColumnCodecSpec
 BuildDefaultColumnCodecSpec(const yaap::core::LogicalType &type,
                             const yaap::core::TypeRegistry &reg) noexcept
 {
-	return yaap::core::BuildDefaultColumnCodecSpec(type, reg);
+	return pg_yaap::BuildDefaultColumnCodecSpec(type, reg);
 }
 
-inline yaap::core::ColumnCodecSpec
+inline ColumnCodecSpec
 BuildColumnCodecSpec(const yaap::core::LogicalType &type,
                      const yaap::core::TypeRegistry &reg) noexcept
 {
 	const auto fn = GetExecHostTypeOps().build_column_codec_spec;
 	return fn != nullptr ? fn(type, reg)
-	                     : yaap::core::BuildDefaultColumnCodecSpec(type, reg);
+	                     : pg_yaap::BuildDefaultColumnCodecSpec(type, reg);
 }
 
 inline uint32_t
@@ -266,7 +266,7 @@ LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16
 }
 
 inline bool
-EvalVarNumericStatAgg(yaap::core::VarNumericAggOp op,
+EvalVarNumericStatAgg(VarNumericAggOp op,
                       yaap::core::PhysicalType input_phys,
                       int16_t input_scale,
                       uint8_t input_flags,
