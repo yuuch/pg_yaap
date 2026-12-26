@@ -473,7 +473,7 @@ CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		}
 	};
 	for (;;) {
-		if (p->skew_active) {
+		if (IsSkewWindowActive(p)) {
 			if (p->skew_chunk_idx < p->skew_chunk_count)
 				return CreateSkewChunkBatch(ctx, join, build, p);
 			ReleaseActiveSkewWindow(ctx, build, p, false);
@@ -615,7 +615,7 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		}
 		p->current_batch_dp = InvalidDsaPointer;
 	}
-	if (p->skew_active)
+	if (IsSkewWindowActive(p))
 		ReleaseActiveSkewWindow(ctx, b, p, true);
 	if (b != nullptr) {
 		while (p->sub_stack_size > 0) {
@@ -764,7 +764,7 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 		p->current_batch_dp = InvalidDsaPointer;
 		if (is_sub) {
 			RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
-			if (p->skew_active && p->skew_chunk_idx >= p->skew_chunk_count)
+			if (IsSkewWindowActive(p) && p->skew_chunk_idx >= p->skew_chunk_count)
 				ReleaseActiveSkewWindow(ctx, build, p, false);
 		} else {
 			for (uint32_t part = 0; part < p->partitions; ++part) {
@@ -943,7 +943,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 		const uint64_t done_if_top = IsSubPartitionBatch(batch)
 			? p->completed_mask
 			: (p->completed_mask | batch->partition_mask);
-		const bool more_skew_chunks = (p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
+		const bool more_skew_chunks = (IsSkewWindowActive(p) && p->skew_chunk_idx < p->skew_chunk_count);
 		if (!more_skew_chunks && p->sub_stack_size == 0 && (all & ~done_if_top) == 0) {
 			p->completed_mask = all;
 			p->stage_phase = HybridStagePhase::COMPLETE;

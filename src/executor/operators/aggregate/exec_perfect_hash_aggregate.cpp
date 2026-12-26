@@ -1053,8 +1053,7 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 		++out.count;
 	}
 
-	if (out.count == 0 && global.payload->segment_backed &&
-		!global.segment_retired && !global.payload->segment_retired)
+	if (out.count == 0 && global.payload->segment_backed && !global.payload->segment_retired)
 	{
 		auto *state = ResolveBufferState(ctx);
 		const buffer::YaapSegmentHandle handle{1, global.payload->segment_id,
@@ -1062,7 +1061,6 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 		if (state == nullptr || !buffer::YaapSharedSegmentRetire(ctx.dsa, state,
 			global.payload->segment_arena_dp, handle))
 			YAAP_ERROR("pg_yaap: perfect hash segment retire failed");
-		global.segment_retired = true;
 		global.payload->segment_retired = true;
 	}
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
