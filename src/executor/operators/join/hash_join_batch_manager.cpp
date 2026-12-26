@@ -404,6 +404,7 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 	}
 	if (index != plan.segments)
 		YAAP_ERROR("pg_yaap: batch segment count changed");
+	ValidateHashJoinBatch(batch);
 	return dp;
 }
 
@@ -603,7 +604,7 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 	}
 	if (DsaPointerIsValid(p->current_batch_dp)) {
 		auto *cur_batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
-		if (cur_batch != nullptr && cur_batch->charged_bytes != 0 && cur_batch->is_subpartition != 0) {
+		if (cur_batch != nullptr && cur_batch->charged_bytes != 0 && IsSubPartitionBatch(cur_batch)) {
 			const dsa_pointer sk = cur_batch->sub_build_key_first_dp;
 			const dsa_pointer sr = cur_batch->sub_build_row_first_dp;
 			DestroyBatch(ctx, build_arena_dp, p->current_batch_dp);
@@ -756,7 +757,7 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 		auto *prev_batch = static_cast<HashJoinBatch *>(
 			dsa_get_address(ctx.dsa, p->current_batch_dp));
 		const uint64_t mask = prev_batch->partition_mask;
-		const bool is_sub = (prev_batch->is_subpartition != 0);
+		const bool is_sub = IsSubPartitionBatch(prev_batch);
 		const dsa_pointer sub_key_first = prev_batch->sub_build_key_first_dp;
 		const dsa_pointer sub_row_first = prev_batch->sub_build_row_first_dp;
 		DestroyBatch(ctx, build->segment_arena_dp, p->current_batch_dp);
@@ -939,7 +940,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 	}
 
 	if (p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
-		const uint64_t done_if_top = batch->is_subpartition != 0
+		const uint64_t done_if_top = IsSubPartitionBatch(batch)
 			? p->completed_mask
 			: (p->completed_mask | batch->partition_mask);
 		const bool more_skew_chunks = (p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
