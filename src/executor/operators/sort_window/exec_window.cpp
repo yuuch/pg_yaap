@@ -769,7 +769,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				fo.nulls.assign(nrows, 0);
 				if (bank == yaap::core::PhysicalType::STRING)
 				{
-					fo.owned_blobs.clear();
+					fo.owned_arena.clear();
 					fo.str_vals.resize(nrows);
 				}
 				else if (bank == yaap::core::PhysicalType::FLOAT32 ||

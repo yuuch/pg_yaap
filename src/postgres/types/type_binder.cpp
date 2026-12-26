@@ -10,7 +10,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_compat.h"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
@@ -214,10 +214,10 @@ TypeBinder::TryBindType(uint32_t type_oid,
 
 	out.logical_type = lt;
 	out.codec = BuildColumnCodecSpec(lt, reg);
-	out.codec.pg_type_oid = static_cast<uint32_t>(canonical);
-	out.codec.pg_typmod = peeled_typmod;
+	out.codec.host_type_tag = static_cast<uint32_t>(canonical);
+	out.codec.host_type_mod = peeled_typmod;
 	out.codec.kind = ClassifyPgTypeOidCodec(
-		out.codec.pg_type_oid, lt.physical_type, out.codec.fixed_len, out.codec.byval_len);
+		out.codec.host_type_tag, lt.physical_type, out.codec.fixed_len, out.codec.byval_len);
 	return true;
 }
 

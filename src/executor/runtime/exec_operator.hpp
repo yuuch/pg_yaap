@@ -22,6 +22,8 @@
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/leader_output_session.hpp"
 #include "runtime/operator.hpp"
+#include "runtime/runtime_filter_state.hpp"
+#include "runtime/shared_channel_state.hpp"
 #include "runtime/sink.hpp"
 #include "runtime/source.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"

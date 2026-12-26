@@ -22,7 +22,7 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 
 namespace pg_yaap {
 namespace pipeline {

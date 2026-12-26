@@ -22,7 +22,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		if (col_expr == nullptr)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer order rejected: order expr %zu is not a column ref", i);
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer order rejected: order expr %zu is not a column ref", i);
 			return false;
 		}
 		const ColumnSchema *col = nullptr;
@@ -42,8 +42,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 			{
-				elog(LOG,
-				     "pg_yaap: optimizer order rejected: order expr %zu binding=(%zu,%zu) not found in output cols=%zu schema=%zu",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer order rejected: order expr %zu binding=(%zu,%zu) not found in output cols=%zu schema=%zu",
 				     i,
 				     col_expr->binding.table_index.index,
 				     col_expr->binding.column_index.index,
@@ -52,8 +51,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 				if (outputs != nullptr)
 				{
 					for (size_t out_idx = 0; out_idx < outputs->size(); ++out_idx)
-						elog(LOG,
-						     "pg_yaap: optimizer order output[%zu]=%s.%s binding=(%zu,%zu)",
+						pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer order output[%zu]=%s.%s binding=(%zu,%zu)",
 						     out_idx,
 						     (*outputs)[out_idx].table_name.c_str(),
 						     (*outputs)[out_idx].column_name.c_str(),
@@ -65,7 +63,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		}
 		const bool asc = (i < order.ascending.size()) ? order.ascending[i] : true;
 		const bool nf = (i < order.nulls_first.size()) ? order.nulls_first[i] : false;
-		const Oid sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
+		const uint32_t sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
 		out.push_back(SortKeyDesc{sort_coll, output_col_idx, asc, nf, 0});
 	}
 	return true;
@@ -84,7 +82,7 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer order rejected: child compilation failed");
 		return false;
 	}
 	std::vector<SortKeyDesc> sort_keys;
@@ -331,7 +329,7 @@ CompileLimitNode(const PhysicalLimit &limit,
 	if (limit.with_ties)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
 		return false;
 	}
 	std::vector<const PhysicalProjection *> peeled_projs;

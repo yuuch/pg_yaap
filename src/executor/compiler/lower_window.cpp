@@ -110,7 +110,7 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (!CompileOptimizerNode(*window.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer window rejected: child translation failed");
 		return false;
 	}
 
@@ -293,7 +293,7 @@ CompileWindowNode(const PhysicalWindow &window,
 			}
 		}
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
 				 col_expr->binding.table_index.index, col_expr->binding.column_index.index);
 		return false;
 	};
@@ -343,7 +343,7 @@ CompileWindowNode(const PhysicalWindow &window,
 		if (!mapped)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer window rejected: unsupported function %s", fname.c_str());
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer window rejected: unsupported function %s", fname.c_str());
 			return false;
 		}
 		pg_yaap::pipeline::WindowFuncDesc desc{};
@@ -357,8 +357,8 @@ CompileWindowNode(const PhysicalWindow &window,
 		if (!order_key_descs.empty() && order_key_descs[0].col_idx < effective_schema.size())
 		{
 			const ColumnSchema &ok_cs = effective_schema[order_key_descs[0].col_idx];
-			Oid resolved_oid = yaap::postgres::PgEdgeCodec::PgTypeOidForLogicalType(ok_cs.logical_type);
-			if (!OidIsValid(resolved_oid))
+			uint32_t resolved_oid = pg_yaap::host_ops::PgTypeOidForLogicalType(ok_cs.logical_type);
+			if (resolved_oid == 0)
 				resolved_oid = ok_cs.type_oid;
 			desc.order_key_type_oid = resolved_oid;
 			desc.order_key_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(ok_cs) ? 1 : 0;
@@ -599,18 +599,18 @@ CompileWindowNode(const PhysicalWindow &window,
 					(void) ColumnNumericScale(arg_cs, in_scale);
 				int in_prec = is_dec_in ? static_cast<int>(arg_cs.logical_type.precision) : 0;
 				if (is_dec_in && in_prec <= 0)
-					in_prec = yaap::postgres::PgGetNumericPrecisionFromTypmod(arg_cs.typmod);
-				const int32 out_scale = static_cast<int32>(
+					in_prec = yaap::core::GetNumericPrecisionFromPackedTypmod(arg_cs.typmod);
+				const int32_t out_scale = static_cast<int32_t>(
 					yaap::core::ComputeAvgDecimalScale(in_prec, static_cast<int>(in_scale), is_dec_in));
 				const uint8_t extra_scale = static_cast<uint8_t>(
-					std::max<int32>(0, out_scale - static_cast<int32>(in_scale)));
+					std::max<int32_t>(0, out_scale - static_cast<int32_t>(in_scale)));
 				desc.avg_extra_scale = extra_scale;
 				const yaap::core::LogicalType avg_lt =
 					yaap::core::LogicalType::Decimal(38, static_cast<int8_t>(out_scale));
 				if (!MapLogicalTypeToColumnSchema(avg_lt, reg, out_slot, 0, out_cs))
 					return false;
 				out_cs.typmod = MakeNumericTypmod(38, out_scale);
-				out_cs.codec.pg_typmod = out_cs.typmod;
+				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 		}
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM)
@@ -644,7 +644,7 @@ CompileWindowNode(const PhysicalWindow &window,
 				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
 					return false;
 				out_cs.typmod = MakeNumericTypmod(38, in_scale);
-				out_cs.codec.pg_typmod = out_cs.typmod;
+				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 			else if (arg_cs.storage_phys == yaap::core::PhysicalType::INT64)
 			{
@@ -653,7 +653,7 @@ CompileWindowNode(const PhysicalWindow &window,
 				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
 					return false;
 				out_cs.typmod = MakeNumericTypmod(38, 0);
-				out_cs.codec.pg_typmod = out_cs.typmod;
+				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 			else
 			{

@@ -7,7 +7,7 @@ extern "C" {
 
 #include <cstring>
 
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "common/dsa_allocation.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

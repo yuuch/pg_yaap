@@ -1,4 +1,4 @@
-pg_yaap_sources += files(
+yaap_executor_compiler_sources = files(
   'pipeline_compiler.cpp',
   'plan_printer.cpp',
   'compile_common.cpp',

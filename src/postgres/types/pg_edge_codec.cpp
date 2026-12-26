@@ -121,60 +121,60 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 	{
 		if (const ExternalTypeDescriptor *ext = reg.Find(type.ext_handle))
 		{
-			spec.pg_type_oid = ext->host_type_tag;
-			spec.pg_typmod = ext->host_type_mod;
+			spec.host_type_tag = ext->host_type_tag;
+			spec.host_type_mod = ext->host_type_mod;
 		}
 	}
 
-	if (spec.pg_type_oid == 0)
+	if (spec.host_type_tag == 0)
 	{
 		switch (type.id)
 		{
-			case LogicalTypeId::BOOLEAN:     spec.pg_type_oid = BOOLOID; break;
-			case LogicalTypeId::CHAR1:       spec.pg_type_oid = CHAROID; break;
-			case LogicalTypeId::TINYINT:     spec.pg_type_oid = INT2OID; break;
-			case LogicalTypeId::SMALLINT:    spec.pg_type_oid = INT2OID; break;
-			case LogicalTypeId::INTEGER:     spec.pg_type_oid = INT4OID; break;
-			case LogicalTypeId::BIGINT:      spec.pg_type_oid = INT8OID; break;
-			case LogicalTypeId::UINTEGER:    spec.pg_type_oid = OIDOID; break;
-			case LogicalTypeId::REAL:        spec.pg_type_oid = FLOAT4OID; break;
-			case LogicalTypeId::DOUBLE:      spec.pg_type_oid = FLOAT8OID; break;
+			case LogicalTypeId::BOOLEAN:     spec.host_type_tag = BOOLOID; break;
+			case LogicalTypeId::CHAR1:       spec.host_type_tag = CHAROID; break;
+			case LogicalTypeId::TINYINT:     spec.host_type_tag = INT2OID; break;
+			case LogicalTypeId::SMALLINT:    spec.host_type_tag = INT2OID; break;
+			case LogicalTypeId::INTEGER:     spec.host_type_tag = INT4OID; break;
+			case LogicalTypeId::BIGINT:      spec.host_type_tag = INT8OID; break;
+			case LogicalTypeId::UINTEGER:    spec.host_type_tag = OIDOID; break;
+			case LogicalTypeId::REAL:        spec.host_type_tag = FLOAT4OID; break;
+			case LogicalTypeId::DOUBLE:      spec.host_type_tag = FLOAT8OID; break;
 			case LogicalTypeId::DECIMAL:
-				spec.pg_type_oid = NUMERICOID;
+				spec.host_type_tag = NUMERICOID;
 				if (type.precision > 0)
-					spec.pg_typmod = ((static_cast<int32_t>(type.precision) << 16) |
+					spec.host_type_mod = ((static_cast<int32_t>(type.precision) << 16) |
 									  (static_cast<int32_t>(type.scale) & 0x7FF)) + VARHDRSZ;
 				break;
-			case LogicalTypeId::DATE:        spec.pg_type_oid = DATEOID; break;
-			case LogicalTypeId::TIME:        spec.pg_type_oid = TIMEOID; break;
+			case LogicalTypeId::DATE:        spec.host_type_tag = DATEOID; break;
+			case LogicalTypeId::TIME:        spec.host_type_tag = TIMEOID; break;
 			case LogicalTypeId::TIMETZ:
-				spec.pg_type_oid = TIMETZOID;
+				spec.host_type_tag = TIMETZOID;
 				spec.fixed_len = 12;
 				break;
-			case LogicalTypeId::TIMESTAMP:   spec.pg_type_oid = TIMESTAMPOID; break;
-			case LogicalTypeId::TIMESTAMPTZ: spec.pg_type_oid = TIMESTAMPTZOID; break;
+			case LogicalTypeId::TIMESTAMP:   spec.host_type_tag = TIMESTAMPOID; break;
+			case LogicalTypeId::TIMESTAMPTZ: spec.host_type_tag = TIMESTAMPTZOID; break;
 			case LogicalTypeId::INTERVAL:
-				spec.pg_type_oid = INTERVALOID;
+				spec.host_type_tag = INTERVALOID;
 				spec.fixed_len = 16;
 				break;
-			case LogicalTypeId::VARCHAR:     spec.pg_type_oid = TEXTOID; break;
+			case LogicalTypeId::VARCHAR:     spec.host_type_tag = TEXTOID; break;
 			case LogicalTypeId::BPCHAR:
-				spec.pg_type_oid = BPCHAROID;
+				spec.host_type_tag = BPCHAROID;
 				if (type.fixed_byte_len > 0)
-					spec.pg_typmod = static_cast<int32_t>(type.fixed_byte_len) + VARHDRSZ;
+					spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + VARHDRSZ;
 				break;
 			case LogicalTypeId::UUID:
-				spec.pg_type_oid = UUIDOID;
+				spec.host_type_tag = UUIDOID;
 				spec.fixed_len = UUID_LEN;
 				break;
-			case LogicalTypeId::VARBINARY:   spec.pg_type_oid = BYTEAOID; break;
-			case LogicalTypeId::VARNUMERIC:  spec.pg_type_oid = NUMERICOID; break;
+			case LogicalTypeId::VARBINARY:   spec.host_type_tag = BYTEAOID; break;
+			case LogicalTypeId::VARNUMERIC:  spec.host_type_tag = NUMERICOID; break;
 			default: break;
 		}
 	}
 
 	spec.kind = ClassifyPgTypeOidCodec(
-		spec.pg_type_oid, type.physical_type, spec.fixed_len, spec.byval_len);
+		spec.host_type_tag, type.physical_type, spec.fixed_len, spec.byval_len);
 	return spec;
 }
 
@@ -592,11 +592,28 @@ PgEdgeCodec::CompareTextCollation(const char *a,
 {
 	const char *sa = a != nullptr ? a : "";
 	const char *sb = b != nullptr ? b : "";
-	if (OidIsValid(collation_oid))
+	if (OidIsValid(collation_oid) &&
+		collation_oid != C_COLLATION_OID)
 	{
-		const bool is_c = InvokePgKernelCall([&]() {
-			return pg_yaap_compat_collation_is_c(collation_oid);
-		});
+		/* PostgreSQL backends are single-threaded and permanently bound to one
+		 * database; cache the last resolved collation OID's C-orderability so
+		 * O(N log N) sorts and aggregates never probe lc_collate_is_c or push a
+		 * second PG_TRY/sigsetjmp frame on every comparison. */
+		static Oid cached_oid = InvalidOid;
+		static bool cached_is_c = false;
+		bool is_c = false;
+		if (collation_oid == cached_oid)
+		{
+			is_c = cached_is_c;
+		}
+		else
+		{
+			is_c = InvokePgKernelCall([&]() {
+				return pg_yaap_compat_collation_is_c(collation_oid);
+			});
+			cached_oid = collation_oid;
+			cached_is_c = is_c;
+		}
 		if (!is_c)
 		{
 			return InvokePgKernelCall([&]() {
@@ -1372,18 +1389,23 @@ PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid)
 
 namespace {
 
-static inline void
-ExtractNumericPayloadBytes(Datum num_datum, std::vector<char> &out_body)
+struct TempNumericSlice {
+	const char *ptr;
+	size_t len;
+	bool ok;
+};
+
+static inline TempNumericSlice
+ExtractTempNumericSlice(Datum num_datum)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(num_datum));
 	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
 		? PG_DETOAST_DATUM_PACKED(num_datum)
 		: raw_vl;
-	const char *data = VARDATA_ANY(packed);
-	const size_t len = static_cast<size_t>(VARSIZE_ANY_EXHDR(packed));
-	out_body.assign(data, data + len);
-	if (packed != raw_vl)
-		pfree(packed);
+	return TempNumericSlice{
+		VARDATA_ANY(packed),
+		static_cast<size_t>(VARSIZE_ANY_EXHDR(packed)),
+		true};
 }
 
 static inline Datum
@@ -1404,38 +1426,43 @@ PgEdgeCodec::AddVarNumericPayloads(const char *lhs_ptr,
 								   uint32_t lhs_len,
 								   const char *rhs_ptr,
 								   uint32_t rhs_len,
-								   std::vector<char> &out_varlena_body)
+								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_add");
-	InvokePgKernelCall([&]() {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char lbuf[256];
 		alignas(8) char rbuf[256];
 		const Datum ld = MakeTempNumericDatumFromPayload(lhs_ptr, lhs_len, lbuf, sizeof(lbuf));
 		const Datum rd = MakeTempNumericDatumFromPayload(rhs_ptr, rhs_len, rbuf, sizeof(rbuf));
 		const Datum sum_d = DirectFunctionCall2(numeric_add, ld, rd);
-		ExtractNumericPayloadBytes(sum_d, out_varlena_body);
+		return ExtractTempNumericSlice(sum_d);
 	});
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	else
+		out_varlena_body.clear();
 }
 
 void
 PgEdgeCodec::DivVarNumericPayloadByCount(const char *sum_ptr,
 										 uint32_t sum_len,
 										 int64_t count,
-										 std::vector<char> &out_varlena_body)
+										 yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_div");
-	InvokePgKernelCall([&]() {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char sbuf[256];
 		const Datum sd = MakeTempNumericDatumFromPayload(sum_ptr, sum_len, sbuf, sizeof(sbuf));
 		if (PgNumericIsSpecial(DatumGetPointer(sd)))
-		{
-			out_varlena_body.assign(sum_ptr, sum_ptr + sum_len);
-			return;
-		}
+			return TempNumericSlice{sum_ptr, static_cast<size_t>(sum_len), true};
 		const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(count));
 		const Datum avg_d = DirectFunctionCall2(numeric_div, sd, cd);
-		ExtractNumericPayloadBytes(avg_d, out_varlena_body);
+		return ExtractTempNumericSlice(avg_d);
 	});
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	else
+		out_varlena_body.clear();
 }
 
 bool
@@ -1446,7 +1473,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 								   const void *const *ptrs,
 								   const uint32_t *lens,
 								   size_t count,
-								   std::vector<char> &out_varlena_body)
+								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	out_varlena_body.clear();
 	if (count == 0)
@@ -1455,12 +1482,12 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 	const PhysicalType bank = CanonicalBankType(input_phys);
 	const bool is_dec_fixed = ((input_flags & 0x4u) != 0);
 	PgColumnCodecSpec dec_spec{};
-	dec_spec.pg_type_oid = NUMERICOID;
+	dec_spec.host_type_tag = NUMERICOID;
 	dec_spec.kind = PgCodecKind::kNumericScaled;
 	dec_spec.scale = static_cast<int8_t>(input_scale);
 
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_stat");
-	return InvokePgKernelCall([&]() -> bool {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		auto elem_to_numeric = [&](size_t idx, char *sbuf, size_t scap) -> Datum {
 			const void *p = ptrs[idx];
 			const uint32_t len = lens[idx];
@@ -1528,8 +1555,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 				const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(static_cast<int64_t>(count)));
 				sum_d = DirectFunctionCall2(numeric_div, sum_d, cd);
 			}
-			ExtractNumericPayloadBytes(sum_d, out_varlena_body);
-			return true;
+			return ExtractTempNumericSlice(sum_d);
 		}
 
 		WindowAggState dummy_win{};
@@ -1556,7 +1582,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 			state_null = trans_fcinfo->isnull;
 		}
 		if (state_null)
-			return false;
+			return TempNumericSlice{nullptr, 0, false};
 
 		Oid fin_oid = F_NUMERIC_STDDEV_SAMP;
 		switch (op)
@@ -1577,10 +1603,14 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 		fin_fcinfo->isnull = false;
 		const Datum fin_d = FunctionCallInvoke(fin_fcinfo);
 		if (fin_fcinfo->isnull)
-			return false;
-		ExtractNumericPayloadBytes(fin_d, out_varlena_body);
-		return true;
+			return TempNumericSlice{nullptr, 0, false};
+		return ExtractTempNumericSlice(fin_d);
 	});
+	if (!slice.ok)
+		return false;
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	return true;
 }
 
 void
@@ -1617,7 +1647,7 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 							   const uint32_t *elem_lens,
 							   const uint8_t *elem_nulls,
 							   size_t n_elems,
-							   std::vector<char> &out_varlena_body)
+							   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	if (!OidIsValid(elem_oid))
 		return false;
@@ -1630,8 +1660,8 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 	});
 
 	PgColumnCodecSpec spec{};
-	spec.pg_type_oid = elem_oid;
-	spec.pg_typmod = elem_typmod;
+	spec.host_type_tag = elem_oid;
+	spec.host_type_mod = elem_typmod;
 	spec.physical_type = static_cast<uint8_t>(elem_phys);
 	spec.scale = elem_scale;
 	spec.fixed_len = (typlen > 0) ? static_cast<uint16_t>(typlen) : 0;
@@ -1821,7 +1851,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 			});
 		case PgCodecKind::kBpchar:
 			return InvokePgKernelCall([&]() {
-				if (spec.pg_typmod < VARHDRSZ)
+				if (spec.host_type_mod < VARHDRSZ)
 				{
 					BpChar *bp = reinterpret_cast<BpChar *>(
 						cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
@@ -1831,7 +1861,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 				Datum res = DirectFunctionCall3(bpcharin,
 												CStringGetDatum(cstr),
 												ObjectIdGetDatum(InvalidOid),
-												Int32GetDatum(spec.pg_typmod));
+												Int32GetDatum(spec.host_type_mod));
 				pfree(cstr);
 				return res;
 			});
@@ -1877,7 +1907,7 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 			throw CoreEvalError(
 				CoreErrorCode::INTERNAL,
 				"pg_yaap: unsupported string codec " + std::to_string(static_cast<unsigned>(spec.kind)) +
-				" for PG oid " + std::to_string(spec.pg_type_oid));
+				" for PG oid " + std::to_string(spec.host_type_tag));
 	}
 }
 

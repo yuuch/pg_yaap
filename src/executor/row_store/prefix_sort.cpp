@@ -2,15 +2,14 @@
 
 extern "C" {
 #include "postgres.h"
-#include "utils/varlena.h"
 }
 
 #include <algorithm>
 #include <cstring>
 
+#include "common/exec_host_ops.hpp"
 #include "common/memory.hpp"
 #include "functions/kernels/kernel_common.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
 
@@ -41,14 +40,8 @@ CompareSortStringsPg(const char *lhs_ptr,
 			--rhs_len;
 	}
 	if (OidIsValid(collation_oid))
-	{
-		const int c = yaap::postgres::InvokePgKernelCall([&]() {
-			return varstr_cmp(lptr, static_cast<int>(lhs_len),
-			                  rptr, static_cast<int>(rhs_len),
-			                  collation_oid);
-		});
-		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
-	}
+		return pg_yaap::host_ops::CompareTextCollation(
+			lptr, lhs_len, rptr, rhs_len, static_cast<uint32_t>(collation_oid));
 	const uint32_t cmp_len = lhs_len < rhs_len ? lhs_len : rhs_len;
 	const int cmp = cmp_len > 0 ? std::memcmp(lptr, rptr, cmp_len) : 0;
 	if (cmp != 0)

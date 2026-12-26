@@ -514,38 +514,4 @@ LoadSharedPayloadFromDescriptor(const ExecOperator *op)
 	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));
 }
 
-const char *
-OpKindName(OpKind kind) noexcept
-{
-	switch (kind)
-	{
-		case OpKind::SEQ_SCAN: return "SEQ_SCAN";
-		case OpKind::BITMAP_HEAP_SCAN: return "BITMAP_HEAP_SCAN";
-		case OpKind::INDEX_SCAN: return "INDEX_SCAN";
-		case OpKind::INDEX_ONLY_SCAN: return "INDEX_ONLY_SCAN";
-		case OpKind::DELIM_SCAN: return "DELIM_SCAN";
-		case OpKind::HASH_AGGREGATE: return "HASH_AGGREGATE";
-		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
-		case OpKind::HASH_JOIN: return "HASH_JOIN";
-		case OpKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
-		case OpKind::RANGE_JOIN: return "RANGE_JOIN";
-		case OpKind::ORDER: return "ORDER";
-		case OpKind::TOP_N: return "TOP_N";
-		case OpKind::OUTPUT: return "OUTPUT";
-		case OpKind::FILTER: return "FILTER";
-		case OpKind::LIMIT: return "LIMIT";
-		case OpKind::EXPAND_ROWS: return "EXPAND_ROWS";
-		case OpKind::PROJECTION: return "PROJECTION";
-		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
-		case OpKind::HASH_JOIN_SOURCE: return "HASH_JOIN_SOURCE";
-		case OpKind::MATERIALIZE: return "MATERIALIZE";
-		case OpKind::WINDOW: return "WINDOW";
-		case OpKind::STREAMING_WINDOW: return "STREAMING_WINDOW";
-		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
-		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
-		case OpKind::HEAP_FETCH: return "HEAP_FETCH";
-	}
-	return "UNKNOWN";
-}
-
 }  // namespace pg_yaap::pipeline

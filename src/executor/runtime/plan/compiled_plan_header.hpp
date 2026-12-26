@@ -3,7 +3,8 @@
 /*
  * runtime/plan/compiled_plan_header.hpp
  *
- * 64B-aligned immutable header at byte offset 0 of every CompiledPlanImage.
+ * Host-neutral 64B-aligned immutable header at byte offset 0 of every
+ * CompiledPlanImage.
  */
 
 #include <cstdint>
@@ -12,7 +13,7 @@
 #include "runtime/plan/event_spec.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
-#include "runtime/plan/runtime_filter_state.hpp"
+#include "runtime/plan/runtime_filter_spec.hpp"
 
 namespace pg_yaap::pipeline {
 

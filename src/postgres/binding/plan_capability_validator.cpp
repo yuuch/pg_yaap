@@ -9,7 +9,7 @@ extern "C" {
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/decimal_bounds_analysis.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/functions/prosupport_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"

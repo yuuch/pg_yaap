@@ -421,10 +421,10 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.nulls[dst_idx] = 1;
 				return;
 			}
-			std::vector<char> body;
+			yaap::core::CoreHostVector<char> body;
 			const auto op = (wf.kind == WindowFuncKind::AVG)
-				? yaap::postgres::VarNumericAggOp::kAvg
-				: yaap::postgres::VarNumericAggOp::kSum;
+				? yaap::core::VarNumericAggOp::kAvg
+				: yaap::core::VarNumericAggOp::kSum;
 			if (!pg_yaap::host_ops::EvalVarNumericStatAgg(
 			        op, arg_phys, col.numeric_scale, col.flags,
 			        ptrs.data(), lens.data(), ptrs.size(), body))
@@ -724,8 +724,9 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		DecimalFrameSum special_i;
 		size_t best_str_idx = run_start;
 		bool has_best_str = false;
-		std::vector<char> varnum_acc;
-		std::vector<char> varnum_tmp;
+		yaap::core::CoreHostVector<char> varnum_acc;
+		yaap::core::CoreHostVector<char> varnum_tmp;
+		yaap::core::CoreHostVector<char> varnum_next;
 
 		auto fold_one = [&](size_t k) {
 			if (!row_passes_filter(rows[k].row))
@@ -769,7 +770,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						const void *raw_p = rows[k].row + col.offset;
 						const uint32_t raw_l = col.width;
 						pg_yaap::host_ops::EvalVarNumericStatAgg(
-							yaap::postgres::VarNumericAggOp::kSum,
+							yaap::core::VarNumericAggOp::kSum,
 							arg_phys, col.numeric_scale, col.flags,
 							&raw_p, &raw_l, 1, varnum_tmp);
 						one_ptr = varnum_tmp.data();
@@ -781,11 +782,10 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					}
 					else
 					{
-						std::vector<char> next_acc;
 						pg_yaap::host_ops::AddVarNumericPayloads(
 							varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
-							one_ptr, one_len, next_acc);
-						varnum_acc.swap(next_acc);
+							one_ptr, one_len, varnum_next);
+						varnum_acc.swap(varnum_next);
 					}
 					++cnt;
 					return;

@@ -84,7 +84,9 @@
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
+#include "compiler/pipeline_compiler.hpp"
 #include "plan/compiled_plan_arena.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
 #include "vector/data_chunk.hpp"
@@ -7476,9 +7478,6 @@ TestRound2HostBoundaryAndTypedSemanticsInvariants()
 	}
 }
 
-}  // namespace
-
-
 static void
 TestVarNumericCompareAndHash()
 {
@@ -7524,6 +7523,220 @@ TestVarNumericCompareAndHash()
 		throw std::runtime_error("VarNumeric total ordering / NaN check failed");
 }
 
+static void
+TestStandaloneExecutorCompilerWithoutPgHeaders()
+{
+	/*
+	 * End-to-end pure-C++ pipeline compiler verification (compiled with
+	 * yaap_core_cpp_args, ZERO PostgreSQL headers and ZERO backend process):
+	 *   SELECT region, COUNT(*), SUM(amount)
+	 *   FROM sales
+	 *   WHERE qty > 5 AND amount > $1
+	 *   GROUP BY region
+	 *   ORDER BY region ASC NULLS LAST
+	 *   LIMIT 10
+	 */
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType dec12_2 = LogicalType::Decimal(12, 2);
+	const LogicalType dec38_2 = LogicalType::Decimal(38, 2);
+
+	auto scan = std::make_unique<yaap::LogicalGet>(
+		yaap::TableIndex{1}, 1, 42001u, "sales");
+	scan->SetBaseCardinality(50000);
+	scan->output_names = {"region", "qty", "amount"};
+	scan->output_types = {
+		yaap::ColumnTypeInfo{LogicalType::Varchar()},
+		yaap::ColumnTypeInfo{LogicalType::Integer()},
+		yaap::ColumnTypeInfo{dec12_2},
+	};
+	scan->projected_columns = {
+		yaap::ProjectionIndex{0},
+		yaap::ProjectionIndex{1},
+		yaap::ProjectionIndex{2},
+	};
+
+	auto qty_gt = yaap::MakeBoundComparison(
+		">",
+		std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"sales", "qty", LogicalType::Integer()),
+		std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5")));
+	qty_gt->bound_fn = freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI32, ">",
+		{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+		KernelBindData::Cmp(CmpKind::GT));
+
+	auto amt_gt_param = yaap::MakeBoundComparison(
+		">",
+		std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+			"sales", "amount", dec12_2),
+		std::make_unique<yaap::BoundParamExpression>(
+			1, 1700u, -1, 0u, "$1", dec12_2));
+	amt_gt_param->bound_fn = freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpDec, ">",
+		{dec12_2, dec12_2}, LogicalType::Boolean(),
+		KernelBindData::Cmp(CmpKind::GT));
+
+	auto flt = std::make_unique<yaap::LogicalFilter>();
+	flt->expressions.push_back(std::move(qty_gt));
+	flt->expressions.push_back(std::move(amt_gt_param));
+	flt->children.push_back(std::move(scan));
+
+	const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+		"count", {}, true, LogicalType::Bigint());
+	const auto sum_fn = AggregateRegistry::Instance().Resolve(
+		"sum", {dec12_2}, false, dec38_2);
+
+	auto agg = std::make_unique<yaap::LogicalAggregate>(
+		yaap::TableIndex{2}, yaap::TableIndex{3});
+	agg->group_names = {"region"};
+	agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+		"sales", "region", LogicalType::Varchar()));
+	agg->aggregate_names = {"cnt", "total_amt"};
+	agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+		"count", cnt_fn, false, LogicalType::Bigint()));
+	auto sum_expr = std::make_unique<yaap::BoundAggregateExpression>(
+		"sum", sum_fn, false, dec38_2);
+	sum_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+		"sales", "amount", dec12_2));
+	agg->expressions.push_back(std::move(sum_expr));
+	agg->children.push_back(std::move(flt));
+
+	auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{4});
+	proj->output_names = {"region", "cnt", "total_amt"};
+	proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+		"grp", "region", LogicalType::Varchar()));
+	proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+		"agg", "cnt", LogicalType::Bigint()));
+	proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{1}},
+		"agg", "total_amt", dec38_2));
+	proj->children.push_back(std::move(agg));
+
+	auto ord = std::make_unique<yaap::LogicalOrder>();
+	ord->orders.push_back(yaap::OrderByNode{
+		std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{0}},
+			"proj", "region", LogicalType::Varchar()),
+		/*is_asc=*/true,
+		/*nulls_first=*/false});
+	ord->children.push_back(std::move(proj));
+
+	auto lim = std::make_unique<yaap::LogicalLimit>();
+	lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
+		Value::Bigint(10, "10"));
+	lim->children.push_back(std::move(ord));
+
+	yaap::LogicalPlanner normalizer;
+	yaap::LogicalOptimizer optimizer;
+	auto logical = optimizer.Optimize(normalizer.Normalize(std::move(lim)));
+	assert(logical != nullptr);
+
+	yaap::PhysicalPlanner phys_planner;
+	auto phys = phys_planner.CreatePlan(std::move(logical), nullptr);
+	assert(phys != nullptr);
+	yaap::NormalizePhysicalPlan(*phys);
+
+	pg_yaap::OptimizerPlanBundle bundle;
+	bundle.physical_plan = std::move(phys);
+	bundle.relation_oids = {42001u};
+
+	std::string fail_reason;
+	assert(pg_yaap::PreCompileOptimizerPlan(bundle, &fail_reason));
+	assert(fail_reason.empty());
+	assert(bundle.precompiled_cache != nullptr);
+
+	const std::string explain_text = pg_yaap::DescribeOptimizerPlan(bundle);
+	assert(!explain_text.empty());
+
+	std::vector<RuntimeParamSpec> param_specs;
+	FrozenCompiledPlan frozen = pg_yaap::CompileOptimizerPlan(
+		bundle,
+		/*force_leader_only=*/false,
+		/*runtime_resolver=*/nullptr,
+		param_specs,
+		&fail_reason);
+	assert(!frozen.empty());
+	assert(fail_reason.empty());
+	assert(param_specs.size() == 1 && param_specs[0].param_id_or_op == 1u);
+
+	/* Relocate frozen image and destroy bundle before inspecting arena slices */
+	FrozenCompiledPlan relocated = frozen.Clone();
+	bundle = pg_yaap::OptimizerPlanBundle{};
+	frozen = FrozenCompiledPlan{};
+
+	const void *base = relocated.data();
+	const uint32_t total_bytes = relocated.size();
+	assert(total_bytes > sizeof(pg_yaap::pipeline::CompiledPlanHeader));
+	const auto *hdr = static_cast<const pg_yaap::pipeline::CompiledPlanHeader *>(base);
+	assert(hdr->magic == kCompiledPlanMagic);
+	assert(hdr->binary_abi_tag == pg_yaap::pipeline::kCompiledPlanBinaryAbiTag);
+	assert(hdr->total_bytes == total_bytes);
+	assert(hdr->num_pipelines >= 2);
+	assert(hdr->num_meta_pipelines >= 1);
+	assert(hdr->num_events >= 2);
+	assert(hdr->num_stages >= 4);
+
+	const auto *pipelines = hdr->pipelines.Resolve(base, total_bytes);
+	const auto *meta_pipelines = hdr->meta_pipelines.Resolve(base, total_bytes);
+	const auto *events = hdr->events.Resolve(base, total_bytes);
+	const auto *stages = hdr->stages.Resolve(base, total_bytes);
+	assert(pipelines != nullptr && meta_pipelines != nullptr &&
+		   events != nullptr && stages != nullptr);
+
+	bool saw_seq_scan = false;
+	bool saw_hash_agg = false;
+	bool saw_sort_or_topn = false;
+	bool saw_output = false;
+	for (uint32_t i = 0; i < hdr->num_stages; ++i)
+	{
+		const auto &st = stages[i];
+		switch (st.kind)
+		{
+			case pg_yaap::pipeline::OpKind::SEQ_SCAN:
+			{
+				saw_seq_scan = true;
+				assert(st.body.seq_scan.relid == 42001u);
+				const auto *sc = pg_yaap::pipeline::ResolveArenaSchema(
+					base, total_bytes, st.body.seq_scan.output_schema);
+				assert(sc != nullptr && sc->n_columns >= 2);
+				break;
+			}
+			case pg_yaap::pipeline::OpKind::HASH_AGGREGATE:
+			case pg_yaap::pipeline::OpKind::PERFECT_HASH_AGGREGATE:
+			{
+				saw_hash_agg = true;
+				const auto *lay = pg_yaap::pipeline::ResolveArenaLayout(
+					base, total_bytes, st.body.hash_agg.layout);
+				assert(lay != nullptr && lay->column_count == 1 && lay->aggregate_count == 2);
+				break;
+			}
+			case pg_yaap::pipeline::OpKind::TOP_N:
+			case pg_yaap::pipeline::OpKind::ORDER:
+				saw_sort_or_topn = true;
+				break;
+			case pg_yaap::pipeline::OpKind::OUTPUT:
+			{
+				saw_output = true;
+				const auto *sc = pg_yaap::pipeline::ResolveArenaSchema(
+					base, total_bytes, st.body.output.input_schema);
+				assert(sc != nullptr && sc->n_columns == 3);
+				break;
+			}
+			default:
+				break;
+		}
+	}
+	assert(saw_seq_scan && saw_hash_agg && saw_sort_or_topn && saw_output);
+}
+
+}  // namespace
+
 int
 main()
 {
@@ -7551,6 +7764,7 @@ main()
 	TestPostPr166ArchitectureCleanupRegressions();
 	TestSingleResponsibilityOptimizerPassDecoupling();
 	TestRound2HostBoundaryAndTypedSemanticsInvariants();
+	TestStandaloneExecutorCompilerWithoutPgHeaders();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

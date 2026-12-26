@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 

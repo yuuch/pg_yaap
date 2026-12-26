@@ -111,36 +111,38 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 }
 
 yaap::core::FrozenCompiledPlan
-CompileOptimizerPlan(QueryDesc *queryDesc,
-                     PgYaapQueryState *state,
-                     const OptimizerPlanBundle &bundle,
+CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
+                     bool force_leader_only,
+                     const yaap::core::RuntimeValueResolver *runtime_resolver,
+                     std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
                      std::string *out_failure_reason)
 {
-	return CompileOptimizerPlanWithExternalCtes(queryDesc, state, bundle, nullptr, out_failure_reason);
+	return CompileOptimizerPlanWithExternalCtes(
+		bundle, force_leader_only, runtime_resolver, nullptr, out_param_specs, out_failure_reason);
 }
-
-namespace compiler_detail {
 
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlanWithExternalCtes(
-    QueryDesc *queryDesc,
-    PgYaapQueryState *state,
     const OptimizerPlanBundle &bundle,
+    bool force_leader_only,
+    const yaap::core::RuntimeValueResolver *runtime_resolver,
     const std::map<size_t, ExternalCteSpool> *external_ctes,
+    std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
     std::string *out_failure_reason)
 {
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
-	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr || state->runtime_dsa == nullptr)
+	out_param_specs.clear();
+	if (bundle.physical_plan == nullptr)
 	{
 		if (out_failure_reason != nullptr)
-			*out_failure_reason = "missing QueryDesc, query state, physical plan, or runtime DSA";
+			*out_failure_reason = "missing physical plan";
 		return yaap::core::FrozenCompiledPlan{};
 	}
 
 	const bool multi_worker =
 		!bundle.requires_leader_only &&
-		!state->requires_leader_only &&
+		!force_leader_only &&
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
 	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::string local_reason;
@@ -152,27 +154,15 @@ CompileOptimizerPlanWithExternalCtes(
 	    bundle.precompiled_cache->cached_multi_worker == multi_worker &&
 	    bundle.precompiled_cache->cached_partition_probe == partition_probe)
 	{
-		if (!BindAndPublishRuntimeParams(
-				queryDesc, state, bundle.type_registry, bundle.precompiled_cache->param_specs))
-		{
-			if (reason_sink->empty())
-				*reason_sink = "failed to evaluate or publish runtime parameters into DSA";
-			return yaap::core::FrozenCompiledPlan{};
-		}
-		auto frozen = bundle.precompiled_cache->cached_plan.Clone();
-		pipeline::AcquireCompiledPlanPartitionLocks(frozen);
-		return frozen;
+		out_param_specs = bundle.precompiled_cache->param_specs;
+		return bundle.precompiled_cache->cached_plan.Clone();
 	}
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG, "pg_yaap: optimizer plan matched direct pipeline compiler path");
+		pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer plan matched direct pipeline compiler path");
 
 	PipelineGraphBuilder builder;
 	CompiledStream node;
-	yaap::core::RuntimeValueResolver runtime_resolver =
-		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
-			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
-		};
 	RuntimeParamCollector param_collector;
 	if (bundle.precompiled_cache != nullptr)
 		param_collector.specs = bundle.precompiled_cache->param_specs;
@@ -186,7 +176,7 @@ CompileOptimizerPlanWithExternalCtes(
 		nullptr,
 		nullptr,
 		external_ctes,
-		&runtime_resolver,
+		runtime_resolver,
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		reason_sink,
@@ -198,28 +188,26 @@ CompileOptimizerPlanWithExternalCtes(
 		lctx.Fail("root physical operator lowering produced invalid pipeline stream");
 		return yaap::core::FrozenCompiledPlan{};
 	}
-	if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry, param_collector.specs))
-	{
-		lctx.Fail("failed to evaluate or publish runtime parameters into DSA");
-		return yaap::core::FrozenCompiledPlan{};
-	}
 	if (!AttachOutputSink(node, lctx))
 	{
 		lctx.Fail("failed to attach root OutputSink matching target TupleDesc");
 		return yaap::core::FrozenCompiledPlan{};
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG, "pg_yaap: pipeline compiler finalized root_pid=%u cols=%zu schema=%zu",
-		     node.pipeline_id, node.cols.size(), node.schema.size());
+		pg_yaap::host_ops::TraceLogf(
+			"pg_yaap: pipeline compiler finalized root_pid=%u cols=%zu schema=%zu",
+			node.pipeline_id, node.cols.size(), node.schema.size());
 	auto frozen = builder.Finalize(node.pipeline_id);
 	if (frozen.empty())
 	{
 		lctx.Fail("PipelineGraphBuilder::Finalize failed (cycle or incomplete pipeline graph)");
 		return yaap::core::FrozenCompiledPlan{};
 	}
-	pipeline::AcquireCompiledPlanPartitionLocks(frozen);
+	out_param_specs = std::move(param_collector.specs);
 	return frozen;
 }
+
+namespace compiler_detail {
 
 namespace {
 
@@ -231,10 +219,10 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 	if (lctx.builder == nullptr)
 		return false;
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
-		     "pg_yaap: CompileOptimizerNode op_type=%d outputs=%zu",
-		     static_cast<int>(op.type),
-		     op.outputs.size());
+		pg_yaap::host_ops::TraceLogf(
+			"pg_yaap: CompileOptimizerNode op_type=%d outputs=%zu",
+			static_cast<int>(op.type),
+			op.outputs.size());
 	switch (op.type)
 	{
 		case PhysicalOperatorType::TABLE_SCAN:

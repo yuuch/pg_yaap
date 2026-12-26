@@ -7,7 +7,6 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
-#include "utils/varlena.h"
 }
 
 #include "common/exec_runtime_config.hpp"
@@ -19,7 +18,7 @@ extern "C" {
 #include <cstring>
 
 #include "common/exec_host_ops.hpp"
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

@@ -10,13 +10,14 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "vector/pg_data_chunk.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "runtime/shared_channel_state.hpp"
 
 namespace pg_yaap {
 namespace pipeline {

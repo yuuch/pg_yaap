@@ -25,7 +25,7 @@ extern "C" {
 }
 
 #include "postgres/catalog/pg_stats_provider.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 
 #include <algorithm>

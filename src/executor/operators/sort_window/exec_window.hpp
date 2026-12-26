@@ -111,19 +111,47 @@ struct WindowPinnedSeg {
 	bool leased = false;
 };
 
+struct WindowOwnedByteArena {
+	static constexpr size_t kDefaultSlabBytes = 16384;
+	PgVector<PgVector<char>> slabs;
+	size_t tail_used = 0;
+
+	void clear() noexcept
+	{
+		slabs.clear();
+		tail_used = 0;
+	}
+
+	const char *Store(const char *data, uint32_t len)
+	{
+		if (len == 0)
+			return "";
+		if (slabs.empty() || tail_used + len > slabs.back().size())
+		{
+			const size_t cap = std::max<size_t>(kDefaultSlabBytes, len);
+			PgVector<char> slab(cap);
+			slabs.push_back(std::move(slab));
+			tail_used = 0;
+		}
+		char *dst = slabs.back().data() + tail_used;
+		if (data != nullptr)
+			std::memcpy(dst, data, len);
+		tail_used += len;
+		return dst;
+	}
+};
+
 struct WindowFuncOutputCol {
 	PgVector<int64_t> int64_vals;
 	PgVector<NumericWideInt> wide_vals;
 	PgVector<double> double_vals;
 	PgVector<std::pair<const char *, uint32_t>> str_vals;
-	std::vector<std::vector<char>> owned_blobs;
+	WindowOwnedByteArena owned_arena;
 	PgVector<uint8_t> nulls;
 
 	std::pair<const char *, uint32_t> StoreOwnedBytes(const char *data, uint32_t len)
 	{
-		owned_blobs.emplace_back(data, data + len);
-		const auto &b = owned_blobs.back();
-		return {b.empty() ? "" : b.data(), static_cast<uint32_t>(b.size())};
+		return {owned_arena.Store(data, len), len};
 	}
 };
 

@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "postgres/compat/pg_yaap_postgres.h"
+#include "runtime/plan/event_spec.hpp"
+
 extern "C" {
-#include "postgres.h"
 #include "port/atomics.h"
 #include <sys/types.h>
 }
@@ -17,36 +19,6 @@ namespace pipeline {
 /* Wake target process in O(1) without ProcArrayLock when cached_proc still matches
  * pid (falling back to BackendPidGetProc only if uncached or mismatched). */
 void WakeProcessCached(pid_t pid, struct PGPROC *cached_proc);
-
-/* Generic EventAction shared by EventSpec, EventShmState, and TaskDescriptor.
- * Keep this set small and operator-agnostic; algorithm-internal phases belong
- * to operator state, never to the global scheduler action enum. */
-enum class EventAction : uint8_t {
-    PIPELINE_RUN  = 1,
-    OPERATOR_WORK = 2,
-    SINK_COMBINE  = 3,
-    SINK_FINALIZE = 4,
-    BARRIER       = 5,
-};
-
-enum class EventStageRole : uint8_t {
-    SOURCE = 0,
-    MID_OP = 1,
-    SINK   = 2,
-};
-
-inline constexpr const char *
-EventActionName(EventAction action) noexcept
-{
-    switch (action) {
-        case EventAction::PIPELINE_RUN:  return "RUN";
-        case EventAction::OPERATOR_WORK: return "OP_WORK";
-        case EventAction::SINK_COMBINE:  return "COMBINE";
-        case EventAction::SINK_FINALIZE: return "FINALIZE";
-        case EventAction::BARRIER:       return "BARRIER";
-    }
-    return "TASK";
-}
 
 /* A published task belongs to the shared ready queue, not to an executor.
  * task_index identifies its logical work/result index; any idle process may

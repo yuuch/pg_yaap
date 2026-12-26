@@ -274,7 +274,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr || lctx.builder == nullptr)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: invalid children/builder");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: invalid children/builder");
 		return false;
 	}
 	const bool single_join = join.join_type == yaap::JOIN_SINGLE;
@@ -306,7 +306,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	if (join.join_type != yaap::JOIN_INNER && !outer_join && !single_join && !semi_or_anti_join && !mark_join)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: join_type=%d", join.join_type);
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: join_type=%d", join.join_type);
 		return false;
 	}
 	const bool right_output_semi_or_anti =
@@ -452,7 +452,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 								 join_condition_residuals))
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: optimizer hash join rejected: join key extraction failed");
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: join key extraction failed");
 				return false;
 			}
 		}
@@ -560,26 +560,25 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			if (left_keys.size() != 1 || right_keys.size() != 1 || !residuals.empty())
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: null-aware MARK hash join requires one equality key and no residual predicates");
+					pg_yaap::host_ops::TraceLogf("pg_yaap: null-aware MARK hash join requires one equality key and no residual predicates");
 				return false;
 			}
 		}
 		else if (left_keys.empty() || left_keys.size() != right_keys.size())
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: MARK hash join requires at least one equality key");
+				pg_yaap::host_ops::TraceLogf("pg_yaap: MARK hash join requires at least one equality key");
 			return false;
 		}
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG, "pg_yaap: hash join extracted keys left=%zu right=%zu residuals=%zu left_cols=%zu right_cols=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: hash join extracted keys left=%zu right=%zu residuals=%zu left_cols=%zu right_cols=%zu",
 			left_keys.size(), right_keys.size(), residuals.size(),
 			left_child.cols.size(), right_child.cols.size());
 	const bool left_scalar = IsScalarPhysicalNode(join.children[0].get());
 	const bool right_scalar = IsScalarPhysicalNode(join.children[1].get());
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
-			 "pg_yaap: optimizer hash join scalar-shape left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d join_type=%d conditions=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join scalar-shape left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d join_type=%d conditions=%zu",
 			 left_rows,
 			 right_rows,
 			 left_scalar ? 1 : 0,
@@ -587,8 +586,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			 join.join_type,
 			 join.conditions.size());
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && semi_or_anti_join)
-		elog(LOG,
-			 "pg_yaap: semi/anti build selection left_rows=%zu right_rows=%zu left_width=%zu right_width=%zu build_left=%d output_right=%d output_on_build=%d mode=%d",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: semi/anti build selection left_rows=%zu right_rows=%zu left_width=%zu right_width=%zu build_left=%d output_right=%d output_on_build=%d mode=%d",
 			 left_rows, right_rows, left_child.schema.size(), right_child.schema.size(),
 			 build_left ? 1 : 0, semi_anti_output_right ? 1 : 0,
 			 semi_anti_output_on_build ? 1 : 0, static_cast<int>(join_mode));
@@ -621,14 +619,12 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 		{
 			for (size_t i = 0; i < left_child.cols.size(); ++i)
-				elog(LOG,
-					 "pg_yaap: optimizer hash join left_col[%zu]=(%zu,%zu)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join left_col[%zu]=(%zu,%zu)",
 					 i,
 					 left_child.cols[i].table_index.index,
 					 left_child.cols[i].column_index.index);
 			for (size_t i = 0; i < right_child.cols.size(); ++i)
-				elog(LOG,
-					 "pg_yaap: optimizer hash join right_col[%zu]=(%zu,%zu)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join right_col[%zu]=(%zu,%zu)",
 					 i,
 					 right_child.cols[i].table_index.index,
 					 right_child.cols[i].column_index.index);
@@ -638,22 +634,19 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				if (expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION)
 				{
 					const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-					elog(LOG,
-						 "pg_yaap: optimizer hash join cond[%zu] fn=%s children=%zu",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join cond[%zu] fn=%s children=%zu",
 						 i,
 						 func->function_name.c_str(),
 						 func->children.size());
 				}
 				else
 				{
-					elog(LOG,
-						 "pg_yaap: optimizer hash join cond[%zu] type=%d",
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join cond[%zu] type=%d",
 						 i,
 						 expr != nullptr ? static_cast<int>(expr->type) : -1);
 				}
 			}
-			elog(LOG,
-				 "pg_yaap: optimizer hash join rejected: no usable equi-join keys (left=%zu right=%zu residuals=%zu)",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: no usable equi-join keys (left=%zu right=%zu residuals=%zu)",
 				 left_keys.size(),
 				 right_keys.size(),
 				 residuals.size());
@@ -661,16 +654,14 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		return false;
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && scalar_residual_join)
-		elog(LOG,
-			 "pg_yaap: optimizer hash join using zero-key scalar residual fallback left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d residuals=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join using zero-key scalar residual fallback left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d residuals=%zu",
 			 left_rows,
 			 right_rows,
 			 left_scalar ? 1 : 0,
 			 right_scalar ? 1 : 0,
 			 residuals.size());
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && scalar_zero_key_join)
-		elog(LOG,
-			 "pg_yaap: optimizer hash join using zero-key scalar join fallback left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join using zero-key scalar join fallback left_rows=%zu right_rows=%zu left_scalar=%d right_scalar=%d",
 			 left_rows,
 			 right_rows,
 			 left_scalar ? 1 : 0,
@@ -739,7 +730,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			if (!LookupRawColumn(ref, semi_output_cols, semi_output_schema, output_col) || output_col == nullptr)
 			{
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: optimizer hash join rejected: semi/anti output side does not match selected probe/build rows");
+					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: semi/anti output side does not match selected probe/build rows");
 				return false;
 			}
 		}
@@ -779,14 +770,13 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			mark_output_requested ? &mark_output_ref : nullptr))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: join layout/output mapping build failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: join layout/output mapping build failed");
 		return false;
 	}
 	if (!BuildOrderedOutputBindingsForRefs(requested_output_cols, raw_output_cols, raw_output_bindings, output_bindings))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG,
-				 "pg_yaap: optimizer hash join rejected: output binding alignment failed probe_cols=%zu probe_outputs=%zu build_cols=%zu build_outputs=%zu raw_output_cols=%zu requested=%zu semi_or_anti=%d swapped=%d probe_child_type=%d build_child_type=%d",
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: output binding alignment failed probe_cols=%zu probe_outputs=%zu build_cols=%zu build_outputs=%zu raw_output_cols=%zu requested=%zu semi_or_anti=%d swapped=%d probe_child_type=%d build_child_type=%d",
 				 probe_cols.size(),
 				 probe_outputs.size(),
 				 build_cols.size(),
@@ -888,7 +878,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 					!BuildOrderedOutputBindingsForRefs(requested_output_cols, raw_output_cols, raw_output_bindings, output_bindings))
 				{
 					if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-						elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join output rebuild failed");
+						pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: deferred post-join output rebuild failed");
 					return false;
 				}
 			}
@@ -896,15 +886,13 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		else
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG,
-					 "pg_yaap: optimizer hash join rejected: residual join filter lowering failed (%zu residuals)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: residual join filter lowering failed (%zu residuals)",
 					 residuals.size());
 			return false;
 		}
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && scalar_residual_join)
-		elog(LOG,
-			 "pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu residuals=%zu",
+		pg_yaap::host_ops::TraceLogf("pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu residuals=%zu",
 			 filter_inputs.size(),
 			 join_filter_program.exprs.size(),
 			 join_filter_program.steps.size(),
@@ -924,7 +912,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	if (!AddRightFilterPayloadRefs(filter_inputs, build_cols, build_schema, build_payload_refs))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: residual payload column derivation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: residual payload column derivation failed");
 		return false;
 	}
 	if (build_payload_refs.empty())
@@ -938,7 +926,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		!BuildColumnOnlyLayout(build_payload_schema_storage, build_payload_layout))
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: build payload schema derivation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: build payload schema derivation failed");
 		return false;
 	}
 	(void) build_payload_schema;
@@ -1091,7 +1079,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, lctx, out))
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",
 					 deferred_post_join_filters.size());
 			return false;
 		}
@@ -1162,7 +1150,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		lctx.builder == nullptr)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: invalid children/builder");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: invalid children/builder");
 		return false;
 	}
 
@@ -1197,7 +1185,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
+				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: build child compilation failed");
 			return false;
 		}
 	}
@@ -1207,7 +1195,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: probe child compilation failed");
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: probe child compilation failed");
 		return false;
 	}
 	const uint32_t probe_end_pid = lctx.builder->NumPipelines();

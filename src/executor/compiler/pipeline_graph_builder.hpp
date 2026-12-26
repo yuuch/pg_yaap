@@ -9,12 +9,8 @@
  * trees or allocating compile-time DSA memory.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
-
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -22,7 +18,7 @@ extern "C" {
 #include <vector>
 
 #include "plan/compiled_plan_arena.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -118,9 +114,9 @@ public:
 	uint32_t CreateChildSourcePipeline(uint32_t base_pid,
 	                                   const pipeline::OpDescriptor &source_desc)
 	{
-		Assert(base_pid < pipelines_.size());
+		assert(base_pid < pipelines_.size());
 		const uint32_t meta_id = pipelines_[base_pid].draft_meta_id;
-		Assert(meta_id < meta_pipelines_.size());
+		assert(meta_id < meta_pipelines_.size());
 		auto &meta = meta_pipelines_[meta_id];
 
 		const uint32_t child_pid = static_cast<uint32_t>(pipelines_.size());
@@ -167,14 +163,14 @@ public:
 	{
 		if (branch_pids.size() < 2)
 			return;
-		Assert(branch_pids[0] < pipelines_.size());
+		assert(branch_pids[0] < pipelines_.size());
 		const uint32_t dst_meta_id = pipelines_[branch_pids[0]].draft_meta_id;
-		Assert(dst_meta_id < meta_pipelines_.size());
+		assert(dst_meta_id < meta_pipelines_.size());
 		auto &dst_meta = meta_pipelines_[dst_meta_id];
 
 		for (size_t i = 1; i < branch_pids.size(); ++i)
 		{
-			Assert(branch_pids[i] < pipelines_.size());
+			assert(branch_pids[i] < pipelines_.size());
 			const uint32_t src_meta_id = pipelines_[branch_pids[i]].draft_meta_id;
 			if (src_meta_id == dst_meta_id || src_meta_id >= meta_pipelines_.size())
 				continue;
@@ -190,9 +186,9 @@ public:
 
 	const std::vector<uint32_t> &MetaPipelineMembers(uint32_t pid) const
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		Assert(meta_id < meta_pipelines_.size());
+		assert(meta_id < meta_pipelines_.size());
 		return meta_pipelines_[meta_id].pipelines;
 	}
 
@@ -245,13 +241,13 @@ public:
 
 	DraftPipeline &Pipeline(uint32_t pid)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		return pipelines_[pid];
 	}
 
 	const DraftPipeline &Pipeline(uint32_t pid) const
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		return pipelines_[pid];
 	}
 
@@ -264,7 +260,7 @@ public:
 	 * `MergeMetaPipelinesIntoFirst` retain each branch's original dependencies. */
 	void AddDependency(uint32_t consumer_pid, uint32_t producer_pid)
 	{
-		Assert(consumer_pid < pipelines_.size() && producer_pid < pipelines_.size());
+		assert(consumer_pid < pipelines_.size() && producer_pid < pipelines_.size());
 		const uint32_t consumer_meta = pipelines_[consumer_pid].draft_meta_id;
 		const uint32_t producer_meta = pipelines_[producer_pid].draft_meta_id;
 		if (consumer_meta == producer_meta)
@@ -278,7 +274,7 @@ public:
 
 	void AddGateChannel(uint32_t pid, pipeline::SharedChannelId cid)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		if (cid == pipeline::kInvalidRuntimeId)
 			return;
 		auto &gc = pipelines_[pid].gate_channels;
@@ -295,9 +291,9 @@ public:
 	                                   uint32_t max_workers,
 	                                   uint8_t flags)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		Assert(meta_id < meta_pipelines_.size());
+		assert(meta_id < meta_pipelines_.size());
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
 			DraftPipeline &mp = pipelines_[member_pid];
@@ -338,7 +334,7 @@ public:
 		bool needs_channel = false,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = needs_channel
 			? AllocChannel(desc.operator_id, payload_kind)
@@ -349,12 +345,12 @@ public:
 
 	void AppendMidOpPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		Assert(meta_id < meta_pipelines_.size());
+		assert(meta_id < meta_pipelines_.size());
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
-			Assert(!pipelines_[member_pid].has_sink);
+			assert(!pipelines_[member_pid].has_sink);
 			pipelines_[member_pid].ops.push_back(desc);
 		}
 	}
@@ -364,7 +360,7 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
@@ -373,12 +369,12 @@ public:
 
 	void SetSinkPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		Assert(pid < pipelines_.size());
+		assert(pid < pipelines_.size());
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		Assert(meta_id < meta_pipelines_.size());
+		assert(meta_id < meta_pipelines_.size());
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
-			Assert(!pipelines_[member_pid].has_sink);
+			assert(!pipelines_[member_pid].has_sink);
 			pipelines_[member_pid].sink = desc;
 			pipelines_[member_pid].has_sink = true;
 		}
@@ -389,7 +385,7 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(producer_pid < pipelines_.size());
+		assert(producer_pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;

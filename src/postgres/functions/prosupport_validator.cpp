@@ -128,8 +128,8 @@ VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 	bool has_const_int_or_bool = false;
 	for (size_t i = 0; i < fn.children.size(); ++i)
 	{
-		specs[i].oid = static_cast<Oid>(payload.arg_codecs[i].pg_type_oid);
-		specs[i].typmod = payload.arg_codecs[i].pg_typmod;
+		specs[i].oid = static_cast<Oid>(payload.arg_codecs[i].host_type_tag);
+		specs[i].typmod = payload.arg_codecs[i].host_type_mod;
 		if (!OidIsValid(specs[i].oid))
 			return true;
 		if (const auto *c = unwrap_const(fn.children[i].get()))
@@ -195,7 +195,7 @@ VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 			}
 			FuncExpr *fexpr = makeFuncExpr(
 				static_cast<Oid>(payload.func_oid),
-				static_cast<Oid>(payload.return_codec.pg_type_oid),
+				static_cast<Oid>(payload.return_codec.host_type_tag),
 				arg_list,
 				InvalidOid,
 				static_cast<Oid>(payload.input_collid),
