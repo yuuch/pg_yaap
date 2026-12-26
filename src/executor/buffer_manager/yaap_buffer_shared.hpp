@@ -24,7 +24,6 @@ struct YaapBufferSharedState
 	uint64_t global_hard_limit;
 	pg_atomic_uint64 resident_bytes;
 	pg_atomic_uint64 global_charged_bytes;
-	pg_atomic_uint64 committed_bytes;
 	pg_atomic_uint64 spill_bytes;
 	pg_atomic_uint64 peak_resident_bytes;
 	pg_atomic_uint64 allocation_count;

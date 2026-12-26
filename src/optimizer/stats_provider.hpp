@@ -13,7 +13,6 @@ namespace yaap {
 
 struct DistinctCount {
 	size_t distinct_count = 0;
-	bool from_hll = false;
 };
 
 struct ColumnStats {

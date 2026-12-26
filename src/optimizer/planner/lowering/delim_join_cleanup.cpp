@@ -213,7 +213,6 @@ CleanupRedundantDelimJoins(std::unique_ptr<LogicalOperator> plan, bool *changed)
 	dependent_join->correlated_columns.clear();
 	dependent_join->perform_delim = false;
 	dependent_join->any_join = false;
-	dependent_join->propagate_null_values = false;
 	plan->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 	MarkChanged(changed);
 	return plan;

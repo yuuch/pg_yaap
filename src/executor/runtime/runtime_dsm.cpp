@@ -249,10 +249,9 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 						state->runtime_dsa, control->shared_segment_arena_root);
 					auto *large_arena = buffer::YaapSharedSegmentArenaResolve(
 						state->runtime_dsa, control->large_shared_segment_arena_root);
-					ereport(LOG, (errmsg("pg_yaap memory resident=%llu peak=%llu committed=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
+					ereport(LOG, (errmsg("pg_yaap memory resident=%llu peak=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->peak_resident_bytes),
-						(unsigned long long) pg_atomic_read_u64(&buffer_state->committed_bytes),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->allocation_count),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->pressure_epoch),

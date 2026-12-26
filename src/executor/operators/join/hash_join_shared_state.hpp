@@ -140,11 +140,10 @@ struct HashJoinSharedPayload {
 	uint32_t          build_partition_count;
 	uint32_t          hash_table_capacity;
 	uint8_t           radix_bits;
-	bool              combined;
 	bool              build_rows_use_keys;
 	bool              finalized;
 	HashJoinBuildMode build_mode;
-	uint8_t           _pad0[3];
+	uint8_t           _pad0[4];
 	pg_atomic_uint32  release_state;
 	pg_atomic_uint32  build_has_null_key;
 	pg_atomic_uint32  combine_prepare_state;

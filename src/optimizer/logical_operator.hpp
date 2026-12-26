@@ -177,8 +177,6 @@ public:
 	std::vector<ColumnBinding> correlated_columns;
 	bool perform_delim = true;
 	bool any_join = false;
-	bool propagate_null_values = true;
-	bool is_lateral_join = false;
 	bool has_branch_guard = false;
 
 	explicit LogicalDependentJoin(int type) : LogicalComparisonJoin(type)

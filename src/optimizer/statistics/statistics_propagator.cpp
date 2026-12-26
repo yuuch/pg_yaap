@@ -458,7 +458,7 @@ RelationStatisticsHelper::ExtractDelimGetStats(const LogicalDelimGet &delim_get)
 		ColumnBinding binding{delim_get.table_index, ProjectionIndex{i}};
 		const ColumnBindingKey key = MakeColumnBindingKey(binding);
 		delim_uk.columns.push_back(key);
-		DistinctCount distinct{stats.cardinality, false};
+		DistinctCount distinct{stats.cardinality};
 		stats.column_distinct_count.push_back(distinct);
 		std::string column_name = i < delim_get.output_names.size()
 			? delim_get.output_names[i]
