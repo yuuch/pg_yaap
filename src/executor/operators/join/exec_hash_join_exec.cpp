@@ -1276,6 +1276,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		payload->build_row_refs_dp = InvalidDsaPointer;
 		payload->direct_segmented_build = false;
 		payload->segmented_build = false;
+		SyncHashJoinBuildMode(payload);
 	}
 	if (!direct_segmented_build)
 	{
@@ -1394,6 +1395,206 @@ ExecHashJoin::ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_i
 	part = HashJoinPartition{};
 }
 
+static void
+MaterializeHashJoinProbeInputs(PipelineChunk &in,
+                               const TupleDataLayout *probe_layout,
+                               bool has_join_filter,
+                               const HashJoinFilterInputDesc *filter_inputs,
+                               uint16_t n_filter_inputs)
+{
+	if (!in.has_any_dictionary() && !in.has_any_constant())
+		return;
+	for (uint16_t k = 0; k < probe_layout->column_count; ++k)
+	{
+		const uint16_t ks = probe_layout->columns[k].src_col_idx;
+		if (ks < kDataChunkMaxSlots)
+		{
+			if (in.has_any_dictionary_on_slot(ks))
+				in.materialize_dictionary_slot(ks, in.count);
+			if (in.is_constant(ks))
+				in.materialize_constant_slot(ks, in.count);
+		}
+	}
+	if (!has_join_filter || filter_inputs == nullptr)
+		return;
+	for (uint16_t fi = 0; fi < n_filter_inputs; ++fi)
+	{
+		if (filter_inputs[fi].side != HashJoinOutputSide::LEFT)
+			continue;
+		const uint16_t fs = filter_inputs[fi].input_chunk_slot;
+		if (fs < kDataChunkMaxSlots)
+		{
+			if (in.has_any_dictionary_on_slot(fs))
+				in.materialize_dictionary_slot(fs, in.count);
+			if (in.is_constant(fs))
+				in.materialize_constant_slot(fs, in.count);
+		}
+	}
+}
+
+static bool
+TryExecuteEmptyBuildShortCircuit(ExecCtx &ctx,
+                                 ExecHashJoin &join,
+                                 HashJoinOperatorState &op_state,
+                                 const HashJoinSharedPayload *payload,
+                                 HashJoinProbeMode probe_mode,
+                                 HashJoinMatchMode join_mode,
+                                 const HashJoinOutputColumnDesc *output_columns,
+                                 uint16_t output_column_count,
+                                 const PipelineChunk &in,
+                                 uint16_t in_logical,
+                                 PipelineChunk &out,
+                                 OperatorResultType &result)
+{
+	if ((probe_mode != HashJoinProbeMode::FLAT_SINGLE &&
+		 probe_mode != HashJoinProbeMode::SEGMENTED_GLOBAL) ||
+		(DsaPointerIsValid(payload->hash_table_dp) &&
+		 DsaPointerIsValid(payload->hash_links_dp) &&
+		 DsaPointerIsValid(payload->hash_salts_dp)))
+		return false;
+
+	if (join_mode == HashJoinMatchMode::LEFT ||
+		join_mode == HashJoinMatchMode::SINGLE ||
+		join_mode == HashJoinMatchMode::FULL ||
+		join_mode == HashJoinMatchMode::ANTI ||
+		join_mode == HashJoinMatchMode::MARK ||
+		join_mode == HashJoinMatchMode::MARK_FILTER_NOT)
+	{
+		InitializeHashJoinOutputState(ctx, join, op_state, join_mode);
+		out.reset();
+		if (in_logical > 0)
+		{
+			uint16_t unmatched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+			const uint8_t *null_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+			const TupleDataCollection *null_build_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+			for (uint16_t i = 0; i < in_logical; ++i)
+			{
+				unmatched_probe_rows[i] = in.physical_row(i);
+				null_build_rows[i] = nullptr;
+				null_build_tdcs[i] = nullptr;
+			}
+			CopyRowsByResolvedMappingBatch(in,
+				unmatched_probe_rows,
+				null_build_tdcs,
+				null_build_rows,
+				op_state.fast_probe.resolved_output_columns.data(),
+				op_state.fast_probe.output_column_count,
+				out,
+				0,
+				in_logical);
+			out.count = in_logical;
+			if (join_mode == HashJoinMatchMode::MARK)
+			{
+				for (uint16_t col_idx = 0; col_idx < output_column_count; ++col_idx)
+				{
+					if (output_columns[col_idx].side != HashJoinOutputSide::MARK)
+						continue;
+					const uint16_t slot = output_columns[col_idx].output_chunk_slot;
+					for (uint16_t row = 0; row < out.count; ++row)
+					{
+						out.uint8_col(slot)[row] = 0;
+						out.set_valid(slot, row);
+					}
+				}
+			}
+			op_state.cursor.current_input_drained = true;
+			op_state.initialized = true;
+			result = OperatorResultType::HAVE_MORE_OUTPUT;
+			return true;
+		}
+	}
+	result = OperatorResultType::NEED_MORE_INPUT;
+	return true;
+}
+
+static bool
+TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
+                                 ExecHashJoin &join,
+                                 HashJoinOperatorState &op_state,
+                                 const HashJoinSharedPayload *payload,
+                                 HashJoinProbeMode probe_mode,
+                                 HashJoinMatchMode join_mode,
+                                 const TupleDataLayout *probe_layout,
+                                 const TupleDataLayout *build_key_layout,
+                                 const TupleDataLayout *build_row_layout,
+                                 const TupleDataCollection *build_keys,
+                                 const TupleDataCollection *build_rows,
+                                 dsa_pointer selected_row_refs_dp,
+                                 bool has_join_filter,
+                                 const PipelineChunk &in,
+                                 uint16_t in_logical,
+                                 PipelineChunk &out,
+                                 OperatorResultType &result)
+{
+	if ((probe_mode != HashJoinProbeMode::FLAT_SINGLE &&
+		 probe_mode != HashJoinProbeMode::SEGMENTED_GLOBAL) ||
+		join_mode != HashJoinMatchMode::SINGLE ||
+		probe_layout->column_count != 0 ||
+		build_key_layout->column_count != 0 ||
+		has_join_filter ||
+		in_logical == 0)
+		return false;
+
+	const bool is_segmented = IsSegmentedProbeMode(probe_mode);
+	const uint32_t total_build_rows = is_segmented
+		? payload->segmented_row_count
+		: (build_keys != nullptr ? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&build_keys->row_count)) : 0u);
+	if (total_build_rows > 1)
+		YAAP_ERROR_CODE(ERRCODE_CARDINALITY_VIOLATION,
+		                "more than one row returned by a subquery used as an expression");
+	if (total_build_rows != 1)
+		return false;
+
+	InitializeHashJoinOutputState(ctx, join, op_state, join_mode);
+	out.reset();
+	const bool needs_build_row = (build_row_layout->column_count > 0);
+	auto emit_single_row_batch = [&](const TupleDataCollection *b_tdc, const uint8_t *b_row) {
+		uint16_t probe_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+		const uint8_t *build_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+		const TupleDataCollection *build_tdcs_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+		for (uint16_t i = 0; i < in_logical; ++i)
+		{
+			probe_rows_buf[i] = in.physical_row(i);
+			build_rows_buf[i] = b_row;
+			build_tdcs_buf[i] = b_tdc;
+		}
+		CopyRowsByResolvedMappingBatch(in,
+			probe_rows_buf,
+			build_tdcs_buf,
+			build_rows_buf,
+			op_state.fast_probe.resolved_output_columns.data(),
+			op_state.fast_probe.output_column_count,
+			out,
+			0,
+			in_logical);
+		out.count = in_logical;
+	};
+	if (is_segmented)
+	{
+		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
+		TupleDataCollection *resolved_store = nullptr;
+		const uint8_t *b_row = needs_build_row
+			? AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
+				selected_row_refs_dp, 0, &window, false, &resolved_store, true)
+			: nullptr;
+		if (needs_build_row && b_row == nullptr)
+			YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
+		emit_single_row_batch(resolved_store, b_row);
+		window.Release();
+	}
+	else
+	{
+		const uint8_t *b_row = needs_build_row
+			? TupleDataCollectionGetRowConst(build_rows, 0)
+			: nullptr;
+		emit_single_row_batch(build_rows, b_row);
+	}
+	op_state.cursor.current_input_drained = true;
+	op_state.initialized = true;
+	result = OperatorResultType::HAVE_MORE_OUTPUT;
+	return true;
+}
+
 OperatorResultType
 ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state)
 {
@@ -1425,11 +1626,13 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		YAAP_ERROR("pg_yaap: hash join payload used after release");
 	auto *batch = DsaPointerIsValid(op_state.batch_dp)
 		? static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, op_state.batch_dp)) : nullptr;
-	const bool partitioned_build = batch == nullptr && payload->build_partition_count > 1;
+	const HashJoinProbeMode probe_mode = ResolveHashJoinProbeMode(payload, batch);
+	const bool partitioned_build = IsPartitionedProbeMode(probe_mode);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		elog(LOG,
-			 "pg_yaap hashjoin payload ready op=%p build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
+			 "pg_yaap hashjoin payload ready op=%p mode=%u build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
 			 static_cast<void *>(this),
+			 static_cast<unsigned>(probe_mode),
 			 static_cast<unsigned long long>(payload->build_keys_dp),
 			 static_cast<unsigned long long>(payload->build_rows_dp),
 			 payload->finalized ? 1 : 0);
@@ -1441,8 +1644,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	dsa_pointer selected_row_refs_dp = payload->build_row_refs_dp;
 	HashJoinPartition *selected_partition = nullptr;
 	uint32_t selected_partition_id = UINT32_MAX;
-	if (batch == nullptr && ((!partitioned_build && !payload->segmented_build && build_keys == nullptr) ||
-		(!partitioned_build && !payload->segmented_build && build_rows == nullptr)))
+	if (probe_mode == HashJoinProbeMode::FLAT_SINGLE &&
+		(build_keys == nullptr || build_rows == nullptr))
 		YAAP_ERROR("pg_yaap: hash join probe missing finalized build-side rows");
 	const TupleDataLayout *probe_layout = left_key_layout_;
 	const TupleDataLayout *build_key_layout = right_key_layout_;
@@ -1461,155 +1664,15 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		YAAP_ERROR("pg_yaap: hash join probe missing output column mapping");
 	if (n_filter_inputs > 0 && filter_inputs == nullptr)
 		YAAP_ERROR("pg_yaap: hash join probe missing residual join filter metadata");
-	if (in.has_any_dictionary() || in.has_any_constant())
-	{
-		for (uint16_t k = 0; k < probe_layout->column_count; ++k)
-		{
-			const uint16_t ks = probe_layout->columns[k].src_col_idx;
-			if (ks < kDataChunkMaxSlots)
-			{
-				if (in.has_any_dictionary_on_slot(ks))
-					in.materialize_dictionary_slot(ks, in.count);
-				if (in.is_constant(ks))
-					in.materialize_constant_slot(ks, in.count);
-			}
-		}
-		if (has_join_filter && filter_inputs != nullptr)
-		{
-			for (uint16_t fi = 0; fi < n_filter_inputs; ++fi)
-			{
-				if (filter_inputs[fi].side != HashJoinOutputSide::LEFT)
-					continue;
-				const uint16_t fs = filter_inputs[fi].input_chunk_slot;
-				if (fs < kDataChunkMaxSlots)
-				{
-					if (in.has_any_dictionary_on_slot(fs))
-						in.materialize_dictionary_slot(fs, in.count);
-					if (in.is_constant(fs))
-						in.materialize_constant_slot(fs, in.count);
-				}
-			}
-		}
-	}
-	if (batch == nullptr && !partitioned_build && (!DsaPointerIsValid(payload->hash_table_dp) ||
-		!DsaPointerIsValid(payload->hash_links_dp) ||
-		!DsaPointerIsValid(payload->hash_salts_dp)))
-	{
-		if (join_mode == HashJoinMatchMode::LEFT ||
-			join_mode == HashJoinMatchMode::SINGLE ||
-			join_mode == HashJoinMatchMode::FULL ||
-			join_mode == HashJoinMatchMode::ANTI ||
-			join_mode == HashJoinMatchMode::MARK ||
-			join_mode == HashJoinMatchMode::MARK_FILTER_NOT)
-		{
-			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
-			out.reset();
-			if (in_logical > 0)
-			{
-				uint16_t unmatched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const uint8_t *null_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const TupleDataCollection *null_build_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t i = 0; i < in_logical; ++i)
-				{
-					unmatched_probe_rows[i] = in.physical_row(i);
-					null_build_rows[i] = nullptr;
-					null_build_tdcs[i] = nullptr;
-				}
-				CopyRowsByResolvedMappingBatch(in,
-					unmatched_probe_rows,
-					null_build_tdcs,
-					null_build_rows,
-					op_state.fast_probe.resolved_output_columns.data(),
-					op_state.fast_probe.output_column_count,
-					out,
-					0,
-					in_logical);
-				out.count = in_logical;
-				if (join_mode == HashJoinMatchMode::MARK)
-				{
-					for (uint16_t col_idx = 0; col_idx < output_column_count; ++col_idx)
-					{
-						if (output_columns[col_idx].side != HashJoinOutputSide::MARK)
-							continue;
-						const uint16_t slot = output_columns[col_idx].output_chunk_slot;
-						for (uint16_t row = 0; row < out.count; ++row)
-						{
-							out.uint8_col(slot)[row] = 0;
-							out.set_valid(slot, row);
-						}
-					}
-				}
-				op_state.cursor.current_input_drained = true;
-				op_state.initialized = true;
-				return OperatorResultType::HAVE_MORE_OUTPUT;
-			}
-		}
-		return OperatorResultType::NEED_MORE_INPUT;
-	}
-
-	if (batch == nullptr && !partitioned_build &&
-		join_mode == HashJoinMatchMode::SINGLE &&
-		probe_layout->column_count == 0 &&
-		build_key_layout->column_count == 0 &&
-		!has_join_filter &&
-		in_logical > 0)
-	{
-		const uint32_t total_build_rows = payload->segmented_build
-			? payload->segmented_row_count
-			: (build_keys != nullptr ? pg_atomic_read_u32(&build_keys->row_count) : 0u);
-		if (total_build_rows > 1)
-			YAAP_ERROR_CODE(ERRCODE_CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
-		if (total_build_rows == 1)
-		{
-			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
-			out.reset();
-			const bool needs_build_row = (build_row_layout->column_count > 0);
-			auto emit_single_row_batch = [&](const TupleDataCollection *b_tdc, const uint8_t *b_row) {
-				uint16_t probe_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const uint8_t *build_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const TupleDataCollection *build_tdcs_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t i = 0; i < in_logical; ++i)
-				{
-					probe_rows_buf[i] = in.physical_row(i);
-					build_rows_buf[i] = b_row;
-					build_tdcs_buf[i] = b_tdc;
-				}
-				CopyRowsByResolvedMappingBatch(in,
-					probe_rows_buf,
-					build_tdcs_buf,
-					build_rows_buf,
-					op_state.fast_probe.resolved_output_columns.data(),
-					op_state.fast_probe.output_column_count,
-					out,
-					0,
-					in_logical);
-				out.count = in_logical;
-			};
-			if (payload->segmented_build)
-			{
-				HashJoinReadWindow window(ctx, payload->segment_arena_dp);
-				TupleDataCollection *resolved_store = nullptr;
-				const uint8_t *b_row = needs_build_row
-					? AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
-						selected_row_refs_dp, 0, &window, false, &resolved_store, true)
-					: nullptr;
-				if (needs_build_row && b_row == nullptr)
-					YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
-				emit_single_row_batch(resolved_store, b_row);
-				window.Release();
-			}
-			else
-			{
-				const uint8_t *b_row = needs_build_row
-					? TupleDataCollectionGetRowConst(build_rows, 0)
-					: nullptr;
-				emit_single_row_batch(build_rows, b_row);
-			}
-			op_state.cursor.current_input_drained = true;
-			op_state.initialized = true;
-			return OperatorResultType::HAVE_MORE_OUTPUT;
-		}
-	}
+	MaterializeHashJoinProbeInputs(in, probe_layout, has_join_filter, filter_inputs, n_filter_inputs);
+	OperatorResultType early_result = OperatorResultType::NEED_MORE_INPUT;
+	if (TryExecuteEmptyBuildShortCircuit(ctx, *this, op_state, payload, probe_mode, join_mode,
+			output_columns, output_column_count, in, in_logical, out, early_result))
+		return early_result;
+	if (TryExecuteZeroKeySingleBroadcast(ctx, *this, op_state, payload, probe_mode, join_mode,
+			probe_layout, build_key_layout, build_row_layout, build_keys, build_rows,
+			selected_row_refs_dp, has_join_filter, in, in_logical, out, early_result))
+		return early_result;
 
 	const uint32_t *bucket_heads = partitioned_build || batch != nullptr ? nullptr :
 		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->hash_table_dp));
@@ -1696,7 +1759,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	out.reset();
 	uint32_t matched_rows = 0;
 
-	if (batch == nullptr && !partitioned_build && !payload->segmented_build &&
+	if (probe_mode == HashJoinProbeMode::FLAT_SINGLE &&
 		!null_keys_match && !HashJoinScansBuildResults(join_mode) &&
 		TryFastInnerJoinProbe(ctx,
 			op_state.fast_probe,
@@ -1753,7 +1816,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			}
 		}
 	}
-	if (batch != nullptr && batch->is_skew_chunk == 0 &&
+	if (probe_mode == HashJoinProbeMode::PAIRED_BATCH &&
 		!null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
 		op_state.fast_probe.fast_batch_enabled &&
 	    TryFastBatchHashJoinProbe(ctx,
@@ -1810,7 +1873,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		/* Count-sort this input chunk by radix partition without moving its
 		 * columns. The cursor remains an ordinal in this stable permutation,
 		 * so output-full resumptions retain the same input row and hash. */
-		if (partitioned_build && payload->segmented_build)
+		if (probe_mode == HashJoinProbeMode::SEGMENTED_PARTITIONED)
 		{
 			PgVector<uint16_t> offsets(payload->build_partition_count, 0,
 				PgMemoryContextAllocator<uint16_t>(ctx.mcxt));
@@ -1843,7 +1906,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	else if (partitioned_build && op_state.cursor.have_build_cursor)
 		select_partition(op_state.cursor.partition_id);
 
-	const bool is_skew_chunk = (batch != nullptr && batch->is_skew_chunk != 0);
+	const bool is_skew_chunk = (probe_mode == HashJoinProbeMode::PAIRED_SKEW_BATCH);
 	const bool is_final_skew_chunk = (!is_skew_chunk || batch->is_final_skew_chunk != 0);
 	pg_atomic_uint32 *const skew_state_words =
 		(is_skew_chunk && DsaPointerIsValid(batch->skew_probe_state_dp))
@@ -1965,7 +2028,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				else
 				{
 					uint64_t hash = 0;
-					if (partitioned_build && payload->segmented_build)
+					if (probe_mode == HashJoinProbeMode::SEGMENTED_PARTITIONED)
 						hash = op_state.probe_hashes[probe_row_idx];
 					else if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, probe_row_idx, hash))
 						hash = HashGroup(probe_layout, in, probe_row_idx);

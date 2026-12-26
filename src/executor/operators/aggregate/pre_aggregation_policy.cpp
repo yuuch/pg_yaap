@@ -43,8 +43,7 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 		for (uint32_t p = 0; p < local.partition_count; ++p)
 		{
 			HashAggPartition &part = local.local_partitions[p];
-			part.bypass_local_aht = true;
-			part.freeze_local_aht = false;
+			part.local_mode = HashAggLocalMode::BYPASS_AHT;
 			if (DsaPointerIsValid(part.aht_dp))
 			{
 				DestroyAht(ctx, part.aht_dp);
@@ -67,12 +66,12 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 				: 0u;
 			if (existing > 0 && DsaPointerIsValid(part.aht_dp))
 			{
-				part.freeze_local_aht = true;
+				part.local_mode = HashAggLocalMode::FROZEN_AHT;
 				any_frozen = true;
 			}
 			else
 			{
-				part.bypass_local_aht = true;
+				part.local_mode = HashAggLocalMode::BYPASS_AHT;
 				if (DsaPointerIsValid(part.aht_dp))
 				{
 					DestroyAht(ctx, part.aht_dp);
@@ -102,8 +101,7 @@ MaybePromoteFrozenLocalAhtToBypass(ExecCtx &ctx, HashAggLocalSinkState &local)
 	for (uint32_t p = 0; p < local.partition_count; ++p)
 	{
 		HashAggPartition &part = local.local_partitions[p];
-		part.freeze_local_aht = false;
-		part.bypass_local_aht = true;
+		part.local_mode = HashAggLocalMode::BYPASS_AHT;
 		if (DsaPointerIsValid(part.aht_dp))
 		{
 			DestroyAht(ctx, part.aht_dp);

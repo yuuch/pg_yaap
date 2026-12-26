@@ -943,6 +943,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		CanUseDirectSegmentedHashJoin(ctx, init_state, selected_arena_dp, eff_max_rows);
 	payload->partition_probe_mode = has_partition_probe &&
 		payload->direct_segmented_build && payload->build_partition_count > 1;
+	SyncHashJoinBuildMode(payload);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin partitions=%u radix_bits=%u workers=%u segmented=%d",
@@ -2165,6 +2166,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
+		SyncHashJoinBuildMode(payload);
 		FinalizeAllHashJoinRuntimeFilters(global);
 		payload->finalized = true;
 		global.finalized = true;
@@ -2197,6 +2199,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			global.payload->segmented_row_count = static_cast<uint32_t>(rows);
 			global.payload->segmented_build = true;
 			global.payload->combined = true;
+			SyncHashJoinBuildMode(global.payload);
 			FinalizeAllHashJoinRuntimeFilters(global);
 			global.payload->finalized = true;
 			global.finalized = true;
@@ -2345,6 +2348,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 		const uint32_t row_count = global.payload->segmented_row_count;
 		global.payload->segmented_build = true;
+		SyncHashJoinBuildMode(global.payload);
 		/* The directory stays resident while payload segments may spill. Its
 		 * lifetime ends after the consuming pipeline RUN barrier. */
 		if (row_count > 0)

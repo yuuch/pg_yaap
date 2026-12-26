@@ -2211,7 +2211,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			continue;
 		}
 
-		if (part.bypass_local_aht)
+		if (part.local_mode == HashAggLocalMode::BYPASS_AHT)
 		{
 			const uint32_t val_off = (local.layout->validity_width > 0)
 				? TupleDataLayoutValidityOffset(local.layout)
@@ -2249,7 +2249,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			part.bypass_row_count += probe_count;
 			continue;
 		}
-		if (part.freeze_local_aht)
+		if (part.local_mode == HashAggLocalMode::FROZEN_AHT)
 		{
 			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
@@ -2329,7 +2329,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			ctx, global, local, part_idx, part,
 			local.layout, local.layout_dp,
 			in, part_rows, probe_count,
-			local_flush_budget, !part.bypass_local_aht, true,
+			local_flush_budget, part.local_mode != HashAggLocalMode::BYPASS_AHT, true,
 			"local hash aggregate partition");
 		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 		for (uint16_t i = 0; i < probe_count; ++i)
@@ -2587,7 +2587,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			const uint32_t part_idx =
 				static_cast<uint32_t>(h >> local.partition_shift) & local.partition_mask;
 			HashAggPartition &part = local.local_partitions[part_idx];
-			if (part.segment_backed || part.bypass_local_aht || part.freeze_local_aht)
+			if (part.segment_backed || part.local_mode != HashAggLocalMode::PREAGGREGATE)
 			{
 				disable_fast_path();
 				return false;
@@ -2649,7 +2649,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 	{
 		const auto &tgt = local.direct_short_str_slots[g];
 		const HashAggPartition &tpart = local.local_partitions[tgt.part_idx];
-		Assert(!tpart.segment_backed && !tpart.bypass_local_aht && !tpart.freeze_local_aht);
+		Assert(!tpart.segment_backed && tpart.local_mode == HashAggLocalMode::PREAGGREGATE);
 		TupleDataCollection *ptdc = ResolveTdc(ctx.dsa, tpart.tdc_dp);
 		if (ptdc == nullptr)
 			YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");

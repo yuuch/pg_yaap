@@ -326,8 +326,9 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		bool any_segment_backed = false;
 		for (uint32_t p = 0; p < state->partition_count; ++p)
 		{
-			any_bypass |= state->local_partitions[p].bypass_local_aht;
-			any_frozen |= state->local_partitions[p].freeze_local_aht;
+			const HashAggLocalMode lmode = state->local_partitions[p].local_mode;
+			any_bypass |= (lmode == HashAggLocalMode::BYPASS_AHT);
+			any_frozen |= (lmode == HashAggLocalMode::FROZEN_AHT);
 			any_segment_backed |= state->local_partitions[p].segment_backed;
 		}
 		if (any_bypass || any_frozen)
@@ -740,7 +741,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			}
 			continue;
 		}
-		if (part.bypass_local_aht)
+		if (part.local_mode == HashAggLocalMode::BYPASS_AHT)
 		{
 			const bool has_aggs = local.layout->aggregate_count > 0;
 			const bool decimal_special_input = has_aggs && DecimalAggInputMayHaveSpecial(local.layout, in);
@@ -785,7 +786,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			part.bypass_row_count += probe_count;
 			continue;
 		}
-		if (part.freeze_local_aht)
+		if (part.local_mode == HashAggLocalMode::FROZEN_AHT)
 		{
 			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
@@ -887,7 +888,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			ctx, global, local, part_idx, part,
 			local.layout, local.layout_dp,
 			in, part_rows, probe_count,
-			local_flush_budget, !part.bypass_local_aht, true,
+			local_flush_budget, part.local_mode != HashAggLocalMode::BYPASS_AHT, true,
 			"local hash aggregate partition");
 		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 		for (uint16_t i = 0; i < probe_count; ++i)
