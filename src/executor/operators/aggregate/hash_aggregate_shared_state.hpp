@@ -47,28 +47,35 @@ struct HashAggBypassBlock
 	TupleDataCollection tdc;
 };
 
+enum class HashAggLocalMode : uint8_t
+{
+	PREAGGREGATE = 0,  /* Normal local AHT pre-aggregation */
+	FROZEN_AHT = 1,    /* Existing local AHT read-only; misses stream to bypass blocks */
+	BYPASS_AHT = 2,    /* Skip local AHT completely; append raw rows for global combine */
+};
+
 struct HashAggPartition
 {
-	LWLock      mutex;
-	dsa_pointer aht_dp;
-	dsa_pointer tdc_dp;
-	dsa_pointer segment_arena_dp;
-	uint32_t    segment_arena_id;
-	dsa_pointer segment_first_desc_dp;
-	dsa_pointer segment_desc_dp;
-	uint32_t    segment_id;
-	uint32_t    segment_generation;
-	uint32_t    segment_row_count;
-	bool        segment_backed;
-	bool        combine_done;
-	bool        all_spilled;
-	bool        bypass_local_aht;
-	bool        freeze_local_aht;
-	dsa_pointer local_spill_head_dp;
-	dsa_pointer flat_spill_extent_dp;
-	dsa_pointer bypass_head_dp;
-	dsa_pointer bypass_tail_dp;
-	uint32_t    bypass_row_count;
+	LWLock           mutex;
+	dsa_pointer      aht_dp;
+	dsa_pointer      tdc_dp;
+	dsa_pointer      segment_arena_dp;
+	uint32_t         segment_arena_id;
+	dsa_pointer      segment_first_desc_dp;
+	dsa_pointer      segment_desc_dp;
+	uint32_t         segment_id;
+	uint32_t         segment_generation;
+	uint32_t         segment_row_count;
+	bool             segment_backed;
+	bool             combine_done;
+	bool             all_spilled;
+	HashAggLocalMode local_mode;
+	uint8_t          _mode_pad;
+	dsa_pointer      local_spill_head_dp;
+	dsa_pointer      flat_spill_extent_dp;
+	dsa_pointer      bypass_head_dp;
+	dsa_pointer      bypass_tail_dp;
+	uint32_t         bypass_row_count;
 };
 
 struct HashAggSharedPayload

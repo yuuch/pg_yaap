@@ -110,19 +110,37 @@ struct HashJoinPartition {
 	uint32_t    row_count;
 };
 
+enum class HashJoinBuildMode : uint8_t {
+	FLAT_SINGLE            = 0,  /* 1 partition, flat DSA TDC */
+	FLAT_PARTITIONED       = 1,  /* >1 partitions, flat DSA TDC */
+	SEGMENTED_GLOBAL       = 2,  /* 1 partition, direct segmented TDC */
+	SEGMENTED_PARTITIONED  = 3,  /* >1 partitions, direct segmented TDC, non-paired */
+	PAIRED_PARTITION_PROBE = 4,  /* >1 partitions, direct segmented TDC, paired probe */
+};
+
+enum class HashJoinProbeMode : uint8_t {
+	FLAT_SINGLE           = 0,
+	FLAT_PARTITIONED      = 1,
+	SEGMENTED_GLOBAL      = 2,
+	SEGMENTED_PARTITIONED = 3,
+	PAIRED_BATCH          = 4,
+	PAIRED_SKEW_BATCH     = 5,
+};
+
 struct HashJoinSharedPayload {
-	LWLock           mutex;
-	uint64_t         directory_charged_bytes;
-	uint64_t         owner_tag;
-	uint32_t         local_state_slot_count;
-	uint32_t         build_partition_count;
-	uint32_t         hash_table_capacity;
-	uint8_t          radix_bits;
-	bool             combined;
-	bool             build_rows_use_keys;
-	bool             finalized;
-	bool             partition_probe_mode;
-	uint8_t          _pad0[3];
+	LWLock            mutex;
+	uint64_t          directory_charged_bytes;
+	uint64_t          owner_tag;
+	uint32_t          local_state_slot_count;
+	uint32_t          build_partition_count;
+	uint32_t          hash_table_capacity;
+	uint8_t           radix_bits;
+	bool              combined;
+	bool              build_rows_use_keys;
+	bool              finalized;
+	bool              partition_probe_mode;
+	HashJoinBuildMode build_mode;
+	uint8_t           _pad0[2];
 	pg_atomic_uint32 release_state;
 	pg_atomic_uint32 build_has_null_key;
 	pg_atomic_uint32 combine_prepare_state;
@@ -154,5 +172,72 @@ struct HashJoinSharedPayload {
 	uint8_t          build_key_range_tracked;
 	uint8_t          _key_range_pad[7];
 };
+
+inline HashJoinBuildMode
+ComputeHashJoinBuildMode(const HashJoinSharedPayload *payload) noexcept
+{
+	if (payload == nullptr)
+		return HashJoinBuildMode::FLAT_SINGLE;
+	if (payload->partition_probe_mode)
+		return HashJoinBuildMode::PAIRED_PARTITION_PROBE;
+	const bool multi = payload->build_partition_count > 1;
+	const bool segmented = payload->segmented_build || payload->direct_segmented_build;
+	if (segmented)
+		return multi ? HashJoinBuildMode::SEGMENTED_PARTITIONED
+		             : HashJoinBuildMode::SEGMENTED_GLOBAL;
+	return multi ? HashJoinBuildMode::FLAT_PARTITIONED
+	             : HashJoinBuildMode::FLAT_SINGLE;
+}
+
+inline void
+SyncHashJoinBuildMode(HashJoinSharedPayload *payload) noexcept
+{
+	if (payload != nullptr)
+		payload->build_mode = ComputeHashJoinBuildMode(payload);
+}
+
+inline HashJoinProbeMode
+ResolveHashJoinProbeMode(const HashJoinSharedPayload *payload,
+                         const HashJoinBatch *batch) noexcept
+{
+	if (batch != nullptr)
+		return (batch->is_skew_chunk != 0)
+			? HashJoinProbeMode::PAIRED_SKEW_BATCH
+			: HashJoinProbeMode::PAIRED_BATCH;
+	switch (payload->build_mode)
+	{
+		case HashJoinBuildMode::FLAT_PARTITIONED:
+			return HashJoinProbeMode::FLAT_PARTITIONED;
+		case HashJoinBuildMode::SEGMENTED_GLOBAL:
+			return HashJoinProbeMode::SEGMENTED_GLOBAL;
+		case HashJoinBuildMode::SEGMENTED_PARTITIONED:
+		case HashJoinBuildMode::PAIRED_PARTITION_PROBE:
+			return HashJoinProbeMode::SEGMENTED_PARTITIONED;
+		case HashJoinBuildMode::FLAT_SINGLE:
+		default:
+			return HashJoinProbeMode::FLAT_SINGLE;
+	}
+}
+
+inline bool
+IsPartitionedProbeMode(HashJoinProbeMode mode) noexcept
+{
+	return mode == HashJoinProbeMode::FLAT_PARTITIONED ||
+	       mode == HashJoinProbeMode::SEGMENTED_PARTITIONED;
+}
+
+inline bool
+IsSegmentedProbeMode(HashJoinProbeMode mode) noexcept
+{
+	return mode == HashJoinProbeMode::SEGMENTED_GLOBAL ||
+	       mode == HashJoinProbeMode::SEGMENTED_PARTITIONED;
+}
+
+inline bool
+IsPairedBatchProbeMode(HashJoinProbeMode mode) noexcept
+{
+	return mode == HashJoinProbeMode::PAIRED_BATCH ||
+	       mode == HashJoinProbeMode::PAIRED_SKEW_BATCH;
+}
 
 }  // namespace pg_yaap::pipeline

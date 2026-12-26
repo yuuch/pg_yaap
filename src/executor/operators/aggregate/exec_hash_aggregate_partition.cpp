@@ -685,8 +685,7 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 	part.segment_backed = false;
 	part.combine_done = false;
 	part.all_spilled = false;
-	part.bypass_local_aht = false;
-	part.freeze_local_aht = false;
+	part.local_mode = HashAggLocalMode::PREAGGREGATE;
 	part.bypass_head_dp = InvalidDsaPointer;
 	part.bypass_tail_dp = InvalidDsaPointer;
 	part.bypass_row_count = 0;
@@ -1125,8 +1124,7 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 	part.segment_backed = false;
 	part.combine_done = false;
 	part.all_spilled = false;
-	part.bypass_local_aht = false;
-	part.freeze_local_aht = false;
+	part.local_mode = HashAggLocalMode::PREAGGREGATE;
 	part.bypass_head_dp = InvalidDsaPointer;
 	part.bypass_tail_dp = InvalidDsaPointer;
 	part.bypass_row_count = 0;
@@ -1360,7 +1358,7 @@ GrowLocalTdc(ExecCtx &ctx,
 	}
 
 	part.tdc_dp = new_tdc_dp;
-	if (part.bypass_local_aht)
+	if (part.local_mode == HashAggLocalMode::BYPASS_AHT)
 	{
 		part.aht_dp = InvalidDsaPointer;
 		if (DsaPointerIsValid(old_aht_dp))
@@ -1702,7 +1700,7 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		const auto *tdc = ResolveTdc(ctx.dsa, local_part.tdc_dp);
 		if (tdc != nullptr)
 			CombineTdcIntoGlobal(ctx, global, global_part, tdc, partition_id,
-				!local_part.bypass_local_aht);
+				local_part.local_mode != HashAggLocalMode::BYPASS_AHT);
 		for (dsa_pointer bdp = local_part.bypass_head_dp; DsaPointerIsValid(bdp);)
 		{
 			auto *block = static_cast<const HashAggBypassBlock *>(dsa_get_address(ctx.dsa, bdp));
@@ -1804,14 +1802,14 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	HashAggPartition &local_part = local.local_partitions[part_idx];
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, local_part.tdc_dp);
 	AggregateHashTable *aht = ResolveAht(ctx.dsa, local_part.aht_dp);
-	if (tdc == nullptr || (!local_part.bypass_local_aht && aht == nullptr))
+	if (tdc == nullptr || (local_part.local_mode != HashAggLocalMode::BYPASS_AHT && aht == nullptr))
 		return;
 	const uint32_t prev_rows = pg_atomic_read_u32(&tdc->row_count);
 	if (prev_rows == 0)
 		return;
 
 	const bool distinct_local_mode = IsSingleCountDistinctFastPath(local.layout);
-	const bool rows_unique = !local_part.bypass_local_aht;
+	const bool rows_unique = local_part.local_mode != HashAggLocalMode::BYPASS_AHT;
 	const TupleDataLayout *local_layout = distinct_local_mode ? local.distinct_layout : local.layout;
 	const dsa_pointer local_layout_dp = distinct_local_mode ? global.distinct_layout_dp : global.layout_dp;
 
@@ -1875,9 +1873,11 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 
 	/* An oversized local partition (e.g. a single large string batch) must
 	 * release its surplus DSA instead of keeping it pinned across workers. */
-	const bool keep_bypass = local_part.bypass_local_aht;
+	const HashAggLocalMode keep_mode = local_part.local_mode == HashAggLocalMode::BYPASS_AHT
+		? HashAggLocalMode::BYPASS_AHT
+		: HashAggLocalMode::PREAGGREGATE;
 	ReleasePartitionBacking(ctx, local_part);
-	local_part.bypass_local_aht = keep_bypass;
+	local_part.local_mode = keep_mode;
 	const uint32_t init_rows = local.initial_partition_rows > 0
 		? local.initial_partition_rows : 256u;
 	const uint32_t init_heap = TupleDataCollectionDefaultHeapCapacity(local_layout, init_rows);
@@ -1886,7 +1886,7 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	auto *fresh_tdc = ResolveTdc(ctx.dsa, local_part.tdc_dp);
 	TupleDataCollectionInit(fresh_tdc, init_rows, local_layout->row_width,
 		local_layout_dp, init_heap);
-	if (!keep_bypass)
+	if (keep_mode != HashAggLocalMode::BYPASS_AHT)
 	{
 		AggregateHashTable *fresh_aht = nullptr;
 		AllocAhtForTdc(ctx, local_part.tdc_dp, init_rows, &local_part.aht_dp, &fresh_aht);
