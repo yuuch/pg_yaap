@@ -30,7 +30,7 @@ CanUsePerfectHashBatch(const ExecHashJoin &join,
                        int64_t &out_min,
                        uint32_t &out_range)
 {
-	if (build == nullptr || !build->direct_segmented_build ||
+	if (build == nullptr || !IsHashJoinSegmentedBuild(build) ||
 	    build->build_key_range_tracked == 0 ||
 	    build->build_non_null_key_rows == 0 || plan_rows == 0 ||
 	    build->build_non_null_key_rows > plan_rows || join.null_keys_match())
@@ -659,7 +659,7 @@ ExecuteBuildPrepInitInWorker(ExecCtx &ctx, ExecHashJoin &join)
 	auto *build = BuildPayload(ctx, join);
 	if (build == nullptr || !build->finalized)
 		YAAP_ERROR("pg_yaap: hybrid build prep ran before build finalize completed");
-	if (!build->direct_segmented_build || build->build_partition_count <= 1)
+	if (!IsHashJoinSegmentedBuild(build) || build->build_partition_count <= 1)
 		YAAP_ERROR("pg_yaap: hybrid hash join requires a radix-segmented equality-key build");
 
 	const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {

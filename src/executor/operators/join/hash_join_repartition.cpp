@@ -631,8 +631,9 @@ CreateSkewChunkBatch(ExecCtx &ctx,
 	};
 	const dsa_pointer dp = CreateSubPartitionBatch(ctx, join, build, p, chunk_item);
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
-	batch->is_skew_chunk = (p->skew_chunk_count > 1) ? 1 : 0;
-	batch->is_final_skew_chunk = is_final ? 1 : 0;
+	batch->batch_kind = (p->skew_chunk_count <= 1)
+		? HashJoinBatchKind::NORMAL
+		: (is_final ? HashJoinBatchKind::SKEW_FINAL : HashJoinBatchKind::SKEW_INTERMEDIATE);
 	batch->skew_probe_state_dp = (p->skew_chunk_count > 1) ? p->skew_probe_state_dp : InvalidDsaPointer;
 	batch->skew_probe_state_words = (p->skew_chunk_count > 1) ? p->skew_probe_state_words : 0;
 

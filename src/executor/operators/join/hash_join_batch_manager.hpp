@@ -231,7 +231,7 @@ ForEachBuildPartitionSegment(ExecCtx &ctx,
                              bool needed_only,
                              Callback callback)
 {
-	if (!build->direct_segmented_build || build->build_partition_count <= 1)
+	if (!IsHashJoinSegmentedBuild(build) || build->build_partition_count <= 1)
 		return;
 	auto *registry = static_cast<HashJoinLocalBuildRegistryEntry *>(
 		dsa_get_address(ctx.dsa, build->local_build_registry_dp));

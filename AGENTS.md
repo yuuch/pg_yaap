@@ -28,6 +28,7 @@ The optimizer-owned `PhysicalOperator` tree (`OptimizerPlanBundle`) compiled dir
 - PostgreSQL-specific integration should remain isolated where practical for version compatibility, correctness, and testability.
 - Do not introduce abstractions solely for hypothetical non-PostgreSQL hosts.
 - Prefer concrete implementations over speculative extensibility.
+- Represent mutually exclusive operator/execution modes and phases with a single explicit `enum class` rather than stacking interacting `bool` flags across shared payloads or hot-path state machines.
 - Preserve existing execution performance and PostgreSQL semantic compatibility throughout the refactoring.
 
 ---

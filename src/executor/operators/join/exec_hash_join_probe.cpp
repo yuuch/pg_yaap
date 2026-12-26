@@ -165,7 +165,7 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 	local.slot = chosen_slot;
 	local.slot_end = chosen_slot + 1;
 	local.skew_slot_rows_read = 0;
-	if (batch->is_skew_chunk != 0 && DsaPointerIsValid(p->skew_saved_base_ords_dp) &&
+	if (IsSkewBatch(batch) && DsaPointerIsValid(p->skew_saved_base_ords_dp) &&
 		chosen_slot < p->slots) {
 		const auto *ords = static_cast<const uint64_t *>(
 			dsa_get_address(ctx.dsa, p->skew_saved_base_ords_dp));
@@ -218,7 +218,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 		? static_cast<const HashJoinBatch *>(dsa_get_address(ctx.dsa, local.batch_dp))
 		: nullptr;
 	const bool keep_probe_segments =
-		(batch != nullptr && batch->is_skew_chunk != 0 && batch->is_final_skew_chunk == 0);
+		(batch != nullptr && batch->batch_kind == HashJoinBatchKind::SKEW_INTERMEDIATE);
 	const uint64_t chunk_start_ord = local.skew_slot_base_ord + local.skew_slot_rows_read;
 	local.chunk->reset();
 	while (local.chunk->count < PIPELINE_DEFAULT_CHUNK_SIZE && local.slot < local.slot_end) {
@@ -265,7 +265,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 	}
 	if (local.chunk->count != 0) {
 		local.skew_slot_rows_read += local.chunk->count;
-		if (batch != nullptr && batch->is_skew_chunk != 0 && local.join_state != nullptr)
+		if (IsSkewBatch(batch) && local.join_state != nullptr)
 			join.SetProbeBatchChunkOrdinalBase(*local.join_state, chunk_start_ord);
 	}
 	return local.chunk->count != 0;
