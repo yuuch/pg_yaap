@@ -4,228 +4,204 @@ namespace pg_yaap::compiler_detail {
 
 namespace {
 
-bool
-IsRangeJoinSupportedPhys(yaap::core::PhysicalType phys) noexcept
-{
-	switch (yaap::core::CanonicalBankType(phys))
-	{
-		case yaap::core::PhysicalType::INT8:
-		case yaap::core::PhysicalType::INT16:
-		case yaap::core::PhysicalType::INT32:
-		case yaap::core::PhysicalType::UINT32:
-		case yaap::core::PhysicalType::INT64:
-		case yaap::core::PhysicalType::INT128:
-		case yaap::core::PhysicalType::FLOAT32:
-		case yaap::core::PhysicalType::FLOAT64:
-		case yaap::core::PhysicalType::STRING:
-			return true;
-		default:
-			return false;
-	}
-}
-
-bool
-ParseRangeJoinCmpOp(const std::string &fn, pipeline::RangeJoinCmpOp &out_op) noexcept
-{
-	if (fn == "<")
-	{
-		out_op = pipeline::RangeJoinCmpOp::LT;
-		return true;
-	}
-	if (fn == "<=")
-	{
-		out_op = pipeline::RangeJoinCmpOp::LE;
-		return true;
-	}
-	if (fn == ">")
-	{
-		out_op = pipeline::RangeJoinCmpOp::GT;
-		return true;
-	}
-	if (fn == ">=")
-	{
-		out_op = pipeline::RangeJoinCmpOp::GE;
-		return true;
-	}
-	return false;
-}
-
 pipeline::RangeJoinCmpOp
-FlipRangeJoinCmpOp(pipeline::RangeJoinCmpOp op) noexcept
+MapRangeJoinCmpOp(yaap::PhysicalRangeCmpOp op) noexcept
 {
 	switch (op)
 	{
-		case pipeline::RangeJoinCmpOp::LT: return pipeline::RangeJoinCmpOp::GT;
-		case pipeline::RangeJoinCmpOp::LE: return pipeline::RangeJoinCmpOp::GE;
-		case pipeline::RangeJoinCmpOp::GT: return pipeline::RangeJoinCmpOp::LT;
-		case pipeline::RangeJoinCmpOp::GE: return pipeline::RangeJoinCmpOp::LE;
+		case yaap::PhysicalRangeCmpOp::LT: return pipeline::RangeJoinCmpOp::LT;
+		case yaap::PhysicalRangeCmpOp::LE: return pipeline::RangeJoinCmpOp::LE;
+		case yaap::PhysicalRangeCmpOp::GT: return pipeline::RangeJoinCmpOp::GT;
+		case yaap::PhysicalRangeCmpOp::GE: return pipeline::RangeJoinCmpOp::GE;
 	}
-	return op;
+	return pipeline::RangeJoinCmpOp::LT;
 }
 
 }  // namespace
 
 bool
-TryCompileRangeJoinNode(
-	const std::vector<Expression *> &residuals,
-	const std::vector<yaap::PhysicalOperator::OutputColumn> &probe_outputs,
-	const std::vector<ColumnRef> &probe_cols,
-	const std::vector<ColumnSchema> &probe_schema,
-	const std::vector<yaap::PhysicalOperator::OutputColumn> &build_outputs,
-	const std::vector<ColumnRef> &build_cols,
-	const std::vector<ColumnSchema> &build_schema,
-	std::vector<ColumnRef> &requested_output_cols,
-	const std::vector<HashJoinOutputColumnDesc> &output_mappings,
-	std::vector<ColumnSchema> &output_schema,
-	std::vector<yaap::PhysicalOperator::OutputColumn> &output_bindings,
-	uint32_t probe_pid,
-	uint32_t build_pid,
-	bool gate_probe_on_empty_build,
-	bool gate_probe_subpipelines,
-	uint32_t probe_first_pid,
-	uint32_t probe_end_pid,
-	uint32_t max_rows,
-	LoweringContext &lctx,
-	CompiledStream &out)
+CompileRangeJoinNode(const PhysicalRangeJoin &join,
+                     LoweringContext &lctx,
+                     CompiledStream &out)
 {
-	if (residuals.empty() || output_mappings.empty() || lctx.builder == nullptr)
+	if (join.children.size() != 2 || join.children[0] == nullptr ||
+	    join.children[1] == nullptr || lctx.builder == nullptr ||
+	    join.range_preds.empty() || join.range_preds.size() > 2)
 		return false;
 
-	struct ExtractedRangePred {
-		uint16_t                 probe_slot = 0;
-		ColumnRef                build_ref{};
-		pipeline::RangeJoinCmpOp cmp_op = pipeline::RangeJoinCmpOp::LT;
-		uint32_t                 collation_oid = 0;
-	};
+	const bool swap_sides = join.build_left;
+	uint32_t left_first_pid = 0;
+	uint32_t left_end_pid = 0;
+	uint32_t right_first_pid = 0;
+	uint32_t right_end_pid = 0;
+	bool has_delim_correlation = false;
 
-	std::vector<ExtractedRangePred> extracted;
-	std::vector<Expression *> remaining_residuals;
-	extracted.reserve(2);
-	remaining_residuals.reserve(residuals.size());
-
-	auto resolve_side = [&](const BoundColumnRefExpression *bref,
-							bool &is_probe,
-							ColumnRef &out_ref,
-							const ColumnSchema *&out_col) -> bool {
-		if (bref == nullptr)
-			return false;
-		if (LookupNamedExprInputColumn(bref, &probe_outputs, probe_cols, probe_schema, out_ref, out_col) && out_col != nullptr)
-		{
-			is_probe = true;
-			return true;
-		}
-		if (LookupNamedExprInputColumn(bref, &build_outputs, build_cols, build_schema, out_ref, out_col) && out_col != nullptr)
-		{
-			is_probe = false;
-			return true;
-		}
-		if (LookupBindingColumn(bref->binding, probe_cols, probe_schema, out_ref, out_col) && out_col != nullptr)
-		{
-			is_probe = true;
-			return true;
-		}
-		if (LookupBindingColumn(bref->binding, build_cols, build_schema, out_ref, out_col) && out_col != nullptr)
-		{
-			is_probe = false;
-			return true;
-		}
-		return false;
-	};
-
-	for (Expression *expr : residuals)
+	CompiledStream left_child;
+	CompiledStream right_child;
 	{
-		bool matched = false;
-		if (extracted.size() < 2 && expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION)
+		const bool parent_streaming_limit = lctx.under_streaming_limit;
+		left_first_pid = lctx.builder->NumPipelines();
 		{
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			pipeline::RangeJoinCmpOp cmp_op = pipeline::RangeJoinCmpOp::LT;
-			if (fn->children.size() == 2 &&
-				fn->children[0] != nullptr && fn->children[1] != nullptr &&
-				fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
-				fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
-				ParseRangeJoinCmpOp(fn->function_name, cmp_op))
+			ScopedBoolOverride left_limit_guard(
+				lctx.under_streaming_limit,
+				swap_sides ? false : parent_streaming_limit);
+			if (!CompileOptimizerNode(*join.children[0], lctx, left_child) || !left_child.valid())
+				return false;
+		}
+		left_end_pid = lctx.builder->NumPipelines();
+
+		const bool need_delim_spool = join.delim_join &&
+			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		uint32_t delim_producer_pid = kInvalidDraftPipeline;
+		yaap::core::RelOffset delim_layout_off{};
+		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
+		if (need_delim_spool)
+		{
+			TupleDataLayoutSpec layout{};
+			if (!BuildHashGroupLayout(left_child.cols, left_child.cols, left_child.schema, {}, {}, {}, layout))
+				return false;
+			pipeline::TupleDataLayoutEnableValidity(&layout);
+			delim_layout_off = PackTupleDataLayout(lctx.builder->arena(), layout);
+			if (delim_layout_off.empty())
+				return false;
+			delim_producer_pid = left_child.pipeline_id;
+			const pipeline::OperatorId mat_sink_op_id = lctx.builder->AllocOperatorId();
+			delim_channel_id = lctx.builder->AllocChannel(
+				mat_sink_op_id, pipeline::SharedPayloadKind::MATERIALIZE);
+			pipeline::OpDescriptor mat_sink{};
+			mat_sink.kind = pipeline::OpKind::MATERIALIZE;
+			mat_sink.operator_id = mat_sink_op_id;
+			mat_sink.shared_channel_id = delim_channel_id;
+			mat_sink.secondary_channel_id = pipeline::kInvalidRuntimeId;
+			mat_sink.body.materialize.layout = delim_layout_off;
+			lctx.builder->SetSinkPrebuilt(delim_producer_pid, mat_sink);
+
+			pipeline::OpDescriptor mat_src{};
+			mat_src.kind = pipeline::OpKind::MATERIALIZE;
+			mat_src.operator_id = lctx.builder->AllocOperatorId();
+			mat_src.shared_channel_id = delim_channel_id;
+			mat_src.secondary_channel_id = pipeline::kInvalidRuntimeId;
+			mat_src.body.materialize.layout = delim_layout_off;
+			left_child.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
+			lctx.builder->AddDependency(left_child.pipeline_id, delim_producer_pid);
+		}
+		has_delim_correlation = need_delim_spool || join.delim_join ||
+			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		ScopedDelimScope delim_scope(
+			lctx, need_delim_spool ? join.children[0].get() : nullptr,
+			&left_child, delim_producer_pid, delim_layout_off, delim_channel_id);
+		right_first_pid = lctx.builder->NumPipelines();
+		{
+			ScopedBoolOverride right_limit_guard(
+				lctx.under_streaming_limit,
+				swap_sides ? parent_streaming_limit : false);
+			if (!CompileOptimizerNode(*join.children[1], lctx, right_child) || !right_child.valid())
+				return false;
+		}
+		right_end_pid = lctx.builder->NumPipelines();
+		if (need_delim_spool)
+		{
+			lctx.builder->AddGateChannel(left_child.pipeline_id, delim_channel_id);
+			for (uint32_t rpid = right_first_pid; rpid < right_end_pid; ++rpid)
 			{
-				const auto *lhs_ref = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
-				const auto *rhs_ref = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
-				bool lhs_is_probe = false;
-				bool rhs_is_probe = false;
-				ColumnRef lhs_col_ref{};
-				ColumnRef rhs_col_ref{};
-				const ColumnSchema *lhs_col = nullptr;
-				const ColumnSchema *rhs_col = nullptr;
-				if (resolve_side(lhs_ref, lhs_is_probe, lhs_col_ref, lhs_col) &&
-					resolve_side(rhs_ref, rhs_is_probe, rhs_col_ref, rhs_col) &&
-					lhs_is_probe != rhs_is_probe)
-				{
-					const BoundColumnRefExpression *probe_bref = lhs_is_probe ? lhs_ref : rhs_ref;
-					const BoundColumnRefExpression *build_bref = lhs_is_probe ? rhs_ref : lhs_ref;
-					const ColumnSchema *probe_col = lhs_is_probe ? lhs_col : rhs_col;
-					const ColumnSchema *build_col = lhs_is_probe ? rhs_col : lhs_col;
-					const ColumnRef build_cref = lhs_is_probe ? rhs_col_ref : lhs_col_ref;
-					if (!lhs_is_probe)
-						cmp_op = FlipRangeJoinCmpOp(cmp_op);
-
-					bool types_compatible =
-						IsRangeJoinSupportedPhys(probe_col->storage_phys) &&
-						probe_col->storage_phys == build_col->storage_phys &&
-						pg_yaap::pipeline::ColumnSchemaIsDecimal(*probe_col) ==
-							pg_yaap::pipeline::ColumnSchemaIsDecimal(*build_col) &&
-						pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*probe_col) ==
-							pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*build_col) &&
-						SchemaLogicalType(*probe_col).id == SchemaLogicalType(*build_col).id;
-
-					if (types_compatible && pg_yaap::pipeline::ColumnSchemaIsDecimal(*probe_col))
-					{
-						int8_t ps = 0;
-						int8_t bs = 0;
-						types_compatible = ColumnNumericScale(*probe_col, ps) &&
-										   ColumnNumericScale(*build_col, bs) &&
-										   ps == bs;
-					}
-
-					uint32_t coll = 0;
-					if (types_compatible)
-					{
-						const uint32_t probe_coll = NormalizeSortCollationOid(probe_bref->return_type, probe_col->logical_type);
-						const uint32_t build_coll = NormalizeSortCollationOid(build_bref->return_type, build_col->logical_type);
-						if (probe_coll == build_coll)
-							coll = probe_coll;
-						else
-							types_compatible = false;
-					}
-
-					if (types_compatible)
-					{
-						ExtractedRangePred ep{};
-						ep.probe_slot = probe_col->chunk_slot;
-						ep.build_ref = build_cref;
-						ep.cmp_op = cmp_op;
-						ep.collation_oid = coll;
-						extracted.push_back(ep);
-						matched = true;
-					}
-				}
+				if (rpid == delim_producer_pid ||
+				    lctx.builder->DependsOnMeta(delim_producer_pid, rpid))
+					continue;
+				lctx.builder->AddDependency(rpid, delim_producer_pid);
+				lctx.builder->AddGateChannel(rpid, delim_channel_id);
 			}
 		}
-		if (!matched)
-			remaining_residuals.push_back(expr);
 	}
 
-	if (extracted.empty())
+	const auto &probe_cols = swap_sides ? right_child.cols : left_child.cols;
+	const auto &probe_schema = swap_sides ? right_child.schema : left_child.schema;
+	const auto &probe_outputs = swap_sides ? right_child.outputs : left_child.outputs;
+	const auto &build_cols = swap_sides ? left_child.cols : right_child.cols;
+	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
+	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
+	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
+	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
+
+	std::vector<ColumnRef> raw_output_cols = probe_cols;
+	raw_output_cols.insert(raw_output_cols.end(), build_cols.begin(), build_cols.end());
+	std::vector<yaap::PhysicalOperator::OutputColumn> raw_output_bindings = probe_outputs;
+	raw_output_bindings.insert(raw_output_bindings.end(), build_outputs.begin(), build_outputs.end());
+
+	std::vector<ColumnRef> requested_output_cols;
+	for (const auto &oc : join.outputs)
+	{
+		for (const ColumnRef &cand : raw_output_cols)
+		{
+			if (oc.binding == cand)
+			{
+				AppendUniqueColumnRef(cand, requested_output_cols);
+				break;
+			}
+		}
+	}
+	if (requested_output_cols.empty())
+		requested_output_cols = raw_output_cols;
+
+	std::vector<HashJoinOutputColumnDesc> output_mappings;
+	std::vector<ColumnSchema> output_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> output_bindings;
+	if (!BuildHashJoinOutputMappings(
+			requested_output_cols, probe_cols, probe_schema,
+			build_cols, build_schema, output_mappings, output_schema, false, nullptr) ||
+	    output_mappings.empty() ||
+	    !BuildOrderedOutputBindingsForRefs(
+			requested_output_cols, raw_output_cols, raw_output_bindings, output_bindings))
 		return false;
 
 	std::vector<HashJoinFilterInputDesc> filter_inputs;
 	yaap::core::ExprProgram filter_program;
-	if (!remaining_residuals.empty() &&
-		!TryBuildJoinFilterProgram(remaining_residuals,
-								   probe_outputs, probe_cols, probe_schema,
-								   build_outputs, build_cols, build_schema,
-								   lctx.runtime_resolver,
-								   lctx.runtime_param_binder,
-								   lctx.expr_cache,
-								   filter_inputs, filter_program))
+	std::vector<Expression *> deferred_post_join_filters;
+	if (!join.residual_filters.empty() &&
+	    !TryBuildJoinFilterProgram(
+			join.residual_filters,
+			probe_outputs, probe_cols, probe_schema,
+			build_outputs, build_cols, build_schema,
+			lctx.runtime_resolver,
+			lctx.runtime_param_binder,
+			lctx.expr_cache,
+			filter_inputs, filter_program))
 	{
-		return false;
+		filter_inputs.clear();
+		filter_program = yaap::core::ExprProgram{};
+		deferred_post_join_filters = join.residual_filters;
+		std::vector<ColumnRef> res_refs;
+		for (Expression *res_expr : deferred_post_join_filters)
+			CollectReferencedColumns(res_expr, res_refs);
+		bool added_col = false;
+		for (const ColumnRef &rref : res_refs)
+		{
+			bool present = false;
+			for (const ColumnRef &req : requested_output_cols)
+				if (req == rref) { present = true; break; }
+			if (present)
+				continue;
+			for (const ColumnRef &raw : raw_output_cols)
+			{
+				if (raw == rref)
+				{
+					requested_output_cols.push_back(raw);
+					added_col = true;
+					break;
+				}
+			}
+		}
+		if (added_col)
+		{
+			output_mappings.clear();
+			output_schema.clear();
+			output_bindings.clear();
+			if (!BuildHashJoinOutputMappings(
+					requested_output_cols, probe_cols, probe_schema,
+					build_cols, build_schema, output_mappings, output_schema, false, nullptr) ||
+			    !BuildOrderedOutputBindingsForRefs(
+					requested_output_cols, raw_output_cols, raw_output_bindings, output_bindings))
+				return false;
+		}
 	}
 
 	std::vector<ColumnRef> build_payload_refs;
@@ -244,13 +220,28 @@ TryCompileRangeJoinNode(
 		return false;
 
 	pipeline::RangeJoinPredDesc rj_preds[2]{};
-	for (size_t k = 0; k < extracted.size(); ++k)
+	for (size_t k = 0; k < join.range_preds.size(); ++k)
 	{
-		AppendUniqueColumnRef(extracted[k].build_ref, build_payload_refs);
+		const auto *probe_bref = dynamic_cast<const BoundColumnRefExpression *>(join.range_preds[k].probe_expr);
+		const auto *build_bref = dynamic_cast<const BoundColumnRefExpression *>(join.range_preds[k].build_expr);
+		if (probe_bref == nullptr || build_bref == nullptr)
+			return false;
+		ColumnRef probe_ref{};
+		ColumnRef build_ref{};
+		const ColumnSchema *probe_col = nullptr;
+		const ColumnSchema *build_col = nullptr;
+		if ((!LookupNamedExprInputColumn(probe_bref, &probe_outputs, probe_cols, probe_schema, probe_ref, probe_col) || probe_col == nullptr) &&
+		    (!LookupBindingColumn(probe_bref->binding, probe_cols, probe_schema, probe_ref, probe_col) || probe_col == nullptr))
+			return false;
+		if ((!LookupNamedExprInputColumn(build_bref, &build_outputs, build_cols, build_schema, build_ref, build_col) || build_col == nullptr) &&
+		    (!LookupBindingColumn(build_bref->binding, build_cols, build_schema, build_ref, build_col) || build_col == nullptr))
+			return false;
+
+		AppendUniqueColumnRef(build_ref, build_payload_refs);
 		uint16_t build_col_idx = UINT16_MAX;
 		for (size_t i = 0; i < build_payload_refs.size(); ++i)
 		{
-			if (build_payload_refs[i] == extracted[k].build_ref)
+			if (build_payload_refs[i] == build_ref)
 			{
 				build_col_idx = static_cast<uint16_t>(i);
 				break;
@@ -258,16 +249,17 @@ TryCompileRangeJoinNode(
 		}
 		if (build_col_idx == UINT16_MAX)
 			return false;
-		rj_preds[k].probe_chunk_slot = extracted[k].probe_slot;
+
+		rj_preds[k].probe_chunk_slot = probe_col->chunk_slot;
 		rj_preds[k].build_col_idx = build_col_idx;
-		rj_preds[k].cmp_op = extracted[k].cmp_op;
-		rj_preds[k].collation_oid = extracted[k].collation_oid;
+		rj_preds[k].cmp_op = MapRangeJoinCmpOp(join.range_preds[k].cmp_op);
+		rj_preds[k].collation_oid = join.range_preds[k].collation_tag;
 	}
 
 	std::vector<ColumnSchema> build_payload_schema_storage;
 	TupleDataLayoutSpec build_payload_layout;
 	if (!BuildOrderedSchemaForRefs(build_payload_refs, build_cols, build_schema, build_payload_schema_storage) ||
-		!BuildColumnOnlyLayout(build_payload_schema_storage, build_payload_layout))
+	    !BuildColumnOnlyLayout(build_payload_schema_storage, build_payload_layout))
 		return false;
 
 	auto &arena = lctx.builder->arena();
@@ -276,6 +268,12 @@ TryCompileRangeJoinNode(
 	const auto filter_inputs_slice = arena.AppendSlice(filter_inputs.data(), filter_inputs.size());
 	if (right_payload_layout_off.empty() || output_columns_slice.empty())
 		return false;
+
+	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
+	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
+	const size_t build_rows = swap_sides
+		? join.children[0]->estimated_cardinality
+		: join.children[1]->estimated_cardinality;
 
 	const pipeline::OperatorId rj_op_id = lctx.builder->AllocOperatorId();
 	const pipeline::SharedChannelId rj_ch_id = lctx.builder->AllocChannel(rj_op_id);
@@ -293,11 +291,26 @@ TryCompileRangeJoinNode(
 	rj_desc.body.range_join.filter_program = arena.PackExprProgram(filter_program);
 	rj_desc.body.range_join.preds[0] = rj_preds[0];
 	rj_desc.body.range_join.preds[1] = rj_preds[1];
-	rj_desc.body.range_join.n_preds = static_cast<uint8_t>(extracted.size());
-	rj_desc.body.range_join.max_rows = max_rows;
+	rj_desc.body.range_join.n_preds = static_cast<uint8_t>(join.range_preds.size());
+	rj_desc.body.range_join.max_rows = EstimateHashJoinBuildRows(build_rows);
 
 	lctx.builder->SetSinkPrebuilt(build_pid, rj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
+
+	const bool rj_build_is_gate =
+		build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
+	const bool rj_probe_non_throwing =
+		probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
+	const bool gate_probe_on_empty_build = !has_delim_correlation &&
+		probe_source_op != nullptr &&
+		(swap_sides || rj_build_is_gate || rj_probe_non_throwing);
+	const bool gate_probe_subpipelines = gate_probe_on_empty_build &&
+		(!rj_probe_non_throwing ||
+		 (build_source_op != nullptr &&
+		  (build_source_op->estimated_cardinality <= 1 ||
+		   rj_build_is_gate ||
+		   HasPhysicalCrossProduct(*probe_source_op))));
+
 	if (gate_probe_on_empty_build)
 	{
 		for (uint32_t mpid : lctx.builder->MetaPipelineMembers(probe_pid))
@@ -307,6 +320,8 @@ TryCompileRangeJoinNode(
 		}
 		if (gate_probe_subpipelines)
 		{
+			const uint32_t probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
+			const uint32_t probe_end_pid = swap_sides ? right_end_pid : left_end_pid;
 			for (uint32_t gpid = probe_first_pid; gpid < probe_end_pid; ++gpid)
 			{
 				if (gpid == build_pid || lctx.builder->DependsOnMeta(build_pid, gpid))
@@ -319,10 +334,10 @@ TryCompileRangeJoinNode(
 	lctx.builder->AppendMidOpPrebuilt(probe_pid, rj_desc);
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		pg_yaap::host_ops::TraceLogf("pg_yaap: compiled RANGE_JOIN (%s) n_preds=%zu remaining_residuals=%zu build_cols=%zu",
-			 extracted.size() == 2 ? "IEJoin" : "PMJ",
-			 extracted.size(),
-			 remaining_residuals.size(),
+		pg_yaap::host_ops::TraceLogf("pg_yaap: compiled RANGE_JOIN (%s) n_preds=%zu residuals=%zu build_cols=%zu",
+			 join.range_preds.size() == 2 ? "IEJoin" : "PMJ",
+			 join.range_preds.size(),
+			 join.residual_filters.size(),
 			 build_payload_refs.size());
 
 	out.pipeline_id = probe_pid;
@@ -330,6 +345,11 @@ TryCompileRangeJoinNode(
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
 	out.estimated_groups = 0;
+	if (!deferred_post_join_filters.empty())
+	{
+		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, lctx, out))
+			return false;
+	}
 	return true;
 }
 

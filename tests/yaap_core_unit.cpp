@@ -4272,7 +4272,7 @@ TestOptimizerExplicitStatsProvider()
 		}
 	};
 
-	auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1001, "t");
+	auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1001, "t");
 	get->SetBaseCardinality(10);
 	get->output_names = {"k"};
 	get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5369,7 +5369,7 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 	auto make_get = [](size_t tbl_idx, const char *name,
 					   std::initializer_list<std::pair<const char *, LogicalType>> cols) {
 		auto g = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{tbl_idx}, static_cast<int>(tbl_idx),
+			yaap::TableIndex{tbl_idx},
 			static_cast<unsigned int>(1000 + tbl_idx), name);
 		size_t i = 0;
 		for (const auto &kv : cols)
@@ -5654,7 +5654,7 @@ TestReviewFixesPass0FusionAndNonThrowing()
 
 	auto make_sales_get = [](size_t tidx) {
 		auto g = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{tidx}, static_cast<int>(tidx), 2001U, "sales");
+			yaap::TableIndex{tidx}, 2001U, "sales");
 		g->SetBaseCardinality(100000);
 		g->output_names = {"tag", "qty", "price"};
 		g->output_types = {
@@ -5707,7 +5707,7 @@ TestReviewFixesPass0FusionAndNonThrowing()
 	{
 		size_t next_ti = 1;
 		auto base = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{next_ti++}, 1, 3001U, "reason");
+			yaap::TableIndex{next_ti++}, 3001U, "reason");
 		base->SetBaseCardinality(1);
 		base->output_names = {"r_sk"};
 		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6322,7 +6322,7 @@ TestArchAuditRemediationInvariants()
 		host_eq_expr->children[1]->return_type = vc_casefold;
 		assert(!yaap::CanPropagateNativeEquality(host_eq_expr.get()));
 
-		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1000, "t");
+		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1000, "t");
 		get->filters.push_back(host_eq_expr->Copy());
 		std::map<yaap::BindingKey, const yaap::BoundConstantExpression *> known;
 		yaap::CollectKnownOutputConstants(get.get(), known);

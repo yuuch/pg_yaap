@@ -357,7 +357,7 @@ CompileWindowNode(const PhysicalWindow &window,
 		if (!order_key_descs.empty() && order_key_descs[0].col_idx < effective_schema.size())
 		{
 			const ColumnSchema &ok_cs = effective_schema[order_key_descs[0].col_idx];
-			uint32_t resolved_oid = pg_yaap::host_ops::PgTypeOidForLogicalType(ok_cs.logical_type);
+			uint32_t resolved_oid = pg_yaap::host_ops::BuildColumnCodecSpec(ok_cs.logical_type, reg).host_type_tag;
 			if (resolved_oid == 0)
 				resolved_oid = ok_cs.type_oid;
 			desc.order_key_type_oid = resolved_oid;
@@ -712,78 +712,7 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (input_layout_off.empty() || wf_descs_slice.empty())
 		return false;
 
-	auto arg_matches_order_key = [&](const pg_yaap::pipeline::WindowFuncDesc &wf) -> bool {
-		if (wf.arg_col_idx == UINT16_MAX)
-			return false;
-		const bool is_str = (yaap::core::CanonicalBankType(wf.out_storage_phys) == yaap::core::PhysicalType::STRING);
-		for (const auto &ok : order_key_descs)
-		{
-			if (ok.col_idx == wf.arg_col_idx && (!is_str || ok.collation_oid == wf.arg_collation_oid))
-				return true;
-		}
-		return false;
-	};
-	auto is_streaming_window_eligible = [&]() -> bool {
-		if (order_key_descs.empty() || window.rank_limit > 0)
-			return false;
-		for (const auto &wf : wf_descs)
-		{
-			if (wf.frame_exclude != pg_yaap::pipeline::WindowFrameExcludeDesc::NO_OTHERS)
-				return false;
-			switch (wf.kind)
-			{
-				case pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER:
-				case pg_yaap::pipeline::WindowFuncKind::RANK:
-				case pg_yaap::pipeline::WindowFuncKind::DENSE_RANK:
-					if (wf.filter_col_idx != UINT16_MAX)
-						return false;
-					break;
-				case pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE:
-					if (wf.filter_col_idx != UINT16_MAX)
-						return false;
-					if (wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
-						return false;
-					if (wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW &&
-					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::OFFSET_FOLLOWING &&
-					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
-						return false;
-					if (wf.frame_end == pg_yaap::pipeline::WindowFrameBoundDesc::OFFSET_FOLLOWING &&
-					    wf.end_offset > (std::numeric_limits<int64_t>::max() / 2))
-						return false;
-					break;
-				case pg_yaap::pipeline::WindowFuncKind::LAG:
-					if (wf.filter_col_idx != UINT16_MAX || wf.lag_offset < 0 || wf.lag_offset > 1024)
-						return false;
-					break;
-				case pg_yaap::pipeline::WindowFuncKind::MIN:
-				case pg_yaap::pipeline::WindowFuncKind::MAX:
-					if (wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
-					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW)
-						return false;
-					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS &&
-					    !(wf.frame_mode == pg_yaap::pipeline::WindowFrameModeDesc::RANGE &&
-					      arg_matches_order_key(wf)))
-						return false;
-					break;
-				case pg_yaap::pipeline::WindowFuncKind::SUM:
-				case pg_yaap::pipeline::WindowFuncKind::AVG:
-					if (yaap::core::CanonicalBankType(wf.out_storage_phys) == yaap::core::PhysicalType::STRING)
-						return false;
-					[[fallthrough]];
-				case pg_yaap::pipeline::WindowFuncKind::COUNT:
-					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS ||
-					    wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
-					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW)
-						return false;
-					break;
-				default:
-					return false;
-			}
-		}
-		return true;
-	};
-
-	if (is_streaming_window_eligible())
+	if (window.exec_mode == yaap::PhysicalWindowExecMode::STREAMING)
 	{
 		yaap::core::RelSlice<SortKeyDesc> combined_order_keys_slice = order_keys_slice;
 		uint16_t combined_n_order_keys = static_cast<uint16_t>(order_key_descs.size());

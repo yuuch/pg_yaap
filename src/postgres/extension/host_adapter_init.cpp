@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include "common/exec_host_ops.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
@@ -44,12 +45,6 @@ HostTraceEnabled()
 }
 
 uint32_t
-HostPgTypeOidForLogicalType(const yaap::core::LogicalType &type) noexcept
-{
-	return static_cast<uint32_t>(yaap::postgres::PgEdgeCodec::PgTypeOidForLogicalType(type));
-}
-
-uint32_t
 HostElementOidForArrayOid(uint32_t array_oid)
 {
 	return static_cast<uint32_t>(
@@ -65,6 +60,27 @@ HostBindLogicalTypeFallback(uint32_t type_oid,
 {
 	return yaap::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
 		static_cast<Oid>(type_oid), typmod, storage_phys, is_single_byte_char, is_decimal);
+}
+
+bool
+HostUnpackIndexKeyBinding(const void *host_key_binding,
+                          pg_yaap::HostIndexKeyBindingInfo &out_info) noexcept
+{
+	const auto *kb = yaap::postgres::ExtractPgIndexKeyBinding(host_key_binding);
+	if (kb == nullptr)
+		return false;
+	out_info = pg_yaap::HostIndexKeyBindingInfo{};
+	out_info.strategy_num = kb->strategy_num;
+	out_info.subtype_oid = kb->subtype_oid;
+	out_info.collation_oid = kb->collation_oid;
+	out_info.op_func_oid = kb->op_func_oid;
+	out_info.rhs_type_oid = kb->rhs_type_oid;
+	out_info.rhs_typmod = kb->rhs_typmod;
+	out_info.rhs_typlen = kb->rhs_typlen;
+	out_info.rhs_typbyval = kb->rhs_typbyval;
+	out_info.rhs_typalign = kb->rhs_typalign;
+	out_info.array_type_oid = kb->array_type_oid;
+	return true;
 }
 
 bool
@@ -225,9 +241,9 @@ pg_yaap_init_host_adapter(void)
 	pg_yaap::ExecHostTypeOps host_ops{};
 	host_ops.trace_log = HostTraceLog;
 	host_ops.build_column_codec_spec = yaap::postgres::BuildColumnCodecSpec;
-	host_ops.pg_type_oid_for_logical_type = HostPgTypeOidForLogicalType;
 	host_ops.element_oid_for_array_oid = HostElementOidForArrayOid;
 	host_ops.bind_logical_type_fallback = HostBindLogicalTypeFallback;
+	host_ops.unpack_index_key_binding = HostUnpackIndexKeyBinding;
 	host_ops.encode_index_key_const = HostEncodeIndexKeyConst;
 	host_ops.compare_text_collation = HostCompareTextCollation;
 	host_ops.window_key_in_range_interval = HostWindowKeyInRangeInterval;

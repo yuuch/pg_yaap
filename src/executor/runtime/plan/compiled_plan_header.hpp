@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "plan/compiled_plan_arena.hpp"
+#include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/event_spec.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
@@ -18,7 +19,8 @@
 namespace pg_yaap::pipeline {
 
 inline constexpr uint32_t kCompiledPlanBinaryAbiTag =
-	static_cast<uint32_t>((sizeof(OpDescriptor) << 16) ^
+	static_cast<uint32_t>((sizeof(TdcColumnDesc) << 21) ^
+	                      (sizeof(OpDescriptor) << 16) ^
 	                      (sizeof(PipelineSpec) << 10) ^
 	                      (sizeof(MetaPipelineSpec) << 6) ^
 	                      (sizeof(EventSpec) << 3) ^

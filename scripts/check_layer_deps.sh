@@ -285,7 +285,7 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#\s*include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
+  '(postgres/extension/|#\s*include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|plan_partition_locks\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
@@ -664,6 +664,12 @@ check_module_line_budget() {
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
+
+check_zero_matches \
+  "src/optimizer/access_path.hpp must use opaque host_key_binding instead of mirroring PostgreSQL ScanKeyData fields" \
+  '\b(strategy_num|subtype_tag|op_func_id|rhs_typlen|rhs_typbyval|rhs_typalign|array_type_tag)\b' \
+  src/optimizer/access_path.hpp
 
 check_zero_matches \
   "pg_yaap.numeric_mode must remain sealed at src/postgres/ bind/plan entry" \
@@ -727,6 +733,7 @@ check_zero_matches \
   src/executor/row_store/ \
   src/executor/runtime/ \
   src/executor/compiler/ \
+  src/executor/operators/source/ \
   src/executor/operators/filter_proj/ \
   src/executor/operators/join/ \
   src/executor/operators/aggregate/ \
@@ -823,7 +830,6 @@ RUNTIME_ALLOWED_PG_HEADERS = {
     "storage/fd.h",
     "storage/ipc.h",
     "storage/latch.h",
-    "storage/lmgr.h",
     "storage/lwlock.h",
     "storage/proc.h",
     "storage/procarray.h",
@@ -951,12 +957,13 @@ TIERS = [
         ["src/executor/runtime/recursive"],
     ),
     (
-        "non-edge executor modules (common, buffer_manager, row_store, operators/{filter_proj,join,aggregate,sort_window})",
+        "non-edge executor modules (common, buffer_manager, row_store, operators/{source,filter_proj,join,aggregate,sort_window})",
         NON_EDGE_EXEC_ALLOWED_PG_HEADERS,
         [
             "src/executor/common",
             "src/executor/buffer_manager",
             "src/executor/row_store",
+            "src/executor/operators/source",
             "src/executor/operators/filter_proj",
             "src/executor/operators/join",
             "src/executor/operators/aggregate",

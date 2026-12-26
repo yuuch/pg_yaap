@@ -273,7 +273,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			yaap::TableIndex table_index = GenerateTableIndex();
 			auto get = std::make_unique<yaap::LogicalGet>(
 				table_index,
-				rtref->rtindex,
 				static_cast<unsigned int>(rte->relid),
 				GetRteName(rtref->rtindex));
 

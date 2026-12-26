@@ -705,7 +705,7 @@ def test_phase3_order_preserving_scans():
         LIMIT 25 OFFSET 5;
         """,
         expect_in_plan=('INDEX_SCAN', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
     assert_yaap_query(
@@ -718,7 +718,7 @@ def test_phase3_order_preserving_scans():
         LIMIT 30 OFFSET 10;
         """,
         expect_in_plan=('INDEX_SCAN', 'dir=BWD', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
 
@@ -731,28 +731,28 @@ def test_phase3_order_preserving_scans():
         'phase3_composite_eq_prefix_forward',
         'SELECT id, grp, dec64 FROM fact_t WHERE grp = 7 ORDER BY id DESC LIMIT 20;',
         expect_in_plan=('fact_grp_id_desc_idx', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY', 'dir=BWD'),
+        forbid_in_plan=('ORDER_BY', 'TOP_N', 'dir=BWD'),
         ordered=True,
     )
     assert_yaap_query(
         'phase3_composite_eq_prefix_backward',
         'SELECT id, grp, dec64 FROM fact_t WHERE grp = 7 ORDER BY id ASC LIMIT 20;',
         expect_in_plan=('fact_grp_id_desc_idx', 'dir=BWD', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
     assert_yaap_query(
         'phase3_composite_full_forward',
         'SELECT id, grp, dec64 FROM fact_t ORDER BY grp ASC, id DESC LIMIT 40;',
         expect_in_plan=('fact_grp_id_desc_idx', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
     assert_yaap_query(
         'phase3_composite_full_backward',
         'SELECT id, grp, dec64 FROM fact_t ORDER BY grp DESC, id ASC LIMIT 40;',
         expect_in_plan=('fact_grp_id_desc_idx', 'dir=BWD', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
 
@@ -767,15 +767,15 @@ def test_phase3_order_preserving_scans():
         LIMIT 35;
         """,
         expect_in_plan=('INDEX_ONLY_SCAN', 'index=fact_cover_idx', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
 
     # 3d. NULLS FIRST / NULLS LAST correctness:
     #     `fact_nullable_nf_idx` is `(nullable_k ASC NULLS FIRST)`.
-    #     - `ORDER BY nullable_k ASC NULLS FIRST LIMIT 30` matches index NULLS FIRST -> elides ORDER_BY!
-    #     - `ORDER BY nullable_k ASC NULLS LAST LIMIT 30` WITHOUT non-null guarantee -> MUST NOT elide ORDER_BY!
-    #     - `WHERE nullable_k IS NOT NULL ORDER BY nullable_k ASC NULLS LAST LIMIT 30` -> non-null guaranteed -> elides ORDER_BY!
+    #     - `ORDER BY nullable_k ASC NULLS FIRST LIMIT 30` matches index NULLS FIRST -> elides sort!
+    #     - `ORDER BY nullable_k ASC NULLS LAST LIMIT 30` WITHOUT non-null guarantee -> MUST NOT elide sort (keeps TOP_N)!
+    #     - `WHERE nullable_k IS NOT NULL ORDER BY nullable_k ASC NULLS LAST LIMIT 30` -> non-null guaranteed -> elides sort!
     assert_yaap_query(
         'phase3_nulls_first_exact_match_elides_sort',
         'SELECT id, nullable_k FROM fact_t ORDER BY nullable_k ASC NULLS FIRST, id ASC LIMIT 0;',
@@ -785,24 +785,24 @@ def test_phase3_order_preserving_scans():
         'phase3_nulls_first_single_key_elides_sort',
         'SELECT nullable_k FROM fact_t ORDER BY nullable_k ASC NULLS FIRST LIMIT 25;',
         expect_in_plan=('fact_nullable_nf_idx', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
     assert_yaap_query(
         'phase3_nulls_last_mismatch_keeps_explicit_sort',
         'SELECT nullable_k FROM fact_t WHERE nullable_k < 50 OR nullable_k IS NULL ORDER BY nullable_k ASC NULLS LAST LIMIT 25;',
-        expect_in_plan=('ORDER_BY',),
+        expect_in_plan=('TOP_N',),
         ordered=True,
     )
     assert_yaap_query(
         'phase3_nulls_last_with_not_null_filter_elides_sort',
         'SELECT nullable_k FROM fact_t WHERE nullable_k > 100 ORDER BY nullable_k ASC NULLS LAST LIMIT 25;',
         expect_in_plan=('fact_nullable_nf_idx', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
 
-    # 3e. `FETCH FIRST n ROWS WITH TIES` MUST NEVER elide PhysicalOrderBy!
+    # 3e. `FETCH FIRST n ROWS WITH TIES` MUST NEVER elide sort (keeps TOP_N with_ties)!
     assert_yaap_query(
         'phase3_fetch_first_with_ties_preserves_order_by',
         """
@@ -812,12 +812,12 @@ def test_phase3_order_preserving_scans():
         ORDER BY grp ASC
         FETCH FIRST 5 ROWS WITH TIES;
         """,
-        expect_in_plan=('ORDER_BY', 'with_ties'),
+        expect_in_plan=('TOP_N', 'with_ties'),
         forbid_in_plan=('ordered=true',),
         ordered=False,
     )
 
-    # 3f. Single statically-pruned partition elides ORDER_BY; multi-partition preserves ORDER_BY
+    # 3f. Single statically-pruned partition elides sort; multi-partition preserves TOP_N
     assert_yaap_query(
         'phase3_single_pruned_partition_elides_sort',
         """
@@ -828,7 +828,7 @@ def test_phase3_order_preserving_scans():
         LIMIT 10;
         """,
         expect_in_plan=('INDEX_SCAN', 'parts=1', 'ordered=true'),
-        forbid_in_plan=('ORDER_BY',),
+        forbid_in_plan=('ORDER_BY', 'TOP_N'),
         ordered=True,
     )
     assert_yaap_query(
@@ -840,7 +840,7 @@ def test_phase3_order_preserving_scans():
         ORDER BY val DESC
         LIMIT 10;
         """,
-        expect_in_plan=('ORDER_BY', 'parts=3'),
+        expect_in_plan=('TOP_N', 'parts=3'),
         forbid_in_plan=('ordered=true',),
         ordered=True,
     )

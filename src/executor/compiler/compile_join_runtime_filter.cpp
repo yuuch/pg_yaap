@@ -204,24 +204,16 @@ AttachHashJoinRuntimeFilters(
 					: inner_opt_join->children[0].get();
 				continue;
 			}
-			if (opt_cur->type == PhysicalOperatorType::CROSS_PRODUCT && opt_cur->children.size() == 2 &&
-				opt_cur->children[0] != nullptr && opt_cur->children[1] != nullptr)
+			if (opt_cur->type == PhysicalOperatorType::RANGE_JOIN && opt_cur->children.size() == 2)
 			{
-				const bool l_gate =
-					IsPhysicalExplicitOnetimeGate(*opt_cur->children[0]) ||
-					IsPhysicalDummyRootedGate(*opt_cur->children[0]);
-				const bool r_gate =
-					IsPhysicalExplicitOnetimeGate(*opt_cur->children[1]) ||
-					IsPhysicalDummyRootedGate(*opt_cur->children[1]);
-				bool cp_swap = false;
-				if (r_gate && !l_gate)
-					cp_swap = false;
-				else if (l_gate && !r_gate)
-					cp_swap = true;
-				else
-					cp_swap = (opt_cur->children[0]->estimated_cardinality <=
-							   opt_cur->children[1]->estimated_cardinality);
-				opt_cur = cp_swap ? opt_cur->children[1].get() : opt_cur->children[0].get();
+				const auto *rj = static_cast<const PhysicalRangeJoin *>(opt_cur);
+				opt_cur = rj->build_left ? rj->children[1].get() : rj->children[0].get();
+				continue;
+			}
+			if (opt_cur->type == PhysicalOperatorType::CROSS_PRODUCT && opt_cur->children.size() == 2)
+			{
+				const auto *cp = static_cast<const PhysicalCrossProduct *>(opt_cur);
+				opt_cur = cp->build_left ? cp->children[1].get() : cp->children[0].get();
 				continue;
 			}
 			break;

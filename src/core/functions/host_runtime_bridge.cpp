@@ -26,12 +26,6 @@ HostRuntimeBridge::CompareTextCollation(const char *a,
 	return alen < blen ? -1 : 1;
 }
 
-[[noreturn]] void
-ThrowCoreEvalError(CoreErrorCode code, const char *msg, int host_sqlstate)
-{
-	throw CoreEvalError(code, msg, host_sqlstate);
-}
-
 namespace {
 std::atomic<const HostRuntimeBridge *> g_host_runtime_bridge{nullptr};
 }  // namespace

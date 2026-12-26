@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -12,6 +13,7 @@ namespace yaap {
 
 enum class PhysicalOperatorType {
     TABLE_SCAN,
+    HEAP_FETCH,
     DUMMY_SCAN,
     VALUES_SCAN,
     PROJECTION,
@@ -19,9 +21,11 @@ enum class PhysicalOperatorType {
     DISTINCT,
     SET_OPERATION,
     LIMIT,
+    TOP_N,
     EXPAND_ROWS,
     WINDOW,
     HASH_JOIN,
+    RANGE_JOIN,
     DELIM_SCAN,
     MATERIALIZED_CTE,
     RECURSIVE_CTE,
@@ -29,6 +33,23 @@ enum class PhysicalOperatorType {
     CROSS_PRODUCT,
     HASH_GROUP_BY,
     ORDER_BY
+};
+
+enum class PhysicalWindowExecMode : uint8_t {
+    PARTITIONED = 0,
+    STREAMING   = 1,
+};
+
+enum class PhysicalHashAggStrategy : uint8_t {
+    RADIX_HASH   = 0,
+    PERFECT_HASH = 1,
+};
+
+enum class PhysicalRangeCmpOp : uint8_t {
+    LT = 0,
+    LE = 1,
+    GT = 2,
+    GE = 3,
 };
 
 class PhysicalOperator {
@@ -74,7 +95,6 @@ protected:
 class PhysicalTableScan : public PhysicalOperator {
 public:
     TableIndex table_index;
-    int host_rtindex;
     unsigned int relid;
     std::string table_name;
     std::vector<std::string> column_names;
@@ -85,15 +105,44 @@ public:
     std::vector<PartitionLeafSpec> partitions;
     TableSampleSpec tablesample;
     TableAccessPath access_path;
+    bool emit_rowref = false;
+    ColumnBinding rowref_binding{};
 
-    PhysicalTableScan(TableIndex table_index, int host_rtindex, unsigned int relid, std::string table_name,
+    PhysicalTableScan(TableIndex table_index, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
                       std::vector<ProjectionIndex> projected_columns,
                       std::vector<Expression*> filters, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::TABLE_SCAN, estimated_cardinality),
-          table_index(table_index), host_rtindex(host_rtindex), relid(relid), table_name(std::move(table_name)),
+          table_index(table_index), relid(relid), table_name(std::move(table_name)),
           column_types(std::move(column_types)), projected_columns(std::move(projected_columns)),
           filters(std::move(filters)) {}
+};
+
+class PhysicalHeapFetch : public PhysicalOperator {
+public:
+    TableIndex table_index;
+    unsigned int relid;
+    std::string table_name;
+    ColumnBinding rowref_binding;
+    std::vector<ColumnTypeInfo> column_types;
+    std::vector<ProjectionIndex> fetch_columns;
+    bool is_partitioned = false;
+    std::vector<PartitionLeafSpec> partitions;
+
+    PhysicalHeapFetch(TableIndex table_index,
+                      unsigned int relid,
+                      std::string table_name,
+                      ColumnBinding rowref_binding,
+                      std::vector<ColumnTypeInfo> column_types,
+                      std::vector<ProjectionIndex> fetch_columns,
+                      size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::HEAP_FETCH, estimated_cardinality),
+          table_index(table_index),
+          relid(relid),
+          table_name(std::move(table_name)),
+          rowref_binding(rowref_binding),
+          column_types(std::move(column_types)),
+          fetch_columns(std::move(fetch_columns)) {}
 };
 
 class PhysicalDummyScan : public PhysicalOperator {
@@ -198,6 +247,38 @@ public:
           limit_count(limit_count), limit_offset(limit_offset) {}
 };
 
+struct PhysicalPreProjection {
+    ColumnBinding binding{};
+    Expression* expr = nullptr;
+    core::LogicalType logical_type = core::LogicalType::Invalid();
+};
+
+class PhysicalTopN : public PhysicalOperator {
+public:
+    uint64_t limit_count = 0;
+    uint64_t limit_offset = 0;
+    bool with_ties = false;
+    std::vector<Expression*> orders;
+    std::vector<bool> ascending;
+    std::vector<bool> nulls_first;
+    std::vector<PhysicalPreProjection> pre_projections;
+
+    PhysicalTopN(uint64_t limit_count,
+                 uint64_t limit_offset,
+                 bool with_ties,
+                 std::vector<Expression*> orders,
+                 std::vector<bool> ascending,
+                 std::vector<bool> nulls_first,
+                 size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::TOP_N, estimated_cardinality),
+          limit_count(limit_count),
+          limit_offset(limit_offset),
+          with_ties(with_ties),
+          orders(std::move(orders)),
+          ascending(std::move(ascending)),
+          nulls_first(std::move(nulls_first)) {}
+};
+
 class PhysicalExpandRows : public PhysicalOperator {
 public:
     Expression* repeat_count;
@@ -205,12 +286,6 @@ public:
     PhysicalExpandRows(Expression* repeat_count, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::EXPAND_ROWS, estimated_cardinality),
           repeat_count(repeat_count) {}
-};
-
-struct PhysicalPreProjection {
-    ColumnBinding binding{};
-    Expression* expr = nullptr;
-    core::LogicalType logical_type = core::LogicalType::Invalid();
 };
 
 struct PhysicalWindowExpr {
@@ -242,6 +317,7 @@ public:
     std::vector<bool> order_nulls_first;
     std::vector<PhysicalPreProjection> pre_projections;
     uint64_t rank_limit = 0;
+    PhysicalWindowExecMode exec_mode = PhysicalWindowExecMode::PARTITIONED;
 
     PhysicalWindow(TableIndex table_index,
                    std::vector<std::string> function_names,
@@ -265,6 +341,8 @@ public:
 
 class PhysicalCrossProduct : public PhysicalOperator {
 public:
+    bool build_left = false;
+
     explicit PhysicalCrossProduct(size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::CROSS_PRODUCT, estimated_cardinality) {}
 };
@@ -290,6 +368,31 @@ public:
     PhysicalHashJoin(int join_type, std::vector<Expression*> conditions, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::HASH_JOIN, estimated_cardinality),
           join_type(join_type), conditions(std::move(conditions)) {}
+};
+
+struct PhysicalRangeJoinPred {
+    Expression* probe_expr = nullptr;
+    Expression* build_expr = nullptr;
+    PhysicalRangeCmpOp cmp_op = PhysicalRangeCmpOp::LT;
+    uint32_t collation_tag = 0;
+};
+
+class PhysicalRangeJoin : public PhysicalOperator {
+public:
+    bool build_left = false;
+    bool delim_join = false;
+    std::vector<ColumnBinding> correlated_columns;
+    std::vector<PhysicalRangeJoinPred> range_preds;
+    std::vector<Expression*> residual_filters;
+
+    PhysicalRangeJoin(bool build_left,
+                      std::vector<PhysicalRangeJoinPred> range_preds,
+                      std::vector<Expression*> residual_filters,
+                      size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::RANGE_JOIN, estimated_cardinality),
+          build_left(build_left),
+          range_preds(std::move(range_preds)),
+          residual_filters(std::move(residual_filters)) {}
 };
 
 class PhysicalDelimScan : public PhysicalOperator {
@@ -374,6 +477,8 @@ public:
     std::vector<std::string> group_names;
     std::vector<std::string> aggregate_names;
     std::vector<PhysicalPreProjection> pre_projections;
+    PhysicalHashAggStrategy exec_strategy = PhysicalHashAggStrategy::RADIX_HASH;
+    uint32_t perfect_hash_capacity = 0;
 
     PhysicalHashAggregate(TableIndex group_index, TableIndex aggregate_index,
                           std::vector<Expression*> groups, std::vector<Expression*> expressions,
@@ -390,6 +495,10 @@ public:
     std::vector<Expression*> orders;
     std::vector<bool> ascending;
     std::vector<bool> nulls_first;
+    bool has_limit_clause = false;
+    Expression* limit_count = nullptr;
+    Expression* limit_offset = nullptr;
+    bool with_ties = false;
 
     PhysicalOrderBy(std::vector<Expression*> orders,
                     size_t estimated_cardinality,

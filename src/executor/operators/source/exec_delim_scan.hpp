@@ -8,7 +8,6 @@ extern "C" {
 
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include "operators/aggregate/hash_aggregate_shared_state.hpp"
 #include "row_store/aggregate_hash_table.hpp"

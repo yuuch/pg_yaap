@@ -12,8 +12,11 @@ using yaap::PhysicalHashAggregate;
 using yaap::PhysicalHashJoin;
 using yaap::PhysicalLimit;
 using yaap::PhysicalOperatorType;
+using yaap::PhysicalOrderBy;
 using yaap::PhysicalProjection;
+using yaap::PhysicalRangeJoin;
 using yaap::PhysicalTableScan;
+using yaap::PhysicalTopN;
 using yaap::PhysicalValuesScan;
 using yaap::PhysicalWindow;
 
@@ -192,6 +195,13 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 				CollectParamsFromExpr(kp.expr, collector);
 			break;
 		}
+		case PhysicalOperatorType::RANGE_JOIN:
+		{
+			const auto &rj = static_cast<const PhysicalRangeJoin &>(*op);
+			for (const Expression *e : rj.residual_filters)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
 		case PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const PhysicalHashAggregate &>(*op);
@@ -233,6 +243,24 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 			const auto &lim = static_cast<const PhysicalLimit &>(*op);
 			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(lim.limit_count), collector);
 			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(lim.limit_offset), collector);
+			break;
+		}
+		case PhysicalOperatorType::TOP_N:
+		{
+			const auto &tn = static_cast<const PhysicalTopN &>(*op);
+			for (const auto &pp : tn.pre_projections)
+				CollectParamsFromExpr(pp.expr, collector);
+			for (const Expression *e : tn.orders)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::ORDER_BY:
+		{
+			const auto &ord = static_cast<const PhysicalOrderBy &>(*op);
+			for (const Expression *e : ord.orders)
+				CollectParamsFromExpr(e, collector);
+			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(ord.limit_count), collector);
+			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(ord.limit_offset), collector);
 			break;
 		}
 		default:

@@ -227,6 +227,8 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 	{
 		case PhysicalOperatorType::TABLE_SCAN:
 			return CompileTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, out);
+		case PhysicalOperatorType::HEAP_FETCH:
+			return CompileHeapFetchNode(static_cast<const PhysicalHeapFetch &>(op), lctx, out);
 		case PhysicalOperatorType::DUMMY_SCAN:
 			return CompileDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
 		case PhysicalOperatorType::VALUES_SCAN:
@@ -270,6 +272,9 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 		case PhysicalOperatorType::HASH_JOIN:
 			return CompileHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, out);
 
+		case PhysicalOperatorType::RANGE_JOIN:
+			return CompileRangeJoinNode(static_cast<const PhysicalRangeJoin &>(op), lctx, out);
+
 		case PhysicalOperatorType::CROSS_PRODUCT:
 			return CompileCrossProductNode(static_cast<const PhysicalCrossProduct &>(op), lctx, out);
 
@@ -296,6 +301,12 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 		{
 			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
 			return CompileOrderByNode(static_cast<const PhysicalOrderBy &>(op), lctx, out);
+		}
+
+		case PhysicalOperatorType::TOP_N:
+		{
+			ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
+			return CompileTopNNode(static_cast<const PhysicalTopN &>(op), lctx, out);
 		}
 
 		case PhysicalOperatorType::LIMIT:

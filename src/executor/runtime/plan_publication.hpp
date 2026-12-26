@@ -3,8 +3,9 @@
 /*
  * runtime/plan_publication.hpp
  *
- * CompiledPlanImage DSA publication, partition lock acquisition, and
- * shared-channel payload descriptor helpers. Free of concrete operator headers.
+ * CompiledPlanImage DSA publication, evaluated runtime parameter DSA
+ * serialization, and shared-channel payload descriptor helpers. Free of
+ * concrete operator headers and PostgreSQL lock-manager / EState internals.
  */
 
 extern "C" {
@@ -12,14 +13,18 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <cstddef>
 #include <cstdint>
 
 #include "common/memory.hpp"
+#include "common/query_state.hpp"
+#include "expression/expr_compiler.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 #include "runtime/runtime_filter_state.hpp"
 #include "runtime/shared_channel_state.hpp"
+#include "types/value.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -35,7 +40,10 @@ void        ClearSharedPayloadOnDescriptor(const ExecOperator *op);
 dsa_pointer SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa);
 dsa_pointer CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa);
 
-void AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan);
+bool PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
+                                   const yaap::core::RuntimeParamSpec *specs,
+                                   const yaap::core::Value *values,
+                                   size_t count);
 
 const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
                              dsa_area *dsa,

@@ -64,12 +64,6 @@ void RepartitionOversizedWindowBucket(ExecCtx &ctx,
 buffer::YaapSpillStore *EnsureWindowSpillStore(ExecCtx &ctx,
                                                std::optional<buffer::YaapSpillStore> &slot);
 
-void SpillWindowSegments(ExecCtx &ctx,
-                         dsa_pointer arena_dp,
-                         dsa_pointer first_desc_dp,
-                         bool force,
-                         buffer::YaapSpillStore *shared_spill = nullptr);
-
 void AcquireWindowSegmentRead(ExecCtx &ctx,
                               dsa_pointer arena_dp,
                               buffer::YaapSharedSegmentDesc *segment,

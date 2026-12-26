@@ -5,6 +5,7 @@
 
 #include "expression/expression.hpp"
 #include "physical/physical_plan.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/functions/function_binder.hpp"
 
 namespace pg_yaap {
@@ -155,12 +156,15 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			if (scan.access_path.IsIndexOrBitmap())
 			{
 				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
-					AppendUniquePlanOid(bundle.inval_func_oids, kb.op_func_id);
-					AppendUniquePlanOid(bundle.acl_check_func_oids, kb.op_func_id);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.rhs_type_tag);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.array_type_tag);
-					AppendUniquePlanOid(bundle.inval_type_oids, kb.subtype_tag);
-					AppendUniquePlanOid(bundle.inval_collation_oids, kb.collation_tag);
+					if (const auto *hkb = yaap::postgres::ExtractPgIndexKeyBinding(kb); hkb != nullptr)
+					{
+						AppendUniquePlanOid(bundle.inval_func_oids, hkb->op_func_oid);
+						AppendUniquePlanOid(bundle.acl_check_func_oids, hkb->op_func_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->rhs_type_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->array_type_oid);
+						AppendUniquePlanOid(bundle.inval_type_oids, hkb->subtype_oid);
+						AppendUniquePlanOid(bundle.inval_collation_oids, hkb->collation_oid);
+					}
 					for (const yaap::Expression *arg : kb.args)
 						CollectExprPlanDeps(arg, bundle);
 				};
@@ -178,6 +182,16 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 						collect_key_deps(kb);
 				}
 			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::HEAP_FETCH:
+		{
+			const auto &hf = static_cast<const yaap::PhysicalHeapFetch &>(*op);
+			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(hf.relid));
+			for (const auto &leaf : hf.partitions)
+				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
+			for (const auto &ct : hf.column_types)
+				CollectLogicalTypeDeps(ct.logical_type, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::DUMMY_SCAN:
@@ -218,6 +232,18 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			const auto &limit = static_cast<const yaap::PhysicalLimit &>(*op);
 			CollectExprPlanDeps(limit.limit_count, bundle);
 			CollectExprPlanDeps(limit.limit_offset, bundle);
+			break;
+		}
+		case yaap::PhysicalOperatorType::TOP_N:
+		{
+			const auto &topn = static_cast<const yaap::PhysicalTopN &>(*op);
+			for (const auto &pp : topn.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
+			for (const yaap::Expression *e : topn.orders)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::EXPAND_ROWS:
@@ -266,6 +292,20 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 				CollectExprPlanDeps(e, bundle);
 			break;
 		}
+		case yaap::PhysicalOperatorType::RANGE_JOIN:
+		{
+			const auto &rj = static_cast<const yaap::PhysicalRangeJoin &>(*op);
+			for (const auto &rp : rj.range_preds)
+			{
+				if (rp.collation_tag != 0)
+					AppendUniquePlanOid(bundle.inval_collation_oids, rp.collation_tag);
+				CollectExprPlanDeps(rp.probe_expr, bundle);
+				CollectExprPlanDeps(rp.build_expr, bundle);
+			}
+			for (const yaap::Expression *e : rj.residual_filters)
+				CollectExprPlanDeps(e, bundle);
+			break;
+		}
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
@@ -285,6 +325,8 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			const auto &ord = static_cast<const yaap::PhysicalOrderBy &>(*op);
 			for (const yaap::Expression *e : ord.orders)
 				CollectExprPlanDeps(e, bundle);
+			CollectExprPlanDeps(ord.limit_count, bundle);
+			CollectExprPlanDeps(ord.limit_offset, bundle);
 			break;
 		}
 		default:

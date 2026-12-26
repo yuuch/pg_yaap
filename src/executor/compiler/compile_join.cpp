@@ -93,7 +93,9 @@ IsScalarPhysicalNode(const PhysicalOperator *op)
 		return IsScalarPhysicalNode(op->children[1].get());
 	}
 	if ((op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY) &&
+		 op->type == PhysicalOperatorType::ORDER_BY ||
+		 op->type == PhysicalOperatorType::TOP_N ||
+		 op->type == PhysicalOperatorType::HEAP_FETCH) &&
 		op->children.size() == 1 && op->children[0] != nullptr)
 	{
 		return IsScalarPhysicalNode(op->children[0].get());
@@ -234,7 +236,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 	return true;
 }
 
-static bool
+bool
 HasDelimScanForOuter(const yaap::PhysicalOperator *op,
 					 const yaap::PhysicalOperator *outer)
 {
@@ -790,41 +792,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		return false;
 	}
 
-	if (join.join_type == yaap::JOIN_INNER && !single_join &&
-		left_keys.empty() && right_keys.empty() && !residuals.empty())
-	{
-		const uint32_t rj_probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
-		const uint32_t rj_build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
-		const bool rj_build_is_gate =
-			build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
-		const bool rj_probe_non_throwing =
-			probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
-		const bool rj_gate_probe = !has_delim_correlation &&
-			probe_source_op != nullptr &&
-			(swap_sides || rj_build_is_gate || rj_probe_non_throwing);
-		const bool rj_gate_subpipes = rj_gate_probe &&
-			(!rj_probe_non_throwing ||
-			 (build_source_op != nullptr &&
-			  (build_source_op->estimated_cardinality <= 1 ||
-			   rj_build_is_gate ||
-			   HasPhysicalCrossProduct(*probe_source_op))));
-		const uint32_t rj_probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
-		const uint32_t rj_probe_end_pid = swap_sides ? right_end_pid : left_end_pid;
-		if (TryCompileRangeJoinNode(residuals,
-		                            probe_outputs, probe_cols, probe_schema,
-		                            build_outputs, build_cols, build_schema,
-		                            requested_output_cols, output_mappings,
-		                            output_schema, output_bindings,
-		                            rj_probe_pid, rj_build_pid,
-		                            rj_gate_probe, rj_gate_subpipes,
-		                            rj_probe_first_pid, rj_probe_end_pid,
-		                            EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows),
-		                            lctx, out))
-		{
-			return true;
-		}
-	}
-
 	std::vector<HashJoinFilterInputDesc> filter_inputs;
 	yaap::core::ExprProgram join_filter_program;
 	std::vector<Expression *> deferred_post_join_filters;
@@ -1128,6 +1095,19 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 		if (!is_nonneg_limit_arg(lim.limit_count) || !is_nonneg_limit_arg(lim.limit_offset))
 			return false;
 	}
+	if (op.type == yaap::PhysicalOperatorType::ORDER_BY)
+	{
+		const auto &ord = static_cast<const PhysicalOrderBy &>(op);
+		if (ord.has_limit_clause)
+		{
+			uint64_t dummy = 0;
+			if ((!yaap::core::IsNullLimitConstantExpr(ord.limit_count) &&
+			     !yaap::core::TryParseLimitConstantUInt64(ord.limit_count, dummy)) ||
+			    (!yaap::core::IsNullLimitConstantExpr(ord.limit_offset) &&
+			     !yaap::core::TryParseLimitConstantUInt64(ord.limit_offset, dummy)))
+				return false;
+		}
+	}
 	for (const auto &e : op.expression_storage)
 	{
 		if (!yaap::core::IsGuaranteedNonThrowingExpr(e.get(), true, false))
@@ -1154,24 +1134,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
-	const bool left_is_gate =
-		IsPhysicalExplicitOnetimeGate(*join.children[0]) ||
-		IsPhysicalDummyRootedGate(*join.children[0]);
-	const bool right_is_gate =
-		IsPhysicalExplicitOnetimeGate(*join.children[1]) ||
-		IsPhysicalDummyRootedGate(*join.children[1]);
-	const size_t left_est = join.children[0]->estimated_cardinality;
-	const size_t right_est = join.children[1]->estimated_cardinality;
-
-	/* Build on a 1-row gate side first so a 0-row gate short-circuits the probe
-	 * subtree before scanning; otherwise build on the smaller estimated side. */
-	bool swap_sides = false;
-	if (right_is_gate && !left_is_gate)
-		swap_sides = false;
-	else if (left_is_gate && !right_is_gate)
-		swap_sides = true;
-	else
-		swap_sides = (left_est <= right_est);
+	const bool swap_sides = join.build_left;
 
 	const PhysicalOperator &build_op = swap_sides ? *join.children[0] : *join.children[1];
 	const PhysicalOperator &probe_op = swap_sides ? *join.children[1] : *join.children[0];

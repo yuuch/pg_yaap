@@ -40,9 +40,27 @@ void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
 		bump(oc.binding.table_index);
 	}
 	switch (op.type) {
-		case PhysicalOperatorType::TABLE_SCAN:
-			bump(static_cast<const PhysicalTableScan&>(op).table_index);
+		case PhysicalOperatorType::TABLE_SCAN: {
+			const auto& scan = static_cast<const PhysicalTableScan&>(op);
+			bump(scan.table_index);
+			if (scan.emit_rowref) {
+				bump(scan.rowref_binding.table_index);
+			}
 			break;
+		}
+		case PhysicalOperatorType::HEAP_FETCH: {
+			const auto& hf = static_cast<const PhysicalHeapFetch&>(op);
+			bump(hf.table_index);
+			bump(hf.rowref_binding.table_index);
+			break;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			const auto& tn = static_cast<const PhysicalTopN&>(op);
+			for (const auto& pp : tn.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
 		case PhysicalOperatorType::DUMMY_SCAN:
 			bump(static_cast<const PhysicalDummyScan&>(op).table_index);
 			break;
@@ -907,7 +925,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 	switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN: {
 			auto& scan = static_cast<PhysicalTableScan&>(op);
-			if (required_from_parent == nullptr || scan.projected_columns.empty()) {
+			if (scan.emit_rowref || required_from_parent == nullptr || scan.projected_columns.empty()) {
 				return;
 			}
 			std::vector<ProjectionIndex> kept_proj;
@@ -1085,6 +1103,93 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 				PrunePhysicalPlanColumns(*ord.children[0], &child_req);
 			}
 			CopyOutputs(ord, *ord.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::HEAP_FETCH: {
+			auto& hf = static_cast<PhysicalHeapFetch&>(op);
+			if (hf.children.size() != 1 || hf.children[0] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> child_req;
+			AppendUniqueBinding(hf.rowref_binding, child_req);
+			for (const auto& oc : hf.outputs) {
+				bool is_fetched = false;
+				if (oc.binding.table_index == hf.table_index) {
+					for (const auto& fc : hf.fetch_columns) {
+						if (fc.index == oc.binding.column_index.index) {
+							is_fetched = true;
+							break;
+						}
+					}
+				}
+				if (!is_fetched) {
+					AppendUniqueBinding(oc.binding, child_req);
+				}
+			}
+			PrunePhysicalPlanColumns(*hf.children[0], &child_req);
+			return;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			auto& tn = static_cast<PhysicalTopN&>(op);
+			if (tn.children.size() != 1 || tn.children[0] == nullptr) {
+				return;
+			}
+			if (required_from_parent == nullptr) {
+				PrunePhysicalPlanColumns(*tn.children[0], nullptr);
+			} else {
+				std::vector<ColumnBinding> child_req = *required_from_parent;
+				for (const Expression* e : tn.orders) {
+					CollectExprColumnBindings(e, child_req);
+				}
+				for (const auto& pp : tn.pre_projections) {
+					CollectExprColumnBindings(pp.expr, child_req);
+				}
+				PrunePhysicalPlanColumns(*tn.children[0], &child_req);
+			}
+			CopyOutputs(tn, *tn.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::RANGE_JOIN: {
+			auto& rj = static_cast<PhysicalRangeJoin&>(op);
+			if (rj.children.size() != 2 || rj.children[0] == nullptr || rj.children[1] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> cond_req;
+			for (const auto& rp : rj.range_preds) {
+				CollectExprColumnBindings(rp.probe_expr, cond_req);
+				CollectExprColumnBindings(rp.build_expr, cond_req);
+			}
+			for (const Expression* e : rj.residual_filters) {
+				CollectExprColumnBindings(e, cond_req);
+			}
+			std::vector<ColumnBinding> eff_req = cond_req;
+			if (required_from_parent != nullptr && !required_from_parent->empty()) {
+				for (const auto& r : *required_from_parent) {
+					AppendUniqueBinding(r, eff_req);
+				}
+			} else {
+				for (const auto& oc : rj.outputs) {
+					AppendUniqueBinding(oc.binding, eff_req);
+				}
+			}
+			PrunePhysicalPlanColumns(*rj.children[0], eff_req.empty() ? nullptr : &eff_req);
+			PrunePhysicalPlanColumns(*rj.children[1], eff_req.empty() ? nullptr : &eff_req);
+			std::vector<OutputColumn> avail = rj.children[0]->outputs;
+			avail.insert(avail.end(), rj.children[1]->outputs.begin(), rj.children[1]->outputs.end());
+			if (required_from_parent == nullptr) {
+				rj.outputs = std::move(avail);
+			} else {
+				std::vector<OutputColumn> filtered;
+				for (const auto& req : *required_from_parent) {
+					for (const auto& oc : avail) {
+						if (BindingEquals(oc.binding, req) && !OutputBindingVisible(oc.binding, filtered)) {
+							filtered.push_back(oc);
+							break;
+						}
+					}
+				}
+				rj.outputs = filtered.empty() ? std::move(avail) : std::move(filtered);
+			}
 			return;
 		}
 		case PhysicalOperatorType::LIMIT: {

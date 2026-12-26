@@ -1,5 +1,4 @@
 pg_yaap_sources += files(
-  'decimal_bounds_analysis.cpp',
   'pg_const_fold_probe.cpp',
   'plan_time_validator.cpp',
   'query_binder.cpp',

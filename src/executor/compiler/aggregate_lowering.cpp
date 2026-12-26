@@ -300,7 +300,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 				return false;
 			TdcAggDistinctColDesc dc{};
 			dc.src_col_idx = ccomp.slot;
-			dc.pg_type_oid = ccs.type_oid;
 			if (!build_col_meta(ccs, dc.col_kind, dc.flags, dc.numeric_scale))
 				return false;
 			out.distinct_cols.push_back(dc);
@@ -362,7 +361,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			out.agg_flags |= pg_yaap::pipeline::kTdcAggFlagDistinctKeepNulls;
 		TdcAggDistinctColDesc dc0{};
 		dc0.src_col_idx = compiled.slot;
-		dc0.pg_type_oid = cs0.type_oid;
 		if (!build_col_meta(cs0, dc0.col_kind, dc0.flags, dc0.numeric_scale))
 			return false;
 		out.distinct_cols.push_back(dc0);
@@ -370,7 +368,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		{
 			TdcAggDistinctColDesc dc1{};
 			dc1.src_col_idx = compiled2.slot;
-			dc1.pg_type_oid = cs1.type_oid;
 			if (!build_col_meta(cs1, dc1.col_kind, dc1.flags, dc1.numeric_scale))
 				return false;
 			out.distinct_cols.push_back(dc1);
@@ -406,7 +403,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			okd.src_col_idx = ocomp.slot;
 			okd.ascending = ok.ascending ? 1 : 0;
 			okd.nulls_first = ok.nulls_first ? 1 : 0;
-			okd.pg_type_oid = ocs.type_oid;
 			if (!build_col_meta(ocs, okd.col_kind, okd.flags, okd.numeric_scale))
 				return false;
 			uint32_t kcoll = 0;

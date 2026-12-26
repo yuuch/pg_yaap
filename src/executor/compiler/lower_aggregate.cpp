@@ -96,13 +96,6 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		agg_state.agg_collations.push_back(classified.collation_oid);
 		agg_state.classified_aggs.push_back(std::move(classified));
 	}
-	size_t distinct_agg_count = 0;
-	for (const auto &c : agg_state.classified_aggs)
-	{
-		if ((c.agg_flags & pg_yaap::pipeline::kTdcAggFlagDistinct) != 0 ||
-			c.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
-			++distinct_agg_count;
-	}
 
 	std::vector<ColumnRef> group_cols;
 	group_cols.reserve(agg.groups.size());
@@ -190,22 +183,11 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 				agg_state.hash_layout.agg_distinct_cols.push_back(dc);
 		}
 	}
-	bool allow_perfect_hash = (distinct_agg_count == 0);
-	for (const auto &a : agg_state.hash_layout.aggregates)
+	if (agg.exec_strategy == yaap::PhysicalHashAggStrategy::PERFECT_HASH &&
+	    agg.perfect_hash_capacity > 0)
 	{
-		if (!allow_perfect_hash)
-			break;
-		if (a.filter_col_idx != UINT16_MAX ||
-			a.kind == TdcAggKind::MIN_STRING ||
-			a.kind == TdcAggKind::MAX_STRING ||
-			a.kind == TdcAggKind::LIST_AGG ||
-			a.kind == TdcAggKind::STDDEV_POP ||
-			a.kind == TdcAggKind::VAR_SAMP ||
-			a.kind == TdcAggKind::VAR_POP)
-			allow_perfect_hash = false;
+		agg_state.perfect_hash_capacity = agg.perfect_hash_capacity;
 	}
-	if (allow_perfect_hash)
-		(void) pg_yaap::pipeline::compiler_layout::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
 
 	if (!agg_state.expr_program.exprs.empty())
 	{

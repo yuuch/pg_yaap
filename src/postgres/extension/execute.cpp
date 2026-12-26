@@ -23,13 +23,13 @@ extern "C" {
 #include "compiler/pipeline_compiler.hpp"
 #include "optimizer_registry.hpp"
 #include "plan/compiled_plan_arena.hpp"
+#include "plan_partition_locks.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_server_priv.h"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/pg_scalar_function.hpp"
 #include "recursive_plan_driver.hpp"
 #include "runtime/pipeline_leader.hpp"
-#include "runtime/plan_publication.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "runtime_param_publisher.hpp"
 
@@ -177,7 +177,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 				}
 				else
 				{
-					pg_yaap::pipeline::AcquireCompiledPlanPartitionLocks(compiled_plan);
+					pg_yaap::AcquireCompiledPlanPartitionLocks(compiled_plan);
 				}
 			}
 			state->exec_runtime_bind_ns = static_cast<uint64_t>(

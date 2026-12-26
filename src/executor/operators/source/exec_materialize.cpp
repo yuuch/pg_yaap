@@ -1,4 +1,4 @@
-#include "operators/scan/exec_materialize.hpp"
+#include "operators/source/exec_materialize.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -88,25 +88,7 @@ EnsureMaterializeSpillStore(ExecCtx &ctx, std::unique_ptr<buffer::YaapSpillStore
 	return slot.get();
 }
 
-static void
-SpillMaterializeSegments(ExecCtx &ctx, dsa_pointer arena_dp,
-                         dsa_pointer first_desc_dp, bool force,
-                         buffer::YaapSpillStore *shared_spill = nullptr)
-{
-	if (ctx.control == nullptr)
-		return;
-	(void) buffer::YaapSegmentSpillPublishedChain(
-		ctx.dsa,
-		ResolveBufferState(ctx),
-		arena_dp,
-		first_desc_dp,
-		&ctx.control->spill_fileset,
-		ctx.mcxt,
-		"materialize",
-		force,
-		/*stop_when_under_soft_limit=*/false,
-		shared_spill);
-}
+
 
 static void
 AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
@@ -335,30 +317,11 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 		shared->arena_dp = ctx.control->shared_segment_arena_root;
 		const auto *arena = buffer::YaapSharedSegmentArenaResolve(
 			ctx.dsa, ctx.control->shared_segment_arena_root);
-		const uint32_t row_w = std::max<uint32_t>(1u, row_layout->row_width);
-		const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
-			? arena->segment_size - offsetof(TupleDataCollection, rows)
-			: 0;
 		const uint32_t first_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(row_layout, in, 0);
 		uint32_t rows = 1u;
 		uint32_t heap_cap = 0u;
-		if (first_heap == 0u)
-		{
-			rows = static_cast<uint32_t>(
-				std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
-		}
-		else
-		{
-			const size_t est_row = static_cast<size_t>(row_w) + static_cast<size_t>(first_heap);
-			const size_t base_rows = std::max<size_t>(1u, usable / std::max<size_t>(1u, est_row));
-			const size_t mixed_cap = std::max<size_t>(1u, (usable / 8u) / row_w);
-			rows = static_cast<uint32_t>(std::min<size_t>(
-				65535u, std::max<size_t>(base_rows, std::min<size_t>(base_rows * 4u, mixed_cap))));
-			const size_t fixed = offsetof(TupleDataCollection, rows) +
-				static_cast<size_t>(rows) * row_layout->row_width;
-			if (arena->segment_size > fixed)
-				heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
-		}
+		buffer::YaapSegmentedTdcComputeAdaptiveGeometry(
+			arena->segment_size, row_layout->row_width, first_heap, &rows, &heap_cap);
 		buffer::YaapSegmentedTdcInit(&local.writer, ctx.control->shared_segment_arena_root,
 			layout_dp, ExecutionPartialSlot(ctx), row_layout->row_width,
 			rows, heap_cap, 0, "materialize");
@@ -366,55 +329,23 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 	}
 	auto *budget = ResolveBufferState(ctx);
 	auto *local_spill = EnsureMaterializeSpillStore(ctx, local.spill_store);
+	buffer::YaapSegmentedTdcSpillRetryOptions spill_opts{};
+	spill_opts.spill_fileset = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	spill_opts.mcxt = ctx.mcxt;
+	spill_opts.file_prefix_tag = "materialize";
+	spill_opts.shared_spill = local_spill;
+	spill_opts.rotate_policy = buffer::YaapSegmentedTdcRotatePolicy::SINGLE_ON_SOFT_LIMIT;
+	spill_opts.oom_err_msg = "materialize memory budget exhausted";
 	for (uint16_t i = 0; i < in.count; ++i)
 	{
 		if (PipelineCancelRequestedEvery(ctx, i))
 			return SinkResultType::FINISHED;
 		const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(row_layout, in, i);
-		if (local.writer.active.IsValid())
-		{
-			auto *active_store = buffer::YaapSegmentedTdcResolveStore(ctx.dsa,
-				buffer::YaapSegmentedRowHandle{local.writer.active, 0}, local.writer.arena_dp);
-			if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
-			{
-				const buffer::YaapSegmentHandle prev_active = local.writer.active;
-				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.writer);
-				if (budget != nullptr && ctx.control != nullptr &&
-				    buffer::YaapBufferOverSoftLimit(budget))
-				{
-					auto *prev_seg = buffer::YaapSharedSegmentResolve(
-						ctx.dsa, local.writer.arena_dp, prev_active);
-					if (prev_seg != nullptr)
-					{
-						(void) buffer::YaapSegmentSpillSingleIfPublished(
-							ctx.dsa, budget, local.writer.arena_dp, prev_seg,
-							&ctx.control->spill_fileset, ctx.mcxt, "materialize", local_spill);
-					}
-				}
-			}
-		}
 		buffer::YaapSegmentedRowHandle handle;
 		TupleDataCollection *store = nullptr;
 		uint8_t *row = nullptr;
-		const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
-			return buffer::YaapSegmentedTdcAppendWithHeap(
-				ctx.dsa, budget, &local.writer, heap, &handle, &store, &row);
-		});
-		if (!appended)
-		{
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.writer);
-			auto *first_seg = local.writer.first.IsValid()
-				? buffer::YaapSharedSegmentResolve(ctx.dsa, local.writer.arena_dp, local.writer.first)
-				: nullptr;
-			if (first_seg != nullptr)
-				SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, true, local_spill);
-			const bool retried = yaap::postgres::InvokePgKernelCall([&]() {
-				return buffer::YaapSegmentedTdcAppendWithHeap(
-					ctx.dsa, budget, &local.writer, heap, &handle, &store, &row);
-			});
-			if (!retried)
-				YAAP_ERROR("pg_yaap: materialize memory budget exhausted");
-		}
+		buffer::YaapSegmentedTdcAppendWithSpillRetry(
+			ctx.dsa, budget, &local.writer, heap, spill_opts, &handle, &store, &row);
 		Scatter(row_layout, store, row, in, i);
 	}
 	local.row_count += in.count;
@@ -430,13 +361,17 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
 	if (local.initialized)
 	{
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.writer);
-		auto *first_seg = local.writer.first.IsValid()
-			? buffer::YaapSharedSegmentResolve(ctx.dsa, local.writer.arena_dp, local.writer.first)
-			: nullptr;
-		if (first_seg != nullptr)
-			SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, false,
-				EnsureMaterializeSpillStore(ctx, local.spill_store));
+		(void) buffer::YaapSegmentedTdcSpillChain(
+			ctx.dsa,
+			ResolveBufferState(ctx),
+			&local.writer,
+			ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+			ctx.mcxt,
+			"materialize",
+			/*force=*/false,
+			/*stop_when_under_soft_limit=*/false,
+			EnsureMaterializeSpillStore(ctx, local.spill_store),
+			/*seal_active=*/true);
 		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return dsa_allocate0(ctx.dsa, sizeof(MaterializeChain));
 		});

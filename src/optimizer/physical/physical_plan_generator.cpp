@@ -2,6 +2,7 @@
 #include "optimizer/physical/physical_plan_validator.hpp"
 
 #include "functions/aggregate_function.hpp"
+#include "optimizer/physical/physical_operator_selection.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
 #include "optimizer/physical/physical_plan_utils.hpp"
 #include "optimizer/physical/physical_plan_validator.hpp"
@@ -250,7 +251,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalValue
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 	auto scan = std::make_unique<PhysicalTableScan>(
 		op.table_index,
-		op.host_rtindex,
 		op.relid,
 		op.table_name,
 		op.output_types,
@@ -671,6 +671,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
 	auto cross_product = std::make_unique<PhysicalCrossProduct>(op.estimated_cardinality);
 	cross_product->children.push_back(std::move(left));
 	cross_product->children.push_back(std::move(right));
+	cross_product->build_left = ChooseCrossProductBuildLeft(
+		*cross_product->children[0], *cross_product->children[1]);
 	AppendPhysicalOutputs(*cross_product, *cross_product->children[0]);
 	AppendPhysicalOutputs(*cross_product, *cross_product->children[1]);
 	return cross_product;
