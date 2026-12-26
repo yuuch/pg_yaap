@@ -250,7 +250,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalValue
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 	auto scan = std::make_unique<PhysicalTableScan>(
 		op.table_index,
-		op.host_rtindex,
 		op.relid,
 		op.table_name,
 		op.output_types,

@@ -25,12 +25,46 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
+#include "types/codec_spec.hpp"
+#include "types/temporal_compare.hpp"
+#include "types/window_range_offset.hpp"
 #include "expression/expr_executor.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
+
+/* Compile-time verification that PostgreSQL binary representations match the
+ * host-neutral layout constants assumed in src/core/types/. */
+static_assert(yaap::core::kPackedTypmodHeaderBias == VARHDRSZ,
+			  "kPackedTypmodHeaderBias must match PostgreSQL VARHDRSZ");
+static_assert(UUID_LEN == 16,
+			  "PostgreSQL UUID_LEN must match 16-byte fixed UUID width");
+static_assert(sizeof(DateADT) == sizeof(int32_t) && std::is_same_v<DateADT, int32>,
+			  "DateADT must be 32-bit signed integer");
+static_assert(sizeof(TimeADT) == sizeof(int64_t) && std::is_same_v<TimeADT, int64>,
+			  "TimeADT must be 64-bit signed integer");
+static_assert(sizeof(Timestamp) == sizeof(int64_t) && std::is_same_v<Timestamp, int64>,
+			  "Timestamp must be 64-bit signed integer");
+static_assert(sizeof(TimestampTz) == sizeof(int64_t) && std::is_same_v<TimestampTz, int64>,
+			  "TimestampTz must be 64-bit signed integer");
+static_assert(sizeof(Interval) == sizeof(yaap::core::WindowRangeOffset::interval_bytes) &&
+			  sizeof(Interval) == 16 &&
+			  offsetof(Interval, time) == 0 && sizeof(std::declval<Interval>().time) == 8 &&
+			  offsetof(Interval, day) == 8 && sizeof(std::declval<Interval>().day) == 4 &&
+			  offsetof(Interval, month) == 12 && sizeof(std::declval<Interval>().month) == 4,
+			  "Interval layout must match 16B {int64 time; int32 day; int32 month} in temporal_compare.hpp");
+static_assert(DAYS_PER_MONTH == 30 &&
+			  USECS_PER_DAY == INT64CONST(86400000000) &&
+			  USECS_PER_SEC == INT64CONST(1000000),
+			  "PostgreSQL temporal conversion constants must match temporal_compare.hpp");
+static_assert(sizeof(TimeTzADT) >= 12 &&
+			  offsetof(TimeTzADT, time) == 0 && sizeof(std::declval<TimeTzADT>().time) == 8 &&
+			  offsetof(TimeTzADT, zone) == 8 && sizeof(std::declval<TimeTzADT>().zone) == 4,
+			  "TimeTzADT layout must match {int64 time; int32 zone} at offsets 0 and 8 in temporal_compare.hpp");
 
 namespace yaap::postgres {
 

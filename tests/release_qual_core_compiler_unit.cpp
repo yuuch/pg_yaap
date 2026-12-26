@@ -546,7 +546,7 @@ TestOptimizerRewriteInvariants()
 	};
 
 	auto make_get = [](size_t tid, const char *name, size_t ncols) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 1000u + tid, name);
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 1000u + tid, name);
 		for (size_t c = 0; c < ncols; ++c)
 		{
 			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
@@ -1044,7 +1044,7 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 	 *    - Throwing predicates (e.g. division `100 / d > 5`) stay AFTER all non-throwing
 	 *      predicates and preserve their relative order under ScanFilterFolding. */
 	{
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 2001u, "orders");
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 2001u, "orders");
 		g->output_names = {"status", "amount", "description", "d"};
 		g->output_types = {
 			yaap::ColumnTypeInfo{LogicalType::Integer()},
@@ -1129,7 +1129,7 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 	 *     cheaper throwing predicates must still be ordered before heavier ones (matching
 	 *     PostgreSQL's order_qual_clauses) while staying after any non-throwing guard. */
 	{
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 2002u, "tab2");
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 2002u, "tab2");
 		g->output_names = {"col0", "col1", "col2"};
 		g->output_types = {
 			yaap::ColumnTypeInfo{LogicalType::Integer()},
@@ -1576,7 +1576,7 @@ TestKernelReviewOptimizerFixes()
 	};
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 5000u + tid, name);
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 5000u + tid, name);
 		for (size_t c = 0; c < ncols; ++c)
 		{
 			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
@@ -2111,7 +2111,7 @@ TestSqlsmithBugfixRegressions()
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 7000u + tid, name);
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 7000u + tid, name);
 		for (size_t c = 0; c < ncols; ++c)
 		{
 			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
@@ -2495,7 +2495,7 @@ TestSqlsmithBugfixRegressions()
 		assert(phys_inner->guards.IsPinned(1));
 
 		/* P3b: COALESCE(NULL::DECIMAL(18, 2), col::DECIMAL(10, 2)) -> col with return_type DECIMAL(18, 2). */
-		auto dec_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 10, 8010u, "dec_t");
+		auto dec_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 8010u, "dec_t");
 		dec_get->output_names = {"dcol"};
 		dec_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Decimal(10, 2)}};
 		dec_get->projected_columns = {yaap::ProjectionIndex{0}};
@@ -2585,7 +2585,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 9000u + tid, name);
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 9000u + tid, name);
 		g->SetBaseCardinality(256);
 		for (size_t c = 0; c < ncols; ++c)
 		{
@@ -3086,7 +3086,7 @@ TestSqlsmithRun49334757102Remediation()
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 9500u + tid, name);
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 9500u + tid, name);
 		g->SetBaseCardinality(512);
 		for (size_t c = 0; c < ncols; ++c)
 		{
@@ -3519,7 +3519,7 @@ TestConstantOrderPruningAndDistinctProp()
 	/* Helper: LogicalGet -> LogicalProjection([const 'store', col1]) */
 	auto make_proj_with_const = [](size_t get_tid, size_t proj_tid) {
 		auto get = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{get_tid}, get_tid, 9800u + get_tid, "const_ord_src");
+			yaap::TableIndex{get_tid}, 9800u + get_tid, "const_ord_src");
 		get->SetBaseCardinality(1000);
 		get->output_names = {"k"};
 		get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -3762,7 +3762,7 @@ TestOptimizerArchitectureRefactorInvariants()
 		assert(empty_bounds.IsStaticallyEmpty());
 		assert(empty_bounds.IsAtMostOneRow());
 
-		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 3, 9903u, "prop_src");
+		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 9903u, "prop_src");
 		get->output_names = {"a", "b"};
 		get->output_types = {
 			yaap::ColumnTypeInfo{LogicalType::Integer()},
@@ -3779,7 +3779,7 @@ TestOptimizerArchitectureRefactorInvariants()
 		assert(lim_props.output_columns.size() == 2);
 
 		/* Ungrouped aggregate guarantees [1, 1] rows; checked division marks may_throw = true */
-		auto base2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{4}, 4, 9904u, "agg_src");
+		auto base2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{4}, 9904u, "agg_src");
 		base2->output_names = {"x"};
 		base2->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		base2->projected_columns = {yaap::ProjectionIndex{0}};
@@ -3871,7 +3871,7 @@ TestOptimizerArchitectureRefactorInvariants()
 			}
 		};
 
-		auto leaf = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9910u, "deep_leaf");
+		auto leaf = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9910u, "deep_leaf");
 		leaf->output_names = {"k", "v"};
 		leaf->output_types = {
 			yaap::ColumnTypeInfo{LogicalType::Integer()},
@@ -3938,7 +3938,7 @@ TestOptimizerArchitectureRefactorInvariants()
 			}
 		};
 
-		auto scan_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9920u, "ap_tbl");
+		auto scan_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9920u, "ap_tbl");
 		scan_get->SetBaseCardinality(64);
 		scan_get->output_names = {"id"};
 		scan_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -3990,12 +3990,12 @@ TestOptimizerArchitectureRefactorInvariants()
 		};
 
 		auto build_empty_rhs_join = [&](int jtype) {
-			auto outer = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9931u, "outer_1k");
+			auto outer = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9931u, "outer_1k");
 			outer->output_names = {"k"};
 			outer->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 			outer->projected_columns = {yaap::ProjectionIndex{0}};
 
-			auto inner = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9932u, "empty_inner");
+			auto inner = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9932u, "empty_inner");
 			inner->output_names = {"k"};
 			inner->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 			inner->projected_columns = {yaap::ProjectionIndex{0}};
@@ -4109,7 +4109,7 @@ TestOptimizerArchitectureRefactorInvariants()
 		/* Float/Decimal LIMIT 1.0 parses cleanly across IsSubplanProvablyAtMostOneRow & DeriveCardinalityBounds */
 		{
 			auto scan = std::make_unique<yaap::LogicalGet>(
-				yaap::TableIndex{108}, 108, 9940u, "float_lim_src");
+				yaap::TableIndex{108}, 9940u, "float_lim_src");
 			scan->output_names = {"x"};
 			scan->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 			scan->projected_columns = {yaap::ProjectionIndex{0}};
@@ -4306,7 +4306,7 @@ TestOptimizerArchitectureRefactorInvariants()
 		{
 			auto make_leaf_get = [](size_t tidx, uint32_t relid, size_t card) {
 				auto g = std::make_unique<yaap::LogicalGet>(
-					yaap::TableIndex{tidx}, static_cast<int>(tidx), relid, "rel_" + std::to_string(tidx));
+					yaap::TableIndex{tidx}, relid, "rel_" + std::to_string(tidx));
 				g->SetBaseCardinality(card);
 				g->output_names = {"k"};
 				g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -4539,7 +4539,7 @@ TestOptimizerArchitectureRefactorInvariants()
 		assert(sjs_rule.Pass() == yaap::OptimizerPass::SEMI_JOIN_SIMPLIFICATION);
 
 		auto make_scan = [](size_t tid, const char *name, size_t ncols) {
-			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, static_cast<int>(tid), 9600u + tid, name);
+			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 9600u + tid, name);
 			g->SetBaseCardinality(120);
 			for (size_t c = 0; c < ncols; ++c)
 			{
@@ -4713,7 +4713,7 @@ TestSqlsmithRun49517828515Remediation()
 {
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 1) {
 		auto g = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{tid}, static_cast<int>(tid), static_cast<unsigned int>(9800u + tid), name);
+			yaap::TableIndex{tid}, static_cast<unsigned int>(9800u + tid), name);
 		g->estimated_cardinality = 64;
 		for (size_t c = 0; c < ncols; ++c)
 		{
@@ -4970,7 +4970,7 @@ TestSqlsmithRun49589314924Remediation()
 			}
 		};
 
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9901u, "wide_t");
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9901u, "wide_t");
 		g->output_names = {"c22"};
 		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		g->projected_columns = {yaap::ProjectionIndex{0}};
@@ -5014,7 +5014,7 @@ TestSqlsmithRun49589314924Remediation()
 	 *    must NOT push a throwing base-table filter below JOIN_SINGLE ahead of the guard
 	 *    (882b36e90e7d). */
 	{
-		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9902u, "region");
+		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9902u, "region");
 		base_get->estimated_cardinality = 5;
 		base_get->output_names = {"r_key"};
 		base_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5135,19 +5135,19 @@ TestSqlsmithRun49589314924Remediation()
 	}
 
 	{
-		auto outer_g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9910u, "outer_t");
+		auto outer_g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9910u, "outer_t");
 		outer_g->estimated_cardinality = 50;
 		outer_g->output_names = {"o_key"};
 		outer_g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		outer_g->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto inner_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9911u, "orders");
+		auto inner_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9911u, "orders");
 		inner_a->estimated_cardinality = 2000;
 		inner_a->output_names = {"a_key"};
 		inner_a->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		inner_a->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto inner_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 3, 9912u, "lineitem");
+		auto inner_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 9912u, "lineitem");
 		inner_b->estimated_cardinality = 8000;
 		inner_b->output_names = {"b_key"};
 		inner_b->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5216,7 +5216,7 @@ TestSqlsmithRun49589314924Remediation()
 	}
 
 	{
-		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9913u, "region");
+		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9913u, "region");
 		base_get->estimated_cardinality = 5;
 		base_get->output_names = {"r_key"};
 		base_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5277,13 +5277,13 @@ TestSqlsmithRun49589314924Remediation()
 	}
 
 	{
-		auto l_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9914u, "l_tab");
+		auto l_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9914u, "l_tab");
 		l_get->estimated_cardinality = 10;
 		l_get->output_names = {"k"};
 		l_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		l_get->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto r_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9915u, "r_tab");
+		auto r_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9915u, "r_tab");
 		r_get->estimated_cardinality = 10;
 		r_get->output_names = {"v"};
 		r_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5342,7 +5342,7 @@ TestSqlsmithRun49589314924Remediation()
 	 *    (b) Disconnected LOGICAL_CROSS_PRODUCT never hoists a later throwing
 	 *        component ahead of an earlier non-throwing component. */
 	{
-		auto d1 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9916u, "dim_throw");
+		auto d1 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9916u, "dim_throw");
 		d1->estimated_cardinality = 20;
 		d1->output_names = {"k1"};
 		d1->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5360,13 +5360,13 @@ TestSqlsmithRun49589314924Remediation()
 			">", std::move(d1_div),
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0"))));
 
-		auto d2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9917u, "dim_safe");
+		auto d2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9917u, "dim_safe");
 		d2->estimated_cardinality = 30;
 		d2->output_names = {"k2"};
 		d2->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		d2->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto fact = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 3, 9918u, "fact");
+		auto fact = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 9918u, "fact");
 		fact->estimated_cardinality = 5000;
 		fact->output_names = {"fk1", "fk2"};
 		fact->output_types = {
@@ -5416,13 +5416,13 @@ TestSqlsmithRun49589314924Remediation()
 		}
 		assert(!saw_star_cp);
 
-		auto safe_big = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 10, 9919u, "dirty_empty");
+		auto safe_big = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 9919u, "dirty_empty");
 		safe_big->estimated_cardinality = 250;
 		safe_big->output_names = {"id"};
 		safe_big->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		safe_big->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto throw_small = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{11}, 11, 9920u, "lat_throw");
+		auto throw_small = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{11}, 9920u, "lat_throw");
 		throw_small->estimated_cardinality = 11;
 		throw_small->output_names = {"x"};
 		throw_small->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5465,7 +5465,7 @@ TestSqlsmithRun49844975630Remediation()
 	 *    one LogicalFilter and orders the cheap non-throwing guard ahead of the
 	 *    throwing predicate. Also verify typed is_onetime_gate projection barrier. */
 	{
-		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9930u, "type_extremes");
+		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9930u, "type_extremes");
 		base_get->estimated_cardinality = 10;
 		base_get->output_names = {"i4", "f8"};
 		base_get->output_types = {
@@ -5634,13 +5634,13 @@ TestSqlsmithRun49844975630Remediation()
 		auto tiny_dummy = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{1});
 		tiny_dummy->estimated_cardinality = 1;
 
-		auto big_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9931u, "big_a");
+		auto big_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9931u, "big_a");
 		big_a->estimated_cardinality = 50000;
 		big_a->output_names = {"a"};
 		big_a->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		big_a->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto big_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 3, 9932u, "big_b");
+		auto big_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{3}, 9932u, "big_b");
 		big_b->estimated_cardinality = 50000;
 		big_b->output_names = {"b"};
 		big_b->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5678,7 +5678,7 @@ TestSqlsmithRun49844975630Remediation()
 	 *    one-time gate, while retaining a throwing NTILE window referenced by a
 	 *    preserve_throwing_expressions projection. */
 	{
-		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9933u, "base_t");
+		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9933u, "base_t");
 		base_get->estimated_cardinality = 100;
 		base_get->output_names = {"k", "v"};
 		base_get->output_types = {
@@ -5727,7 +5727,7 @@ TestSqlsmithRun49844975630Remediation()
 		assert(!saw_window);
 
 		/* Now verify a throwing NTILE window referenced by preserve_throwing_expressions is kept. */
-		auto g2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 10, 9934u, "base_t2");
+		auto g2 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 9934u, "base_t2");
 		g2->estimated_cardinality = 10;
 		g2->output_names = {"k", "n"};
 		g2->output_types = {
@@ -5818,7 +5818,7 @@ TestSqlsmithRun49844975630Remediation()
 		assert(int_eq != nullptr && int_eq->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(static_cast<const yaap::BoundConstantExpression *>(int_eq.get())->val.GetInt64() == 1);
 
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{20}, 20, 9935u, "root_pos_t");
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{20}, 9935u, "root_pos_t");
 		g->estimated_cardinality = 10;
 		g->output_names = {"x"};
 		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -5869,7 +5869,7 @@ static void
 TestPhysicalPlanValidatorUnsupportedVsInvariant()
 {
 	auto make_get = [](size_t tid, const char *name) {
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, static_cast<int>(tid),
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid},
 													static_cast<unsigned int>(9950u + tid), name);
 		g->estimated_cardinality = 10;
 		g->output_names = {"x"};
@@ -5952,10 +5952,10 @@ TestSqlsmithRun50274457533Remediation()
 {
 	/* 1. CollectOutputTables includes JOIN_MARK mark_index (7fed94f418d4). */
 	{
-		auto left = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9981u, "mark_l");
+		auto left = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9981u, "mark_l");
 		left->output_names = {"x"};
 		left->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
-		auto right = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9982u, "mark_r");
+		auto right = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 9982u, "mark_r");
 		right->output_names = {"y"};
 		right->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 
@@ -5976,7 +5976,7 @@ TestSqlsmithRun50274457533Remediation()
 	 *    the pull-up barrier (r49589). */
 	{
 		auto make_win_over_base = []() {
-			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9983u, "win_base");
+			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9983u, "win_base");
 			g->output_names = {"x"};
 			g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 			g->filters.push_back(std::make_unique<yaap::BoundConstantExpression>(
@@ -6027,7 +6027,7 @@ TestSqlsmithRun50274457533Remediation()
 	/* 3. FoldConstantNullExpressionsInPlan folds always-NULL window outputs so non-empty
 	 *    LOGICAL_WINDOW is pruned (0e68c94fc041). */
 	{
-		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9984u, "win_live");
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9984u, "win_live");
 		g->output_names = {"x"};
 		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 
@@ -6068,7 +6068,7 @@ TestSqlsmithRun50274457533Remediation()
 	 *    JOIN_SINGLE pushdown with remaining_filters so an inner projection does not
 	 *    swallow a JOIN_SINGLE table still referenced by outer filters. */
 	{
-		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 10, 9101u, "a");
+		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 9101u, "a");
 		get_a->estimated_cardinality = 50;
 		get_a->output_names = {"a0"};
 		get_a->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6082,7 +6082,7 @@ TestSqlsmithRun50274457533Remediation()
 			"a", "a0", LogicalType::Integer()));
 		proj_a->children.push_back(std::move(get_a));
 
-		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{12}, 12, 9102u, "b");
+		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{12}, 9102u, "b");
 		get_b->estimated_cardinality = 50;
 		get_b->output_names = {"b0"};
 		get_b->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6222,7 +6222,7 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 	/* 1. #159: JOIN_SINGLE pushdown into inner_plan must preserve tables
 	 *    referenced by inner_plan->conditions while rewriting the target arm. */
 	{
-		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{30}, 30, 9201u, "a");
+		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{30}, 9201u, "a");
 		get_a->estimated_cardinality = 50;
 		get_a->output_names = {"a0"};
 		get_a->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6244,7 +6244,7 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 
 		/* Left arm is a projection over inner_single that passes a0 through,
 		 * while inner_join->conditions references table 32 (is0) directly! */
-		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{33}, 33, 9202u, "b");
+		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{33}, 9202u, "b");
 		get_b->estimated_cardinality = 50;
 		get_b->output_names = {"b0"};
 		get_b->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6298,7 +6298,7 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 	/* 2. #163: Outer LOGICAL_FILTER must keep its own referenced tables in
 	 *    ancestor_referenced_tables_ while rewriting its child subtree. */
 	{
-		auto get_t = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{40}, 40, 9203u, "t");
+		auto get_t = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{40}, 9203u, "t");
 		get_t->estimated_cardinality = 100;
 		get_t->output_names = {"k"};
 		get_t->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6360,13 +6360,13 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 	 *    even when RHS has HOST_ADAPTER predicates (function ACLs are enforced
 	 *    uniformly in the PG host layer from the parse tree). */
 	{
-		auto lhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 60, 9205u, "lhs");
+		auto lhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 9205u, "lhs");
 		lhs->estimated_cardinality = 10000;
 		lhs->output_names = {"id"};
 		lhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		lhs->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto rhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{61}, 61, 9206u, "rhs");
+		auto rhs = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{61}, 9206u, "rhs");
 		rhs->estimated_cardinality = 0;
 		rhs->output_names = {"id"};
 		rhs->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6401,7 +6401,7 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 	/* 5. #161: CompactDeadProjectionColumns deduplicates duplicate pass-through
 	 *    BoundColumnRefExpression columns in non-positional projections. */
 	{
-		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 70, 9207u, "wide_src");
+		auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 9207u, "wide_src");
 		get->estimated_cardinality = 1000;
 		get->output_names = {"id", "big_txt"};
 		get->output_types = {
@@ -6468,13 +6468,13 @@ TestSqlsmithOpenIssues147To152Remediation()
 		assert(!yaap::IsExpressionStaticallyTrue(t_false.get()));
 		assert(!yaap::IsExpressionStaticallyTrue(t_null.get()));
 
-		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{80}, 80, 9301u, "a");
+		auto get_a = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{80}, 9301u, "a");
 		get_a->estimated_cardinality = 2000;
 		get_a->output_names = {"val"};
 		get_a->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		get_a->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{81}, 81, 9302u, "b");
+		auto get_b = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{81}, 9302u, "b");
 		get_b->estimated_cardinality = 2000;
 		get_b->output_names = {"val"};
 		get_b->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6486,7 +6486,7 @@ TestSqlsmithOpenIssues147To152Remediation()
 		ij->children.push_back(std::move(get_a));
 		ij->children.push_back(std::move(get_b));
 
-		auto get_s = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{82}, 82, 9303u, "s");
+		auto get_s = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{82}, 9303u, "s");
 		get_s->estimated_cardinality = 6;
 		get_s->output_names = {"i2"};
 		get_s->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6527,7 +6527,7 @@ TestSqlsmithOpenIssues147To152Remediation()
 	/* 2. #148: PhysicalPlanNormalizer prunes unused child columns from PhysicalWindow
 	 *    so wide/unreferenced columns are not buffered into window TupleDataLayout. */
 	{
-		auto get_w = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{85}, 85, 9304u, "wsrc");
+		auto get_w = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{85}, 9304u, "wsrc");
 		get_w->estimated_cardinality = 500;
 		get_w->output_names = {"p", "o", "v", "unused_wide"};
 		get_w->output_types = {
@@ -6606,13 +6606,13 @@ TestSqlsmithOpenIssues147To152Remediation()
 	/* 3. #151: FilterPushdown caps both sides of CROSS_PRODUCT(U, C) below an
 	 *    unordered ROW_NUMBER() OVER (PARTITION BY c.k) <= K window, and is idempotent. */
 	{
-		auto get_u = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{90}, 90, 9305u, "u");
+		auto get_u = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{90}, 9305u, "u");
 		get_u->estimated_cardinality = 240;
 		get_u->output_names = {"u0"};
 		get_u->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		get_u->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto get_c = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{91}, 91, 9306u, "c");
+		auto get_c = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{91}, 9306u, "c");
 		get_c->estimated_cardinality = 100000;
 		get_c->output_names = {"ck", "cv"};
 		get_c->output_types = {
@@ -6693,13 +6693,13 @@ TestSqlsmithOpenIssues147To152Remediation()
 	 *    expressions into outer filters when the rewritten filter references only
 	 *    one side of an underlying INNER JOIN / CROSS_PRODUCT. */
 	{
-		auto get_l = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{95}, 95, 9307u, "toast_hot");
+		auto get_l = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{95}, 9307u, "toast_hot");
 		get_l->estimated_cardinality = 240;
 		get_l->output_names = {"big_txt"};
 		get_l->output_types = {yaap::ColumnTypeInfo{LogicalType::Varchar()}};
 		get_l->projected_columns = {yaap::ProjectionIndex{0}};
 
-		auto get_r = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{96}, 96, 9308u, "orders");
+		auto get_r = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{96}, 9308u, "orders");
 		get_r->estimated_cardinality = 240;
 		get_r->output_names = {"status"};
 		get_r->output_types = {yaap::ColumnTypeInfo{LogicalType::Varchar()}};
@@ -6759,7 +6759,7 @@ TestSqlsmithRun51108224250Remediation()
 	 * instead of multiplying U into the join predicate. */
 	auto make_str_get = [](size_t tid, const char *name, size_t est) {
 		auto g = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{tid}, static_cast<int>(tid), static_cast<unsigned int>(9400u + tid), name);
+			yaap::TableIndex{tid}, static_cast<unsigned int>(9400u + tid), name);
 		g->estimated_cardinality = est;
 		g->output_names = {"k", "v"};
 		g->output_types = {
@@ -6856,7 +6856,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 	 *    PhysicalWindow::outputs keeps only [rn] (0 pass-through cols), and PhysicalTableScan
 	 *    selects narrow fixed-width column 1 (INT32) instead of wide column 0 (VARCHAR)! */
 	{
-		auto wide_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{50}, 50, 9550u, "wide_src");
+		auto wide_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{50}, 9550u, "wide_src");
 		wide_get->estimated_cardinality = 1000;
 		wide_get->output_names = {"wide_toast", "small_id"};
 		wide_get->output_types = {
@@ -6904,7 +6904,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 	{
 		yaap::SingleJoinPlacement shared_fp;
 
-		auto pos_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 70, 9570u, "pos_t");
+		auto pos_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{70}, 9570u, "pos_t");
 		pos_get->estimated_cardinality = 10;
 		pos_get->output_names = {"k"};
 		pos_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6912,7 +6912,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 		auto pos_out = shared_fp.Optimize(std::move(pos_get));
 		assert(pos_out && pos_out->type == yaap::LogicalOperatorType::LOGICAL_GET);
 
-		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 60, 9560u, "base_t");
+		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{60}, 9560u, "base_t");
 		base->estimated_cardinality = 100;
 		base->output_names = {"b0"};
 		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -6973,7 +6973,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 		using yaap::core::LogicalType;
 		auto make_int_get = [](size_t tid, const char *name, size_t est) {
 			auto g = std::make_unique<yaap::LogicalGet>(
-				yaap::TableIndex{tid}, static_cast<int>(tid),
+				yaap::TableIndex{tid},
 				static_cast<unsigned int>(9600u + tid), name);
 			g->estimated_cardinality = est;
 			g->output_names = {"k", "v"};
@@ -7088,7 +7088,7 @@ TestPostPr166ArchitectureCleanupRegressions()
 		using yaap::core::LogicalType;
 		using yaap::core::Value;
 		auto outer_get = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{130}, 130, 9730u, "big_outer");
+			yaap::TableIndex{130}, 9730u, "big_outer");
 		outer_get->estimated_cardinality = 1200000;
 		outer_get->output_names = {"id"};
 		outer_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -7145,7 +7145,7 @@ TestSingleResponsibilityOptimizerPassDecoupling()
 
 	auto make_get = [](size_t tid, const char *name) {
 		auto g = std::make_unique<yaap::LogicalGet>(
-			yaap::TableIndex{tid}, static_cast<int>(tid), static_cast<unsigned>(9800u + tid), name);
+			yaap::TableIndex{tid}, static_cast<unsigned>(9800u + tid), name);
 		g->estimated_cardinality = 50;
 		g->output_names = {"k"};
 		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -7277,7 +7277,7 @@ TestSingleResponsibilityOptimizerPassDecoupling()
 	 *    PhysicalHashJoin into explicit IS NOT DISTINCT FROM expressions while
 	 *    keeping cross-side hash keys as BOUND_FUNCTION("="). */
 	{
-		auto gl = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{40}, 40, 9840u, "l");
+		auto gl = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{40}, 9840u, "l");
 		gl->estimated_cardinality = 100;
 		gl->output_names = {"k", "v"};
 		gl->output_types = {
@@ -7286,7 +7286,7 @@ TestSingleResponsibilityOptimizerPassDecoupling()
 		};
 		gl->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
 
-		auto gr = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{41}, 41, 9841u, "r");
+		auto gr = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{41}, 9841u, "r");
 		gr->estimated_cardinality = 20;
 		gr->output_names = {"k"};
 		gr->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -7434,7 +7434,7 @@ TestRound2HostBoundaryAndTypedSemanticsInvariants()
 		assert(oge.Pass() == yaap::OptimizerPass::ONETIME_GATE_EXTRACTION);
 		assert(sjp.Pass() == yaap::OptimizerPass::SINGLE_JOIN_PLACEMENT);
 
-		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9951u, "gate_base");
+		auto base = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9951u, "gate_base");
 		base->SetBaseCardinality(100);
 		base->output_names = {"x"};
 		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
@@ -7538,7 +7538,7 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 	const LogicalType dec38_2 = LogicalType::Decimal(38, 2);
 
 	auto scan = std::make_unique<yaap::LogicalGet>(
-		yaap::TableIndex{1}, 1, 42001u, "sales");
+		yaap::TableIndex{1}, 42001u, "sales");
 	scan->SetBaseCardinality(50000);
 	scan->output_names = {"region", "qty", "amount"};
 	scan->output_types = {

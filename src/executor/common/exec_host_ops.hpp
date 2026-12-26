@@ -33,9 +33,6 @@ struct ExecHostTypeOps {
 		const yaap::core::LogicalType &type,
 		const yaap::core::TypeRegistry &reg) noexcept = nullptr;
 
-	uint32_t (*pg_type_oid_for_logical_type)(
-		const yaap::core::LogicalType &type) noexcept = nullptr;
-
 	uint32_t (*element_oid_for_array_oid)(uint32_t array_oid) = nullptr;
 
 	yaap::core::LogicalType (*bind_logical_type_fallback)(
@@ -159,13 +156,6 @@ BuildColumnCodecSpec(const yaap::core::LogicalType &type,
 	const auto fn = GetExecHostTypeOps().build_column_codec_spec;
 	return fn != nullptr ? fn(type, reg)
 	                     : yaap::core::BuildDefaultColumnCodecSpec(type, reg);
-}
-
-inline uint32_t
-PgTypeOidForLogicalType(const yaap::core::LogicalType &type) noexcept
-{
-	const auto fn = GetExecHostTypeOps().pg_type_oid_for_logical_type;
-	return fn != nullptr ? fn(type) : 0u;
 }
 
 inline uint32_t

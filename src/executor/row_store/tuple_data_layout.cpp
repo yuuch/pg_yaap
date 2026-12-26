@@ -119,7 +119,6 @@ uint16_t
 TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
                             TdcColumnKind kind,
                             uint16_t src_col_idx,
-                            uint32_t pg_type_oid,
                             int16_t numeric_scale,
                             uint8_t flags)
 {
@@ -138,7 +137,6 @@ TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
 	col.src_col_idx   = src_col_idx;
 	col.numeric_scale = numeric_scale;
 	col.offset        = spec->row_width;
-	col.pg_type_oid   = pg_type_oid;
 	spec->columns.push_back(col);
 
 	const uint32_t advance = AlignUp8U32(width);

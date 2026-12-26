@@ -44,12 +44,6 @@ HostTraceEnabled()
 }
 
 uint32_t
-HostPgTypeOidForLogicalType(const yaap::core::LogicalType &type) noexcept
-{
-	return static_cast<uint32_t>(yaap::postgres::PgEdgeCodec::PgTypeOidForLogicalType(type));
-}
-
-uint32_t
 HostElementOidForArrayOid(uint32_t array_oid)
 {
 	return static_cast<uint32_t>(
@@ -225,7 +219,6 @@ pg_yaap_init_host_adapter(void)
 	pg_yaap::ExecHostTypeOps host_ops{};
 	host_ops.trace_log = HostTraceLog;
 	host_ops.build_column_codec_spec = yaap::postgres::BuildColumnCodecSpec;
-	host_ops.pg_type_oid_for_logical_type = HostPgTypeOidForLogicalType;
 	host_ops.element_oid_for_array_oid = HostElementOidForArrayOid;
 	host_ops.bind_logical_type_fallback = HostBindLogicalTypeFallback;
 	host_ops.encode_index_key_const = HostEncodeIndexKeyConst;

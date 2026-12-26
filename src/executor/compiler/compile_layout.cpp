@@ -91,7 +91,7 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	if (type.id != LogicalTypeId::UNTYPED_NULL && cs.codec.kind == ColumnCodecKind::kNone)
 		return false;
 	if (type.id == LogicalTypeId::UNTYPED_NULL && cs.codec.host_type_tag == 0)
-		cs.codec.host_type_tag = pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Varchar());
+		cs.codec.host_type_tag = pg_yaap::host_ops::BuildColumnCodecSpec(LogicalType::Varchar(), reg).host_type_tag;
 
 	cs.type_oid = cs.codec.host_type_tag;
 	cs.typmod = cs.codec.host_type_mod;
@@ -280,7 +280,7 @@ BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayoutS
 		if (!ColumnSchemaToTdc(cs, tdc_kind) || !ColumnNumericScale(cs, numeric_scale))
 			return false;
 		(void) TupleDataLayoutAppendColumn(
-			&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale, ColumnSchemaToTdcFlags(cs));
+			&out, tdc_kind, cs.chunk_slot, numeric_scale, ColumnSchemaToTdcFlags(cs));
 	}
 	TupleDataLayoutSeal(&out);
 	TupleDataLayoutEnableValidity(&out);
@@ -434,7 +434,7 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 		if (!ColumnSchemaToTdc(cs, tdc_kind) || !ColumnNumericScale(cs, numeric_scale))
 			return false;
 		(void) TupleDataLayoutAppendColumn(
-			&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale, ColumnSchemaToTdcFlags(cs));
+			&out, tdc_kind, cs.chunk_slot, numeric_scale, ColumnSchemaToTdcFlags(cs));
 	}
 	if (agg_input_cols.size() != agg_kinds.size() || agg_input_cols.size() != agg_numeric_scales.size())
 		return false;

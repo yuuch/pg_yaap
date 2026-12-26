@@ -3,6 +3,7 @@ yaap_core_kernel_sources = []
 
 subdir('types')
 subdir('vector')
+subdir('eval')
 subdir('expression')
 subdir('functions')
 

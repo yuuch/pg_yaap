@@ -1,5 +1,5 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
-#include "postgres/binding/decimal_bounds_analysis.hpp"
+#include "optimizer/analysis/decimal_bounds_analysis.hpp"
 #include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"

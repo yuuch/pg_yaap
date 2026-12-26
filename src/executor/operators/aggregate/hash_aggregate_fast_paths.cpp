@@ -51,7 +51,7 @@ BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
 		(void) TupleDataLayoutAppendColumn(&distinct_layout, col.kind, col.src_col_idx,
-			col.pg_type_oid, col.numeric_scale, col.flags);
+			col.numeric_scale, col.flags);
 	}
 	if (distinct_agg.distinct_col_count > 0)
 	{
@@ -61,7 +61,7 @@ BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
 			const TdcAggDistinctColDesc &dc =
 				distinct_cols[distinct_agg.distinct_col_offset + k];
 			(void) TupleDataLayoutAppendColumn(&distinct_layout, dc.col_kind,
-				dc.src_col_idx, dc.pg_type_oid, dc.numeric_scale, dc.flags);
+				dc.src_col_idx, dc.numeric_scale, dc.flags);
 		}
 	}
 	else
@@ -71,32 +71,13 @@ BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
 		{
 			(void) TupleDataLayoutAppendColumn(&distinct_layout, TdcColumnKind::STRING_REF,
 				distinct_agg.src_col_idx,
-				static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(yaap::core::LogicalType::Varchar())),
 				0,
 				distinct_agg.input_flags);
 		}
 		else
 		{
-			Oid oid = InvalidOid;
-			if (distinct_agg.numeric_scale != 0 || col_kind == TdcColumnKind::INT128)
-				oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(yaap::core::LogicalType::Decimal()));
-			else
-			{
-				using yaap::core::LogicalType;
-				switch (col_kind)
-				{
-					case TdcColumnKind::UINT8:   oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Boolean())); break;
-					case TdcColumnKind::INT16:   oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Smallint())); break;
-					case TdcColumnKind::INT32:   oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Integer())); break;
-					case TdcColumnKind::UINT32:  oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::UInteger())); break;
-					case TdcColumnKind::FLOAT32: oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Real())); break;
-					case TdcColumnKind::FLOAT64: oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Double())); break;
-					default:                     oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Bigint())); break;
-				}
-			}
 			(void) TupleDataLayoutAppendColumn(&distinct_layout, col_kind,
 				distinct_agg.src_col_idx,
-				oid,
 				distinct_agg.numeric_scale,
 				distinct_agg.numeric_scale != 0 ? kTdcColFlagIsDecimal : 0);
 		}

@@ -171,7 +171,7 @@ struct TestRowStore {
 		TupleDataLayoutSpec spec{};
 		TupleDataLayoutInit(&spec);
 		for (uint16_t i = 0; i < static_cast<uint16_t>(cols.size()); ++i)
-			TupleDataLayoutAppendColumn(&spec, cols[i].kind, i, InvalidOid, 0, cols[i].flags);
+			TupleDataLayoutAppendColumn(&spec, cols[i].kind, i, 0, cols[i].flags);
 		TupleDataLayoutEnableValidity(&spec);
 		TupleDataLayoutSeal(&spec);
 		const uint32_t lbytes = TupleDataLayoutSerializedBytes(spec);

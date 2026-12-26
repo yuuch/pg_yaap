@@ -1639,7 +1639,7 @@ PgAccessPathProvider::SelectTableAccessPath(
 
 	/* 2. Populate column MCV/histogram stats for selectivity estimation. */
 	const auto &stats_provider = PgStatsProvider::Instance();
-	yaap::LogicalGet stub_get(req.table_index, 0, req.relid, "");
+	yaap::LogicalGet stub_get(req.table_index, req.relid, "");
 	stub_get.output_types = *req.column_types;
 	stub_get.is_partitioned = req.is_partitioned;
 	if (req.partitions != nullptr)

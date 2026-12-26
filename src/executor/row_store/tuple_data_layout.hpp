@@ -155,7 +155,6 @@ struct TdcAggOrderKeyDesc {
 	uint8_t       nulls_first;
 	int16_t       numeric_scale;
 	uint32_t      collation_oid;
-	uint32_t      pg_type_oid;
 };
 
 struct TdcAggDistinctColDesc {
@@ -163,7 +162,6 @@ struct TdcAggDistinctColDesc {
 	TdcColumnKind col_kind;
 	uint8_t       flags;
 	int16_t       numeric_scale;
-	uint32_t      pg_type_oid;
 };
 
 struct SortKeyDesc {
@@ -244,9 +242,8 @@ struct TdcColumnDesc {
 	uint16_t      src_col_idx = 0;
 	int16_t       numeric_scale = 0;
 	uint32_t      offset = 0;
-	uint32_t      pg_type_oid = 0;
 };
-static_assert(sizeof(TdcColumnDesc) == 16 && alignof(TdcColumnDesc) == 4);
+static_assert(sizeof(TdcColumnDesc) == 12 && alignof(TdcColumnDesc) == 4);
 
 struct TdcAggregateDesc {
 	TdcAggKind               kind = TdcAggKind::SUM_INT64;
@@ -344,7 +341,6 @@ void     TupleDataLayoutInit(TupleDataLayoutSpec *spec);
 uint16_t TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
                                      TdcColumnKind kind,
                                      uint16_t src_col_idx,
-                                     uint32_t pg_type_oid,
                                      int16_t numeric_scale,
                                      uint8_t flags = 0);
 uint16_t TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,

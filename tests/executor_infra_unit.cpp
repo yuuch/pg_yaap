@@ -228,11 +228,11 @@ TestRowCopyPrimitives()
 	TupleDataLayoutSpec spec{};
 	TupleDataLayoutInit(&spec);
 	const uint16_t c_i64 = TupleDataLayoutAppendColumn(
-		&spec, TdcColumnKind::INT64, 0, 20, 0, 0);
+		&spec, TdcColumnKind::INT64, 0, 0, 0);
 	const uint16_t c_s_inline = TupleDataLayoutAppendColumn(
-		&spec, TdcColumnKind::STRING_REF, 1, 25, 0, 0);
+		&spec, TdcColumnKind::STRING_REF, 1, 0, 0);
 	const uint16_t c_s_long = TupleDataLayoutAppendColumn(
-		&spec, TdcColumnKind::STRING_REF, 2, 25, 0, 0);
+		&spec, TdcColumnKind::STRING_REF, 2, 0, 0);
 	const uint16_t a_sum = TupleDataLayoutAppendAggregate(
 		&spec, TdcAggKind::SUM_INT64, 3, 0);
 	const uint16_t a_min_str = TupleDataLayoutAppendAggregate(
@@ -515,9 +515,9 @@ TestRequiredHeapBytesForRow()
 {
 	TupleDataLayoutSpec spec{};
 	TupleDataLayoutInit(&spec);
-	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 0, 25, 0, 0);
-	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 1, 25, 0, 0);
-	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 2, 25, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 0, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 1, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 2, 0, 0);
 	(void) TupleDataLayoutAppendAggregate(
 		&spec, TdcAggKind::MIN_STRING, 3, 0,
 		yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING);
