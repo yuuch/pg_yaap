@@ -328,6 +328,7 @@ ReconstructOp(const OpDescriptor &op,
 		case OpKind::STREAMING_WINDOW:
 			return std::make_unique<ExecStreamingWindow>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
+				op.body.window.n_partition_keys,
 				op.body.window.order_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.window.n_order_keys,
 				op.body.window.window_funcs.Resolve(plan_image_base, plan_image_bytes),

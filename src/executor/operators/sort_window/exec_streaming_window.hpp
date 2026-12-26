@@ -4,8 +4,8 @@
  * operators/sort_window/exec_streaming_window.hpp
  *
  * ExecStreamingWindow: O(1)-memory streaming window mid-operator for
- * global-order window queries (n_partition_keys == 0, n_order_keys > 0) fed
- * directly by a parallel ExecOrder source.
+ * ordered window queries (n_order_keys > 0, optional n_partition_keys prefix
+ * of order_keys) fed directly by a parallel ExecOrder source.
  */
 
 #include <cstdint>
@@ -20,12 +20,14 @@ namespace pg_yaap::pipeline {
 class ExecStreamingWindow final : public ExecOperator {
 public:
 	ExecStreamingWindow(const TupleDataLayout *layout,
+	                    uint16_t n_partition_keys,
 	                    const SortKeyDesc *order_keys,
 	                    uint16_t n_order_keys,
 	                    const WindowFuncDesc *window_funcs,
 	                    uint16_t n_window_funcs)
 		: ExecOperator(ExecOperatorType::STREAMING_WINDOW)
 		, layout_(layout)
+		, n_partition_keys_(n_partition_keys)
 		, order_keys_(order_keys)
 		, n_order_keys_(n_order_keys)
 		, window_funcs_(window_funcs)
@@ -42,6 +44,7 @@ public:
 	OperatorResultType             ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &state) override;
 
 	const TupleDataLayout *layout() const { return layout_; }
+	uint16_t               n_partition_keys() const { return n_partition_keys_; }
 	const SortKeyDesc     *order_keys() const { return order_keys_; }
 	uint16_t               n_order_keys() const { return n_order_keys_; }
 	const WindowFuncDesc  *window_funcs() const { return window_funcs_; }
@@ -49,6 +52,7 @@ public:
 
 private:
 	const TupleDataLayout *layout_ = nullptr;
+	uint16_t               n_partition_keys_ = 0;
 	const SortKeyDesc     *order_keys_ = nullptr;
 	uint16_t               n_order_keys_ = 0;
 	const WindowFuncDesc  *window_funcs_ = nullptr;
