@@ -39,21 +39,21 @@ static YaapJitRuntimeHelpers g_bound_deform_helpers{};
 extern "C" {
 
 static void
-yaap_df_hlp_num64_fast(const char *ptr, int64_t *dst)
+yaap_df_hlp_num64_fast(const char *ptr, int64_t *dst, void *chunk_ptr, uint16_t chunk_slot)
 {
-	g_bound_deform_helpers.store_numeric64_fast(ptr, dst);
+	g_bound_deform_helpers.store_numeric64_fast(ptr, dst, chunk_ptr, chunk_slot);
 }
 
 static void
-yaap_df_hlp_num64_scaled(const char *ptr, int64_t *dst, int32_t prec, int32_t scale)
+yaap_df_hlp_num64_scaled(const char *ptr, int64_t *dst, int32_t prec, int32_t scale, void *chunk_ptr, uint16_t chunk_slot)
 {
-	g_bound_deform_helpers.store_numeric64_scaled(ptr, dst, prec, scale);
+	g_bound_deform_helpers.store_numeric64_scaled(ptr, dst, prec, scale, chunk_ptr, chunk_slot);
 }
 
 static void
-yaap_df_hlp_num128_scaled(const char *ptr, void *dst, int32_t scale)
+yaap_df_hlp_num128_scaled(const char *ptr, void *dst, int32_t scale, void *chunk_ptr, uint16_t chunk_slot)
 {
-	g_bound_deform_helpers.store_numeric128_scaled(ptr, dst, scale);
+	g_bound_deform_helpers.store_numeric128_scaled(ptr, dst, scale, chunk_ptr, chunk_slot);
 }
 
 static void
@@ -743,6 +743,8 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 	LLVMSetLinkage(v_func, LLVMInternalLinkage);
 	LLVMValueRef v_ptr = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_dst = LLVMGetParam(v_func, 1);
+	LLVMValueRef v_chunk = LLVMGetParam(v_func, 2);
+	LLVMValueRef v_chunk_slot = LLVMGetParam(v_func, 3);
 
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_oneb = LLVMAppendBasicBlockInContext(lc, v_func, "oneb");
@@ -1061,8 +1063,8 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 
 	LLVMPositionBuilderAtEnd(b, b_fallback);
 	{
-		LLVMValueRef args[] = {v_ptr, v_dst};
-		l_call(b, num_fn_ty, v_num_fallback_fn, args, 2, "");
+		LLVMValueRef args[] = {v_ptr, v_dst, v_chunk, v_chunk_slot};
+		l_call(b, num_fn_ty, v_num_fallback_fn, args, 4, "");
 		LLVMBuildRetVoid(b);
 	}
 
@@ -1105,17 +1107,17 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMValueRef v_row_idx = LLVMGetParam(v_func, 3);
 	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 4);
 
-	LLVMTypeRef num_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i64) };
-	LLVMTypeRef num64_scaled_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i64), type_i32, type_i32 };
-	LLVMTypeRef num128_scaled_fn_args[3] = { l_ptr(type_i8), l_ptr(type_i8), type_i32 };
+	LLVMTypeRef num_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i64), l_ptr(type_i8), type_i16 };
+	LLVMTypeRef num64_scaled_fn_args[6] = { l_ptr(type_i8), l_ptr(type_i64), type_i32, type_i32, l_ptr(type_i8), type_i16 };
+	LLVMTypeRef num128_scaled_fn_args[5] = { l_ptr(type_i8), l_ptr(type_i8), type_i32, l_ptr(type_i8), type_i16 };
 	LLVMTypeRef str_fn_args[3] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8) };
 	LLVMTypeRef fixed_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8), type_i32 };
 	LLVMTypeRef bpchar1_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i8) };
 	LLVMTypeRef varsize_any_args[1] = { l_ptr(type_i8) };
 
-	LLVMTypeRef num_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num_fn_args, 2, 0);
-	LLVMTypeRef num64_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num64_scaled_fn_args, 4, 0);
-	LLVMTypeRef num128_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num128_scaled_fn_args, 3, 0);
+	LLVMTypeRef num_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num_fn_args, 4, 0);
+	LLVMTypeRef num64_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num64_scaled_fn_args, 6, 0);
+	LLVMTypeRef num128_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num128_scaled_fn_args, 5, 0);
 	LLVMTypeRef str_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), str_fn_args, 3, 0);
 	LLVMTypeRef fixed_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), fixed_fn_args, 4, 0);
 	LLVMTypeRef bpchar1_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), bpchar1_fn_args, 2, 0);
@@ -1339,12 +1341,14 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 				case YAAP_JIT_DECODE_NUMERIC:
 				{
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64, LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""), &v_row_idx, 1, "dest_num");
+					LLVMValueRef v_owner_chunk_i8 = LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
+					LLVMValueRef v_chunk_slot = LLVMConstInt(type_i16, target.chunk_slot, 0);
 					if (v_num_fast_s2_fn != nullptr &&
 						target.numeric_scale == layout->fast_numeric_scale &&
 						target.numeric_prec > 0 && target.numeric_prec <= 18)
 					{
-						LLVMValueRef args[] = {v_attdatap, v_dest};
-						LLVMValueRef v_call = l_call(b, num_fn_ty, v_num_fast_s2_fn, args, 2, "");
+						LLVMValueRef args[] = {v_attdatap, v_dest, v_owner_chunk_i8, v_chunk_slot};
+						LLVMValueRef v_call = l_call(b, num_fn_ty, v_num_fast_s2_fn, args, 4, "");
 						if (numeric_fast_target_count <= 1)
 						{
 							l_func_alwaysinline(v_num_fast_s2_fn);
@@ -1356,9 +1360,10 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 						LLVMValueRef args[] = {
 							v_attdatap, v_dest,
 							LLVMConstInt(type_i32, static_cast<uint64_t>(target.numeric_prec), 1),
-							LLVMConstInt(type_i32, static_cast<uint64_t>(target.numeric_scale), 1)
+							LLVMConstInt(type_i32, static_cast<uint64_t>(target.numeric_scale), 1),
+							v_owner_chunk_i8, v_chunk_slot
 						};
-						l_call(b, num64_scaled_fn_ty, v_num64_scaled_fn, args, 4, "");
+						l_call(b, num64_scaled_fn_ty, v_num64_scaled_fn, args, 6, "");
 					}
 					break;
 				}
@@ -1367,11 +1372,14 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16, LLVMBuildBitCast(b, v_data_array, l_ptr(type_arr16), ""), &v_row_idx, 1, "dest_num128");
 					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
+					LLVMValueRef v_owner_chunk_i8 = LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
+					LLVMValueRef v_chunk_slot = LLVMConstInt(type_i16, target.chunk_slot, 0);
 					LLVMValueRef args[] = {
 						v_attdatap, v_dest_i8,
-						LLVMConstInt(type_i32, static_cast<uint64_t>(target.numeric_scale), 1)
+						LLVMConstInt(type_i32, static_cast<uint64_t>(target.numeric_scale), 1),
+						v_owner_chunk_i8, v_chunk_slot
 					};
-					l_call(b, num128_scaled_fn_ty, v_num128_scaled_fn, args, 3, "");
+					l_call(b, num128_scaled_fn_ty, v_num128_scaled_fn, args, 5, "");
 					break;
 				}
 				case YAAP_JIT_DECODE_STRING_REF:

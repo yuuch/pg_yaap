@@ -43,7 +43,8 @@ struct ExecRuntimeConfig {
 	bool          leader_participation = true;
 	ExecJitMode   jit_mode = ExecJitMode::AUTO;
 	ExecTraceMode trace_mode = ExecTraceMode::OFF;
-	uint8_t       _pad0[2] = {0, 0};
+	bool          can_write_server_files = false;
+	uint8_t       _pad0 = 0;
 	int32_t       parallel_max_workers = 1;
 	int32_t       trace_buffer_mb = 8;
 	int32_t       memory_limit_mb = 256;

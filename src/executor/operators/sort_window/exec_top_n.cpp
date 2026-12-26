@@ -642,13 +642,15 @@ TopNLocalSinkState::~TopNLocalSinkState()
 {
 	if (local_tdc != nullptr)
 	{
-		pfree(local_tdc);
+		TupleDataCollection *p = local_tdc;
 		local_tdc = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([p]() { pfree(p); });
 	}
 	if (tie_tdc != nullptr)
 	{
-		pfree(tie_tdc);
+		TupleDataCollection *p = tie_tdc;
 		tie_tdc = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([p]() { pfree(p); });
 	}
 }
 

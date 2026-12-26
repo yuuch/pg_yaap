@@ -1,7 +1,6 @@
 #include "operators/scan/scan_deform_planner.hpp"
 
 #include <algorithm>
-#include <vector>
 
 extern "C" {
 #include "common/exec_runtime_config.hpp"
@@ -349,10 +348,10 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	const size_t used_slots_cap = std::min<size_t>(
 		kDataChunkMaxSlots,
 		static_cast<size_t>(max_proj_slot) + static_cast<size_t>(n_filter_inputs) + 1u);
-	std::vector<uint8_t> used_slots(used_slots_cap, 0);
+	PgVector<uint8_t> used_slots(used_slots_cap, 0);
 	if (emit_rowref)
 		used_slots[rowref_chunk_slot] = 1;
-	std::vector<uint16_t> slot_map(n_filter_inputs, 0);
+	PgVector<uint16_t> slot_map(n_filter_inputs, 0);
 	local.single_pass_deform_program.reserve(static_cast<size_t>(n_proj) + n_filter_inputs);
 
 	for (uint16_t s = 0; s < n_proj; ++s)
@@ -581,7 +580,7 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 	if (exprs.size() < 2)
 		return false;
 
-	std::vector<uint16_t> preceding_varlenas(static_cast<size_t>(tupdesc->natts), 0);
+	PgVector<uint16_t> preceding_varlenas(static_cast<size_t>(tupdesc->natts), 0);
 	uint16_t varlena_seen = 0;
 	for (int a = 0; a < tupdesc->natts; ++a)
 	{
@@ -591,8 +590,8 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 			++varlena_seen;
 	}
 
-	std::vector<int32_t> slot_to_input(kDataChunkMaxSlots, -1);
-	std::vector<uint8_t> input_is_cheap(n_inputs, 0);
+	PgVector<int32_t> slot_to_input(kDataChunkMaxSlots, -1);
+	PgVector<uint8_t> input_is_cheap(n_inputs, 0);
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
 		const FilterInputDesc &fi = inputs[i];
@@ -627,7 +626,7 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 	}
 
 	auto collect_expr_inputs = [&](const yaap::core::BoundExprDesc &ed,
-	                               std::vector<uint8_t> &ref_mask) -> bool {
+	                               PgVector<uint8_t> &ref_mask) -> bool {
 		auto mark_slot = [&](uint16_t slot) -> bool {
 			if (yaap::core::IsExprScratchSlot(slot))
 				return true;
@@ -660,11 +659,11 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 		return true;
 	};
 
-	std::vector<uint8_t> stage1_ref(n_inputs, 0);
+	PgVector<uint8_t> stage1_ref(n_inputs, 0);
 	size_t pre_expr_count = 0;
 	for (size_t e = 0; e + 1 < exprs.size(); ++e)
 	{
-		std::vector<uint8_t> cur_ref(n_inputs, 0);
+		PgVector<uint8_t> cur_ref(n_inputs, 0);
 		if (!collect_expr_inputs(exprs[e], cur_ref))
 			return false;
 		bool all_cheap = true;
@@ -697,7 +696,7 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 	if (!has_stage1_input)
 		return false;
 
-	std::vector<uint8_t> stage2_ref(n_inputs, 0);
+	PgVector<uint8_t> stage2_ref(n_inputs, 0);
 	for (size_t e = pre_expr_count; e < exprs.size(); ++e)
 	{
 		if (!collect_expr_inputs(exprs[e], stage2_ref))

@@ -916,6 +916,19 @@ def main():
     finite_or_error('64-bit bank: min/max over expressions landing on INT64_MAX and INT64_MIN',
                     f"select min(wide + wide + 0.001::numeric), max(-(wide + wide) - 0.002::numeric) from {fd} where id = 1")
 
+    # P1-1 regression: DecodeDatumToEvalConst must encode NaN/Infinity/-Infinity
+    # returned by constant PG-dispatched scalar functions using DECIMAL_SPECIAL_*
+    # sentinels instead of misinterpreting the raw bit pattern as finite 0.
+    parity('constant PG-dispatched numeric functions returning NaN/Infinity/-Infinity',
+           f"select id, trunc('NaN'::numeric, 1), ceil('Infinity'::numeric), floor('-Infinity'::numeric), "
+           f"trim_scale('NaN'::numeric), trim_scale('Infinity'::numeric), trim_scale('-Infinity'::numeric), "
+           f"trunc('NaN'::numeric, 1) = 'NaN'::numeric, "
+           f"trim_scale('Infinity'::numeric) > 0::numeric, "
+           f"trim_scale('-Infinity'::numeric) < 0::numeric, "
+           f"case when id = 1 then trim_scale('Infinity'::numeric) else u end, "
+           f"coalesce(trim_scale('NaN'::numeric), u) "
+           f"from {fd} order by id")
+
     print(f'\nchecks={CHECKS} pass={PASS} fail={len(FAILURES)}')
     if FAILURES:
         print('failed: ' + ', '.join(FAILURES))

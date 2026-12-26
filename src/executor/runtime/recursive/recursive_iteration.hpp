@@ -73,7 +73,7 @@ public:
 		  tracked_spools_(PgMemoryContextAllocator<TrackedSpool>(runner.leader_mcxt())),
 		  tracked_dsa_allocs_(PgMemoryContextAllocator<dsa_pointer>(runner.leader_mcxt())) {}
 
-	~RecursiveSpoolTracker() { RetireAllTracked(); }
+	~RecursiveSpoolTracker() noexcept { RetireAllTracked(); }
 
 	RecursiveSpoolTracker(const RecursiveSpoolTracker &) = delete;
 	RecursiveSpoolTracker &operator=(const RecursiveSpoolTracker &) = delete;
@@ -82,7 +82,7 @@ public:
 	dsa_pointer AllocRetainedSpool(bool owns_segments = true);
 	void MarkSpoolBorrowedSegments(dsa_pointer dp);
 	void RetireSpoolNow(dsa_pointer dp);
-	void RetireAllTracked();
+	void RetireAllTracked() noexcept;
 
 	PipelineEpochRunner &runner() noexcept { return runner_; }
 	const RecursiveSpoolOps &ops() const noexcept { return ops_; }

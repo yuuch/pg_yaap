@@ -149,74 +149,7 @@ inline yaap::core::ColumnCodecSpec
 BuildDefaultColumnCodecSpec(const yaap::core::LogicalType &type,
                             const yaap::core::TypeRegistry &reg) noexcept
 {
-	using yaap::core::ColumnCodecKind;
-	using yaap::core::LogicalTypeId;
-
-	yaap::core::ColumnCodecSpec spec{};
-	spec.physical_type = static_cast<uint8_t>(type.physical_type);
-	spec.scale = type.scale;
-	if (type.IsUnconstrainedDecimal())
-		spec.flags |= yaap::core::kCodecFlagAllowNumericRound;
-	spec.fixed_len = type.fixed_byte_len;
-	spec.byval_len = static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(type.physical_type));
-
-	if (type.ext_handle != yaap::core::kInvalidTypeHandle && !type.IsNested())
-	{
-		if (const auto *ext = reg.Find(type.ext_handle))
-		{
-			spec.host_type_tag = ext->host_type_tag;
-			spec.host_type_mod = ext->host_type_mod;
-		}
-	}
-
-	switch (type.id)
-	{
-		case LogicalTypeId::BOOLEAN:     spec.kind = ColumnCodecKind::kBool; break;
-		case LogicalTypeId::CHAR1:       spec.kind = ColumnCodecKind::kChar1; break;
-		case LogicalTypeId::TINYINT:
-		case LogicalTypeId::SMALLINT:    spec.kind = ColumnCodecKind::kInt2; break;
-		case LogicalTypeId::INTEGER:     spec.kind = ColumnCodecKind::kInt4; break;
-		case LogicalTypeId::BIGINT:      spec.kind = ColumnCodecKind::kInt8; break;
-		case LogicalTypeId::UINTEGER:    spec.kind = ColumnCodecKind::kUInt32Oid; break;
-		case LogicalTypeId::REAL:        spec.kind = ColumnCodecKind::kFloat4; break;
-		case LogicalTypeId::DOUBLE:      spec.kind = ColumnCodecKind::kFloat8; break;
-		case LogicalTypeId::DECIMAL:
-			spec.kind = ColumnCodecKind::kNumericScaled;
-			if (type.precision > 0 && spec.host_type_mod < yaap::core::kPackedTypmodHeaderBias)
-				spec.host_type_mod = yaap::core::MakePackedNumericTypmod(type.precision, type.scale);
-			break;
-		case LogicalTypeId::DATE:        spec.kind = ColumnCodecKind::kDate; break;
-		case LogicalTypeId::TIME:        spec.kind = ColumnCodecKind::kTime; break;
-		case LogicalTypeId::TIMETZ:
-			spec.kind = ColumnCodecKind::kFixedPassThrough;
-			spec.fixed_len = 12;
-			break;
-		case LogicalTypeId::TIMESTAMP:   spec.kind = ColumnCodecKind::kTimestamp; break;
-		case LogicalTypeId::TIMESTAMPTZ: spec.kind = ColumnCodecKind::kTimestamptz; break;
-		case LogicalTypeId::INTERVAL:
-			spec.kind = ColumnCodecKind::kFixedPassThrough;
-			spec.fixed_len = 16;
-			break;
-		case LogicalTypeId::VARCHAR:     spec.kind = ColumnCodecKind::kText; break;
-		case LogicalTypeId::BPCHAR:
-			spec.kind = ColumnCodecKind::kBpchar;
-			if (type.fixed_byte_len > 0 && spec.host_type_mod < yaap::core::kPackedTypmodHeaderBias)
-				spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + yaap::core::kPackedTypmodHeaderBias;
-			break;
-		case LogicalTypeId::UUID:
-			spec.kind = ColumnCodecKind::kUuid;
-			spec.fixed_len = 16;
-			break;
-		case LogicalTypeId::VARBINARY:   spec.kind = ColumnCodecKind::kBytea; break;
-		case LogicalTypeId::VARNUMERIC:  spec.kind = ColumnCodecKind::kVarlenaPassThrough; break;
-		default:
-			if (spec.byval_len > 0)
-				spec.kind = ColumnCodecKind::kByValPassThrough;
-			else if (spec.fixed_len > 0)
-				spec.kind = ColumnCodecKind::kFixedPassThrough;
-			break;
-	}
-	return spec;
+	return yaap::core::BuildDefaultColumnCodecSpec(type, reg);
 }
 
 inline yaap::core::ColumnCodecSpec
@@ -224,7 +157,8 @@ BuildColumnCodecSpec(const yaap::core::LogicalType &type,
                      const yaap::core::TypeRegistry &reg) noexcept
 {
 	const auto fn = GetExecHostTypeOps().build_column_codec_spec;
-	return fn != nullptr ? fn(type, reg) : BuildDefaultColumnCodecSpec(type, reg);
+	return fn != nullptr ? fn(type, reg)
+	                     : yaap::core::BuildDefaultColumnCodecSpec(type, reg);
 }
 
 inline uint32_t

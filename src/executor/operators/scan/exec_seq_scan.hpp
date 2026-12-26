@@ -213,9 +213,9 @@ public:
 	JitDeformFunc                          single_pass_jit_func = nullptr;
 	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;
 
-	void ResetPartitionState();
+	void ResetPartitionState() noexcept;
 
-	~SeqScanLocalState()
+	~SeqScanLocalState() noexcept override
 	{
 		ResetPartitionState();
 	}

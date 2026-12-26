@@ -311,7 +311,7 @@ LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, Extracted
 		~ScopedAttStatsSlot() noexcept
 		{
 			if (s != nullptr)
-				free_attstatsslot(s);
+				InvokePgCleanupNoThrow([p = s]() { free_attstatsslot(p); });
 		}
 	} slot_guard{&slot};
 
@@ -1035,10 +1035,10 @@ PgStatsProvider::InspectBareNumericAttrStats(
 		struct PackedGuard {
 			const struct varlena *raw;
 			struct varlena *det;
-			~PackedGuard()
+			~PackedGuard() noexcept
 			{
 				if (det != nullptr && det != raw)
-					InvokePgKernelCall([d = det]() { pfree(d); });
+					InvokePgCleanupNoThrow([d = det]() { pfree(d); });
 			}
 		} guard{raw_vl, packed};
 
@@ -1113,7 +1113,7 @@ PgStatsProvider::InspectBareNumericAttrStats(
 			continue;
 		struct SlotGuard {
 			AttStatsSlot *s;
-			~SlotGuard() { InvokePgKernelCall([p = s]() { free_attstatsslot(p); }); }
+			~SlotGuard() noexcept { InvokePgCleanupNoThrow([p = s]() { free_attstatsslot(p); }); }
 		} slot_guard{&sslot};
 
 		for (int i = 0; i < sslot.nvalues; ++i)

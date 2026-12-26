@@ -54,12 +54,13 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
 }
 
 static inline void
-ReleaseSeqScanPage(SeqScanLocalState &local)
+ReleaseSeqScanPage(SeqScanLocalState &local) noexcept
 {
 	if (local.scan_desc != nullptr && BufferIsValid(local.scan_desc->rs_cbuf))
 	{
-		ReleaseBuffer(local.scan_desc->rs_cbuf);
+		const Buffer buf = local.scan_desc->rs_cbuf;
 		local.scan_desc->rs_cbuf = InvalidBuffer;
+		yaap::postgres::InvokePgCleanupNoThrow([buf]() { ReleaseBuffer(buf); });
 	}
 	if (local.scan_desc != nullptr)
 	{
@@ -195,7 +196,7 @@ EnsureSeqScanPageLoaded(SeqScanLocalState &local, ExecCtx &ctx)
 }  // namespace
 
 void
-SeqScanLocalState::ResetPartitionState()
+SeqScanLocalState::ResetPartitionState() noexcept
 {
 	ReleaseSeqScanPage(*this);
 	if (proj_jit_context != nullptr)
@@ -272,20 +273,25 @@ SeqScanLocalState::ResetPartitionState()
 
 	if (scan_desc != nullptr)
 	{
-		if (read_stream != nullptr)
-		{
-			read_stream_end(read_stream);
-			read_stream = nullptr;
-			scan_desc->rs_read_stream = nullptr;
-		}
-		heap_endscan((TableScanDesc) scan_desc);
+		HeapScanDesc scan = scan_desc;
+		ReadStream *rs = read_stream;
 		scan_desc = nullptr;
+		read_stream = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([scan, rs]() {
+			if (rs != nullptr)
+			{
+				read_stream_end(rs);
+				scan->rs_read_stream = nullptr;
+			}
+			heap_endscan((TableScanDesc) scan);
+		});
 	}
 	read_stream_state = SeqScanReadStreamState{};
 	if (rel != nullptr)
 	{
-		relation_close(rel, AccessShareLock);
+		Relation r = rel;
 		rel = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([r]() { relation_close(r, AccessShareLock); });
 	}
 	scan_tupdesc = nullptr;
 }
@@ -675,7 +681,6 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						const uint16_t base_row = out.count;
 						local.single_pass_deformer->deform_tuple_headers_batch(
 							batch_hdrs, batch_n, base_row, single_pass_bindings);
-						NoteDeformDecimalSpecial(out, local.single_pass_deform_program);
 						write_rowrefs(blkno, batch_offs, base_row, batch_n);
 						out.count = static_cast<uint16_t>(base_row + batch_n);
 					}
@@ -772,7 +777,6 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 								YAAP_ERROR("pg_yaap: SeqScan output chunk overflow after batch deform");
 							local.proj_deformer->deform_tuple_headers_batch(
 								batch_hdrs, batch_n, base_row, proj_bindings);
-							NoteDeformDecimalSpecial(out, local.proj_deform_program);
 						}
 						write_rowrefs(blkno, batch_offs, base_row, batch_n);
 						out.count = static_cast<uint16_t>(base_row + batch_n);
@@ -871,7 +875,6 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							                          late_bindings);
 							local.late_filter_deformer->deform_tuple_headers_batch(
 								stage1_hdrs, stage1_n, 0, late_bindings);
-							NoteDeformDecimalSpecial(*local.filter_chunk, local.late_filter_deform_program);
 							local.filter_chunk->count = stage1_n;
 
 							uint16_t stage2_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -900,7 +903,6 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							                          *local.filter_chunk, filter_bindings);
 							local.filter_deformer->deform_tuple_headers_batch(
 								cand_hdrs, cand_n, 0, filter_bindings);
-							NoteDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program);
 						}
 						else
 							local.filter_chunk->has_selection = false;
@@ -935,7 +937,6 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					{
 						local.proj_deformer->deform_tuple_headers_batch(
 							surv_hdrs, surviving_n, base_row, proj_bindings);
-						NoteDeformDecimalSpecial(out, local.proj_deform_program);
 					}
 					write_rowrefs(blkno, surv_offs, base_row, surviving_n);
 					out.count = static_cast<uint16_t>(base_row + surviving_n);
