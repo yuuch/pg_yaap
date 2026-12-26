@@ -776,8 +776,9 @@ void
 ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id)
 {
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+	ValidateHashJoinBatch(batch);
 	auto *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
-	if (payload == nullptr || !payload->partition_probe_mode || partition_id >= payload->build_partition_count || partition_id >= 64 ||
+	if (payload == nullptr || !IsHashJoinPairedProbeBuild(payload) || partition_id >= payload->build_partition_count || partition_id >= 64 ||
 		((batch->partition_mask >> partition_id) & 1u) == 0 || batch->hash_capacity == 0 ||
 		(batch->perfect_hash_enabled == 0 && batch->bucket_offsets[partition_id] >= batch->hash_capacity))
 		YAAP_ERROR("pg_yaap: invalid batch hash join build partition");
@@ -946,7 +947,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			YAAP_ERROR("pg_yaap: batch hash join chain has excess rows");
 	};
 	uint64_t expected_rows = 0;
-	if (batch->is_subpartition != 0) {
+	if (IsSubPartitionBatch(batch)) {
 		expected_rows = batch->row_count;
 		if (batch->row_count > 0) {
 			ChainCursor keys;
@@ -1116,7 +1117,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			}
 		}
 	}
-	const bool direct_segmented_build = payload->direct_segmented_build;
+	const bool direct_segmented_build = IsHashJoinSegmentedBuild(payload);
 	/* Called after the consumer RUN barrier: all probe windows are closed.
 	 * CopyResolvedJoinRow materializes string bytes into its output chunk, so
 	 * downstream operators retain no references to the build segments. */
@@ -1274,9 +1275,9 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, payload->build_row_refs_dp);
 		payload->build_key_refs_dp = InvalidDsaPointer;
 		payload->build_row_refs_dp = InvalidDsaPointer;
-		payload->direct_segmented_build = false;
-		payload->segmented_build = false;
-		SyncHashJoinBuildMode(payload);
+		payload->build_mode = (payload->build_partition_count > 1)
+			? HashJoinBuildMode::FLAT_PARTITIONED
+			: HashJoinBuildMode::FLAT_SINGLE;
 	}
 	if (!direct_segmented_build)
 	{
@@ -1361,7 +1362,7 @@ void
 ExecHashJoin::ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_id)
 {
 	auto *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
-	if (payload == nullptr || !payload->partition_probe_mode)
+	if (payload == nullptr || !IsHashJoinPairedProbeBuild(payload))
 		return;
 	auto *parts = ResolveHashJoinPartitions(ctx.dsa, payload);
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
@@ -1626,6 +1627,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		YAAP_ERROR("pg_yaap: hash join payload used after release");
 	auto *batch = DsaPointerIsValid(op_state.batch_dp)
 		? static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, op_state.batch_dp)) : nullptr;
+	if (batch != nullptr)
+		ValidateHashJoinBatch(batch);
 	const HashJoinProbeMode probe_mode = ResolveHashJoinProbeMode(payload, batch);
 	const bool partitioned_build = IsPartitionedProbeMode(probe_mode);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
@@ -1636,9 +1639,10 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			 static_cast<unsigned long long>(payload->build_keys_dp),
 			 static_cast<unsigned long long>(payload->build_rows_dp),
 			 payload->finalized ? 1 : 0);
-	TupleDataCollection *build_keys = payload->segmented_build ? nullptr :
+	const bool is_segmented_build = IsHashJoinSegmentedBuild(payload);
+	TupleDataCollection *build_keys = is_segmented_build ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_keys_dp);
-	TupleDataCollection *build_rows = payload->segmented_build ? nullptr :
+	TupleDataCollection *build_rows = is_segmented_build ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	dsa_pointer selected_key_refs_dp = payload->build_key_refs_dp;
 	dsa_pointer selected_row_refs_dp = payload->build_row_refs_dp;
@@ -1696,7 +1700,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		if (parts == nullptr || partition_id >= payload->build_partition_count)
 			YAAP_ERROR("pg_yaap: hash join probe partition missing");
 		auto &part = parts[partition_id];
-		if (payload->direct_segmented_build)
+		if (is_segmented_build)
 		{
 			selected_partition = &part;
 			selected_partition_id = partition_id;
@@ -1907,7 +1911,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		select_partition(op_state.cursor.partition_id);
 
 	const bool is_skew_chunk = (probe_mode == HashJoinProbeMode::PAIRED_SKEW_BATCH);
-	const bool is_final_skew_chunk = (!is_skew_chunk || batch->is_final_skew_chunk != 0);
+	const bool is_final_skew_chunk = IsFinalSkewBatch(batch);
 	pg_atomic_uint32 *const skew_state_words =
 		(is_skew_chunk && DsaPointerIsValid(batch->skew_probe_state_dp))
 			? static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->skew_probe_state_dp))
@@ -2099,9 +2103,9 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 						build_key_row = ResolveCachedBatchRow(op_state, op_state.cached_key_refs,
 							build_row_idx, &key_store);
 					}
-					else if (payload->segmented_build)
+					else if (is_segmented_build)
 					{
-						build_key_row = payload->direct_segmented_build && partitioned_build
+						build_key_row = (probe_mode == HashJoinProbeMode::SEGMENTED_PARTITIONED)
 							? AcquireSegmentedHashJoinPartitionRow(ctx, payload,
 								selected_partition, selected_partition_id, true,
 								build_row_idx, window_ptr, &key_store, true)
@@ -2140,9 +2144,9 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 							build_row = ResolveCachedBatchRow(op_state, op_state.cached_row_refs,
 								build_row_idx, &resolved_row_store);
 						}
-						else if (payload->segmented_build)
+						else if (is_segmented_build)
 						{
-							build_row = payload->direct_segmented_build && partitioned_build
+							build_row = (probe_mode == HashJoinProbeMode::SEGMENTED_PARTITIONED)
 								? AcquireSegmentedHashJoinPartitionRow(ctx, payload,
 									selected_partition, selected_partition_id, false,
 									build_row_idx, window_ptr, &resolved_row_store, true)
@@ -2153,7 +2157,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 						else
 							build_row = TupleDataCollectionGetRowConst(build_rows, build_row_idx);
 					}
-					if (payload->segmented_build && resolved_row_store != nullptr)
+					if (is_segmented_build && resolved_row_store != nullptr)
 						build_row_tdc = resolved_row_store;
 					if (needs_build_row && build_row == nullptr)
 						YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
@@ -2216,7 +2220,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					if (join_mode == HashJoinMatchMode::BUILD_SEMI ||
 						join_mode == HashJoinMatchMode::BUILD_ANTI)
 						continue;
-					if (payload->segmented_build)
+					if (is_segmented_build)
 					{
 						uint16_t probe_row = probe_row_idx;
 						if (join_mode != HashJoinMatchMode::ANTI)
@@ -2249,7 +2253,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				matched_probe_rows[0] = probe_row_idx;
 				matched_build_rows[0] = nullptr;
 				matched_build_row_tdcs[0] = nullptr;
-				const uint32_t build_rows_total = payload->segmented_build
+				const uint32_t build_rows_total = is_segmented_build
 					? payload->segmented_row_count : payload->combined_row_count;
 				uint32_t local_mark_state = 0u; /* 0=false, 1=null, 2=true */
 				if (op_state.cursor.probe_matched)
@@ -2331,7 +2335,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		}
 	};
 
-	if (batch == nullptr && payload->segmented_build)
+	if (IsSegmentedProbeMode(probe_mode))
 	{
 		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
 		run_probe_loop(&window);
@@ -2358,7 +2362,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				in.count,
 				out.count,
 				matched_rows,
-				payload->segmented_build ? payload->segmented_row_count :
+				is_segmented_build ? payload->segmented_row_count :
 					pg_atomic_read_u32(&build_keys->row_count),
 				build_key_layout->row_width,
 				build_row_layout->row_width)));

@@ -87,7 +87,7 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		{
 			if (!store_attached)
 			{
-				store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				store.AttachSharedFileSet(&ctx.control->spill_fileset);
 				store_attached = true;
 			}
 			store_ptr = &store;
@@ -329,7 +329,7 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 			{
 				if (!spill_attached)
 				{
-					spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+					spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 					spill_attached = true;
 				}
 				spill_ptr = &spill;
@@ -386,7 +386,7 @@ SpillHashAggFlatPartition(ExecCtx &ctx, HashAggPartition &part,
 	buffer::YaapSpillStore spill(ctx.mcxt);
 	char prefix[64];
 	std::snprintf(prefix, sizeof(prefix), "pg_yaap_flatagg_%u", partition_id);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 	buffer::YaapSpillExtent extent{};
 	if (!buffer::YaapSegmentedTdcSpill(tdc, &spill, &extent))
 		return;
@@ -904,7 +904,7 @@ SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 		{
 			if (!store_attached)
 			{
-				store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				store.AttachSharedFileSet(&ctx.control->spill_fileset);
 				store_attached = true;
 			}
 			store_ptr = &store;
@@ -950,7 +950,7 @@ CleanupPartitionSpillState(ExecCtx &ctx, HashAggPartition &part)
 		if (ctx.control != nullptr && batch->extent.file_name[0] != '\0')
 		{
 			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_cleanup");
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			spill.DeleteSharedFile(batch->extent.file_name);
 		}
 		dsa_free(ctx.dsa, batch_dp);
@@ -963,7 +963,7 @@ CleanupPartitionSpillState(ExecCtx &ctx, HashAggPartition &part)
 		if (extent != nullptr && ctx.control != nullptr && extent->file_name[0] != '\0')
 		{
 			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_flat_cleanup");
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			spill.DeleteSharedFile(extent->file_name);
 		}
 		dsa_free(ctx.dsa, part.flat_spill_extent_dp);
@@ -997,8 +997,7 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 			if (ctx.control == nullptr)
 				YAAP_ERROR("pg_yaap: hash aggregate global spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-				segment->spill_extent.file_name);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			if (buffer::YaapSharedSegmentReload(ctx.dsa, buffer_state, handle,
 				arena_dp, &spill, segment->spill_extent))
 				break;
@@ -1158,7 +1157,8 @@ ResizeAhtForTdc(ExecCtx &ctx,
                 TupleDataCollection *tdc,
                 const TupleDataLayout *layout,
                 dsa_pointer *aht_dp,
-                uint32_t extra_rows)
+                uint32_t extra_rows,
+                dsa_pointer segment_arena_dp)
 {
 	dsa_pointer old_aht_dp = *aht_dp;
 	AggregateHashTable *old_aht = ResolveAht(ctx.dsa, *aht_dp);
@@ -1178,11 +1178,11 @@ ResizeAhtForTdc(ExecCtx &ctx,
 	AggregateHashTableInit(new_aht, new_capacity, tdc_dp);
 	if (old_aht->row_refs_dp != InvalidDsaPointer)
 	{
+		if (!DsaPointerIsValid(segment_arena_dp))
+			YAAP_ERROR("pg_yaap: segmented AHT resize missing owning segment arena");
 		new_aht->row_refs_dp = old_aht->row_refs_dp;
 		new_aht->row_ref_capacity = old_aht->row_ref_capacity;
-		AggregateHashTableRehashSegmented(new_aht, ctx.dsa,
-			ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer,
-			tdc, layout);
+		AggregateHashTableRehashSegmented(new_aht, ctx.dsa, segment_arena_dp, tdc, layout);
 		old_aht->row_refs_dp = InvalidDsaPointer;
 		old_aht->row_ref_capacity = 0;
 	}
@@ -1560,7 +1560,8 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 		GrowTdcForPartition(ctx, global.layout_dp, global.layout, group_part, req_heap, new_count);
 		group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
 	}
-	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count);
+	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count,
+		group_part.segment_arena_dp);
 	AggregateHashTable *group_aht = ResolveAht(ctx.dsa, group_part.aht_dp);
 	const uint32_t mask = group_aht->capacity_mask;
 	const uint32_t agg_off = global.layout->aggregates()[distinct_agg_idx].offset;
@@ -1669,7 +1670,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 			   distinct_aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + batch))
 		{
 			ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc, global.distinct_layout,
-				&distinct_part.aht_dp, batch);
+				&distinct_part.aht_dp, batch, distinct_part.segment_arena_dp);
 			distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
 			distinct_aht = ResolveAht(ctx.dsa, distinct_part.aht_dp);
 		}
@@ -1767,7 +1768,7 @@ CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
 	buffer::YaapSpillStore spill(batch_mcxt);
 	yaap::postgres::InvokePgTryWithCleanup(
 		[&]() {
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_read");
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			TupleDataCollection *reloaded = buffer::YaapSegmentedTdcReload(
 				extent, &spill, batch_mcxt,
 				batch_distinct ? global.distinct_layout_dp : global.layout_dp);
@@ -1823,7 +1824,7 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 		std::snprintf(prefix, sizeof(prefix), "pg_yaap_lflush_%u_%u_%llu",
 			static_cast<unsigned>(MyProcPid), part_idx,
 			static_cast<unsigned long long>(seq));
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 		buffer::YaapSpillExtent extent{};
 		if (!buffer::YaapSegmentedTdcSpill(tdc, &spill, &extent))
 			YAAP_ERROR("pg_yaap: hash aggregate local flush spill failed");
@@ -1963,7 +1964,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 					std::snprintf(prefix, sizeof(prefix), "pg_yaap_lbypass_%u_%u_%llu",
 						static_cast<unsigned>(MyProcPid), part_idx,
 						static_cast<unsigned long long>(seq));
-					spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+					spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 					if (!buffer::YaapSegmentedTdcSpill(merged, &spill, &extent))
 						YAAP_ERROR("pg_yaap: hash aggregate bypass spill failed");
 				
@@ -2148,7 +2149,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				}
 				if (distinct_tdc != nullptr)
 					ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-						global.distinct_layout, &distinct_part.aht_dp, incoming_rows_u32);
+						global.distinct_layout, &distinct_part.aht_dp, incoming_rows_u32,
+						distinct_part.segment_arena_dp);
 				if (global.layout->column_count > 0)
 				{
 					TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, global_part.tdc_dp);
@@ -2156,7 +2158,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					{
 						const uint32_t est_new_groups = std::min<uint32_t>(incoming_rows_u32, 1u << 20);
 						ResizeAhtForTdc(ctx, global_part.tdc_dp, group_tdc,
-							global.layout, &global_part.aht_dp, est_new_groups);
+							global.layout, &global_part.aht_dp, est_new_groups,
+							global_part.segment_arena_dp);
 					}
 				}
 			}
@@ -2455,7 +2458,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			if (ctx.control == nullptr)
 				YAAP_ERROR("pg_yaap: hash aggregate global spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_hashagg_global");
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)
 			{
 				if (buffer::YaapBufferResidentBytes(buffer_state) <= finalize_target)

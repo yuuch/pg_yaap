@@ -444,7 +444,6 @@ PublishHashJoinCombinedRows(HashJoinGlobalSinkState &global)
 		pg_atomic_write_u32(&global.build_rows->row_count, global.payload->combined_row_count);
 		pg_atomic_write_u32(&global.build_rows->heap_used, global.payload->combined_row_heap_used);
 	}
-	global.payload->combined = true;
 }
 
 }  /* namespace pipeline */

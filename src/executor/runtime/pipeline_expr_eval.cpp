@@ -2,6 +2,7 @@
 #include "runtime/dsm_control.hpp"
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "types/decimal.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -192,6 +193,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		return;
 	if (!scratch.initialized)
 		YAAP_ERROR("pg_yaap: ExprProgram executed before state initialization");
+	Assert(yaap::core::decimal_special::IsAttached());
 
 	EvalBatchArena arena(chunk, &scratch.bank);
 	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
@@ -291,6 +293,7 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	try
 	{
 		scratch.ResetScratchEphemeralState();
+		Assert(yaap::core::decimal_special::IsAttached());
 		out_count = ExprExecutor::Select(eval_ctx, batch, scratch.local_program, out_rows);
 	}
 	catch (yaap::postgres::PgKernelErrorException &)

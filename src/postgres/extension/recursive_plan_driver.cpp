@@ -8,6 +8,7 @@ extern "C" {
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,26 @@ BuildExternalSpoolMap(const std::map<size_t, ExternalCteSpool> &external_ctes,
 	return out;
 }
 
+bool
+RuntimeParamSpecsEqual(const std::vector<yaap::core::RuntimeParamSpec> &a,
+                       const std::vector<yaap::core::RuntimeParamSpec> &b) noexcept
+{
+	if (a.size() != b.size())
+		return false;
+	for (size_t i = 0; i < a.size(); ++i)
+	{
+		if (a[i].kind != b[i].kind ||
+		    a[i].slot_idx != b[i].slot_idx ||
+		    a[i].param_id_or_op != b[i].param_id_or_op ||
+		    a[i].host_type_tag != b[i].host_type_tag ||
+		    a[i].typmod != b[i].typmod ||
+		    a[i].collation_tag != b[i].collation_tag ||
+		    !a[i].target_type.ExactEquals(b[i].target_type))
+			return false;
+	}
+	return true;
+}
+
 struct RecursiveDriverSession {
 	QueryDesc *query_desc = nullptr;
 	PgYaapQueryState *state = nullptr;
@@ -45,19 +66,18 @@ struct RecursiveDriverSession {
 	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	std::map<size_t, ExternalCteSpool> external_ctes;
 	std::vector<yaap::core::RuntimeParamSpec> param_specs;
-	bool params_published = false;
-	size_t published_param_count = 0;
+	std::optional<std::vector<yaap::core::RuntimeParamSpec>> published_param_specs;
 	std::string compile_error{};
 
 	bool SyncPublishedParams()
 	{
-		if (params_published && param_specs.size() == published_param_count)
+		if (published_param_specs.has_value() &&
+		    RuntimeParamSpecsEqual(*published_param_specs, param_specs))
 			return true;
 		if (!BindAndPublishRuntimeParams(
 				query_desc, state, bundle.type_registry, param_specs))
 			return false;
-		params_published = true;
-		published_param_count = param_specs.size();
+		published_param_specs = param_specs;
 		return true;
 	}
 };
@@ -282,7 +302,7 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 
 			RecursiveDriverSession sess{
 				queryDesc, state, bundle, runner, tracker, &runtime_resolver,
-				{}, std::move(init_specs), false, 0, {}};
+				{}, std::move(init_specs), std::nullopt, {}};
 
 			if (bundle.precompiled_cache != nullptr && !sess.SyncPublishedParams())
 			{

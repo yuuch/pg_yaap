@@ -77,22 +77,22 @@ LeaderOutputSession::Init(ExecCtx ctx,
 		YAAP_ERROR("pg_yaap: LeaderOutputSession failed to resolve DSA payload");
 
 	shared_payload_->ring_needed = ring_needed ? 1 : 0;
-	initialized_ = true;
+	phase_ = Phase::INITIALIZED;
 }
 
 void
 LeaderOutputSession::SetRingNeeded(bool ring_needed)
 {
-	if (initialized_ && shared_payload_ != nullptr && shared_payload_->ring_initialized == 0)
+	if (phase_ >= Phase::INITIALIZED && shared_payload_ != nullptr && shared_payload_->ring_initialized == 0)
 		shared_payload_->ring_needed = ring_needed ? 1 : 0;
 }
 
 void
 LeaderOutputSession::ReleaseSlotAndRowContext()
 {
-	if (cleaned_up_)
+	if (phase_ == Phase::CLEANED_UP)
 		return;
-	cleaned_up_ = true;
+	phase_ = Phase::CLEANED_UP;
 
 	MemoryContext prev = CurrentMemoryContext;
 	if (slot_ != nullptr)
@@ -122,7 +122,7 @@ LeaderOutputSession::ReleaseSlotAndRowContext()
 void
 LeaderOutputSession::Startup()
 {
-	if (!initialized_ || started_)
+	if (phase_ != Phase::INITIALIZED)
 		return;
 	if (dest_ == nullptr)
 		return;
@@ -192,7 +192,7 @@ LeaderOutputSession::Startup()
 	if (pushed_snapshot)
 		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 
-	started_ = true;
+	phase_ = Phase::STARTED;
 }
 
 void
@@ -281,7 +281,7 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 bool
 LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 {
-	if (!started_ || finished_ || receiver_done_ || dest_ == nullptr)
+	if (phase_ != Phase::STARTED || receiver_done_ || dest_ == nullptr)
 		return false;
 	if (in.logical_count() == 0)
 		return true;
@@ -495,7 +495,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 bool
 LeaderOutputSession::DrainReadyRingSlots()
 {
-	if (!started_ || finished_ || receiver_done_ || dest_ == nullptr ||
+	if (phase_ != Phase::STARTED || receiver_done_ || dest_ == nullptr ||
 	    shared_payload_ == nullptr || shared_payload_->ring_initialized == 0)
 		return !receiver_done_;
 
@@ -528,11 +528,12 @@ LeaderOutputSession::DrainReadyRingSlots()
 void
 LeaderOutputSession::Shutdown()
 {
-	if (finished_)
+	if (phase_ >= Phase::FINISHED)
 		return;
-	finished_ = true;
+	const bool was_started = (phase_ == Phase::STARTED);
+	phase_ = Phase::FINISHED;
 
-	if (started_ && dest_ != nullptr)
+	if (was_started && dest_ != nullptr)
 	{
 		MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
 		bool pushed_snapshot = false;
@@ -566,7 +567,8 @@ LeaderOutputSession::Shutdown()
 void
 LeaderOutputSession::CleanupOnError()
 {
-	finished_ = true;
+	if (phase_ < Phase::FINISHED)
+		phase_ = Phase::FINISHED;
 	ReleaseSlotAndRowContext();
 }
 

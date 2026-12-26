@@ -263,9 +263,6 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			{
 				store->WriteBlock(&header, sizeof(header), payload, segment->used, extent);
 				segment->spill_extent = *extent;
-				if (previous_extent.file_name[0] != '\0' &&
-					std::strcmp(previous_extent.file_name, extent->file_name) != 0)
-					store->DeleteSharedFile(previous_extent.file_name);
 			}
 			dsa_free(dsa, segment->payload_dp);
 			segment->payload_dp = InvalidDsaPointer;
@@ -1109,7 +1106,7 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 				{
 					if (!spill_attached)
 					{
-						spill_storage.AttachSharedFileSet(spill_fileset, nullptr);
+						spill_storage.AttachSharedFileSet(spill_fileset);
 						spill_ptr = &spill_storage;
 						spill_attached = true;
 					}

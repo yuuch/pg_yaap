@@ -90,6 +90,12 @@ struct OrderSharedPayload {
 	uint8_t          _pad1 = 0;
 };
 
+enum class OrderLimitMode : uint8_t {
+	NONE      = 0,
+	EXACT     = 1,
+	WITH_TIES = 2,
+};
+
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area              *dsa = nullptr;
@@ -103,8 +109,7 @@ public:
 	uint32_t               max_rows = 256;
 	uint64_t               limit_count = 0;
 	uint64_t               limit_offset = 0;
-	bool                   limit_with_ties = false;
-	bool                   has_limit = false;
+	OrderLimitMode         limit_mode = OrderLimitMode::NONE;
 };
 
 class OrderLocalSinkState final : public LocalSinkState {

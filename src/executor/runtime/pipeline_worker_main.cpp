@@ -85,6 +85,30 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 	WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 }
 
+static inline bool
+TryEnterWorkerEpoch(PipelineSharedControl *ctl, uint32_t target_epoch) noexcept
+{
+	/* Ordering invariant: publish membership BEFORE re-checking epoch_state
+	 * so the leader's IDLE store + workers_in_epoch == 0 barrier cannot miss us. */
+	pg_atomic_fetch_add_u32(&ctl->workers_in_epoch, 1);
+	if (WorkerShutdownRequested(ctl) ||
+	    pg_atomic_read_membarrier_u32(&ctl->epoch_state) !=
+	        EpochStateValue(target_epoch, EpochPhase::ACTIVE))
+	{
+		if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+			WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+		return false;
+	}
+	return true;
+}
+
+static inline void
+LeaveWorkerEpoch(PipelineSharedControl *ctl) noexcept
+{
+	if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+		WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+}
+
 static void
 ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   shm_toc *toc,
@@ -154,11 +178,10 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (WorkerShutdownRequested(ctl))
 					break;
-				const uint32_t active = pg_atomic_read_membarrier_u32(&ctl->epoch_active);
-				const uint32_t cur_epoch = pg_atomic_read_membarrier_u32(&ctl->plan_epoch);
-				if (active != 0 && cur_epoch > local_epoch)
+				const uint32_t st = pg_atomic_read_membarrier_u32(&ctl->epoch_state);
+				if (EpochStateIsActive(st) && EpochStateEpoch(st) > local_epoch)
 				{
-					target_epoch = cur_epoch;
+					target_epoch = EpochStateEpoch(st);
 					break;
 				}
 				int rc;
@@ -176,13 +199,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			if (WorkerShutdownRequested(ctl) || target_epoch == 0)
 				break;
 
-			pg_atomic_fetch_add_u32(&ctl->workers_in_epoch, 1);
-			if (WorkerShutdownRequested(ctl) ||
-				pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0 ||
-				pg_atomic_read_membarrier_u32(&ctl->plan_epoch) != target_epoch)
+			if (!TryEnterWorkerEpoch(ctl, target_epoch))
 			{
-				if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-					WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 				local_epoch = std::max(static_cast<uint32_t>(local_epoch), target_epoch);
 				continue;
 			}
@@ -216,11 +234,11 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					PipelineSharedControl *ctl;
 					bool PollAndShouldStop() const {
 						return WorkerShutdownRequested(ctl) ||
-						       pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0;
+						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state));
 					}
 					bool PollWhileEmptyAndShouldStop() const {
 						return WorkerShutdownRequested(ctl) ||
-						       pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0 ||
+						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state)) ||
 						       pg_atomic_read_membarrier_u32(&ctl->events_remaining) == 0;
 					}
 					bool OnPostmasterDeath() const { return true; }
@@ -249,8 +267,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				if (in_epoch)
 				{
 					in_epoch = false;
-					if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+					LeaveWorkerEpoch(ctl);
 				}
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 				yaap::core::decimal_special::Detach();
@@ -269,8 +286,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			in_epoch = false;
 			MemoryContextSwitchTo(worker_mcxt);
 			MemoryContextDelete(epoch_mcxt);
-			if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+			LeaveWorkerEpoch(ctl);
 		}
 
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,

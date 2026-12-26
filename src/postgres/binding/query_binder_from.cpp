@@ -102,7 +102,6 @@ QueryBinder::BindFromExprList(::List *fromlist)
 				auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
 				dep->dependent = true;
 				dep->perform_delim = true;
-				dep->is_lateral_join = true;
 				dep->correlated_columns = std::move(corr);
 				dep->children.push_back(std::move(left_child));
 				dep->children.push_back(std::move(child));
@@ -764,7 +763,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			auto join_op = std::make_unique<yaap::LogicalDependentJoin>(jt);
 			join_op->dependent = true;
 			join_op->perform_delim = true;
-			join_op->is_lateral_join = true;
 			join_op->correlated_columns = std::move(corr);
 			join_op->children.push_back(std::move(left_child));
 			join_op->children.push_back(std::move(right_child));

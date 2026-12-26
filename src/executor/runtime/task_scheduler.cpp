@@ -292,7 +292,7 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 		control->event_count = count;
 		control->active_exclusive_run = INVALID_EVENT_ID;
 		pg_atomic_init_u32(&control->events_remaining, count);
-		pg_atomic_init_u32(&control->scheduler_started, 0);
+		Assert(!EpochStateIsActive(pg_atomic_read_membarrier_u32(&control->epoch_state)));
 		pg_atomic_init_u32(&control->scheduler_busy, 0);
 		pg_atomic_init_u32(&control->scheduler_dirty, 0);
 	});
@@ -659,8 +659,8 @@ TaskScheduler::FinishEvent(EventId id)
 			ctx_.control->active_exclusive_run = INVALID_EVENT_ID;
 	}
 
-	if (Stopping(ctx_.control))
-		return;
+	/* Keep event phase, successor dependencies, and events_remaining in sync
+	 * even when Stopping() is set so no event is left half-finished. */
 	event.phase = SharedEventPhase::FINISHED;
 	event.completed_by = ctx_.worker_index;
 	YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_FINISH,
@@ -756,7 +756,7 @@ bool
 TaskScheduler::Advance()
 {
 	auto *control = ctx_.control;
-	if (pg_atomic_read_membarrier_u32(&control->scheduler_started) == 0 ||
+	if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&control->epoch_state)) ||
 		pg_atomic_read_u32(&control->events_remaining) == 0 || Stopping(control))
 		return false;
 	uint32_t expected = 0;

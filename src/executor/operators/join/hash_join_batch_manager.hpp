@@ -106,7 +106,7 @@ struct ProbePayload {
 	bool             hybrid;
 	bool             finalized;
 	bool             consumed;
-	bool             skew_active;
+	uint8_t          _skew_pad;
 	uint32_t         skew_root_part;
 	uint32_t         skew_chunk_idx;
 	uint32_t         skew_chunk_count;
@@ -120,6 +120,12 @@ struct ProbePayload {
 	uint32_t         sub_stack_size;
 	SubPartitionItem sub_stack[kMaxSubPartitionStack];
 };
+
+inline bool
+IsSkewWindowActive(const ProbePayload *p) noexcept
+{
+	return p != nullptr && DsaPointerIsValid(p->skew_chunks_dp);
+}
 
 struct BatchPlan {
 	uint64_t rows = 0;
@@ -231,7 +237,7 @@ ForEachBuildPartitionSegment(ExecCtx &ctx,
                              bool needed_only,
                              Callback callback)
 {
-	if (!build->direct_segmented_build || build->build_partition_count <= 1)
+	if (!IsHashJoinSegmentedBuild(build) || build->build_partition_count <= 1)
 		return;
 	auto *registry = static_cast<HashJoinLocalBuildRegistryEntry *>(
 		dsa_get_address(ctx.dsa, build->local_build_registry_dp));

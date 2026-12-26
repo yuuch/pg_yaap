@@ -70,8 +70,8 @@ CollectDefinedTableIndexes(const LogicalOperator *op, std::set<size_t> &out)
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
-			if (join->has_mark_index) {
-				out.insert(join->mark_index.index);
+			if (join->mark_index.has_value()) {
+				out.insert(join->mark_index->index);
 			}
 			break;
 		}
@@ -213,7 +213,6 @@ CleanupRedundantDelimJoins(std::unique_ptr<LogicalOperator> plan, bool *changed)
 	dependent_join->correlated_columns.clear();
 	dependent_join->perform_delim = false;
 	dependent_join->any_join = false;
-	dependent_join->propagate_null_values = false;
 	plan->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 	MarkChanged(changed);
 	return plan;

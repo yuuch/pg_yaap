@@ -255,7 +255,9 @@ uint64_t YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 
 /* Reclaim resident memory from free payloads and idle (readers == 0)
  * PUBLISHED segments in the given arena until at least bytes_needed bytes
- * have been freed or no evictable segments remain. */
+ * have been freed or no evictable segments remain.
+ * When spill_fileset is nullptr, eviction is reclaim-only (releases FREE and
+ * already-spilled PUBLISHED payloads without performing new disk spills). */
 uint64_t YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 											  YaapBufferSharedState *buffer_state,
 											  dsa_pointer arena_dp,

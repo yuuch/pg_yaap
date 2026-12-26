@@ -263,7 +263,7 @@ IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 	const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
 	return sj->join_type == JOIN_SINGLE &&
 		   !sj->dependent &&
-		   !sj->has_mark_index &&
+		   !sj->mark_index.has_value() &&
 		   sj->conditions.empty() &&
 		   !SubtreeContainsDelimGet(sj->children[1].get());
 }

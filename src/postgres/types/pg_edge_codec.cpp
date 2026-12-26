@@ -2097,14 +2097,14 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale, bool allow_scal
 	Datum unpacked = PointerGetDatum(packed_vl);
 
 	/* NaN / Infinity have no digits to decode: they are carried as the special
-	 * values of the 128-bit bank and mark the query. */
+	 * values of the 128-bit bank and mark the query unconditionally (even if
+	 * unattached, Note() records in tls_thread_flag and Attach() preserves it). */
 	if (PgNumericIsSpecial(packed_vl))
 	{
 		const int sign = PgNumericInfinitySign(packed_vl);
 		const yaap::core::DecimalSpecial kind = (sign > 0) ? yaap::core::DecimalSpecial::kPosInf
 				: (sign < 0) ? yaap::core::DecimalSpecial::kNegInf : yaap::core::DecimalSpecial::kNaN;
-		if (yaap::core::decimal_special::IsAttached())
-			yaap::core::decimal_special::Note();
+		yaap::core::decimal_special::Note();
 		return yaap::core::DecimalSpecialValue(kind);
 	}
 
@@ -2189,6 +2189,13 @@ DecodeInt64Payload(const PgColumnCodecSpec &spec, const StepOperand &out, Datum 
 	}
 }
 
+static inline void
+MarkDecimalVectorSpecial(EvalBatchArena &arena, uint16_t slot) noexcept
+{
+	yaap::core::decimal_special::Note();
+	arena.SetDecimalMayHaveSpecial(slot, true);
+}
+
 void
 PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 								   Datum datum,
@@ -2224,7 +2231,7 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			const int64_t v = DecodeInt64Payload(spec, out, datum);
 			arena.EnsureInt64Slot(out.slot)[row] = v;
 			if (spec.kind == PgCodecKind::kNumericScaled && yaap::core::IsDecimalSpecial(v))
-				arena.SetDecimalMayHaveSpecial(out.slot, true);
+				MarkDecimalVectorSpecial(arena, out.slot);
 			break;
 		}
 		case PhysicalType::INT128:
@@ -2236,7 +2243,7 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 				const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale, allow_round);
 				arena.EnsureInt128Slot(out.slot)[row] = w;
 				if (yaap::core::IsDecimalSpecial(w))
-					arena.SetDecimalMayHaveSpecial(out.slot, true);
+					MarkDecimalVectorSpecial(arena, out.slot);
 			}
 			else
 			{

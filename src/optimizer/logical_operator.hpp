@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -161,8 +162,7 @@ class LogicalComparisonJoin : public LogicalOperator {
 public:
 	int join_type;
 	bool dependent = false;
-	TableIndex mark_index{static_cast<size_t>(-1)};
-	bool has_mark_index = false;
+	std::optional<TableIndex> mark_index;
 	bool convert_mark_to_semi = true;
 	bool invert_result = false;
 	bool null_aware_mark = false;
@@ -177,8 +177,6 @@ public:
 	std::vector<ColumnBinding> correlated_columns;
 	bool perform_delim = true;
 	bool any_join = false;
-	bool propagate_null_values = true;
-	bool is_lateral_join = false;
 	bool has_branch_guard = false;
 
 	explicit LogicalDependentJoin(int type) : LogicalComparisonJoin(type)
@@ -186,6 +184,40 @@ public:
 		this->type = LogicalOperatorType::LOGICAL_DEPENDENT_JOIN;
 	}
 };
+
+/*
+ * Single transition helper keeping (type, dependent, perform_delim,
+ * correlated_columns) consistent when finalizing decorrelation.
+ */
+inline void
+FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
+                              LogicalDependentJoin *dependent_join,
+                              bool keep_delim_join)
+{
+	join->dependent = false;
+	if (join->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+		join->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		return;
+	}
+	const bool must_stay_delim =
+		(join->join_type == JOIN_MARK ||
+		 join->join_type == JOIN_SEMI ||
+		 join->join_type == JOIN_ANTI ||
+		 join->join_type == JOIN_SINGLE);
+	const bool has_delim =
+		dependent_join != nullptr &&
+		!dependent_join->correlated_columns.empty() &&
+		dependent_join->perform_delim;
+	if (keep_delim_join && (must_stay_delim || has_delim)) {
+		join->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		return;
+	}
+	join->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+	if (dependent_join != nullptr) {
+		dependent_join->correlated_columns.clear();
+		dependent_join->perform_delim = false;
+	}
+}
 
 class OrderByNode {
 public:

@@ -13,7 +13,13 @@ namespace yaap {
 
 struct DistinctCount {
 	size_t distinct_count = 0;
-	bool from_hll = false;
+};
+
+enum class ColumnStatsTier : uint8_t {
+	NONE                = 0,
+	ESTIMATED           = 1,
+	CATALOG             = 2,
+	CATALOG_WITH_BOUNDS = 3,
 };
 
 struct ColumnStats {
@@ -24,14 +30,32 @@ struct ColumnStats {
 	size_t base_cardinality = 0;
 	size_t base_table_index = SIZE_MAX;
 	double null_fraction = 0.0;
-	bool has_stats = false;
-	bool has_catalog_stats = false;
-	bool has_scalar_bounds = false;
+	ColumnStatsTier stats_tier = ColumnStatsTier::NONE;
 	double scalar_min = 0.0;
 	double scalar_max = 0.0;
 	std::string table_name;
 	std::string column_name;
 	std::shared_ptr<const void> host_column_stats;
+
+	bool HasStats() const noexcept { return stats_tier >= ColumnStatsTier::ESTIMATED; }
+	bool HasCatalogStats() const noexcept { return stats_tier >= ColumnStatsTier::CATALOG; }
+	bool HasScalarBounds() const noexcept { return stats_tier == ColumnStatsTier::CATALOG_WITH_BOUNDS; }
+	void SetHasStats() noexcept
+	{
+		if (stats_tier < ColumnStatsTier::ESTIMATED)
+			stats_tier = ColumnStatsTier::ESTIMATED;
+	}
+	void SetHasCatalogStats() noexcept
+	{
+		if (stats_tier < ColumnStatsTier::CATALOG)
+			stats_tier = ColumnStatsTier::CATALOG;
+	}
+	void SetScalarBounds(double min_val, double max_val) noexcept
+	{
+		scalar_min = min_val;
+		scalar_max = max_val;
+		stats_tier = ColumnStatsTier::CATALOG_WITH_BOUNDS;
+	}
 };
 
 struct CatalogUniqueKey {

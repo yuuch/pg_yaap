@@ -2,15 +2,27 @@
 #include "functions/function_registry.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace yaap::core {
 
+static inline void
+EnsureExprProgramWritable(const ExprProgram &program, const char *what)
+{
+	assert(!program.has_external_view);
+	if (program.has_external_view)
+		throw std::logic_error(std::string("ExprProgram::") + what +
+		                       " called on read-only external view");
+}
+
 uint16_t
 ExprProgram::AddFuncBinding(const BoundFunction &fn)
 {
+	EnsureExprProgramWritable(*this, "AddFuncBinding");
 	SerializedFunctionBinding b{};
 	b.provider = fn.provider;
 	b.native_kernel_id = fn.native_kernel_id;
@@ -52,6 +64,7 @@ ExprProgram::AddFuncBinding(const BoundFunction &fn)
 uint32_t
 ExprProgram::AppendConstBytes(const void *data, uint32_t len)
 {
+	EnsureExprProgramWritable(*this, "AppendConstBytes");
 	const uint32_t off = static_cast<uint32_t>(const_bytes.size());
 	if (len > 0 && data != nullptr)
 	{
@@ -64,6 +77,7 @@ ExprProgram::AppendConstBytes(const void *data, uint32_t len)
 void
 ExprProgram::AppendStep(SerializedExprStep step, const std::vector<StepOperand> *all_args)
 {
+	EnsureExprProgramWritable(*this, "AppendStep");
 	if (all_args != nullptr)
 	{
 		step.n_args = static_cast<uint8_t>(all_args->size());

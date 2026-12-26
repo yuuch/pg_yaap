@@ -239,7 +239,7 @@ ComputeSubtreeSignatures(LogicalOperator *op,
 			if (op->children.size() != 2 || !op->children[0] || !op->children[1])
 				break;
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
-			if (join->dependent || join->has_mark_index || join->null_keys_match)
+			if (join->dependent || join->mark_index.has_value() || join->null_keys_match)
 				break;
 			const auto &lsig = sigs[op->children[0].get()];
 			const auto &rsig = sigs[op->children[1].get()];

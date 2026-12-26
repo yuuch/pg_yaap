@@ -103,7 +103,7 @@ YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
 			char prefix[96];
 			std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
 			              tag, segment->segment_id, segment->generation);
-			fallback_spill.AttachSharedFileSet(spill_fileset, prefix);
+			fallback_spill.AttachSharedFileSet(spill_fileset);
 			spill_ptr = &fallback_spill;
 		}
 	}
@@ -138,7 +138,7 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
 	YaapSpillStore *spill_ptr = shared_spill;
 	if (spill_ptr == nullptr && spill_fileset != nullptr)
 	{
-		chain_spill.AttachSharedFileSet(spill_fileset, file_prefix_tag);
+		chain_spill.AttachSharedFileSet(spill_fileset);
 		spill_ptr = &chain_spill;
 	}
 
@@ -203,7 +203,7 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 			YaapSpillStore *spill_ptr = shared_spill;
 			if (spill_ptr == nullptr)
 			{
-				fallback_spill.AttachSharedFileSet(spill_fileset, segment->spill_extent.file_name);
+				fallback_spill.AttachSharedFileSet(spill_fileset);
 				spill_ptr = &fallback_spill;
 			}
 			if (yaap::postgres::InvokePgKernelCall([&]() {

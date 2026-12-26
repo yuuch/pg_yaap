@@ -258,7 +258,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			if (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
 			{
 				auto &join = static_cast<LogicalComparisonJoin &>(op);
-				if (join.join_type == JOIN_SINGLE && !join.has_mark_index && right_required.empty())
+				if (join.join_type == JOIN_SINGLE && !join.mark_index.has_value() && right_required.empty())
 				{
 					const bool is_delim = (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
 					const std::set<size_t> owned_outer =

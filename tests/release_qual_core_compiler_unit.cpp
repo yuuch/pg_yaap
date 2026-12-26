@@ -524,8 +524,7 @@ TestOptimizerRewriteInvariants()
 				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 				cs.base_cardinality = card;
 				cs.base_table_index = get.table_index.index;
-				cs.has_stats = true;
-				cs.has_catalog_stats = true;
+				cs.SetHasCatalogStats();
 				cs.distinct.distinct_count = std::min<size_t>(card, 100);
 				cs.base_distinct_count = cs.distinct.distinct_count;
 				cs.table_name = get.table_name;
@@ -1555,8 +1554,7 @@ TestKernelReviewOptimizerFixes()
 				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 				cs.base_cardinality = card;
 				cs.base_table_index = get.table_index.index;
-				cs.has_stats = true;
-				cs.has_catalog_stats = true;
+				cs.SetHasCatalogStats();
 				cs.distinct.distinct_count = std::min<size_t>(card, 80);
 				cs.base_distinct_count = cs.distinct.distinct_count;
 				cs.table_name = get.table_name;
@@ -3108,7 +3106,6 @@ TestSqlsmithRun49334757102Remediation()
 			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
 
 		auto mark_j = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-		mark_j->has_mark_index = true;
 		mark_j->mark_index = yaap::TableIndex{3};
 		mark_j->invert_result = false;
 		mark_j->null_aware_mark = false;
@@ -3439,7 +3436,6 @@ TestSqlsmithRun49334757102Remediation()
 		m_proj->children.push_back(std::move(vals));
 
 		auto throw_mark = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-		throw_mark->has_mark_index = true;
 		throw_mark->mark_index = yaap::TableIndex{13};
 		throw_mark->invert_result = false;
 		throw_mark->null_aware_mark = false;
@@ -3855,8 +3851,7 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = 10000;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = 500;
 					cs.base_distinct_count = 500;
 					cs.table_name = get.table_name;
@@ -3974,8 +3969,7 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = card;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = (card == 0) ? 0 : 100;
 					cs.base_distinct_count = cs.distinct.distinct_count;
 					cs.table_name = get.table_name;
@@ -4958,8 +4952,7 @@ TestSqlsmithRun49589314924Remediation()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = 60;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = 60;
 					cs.base_distinct_count = 60;
 					cs.table_name = get.table_name;
@@ -5588,7 +5581,6 @@ TestSqlsmithRun49844975630Remediation()
 			auto lhs = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{lhs_tbl});
 			auto rhs = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{rhs_tbl});
 			auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-			mj->has_mark_index = true;
 			mj->mark_index = yaap::TableIndex{mark_tbl};
 			mj->convert_mark_to_semi = true;
 			mj->children.push_back(std::move(lhs));
@@ -5971,7 +5963,6 @@ TestSqlsmithRun50274457533Remediation()
 		right->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 
 		auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-		mj->has_mark_index = true;
 		mj->mark_index = yaap::TableIndex{42};
 		mj->children.push_back(std::move(left));
 		mj->children.push_back(std::move(right));
@@ -6393,7 +6384,6 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 		rhs->filters.push_back(std::move(host_fn));
 
 		auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
-		mj->has_mark_index = true;
 		mj->mark_index = yaap::TableIndex{62};
 		mj->invert_result = false;
 		mj->children.push_back(std::move(lhs));

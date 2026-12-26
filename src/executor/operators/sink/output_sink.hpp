@@ -65,7 +65,7 @@ public:
 	void CleanupOnError() override;
 
 	bool receiver_done() const { return receiver_done_; }
-	bool started() const override { return started_; }
+	bool started() const override { return phase_ >= Phase::STARTED; }
 
 private:
 	void SignalReceiverDoneLocked();
@@ -95,10 +95,14 @@ private:
 	TupleTableSlot                    *slot_ = nullptr;
 	MemoryContext                      receiver_mcxt_ = nullptr;
 	MemoryContext                      row_context_ = nullptr;
-	bool                               initialized_ = false;
-	bool                               started_ = false;
-	bool                               finished_ = false;
-	bool                               cleaned_up_ = false;
+	enum class Phase : uint8_t {
+		UNINITIALIZED = 0,
+		INITIALIZED   = 1,
+		STARTED       = 2,
+		FINISHED      = 3,
+		CLEANED_UP    = 4,
+	};
+	Phase                              phase_ = Phase::UNINITIALIZED;
 	bool                               receiver_done_ = false;
 };
 

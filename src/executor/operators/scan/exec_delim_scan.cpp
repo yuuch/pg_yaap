@@ -85,8 +85,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 			if (ctx.control == nullptr)
 				YAAP_ERROR("pg_yaap: delim spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-				segment->spill_extent.file_name);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			if (buffer::YaapSharedSegmentReload(ctx.dsa, buffer_state, handle,
 				arena_dp, &spill, segment->spill_extent))
 				break;
@@ -283,8 +282,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 						local.reload_mcxt = AllocSetContextCreate(ctx.mcxt,
 							"DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
 						buffer::YaapSpillStore spill(local.reload_mcxt);
-						spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-							"pg_yaap_flatagg_read");
+						spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 						local.reloaded_tdc = buffer::YaapSegmentedTdcReload(
 							*extent, &spill, local.reload_mcxt, global.layout_dp);
 						spill.DeleteSharedFile(extent->file_name);

@@ -79,14 +79,21 @@ public:
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
 	HashAggPartition    *distinct_partitions = nullptr;
 	uint64_t             spill_seq = 0;
-	uint64_t             local_probe_count = 0;
-	uint64_t             local_insert_count = 0;
-	uint64_t             frozen_probe_count = 0;
-	uint64_t             frozen_hit_count = 0;
-	bool                 local_aht_checked = false;
-	bool                 local_aht_bypassed = false;
-	bool                 local_aht_frozen = false;
-	bool                 local_aht_frozen_verified = false;
+	/* Worker-level adaptive pre-aggregation phase (summarizes per-partition
+	 * HashAggPartition::local_mode; mixed FROZEN_AHT/BYPASS_AHT partitions
+	 * report FROZEN / FROZEN_VERIFIED while individual partitions stay authoritative). */
+	enum class HashAggLocalAdaptiveState : uint8_t {
+		UNDECIDED       = 0,  /* not yet evaluated (still preaggregating) */
+		PREAGGREGATE    = 1,  /* evaluated, staying in full merging local AHT */
+		FROZEN          = 2,  /* >= 1 partition frozen, awaiting hit-rate check */
+		FROZEN_VERIFIED = 3,  /* frozen working set hit rate verified >= 5% */
+		BYPASS          = 4,  /* all partitions in pure bypass mode */
+	};
+	uint64_t                  local_probe_count = 0;
+	uint64_t                  local_insert_count = 0;
+	uint64_t                  frozen_probe_count = 0;
+	uint64_t                  frozen_hit_count = 0;
+	HashAggLocalAdaptiveState local_aht_state = HashAggLocalAdaptiveState::UNDECIDED;
 	dsa_pointer          bypass_slab_dp = InvalidDsaPointer;
 	uint8_t             *bypass_slab_base = nullptr;
 	uint32_t             bypass_slab_offset = 0;

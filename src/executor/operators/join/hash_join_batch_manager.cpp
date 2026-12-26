@@ -30,7 +30,7 @@ CanUsePerfectHashBatch(const ExecHashJoin &join,
                        int64_t &out_min,
                        uint32_t &out_range)
 {
-	if (build == nullptr || !build->direct_segmented_build ||
+	if (build == nullptr || !IsHashJoinSegmentedBuild(build) ||
 	    build->build_key_range_tracked == 0 ||
 	    build->build_non_null_key_rows == 0 || plan_rows == 0 ||
 	    build->build_non_null_key_rows > plan_rows || join.null_keys_match())
@@ -404,6 +404,7 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 	}
 	if (index != plan.segments)
 		YAAP_ERROR("pg_yaap: batch segment count changed");
+	ValidateHashJoinBatch(batch);
 	return dp;
 }
 
@@ -472,7 +473,7 @@ CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		}
 	};
 	for (;;) {
-		if (p->skew_active) {
+		if (IsSkewWindowActive(p)) {
 			if (p->skew_chunk_idx < p->skew_chunk_count)
 				return CreateSkewChunkBatch(ctx, join, build, p);
 			ReleaseActiveSkewWindow(ctx, build, p, false);
@@ -546,7 +547,7 @@ PinBatchSegments(ExecCtx &ctx,
 		return;
 	auto *segments = static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
 	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 	while (HybridLive(ctx, p)) {
 		const uint32_t idx = pg_atomic_fetch_add_u32(&batch->next_pin, 1);
 		if (idx >= batch->segment_count)
@@ -603,7 +604,7 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 	}
 	if (DsaPointerIsValid(p->current_batch_dp)) {
 		auto *cur_batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
-		if (cur_batch != nullptr && cur_batch->charged_bytes != 0 && cur_batch->is_subpartition != 0) {
+		if (cur_batch != nullptr && cur_batch->charged_bytes != 0 && IsSubPartitionBatch(cur_batch)) {
 			const dsa_pointer sk = cur_batch->sub_build_key_first_dp;
 			const dsa_pointer sr = cur_batch->sub_build_row_first_dp;
 			DestroyBatch(ctx, build_arena_dp, p->current_batch_dp);
@@ -614,7 +615,7 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		}
 		p->current_batch_dp = InvalidDsaPointer;
 	}
-	if (p->skew_active)
+	if (IsSkewWindowActive(p))
 		ReleaseActiveSkewWindow(ctx, b, p, true);
 	if (b != nullptr) {
 		while (p->sub_stack_size > 0) {
@@ -659,7 +660,7 @@ ExecuteBuildPrepInitInWorker(ExecCtx &ctx, ExecHashJoin &join)
 	auto *build = BuildPayload(ctx, join);
 	if (build == nullptr || !build->finalized)
 		YAAP_ERROR("pg_yaap: hybrid build prep ran before build finalize completed");
-	if (!build->direct_segmented_build || build->build_partition_count <= 1)
+	if (!IsHashJoinSegmentedBuild(build) || build->build_partition_count <= 1)
 		YAAP_ERROR("pg_yaap: hybrid hash join requires a radix-segmented equality-key build");
 
 	const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
@@ -756,14 +757,14 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 		auto *prev_batch = static_cast<HashJoinBatch *>(
 			dsa_get_address(ctx.dsa, p->current_batch_dp));
 		const uint64_t mask = prev_batch->partition_mask;
-		const bool is_sub = (prev_batch->is_subpartition != 0);
+		const bool is_sub = IsSubPartitionBatch(prev_batch);
 		const dsa_pointer sub_key_first = prev_batch->sub_build_key_first_dp;
 		const dsa_pointer sub_row_first = prev_batch->sub_build_row_first_dp;
 		DestroyBatch(ctx, build->segment_arena_dp, p->current_batch_dp);
 		p->current_batch_dp = InvalidDsaPointer;
 		if (is_sub) {
 			RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
-			if (p->skew_active && p->skew_chunk_idx >= p->skew_chunk_count)
+			if (IsSkewWindowActive(p) && p->skew_chunk_idx >= p->skew_chunk_count)
 				ReleaseActiveSkewWindow(ctx, build, p, false);
 		} else {
 			for (uint32_t part = 0; part < p->partitions; ++part) {
@@ -939,10 +940,10 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 	}
 
 	if (p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
-		const uint64_t done_if_top = batch->is_subpartition != 0
+		const uint64_t done_if_top = IsSubPartitionBatch(batch)
 			? p->completed_mask
 			: (p->completed_mask | batch->partition_mask);
-		const bool more_skew_chunks = (p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
+		const bool more_skew_chunks = (IsSkewWindowActive(p) && p->skew_chunk_idx < p->skew_chunk_count);
 		if (!more_skew_chunks && p->sub_stack_size == 0 && (all & ~done_if_top) == 0) {
 			p->completed_mask = all;
 			p->stage_phase = HybridStagePhase::COMPLETE;

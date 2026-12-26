@@ -509,14 +509,14 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelatio
 		column.binding = binding;
 		column.base_cardinality = base_cardinality;
 		column.base_table_index = get.table_index.index;
-		column.has_stats = true;
+		column.SetHasStats();
 		column.table_name = get.table_name;
 		column.column_name = NameStr(attr->attname);
 
 		if (tuple.valid())
 		{
 			auto *pg_stats = reinterpret_cast<Form_pg_statistic>(GETSTRUCT(tuple.get()));
-			column.has_catalog_stats = true;
+			column.SetHasCatalogStats();
 			column.distinct.distinct_count = DistinctFromPG(pg_stats->stadistinct, base_cardinality);
 			column.base_distinct_count = column.distinct.distinct_count;
 			column.null_fraction = pg_stats->stanullfrac;
@@ -570,11 +570,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelatio
 			for (Datum mcv : pg->mcv_values)
 				record_bound(mcv);
 			if (have_bounds)
-			{
-				column.has_scalar_bounds = true;
-				column.scalar_min = min_bound;
-				column.scalar_max = max_bound;
-			}
+				column.SetScalarBounds(min_bound, max_bound);
 			tuple.Reset();
 		}
 		else
