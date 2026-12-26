@@ -36,7 +36,7 @@ public:
 	ExecLimit(uint64_t limit_count,
 	              uint64_t limit_offset,
 	              dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	              bool has_limit = true,
+	              LimitMode limit_mode = LimitMode::STATIC,
 	              uint16_t limit_param_slot = UINT16_MAX,
 	              uint16_t offset_param_slot = UINT16_MAX)
 		: ExecOperator(ExecOperatorType::LIMIT)
@@ -44,7 +44,7 @@ public:
 		, limit_offset_(limit_offset)
 		, limit_param_slot_(limit_param_slot)
 		, offset_param_slot_(offset_param_slot)
-		, has_limit_(has_limit)
+		, limit_mode_(limit_mode)
 		, shared_payload_dp_(shared_payload_dp)
 	{}
 
@@ -55,7 +55,7 @@ public:
 	bool EmitsEarlySaturationOnFinish() const override { return true; }
 	bool CanShortCircuitBeforeSource() const override
 	{
-		return has_limit_ && limit_param_slot_ == UINT16_MAX && limit_count_ == 0;
+		return limit_mode_ == LimitMode::STATIC && limit_count_ == 0;
 	}
 
 	void InitializeSharedOperatorState(ExecCtx &ctx) override;
@@ -68,7 +68,7 @@ public:
 	uint64_t limit_offset() const { return limit_offset_; }
 	uint16_t limit_param_slot() const { return limit_param_slot_; }
 	uint16_t offset_param_slot() const { return offset_param_slot_; }
-	bool has_limit() const { return has_limit_; }
+	LimitMode limit_mode() const { return limit_mode_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
 
 private:
@@ -76,7 +76,7 @@ private:
 	uint64_t limit_offset_;
 	uint16_t limit_param_slot_;
 	uint16_t offset_param_slot_;
-	bool has_limit_;
+	LimitMode limit_mode_;
 	dsa_pointer shared_payload_dp_;
 };
 

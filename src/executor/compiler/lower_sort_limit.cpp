@@ -184,7 +184,7 @@ CompileLimitNode(const PhysicalLimit &limit,
 			desc.body.limit.limit_offset = limit_offset;
 			desc.body.limit.limit_param_slot = UINT16_MAX;
 			desc.body.limit.offset_param_slot = UINT16_MAX;
-			desc.body.limit.has_limit = true;
+			desc.body.limit.limit_mode = pipeline::LimitMode::STATIC;
 			lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
 			out = std::move(child);
 			return true;
@@ -358,7 +358,9 @@ CompileLimitNode(const PhysicalLimit &limit,
 	desc.body.limit.limit_offset = limit_offset;
 	desc.body.limit.limit_param_slot = limit_param_slot;
 	desc.body.limit.offset_param_slot = offset_param_slot;
-	desc.body.limit.has_limit = has_limit;
+	desc.body.limit.limit_mode = (limit_param_slot != UINT16_MAX)
+		? pipeline::LimitMode::PARAM
+		: (has_limit ? pipeline::LimitMode::STATIC : pipeline::LimitMode::NONE);
 	lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
 	for (auto it = peeled_projs.rbegin(); it != peeled_projs.rend(); ++it)
 	{

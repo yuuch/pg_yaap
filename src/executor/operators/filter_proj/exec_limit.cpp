@@ -56,16 +56,27 @@ ExecLimit::GetOperatorState(ExecCtx &ctx)
 		YAAP_ERROR("pg_yaap: limit shared payload resolve failed");
 	auto st = std::make_unique<LimitOperatorState>();
 	st->shared_payload = payload;
-	st->has_limit = has_limit_;
-	st->limit_count = has_limit_ ? limit_count_ : 0;
 	st->limit_offset = limit_offset_;
-	if (limit_param_slot_ != UINT16_MAX)
+	switch (limit_mode_)
 	{
-		bool is_null = false;
-		uint64_t val = 0;
-		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, is_null, val);
-		st->has_limit = !is_null;
-		st->limit_count = is_null ? 0 : val;
+		case LimitMode::NONE:
+			st->has_limit = false;
+			st->limit_count = 0;
+			break;
+		case LimitMode::STATIC:
+			st->has_limit = true;
+			st->limit_count = limit_count_;
+			break;
+		case LimitMode::PARAM:
+		{
+			Assert(limit_param_slot_ != UINT16_MAX);
+			bool is_null = false;
+			uint64_t val = 0;
+			ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, is_null, val);
+			st->has_limit = !is_null;
+			st->limit_count = is_null ? 0 : val;
+			break;
+		}
 	}
 	if (offset_param_slot_ != UINT16_MAX)
 	{
