@@ -712,8 +712,19 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (input_layout_off.empty() || wf_descs_slice.empty())
 		return false;
 
+	auto arg_matches_order_key = [&](const pg_yaap::pipeline::WindowFuncDesc &wf) -> bool {
+		if (wf.arg_col_idx == UINT16_MAX)
+			return false;
+		const bool is_str = (yaap::core::CanonicalBankType(wf.out_storage_phys) == yaap::core::PhysicalType::STRING);
+		for (const auto &ok : order_key_descs)
+		{
+			if (ok.col_idx == wf.arg_col_idx && (!is_str || ok.collation_oid == wf.arg_collation_oid))
+				return true;
+		}
+		return false;
+	};
 	auto is_streaming_window_eligible = [&]() -> bool {
-		if (!part_key_indices.empty() || order_key_descs.empty() || window.rank_limit > 0)
+		if (order_key_descs.empty() || window.rank_limit > 0)
 			return false;
 		for (const auto &wf : wf_descs)
 		{
@@ -744,14 +755,22 @@ CompileWindowNode(const PhysicalWindow &window,
 					if (wf.filter_col_idx != UINT16_MAX || wf.lag_offset < 0 || wf.lag_offset > 1024)
 						return false;
 					break;
+				case pg_yaap::pipeline::WindowFuncKind::MIN:
+				case pg_yaap::pipeline::WindowFuncKind::MAX:
+					if (wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
+					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW)
+						return false;
+					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS &&
+					    !(wf.frame_mode == pg_yaap::pipeline::WindowFrameModeDesc::RANGE &&
+					      arg_matches_order_key(wf)))
+						return false;
+					break;
 				case pg_yaap::pipeline::WindowFuncKind::SUM:
 				case pg_yaap::pipeline::WindowFuncKind::AVG:
 					if (yaap::core::CanonicalBankType(wf.out_storage_phys) == yaap::core::PhysicalType::STRING)
 						return false;
 					[[fallthrough]];
 				case pg_yaap::pipeline::WindowFuncKind::COUNT:
-				case pg_yaap::pipeline::WindowFuncKind::MIN:
-				case pg_yaap::pipeline::WindowFuncKind::MAX:
 					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS ||
 					    wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
 					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW)
@@ -766,12 +785,39 @@ CompileWindowNode(const PhysicalWindow &window,
 
 	if (is_streaming_window_eligible())
 	{
+		yaap::core::RelSlice<SortKeyDesc> combined_order_keys_slice = order_keys_slice;
+		uint16_t combined_n_order_keys = static_cast<uint16_t>(order_key_descs.size());
+		if (!part_key_indices.empty())
+		{
+			std::vector<SortKeyDesc> combined_order_keys;
+			combined_order_keys.reserve(part_key_indices.size() + order_key_descs.size());
+			for (size_t i = 0; i < part_key_indices.size(); ++i)
+			{
+				const uint16_t pidx = part_key_indices[i];
+				SortKeyDesc pk{};
+				pk.collation_oid = NormalizeSortCollationOid(
+					(i < window.partitions.size() && window.partitions[i] != nullptr)
+						? window.partitions[i]->return_type
+						: yaap::core::LogicalType::Invalid(),
+					pidx < effective_schema.size()
+						? effective_schema[pidx].logical_type
+						: yaap::core::LogicalType::Invalid());
+				pk.col_idx = pidx;
+				pk.asc = true;
+				pk.nulls_first = false;
+				combined_order_keys.push_back(pk);
+			}
+			combined_order_keys.insert(combined_order_keys.end(), order_key_descs.begin(), order_key_descs.end());
+			combined_order_keys_slice = arena.AppendSlice(combined_order_keys.data(), combined_order_keys.size());
+			combined_n_order_keys = static_cast<uint16_t>(combined_order_keys.size());
+		}
+
 		pipeline::OpDescriptor order_desc{};
 		order_desc.kind = pipeline::OpKind::ORDER;
-		order_desc.body.order.sort_keys = order_keys_slice;
+		order_desc.body.order.sort_keys = combined_order_keys_slice;
 		order_desc.body.order.key_layout = input_layout_off;
 		order_desc.body.order.payload_layout = input_layout_off;
-		order_desc.body.order.n_sort_keys = static_cast<uint16_t>(order_key_descs.size());
+		order_desc.body.order.n_sort_keys = combined_n_order_keys;
 		order_desc.body.order.has_limit = false;
 		order_desc.body.order.limit_count = 0;
 		order_desc.body.order.limit_offset = 0;
@@ -787,10 +833,10 @@ CompileWindowNode(const PhysicalWindow &window,
 		swin_desc.kind = pipeline::OpKind::STREAMING_WINDOW;
 		swin_desc.body.window.layout = input_layout_off;
 		swin_desc.body.window.partition_keys = part_keys_slice;
-		swin_desc.body.window.order_keys = order_keys_slice;
+		swin_desc.body.window.order_keys = combined_order_keys_slice;
 		swin_desc.body.window.window_funcs = wf_descs_slice;
-		swin_desc.body.window.n_partition_keys = 0;
-		swin_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
+		swin_desc.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
+		swin_desc.body.window.n_order_keys = combined_n_order_keys;
 		swin_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
 		swin_desc.body.window.rank_limit = 0;
 		lctx.builder->AppendMidOp(ordered_pid, swin_desc, false);

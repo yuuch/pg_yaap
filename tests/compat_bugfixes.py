@@ -5927,6 +5927,80 @@ ANALYZE r517_jl, r517_li, r517_ord;
         workers_list=(1, 2),
     )
 
+    # #203 (run 51813608325): zero-key JOIN_SINGLE must stay single-partition
+    #       under parallel workers so it preserves the 1-row batch-broadcast fast
+    #       path instead of degrading ~30x via radix routing.
+    assert_parity(
+        'r518_issue203_zero_key_single_join_parallel_fastpath',
+        'SELECT NULL AS c1 '
+        'FROM r516_c4097 AS ref_0 '
+        'INNER JOIN r516_c4097 AS ref_1 ON ref_1.grp IS NOT NULL '
+        'WHERE ref_0.id <= 1000 '
+        '  AND CAST(COALESCE('
+        '    CASE WHEN TRUE AND ref_0.val IS NOT NULL '
+        '         THEN (SELECT o_orderstatus FROM r517_ord LIMIT 1 OFFSET 64) '
+        '         ELSE (SELECT l_returnflag FROM r517_li LIMIT 1 OFFSET 1) END, '
+        '    CASE WHEN ref_1.grp >= ref_0.val '
+        '         THEN (SELECT o_orderstatus FROM r517_ord LIMIT 1 OFFSET 1) '
+        '         ELSE NULL::text END) AS text) > (SELECT l_returnflag FROM r517_li LIMIT 1 OFFSET 76);',
+        expect_yaap=True,
+        extra_setup=(
+            force_strict
+            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
+            + "SET pg_yaap.jit = 'off';\n"
+            + "SET pg_yaap.memory_limit = '64';\n"
+            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET statement_timeout = '8000';\n"
+        ),
+        workers_list=(1, 2, 4),
+    )
+
+    # 515c6f328717 (run 51813608325): partitioned running windows (including
+    #       MIN/MAX default RANGE when arg matches an ORDER BY key) must route
+    #       through ExecOrder (spill-capable) -> ExecStreamingWindow so oversized
+    #       partitions do not fail with window partition exceeds memory_limit.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS r518_win_part CASCADE;
+CREATE TABLE r518_win_part (p text, k text, v int);
+INSERT INTO r518_win_part VALUES
+  ('A', 'c', 3), ('A', 'a', 1), ('A', 'a', 2), ('A', 'b', NULL), ('A', NULL, 9),
+  ('N', 'z', 10), ('N', 'm', 20), ('N', 'm', 5), ('N', 'a', 1),
+  ('R', 'b', 7), ('R', 'b', 8), ('R', 'd', 4),
+  (NULL, 'y', 2), (NULL, 'x', 3), (NULL, NULL, 1);
+ANALYZE r518_win_part;
+""")
+    win_part_q = (
+        'SELECT p, k, v, '
+        '       min(k) OVER (PARTITION BY p ORDER BY k, p), '
+        '       max(k) OVER (PARTITION BY p ORDER BY k, p), '
+        '       row_number() OVER (PARTITION BY p ORDER BY k, p, v), '
+        '       rank() OVER (PARTITION BY p ORDER BY k, p), '
+        '       dense_rank() OVER (PARTITION BY p ORDER BY k, p), '
+        '       lag(k, 1, \'-\') OVER (PARTITION BY p ORDER BY k, p, v), '
+        '       first_value(k) OVER (PARTITION BY p ORDER BY k, p, v) '
+        'FROM r518_win_part ORDER BY p NULLS LAST, k NULLS LAST, v NULLS LAST;'
+    )
+    exp_win_part = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=force_strict)
+        + f'EXPLAIN (COSTS OFF) {win_part_q}'
+    )
+    if 'STREAMING_WINDOW' not in exp_win_part or 'ORDER -> STREAMING_WINDOW' not in exp_win_part:
+        raise AssertionError(
+            f'r518_515c6f32_partitioned_streaming_window did not lower to ORDER -> STREAMING_WINDOW:\n{exp_win_part}'
+        )
+    assert_parity(
+        'r518_515c6f32_partitioned_streaming_window_range_minmax',
+        win_part_q,
+        expect_yaap=True,
+        extra_setup=(
+            force_strict
+            + "SET pg_yaap.memory_limit = '64';\n"
+            + "SET pg_yaap.memory_soft_limit = '1';\n"
+        ),
+        workers_list=(1, 2, 4),
+    )
+
     # Post-PR #175 architectural review regressions:
     # (a) Untyped CASE mixing 32-integer-digit NUMERIC(38, 6) and 10-scale NUMERIC(20, 10)
     #     exceeds 38 combined fixed-point digits (42 > 38) and in strict mode promotes

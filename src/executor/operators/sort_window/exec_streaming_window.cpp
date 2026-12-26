@@ -41,6 +41,8 @@ public:
 	uint64_t                        row_num = 0;
 	uint64_t                        peer_start_row = 0;
 	int64_t                         dense_rank = 0;
+	bool                            has_prev_partition_key = false;
+	PgVector<StreamingSavedVal>     prev_partition_keys;
 	bool                            need_order_key_cmp = false;
 	bool                            has_prev_order_key = false;
 	PgVector<StreamingSavedVal>     prev_order_keys;
@@ -412,8 +414,13 @@ ExecStreamingWindow::GetOperatorState(ExecCtx &ctx)
 			state->func_states[w].lag_ring.resize(state->func_states[w].lag_cap);
 		}
 	}
-	if (state->need_order_key_cmp && n_order_keys_ > 0)
-		state->prev_order_keys.resize(n_order_keys_);
+	const uint16_t eff_n_order_keys = (n_order_keys_ > n_partition_keys_)
+		? static_cast<uint16_t>(n_order_keys_ - n_partition_keys_)
+		: 0u;
+	if (n_partition_keys_ > 0)
+		state->prev_partition_keys.resize(n_partition_keys_);
+	if (state->need_order_key_cmp && eff_n_order_keys > 0)
+		state->prev_order_keys.resize(eff_n_order_keys);
 	return state;
 }
 
@@ -427,6 +434,10 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 		YAAP_ERROR("pg_yaap: streaming window layout missing");
 
 	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
+	const uint16_t eff_n_order_keys = (n_order_keys_ > n_partition_keys_)
+		? static_cast<uint16_t>(n_order_keys_ - n_partition_keys_)
+		: 0u;
+	const SortKeyDesc *eff_order_keys = order_keys_ + n_partition_keys_;
 	for (uint16_t w = 0; w < n_window_funcs_; ++w)
 	{
 		const WindowFuncDesc &wf = window_funcs_[w];
@@ -437,16 +448,42 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 
 	for (uint16_t r = 0; r < chunk.count; ++r)
 	{
+		if (n_partition_keys_ > 0 &&
+		    (!st.has_prev_partition_key ||
+		     !SameOrderKeyAsSaved(layout_, order_keys_, n_partition_keys_, chunk, r, st.prev_partition_keys)))
+		{
+			st.row_num = 0;
+			st.peer_start_row = 0;
+			st.dense_rank = 0;
+			st.has_prev_order_key = false;
+			for (uint16_t w = 0; w < n_window_funcs_; ++w)
+			{
+				auto &fs = st.func_states[w];
+				fs.cnt = 0;
+				fs.acc_i = 0;
+				fs.acc_d = 0.0;
+				fs.avg_sxx = 0.0;
+				fs.acc_f32 = 0.0f;
+				fs.decimal_sum = DecimalFrameSum{};
+				fs.has_str = false;
+				fs.best_str.clear();
+				fs.first_captured = false;
+				fs.lag_pos = 0;
+			}
+			for (uint16_t k = 0; k < n_partition_keys_; ++k)
+				SaveChunkColumnForOrderKey(layout_, order_keys_[k].col_idx, chunk, r, st.prev_partition_keys[k]);
+			st.has_prev_partition_key = true;
+		}
 		++st.row_num;
-		if (st.need_order_key_cmp)
+		if (st.need_order_key_cmp && eff_n_order_keys > 0)
 		{
 			if (!st.has_prev_order_key ||
-			    !SameOrderKeyAsSaved(layout_, order_keys_, n_order_keys_, chunk, r, st.prev_order_keys))
+			    !SameOrderKeyAsSaved(layout_, eff_order_keys, eff_n_order_keys, chunk, r, st.prev_order_keys))
 			{
 				st.peer_start_row = st.row_num;
 				++st.dense_rank;
-				for (uint16_t k = 0; k < n_order_keys_; ++k)
-					SaveChunkColumnForOrderKey(layout_, order_keys_[k].col_idx, chunk, r, st.prev_order_keys[k]);
+				for (uint16_t k = 0; k < eff_n_order_keys; ++k)
+					SaveChunkColumnForOrderKey(layout_, eff_order_keys[k].col_idx, chunk, r, st.prev_order_keys[k]);
 				st.has_prev_order_key = true;
 			}
 		}

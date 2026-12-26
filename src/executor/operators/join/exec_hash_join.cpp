@@ -884,6 +884,11 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
 		payload->build_partition_count < 2)
 		payload->build_partition_count = 2;
+	/* Zero-key joins hash every row to the same bucket; keeping a single
+	 * partition avoids pointless radix routing and preserves the 1-row
+	 * SINGLE broadcast fast path when parallel workers are enabled. */
+	if (build_key_layout->column_count == 0 && !HashJoinScansBuildResults(join_mode))
+		payload->build_partition_count = 1;
 	payload->hash_table_capacity = 0;
 	payload->radix_bits = 64u - HashJoinPartitionShift(
 		payload->build_partition_count);
