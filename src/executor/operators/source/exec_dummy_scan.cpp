@@ -1,4 +1,4 @@
-#include "operators/scan/exec_dummy_scan.hpp"
+#include "operators/source/exec_dummy_scan.hpp"
 
 extern "C" {
 #include "postgres.h"

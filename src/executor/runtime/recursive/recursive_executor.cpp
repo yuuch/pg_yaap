@@ -38,7 +38,6 @@ PrepareAndRunEpochPlan(PipelineEpochRunner &runner,
 {
 	if (epoch_plan.empty())
 		return false;
-	AcquireCompiledPlanPartitionLocks(epoch_plan);
 	ExternalSpoolMap spools;
 	for (size_t i = 0; i < n_external_spools; ++i)
 		spools[external_spools[i].first] = static_cast<dsa_pointer>(external_spools[i].second);

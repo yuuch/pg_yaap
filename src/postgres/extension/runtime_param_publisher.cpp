@@ -4,24 +4,18 @@ extern "C" {
 #include "postgres.h"
 #include "executor/executor.h"
 #include "nodes/primnodes.h"
-#include "storage/dsm.h"
-#include "storage/shm_toc.h"
-#include "utils/dsa.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 }
 
-#include <cstring>
 #include <string>
 #include <vector>
 
 #include "common/exec_runtime_config.hpp"
-#include "common/memory.hpp"
 #include "expression/expression.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
-#include "runtime/dsm_control.hpp"
-#include "types/decimal.hpp"
+#include "runtime/plan_publication.hpp"
 
 namespace pg_yaap {
 
@@ -176,38 +170,13 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 	if (state == nullptr || state->runtime_dsa == nullptr || state->runtime_dsm == nullptr)
 		return specs.empty();
 
-	shm_toc *toc = shm_toc_attach(
-		pg_yaap::pipeline::PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
-	if (toc == nullptr)
-		return specs.empty();
-	auto *control = static_cast<pipeline::PipelineSharedControl *>(
-		shm_toc_lookup(toc, pipeline::PIPELINE_DSM_KEY_CONTROL, true));
-	if (control == nullptr)
-		return specs.empty();
-
-	if (DsaPointerIsValid(control->runtime_params_root))
-	{
-		dsa_free(state->runtime_dsa, control->runtime_params_root);
-		control->runtime_params_root = InvalidDsaPointer;
-	}
-	control->num_runtime_params = 0;
-	if (DsaPointerIsValid(control->runtime_param_str_root))
-	{
-		dsa_free(state->runtime_dsa, control->runtime_param_str_root);
-		control->runtime_param_str_root = InvalidDsaPointer;
-	}
-	control->runtime_param_str_bytes = 0;
-
 	if (specs.empty())
-		return true;
+		return pipeline::PublishEvaluatedRuntimeParams(state, nullptr, nullptr, 0);
 
-	PgVector<yaap::core::RuntimeParamEntry> entries(specs.size());
-	PgVector<char> str_blob;
-
+	std::vector<yaap::core::Value> values(specs.size());
 	for (size_t i = 0; i < specs.size(); ++i)
 	{
 		const auto &spec = specs[i];
-		yaap::core::Value val;
 		bool eval_ok = false;
 		if (spec.kind == yaap::core::RuntimeParamSourceKind::PARAM_EXTERN)
 		{
@@ -219,7 +188,7 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 				spec.target_type,
 				queryDesc != nullptr ? queryDesc->params : nullptr,
 				reg,
-				val);
+				values[i]);
 		}
 		else if (spec.kind == yaap::core::RuntimeParamSourceKind::SQL_VALUE_FUNC)
 		{
@@ -229,169 +198,17 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 				spec.typmod,
 				spec.target_type,
 				reg,
-				val);
+				values[i]);
 		}
 		if (!eval_ok)
-			return false;
-
-		yaap::core::RuntimeParamEntry ent{};
-		const yaap::core::PhysicalType bank = spec.target_type.StoragePhysicalType();
-		ent.bank_type = bank;
-		if (val.IsNull())
 		{
-			ent.is_null = 1;
-			entries[i] = ent;
-			continue;
-		}
-
-		ent.is_null = 0;
-		if (spec.target_type.id == yaap::core::LogicalTypeId::DECIMAL)
-		{
-			if (bank == yaap::core::PhysicalType::INT64)
-			{
-				int64_t v = 0;
-				if (val.HasInt64())
-					v = val.GetInt64();
-				else if (val.HasInt128())
-				{
-					const yaap::core::NumericWideInt w = val.GetInt128();
-					if (yaap::core::IsDecimalSpecial(w))
-					{
-						switch (yaap::core::DecimalClassify(w))
-						{
-							case yaap::core::DecimalSpecial::kNegInf: v = yaap::core::kDecimal64NegInfinity; break;
-							case yaap::core::DecimalSpecial::kPosInf: v = yaap::core::kDecimal64Infinity; break;
-							default: v = yaap::core::kDecimal64NaN; break;
-						}
-					}
-					else if (yaap::core::DecimalFitsBank64(w))
-						v = static_cast<int64_t>(yaap::core::WideIntLow64(w));
-					else
-						return false;
-				}
-				else
-					return false;
-				ent.val.i64 = v;
-				ent.is_decimal_special = yaap::core::IsDecimalSpecial(v) ? 1 : 0;
-			}
-			else if (bank == yaap::core::PhysicalType::INT128)
-			{
-				yaap::core::NumericWideInt w{};
-				if (val.HasInt128())
-					w = val.GetInt128();
-				else if (val.HasInt64())
-					w = yaap::core::DecimalWiden(val.GetInt64());
-				else
-					return false;
-				ent.val.i128 = w;
-				ent.is_decimal_special = yaap::core::IsDecimalSpecial(w) ? 1 : 0;
-			}
-			else
-				return false;
-			entries[i] = ent;
-			continue;
-		}
-
-		switch (bank)
-		{
-			case yaap::core::PhysicalType::INT8:
-				if (!val.HasInt64())
-					return false;
-				ent.val.u8 = static_cast<uint8_t>(val.GetInt64());
-				break;
-			case yaap::core::PhysicalType::INT16:
-				if (!val.HasInt64())
-					return false;
-				ent.val.i16 = static_cast<int16_t>(val.GetInt64());
-				break;
-			case yaap::core::PhysicalType::INT32:
-				if (!val.HasInt64())
-					return false;
-				ent.val.i32 = static_cast<int32_t>(val.GetInt64());
-				break;
-			case yaap::core::PhysicalType::UINT32:
-				if (!val.HasInt64())
-					return false;
-				ent.val.u32 = static_cast<uint32_t>(val.GetInt64());
-				break;
-			case yaap::core::PhysicalType::INT64:
-				if (!val.HasInt64())
-					return false;
-				ent.val.i64 = val.GetInt64();
-				break;
-			case yaap::core::PhysicalType::INT128:
-				if (val.HasInt128())
-					ent.val.i128 = val.GetInt128();
-				else if (val.HasInt64())
-					ent.val.i128 = yaap::core::WideIntFromInt64(val.GetInt64());
-				else
-					return false;
-				break;
-			case yaap::core::PhysicalType::FLOAT32:
-				if (val.HasFloat64())
-					ent.val.f32 = static_cast<float>(val.GetFloat64());
-				else if (val.HasInt64())
-					ent.val.f32 = static_cast<float>(val.GetInt64());
-				else
-					return false;
-				break;
-			case yaap::core::PhysicalType::FLOAT64:
-				if (val.HasFloat64())
-					ent.val.f64 = val.GetFloat64();
-				else if (val.HasInt64())
-					ent.val.f64 = static_cast<double>(val.GetInt64());
-				else
-					return false;
-				break;
-			case yaap::core::PhysicalType::STRING:
-			{
-				if (!val.HasRawBytes())
-					return false;
-				const std::string &bytes = val.GetRawBytes();
-				if (str_blob.size() + bytes.size() > UINT32_MAX)
-					return false;
-				ent.str_offset = static_cast<uint32_t>(str_blob.size());
-				ent.str_len = static_cast<uint32_t>(bytes.size());
-				if (!bytes.empty())
-					str_blob.insert(str_blob.end(), bytes.data(), bytes.data() + bytes.size());
-				break;
-			}
-			default:
-				return false;
-		}
-		entries[i] = ent;
-	}
-
-	const dsa_pointer entries_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(state->runtime_dsa,
-		                     sizeof(yaap::core::RuntimeParamEntry) * entries.size());
-	});
-	if (!DsaPointerIsValid(entries_dp))
-		return false;
-	std::memcpy(
-		dsa_get_address(state->runtime_dsa, entries_dp),
-		entries.data(),
-		sizeof(yaap::core::RuntimeParamEntry) * entries.size());
-
-	dsa_pointer str_dp = InvalidDsaPointer;
-	if (!str_blob.empty())
-	{
-		str_dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return dsa_allocate0(state->runtime_dsa, str_blob.size());
-		});
-		if (!DsaPointerIsValid(str_dp))
-		{
-			dsa_free(state->runtime_dsa, entries_dp);
+			(void) pipeline::PublishEvaluatedRuntimeParams(state, nullptr, nullptr, 0);
 			return false;
 		}
-		std::memcpy(dsa_get_address(state->runtime_dsa, str_dp), str_blob.data(), str_blob.size());
 	}
 
-	control->runtime_params_root = entries_dp;
-	control->num_runtime_params = static_cast<uint32>(entries.size());
-	control->runtime_param_str_root = str_dp;
-	control->runtime_param_str_bytes = static_cast<uint32>(str_blob.size());
-	return true;
+	return pipeline::PublishEvaluatedRuntimeParams(
+		state, specs.data(), values.data(), specs.size());
 }
 
 }  // namespace pg_yaap

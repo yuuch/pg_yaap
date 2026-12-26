@@ -7,6 +7,7 @@ pg_yaap_sources += files(
   'host_adapter_init.cpp',
   'optimizer_registry.cpp',
   'plan_invalidation_deps.cpp',
+  'plan_partition_locks.cpp',
   'recursive_plan_driver.cpp',
   'runtime_param_publisher.cpp',
 )

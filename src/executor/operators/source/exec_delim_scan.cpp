@@ -1,5 +1,5 @@
 #include "runtime/execution_slots.hpp"
-#include "operators/scan/exec_delim_scan.hpp"
+#include "operators/source/exec_delim_scan.hpp"
 
 extern "C" {
 #include "postgres.h"

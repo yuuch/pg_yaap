@@ -9,6 +9,7 @@ extern "C" {
 #include <string>
 
 #include "compiler/lower_recursive_cte.hpp"
+#include "plan_partition_locks.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/operator_factory.hpp"
 #include "runtime/recursive/recursive_executor.hpp"
@@ -61,6 +62,9 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 				[&](yaap::core::FrozenCompiledPlan &&epoch_plan,
 				    bool is_final_output_epoch,
 				    const ExternalSpoolHandleList &external_spools) -> bool {
+					if (epoch_plan.empty())
+						return false;
+					AcquireCompiledPlanPartitionLocks(epoch_plan);
 					return pipeline::recursive::PrepareAndRunEpochPlan(
 						runner, std::move(epoch_plan), is_final_output_epoch,
 						external_spools.data(), external_spools.size());

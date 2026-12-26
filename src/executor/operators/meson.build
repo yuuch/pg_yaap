@@ -1,4 +1,5 @@
 subdir('scan')
+subdir('source')
 subdir('filter_proj')
 subdir('aggregate')
 subdir('join')
