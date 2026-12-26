@@ -7978,6 +7978,50 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 		}
 	}
 	assert(saw_seq_scan && saw_hash_agg && saw_sort_or_topn && saw_output);
+
+	/* FETCH FIRST 0 ROWS WITH TIES: eliding ORDER_BY under static LIMIT 0 must clear
+	 * PhysicalLimit::with_ties so host capability validation does not reject a
+	 * standalone PhysicalLimit(with_ties=true) without an ORDER_BY child. */
+	{
+		auto g0 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 42002u, "t_ties0");
+		g0->SetBaseCardinality(16);
+		g0->output_names = {"id", "val"};
+		g0->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Bigint()},
+		};
+		g0->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+
+		auto ord0 = std::make_unique<yaap::LogicalOrder>();
+		ord0->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+				"t_ties0", "val", LogicalType::Bigint()),
+			/*ascending=*/true,
+			/*nulls_first=*/false});
+		ord0->children.push_back(std::move(g0));
+
+		auto lim0 = std::make_unique<yaap::LogicalLimit>();
+		lim0->limit_with_ties = true;
+		lim0->limit_count =
+			std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(0, "0"));
+		lim0->children.push_back(std::move(ord0));
+
+		yaap::PhysicalPlanner planner0;
+		auto phys0 = planner0.CreatePlan(std::move(lim0), nullptr);
+		assert(phys0 != nullptr && phys0->type == yaap::PhysicalOperatorType::LIMIT);
+		const auto &plim0 = static_cast<const yaap::PhysicalLimit &>(*phys0);
+		assert(!plim0.with_ties);
+		assert(plim0.children.size() == 1 && plim0.children[0] != nullptr &&
+		       plim0.children[0]->type == yaap::PhysicalOperatorType::TABLE_SCAN);
+
+		pg_yaap::OptimizerPlanBundle bundle0;
+		bundle0.physical_plan = std::move(phys0);
+		bundle0.relation_oids = {42002u};
+		std::string fail0;
+		assert(pg_yaap::PreCompileOptimizerPlan(bundle0, &fail0));
+		assert(fail0.empty() && bundle0.precompiled_cache != nullptr);
+	}
 }
 
 }  // namespace

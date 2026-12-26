@@ -1162,8 +1162,10 @@ TrySelectLimitOrderPhysicalOp(std::unique_ptr<PhysicalOperator> limit_node, size
 		}
 	}
 
-	/* Static LIMIT 0: elide ORDER_BY completely and keep streaming LIMIT 0. */
+	/* Static LIMIT 0: elide ORDER_BY completely and keep streaming LIMIT 0.
+	 * Clear with_ties because 0 rows cannot have ties once ORDER_BY is elided. */
 	if (static_count_known && static_offset_known && static_has_limit && static_count == 0) {
+		limit.with_ties = false;
 		limit.children[0] = std::move(order.children[0]);
 		return limit_node;
 	}
