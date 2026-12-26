@@ -175,7 +175,6 @@ public:
 class LogicalDependentJoin : public LogicalComparisonJoin {
 public:
 	std::vector<ColumnBinding> correlated_columns;
-	bool perform_delim = true;
 	bool any_join = false;
 	bool has_branch_guard = false;
 
@@ -186,8 +185,20 @@ public:
 };
 
 /*
- * Single transition helper keeping (type, dependent, perform_delim,
- * correlated_columns) consistent when finalizing decorrelation.
+ * Single predicate for whether a logical dependent/delim join requires delim
+ * lowering in the physical plan generator.
+ */
+inline bool
+LogicalJoinRequiresDelim(const LogicalDependentJoin &op) noexcept
+{
+	return (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+		   (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+			(op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI || op.join_type == JOIN_SINGLE));
+}
+
+/*
+ * Single transition helper keeping (type, dependent, correlated_columns)
+ * consistent when finalizing decorrelation.
  */
 inline void
 FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
@@ -206,8 +217,7 @@ FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
 		 join->join_type == JOIN_SINGLE);
 	const bool has_delim =
 		dependent_join != nullptr &&
-		!dependent_join->correlated_columns.empty() &&
-		dependent_join->perform_delim;
+		!dependent_join->correlated_columns.empty();
 	if (keep_delim_join && (must_stay_delim || has_delim)) {
 		join->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
 		return;
@@ -215,7 +225,6 @@ FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
 	join->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 	if (dependent_join != nullptr) {
 		dependent_join->correlated_columns.clear();
-		dependent_join->perform_delim = false;
 	}
 }
 

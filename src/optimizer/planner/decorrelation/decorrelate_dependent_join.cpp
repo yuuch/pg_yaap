@@ -509,7 +509,6 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 		}
 
 		dependent_join->correlated_columns = unique_outer_bindings;
-		dependent_join->perform_delim = true;
 
 		auto delim_table_index = AllocateTableIndex();
 		auto delim_get = std::make_unique<LogicalDelimGet>(delim_table_index);
@@ -538,7 +537,6 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 				aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
 			next_table_index_--;
 			dependent_join->correlated_columns.clear();
-			dependent_join->perform_delim = false;
 			return false;
 		}
 		const size_t target_cardinality = *target_subtree ? (*target_subtree)->estimated_cardinality : 0;

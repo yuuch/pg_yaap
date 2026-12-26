@@ -721,13 +721,19 @@ struct WindowOpBody {
 	uint64_t                             rank_limit;
 };
 
+enum class LimitMode : uint8_t {
+	NONE   = 0,  /* no LIMIT (may still have OFFSET) */
+	STATIC = 1,  /* static limit_count */
+	PARAM  = 2,  /* runtime parameter at limit_param_slot */
+};
+
 struct LimitOpBody {
-	uint64_t limit_count;
-	uint64_t limit_offset;
-	uint16_t limit_param_slot;
-	uint16_t offset_param_slot;
-	bool     has_limit;
-	uint8_t  _pad0[3];
+	uint64_t  limit_count;
+	uint64_t  limit_offset;
+	uint16_t  limit_param_slot;
+	uint16_t  offset_param_slot;
+	LimitMode limit_mode;
+	uint8_t   _pad0[3];
 };
 
 inline void

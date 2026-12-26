@@ -956,7 +956,6 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		join->join_type != JOIN_MARK &&
 		!SubtreeReferencesAnyTable(plan->children[1].get(), exposed_left_tables)) {
 		join->dependent = false;
-		dependent_join->perform_delim = false;
 		dependent_join->correlated_columns.clear();
 		if (join->join_type == JOIN_INNER && join->conditions.empty()) {
 			auto cp = std::make_unique<LogicalCrossProduct>();

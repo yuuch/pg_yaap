@@ -350,7 +350,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				primary_payload_dp,
-				op.body.limit.has_limit,
+				op.body.limit.limit_mode,
 				op.body.limit.limit_param_slot,
 				op.body.limit.offset_param_slot);
 

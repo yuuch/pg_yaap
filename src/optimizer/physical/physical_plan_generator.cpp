@@ -510,10 +510,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 	auto physical = CreatePlan(static_cast<LogicalComparisonJoin &>(op));
 	auto *hash_join = static_cast<PhysicalHashJoin *>(physical.get());
 	hash_join->correlated_columns = op.correlated_columns;
-	hash_join->delim_join =
-		(op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
-		(op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 (op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI || op.join_type == JOIN_SINGLE));
+	hash_join->delim_join = LogicalJoinRequiresDelim(op);
 	hash_join->mark_index = op.mark_index;
 	hash_join->invert_result = op.invert_result;
 	if (hash_join->delim_join &&
