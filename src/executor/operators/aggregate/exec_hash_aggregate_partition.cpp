@@ -1158,7 +1158,8 @@ ResizeAhtForTdc(ExecCtx &ctx,
                 TupleDataCollection *tdc,
                 const TupleDataLayout *layout,
                 dsa_pointer *aht_dp,
-                uint32_t extra_rows)
+                uint32_t extra_rows,
+                dsa_pointer segment_arena_dp)
 {
 	dsa_pointer old_aht_dp = *aht_dp;
 	AggregateHashTable *old_aht = ResolveAht(ctx.dsa, *aht_dp);
@@ -1178,11 +1179,11 @@ ResizeAhtForTdc(ExecCtx &ctx,
 	AggregateHashTableInit(new_aht, new_capacity, tdc_dp);
 	if (old_aht->row_refs_dp != InvalidDsaPointer)
 	{
+		if (!DsaPointerIsValid(segment_arena_dp))
+			YAAP_ERROR("pg_yaap: segmented AHT resize missing owning segment arena");
 		new_aht->row_refs_dp = old_aht->row_refs_dp;
 		new_aht->row_ref_capacity = old_aht->row_ref_capacity;
-		AggregateHashTableRehashSegmented(new_aht, ctx.dsa,
-			ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer,
-			tdc, layout);
+		AggregateHashTableRehashSegmented(new_aht, ctx.dsa, segment_arena_dp, tdc, layout);
 		old_aht->row_refs_dp = InvalidDsaPointer;
 		old_aht->row_ref_capacity = 0;
 	}
@@ -1560,7 +1561,8 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 		GrowTdcForPartition(ctx, global.layout_dp, global.layout, group_part, req_heap, new_count);
 		group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
 	}
-	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count);
+	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count,
+		group_part.segment_arena_dp);
 	AggregateHashTable *group_aht = ResolveAht(ctx.dsa, group_part.aht_dp);
 	const uint32_t mask = group_aht->capacity_mask;
 	const uint32_t agg_off = global.layout->aggregates()[distinct_agg_idx].offset;
@@ -1669,7 +1671,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 			   distinct_aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + batch))
 		{
 			ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc, global.distinct_layout,
-				&distinct_part.aht_dp, batch);
+				&distinct_part.aht_dp, batch, distinct_part.segment_arena_dp);
 			distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
 			distinct_aht = ResolveAht(ctx.dsa, distinct_part.aht_dp);
 		}
@@ -2148,7 +2150,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				}
 				if (distinct_tdc != nullptr)
 					ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-						global.distinct_layout, &distinct_part.aht_dp, incoming_rows_u32);
+						global.distinct_layout, &distinct_part.aht_dp, incoming_rows_u32,
+						distinct_part.segment_arena_dp);
 				if (global.layout->column_count > 0)
 				{
 					TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, global_part.tdc_dp);
@@ -2156,7 +2159,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					{
 						const uint32_t est_new_groups = std::min<uint32_t>(incoming_rows_u32, 1u << 20);
 						ResizeAhtForTdc(ctx, global_part.tdc_dp, group_tdc,
-							global.layout, &global_part.aht_dp, est_new_groups);
+							global.layout, &global_part.aht_dp, est_new_groups,
+							global_part.segment_arena_dp);
 					}
 				}
 			}

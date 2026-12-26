@@ -932,7 +932,9 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				part.tdc_dp,
 				tdc,
 				local.layout,
-				&part.aht_dp);
+				&part.aht_dp,
+				0,
+				part.segment_arena_dp);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
 				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
