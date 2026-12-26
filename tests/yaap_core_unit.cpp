@@ -4245,8 +4245,7 @@ TestOptimizerExplicitStatsProvider()
 				col.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 				col.base_cardinality = 4200;
 				col.base_table_index = get.table_index.index;
-				col.has_stats = true;
-				col.has_catalog_stats = true;
+				col.SetHasCatalogStats();
 				col.distinct.distinct_count = 100;
 				col.base_distinct_count = 100;
 				col.table_name = get.table_name;
@@ -5492,8 +5491,7 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 				c.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{idx}};
 				c.base_cardinality = base_card;
 				c.base_table_index = get.table_index.index;
-				c.has_stats = true;
-				c.has_catalog_stats = true;
+				c.SetHasCatalogStats();
 				c.distinct.distinct_count = ndv;
 				c.base_distinct_count = ndv;
 				c.filtered_distinct_count = ndv;

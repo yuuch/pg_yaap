@@ -193,7 +193,7 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 			return false;
 		ColumnStats key_stats = stats_helper.LookupColumnStats(agg_stats, agg_join_col->binding);
 		size_t est_groups = agg_stats.cardinality;
-		if (key_stats.has_stats && key_stats.distinct.distinct_count > 0)
+		if (key_stats.HasStats() && key_stats.distinct.distinct_count > 0)
 			est_groups = std::min(agg_stats.cardinality, key_stats.distinct.distinct_count);
 
 		const bool wide_inner_group_by =

@@ -372,7 +372,7 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
             *plan->children[0], od.binding, statistics_helper);
         if (distinct_upper_bound == 0) {
             auto column = statistics_helper.LookupColumnStats(outer_stats, od.binding);
-            if (!column.has_stats || column.distinct.distinct_count == 0) {
+            if (!column.HasStats() || column.distinct.distinct_count == 0) {
                 continue;
             }
             distinct_upper_bound = column.distinct.distinct_count;

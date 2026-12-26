@@ -325,7 +325,7 @@ RelationStatisticsHelper::ExtractCTERefStats(const LogicalCTERef &cte_ref,
 		const ColumnBindingKey dst_key = MakeColumnBindingKey(dst_binding);
 		src_to_dst.emplace(src_key, dst_key);
 		src_to_dst.emplace(FindEquivRep(entry.stats.equiv_parent, src_key), dst_key);
-		if (col.has_stats)
+		if (col.HasStats())
 		{
 			col.binding = dst_binding;
 			if (idx < cte_ref.output_names.size() && !cte_ref.output_names[idx].empty())
@@ -413,7 +413,7 @@ RelationStatisticsHelper::ExtractGetStats(const LogicalGet &get) const
 		col.binding = ColumnBinding{get.table_index, ProjectionIndex{idx}};
 		col.base_cardinality = stats.cardinality;
 		col.base_table_index = get.table_index.index;
-		col.has_stats = true;
+		col.SetHasStats();
 		col.table_name = get.table_name;
 		col.column_name = get.output_names[idx];
 		col.distinct.distinct_count =
@@ -469,7 +469,7 @@ RelationStatisticsHelper::ExtractDelimGetStats(const LogicalDelimGet &delim_get)
 		column.distinct = distinct;
 		column.base_distinct_count = stats.cardinality;
 		column.filtered_distinct_count = stats.cardinality;
-		column.has_stats = true;
+		column.SetHasStats();
 		column.table_name = "delim_get";
 		column.column_name = column_name;
 		stats.column_stats[key] = column;
@@ -512,7 +512,7 @@ RelationStatisticsHelper::PropagateProjectionStats(const LogicalProjection &proj
 			injective_src_to_dst.emplace(FindEquivRep(input_stats.equiv_parent, src_key), dst_key);
 
 			auto column = LookupColumnStats(input_stats, src_binding);
-			if (column.has_stats)
+			if (column.HasStats())
 			{
 				column.binding = output_binding;
 				column.column_name =
@@ -534,7 +534,7 @@ RelationStatisticsHelper::PropagateProjectionStats(const LogicalProjection &proj
 		if (bindings.size() == 1)
 		{
 			auto column = LookupColumnStats(input_stats, bindings[0]);
-			if (column.has_stats)
+			if (column.HasStats())
 			{
 				column.binding = output_binding;
 				column.column_name =
@@ -558,7 +558,7 @@ RelationStatisticsHelper::PropagateProjectionStats(const LogicalProjection &proj
 				auto ref_col = LookupColumnStats(
 					input_stats,
 					ColumnBinding{TableIndex{rk.table_index}, ProjectionIndex{rk.column_index}});
-				if (ref_col.has_stats && ref_col.distinct.distinct_count > 0)
+				if (ref_col.HasStats() && ref_col.distinct.distinct_count > 0)
 				{
 					expr_ndv *= static_cast<double>(ref_col.distinct.distinct_count);
 					any_stats = true;
@@ -569,7 +569,7 @@ RelationStatisticsHelper::PropagateProjectionStats(const LogicalProjection &proj
 			ColumnStats synth;
 			synth.binding = output_binding;
 			synth.base_cardinality = stats.cardinality;
-			synth.has_stats = true;
+			synth.SetHasStats();
 			synth.table_name = stats.table_name;
 			synth.column_name = idx < projection.output_names.size()
 				? projection.output_names[idx]
@@ -630,7 +630,7 @@ RelationStatisticsHelper::PropagateAggregateStats(const LogicalAggregate &aggreg
 		if (bindings.size() == 1)
 		{
 			auto column = LookupColumnStats(input_stats, bindings[0]);
-			if (column.has_stats)
+			if (column.HasStats())
 			{
 				column.binding = output_binding;
 				if (column.distinct.distinct_count > std::max<size_t>(1, stats.cardinality))
@@ -652,7 +652,7 @@ RelationStatisticsHelper::PropagateAggregateStats(const LogicalAggregate &aggreg
 		ColumnStats synth;
 		synth.binding = output_binding;
 		synth.base_cardinality = stats.cardinality;
-		synth.has_stats = true;
+		synth.SetHasStats();
 		synth.table_name = "agg_group";
 		synth.column_name = i < aggregate.group_names.size() ? aggregate.group_names[i] : "";
 		synth.distinct.distinct_count = fallback_ndv;
@@ -681,7 +681,7 @@ RelationStatisticsHelper::PropagateAggregateStats(const LogicalAggregate &aggreg
 		ColumnStats column;
 		column.binding = binding;
 		column.base_cardinality = stats.cardinality;
-		column.has_stats = true;
+		column.SetHasStats();
 		column.table_name = "agg";
 		column.column_name = i < aggregate.aggregate_names.size()
 			? aggregate.aggregate_names[i]
@@ -717,7 +717,7 @@ RelationStatisticsHelper::PropagateAggregateStats(const LogicalAggregate &aggreg
 				if (bindings.size() == 1)
 				{
 					auto child_column = LookupColumnStats(input_stats, bindings[0]);
-					if (child_column.has_stats)
+					if (child_column.HasStats())
 					{
 						double non_null =
 							static_cast<double>(effective) * (1.0 - child_column.null_fraction);

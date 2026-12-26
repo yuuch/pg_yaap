@@ -132,7 +132,7 @@ RelationStatisticsHelper::ApplyFilterColumnStats(
 		{
 			const ColumnBindingKey key = MakeColumnBindingKey(binding);
 			auto it = stats.column_stats.find(key);
-			if (it == stats.column_stats.end() || !it->second.has_stats)
+			if (it == stats.column_stats.end() || !it->second.HasStats())
 				continue;
 			if (op_name == "=")
 			{
@@ -194,7 +194,7 @@ RelationStatisticsHelper::ApplyFilterColumnStats(
 				{
 					const ColumnBindingKey key = MakeColumnBindingKey(common_binding);
 					auto it = stats.column_stats.find(key);
-					if (it != stats.column_stats.end() && it->second.has_stats)
+					if (it != stats.column_stats.end() && it->second.HasStats())
 					{
 						const size_t k = std::max<size_t>(1, unique_consts.size());
 						if (it->second.distinct.distinct_count > 0)
@@ -220,7 +220,7 @@ RelationStatisticsHelper::ApplyFilterColumnStats(
 			if (eq_cols.count(rc.first) != 0)
 				continue;
 			auto it = stats.column_stats.find(rc.first);
-			if (it == stats.column_stats.end() || !it->second.has_stats || !it->second.has_catalog_stats)
+			if (it == stats.column_stats.end() || !it->second.HasCatalogStats())
 				continue;
 			double sel = -1.0;
 			if (rc.second.size() >= 2)
@@ -292,9 +292,9 @@ RelationStatisticsHelper::EstimateFilterCardinality(
 		ColumnBinding binding{
 			TableIndex{entry.first.table_index}, ProjectionIndex{entry.first.column_index}};
 		auto column_stats = LookupColumnStats(input_stats, binding);
-		if (!column_stats.has_stats)
+		if (!column_stats.HasStats())
 			continue;
-		double selectivity = (provider_ != nullptr && column_stats.has_catalog_stats)
+		double selectivity = (provider_ != nullptr && column_stats.HasCatalogStats())
 			? provider_->EstimateCombinedSelectivity(column_stats, entry.second)
 			: -1.0;
 		if (selectivity < 0.0)
@@ -373,14 +373,14 @@ RelationStatisticsHelper::EstimateFilterCardinality(
 					for (const auto *oc : constants)
 					{
 						double sel = -1.0;
-						if (provider_ != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
+						if (provider_ != nullptr && column_stats.HasCatalogStats())
 							sel = provider_->EstimateComparisonSelectivity(column_stats, oc, "=");
 						if (sel < 0.0)
 						{
 							const size_t ref_ndv = column_stats.base_distinct_count > 0
 								? column_stats.base_distinct_count
 								: column_stats.distinct.distinct_count;
-							if (column_stats.has_stats && ref_ndv > 0)
+							if (column_stats.HasStats() && ref_ndv > 0)
 								sel = 1.0 / static_cast<double>(ref_ndv);
 							else
 								sel = DEFAULT_SELECTIVITY;
@@ -439,7 +439,7 @@ RelationStatisticsHelper::EstimateDistinctCardinality(
 				ColumnBinding binding{
 					TableIndex{binding_key.table_index}, ProjectionIndex{binding_key.column_index}};
 				auto column = LookupColumnStats(input_stats, binding);
-				if (column.has_stats && column.distinct.distinct_count > 0)
+				if (column.HasStats() && column.distinct.distinct_count > 0)
 				{
 					expr_cardinality *= static_cast<double>(column.distinct.distinct_count);
 					expr_used_stats = true;
@@ -528,7 +528,7 @@ RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
 		}
 
 		auto column_stats = LookupColumnStats(input_stats, binding);
-		if (provider_ != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
+		if (provider_ != nullptr && column_stats.HasCatalogStats())
 		{
 			double selectivity = provider_->EstimateComparisonSelectivity(column_stats, constant, op_name);
 			if (selectivity >= 0.0)
@@ -538,7 +538,7 @@ RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
 			}
 		}
 		else if (op_name == "=" && constant != nullptr && !constant->IsNull() &&
-				 column_stats.has_stats)
+				 column_stats.HasStats())
 		{
 			const size_t ref_ndv = column_stats.base_distinct_count > 0
 				? column_stats.base_distinct_count

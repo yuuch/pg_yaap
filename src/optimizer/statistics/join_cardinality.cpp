@@ -92,7 +92,7 @@ RelationStatisticsHelper::EstimateKeyJoinDivisor(const ColumnStats &left_column,
 	const ColumnStats &fk_col = left_is_pk ? right_column : left_column;
 	const RelationStats &pk_stats = left_is_pk ? left_stats : right_stats;
 
-	if (!pk_col.has_scalar_bounds || !fk_col.has_scalar_bounds)
+	if (!pk_col.HasScalarBounds() || !fk_col.HasScalarBounds())
 		return base_div;
 	const double pk_span = pk_col.scalar_max - pk_col.scalar_min;
 	if (pk_span <= 0.0)
@@ -282,7 +282,7 @@ RelationStatisticsHelper::EstimateJoinCardinality(
 			auto actual_right_binding = right_binding;
 			auto left_column = LookupColumnStats(left_stats, actual_left_binding);
 			auto right_column = LookupColumnStats(right_stats, actual_right_binding);
-			if (!left_column.has_stats || !right_column.has_stats)
+			if (!left_column.HasStats() || !right_column.HasStats())
 			{
 				std::swap(actual_left_binding, actual_right_binding);
 				left_column = LookupColumnStats(left_stats, actual_left_binding);
@@ -294,7 +294,7 @@ RelationStatisticsHelper::EstimateJoinCardinality(
 			if (!::yaap::UnionEquiv(cut_equiv, l_key, r_key))
 				continue;
 
-			if (left_column.has_stats && right_column.has_stats &&
+			if (left_column.HasStats() && right_column.HasStats() &&
 				left_column.distinct.distinct_count > 0 && right_column.distinct.distinct_count > 0)
 			{
 				const double eff_div =
@@ -356,7 +356,7 @@ RelationStatisticsHelper::EstimateJoinCardinality(
 					const RelationStats &col_rel = col_on_right ? right_stats : left_stats;
 					const RelationStats &expr_rel = col_on_right ? left_stats : right_stats;
 					const ColumnStats col_stats = LookupColumnStats(col_rel, col_binding);
-					if (!col_stats.has_stats)
+					if (!col_stats.HasStats())
 						return false;
 					std::vector<ColumnBinding> expr_refs;
 					if (!refs_strictly_in_side(expr_side, expr_rel, col_rel, expr_refs))
@@ -475,7 +475,7 @@ RelationStatisticsHelper::EstimateJoinCardinality(
 					auto other_col_it = other_side.column_stats.find(other_bound_key);
 					if (uk_col_it != uk_side.column_stats.end() &&
 						other_col_it != other_side.column_stats.end() &&
-						uk_col_it->second.has_stats && other_col_it->second.has_stats)
+						uk_col_it->second.HasStats() && other_col_it->second.HasStats())
 					{
 						const size_t uk_base = uk_col_it->second.base_distinct_count;
 						const size_t uk_filt = uk_col_it->second.filtered_distinct_count > 0
@@ -584,13 +584,13 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 					continue;
 				auto lc = LookupColumnStats(combined_stats, lb);
 				auto rc = LookupColumnStats(right_stats, rb);
-				if (!lc.has_stats || !rc.has_stats)
+				if (!lc.HasStats() || !rc.HasStats())
 				{
 					std::swap(lb, rb);
 					lc = LookupColumnStats(combined_stats, lb);
 					rc = LookupColumnStats(right_stats, rb);
 				}
-				if (lc.has_stats && rc.has_stats &&
+				if (lc.HasStats() && rc.HasStats() &&
 					lc.distinct.distinct_count > 0 && rc.distinct.distinct_count > 0)
 				{
 					lc.distinct.distinct_count = std::max<size_t>(
@@ -647,13 +647,13 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 			auto actual_right = rb;
 			auto lc_orig = LookupColumnStats(left_stats, actual_left);
 			auto rc_orig = LookupColumnStats(right_stats, actual_right);
-			if (!lc_orig.has_stats || !rc_orig.has_stats)
+			if (!lc_orig.HasStats() || !rc_orig.HasStats())
 			{
 				std::swap(actual_left, actual_right);
 				lc_orig = LookupColumnStats(left_stats, actual_left);
 				rc_orig = LookupColumnStats(right_stats, actual_right);
 			}
-			if (lc_orig.has_stats && rc_orig.has_stats)
+			if (lc_orig.HasStats() && rc_orig.HasStats())
 			{
 				bound_left_roots.insert(
 					FindEquivRep(left_stats.equiv_parent, MakeColumnBindingKey(actual_left)));
@@ -667,14 +667,14 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 
 			auto lc = LookupColumnStats(combined_stats, lb);
 			auto rc = LookupColumnStats(combined_stats, rb);
-			if (!lc.has_stats && !rc.has_stats)
+			if (!lc.HasStats() && !rc.HasStats())
 				continue;
-			if (!lc.has_stats)
+			if (!lc.HasStats())
 			{
 				lc = rc;
 				lc.binding = lb;
 			}
-			else if (!rc.has_stats)
+			else if (!rc.HasStats())
 			{
 				rc = lc;
 				rc.binding = rb;
@@ -723,7 +723,7 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 					const ColumnBinding cb = static_cast<BoundColumnRefExpression *>(col_side)->binding;
 					const RelationStats &col_rel = col_on_right ? right_stats : left_stats;
 					const RelationStats &expr_rel = col_on_right ? left_stats : right_stats;
-					if (!LookupColumnStats(col_rel, cb).has_stats)
+					if (!LookupColumnStats(col_rel, cb).HasStats())
 						return;
 					if (!refs_strictly_in_side(expr_side, expr_rel, col_rel))
 						return;
@@ -821,12 +821,12 @@ RelationStatisticsHelper::EstimateSemiOrAntiJoinCardinality(
 
 		auto left_column = LookupColumnStats(left_stats, left_binding);
 		auto right_column = LookupColumnStats(right_stats, right_binding);
-		if (!left_column.has_stats || !right_column.has_stats)
+		if (!left_column.HasStats() || !right_column.HasStats())
 		{
 			left_column = LookupColumnStats(left_stats, right_binding);
 			right_column = LookupColumnStats(right_stats, left_binding);
 		}
-		if (!left_column.has_stats || !right_column.has_stats ||
+		if (!left_column.HasStats() || !right_column.HasStats() ||
 			left_column.distinct.distinct_count == 0 || right_column.distinct.distinct_count == 0)
 		{
 			continue;

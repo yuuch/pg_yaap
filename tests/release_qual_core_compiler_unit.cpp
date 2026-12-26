@@ -522,8 +522,7 @@ TestOptimizerRewriteInvariants()
 				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 				cs.base_cardinality = card;
 				cs.base_table_index = get.table_index.index;
-				cs.has_stats = true;
-				cs.has_catalog_stats = true;
+				cs.SetHasCatalogStats();
 				cs.distinct.distinct_count = std::min<size_t>(card, 100);
 				cs.base_distinct_count = cs.distinct.distinct_count;
 				cs.table_name = get.table_name;
@@ -1553,8 +1552,7 @@ TestKernelReviewOptimizerFixes()
 				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 				cs.base_cardinality = card;
 				cs.base_table_index = get.table_index.index;
-				cs.has_stats = true;
-				cs.has_catalog_stats = true;
+				cs.SetHasCatalogStats();
 				cs.distinct.distinct_count = std::min<size_t>(card, 80);
 				cs.base_distinct_count = cs.distinct.distinct_count;
 				cs.table_name = get.table_name;
@@ -3853,8 +3851,7 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = 10000;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = 500;
 					cs.base_distinct_count = 500;
 					cs.table_name = get.table_name;
@@ -3972,8 +3969,7 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = card;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = (card == 0) ? 0 : 100;
 					cs.base_distinct_count = cs.distinct.distinct_count;
 					cs.table_name = get.table_name;
@@ -4956,8 +4952,7 @@ TestSqlsmithRun49589314924Remediation()
 					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
 					cs.base_cardinality = 60;
 					cs.base_table_index = get.table_index.index;
-					cs.has_stats = true;
-					cs.has_catalog_stats = true;
+					cs.SetHasCatalogStats();
 					cs.distinct.distinct_count = 60;
 					cs.base_distinct_count = 60;
 					cs.table_name = get.table_name;
