@@ -38,6 +38,29 @@ static constexpr uint64 PIPELINE_DSM_KEY_WORKER_READY = UINT64CONST(0xD800000000
 
 static constexpr uint32 PIPELINE_DSM_MAGIC = 0x56505043;
 
+enum class EpochPhase : uint32_t {
+	IDLE   = 0,  /* no epoch active (plan/scheduler not running) */
+	ACTIVE = 1,  /* epoch published, scheduler started, workers may enter/run */
+};
+
+static inline constexpr uint32_t
+EpochStateValue(uint32_t epoch, EpochPhase phase) noexcept
+{
+	return (epoch << 1) | static_cast<uint32_t>(phase);
+}
+
+static inline constexpr uint32_t
+EpochStateEpoch(uint32_t state) noexcept
+{
+	return state >> 1;
+}
+
+static inline constexpr bool
+EpochStateIsActive(uint32_t state) noexcept
+{
+	return (state & 1u) != 0;
+}
+
 /*
  * Per-query control block published at PIPELINE_DSM_KEY_CONTROL.
  */
@@ -73,12 +96,18 @@ struct PipelineSharedControl
 	dsa_pointer      event_drain_order_root;
 	uint32           event_count;
 	pg_atomic_uint32 events_remaining;
-	pg_atomic_uint32 scheduler_started;
 	pg_atomic_uint32 scheduler_busy;
 	pg_atomic_uint32 scheduler_dirty;
 	uint32           active_exclusive_run;
-	pg_atomic_uint32 plan_epoch;
-	pg_atomic_uint32 epoch_active;
+	/*
+	 * Single atomic word encoding (epoch_generation << 1) | EpochPhase.
+	 * Replaces the former separate scheduler_started / epoch_active / plan_epoch
+	 * atomics so workers never observe a torn (active, epoch) pair.
+	 * Drain invariant: workers increment workers_in_epoch BEFORE re-checking
+	 * epoch_state == ACTIVE(target_epoch); leader stores IDLE(epoch) with a
+	 * full barrier and then waits until workers_in_epoch == 0.
+	 */
+	pg_atomic_uint32 epoch_state;
 	pg_atomic_uint32 workers_in_epoch;
 
 	int32            num_workers;

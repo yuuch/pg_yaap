@@ -474,10 +474,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		control->instrument_timing = inst_timing ? 1 : 0;
 		state->explain_analyze_stats = nullptr;
 
-		pg_atomic_init_u32(&control->plan_epoch, 0);
-		pg_atomic_init_u32(&control->epoch_active, 0);
+		pg_atomic_init_u32(&control->epoch_state, EpochStateValue(0u, EpochPhase::IDLE));
 		pg_atomic_init_u32(&control->workers_in_epoch, 0);
-		pg_atomic_init_u32(&control->scheduler_started, 0);
 		pg_atomic_init_u32(&control->shutdown_requested, 0);
 
 		ExecCtx base_leader_ctx{leader_mcxt, dsa, LEADER_WORKER_INDEX, control};
@@ -742,9 +740,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				total_shared_init_ns += static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::nanoseconds>(t_attach_start - t_shared_start).count());
 
-				pg_atomic_write_membarrier_u32(&control->scheduler_started, 1);
-				pg_atomic_add_fetch_u32(&control->plan_epoch, 1);
-				pg_atomic_write_membarrier_u32(&control->epoch_active, 1);
+				const uint32_t next_epoch =
+					EpochStateEpoch(pg_atomic_read_u32(&control->epoch_state)) + 1u;
+				pg_atomic_write_membarrier_u32(&control->epoch_state,
+				                               EpochStateValue(next_epoch, EpochPhase::ACTIVE));
 				if (!handles.empty())
 					WakeStartedWorkers(handles);
 
@@ -873,8 +872,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				total_exec_ns += static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_exec_start).count());
-				(void) pg_atomic_exchange_u32(&control->epoch_active, 0);
-				pg_atomic_write_membarrier_u32(&control->scheduler_started, 0);
+				const uint32_t closing_epoch =
+					EpochStateEpoch(pg_atomic_read_u32(&control->epoch_state));
+				(void) pg_atomic_exchange_u32(&control->epoch_state,
+				                              EpochStateValue(closing_epoch, EpochPhase::IDLE));
 				if (!handles.empty())
 				{
 					WakeStartedWorkers(handles);

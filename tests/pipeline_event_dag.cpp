@@ -612,7 +612,7 @@ static void TestDeepZeroTaskChain() {
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
     assert(events[3].dependencies_remaining == 1);
 
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
     ExecCtx worker_ctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler scheduler(worker_ctx, *arena.queue, lookup);
 
@@ -669,7 +669,7 @@ static void TestDiamondAndSmallQueueMultiprocess() {
     for (uint32_t m = 0; m < arena.control->meta_pipeline_count; ++m)
         pg_atomic_write_u32(&metas[m].used_slot_count, kWorkers);
 
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
     pid_t kids[kWorkers];
     for (int w = 0; w < kWorkers; ++w) {
@@ -752,7 +752,7 @@ static void TestAbortBlocksSuccessorRelease() {
 
     auto plan = BuildCompiledPlan(pipes, {{1, {0}}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
@@ -796,7 +796,7 @@ static void TestDispatchPriorityFinalizeCombineOpWorkRun() {
     auto plan = BuildCompiledPlan(pipes, {}, {{1, true}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
     assert(arena.control->event_count == 13); /* 4*3 + 1 OPERATOR_WORK != 3*N! */
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
     for (EventId id = 0; id < arena.control->event_count; ++id) {
@@ -879,7 +879,7 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
 
     auto plan = BuildCompiledPlan(pipes);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
@@ -1023,7 +1023,7 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
         dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
     pg_atomic_write_u32(&metas[1].used_slot_count, 3);
 
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
@@ -1157,7 +1157,7 @@ static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
     assert(events[6].distance_to_sink == 5);
     assert(events[9].distance_to_sink == 8);
 
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
@@ -1319,7 +1319,7 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
 
         auto plan = BuildCompiledPlan(pipes);
         TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-        pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+        pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
         ExecCtx wctx{nullptr, nullptr, 0, arena.control};
         TaskScheduler sched(wctx, *arena.queue, lookup);
