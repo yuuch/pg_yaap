@@ -1324,11 +1324,18 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			return CastOrAdoptType(std::move(a), ret_lt, type_registry_);
 		}
 
+		if (reconcile_untyped)
+			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 		if (ExpressionContainsSubquery(a.get()))
 		{
+			/*
+			 * Reconcile ret_lt BEFORE returning the placeholder so enclosing
+			 * expressions (host arg codecs, casts, comparisons) bind against
+			 * the exact type/bank ExpandNullIfCase will produce.
+			 */
 			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kCopySlot, "__deferred_nullif", {}, ret_lt);
-			placeholder.bind_data.flags = reconcile_untyped ? 1u : 0u;
+			placeholder.bind_data.flags = 0u;
 			placeholder.bind_data.i32 = static_cast<int32_t>(op->opfuncid);
 			placeholder.bind_data.i64 = static_cast<int64_t>(op->inputcollid);
 			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
@@ -1342,7 +1349,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			std::move(b),
 			static_cast<uint32_t>(op->opfuncid),
 			static_cast<uint32_t>(op->inputcollid),
-			reconcile_untyped,
+			/*reconcile_untyped_dec=*/false,
 			ret_lt,
 			type_registry_);
 	}

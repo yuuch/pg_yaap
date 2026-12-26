@@ -1198,6 +1198,19 @@ PgEdgeCodec::EncodeInt64SlotDatum(const PgColumnCodecSpec &spec, int64_t val)
 					? UInt32GetDatum(static_cast<uint32_t>(val))
 					: Int32GetDatum(static_cast<int32>(val));
 			return Int64GetDatum(val);
+		case PgCodecKind::kVarlenaPassThrough:
+		case PgCodecKind::kText:
+		case PgCodecKind::kVarchar:
+		case PgCodecKind::kBytea:
+		case PgCodecKind::kName:
+		case PgCodecKind::kUuid:
+		case PgCodecKind::kCString:
+		case PgCodecKind::kFixedPassThrough:
+			throw CoreEvalError(
+				CoreErrorCode::INTERNAL,
+				"pg_yaap: cannot encode INT64 slot as pointer codec " +
+					std::to_string(static_cast<unsigned>(spec.kind)) +
+					" for PG oid " + std::to_string(spec.host_type_tag));
 		default:
 			return Int64GetDatum(val);
 	}
@@ -1511,7 +1524,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 		dummy_win.curaggcontext = CurrentMemoryContext;
 
 		FmgrInfo trans_flinfo{};
-		fmgr_info(F_NUMERIC_AVG_ACCUM, &trans_flinfo);
+		fmgr_info(F_NUMERIC_ACCUM, &trans_flinfo);
 		LOCAL_FCINFO(trans_fcinfo, 2);
 		InitFunctionCallInfoData(
 			*trans_fcinfo, &trans_flinfo, 2, InvalidOid, reinterpret_cast<Node *>(&dummy_win), nullptr);

@@ -6050,6 +6050,63 @@ ANALYZE r518_win_part;
         workers_list=(1, 4),
     )
 
+    # Run 51933480175 (strict VARNUMERIC regressions):
+    # (a) VARNUMERIC stat aggregates must use numeric_accum (not numeric_avg_accum).
+    assert_parity(
+        'r519_strict_varnumeric_stat_aggs',
+        'SELECT pg_catalog.variance(s_acctbal), '
+        '       pg_catalog.var_pop(s_acctbal), '
+        '       pg_catalog.var_samp(s_acctbal), '
+        '       pg_catalog.stddev(s_acctbal), '
+        '       pg_catalog.stddev_pop(s_acctbal), '
+        '       pg_catalog.stddev_samp(s_acctbal) '
+        'FROM r511_sup;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    # (b) EXPR_SUBLINK returning DECIMAL with unconstrained NUMERIC (-1 typmod)
+    #     must propagate DECIMAL to enclosing host calls (no raw int-as-pointer crash)
+    #     and comparison kernels.
+    assert_parity(
+        'r519_strict_scalar_subquery_decimal_in_numrange_and_cmp',
+        'SELECT ref_0.id, '
+        '       pg_catalog.numrange(ref_0.s_acctbal, (SELECT pg_catalog.max(s_acctbal) FROM r511_sup)), '
+        '       (SELECT pg_catalog.max(s_acctbal) FROM r511_sup) <= '
+        '       (SELECT pg_catalog.sum(s_acctbal) FROM r511_sup) '
+        'FROM r511_sup AS ref_0 ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    # (c) COALESCE combining scalar subquery SUM (DECIMAL) with DECIMAL column
+    #     must not hit cross-bank CopySlotActiveRows.
+    assert_parity(
+        'r519_strict_coalesce_scalar_subquery_sum_decimal',
+        'SELECT ref_0.id, '
+        '       COALESCE((SELECT pg_catalog.sum(s_acctbal) FROM r511_sup), ref_0.s_acctbal) '
+        'FROM r511_sup AS ref_0 ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    # (d) __deferred_nullif with subquery in arg0 must reconcile untyped DECIMAL/VARNUMERIC
+    #     before returning placeholder so enclosing host funcs bind matching codecs.
+    assert_parity(
+        'r519_strict_deferred_nullif_decimal_in_host_func',
+        'SELECT ref_0.id, '
+        '       pg_catalog.int2('
+        '         CAST(CAST(NULLIF('
+        '           CAST(COALESCE((SELECT s_acctbal FROM r511_sup ORDER BY id LIMIT 1), '
+        '                         (SELECT s_acctbal FROM r511_sup ORDER BY id LIMIT 1)) AS numeric), '
+        '           (SELECT s_acctbal FROM r511_sup ORDER BY id LIMIT 1 OFFSET 1)'
+        '         ) AS numeric) AS numeric)) '
+        'FROM r511_sup AS ref_0 ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()

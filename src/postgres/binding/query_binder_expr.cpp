@@ -416,7 +416,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			var->vartypmod,
 			static_cast<uint32_t>(var->varcollid),
 			type_registry_).logical_type;
-		if (var->vartypmod < VARHDRSZ && var_lt.id == LogicalTypeId::DECIMAL)
+		if (var->vartypmod < VARHDRSZ &&
+			(var_lt.id == LogicalTypeId::DECIMAL ||
+			 var_lt.id == LogicalTypeId::VARNUMERIC))
 		{
 			LogicalType reg_lt;
 			if (TryLookupRegisteredColumnType(var, reg_lt) && reg_lt.id == LogicalTypeId::DECIMAL)
@@ -1302,7 +1304,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			next_table_index_ = child.next_table_index_;
 			if (sublink->subLinkType == EXPR_SUBLINK &&
 				SafeExprTypmod(pg_expr) < VARHDRSZ &&
-				sublink_lt.id == LogicalTypeId::DECIMAL)
+				(sublink_lt.id == LogicalTypeId::DECIMAL ||
+				 sublink_lt.id == LogicalTypeId::VARNUMERIC))
 			{
 				auto sub_outputs = CollectProducedOutputs(plan.get());
 				if (sub_outputs.size() == 1 &&

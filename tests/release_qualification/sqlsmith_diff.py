@@ -991,6 +991,12 @@ def _is_valid_eval_order_error_sqlstate(sqlstate: str) -> bool:
 def _is_valid_eval_order_error(sqlstate: str, error_msg: str) -> bool:
     if _is_valid_eval_order_error_sqlstate(sqlstate):
         return not _has_yaap_engine_error_marker(error_msg)
+    if sqlstate == "42883":
+        low = (error_msg or "").lower()
+        return (
+            not _has_yaap_engine_error_marker(error_msg)
+            and "could not identify a comparison function for type" in low
+        )
     if sqlstate == "54000":
         return _is_known_pg_data_dependent_54000(error_msg)
     if sqlstate == "XX000":
