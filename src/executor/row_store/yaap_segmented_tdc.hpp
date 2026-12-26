@@ -105,6 +105,11 @@ void YaapSegmentedTdcSealPublish(dsa_area *dsa, YaapSegmentedTdc *tdc);
 void YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 							 YaapSegmentedTdc *tdc);
 
+/* No-throw destructor-safe variant: force-retires all segments without
+ * sealing or throwing, suitable for C++ destructors during error unwinding. */
+void YaapSegmentedTdcDestroyNoThrow(dsa_area *dsa, YaapBufferSharedState *state,
+									YaapSegmentedTdc *tdc) noexcept;
+
 dsa_pointer YaapSegmentedTdcPublishDesc(dsa_area *dsa,
 									const YaapSegmentedTdc &tdc);
 

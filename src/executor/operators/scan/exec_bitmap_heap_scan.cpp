@@ -50,8 +50,9 @@ ReleaseBitmapScanPage(BitmapHeapScanLocalState &local) noexcept
 {
 	if (local.scan_desc != nullptr && BufferIsValid(local.scan_desc->rs_cbuf))
 	{
-		ReleaseBuffer(local.scan_desc->rs_cbuf);
+		const Buffer buf = local.scan_desc->rs_cbuf;
 		local.scan_desc->rs_cbuf = InvalidBuffer;
+		yaap::postgres::InvokePgCleanupNoThrow([buf]() { ReleaseBuffer(buf); });
 	}
 	if (local.scan_desc != nullptr)
 	{
@@ -180,7 +181,7 @@ EnsureBitmapScanPageLoaded(BitmapHeapScanLocalState &local,
 }  // namespace
 
 void
-BitmapHeapScanLocalState::ResetPartitionState()
+BitmapHeapScanLocalState::ResetPartitionState() noexcept
 {
 	ReleaseBitmapScanPage(*this);
 	if (proj_jit_context != nullptr)
@@ -218,15 +219,19 @@ BitmapHeapScanLocalState::ResetPartitionState()
 
 	if (scan_desc != nullptr)
 	{
-		if (!tbm_exhausted(&scan_desc->rs_base.st.rs_tbmiterator))
-			tbm_end_iterate(&scan_desc->rs_base.st.rs_tbmiterator);
-		table_endscan(reinterpret_cast<TableScanDesc>(scan_desc));
+		HeapScanDescData *scan = scan_desc;
 		scan_desc = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([scan]() {
+			if (!tbm_exhausted(&scan->rs_base.st.rs_tbmiterator))
+				tbm_end_iterate(&scan->rs_base.st.rs_tbmiterator);
+			table_endscan(reinterpret_cast<TableScanDesc>(scan));
+		});
 	}
 	if (rel != nullptr)
 	{
-		relation_close(rel, AccessShareLock);
+		Relation r = rel;
 		rel = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([r]() { relation_close(r, AccessShareLock); });
 	}
 	scan_tupdesc = nullptr;
 }
@@ -692,7 +697,7 @@ ExecBitmapHeapScan::ExecuteOperatorWorkTask(ExecCtx &ctx,
 		~BuildMcxtGuard() noexcept
 		{
 			MemoryContextSwitchTo(prev);
-			MemoryContextDelete(temp);
+			yaap::postgres::InvokePgCleanupNoThrow([mc = temp]() { MemoryContextDelete(mc); });
 		}
 	} guard{old_mcxt, build_mcxt};
 
@@ -1004,7 +1009,6 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 					const uint16_t base_row = out.count;
 					local.proj_deformer->deform_tuple_headers_batch(
 						cand_hdrs, cand_n, base_row, proj_bindings);
-					NoteDeformDecimalSpecial(out, local.proj_deform_program);
 					out.count = static_cast<uint16_t>(base_row + cand_n);
 				}
 			}
@@ -1036,7 +1040,6 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 						*local.filter_chunk,
 						live_fbindings);
 					fdeformer->deform_tuple_headers_batch(cand_hdrs, cand_n, 0, live_fbindings);
-					NoteDeformDecimalSpecial(*local.filter_chunk, fprog);
 				}
 				else
 				{
@@ -1062,7 +1065,6 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 					const uint16_t base_row = out.count;
 					local.proj_deformer->deform_tuple_headers_batch(
 						surv_hdrs, surviving_n, base_row, proj_bindings);
-					NoteDeformDecimalSpecial(out, local.proj_deform_program);
 					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}

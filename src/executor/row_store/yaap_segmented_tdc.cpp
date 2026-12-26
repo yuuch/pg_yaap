@@ -479,6 +479,36 @@ YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 	*tdc = YaapSegmentedTdc{};
 }
 
+void
+YaapSegmentedTdcDestroyNoThrow(dsa_area *dsa, YaapBufferSharedState *state,
+							   YaapSegmentedTdc *tdc) noexcept
+{
+	if (dsa == nullptr || state == nullptr || tdc == nullptr ||
+		!DsaPointerIsValid(tdc->arena_dp))
+		return;
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		auto *segment = tdc->first.IsValid()
+			? Resolve(dsa, tdc->arena_dp, tdc->first) : nullptr;
+		while (segment != nullptr)
+		{
+			const dsa_pointer next_dp = segment->chain_next_dp;
+			const YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
+				segment->generation};
+			if (pg_atomic_read_u32(&segment->state) ==
+				static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
+			{
+				YaapSharedSegmentSeal(segment);
+				YaapSharedSegmentPublish(segment);
+			}
+			(void) YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle,
+										   /*discard_payload=*/true);
+			segment = DsaPointerIsValid(next_dp)
+				? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp)) : nullptr;
+		}
+	});
+	*tdc = YaapSegmentedTdc{};
+}
+
 dsa_pointer
 YaapSegmentedTdcPublishDesc(dsa_area *dsa, const YaapSegmentedTdc &tdc)
 {

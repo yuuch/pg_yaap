@@ -610,19 +610,18 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 	}
 }
 
-thread_local bool tls_bigint_used_live_sample = false;
-
 bool
 ExprBigintExceedsCap(const yaap::Expression *expr,
 					 int64_t cap,
-					 const BigintLineageMap &lineage)
+					 const BigintLineageMap &lineage,
+					 bool &used_live_sample_out)
 {
 	std::map<ColBindingKey, bool> memo;
 	std::set<ColBindingKey> visiting;
 	bool used_live_sample = false;
 	const bool exceeds = ExprBigintExceedsCapImpl(expr, cap, lineage, memo, visiting, used_live_sample);
 	if (!exceeds && used_live_sample)
-		tls_bigint_used_live_sample = true;
+		used_live_sample_out = true;
 	return exceeds;
 }
 
@@ -1097,7 +1096,8 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 CapabilityValidationResult
 ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg,
 					  const TypeRegistry &reg,
-					  const BigintLineageMap &bigint_lineage)
+					  const BigintLineageMap &bigint_lineage,
+					  bool &used_live_sample)
 {
 	auto resolve_pg_oid = [&](const LogicalType &lt) -> Oid {
 		if (lt.ext_handle != yaap::core::kInvalidTypeHandle && !lt.IsNested())
@@ -1211,7 +1211,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg,
 			{
 				const bool is_variance = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp());
 				const int64_t safe_cap = is_variance ? kVarianceSafeBigintCap : kStddevSafeBigintCap;
-				if (ExprBigintExceedsCap(ba.children[0].get(), safe_cap, bigint_lineage))
+				if (ExprBigintExceedsCap(ba.children[0].get(), safe_cap, bigint_lineage, used_live_sample))
 				{
 					return Reject(is_variance
 									  ? ("BIGINT variance aggregate '" + ba.function_name +
@@ -1312,7 +1312,10 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg,
 }
 
 CapabilityValidationResult
-ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const BigintLineageMap &bigint_lineage)
+ValidateNode(const yaap::PhysicalOperator &op,
+			 const TypeRegistry &reg,
+			 const BigintLineageMap &bigint_lineage,
+			 bool &used_live_sample)
 {
 	switch (op.type)
 	{
@@ -1432,7 +1435,7 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const Bi
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("HASH_GROUP_BY requires one non-null child");
 			auto r = ValidateHashAggregate(
-				static_cast<const yaap::PhysicalHashAggregate &>(op), reg, bigint_lineage);
+				static_cast<const yaap::PhysicalHashAggregate &>(op), reg, bigint_lineage, used_live_sample);
 			if (!r.supported) return r;
 			break;
 		}
@@ -1641,7 +1644,7 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const Bi
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateNode(*ch, reg, bigint_lineage);
+		auto r = ValidateNode(*ch, reg, bigint_lineage, used_live_sample);
 		if (!r.supported)
 			return r;
 	}
@@ -1684,13 +1687,12 @@ PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const Type
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
-	tls_bigint_used_live_sample = false;
+	bool used_live_sample = false;
 	BigintLineageMap bigint_lineage;
 	CollectBigintColumnLineage(root, bigint_lineage);
-	auto res = ValidateNode(root, reg, bigint_lineage);
+	auto res = ValidateNode(root, reg, bigint_lineage, used_live_sample);
 	if (res.supported)
-		res.used_live_heap_sample = tls_bigint_used_live_sample;
-	tls_bigint_used_live_sample = false;
+		res.used_live_heap_sample = used_live_sample;
 	return res;
 }
 

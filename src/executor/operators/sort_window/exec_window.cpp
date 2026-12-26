@@ -33,8 +33,7 @@ WindowLocalSinkState::~WindowLocalSinkState()
 	{
 		if (initialized[p] != 0)
 		{
-			buffer::YaapSegmentedTdcSealPublish(dsa, &writers[p]);
-			buffer::YaapSegmentedTdcDestroy(dsa, budget, &writers[p]);
+			buffer::YaapSegmentedTdcDestroyNoThrow(dsa, budget, &writers[p]);
 			initialized[p] = 0;
 		}
 	}
@@ -42,26 +41,28 @@ WindowLocalSinkState::~WindowLocalSinkState()
 
 WindowLocalSourceState::~WindowLocalSourceState()
 {
-	ReleaseCurrentPartition(false, nullptr);
-	if (dsa_ != nullptr && budget_ != nullptr)
-	{
-		for (const auto &sp : pending_sub_parts)
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		ReleaseCurrentPartition(false, nullptr);
+		if (dsa_ != nullptr && budget_ != nullptr)
 		{
-			for (dsa_pointer seg_dp = sp.first_desc_dp; DsaPointerIsValid(seg_dp);)
+			for (const auto &sp : pending_sub_parts)
 			{
-				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(dsa_, seg_dp));
-				const dsa_pointer next_seg = segment != nullptr ? segment->chain_next_dp : InvalidDsaPointer;
-				if (segment != nullptr)
+				for (dsa_pointer seg_dp = sp.first_desc_dp; DsaPointerIsValid(seg_dp);)
 				{
-					const buffer::YaapSegmentHandle handle{
-						segment->arena_id, segment->segment_id, segment->generation};
-					(void) buffer::YaapSharedSegmentRetire(dsa_, budget_, sp.arena_dp, handle, true);
+					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(dsa_, seg_dp));
+					const dsa_pointer next_seg = segment != nullptr ? segment->chain_next_dp : InvalidDsaPointer;
+					if (segment != nullptr)
+					{
+						const buffer::YaapSegmentHandle handle{
+							segment->arena_id, segment->segment_id, segment->generation};
+						(void) buffer::YaapSharedSegmentRetire(dsa_, budget_, sp.arena_dp, handle, true);
+					}
+					seg_dp = next_seg;
 				}
-				seg_dp = next_seg;
 			}
 		}
-	}
+	});
 	pending_sub_parts.clear();
 }
 

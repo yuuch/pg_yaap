@@ -129,9 +129,9 @@ static uint64_t g_table_a_calls = 0;
 static uint64_t g_table_b_str_calls = 0;
 static uint64_t g_table_b_num_fallback_calls = 0;
 
-static void TableA_NumFast(const char *, int64_t *dst) { ++g_table_a_calls; *dst = -999999; }
-static void TableA_NumScaled(const char *, int64_t *dst, int32_t, int32_t) { ++g_table_a_calls; *dst = -999999; }
-static void TableA_Num128(const char *, void *dst, int32_t) { ++g_table_a_calls; std::memset(dst, 0, 16); }
+static void TableA_NumFast(const char *, int64_t *dst, void *, uint16_t) { ++g_table_a_calls; *dst = -999999; }
+static void TableA_NumScaled(const char *, int64_t *dst, int32_t, int32_t, void *, uint16_t) { ++g_table_a_calls; *dst = -999999; }
+static void TableA_Num128(const char *, void *dst, int32_t, void *, uint16_t) { ++g_table_a_calls; std::memset(dst, 0, 16); }
 static void TableA_StrOwned(const char *, void *dst, void *) { ++g_table_a_calls; std::memset(dst, 0, 16); }
 static void TableA_NameOwned(const char *, void *dst, void *) { ++g_table_a_calls; std::memset(dst, 0, 16); }
 static void TableA_Fixed(const char *, void *dst, void *, uint32_t) { ++g_table_a_calls; std::memset(dst, 0, 16); }
@@ -155,13 +155,13 @@ DecodeMockVarlena(const char *ptr, const char **out_data, uint32_t *out_len)
 }
 
 static void
-TableB_NumFast(const char *, int64_t *dst)
+TableB_NumFast(const char *, int64_t *dst, void *, uint16_t)
 {
 	++g_table_b_num_fallback_calls;
 	*dst = 777777;
 }
-static void TableB_NumScaled(const char *, int64_t *dst, int32_t, int32_t) { *dst = 888888; }
-static void TableB_Num128(const char *, void *dst, int32_t) { std::memset(dst, 0, 16); }
+static void TableB_NumScaled(const char *, int64_t *dst, int32_t, int32_t, void *, uint16_t) { *dst = 888888; }
+static void TableB_Num128(const char *, void *dst, int32_t, void *, uint16_t) { std::memset(dst, 0, 16); }
 static void
 TableB_StrOwned(const char *ptr, void *dst, void *)
 {
@@ -296,12 +296,12 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 		{-1, 4, 1, 0},
 	};
 	const YaapJitTargetMeta targets[6] = {
-		{0, 0, YAAP_JIT_DECODE_INT32,      0, 0,  0, 0},
-		{1, 1, YAAP_JIT_DECODE_BPCHAR1,    0, 0,  0, 0},
-		{2, 2, YAAP_JIT_DECODE_STRING_REF, 0, 0,  0, 0},
-		{4, 3, YAAP_JIT_DECODE_NUMERIC,    0, 0, 15, 2},
-		{5, 4, YAAP_JIT_DECODE_FLOAT8,     0, 0,  0, 0},
-		{6, 5, YAAP_JIT_DECODE_STRING_REF, 0, 0,  0, 0},
+		{0, 0, YAAP_JIT_DECODE_INT32,      0, 0,  0, 0, 0, 0},
+		{1, 1, YAAP_JIT_DECODE_BPCHAR1,    0, 0,  0, 0, 1, 0},
+		{2, 2, YAAP_JIT_DECODE_STRING_REF, 0, 0,  0, 0, 2, 0},
+		{4, 3, YAAP_JIT_DECODE_NUMERIC,    0, 0, 15, 2, 3, 0},
+		{5, 4, YAAP_JIT_DECODE_FLOAT8,     0, 0,  0, 0, 4, 0},
+		{6, 5, YAAP_JIT_DECODE_STRING_REF, 0, 0,  0, 0, 5, 0},
 	};
 
 	YaapJitCompileRequest req{};
@@ -536,8 +536,8 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 		{8,  8, 0, 0},
 	};
 	const YaapJitTargetMeta bad_cstr_targets[2] = {
-		{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0},
-		{2, 1, YAAP_JIT_DECODE_INT64, 0, 0, 0, 0},
+		{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0, 0, 0},
+		{2, 1, YAAP_JIT_DECODE_INT64, 0, 0, 0, 0, 1, 0},
 	};
 	YaapJitCompileRequest bad_cstr_req = req;
 	bad_cstr_req.atts = bad_cstr_atts;
@@ -599,10 +599,11 @@ TestPaddingImmuneRequestHashing()
 		t->att_index = 1;
 		t->dst_col = 0;
 		t->decode_kind = YAAP_JIT_DECODE_NUMERIC;
-		/* Leave t->_pad dirty on purpose! */
+		/* Leave t->_pad and t->_pad2 dirty on purpose! */
 		t->fixed_byte_len = 0;
 		t->numeric_prec = 15;
 		t->numeric_scale = 2;
+		t->chunk_slot = 0;
 	};
 
 	auto *la = reinterpret_cast<YaapJitLayoutInfo *>(raw_la);
@@ -653,7 +654,7 @@ main(int argc, char **argv)
 	char err[512] = {0};
 	YaapJitProviderVTable vt{};
 	Check(init_fn(&vt, err, sizeof(err)) && vt.abi_version == YAAP_JIT_PROVIDER_ABI_VERSION,
-		  "YaapJitProviderInit succeeded with ABI v3");
+		  "YaapJitProviderInit succeeded with ABI v4");
 
 	TestPaddingImmuneRequestHashing();
 	TestPicObjCacheRelocationAndInlineFastPaths(vt);
@@ -674,7 +675,7 @@ main(int argc, char **argv)
 		};
 		vt.set_object_cache_callbacks(&abort_only_cbs);
 		const YaapJitAttMeta a1[1] = {{4, 4, 1, 0}};
-		const YaapJitTargetMeta t1[1] = {{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0}};
+		const YaapJitTargetMeta t1[1] = {{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0, 0, 0}};
 		YaapJitCompileRequest r1{};
 		r1.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
 		r1.layout = &kMockLayout;

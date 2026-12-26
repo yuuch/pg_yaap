@@ -9,6 +9,8 @@
  */
 
 #include "types/decimal.hpp"
+#include "types/external_type.hpp"
+#include "types/logical_type.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -138,5 +140,75 @@ struct ColumnCodecSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnCodecSpec>);
+
+inline ColumnCodecSpec
+BuildDefaultColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
+{
+	ColumnCodecSpec spec{};
+	spec.physical_type = static_cast<uint8_t>(type.physical_type);
+	spec.scale = type.scale;
+	if (type.IsUnconstrainedDecimal())
+		spec.flags |= kCodecFlagAllowNumericRound;
+	spec.fixed_len = type.fixed_byte_len;
+	spec.byval_len = static_cast<uint8_t>(PhysicalTypeByteWidth(type.physical_type));
+
+	if (type.ext_handle != kInvalidTypeHandle && !type.IsNested())
+	{
+		if (const ExternalTypeDescriptor *ext = reg.Find(type.ext_handle))
+		{
+			spec.host_type_tag = ext->host_type_tag;
+			spec.host_type_mod = ext->host_type_mod;
+		}
+	}
+
+	switch (type.id)
+	{
+		case LogicalTypeId::BOOLEAN:     spec.kind = ColumnCodecKind::kBool; break;
+		case LogicalTypeId::CHAR1:       spec.kind = ColumnCodecKind::kChar1; break;
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:    spec.kind = ColumnCodecKind::kInt2; break;
+		case LogicalTypeId::INTEGER:     spec.kind = ColumnCodecKind::kInt4; break;
+		case LogicalTypeId::BIGINT:      spec.kind = ColumnCodecKind::kInt8; break;
+		case LogicalTypeId::UINTEGER:    spec.kind = ColumnCodecKind::kUInt32Oid; break;
+		case LogicalTypeId::REAL:        spec.kind = ColumnCodecKind::kFloat4; break;
+		case LogicalTypeId::DOUBLE:      spec.kind = ColumnCodecKind::kFloat8; break;
+		case LogicalTypeId::DECIMAL:
+			spec.kind = ColumnCodecKind::kNumericScaled;
+			if (type.precision > 0 && spec.host_type_mod < kPackedTypmodHeaderBias)
+				spec.host_type_mod = MakePackedNumericTypmod(type.precision, type.scale);
+			break;
+		case LogicalTypeId::DATE:        spec.kind = ColumnCodecKind::kDate; break;
+		case LogicalTypeId::TIME:        spec.kind = ColumnCodecKind::kTime; break;
+		case LogicalTypeId::TIMETZ:
+			spec.kind = ColumnCodecKind::kFixedPassThrough;
+			spec.fixed_len = 12;
+			break;
+		case LogicalTypeId::TIMESTAMP:   spec.kind = ColumnCodecKind::kTimestamp; break;
+		case LogicalTypeId::TIMESTAMPTZ: spec.kind = ColumnCodecKind::kTimestamptz; break;
+		case LogicalTypeId::INTERVAL:
+			spec.kind = ColumnCodecKind::kFixedPassThrough;
+			spec.fixed_len = 16;
+			break;
+		case LogicalTypeId::VARCHAR:     spec.kind = ColumnCodecKind::kText; break;
+		case LogicalTypeId::BPCHAR:
+			spec.kind = ColumnCodecKind::kBpchar;
+			if (type.fixed_byte_len > 0 && spec.host_type_mod < kPackedTypmodHeaderBias)
+				spec.host_type_mod = static_cast<int32_t>(type.fixed_byte_len) + kPackedTypmodHeaderBias;
+			break;
+		case LogicalTypeId::UUID:
+			spec.kind = ColumnCodecKind::kUuid;
+			spec.fixed_len = 16;
+			break;
+		case LogicalTypeId::VARBINARY:   spec.kind = ColumnCodecKind::kBytea; break;
+		case LogicalTypeId::VARNUMERIC:  spec.kind = ColumnCodecKind::kVarlenaPassThrough; break;
+		default:
+			if (spec.byval_len > 0)
+				spec.kind = ColumnCodecKind::kByValPassThrough;
+			else if (spec.fixed_len > 0)
+				spec.kind = ColumnCodecKind::kFixedPassThrough;
+			break;
+	}
+	return spec;
+}
 
 }  // namespace yaap::core

@@ -53,10 +53,15 @@ static_assert(static_cast<uint8_t>(PgDeformKind::kVarlenaRaw) == YAAP_JIT_DECODE
 static constexpr int kJitFastNumericScale = 2;
 
 static void
-pg_yaap_jit_store_numeric_int64_fast(const char *ptr, int64_t *dst)
+pg_yaap_jit_store_numeric_int64_fast(const char *ptr,
+									 int64_t *dst,
+									 void *chunk_ptr,
+									 uint16_t chunk_slot)
 {
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+		DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst,
+							  reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr),
+							  chunk_slot);
 	});
 }
 
@@ -64,20 +69,28 @@ static void
 pg_yaap_jit_store_numeric64_scaled(const char *ptr,
 								   int64_t *dst,
 								   int32_t target_prec,
-								   int32_t target_scale)
+								   int32_t target_scale,
+								   void *chunk_ptr,
+								   uint16_t chunk_slot)
 {
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+		DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst,
+							  reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr),
+							  chunk_slot);
 	});
 }
 
 static void
 pg_yaap_jit_store_numeric128_scaled(const char *ptr,
 									void *dst,
-									int32_t target_scale)
+									int32_t target_scale,
+									void *chunk_ptr,
+									uint16_t chunk_slot)
 {
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+		DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst),
+							   reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr),
+							   chunk_slot);
 	});
 }
 
@@ -244,7 +257,8 @@ struct DeformJitCacheKey {
 				a.decode_kind != b.decode_kind ||
 				a.fixed_byte_len != b.fixed_byte_len ||
 				a.numeric_prec != b.numeric_prec ||
-				a.numeric_scale != b.numeric_scale)
+				a.numeric_scale != b.numeric_scale ||
+				a.chunk_slot != b.chunk_slot)
 				return false;
 		}
 		return true;
@@ -666,7 +680,9 @@ build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
 			0,
 			t.fixed_byte_len,
 			static_cast<int32_t>(yaap::postgres::PgGetNumericPrecisionFromTypmod(typmod)),
-			static_cast<int32_t>(yaap::postgres::PgGetNumericScaleFromTypmod(typmod))
+			static_cast<int32_t>(yaap::postgres::PgGetNumericScaleFromTypmod(typmod)),
+			t.chunk_slot,
+			0
 		});
 	}
 	return key;

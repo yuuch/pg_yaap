@@ -742,6 +742,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				const uint32_t next_epoch =
 					EpochStateEpoch(pg_atomic_read_u32(&control->epoch_state)) + 1u;
+				if (next_epoch >= (1u << 31))
+					YAAP_ERROR("pg_yaap: pipeline epoch counter overflow");
 				pg_atomic_write_membarrier_u32(&control->epoch_state,
 				                               EpochStateValue(next_epoch, EpochPhase::ACTIVE));
 				if (!handles.empty())

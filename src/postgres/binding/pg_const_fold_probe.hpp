@@ -56,10 +56,10 @@ IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
 struct ScopedCopiedDatum {
 	Datum d = static_cast<Datum>(0);
 	bool need_free = false;
-	~ScopedCopiedDatum()
+	~ScopedCopiedDatum() noexcept
 	{
 		if (need_free && DatumGetPointer(d) != nullptr)
-			InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
+			InvokePgCleanupNoThrow([ptr = DatumGetPointer(d)]() { pfree(ptr); });
 	}
 };
 

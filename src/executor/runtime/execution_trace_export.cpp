@@ -5,7 +5,6 @@ extern "C" {
 #include "storage/fd.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
-#include "postgres/compat/pg_server_priv.h"
 }
 
 #include "common/exec_runtime_config.hpp"
@@ -1228,7 +1227,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 			elog(NOTICE,
 			     "pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
 		}
-		else if (!pg_yaap_compat_can_write_server_files())
+		else if (!pg_yaap::GetExecRuntimeConfig().can_write_server_files)
 		{
 			elog(WARNING,
 			     "pg_yaap[trace] trace file export requires superuser or pg_write_server_files");

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define YAAP_JIT_PROVIDER_ABI_VERSION 3u
+#define YAAP_JIT_PROVIDER_ABI_VERSION 4u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
@@ -78,6 +78,8 @@ typedef struct YaapJitTargetMeta {
 	uint16_t fixed_byte_len;
 	int32_t numeric_prec;
 	int32_t numeric_scale;
+	uint16_t chunk_slot;
+	uint16_t _pad2;
 } YaapJitTargetMeta;
 
 typedef struct YaapJitLayoutInfo {
@@ -95,14 +97,21 @@ typedef struct YaapJitLayoutInfo {
 } YaapJitLayoutInfo;
 
 typedef struct YaapJitRuntimeHelpers {
-	void (*store_numeric64_fast)(const char *ptr, int64_t *dst);
+	void (*store_numeric64_fast)(const char *ptr,
+								 int64_t *dst,
+								 void *chunk_ptr,
+								 uint16_t chunk_slot);
 	void (*store_numeric64_scaled)(const char *ptr,
 								   int64_t *dst,
 								   int32_t target_prec,
-								   int32_t target_scale);
+								   int32_t target_scale,
+								   void *chunk_ptr,
+								   uint16_t chunk_slot);
 	void (*store_numeric128_scaled)(const char *ptr,
 									void *dst,
-									int32_t target_scale);
+									int32_t target_scale,
+									void *chunk_ptr,
+									uint16_t chunk_slot);
 	void (*store_stringref_owned)(const char *ptr, void *dst, void *chunk_ptr);
 	void (*store_nameref_owned)(const char *ptr, void *dst, void *chunk_ptr);
 	void (*store_fixed_bytes)(const char *ptr,
@@ -257,7 +266,7 @@ yaap_jit_serialize_deform_request(const YaapJitCompileRequest *req,
 	const size_t n_atts = (req->atts != NULL && req->natts > 0) ? (size_t) req->natts : 0u;
 	const size_t n_targets = (req->targets != NULL && req->ntargets > 0) ? (size_t) req->ntargets : 0u;
 	const size_t layout_bytes = (req->layout != NULL) ? 29u : 0u;
-	const size_t total = 19u + layout_bytes + (n_atts * 5u) + (n_targets * 15u);
+	const size_t total = 19u + layout_bytes + (n_atts * 5u) + (n_targets * 17u);
 	if (out_buf == NULL || total > out_cap)
 		return total;
 
@@ -319,6 +328,7 @@ yaap_jit_serialize_deform_request(const YaapJitCompileRequest *req,
 		YAAP_JIT_PUT_VAL(t->fixed_byte_len);
 		YAAP_JIT_PUT_VAL(t->numeric_prec);
 		YAAP_JIT_PUT_VAL(t->numeric_scale);
+		YAAP_JIT_PUT_VAL(t->chunk_slot);
 	}
 
 	#undef YAAP_JIT_PUT_VAL
@@ -383,6 +393,7 @@ yaap_jit_hash_deform_request(const YaapJitCompileRequest *req)
 			h = yaap_jit_splitmix64(h ^ packed);
 			h = yaap_jit_splitmix64(h ^ (((uint64_t) (uint32_t) t->numeric_prec) |
 										 ((uint64_t) (uint32_t) t->numeric_scale << 32)));
+			h = yaap_jit_splitmix64(h ^ (uint64_t) t->chunk_slot);
 		}
 	}
 	return h;

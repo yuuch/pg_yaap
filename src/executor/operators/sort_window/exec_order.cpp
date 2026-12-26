@@ -49,8 +49,7 @@ struct ScopedOrderWriterGuard {
 	{
 		if (!committed && writer != nullptr && dsa != nullptr && writer->first.IsValid())
 		{
-			buffer::YaapSegmentedTdcSealPublish(dsa, writer);
-			buffer::YaapSegmentedTdcDestroy(dsa, budget, writer);
+			buffer::YaapSegmentedTdcDestroyNoThrow(dsa, budget, writer);
 		}
 	}
 };
@@ -468,7 +467,9 @@ RetireOrderSegEntry(dsa_area *dsa,
 	if (dsa != nullptr && budget != nullptr &&
 	    DsaPointerIsValid(arena_dp) && entry.handle.IsValid())
 	{
-		(void) buffer::YaapSharedSegmentRetire(dsa, budget, arena_dp, entry.handle, true);
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
+			(void) buffer::YaapSharedSegmentRetire(dsa, budget, arena_dp, entry.handle, true);
+		});
 	}
 }
 
@@ -1193,8 +1194,9 @@ OrderLocalSourceState::~OrderLocalSourceState()
 	stream.reset();
 	if (tie_anchor != nullptr)
 	{
-		pfree(tie_anchor);
+		TupleDataCollection *anchor = tie_anchor;
 		tie_anchor = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([anchor]() { pfree(anchor); });
 	}
 }
 
