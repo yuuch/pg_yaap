@@ -51,23 +51,17 @@ struct ExplainState;
 
 extern bool pg_yaap_enabled;
 extern int pg_yaap_routing_mode;
-extern int pg_yaap_auto_routing_min_pages;
 extern int pg_yaap_numeric_mode;
-extern bool pg_yaap_trace_hooks;
-extern bool pg_yaap_trace_execution_path;
 extern int pg_yaap_jit_mode;
-extern char *pg_yaap_jit_provider;
 extern int pg_yaap_parallel_max_workers;
 extern int pg_yaap_trace_mode;
-extern int pg_yaap_trace_buffer_mb;
 extern char *pg_yaap_trace_output_dir;
-extern bool pg_yaap_hash_join_partition_probe;
-extern bool pg_yaap_leader_participation;
 extern int pg_yaap_memory_limit_mb;
-extern int pg_yaap_memory_soft_limit_mb;
-extern int pg_yaap_dsa_memory_limit_mb;
 extern int pg_yaap_global_memory_limit_mb;
 extern char pg_yaap_bgworker_library_path[];
+
+bool pg_yaap_debug_hooks_enabled(void);
+bool pg_yaap_debug_path_enabled(void);
 
 int pg_yaap_runtime_dsa_tranche_id(void);
 void pg_yaap_register_gucs(void);

@@ -250,9 +250,9 @@ def run_mode_invariance_checks(
         ),
     ]
     configs = [
-        ("w1_jit_off", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "1", "pg_yaap.jit": "off", "pg_yaap.hash_join_partition_probe": "off"}),
-        ("w4_jit_auto", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "4", "pg_yaap.jit": "auto", "pg_yaap.hash_join_partition_probe": "on"}),
-        ("w2_jit_off_part_on", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "2", "pg_yaap.jit": "off", "pg_yaap.hash_join_partition_probe": "on"}),
+        ("w1_jit_off", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "1", "pg_yaap.jit": "off"}),
+        ("w4_jit_auto", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "4", "pg_yaap.jit": "auto"}),
+        ("w2_jit_off", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "2", "pg_yaap.jit": "off"}),
     ]
     results: list[CaseResult] = []
     for qid, sql, ordered in queries:

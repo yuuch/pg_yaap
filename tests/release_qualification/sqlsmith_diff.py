@@ -2847,11 +2847,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "pg_yaap.routing_mode": args.routing_mode,
         "pg_yaap.numeric_mode": args.numeric_mode,
         "pg_yaap.parallel_max_workers": str(args.workers),
-        "pg_yaap.leader_participation": args.leader_participation,
         "pg_yaap.jit": args.jit,
         "pg_yaap.memory_limit": str(args.memory_limit),
-        "pg_yaap.memory_soft_limit": str(args.memory_soft_limit),
-        "pg_yaap.hash_join_partition_probe": args.hash_join_partition_probe,
     }
 
     pg_ver = subprocess.check_output([str(pg_bin / "postgres"), "--version"], text=True).strip()

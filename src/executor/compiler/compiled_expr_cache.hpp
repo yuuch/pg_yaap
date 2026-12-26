@@ -104,7 +104,6 @@ struct PreCompiledPlanCache {
 
 	yaap::core::FrozenCompiledPlan cached_plan;
 	bool cached_multi_worker = false;
-	bool cached_partition_probe = false;
 };
 
 } /* namespace pg_yaap */

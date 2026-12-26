@@ -1281,7 +1281,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 					if (summary.dropped_events > 0)
 					{
 						elog(WARNING,
-						     "pg_yaap[trace] buffer full: dropped %llu events; increase pg_yaap.trace_buffer_mb",
+						     "pg_yaap[trace] buffer full: dropped %llu events",
 						     static_cast<unsigned long long>(summary.dropped_events));
 					}
 					elog(NOTICE,

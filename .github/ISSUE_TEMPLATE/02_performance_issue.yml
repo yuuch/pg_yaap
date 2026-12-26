@@ -69,7 +69,7 @@ body:
     id: settings
     attributes:
       label: Relevant pg_yaap.* and PostgreSQL GUCs
-      description: Include `pg_yaap.routing_mode`, `pg_yaap.numeric_mode`, `pg_yaap.parallel_max_workers`, `pg_yaap.leader_participation`, `pg_yaap.memory_limit`, `pg_yaap.jit`, `shared_buffers`, `max_parallel_workers`, `io_method`, etc.
+      description: Include `pg_yaap.routing_mode`, `pg_yaap.numeric_mode`, `pg_yaap.parallel_max_workers`, `pg_yaap.memory_limit`, `pg_yaap.jit`, `shared_buffers`, `max_parallel_workers`, `io_method`, etc.
       render: text
     validations:
       required: false

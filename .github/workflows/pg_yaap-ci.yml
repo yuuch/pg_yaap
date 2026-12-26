@@ -128,13 +128,6 @@ jobs:
         rm -rf test_db log "$YAAP_TEST_OUTPUT" /tmp/core.*
         initdb -D test_db -U postgres
 
-        # Create a broken provider .so (missing DT_NEEDED libLLVM) to test dlopen failure fallback
-        BROKEN_PROVIDER="$(pg_config --pkglibdir)/yaap_llvmjit_broken.so"
-        echo "int dummy(void) { return 0; }" | cc -x c -shared -fPIC - -Wl,--no-as-needed -Wl,-soname,libnonexistent_llvm_999.so -o /tmp/libnonexistent_llvm_999.so
-        echo "void YaapJitProviderInit(void) {}" | cc -x c -shared -fPIC - -L/tmp -lnonexistent_llvm_999 -Wl,--no-as-needed -o /tmp/yaap_llvmjit_broken.so
-        sudo mv /tmp/yaap_llvmjit_broken.so "$BROKEN_PROVIDER"
-        rm -f /tmp/libnonexistent_llvm_999.so
-
         cleanup() {
           status=$?
           if [ "$status" -ne 0 ]; then
@@ -149,7 +142,6 @@ jobs:
               fi
             done
           fi
-          sudo rm -f "$BROKEN_PROVIDER" || true
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
@@ -160,7 +152,7 @@ jobs:
         # Verify extension loads cleanly
         psql -d postgres -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
 
-        python3 scripts/run_integration_tests.py --suite full --broken-provider "$BROKEN_PROVIDER"
+        python3 scripts/run_integration_tests.py --suite full
 
   build-no-llvm:
     runs-on: ubuntu-24.04

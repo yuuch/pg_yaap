@@ -21,27 +21,29 @@
 
 bool pg_yaap_enabled = true;
 int pg_yaap_routing_mode = YAAP_ROUTING_AUTO;
-int pg_yaap_auto_routing_min_pages = 0;
 int pg_yaap_numeric_mode = YAAP_NUMERIC_STRICT;
-bool pg_yaap_trace_hooks = false;
-bool pg_yaap_trace_execution_path = false;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
-char *pg_yaap_jit_provider = NULL;
-static bool pg_yaap_jit_gucs_initialized = false;
 static bool pg_yaap_gucs_registered = false;
 int pg_yaap_parallel_max_workers = 4;
 int pg_yaap_trace_mode = YAAP_TRACE_OFF;
-int pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = NULL;
-bool pg_yaap_hash_join_partition_probe = true;
-bool pg_yaap_leader_participation = false;
 /* GUC storage is in MB so an int-valued PostgreSQL GUC can express query
  * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
 int pg_yaap_memory_limit_mb = 256;
-int pg_yaap_memory_soft_limit_mb = -1;
-int pg_yaap_dsa_memory_limit_mb = -1;
 int pg_yaap_global_memory_limit_mb = 0;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
+
+bool
+pg_yaap_debug_hooks_enabled(void)
+{
+	return message_level_is_interesting(DEBUG2);
+}
+
+bool
+pg_yaap_debug_path_enabled(void)
+{
+	return message_level_is_interesting(DEBUG1);
+}
 
 static const struct config_enum_entry yaap_routing_mode_options[] = {
 	{"auto", YAAP_ROUTING_AUTO, false},
@@ -90,14 +92,6 @@ pg_yaap_assign_numeric_mode(int newval, void *extra)
 {
 	(void) extra;
 	if (pg_yaap_gucs_registered && newval != pg_yaap_numeric_mode)
-		ResetPlanCache();
-}
-
-static void
-pg_yaap_assign_auto_routing_min_pages(int newval, void *extra)
-{
-	(void) extra;
-	if (pg_yaap_gucs_registered && newval != pg_yaap_auto_routing_min_pages)
 		ResetPlanCache();
 }
 
@@ -201,18 +195,6 @@ pg_yaap_show_jit_mode(void)
 {
 	pg_yaap_warn_if_jit_deform_unavailable(yaap_jit_mode_name(pg_yaap_jit_mode));
 	return yaap_jit_mode_name(pg_yaap_jit_mode);
-}
-
-static void
-pg_yaap_assign_jit_provider(const char *newval, void *extra)
-{
-	(void) newval;
-	(void) extra;
-	if (pg_yaap_jit_gucs_initialized)
-	{
-		pg_yaap_sync_exec_runtime_config();
-		pg_yaap_jit_invalidate_cache();
-	}
 }
 
 void
@@ -344,41 +326,6 @@ pg_yaap_register_gucs(void)
 							 pg_yaap_assign_routing_mode,
 							 NULL);
 
-	DefineCustomIntVariable("pg_yaap.auto_routing_min_pages",
-							"Minimum total user-relation heap pages required before routing_mode='auto' admits an analytical query (0 disables size gating).",
-							NULL,
-							&pg_yaap_auto_routing_min_pages,
-							0,
-							0,
-							INT_MAX,
-							PGC_USERSET,
-							0,
-							NULL,
-							pg_yaap_assign_auto_routing_min_pages,
-							NULL);
-
-	DefineCustomBoolVariable("pg_yaap.trace_hooks",
-							 "Emit log messages when pg_yaap planner/executor hooks run.",
-							 NULL,
-							 &pg_yaap_trace_hooks,
-							 false,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomBoolVariable("pg_yaap.trace_execution_path",
-							 "Emit one low-noise execution path log line per query.",
-							 NULL,
-							 &pg_yaap_trace_execution_path,
-							 false,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
 	DefineCustomEnumVariable("pg_yaap.jit",
 							 "LLVM deform JIT policy ('auto', 'off', 'required').",
 							 NULL,
@@ -391,21 +338,8 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 pg_yaap_show_jit_mode);
 
-	DefineCustomStringVariable("pg_yaap.jit_provider",
-							   "Shared library name or path for YAAP optional LLVM JIT provider.",
-							   NULL,
-							   &pg_yaap_jit_provider,
-							   YAAP_JIT_DEFAULT_PROVIDER,
-							   PGC_SUSET,
-							   0,
-							   NULL,
-							   pg_yaap_assign_jit_provider,
-							   NULL);
-
-	pg_yaap_jit_gucs_initialized = true;
-
 	DefineCustomIntVariable("pg_yaap.parallel_max_workers",
-							"Maximum number of experimental YAAP parallel workers.",
+							"Maximum number of YAAP parallel workers.",
 							NULL,
 							&pg_yaap_parallel_max_workers,
 							4,
@@ -429,19 +363,6 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 NULL);
 
-	DefineCustomIntVariable("pg_yaap.trace_buffer_mb",
-							"Per-process Execution Trace buffer size in MB (leader and each worker).",
-							NULL,
-							&pg_yaap_trace_buffer_mb,
-							1,
-							1,
-							16,
-							PGC_USERSET,
-							GUC_UNIT_MB,
-							NULL,
-							NULL,
-							NULL);
-
 	DefineCustomStringVariable("pg_yaap.trace_output_dir",
 							   "Absolute server directory for exported Chrome Trace JSON files.",
 							   NULL,
@@ -452,43 +373,19 @@ pg_yaap_register_gucs(void)
 							   pg_yaap_check_trace_output_dir,
 							   NULL,
 							   NULL);
-	DefineCustomBoolVariable("pg_yaap.hash_join_partition_probe",
-							 "Stream probe rows against budgeted resident hash partitions and defer the remainder.",
-							 NULL, &pg_yaap_hash_join_partition_probe, true,
-							 PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("pg_yaap.leader_participation",
-							 "Allow the leader backend to execute pipeline tasks alongside (or instead of) bgworkers.",
-							 NULL, &pg_yaap_leader_participation, false,
-							 PGC_USERSET, 0, NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pg_yaap.memory_limit",
 							"Maximum shared memory reserved by a YAAP query.",
 							NULL,
 							&pg_yaap_memory_limit_mb,
 							256,
-							64,
+							16,
 							INT_MAX / 1024,
 							PGC_USERSET,
 							GUC_UNIT_MB,
 							NULL,
 							NULL,
 							NULL);
-	DefineCustomIntVariable("pg_yaap.memory_soft_limit",
-							"Soft shared-memory threshold that triggers operator-aware spill (-1 uses 75%% of memory_limit).",
-							NULL,
-							&pg_yaap_memory_soft_limit_mb,
-							-1,
-							-1,
-							INT_MAX / 1024,
-							PGC_USERSET,
-							GUC_UNIT_MB,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomIntVariable("pg_yaap.dsa_memory_limit",
-							"Maximum total YAAP DSA segment capacity (-1 uses the automatic payload plus metadata limit).",
-							NULL, &pg_yaap_dsa_memory_limit_mb, -1, -1, INT_MAX / 1024,
-							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_yaap.global_memory_limit",
 							"Instance-wide shared breaker memory ceiling across all concurrent YAAP queries (0 disables).",

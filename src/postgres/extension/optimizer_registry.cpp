@@ -39,8 +39,6 @@ extern "C" {
 
 #include "optimizer_registry.hpp"
 
-extern "C" bool pg_yaap_trace_hooks;
-
 namespace pg_yaap {
 
 struct PlanRegistryEntry {
@@ -289,11 +287,11 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		const auto cap = yaap::postgres::PlanCapabilityValidator::Validate(bundle.physical_plan);
 		if (!cap.supported)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const char *reason_cstr = cap.reason.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: capability validator rejected plan before registration: %s",
+					elog(DEBUG2, "pg_yaap: capability validator rejected plan before registration: %s",
 						 reason_cstr);
 				});
 			}
@@ -304,11 +302,11 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		std::string precompile_err;
 		if (!PreCompileOptimizerPlan(bundle, &precompile_err))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const char *reason_cstr = precompile_err.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: plan-time precompile rejected plan before registration: %s",
+					elog(DEBUG2, "pg_yaap: plan-time precompile rejected plan before registration: %s",
 						 reason_cstr);
 				});
 			}
@@ -316,12 +314,12 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		}
 		host_meta.timings.physical_compile_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_compile_start).count());
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap_debug_hooks_enabled())
 		{
 			const std::string desc = DescribeOptimizerPlan(bundle);
 			const char *desc_cstr = desc.c_str();
 			yaap::postgres::InvokePgKernelCall([&]() {
-				elog(LOG, "pg_yaap: built optimizer physical plan %s", desc_cstr);
+				elog(DEBUG2, "pg_yaap: built optimizer physical plan %s", desc_cstr);
 			});
 		}
 		*out_plan_id = RegisterOwnedOptimizerPlan(std::move(registered), owner_mcxt);
@@ -335,14 +333,14 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	}
 	catch (const yaap::UnsupportedQueryException &e)
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap_debug_hooks_enabled())
 		{
 			char msg_copy[2048];
 			std::snprintf(msg_copy, sizeof(msg_copy), "%s", e.what() != nullptr ? e.what() : "");
 			try
 			{
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: optimizer rejected query: %s", msg_copy);
+					elog(DEBUG2, "pg_yaap: optimizer rejected query: %s", msg_copy);
 				});
 			}
 			catch (...)

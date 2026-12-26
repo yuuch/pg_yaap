@@ -274,8 +274,7 @@ def main():
         # Assert the host callback executes in actual PostgreSQL parallel workers.
         setup = setup_prefix(
             workers=4,
-            extra=(f"SET ROLE {role};\n"
-                   "SET pg_yaap.leader_participation = off;\n"),
+            extra=f"SET ROLE {role};\n",
         )
         query = "SELECT count(*) FROM guc_tbl WHERE p0_backend_pid(id) <> :leader_pid;\n"
         prefix = setup + "SELECT pg_backend_pid() AS leader_pid \\gset\n"
@@ -291,8 +290,7 @@ def main():
                               (f"SET SESSION AUTHORIZATION {role};", role)):
             prefix = setup_prefix(workers=4, extra=(auth + "\n"
                 "SET TimeZone = 'America/New_York';\n"
-                "SET DateStyle = 'German, DMY';\n"
-                "SET pg_yaap.leader_participation = off;\n"))
+                "SET DateStyle = 'German, DMY';\n"))
             prefix += "SELECT pg_backend_pid() AS leader_pid \u005cgset\n"
             sql = ("SELECT id, p0_worker_env(id), p0_backend_pid(id) <> :leader_pid "
                    "FROM guc_tbl WHERE id IN (1, 2500, 5000) ORDER BY id;\n")

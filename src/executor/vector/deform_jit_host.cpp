@@ -383,8 +383,6 @@ ensure_exit_hook_registered()
 static std::string
 current_provider_name()
 {
-	if (pg_yaap::GetExecRuntimeConfig().jit_provider[0] != '\0')
-		return std::string(pg_yaap::GetExecRuntimeConfig().jit_provider);
 	return std::string(YAAP_JIT_DEFAULT_PROVIDER);
 }
 
@@ -482,7 +480,7 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 		if (!candidates.empty())
 			g_provider.unavailable_reason += " (searched " + candidates[0] + ")";
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: JIT provider unavailable pid=%d reason=%s",
+			elog(DEBUG2, "pg_yaap: JIT provider unavailable pid=%d reason=%s",
 				 MyProcPid, g_provider.unavailable_reason.c_str());
 		if (backend_name != nullptr)
 			*backend_name = "unavailable";
@@ -502,7 +500,7 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 			? std::string(dl_err)
 			: ("dlopen failed for " + chosen_path);
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(LOG, "pg_yaap: JIT provider dlopen failed pid=%d path=%s reason=%s",
+			elog(DEBUG2, "pg_yaap: JIT provider dlopen failed pid=%d path=%s reason=%s",
 				 MyProcPid, chosen_path.c_str(), g_provider.unavailable_reason.c_str());
 		if (backend_name != nullptr)
 			*backend_name = "unavailable";
@@ -556,7 +554,7 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	g_provider.unavailable_reason.clear();
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG, "pg_yaap: loaded JIT provider pid=%d name=%s path=%s",
+		elog(DEBUG2, "pg_yaap: loaded JIT provider pid=%d name=%s path=%s",
 			 MyProcPid,
 			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : wanted.c_str(),
 			 chosen_path.c_str());
@@ -737,7 +735,7 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 				if (out_cache_hit != nullptr)
 					*out_cache_hit = true;
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-					elog(LOG, "pg_yaap: deform JIT L1 cache hit pid=%d targets=%d last_att=%d",
+					elog(DEBUG2, "pg_yaap: deform JIT L1 cache hit pid=%d targets=%d last_att=%d",
 						 MyProcPid, program->ntargets, program->last_att_index);
 				return true;
 			}
@@ -813,7 +811,7 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	}
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(LOG,
+		elog(DEBUG2,
 			 "pg_yaap: deform JIT %s pid=%d provider=%s total_ms=%.3f ir_ms=%.3f opt_ms=%.3f link_ms=%.3f",
 			 res.obj_cache_hit ? "SHM .o link hit" : "cold compile",
 			 MyProcPid,

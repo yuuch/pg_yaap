@@ -53,8 +53,7 @@ Trace Buffer          Trace Buffer      Trace Buffer   (DSA, cache-line isolated
 
 | GUC | Type | Default | Context | Description |
 |---|---|---|---|---|
-| `pg_yaap.trace_mode` | `enum` (`off` \| `basic` \| `detail`) | `off` | `PGC_USERSET` | Execution Trace & Profiling mode for the session. |
-| `pg_yaap.trace_buffer_mb` | `int` (MB) | `1MB` (`1`–`16`) | `PGC_USERSET` | Per-process trace buffer size (each worker and the leader gets its own buffer; total per-query trace memory is bounded at 64 MB and <= 50% of `dsa_limit_bytes`). |
+| `pg_yaap.trace_mode` | `enum` (`off` \| `basic` \| `detail`) | `off` | `PGC_USERSET` | Execution Trace & Profiling mode for the session (`basic` allocates 1 MB per process; `detail` allocates 4 MB per process, bounded at 64 MB total and <= 50% of `dsa_limit_bytes`). |
 | `pg_yaap.trace_output_dir` | `string` | `""` | `PGC_SUSET` | Absolute server-side directory where trace JSON files are written. Must not contain `..`. Export also checks `superuser()` or `pg_write_server_files` membership at runtime. |
 
 ---
@@ -69,7 +68,6 @@ SET pg_yaap.trace_output_dir = '/tmp/yaap_traces';
 
 -- Enable basic (timeline + CPU + rusage) or detail (+ spill/eviction/lock waits)
 SET pg_yaap.trace_mode = 'detail';
-SET pg_yaap.trace_buffer_mb = 2;
 
 -- Run any OLAP query
 SELECT l_returnflag, l_linestatus, sum(l_extendedprice * (1 - l_discount)), count(*)

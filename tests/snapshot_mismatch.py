@@ -36,15 +36,15 @@ def main():
             "'yaap_test_snapshot_mismatch' LANGUAGE C VOLATILE PARALLEL UNSAFE;")
         try:
             for enabled in ('off', 'on'):
-                for participation in ('off', 'on'):
+                for workers in (4, 0):
                     before = int(sql(f'SELECT count(*) FROM {SCHEMA}.items'))
                     ready, resume = tmp / 'ready', tmp / 'resume'
                     os.mkfifo(ready)
                     os.mkfifo(resume)
                     ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
                     statement = (f"LOAD '{LIBRARY}'; SET pg_yaap.enabled={enabled}; "
-                        "SET client_min_messages=log; SET pg_yaap.trace_execution_path=on; "
-                        f"SET pg_yaap.parallel_max_workers=4; SET pg_yaap.leader_participation={participation}; "
+                        "SET client_min_messages=debug1; "
+                        f"SET pg_yaap.parallel_max_workers={workers}; "
                         f"SELECT {SCHEMA}.run('SELECT count(*) FROM {SCHEMA}.items', {enabled == 'on'}, '{ready}', '{resume}');")
                     proc = subprocess.Popen(BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     try:
@@ -65,12 +65,12 @@ def main():
                             raise AssertionError(stderr)
                         actual = int(stdout.strip())
                         if actual != before:
-                            raise AssertionError(f'enabled={enabled}, participation={participation}: expected {before}, got {actual}')
+                            raise AssertionError(f'enabled={enabled}, workers={workers}: expected {before}, got {actual}')
                         if enabled == 'on':
                             match = re.search(r'workers requested=\d+ ready=(\d+)', stderr)
                             if not match or int(match.group(1)) < 1:
                                 raise AssertionError(f'no parallel worker ran: {stderr}')
-                        print(f'PASS enabled={enabled} leader_participation={participation}: {actual}', flush=True)
+                        print(f'PASS enabled={enabled} workers={workers}: {actual}', flush=True)
                     finally:
                         if proc.poll() is None:
                             proc.kill()

@@ -33,26 +33,19 @@ enum class ExecTraceMode : uint8_t {
 	DETAIL = 2,
 };
 
-inline constexpr size_t kExecJitProviderMaxLen = 128;
 inline constexpr size_t kExecPathMaxLen = 1024;
 
 struct ExecRuntimeConfig {
 	bool          trace_hooks = false;
 	bool          trace_execution_path = false;
-	bool          hash_join_partition_probe = true;
-	bool          leader_participation = true;
 	ExecJitMode   jit_mode = ExecJitMode::AUTO;
 	ExecTraceMode trace_mode = ExecTraceMode::OFF;
 	bool          can_write_server_files = false;
-	uint8_t       _pad0 = 0;
+	uint8_t       _pad0[3] = {0, 0, 0};
 	int32_t       parallel_max_workers = 1;
-	int32_t       trace_buffer_mb = 8;
 	int32_t       memory_limit_mb = 256;
-	int32_t       memory_soft_limit_mb = -1;
-	int32_t       dsa_memory_limit_mb = -1;
 	int32_t       global_memory_limit_mb = 0;
 	int32_t       runtime_dsa_tranche_id = 0;
-	char          jit_provider[kExecJitProviderMaxLen] = "yaap_llvmjit";
 	char          trace_output_dir[kExecPathMaxLen] = "";
 	char          bgworker_library_path[kExecPathMaxLen] = "";
 };

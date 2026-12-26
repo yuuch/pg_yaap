@@ -500,7 +500,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		return SinkChunkDistinctCountShared(ctx, local, global, in);
 	}
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && local.layout->column_count == 0 && local.layout->aggregate_count > 0)
-		elog(LOG,
+		elog(DEBUG2,
 		     "pg_yaap: HashAgg.SinkChunk in_count=%u partitions=%u",
 		     in.count,
 		     local.partition_count);

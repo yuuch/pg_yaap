@@ -139,7 +139,7 @@ psql -h localhost -U postgres -d tpch
 | `--compare` | on | Compare `PG 18` -> `pg_yaap` -> `pg_duckdb` with isolated restarts (`--compare-all` / `--compare-pg` aliases) |
 | `--yaap-only` | off | Run `pg_yaap` only without restarts or comparisons (`--no-compare` / `--no-compare-pg` aliases) |
 | `--explain` | off | Print `EXPLAIN` (`YAAP Physical Plan`) before each query |
-| `--trace` | off | Enable `pg_yaap.trace_execution_path = on` |
+| `--trace` | off | Enable `client_min_messages = debug1` |
 | `--output-dir <dir>` | unset | Save per-query outputs and `summary.json` |
 
 ---

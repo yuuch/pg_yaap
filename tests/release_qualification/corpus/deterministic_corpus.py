@@ -250,7 +250,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             "LEFT JOIN rq.fanout_j1 j1 ON s.k1 = j1.k1 "
             "LEFT JOIN rq.fanout_j2 j2 ON s.k2 = j2.k2 "
             "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
-            gucs={"pg_yaap.hash_join_partition_probe": "off"},
+            gucs={"pg_yaap.parallel_max_workers": "1"},
         ),
         DiffCase(
             "join_chained_cross_product_fanout_over_2048",
@@ -495,7 +495,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             "LEFT JOIN rq.fanout_j1 j1 ON s.k1 = j1.k1 "
             "LEFT JOIN rq.fanout_j2 j2 ON s.k2 = j2.k2 "
             "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
-            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+            gucs={"pg_yaap.parallel_max_workers": "4"},
         ),
         DiffCase(
             "hybrid_right_full_chained_w4",
@@ -514,7 +514,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY ck
             """,
             ordered=True,
-            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+            gucs={"pg_yaap.parallel_max_workers": "4"},
         ),
         DiffCase(
             "hybrid_join_limit_early_saturation",
@@ -527,14 +527,14 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
                 LIMIT 11
             ) q
             """,
-            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+            gucs={"pg_yaap.parallel_max_workers": "4"},
         ),
         DiffCase(
             "hybrid_join_limit_zero_cleanup",
             "meta_pipeline",
             "SELECT a.id, b.val FROM rq.chunk_2048 a JOIN rq.chunk_4097 b ON a.id = b.id LIMIT 0",
             ordered=True,
-            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+            gucs={"pg_yaap.parallel_max_workers": "4"},
         ),
         DiffCase(
             "multi_consumer_union_into_non_hybrid_join",
@@ -551,7 +551,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY u.grp
             """,
             ordered=True,
-            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "off"},
+            gucs={"pg_yaap.parallel_max_workers": "1"},
         ),
     ]
 

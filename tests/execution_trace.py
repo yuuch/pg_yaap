@@ -47,21 +47,16 @@ def ddl(sql):
     checked('SET pg_yaap.enabled=off; BEGIN;' + ''.join(disable) + sql + ''.join(restore) + 'COMMIT;')
 
 
-def setup(trace_dir='', workers=4, mode='basic', buffer_mb=1, application='',
-          memory_limit='512MB', memory_soft_limit=None, leader_participation=False):
+def setup(trace_dir='', workers=4, mode='basic', application='', memory_limit='512MB'):
     parts = [
         f'LOAD {quote(LIBRARY)};',
         'SET pg_yaap.enabled=on;',
         f'SET pg_yaap.parallel_max_workers={workers};',
-        f'SET pg_yaap.leader_participation={"on" if leader_participation else "off"};',
         f'SET pg_yaap.memory_limit={quote(memory_limit)};',
         "SET statement_timeout='90s';",
         f'SET pg_yaap.trace_mode={quote(mode)};',
-        f'SET pg_yaap.trace_buffer_mb={buffer_mb};',
         f'SET pg_yaap.trace_output_dir={quote(trace_dir)};',
     ]
-    if memory_soft_limit is not None:
-        parts.append(f'SET pg_yaap.memory_soft_limit={quote(memory_soft_limit)};')
     if application:
         parts.append(f'SET application_name={quote(application)};')
     return ' '.join(parts) + ' '
@@ -180,14 +175,11 @@ def validate_perfetto_json(data, expect_complete=True, expected_mode=None):
     return meta, non_meta, tasks, waits
 
 
-def run_case(name, query, trace_dir, workers=4, mode='basic', buffer_mb=1,
-             memory_limit='512MB', memory_soft_limit=None, leader_participation=False):
+def run_case(name, query, trace_dir, workers=4, mode='basic', memory_limit='512MB'):
     expected = checked('SET pg_yaap.enabled=off; ' + query)
     case_dir = trace_dir / name
     case_dir.mkdir(parents=True, exist_ok=True)
-    res = run(setup(case_dir, workers=workers, mode=mode, buffer_mb=buffer_mb,
-                    memory_limit=memory_limit, memory_soft_limit=memory_soft_limit,
-                    leader_participation=leader_participation) + query)
+    res = run(setup(case_dir, workers=workers, mode=mode, memory_limit=memory_limit) + query)
     (OUT / f'{name}.stderr').write_text(res.stderr)
     assert res.returncode == 0, f'{name} failed: {res.stderr}'
     if ' ORDER BY ' in query:
@@ -399,10 +391,10 @@ def main():
         results.append({'case': 'multi_pipeline_deps', 'pass': True,
                         'pipelines': len(meta['pipelines']), 'sample_file': str(sample_file)})
 
-        # 5. DETAIL mode with multi-pipeline join + leader_participation=on
+        # 5. DETAIL mode with multi-pipeline join on leader (workers=0)
         detail_file, detail_data, meta, non_meta, tasks, waits = run_case(
             'detail_leader_participates', dep_join, trace_root,
-            workers=2, mode='detail', leader_participation=True)
+            workers=0, mode='detail')
         meta_events = [e for e in detail_data['traceEvents'] if e.get('ph') == 'M']
         assert any(e['name'] == 'process_name' and 'YAAP Leader + Worker' in e['args']['name']
                    for e in meta_events), meta_events
@@ -413,20 +405,16 @@ def main():
         # 6. DETAIL mode under memory pressure (spill/eviction instrumentation)
         _, _, meta, _, _, waits = run_case(
             'detail_spill', spill_agg, trace_root,
-            workers=2, mode='detail', memory_limit='256MB', memory_soft_limit='1MB')
+            workers=2, mode='detail', memory_limit='16MB')
         wait_kinds = collections.Counter(w['args']['wait_kind'] for w in waits)
         results.append({'case': 'detail_spill', 'pass': True,
                         'events': meta['total_events'], 'wait_kinds': dict(wait_kinds)})
 
-        # 7. Fan-in multi-branch pipelines (detail)
+        # 7. Fan-in multi-branch pipelines (detail auto-sizes 4MB buffer per slot)
         _, _, meta, _, _, _ = run_case('fan_in', fan_in, trace_root, workers=4, mode='detail')
         assert len(meta['pipelines']) >= 4
-        results.append({'case': 'fan_in', 'pass': True, 'pipelines': len(meta['pipelines'])})
-
-        # 8. Larger trace_buffer_mb setting (e.g. 8MB)
-        _, _, meta, _, _, _ = run_case('buffer_8mb', scan, trace_root, workers=2, mode='basic', buffer_mb=8)
-        assert meta['buffer_capacity_per_process'] >= 130000
-        results.append({'case': 'buffer_8mb', 'pass': True,
+        assert meta['buffer_capacity_per_process'] >= 65000
+        results.append({'case': 'fan_in', 'pass': True, 'pipelines': len(meta['pipelines']),
                         'capacity': meta['buffer_capacity_per_process']})
 
         # 9. Security, permissions, and export failure resilience

@@ -113,8 +113,8 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 
 		if (!pg_yaap_plannedstmt_has_targetlist(queryDesc->plannedstmt))
 		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: query state admission rejected because optimizer bundle has no output tuple descriptor");
+			if (pg_yaap_debug_hooks_enabled())
+				elog(DEBUG2, "pg_yaap: query state admission rejected because optimizer bundle has no output tuple descriptor");
 			return NULL;
 		}
 		parent_cxt = (queryDesc->estate != NULL && queryDesc->estate->es_query_cxt != NULL)
@@ -131,15 +131,15 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 		cleanup->queryDesc = queryDesc;
 		cleanup->state = state;
 		MemoryContextRegisterResetCallback(state->context, &cleanup->cb);
-		if (pg_yaap_trace_hooks)
-			elog(LOG,
+		if (pg_yaap_debug_hooks_enabled())
+			elog(DEBUG2,
 				 "pg_yaap: query state admitted via optimizer bundle (context=%p)",
 				 (void *) state->context);
 		return state;
 	}
 
-	if (pg_yaap_trace_hooks)
-		elog(LOG,
+	if (pg_yaap_debug_hooks_enabled())
+		elog(DEBUG2,
 			 "pg_yaap: query state admission rejected because query has no optimizer bundle (nodeTag=%d)",
 			 plan != NULL ? (int) nodeTag(plan) : -1);
 	return NULL;

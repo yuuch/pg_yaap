@@ -399,7 +399,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 	if (!jit_path_logged_ && pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
 		jit_path_logged_ = true;
-		elog(LOG,
+		elog(DEBUG2,
 			 "pg_yaap: deformer dispatch targets=%d last_att=%d path=%s",
 			 program_.ntargets,
 			 program_.last_att_index,
@@ -527,7 +527,7 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 	if (!jit_path_logged_ && pg_yaap::GetExecRuntimeConfig().trace_hooks)
 	{
 		jit_path_logged_ = true;
-		elog(LOG,
+		elog(DEBUG2,
 			 "pg_yaap: deformer batch dispatch targets=%d last_att=%d path=%s",
 			 program_.ntargets,
 			 program_.last_att_index,

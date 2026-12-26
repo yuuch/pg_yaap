@@ -127,36 +127,21 @@ def main():
                 print(json.dumps(row), flush=True)
                 if not ok:
                     raise AssertionError(f'{tag}: output mismatch or SQL error; see {OUT}')
-        # Explicit DSA ceilings are exact area capacities, not payload+headroom.
+        # Verify automatic DSA ceiling scales above large memory_limit budgets.
         query = queries['aggregate']
         expected = checked('SET pg_yaap.enabled=off; ' + query)
-        for tag, payload in (('dsa-explicit-20gb', '64MB'), ('dsa-equal-payload-20gb', '20GB')):
-            result = run(setup(4, payload) +
-                         "SET pg_yaap.dsa_memory_limit='20GB'; "
-                         "SET client_min_messages=log; SET pg_yaap.trace_execution_path=on; " + query)
-            (OUT / (tag + '.out')).write_text(result.stdout)
-            (OUT / (tag + '.err')).write_text(result.stderr)
-            ok = result.returncode == 0 and result.stdout == expected and 'dsa_limit=21474836480' in result.stderr
-            results.append({'case': tag, 'pass': ok})
-            if not ok:
-                raise AssertionError(tag + ': explicit DSA ceiling/result mismatch')
-        result = run(setup(4, '64MB') +
-                     "SET pg_yaap.dsa_memory_limit='32MB'; " +
-                     '\n\\set ON_ERROR_STOP off\n' + query +
-                     " SET pg_yaap.dsa_memory_limit='128MB';\n\\set ON_ERROR_STOP on\n" + query)
-        (OUT / 'dsa-limit-reject-reuse.out').write_text(result.stdout)
-        (OUT / 'dsa-limit-reject-reuse.err').write_text(result.stderr)
-        ok = (result.returncode == 0 and result.stdout == expected and
-              'dsa_memory_limit must be addressable and at least memory_limit' in result.stderr)
-        results.append({'case': 'dsa-limit-reject-reuse', 'pass': ok})
+        result = run(setup(4, '20GB') + "SET client_min_messages=debug1; " + query)
+        (OUT / 'dsa-auto-20gb.out').write_text(result.stdout)
+        (OUT / 'dsa-auto-20gb.err').write_text(result.stderr)
+        ok = result.returncode == 0 and result.stdout == expected and 'dsa_limit=' in result.stderr
+        results.append({'case': 'dsa-auto-20gb', 'pass': ok})
         if not ok:
-            raise AssertionError('invalid DSA ceiling must reject before allocation and allow reuse')
-        # Force pairs larger than their soft admission budget. They must
-        # serialize with bounded segment windows and preserve resumed strings.
+            raise AssertionError('dsa-auto-20gb: automatic DSA ceiling/result mismatch')
+        # Force pairs larger than their soft admission budget (75% of 16MB = 12MB).
+        # They must serialize with bounded segment windows and preserve resumed strings.
         query = queries['join_resume']
         expected = checked('SET pg_yaap.enabled=off; ' + query)
-        result = run(setup(4, '64MB') +
-                     "SET pg_yaap.memory_soft_limit='1MB'; " + query)
+        result = run(setup(4, '16MB') + query)
         (OUT / 'oversized-pair.out').write_text(result.stdout)
         (OUT / 'oversized-pair.err').write_text(result.stderr)
         ok = (result.returncode == 0 and result.stdout == expected)
@@ -170,8 +155,7 @@ def main():
                  f'JOIN {SCHEMA}.b b ON a.k=b.k WHERE a.id<500 '
                  'GROUP BY a.k ORDER BY a.k;')
         expected = checked('SET pg_yaap.enabled=off; ' + query)
-        result = run(setup(4, '256MB') +
-                     "SET pg_yaap.memory_soft_limit='1MB'; " + query)
+        result = run(setup(4, '16MB') + query)
         (OUT / 'pair-admission-wait.out').write_text(result.stdout)
         (OUT / 'pair-admission-wait.err').write_text(result.stderr)
         ok = (result.returncode == 0 and result.stdout == expected)
@@ -185,7 +169,7 @@ def main():
                       f'JOIN {SCHEMA}.b c ON b.k=c.k '
                       'WHERE a.id<50000 GROUP BY a.k ORDER BY a.k;')
         recovery_query = queries['aggregate']
-        sql = (setup(4, '256MB') + "SET pg_yaap.memory_soft_limit='1MB'; "
+        sql = (setup(4, '16MB') +
                '\n\\set ON_ERROR_STOP off\n'
                "SET statement_timeout='15ms'; " + slow_query +
                " SET statement_timeout='60s';\n\\set ON_ERROR_STOP on\n" + recovery_query)

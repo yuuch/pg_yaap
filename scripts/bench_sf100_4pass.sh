@@ -402,7 +402,6 @@ if engine == "pg_yaap":
         f"SET statement_timeout = '{timeout}';",
         "SET pg_yaap.enabled = on;",
         f"SET pg_yaap.parallel_max_workers = {os.environ['YAAP_WORKERS']};",
-        "SET pg_yaap.leader_participation = on;",
         f"SET pg_yaap.memory_limit = '{os.environ['YAAP_MEMORY_LIMIT']}';",
         f"SET pg_yaap.jit = '{os.environ['YAAP_JIT']}';",
     ]

@@ -650,7 +650,7 @@ def test_prepared_spi_and_force_switch():
     trace_prefix = session_prefix(
         enabled=True,
         routing_mode='auto',
-        extra="SET pg_yaap.trace_hooks = on;\nSET client_min_messages = log;",
+        extra="SET client_min_messages = debug2;",
     )
     res_val_sub = run_sql(
         trace_prefix + 'SELECT * FROM (VALUES ((SELECT count(*) FROM user_t))) AS v(c);'
@@ -792,7 +792,7 @@ ANALYZE part_t;
         force_trace = session_prefix(
             enabled=True,
             routing_mode='force',
-            extra="SET pg_yaap.trace_hooks = on;\nSET client_min_messages = log;",
+            extra="SET client_min_messages = debug2;",
         )
         for label, srf_q in (
             ('force_target_srf_top', 'SELECT id, generate_series(1, 2) FROM user_t WHERE id <= 4 ORDER BY 1, 2;'),
@@ -876,7 +876,6 @@ ORDER BY id;
         print('[PASS] admission_review_fixes_ordering_srf_semantic_key_and_pre_proj', flush=True)
 
         # 5. Selective indexed OLTP 2-table join (large driving table >= 1000 pages + small unique-indexed lookup table)
-        #    and pg_yaap.auto_routing_min_pages small-table gate
         checked_sql(f"""
         SET search_path TO {SCHEMA}, public;
         CREATE TABLE oltp_big (
@@ -904,25 +903,7 @@ ORDER BY id;
             'SELECT count(*) FROM dim_t d1 JOIN dim_t d2 ON d1.grp = d2.grp, oltp_big b1 JOIN oltp_big b2 ON b1.id = b2.id WHERE d1.grp = 1;',
             expect_yaap=True,
         )
-        assert_routing_and_parity(
-            'auto_routing_min_pages_bypasses_small_table_agg',
-            'SELECT grp, count(*), sum(val) FROM user_t GROUP BY grp ORDER BY grp;',
-            expect_yaap=False,
-            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
-        )
-        assert_routing_and_parity(
-            'auto_routing_min_pages_bypasses_small_table_join',
-            'SELECT d.label, count(*) FROM user_t u JOIN dim_t d ON u.grp = d.grp GROUP BY d.label ORDER BY d.label;',
-            expect_yaap=False,
-            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
-        )
-        assert_routing_and_parity(
-            'auto_routing_min_pages_admits_large_table_agg',
-            'SELECT dim_id, count(*) FROM oltp_big GROUP BY dim_id ORDER BY dim_id;',
-            expect_yaap=True,
-            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
-        )
-        print('[PASS] selective_oltp_join_and_auto_routing_min_pages', flush=True)
+        print('[PASS] selective_oltp_join', flush=True)
     finally:
         run_sql(f'DROP SCHEMA IF EXISTS {s1} CASCADE;\nDROP SCHEMA IF EXISTS {s2} CASCADE;')
 

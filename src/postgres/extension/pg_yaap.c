@@ -256,8 +256,8 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	if (!pg_yaap_enabled && !optimizer_only)
 		return;
 
-	if (pg_yaap_trace_hooks)
-		elog(LOG,
+	if (pg_yaap_debug_hooks_enabled())
+		elog(DEBUG2,
 			 "pg_yaap: ExecutorStart pid=%d parallel_worker=%s root=%s nodeTag=%d",
 			 MyProcPid,
 			 IsParallelWorker() ? "on" : "off",

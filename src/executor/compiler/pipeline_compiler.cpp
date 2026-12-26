@@ -63,7 +63,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			};
 		const bool multi_worker =
 			!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-		const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
 			bundle.physical_plan.type_registry,
@@ -76,7 +75,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			nullptr,
 			&compile_reason,
 			multi_worker,
-			partition_probe,
 			requires_runtime_compile ? nullptr : bundle.runtime_partition_prune_fn};
 		yaap::core::FrozenCompiledPlan frozen;
 		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan.root, lctx, root_stream) &&
@@ -99,7 +97,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 		{
 			cache->cached_plan = std::move(frozen);
 			cache->cached_multi_worker = multi_worker;
-			cache->cached_partition_probe = partition_probe;
 		}
 	}
 
@@ -144,15 +141,13 @@ CompileOptimizerPlanWithExternalCtes(
 		!bundle.requires_leader_only &&
 		!force_leader_only &&
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
 	if (external_ctes == nullptr &&
 	    bundle.precompiled_cache != nullptr &&
 	    !bundle.precompiled_cache->cached_plan.empty() &&
-	    bundle.precompiled_cache->cached_multi_worker == multi_worker &&
-	    bundle.precompiled_cache->cached_partition_probe == partition_probe)
+	    bundle.precompiled_cache->cached_multi_worker == multi_worker)
 	{
 		out_param_specs = bundle.precompiled_cache->param_specs;
 		return bundle.precompiled_cache->cached_plan.Clone();
@@ -181,7 +176,6 @@ CompileOptimizerPlanWithExternalCtes(
 		bundle.precompiled_cache.get(),
 		reason_sink,
 		multi_worker,
-		partition_probe,
 		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*bundle.physical_plan.root, lctx, node) || !node.valid())
 	{

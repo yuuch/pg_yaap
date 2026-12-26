@@ -37,24 +37,15 @@ extern "C" void
 pg_yaap_sync_exec_runtime_config(void)
 {
 	pg_yaap::ExecRuntimeConfig cfg{};
-	cfg.trace_hooks = pg_yaap_trace_hooks;
-	cfg.trace_execution_path = pg_yaap_trace_execution_path;
-	cfg.hash_join_partition_probe = pg_yaap_hash_join_partition_probe;
-	cfg.leader_participation = pg_yaap_leader_participation;
+	cfg.trace_hooks = pg_yaap_debug_hooks_enabled();
+	cfg.trace_execution_path = pg_yaap_debug_path_enabled();
 	cfg.jit_mode = static_cast<pg_yaap::ExecJitMode>(pg_yaap_jit_mode);
 	cfg.trace_mode = static_cast<pg_yaap::ExecTraceMode>(pg_yaap_trace_mode);
 	cfg.can_write_server_files = pg_yaap_compat_can_write_server_files();
 	cfg.parallel_max_workers = pg_yaap_parallel_max_workers;
-	cfg.trace_buffer_mb = pg_yaap_trace_buffer_mb;
 	cfg.memory_limit_mb = pg_yaap_memory_limit_mb;
-	cfg.memory_soft_limit_mb = pg_yaap_memory_soft_limit_mb;
-	cfg.dsa_memory_limit_mb = pg_yaap_dsa_memory_limit_mb;
 	cfg.global_memory_limit_mb = pg_yaap_global_memory_limit_mb;
 	cfg.runtime_dsa_tranche_id = pg_yaap_runtime_dsa_tranche_id();
-	if (pg_yaap_jit_provider != nullptr && pg_yaap_jit_provider[0] != '\0')
-		strlcpy(cfg.jit_provider, pg_yaap_jit_provider, sizeof(cfg.jit_provider));
-	else
-		strlcpy(cfg.jit_provider, YAAP_JIT_DEFAULT_PROVIDER, sizeof(cfg.jit_provider));
 	if (pg_yaap_trace_output_dir != nullptr)
 		strlcpy(cfg.trace_output_dir, pg_yaap_trace_output_dir, sizeof(cfg.trace_output_dir));
 	else
@@ -79,14 +70,14 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(saved); }
 		} mcxt_guard{old_context};
 
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap_debug_hooks_enabled())
 		{
 			const int root_tag = queryDesc->plannedstmt->planTree != nullptr
 				? (int) nodeTag(queryDesc->plannedstmt->planTree) : -1;
 			const char *pm_str = queryDesc->plannedstmt->parallelModeNeeded ? "on" : "off";
 			const int op_int = (int) queryDesc->operation;
 			yaap::postgres::InvokePgKernelCall([&]() {
-				elog(LOG,
+				elog(DEBUG2,
 					 "pg_yaap: initialize_plan root_nodeTag=%d parallelModeNeeded=%s operation=%d",
 					 root_tag, pm_str, op_int);
 			});
@@ -117,12 +108,12 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		state->plan_physical_compile_ns = host_meta.timings.physical_compile_ns;
 		if (pg_yaap::PlanContainsRecursiveCte(optimizer_bundle))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const std::string desc = pg_yaap::DescribeOptimizerPlan(optimizer_bundle);
 				const char *desc_cstr = desc.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG,
+					elog(DEBUG2,
 						 "pg_yaap: deferring recursive optimizer plan execution optimizer_plan=%s",
 						 desc_cstr);
 				});
@@ -144,12 +135,12 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		yaap::core::FrozenCompiledPlan compiled_plan;
 		try
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const std::string desc = pg_yaap::DescribeOptimizerPlan(optimizer_bundle);
 				const char *desc_cstr = desc.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG,
+					elog(DEBUG2,
 						 "pg_yaap: lowering optimizer physical plan into compiled pipeline plan optimizer_plan=%s",
 						 desc_cstr);
 				});
@@ -297,8 +288,8 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 	}
 	state->executed = true;
 
-	if (pg_yaap_trace_execution_path)
-		elog(LOG, "pg_yaap_path: path=pipeline detail=yaap_pipeline");
+	if (pg_yaap_debug_path_enabled())
+		elog(DEBUG1, "pg_yaap_path: path=pipeline detail=yaap_pipeline");
 
 	CHECK_FOR_INTERRUPTS();
 	return true;

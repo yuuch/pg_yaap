@@ -404,7 +404,7 @@ GrowJoinTdc(ExecCtx &ctx,
 		new_capacity,
 		required_heap_bytes);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap hashjoin tdc grow old_count=%u old_capacity=%u new_capacity=%u row_width=%u heap_capacity=%u required_heap=%u",
 				old_count,
 				old_tdc->row_capacity,
@@ -954,7 +954,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 				? HashJoinBuildMode::FLAT_PARTITIONED
 				: HashJoinBuildMode::FLAT_SINGLE));
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap hashjoin partitions=%u radix_bits=%u workers=%u mode=%u",
 				payload->build_partition_count,
 				static_cast<unsigned>(payload->radix_bits),
@@ -1255,7 +1255,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		registry[slot].global_key_heap_offset = 0;
 		registry[slot].global_row_heap_offset = 0;
 		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-			ereport(LOG,
+			ereport(DEBUG1,
 				(errmsg("pg_yaap hashjoin registry slot=%d keys=" UINT64_FORMAT " rows=" UINT64_FORMAT,
 					ctx.worker_index,
 					(uint64) state->build_keys_dp,
@@ -2421,7 +2421,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		row_count != pg_atomic_read_u32(&global.build_rows->row_count))
 		YAAP_ERROR("pg_yaap: hash join finalize key/payload row counts diverged");
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap hashjoin finalize build_rows=%u key_width=%u payload_width=%u hash_capacity_pre=%u",
 				row_count,
 				global.build_key_layout != nullptr ? global.build_key_layout->row_width : 0,

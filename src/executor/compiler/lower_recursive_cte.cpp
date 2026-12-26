@@ -310,7 +310,6 @@ CompileRecursiveBranchEpochPlan(
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -357,7 +356,6 @@ CompileExternalMaterializedCteEpochPlan(
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -430,7 +428,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		&yaap::core::DefaultChunkAllocatorOps(), nullptr);
 	const bool multi_worker =
 		!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::map<size_t, ExternalCteSpool> dry_external_ctes;
 	std::string compile_err;
 
@@ -456,7 +453,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			nullptr,
 			&compile_err,
 			multi_worker,
-			partition_probe,
 			nullptr};
 		if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 			return false;
@@ -481,7 +477,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			nullptr,
 			&compile_err,
 			multi_worker,
-			partition_probe,
 			nullptr};
 		if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 			return false;
@@ -625,7 +620,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		nullptr,
 		&compile_err,
 		multi_worker,
-		partition_probe,
 		nullptr};
 	if (!CompileOptimizerNode(*bundle.physical_plan.root, root_lctx, root_stream) ||
 	    !root_stream.valid() ||

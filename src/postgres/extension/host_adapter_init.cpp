@@ -25,12 +25,12 @@ static_assert(sizeof(Oid) == sizeof(uint32_t), "ExecHostTypeOps assumes 32-bit O
 void
 HostTraceLog(const char *msg) noexcept
 {
-	if (!pg_yaap_trace_hooks || msg == nullptr)
+	if (!pg_yaap_debug_hooks_enabled() || msg == nullptr)
 		return;
 	try
 	{
 		yaap::postgres::InvokePgKernelCall([msg]() {
-			elog(LOG, "%s", msg);
+			elog(DEBUG2, "%s", msg);
 		});
 	}
 	catch (...)
@@ -41,7 +41,7 @@ HostTraceLog(const char *msg) noexcept
 bool
 HostTraceEnabled()
 {
-	return pg_yaap_trace_hooks;
+	return pg_yaap_debug_hooks_enabled();
 }
 
 uint32_t

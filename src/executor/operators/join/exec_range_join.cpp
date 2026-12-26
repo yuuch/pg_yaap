@@ -1109,7 +1109,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	global.payload->finalized = true;
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 		        (errmsg("pg_yaap rangejoin finalize mode=%u build_rows=%u payload_width=%u",
 		                static_cast<unsigned>(n_preds_),
 		                M,
