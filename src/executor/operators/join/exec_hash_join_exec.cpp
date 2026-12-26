@@ -1019,7 +1019,7 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 		join_state.batch_dp = batch_dp;
 		RefreshCachedBatchView(ctx.dsa, join_state, mode);
 	}
-	if (!join_state.fast_probe.initialized)
+	if (!join_state.fast_probe.IsInitialized())
 		InitializeHashJoinOutputState(ctx, *this, join_state, mode);
 
 	const HashJoinBatch *const batch = join_state.cached_batch;
@@ -1822,7 +1822,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	}
 	if (probe_mode == HashJoinProbeMode::PAIRED_BATCH &&
 		!null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
-		op_state.fast_probe.fast_batch_enabled &&
+		op_state.fast_probe.FastBatchEnabled() &&
 	    TryFastBatchHashJoinProbe(ctx,
 			op_state.fast_probe,
 			batch->row_count,
