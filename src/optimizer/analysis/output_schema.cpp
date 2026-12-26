@@ -54,8 +54,8 @@ CollectOutputTables(const LogicalOperator *op, std::set<size_t> &table_indexes)
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
-			if (join->has_mark_index)
-				table_indexes.insert(join->mark_index.index);
+			if (join->mark_index.has_value())
+				table_indexes.insert(join->mark_index->index);
 			for (const auto &child : op->children)
 				CollectOutputTables(child.get(), table_indexes);
 			return;
@@ -149,8 +149,8 @@ CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out)
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (!join->children.empty() && join->children[0])
 				CollectExposedOutputTables(join->children[0].get(), out);
-			if (join->has_mark_index)
-				out.insert(join->mark_index.index);
+			if (join->mark_index.has_value())
+				out.insert(join->mark_index->index);
 			if (join->join_type != JOIN_SEMI &&
 				join->join_type != JOIN_ANTI &&
 				join->join_type != JOIN_MARK &&
@@ -549,8 +549,8 @@ FindMaxTableIndex(const LogicalOperator *op) noexcept
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
-			if (join->has_mark_index)
-				bump(join->mark_index);
+			if (join->mark_index.has_value())
+				bump(*join->mark_index);
 			break;
 		}
 		default:

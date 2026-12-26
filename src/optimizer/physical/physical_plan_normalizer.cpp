@@ -60,8 +60,8 @@ void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
 			break;
 		case PhysicalOperatorType::HASH_JOIN: {
 			const auto& hj = static_cast<const PhysicalHashJoin&>(op);
-			if (hj.has_mark_index) {
-				bump(hj.mark_index);
+			if (hj.mark_index.has_value()) {
+				bump(*hj.mark_index);
 			}
 			break;
 		}
@@ -1270,9 +1270,9 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			}
 			const bool semi_or_anti = (join.join_type == JOIN_SEMI || join.join_type == JOIN_ANTI);
 			const bool mark_join = (join.join_type == JOIN_MARK);
-			const bool has_valid_mark = mark_join && join.has_mark_index;
+			const bool has_valid_mark = mark_join && join.mark_index.has_value();
 			const bool scalar_delim = (join.delim_join && join.join_type == JOIN_SINGLE);
-			const ColumnBinding mark_ref{join.mark_index, ProjectionIndex{0}};
+			const ColumnBinding mark_ref{has_valid_mark ? *join.mark_index : TableIndex{static_cast<size_t>(-1)}, ProjectionIndex{0}};
 			bool had_mark_output = false;
 			if (has_valid_mark) {
 				for (const auto& oc : join.outputs) {

@@ -547,7 +547,7 @@ PinBatchSegments(ExecCtx &ctx,
 		return;
 	auto *segments = static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
 	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 	while (HybridLive(ctx, p)) {
 		const uint32_t idx = pg_atomic_fetch_add_u32(&batch->next_pin, 1);
 		if (idx >= batch->segment_count)

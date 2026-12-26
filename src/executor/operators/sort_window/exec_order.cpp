@@ -1624,18 +1624,22 @@ ExecOrder::GetGlobalSourceState(ExecCtx &ctx)
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = shared_payload_dp_;
 
-	state->has_limit = has_limit_;
-	state->limit_count = has_limit_ ? limit_count_ : 0;
-	state->limit_offset = limit_offset_;
-	state->limit_with_ties = limit_with_ties_;
+	bool eff_has_limit = has_limit_;
+	uint64_t eff_limit_count = has_limit_ ? limit_count_ : 0;
 	if (limit_param_slot_ != UINT16_MAX)
 	{
 		bool is_null = false;
 		uint64_t val = 0;
 		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, false, is_null, val);
-		state->has_limit = !is_null;
-		state->limit_count = is_null ? 0 : val;
+		eff_has_limit = !is_null;
+		eff_limit_count = is_null ? 0 : val;
 	}
+	Assert(!limit_with_ties_ || has_limit_ || limit_param_slot_ != UINT16_MAX);
+	state->limit_mode = !eff_has_limit
+		? OrderLimitMode::NONE
+		: (limit_with_ties_ ? OrderLimitMode::WITH_TIES : OrderLimitMode::EXACT);
+	state->limit_count = eff_has_limit ? eff_limit_count : 0;
+	state->limit_offset = limit_offset_;
 	if (offset_param_slot_ != UINT16_MAX)
 	{
 		bool is_null = false;
@@ -1675,7 +1679,8 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	if (!local.initialized)
 	{
 		local.initialized = true;
-		if (shared->total_rows == 0 || (global.has_limit && global.limit_count == 0))
+		if (shared->total_rows == 0 ||
+		    (global.limit_mode != OrderLimitMode::NONE && global.limit_count == 0))
 		{
 			local.done = true;
 			return SourceResultType::FINISHED;
@@ -1868,7 +1873,7 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 	{
 		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		if (!global.limit_with_ties && global.has_limit &&
+		if (global.limit_mode == OrderLimitMode::EXACT &&
 		    local.emitted_rows >= global.limit_count)
 		{
 			local.done = true;
@@ -1907,7 +1912,7 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 		Gather(layout, tdc, row, out, out.count++);
 		++local.emitted_rows;
 
-		if (global.limit_with_ties && global.has_limit &&
+		if (global.limit_mode == OrderLimitMode::WITH_TIES &&
 		    local.emitted_rows == global.limit_count && local.tie_anchor == nullptr)
 		{
 			const uint32_t heap_bytes = TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row);

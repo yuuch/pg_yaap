@@ -30,7 +30,7 @@ public:
 	YaapSpillStore(const YaapSpillStore &) = delete;
 	YaapSpillStore &operator=(const YaapSpillStore &) = delete;
 
-	void AttachSharedFileSet(SharedFileSet *fileset, const char *file_prefix);
+	void AttachSharedFileSet(SharedFileSet *fileset);
 	void SetSharedFileName(const char *file_name);
 	void DeleteSharedFile(const char *file_name);
 	bool HasOpenStorage() const;

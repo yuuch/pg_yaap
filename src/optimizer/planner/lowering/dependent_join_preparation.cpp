@@ -65,13 +65,13 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 				 op->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 				 op->children[0]->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
 				const auto *mj = static_cast<const LogicalComparisonJoin *>(op->children[0].get());
-				if (mj->join_type == JOIN_MARK && mj->has_mark_index && !mj->invert_result &&
+				if (mj->join_type == JOIN_MARK && mj->mark_index.has_value() && !mj->invert_result &&
 					mj->children.size() == 2 &&
 					IsSubtreeStaticallyEmpty(mj->children[1].get(), false)) {
 					for (const auto &e : exprs) {
 						if (e && e->type == ExpressionType::BOUND_COLUMN_REF &&
 							static_cast<const BoundColumnRefExpression *>(e.get())
-									->binding.table_index.index == mj->mark_index.index) {
+									->binding.table_index.index == mj->mark_index->index) {
 							allow_top_throwing = false;
 							break;
 						}
@@ -549,7 +549,7 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 			if (node->children.size() != 2 || !node->children[0] || !node->children[1]) {
 				return;
 			}
-			if (j->join_type == JOIN_SINGLE && !j->dependent && !j->has_mark_index && j->conditions.empty()) {
+			if (j->join_type == JOIN_SINGLE && !j->dependent && !j->mark_index.has_value() && j->conditions.empty()) {
 				HoistUncorrelatedSingleJoinsFromSpine(node->children[0],
 													  spine_root,
 													  outer_tables,

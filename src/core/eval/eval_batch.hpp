@@ -85,6 +85,12 @@ private:
 
 inline constexpr uint16_t kMaxMaskChunkRows = kDefaultChunkCapacity;
 
+enum class MaskFrameKind : uint8_t {
+	CASE_OR_COALESCE = 0,
+	BOOL_AND         = 1,
+	BOOL_OR          = 2,
+};
+
 struct MaskFrame : public CoreHostObject {
 	uint16_t remaining[kMaxMaskChunkRows];
 	uint16_t taken[kMaxMaskChunkRows];
@@ -93,6 +99,7 @@ struct MaskFrame : public CoreHostObject {
 	const uint16_t *parent_override = nullptr;
 	uint16_t parent_count = 0;
 	bool parent_partial = false;
+	MaskFrameKind kind = MaskFrameKind::CASE_OR_COALESCE;
 	uint16_t out_slot = 0;
 };
 

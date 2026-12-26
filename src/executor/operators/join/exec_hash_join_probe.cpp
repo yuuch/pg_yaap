@@ -79,7 +79,7 @@ struct ProbeSourceLocal final : LocalSourceState {
 		, probe_arena(probe_arena_dp)
 		, spill(ctx.mcxt) {
 		if (ctx.control != nullptr)
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 
 	void ReleaseReads() {
@@ -276,7 +276,7 @@ buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeWriterLoca
 		return nullptr;
 	if (!local.spill_store) {
 		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
-		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return local.spill_store.get();
 }

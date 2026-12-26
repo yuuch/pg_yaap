@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace pg_yaap {
@@ -205,10 +206,42 @@ struct RecursiveLoweringSession {
 	pipeline::recursive::RecursiveSpoolTracker &tracker;
 	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	std::map<size_t, ExternalCteSpool> external_ctes;
-	bool params_published = false;
-	size_t published_param_count = 0;
+	std::optional<std::vector<yaap::core::RuntimeParamSpec>> published_param_specs;
 	std::string compile_error{};
 };
+
+bool
+RuntimeParamSpecsEqual(const std::vector<yaap::core::RuntimeParamSpec> &a,
+                       const std::vector<yaap::core::RuntimeParamSpec> &b) noexcept
+{
+	if (a.size() != b.size())
+		return false;
+	for (size_t i = 0; i < a.size(); ++i)
+	{
+		if (a[i].kind != b[i].kind ||
+		    a[i].slot_idx != b[i].slot_idx ||
+		    a[i].param_id_or_op != b[i].param_id_or_op ||
+		    a[i].host_type_tag != b[i].host_type_tag ||
+		    a[i].typmod != b[i].typmod ||
+		    a[i].collation_tag != b[i].collation_tag ||
+		    !a[i].target_type.ExactEquals(b[i].target_type))
+			return false;
+	}
+	return true;
+}
+
+bool
+EnsureRecursiveParamsPublished(RecursiveLoweringSession &sess,
+                               const std::vector<yaap::core::RuntimeParamSpec> &specs)
+{
+	if (sess.published_param_specs.has_value() &&
+	    RuntimeParamSpecsEqual(*sess.published_param_specs, specs))
+		return true;
+	if (!BindAndPublishRuntimeParams(sess.query_desc, sess.state, sess.bundle.type_registry, specs))
+		return false;
+	sess.published_param_specs = specs;
+	return true;
+}
 
 bool MaterializeRecursiveSubtree(const yaap::PhysicalOperator *op, RecursiveLoweringSession &sess);
 
@@ -243,13 +276,8 @@ CompileBranchPlan(const yaap::PhysicalOperator &branch_op,
 		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
-	if (!sess.params_published || param_collector.specs.size() != sess.published_param_count)
-	{
-		if (!BindAndPublishRuntimeParams(sess.query_desc, sess.state, sess.bundle.type_registry, param_collector.specs))
-			return yaap::core::FrozenCompiledPlan{};
-		sess.params_published = true;
-		sess.published_param_count = param_collector.specs.size();
-	}
+	if (!EnsureRecursiveParamsPublished(sess, param_collector.specs))
+		return yaap::core::FrozenCompiledPlan{};
 
 	if (!WrapBranchAsMaterializeSink(br, builder, expected_bindings, target_schema, scan_layout))
 		return yaap::core::FrozenCompiledPlan{};
@@ -316,13 +344,8 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte,
 		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return false;
-	if (!sess.params_published || param_collector.specs.size() != sess.published_param_count)
-	{
-		if (!BindAndPublishRuntimeParams(sess.query_desc, sess.state, sess.bundle.type_registry, param_collector.specs))
-			return false;
-		sess.params_published = true;
-		sess.published_param_count = param_collector.specs.size();
-	}
+	if (!EnsureRecursiveParamsPublished(sess, param_collector.specs))
+		return false;
 
 	std::vector<ColumnRef> materialize_cols;
 	std::vector<ColumnSchema> cte_output_schema;
@@ -611,19 +634,16 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 				};
 
 			RecursiveLoweringSession sess{
-				queryDesc, state, bundle, runner, tracker, &runtime_resolver, {}, false, 0, {}};
+				queryDesc, state, bundle, runner, tracker, &runtime_resolver, {}, std::nullopt, {}};
 
 			if (bundle.precompiled_cache != nullptr)
 			{
-				if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry,
-				                                 bundle.precompiled_cache->param_specs))
+				if (!EnsureRecursiveParamsPublished(sess, bundle.precompiled_cache->param_specs))
 				{
 					if (failure_reason != nullptr)
 						*failure_reason = "pg_yaap: failed to bind runtime parameters for recursive CTE";
 					return false;
 				}
-				sess.params_published = true;
-				sess.published_param_count = bundle.precompiled_cache->param_specs.size();
 			}
 
 			if (!MaterializeRecursiveSubtree(bundle.physical_plan.get(), sess))

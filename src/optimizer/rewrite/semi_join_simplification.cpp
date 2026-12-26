@@ -304,7 +304,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 						}
 					}
 				}
-				if (j->join_type == JOIN_SINGLE && !j->has_mark_index)
+				if (j->join_type == JOIN_SINGLE && !j->mark_index.has_value())
 				{
 					std::set<size_t> left_needed;
 					for (size_t t : left_tables)

@@ -273,7 +273,6 @@ BuildDependentJoin(QueryBinder &binder,
 	if (join->join_type == yaap::JOIN_MARK)
 	{
 		join->mark_index = binder.GenerateTableIndex();
-		join->has_mark_index = true;
 	}
 
 	std::set<size_t> left_tables;
@@ -765,7 +764,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				}
 				auto join_plan = BuildDependentJoin(binder, std::move(plan), subquery, false);
 				auto *join = static_cast<yaap::LogicalComparisonJoin *>(join_plan.get());
-				if (!join->has_mark_index)
+				if (!join->mark_index.has_value())
 					return false;
 				if (guard_expr != nullptr)
 				{
@@ -780,7 +779,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					}
 				}
 				expression = std::make_unique<yaap::BoundColumnRefExpression>(
-					yaap::ColumnBinding{join->mark_index, yaap::ProjectionIndex{0}},
+					yaap::ColumnBinding{*join->mark_index, yaap::ProjectionIndex{0}},
 					"subquery", "mark", LogicalType::Boolean());
 				plan = std::move(join_plan);
 				return true;

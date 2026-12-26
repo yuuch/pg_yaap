@@ -1106,7 +1106,7 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 				{
 					if (!spill_attached)
 					{
-						spill_storage.AttachSharedFileSet(spill_fileset, nullptr);
+						spill_storage.AttachSharedFileSet(spill_fileset);
 						spill_ptr = &spill_storage;
 						spill_attached = true;
 					}

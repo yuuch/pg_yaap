@@ -70,8 +70,8 @@ CollectDefinedTableIndexes(const LogicalOperator *op, std::set<size_t> &out)
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
-			if (join->has_mark_index) {
-				out.insert(join->mark_index.index);
+			if (join->mark_index.has_value()) {
+				out.insert(join->mark_index->index);
 			}
 			break;
 		}

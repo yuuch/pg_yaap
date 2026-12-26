@@ -410,7 +410,7 @@ PushSelectiveSemiJoinsDown(
 		plan->children.size() != 2)
 		return plan;
 	auto *semi = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (semi->join_type != JOIN_SEMI || semi->dependent || semi->has_mark_index ||
+	if (semi->join_type != JOIN_SEMI || semi->dependent || semi->mark_index.has_value() ||
 		semi->children[0] == nullptr || semi->children[1] == nullptr)
 		return plan;
 

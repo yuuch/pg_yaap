@@ -83,7 +83,7 @@ EnsureMaterializeSpillStore(ExecCtx &ctx, std::unique_ptr<buffer::YaapSpillStore
 	if (!slot)
 	{
 		slot = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
-		slot->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+		slot->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return slot.get();
 }

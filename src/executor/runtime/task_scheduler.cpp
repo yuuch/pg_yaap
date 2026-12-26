@@ -658,8 +658,8 @@ TaskScheduler::FinishEvent(EventId id)
 			ctx_.control->active_exclusive_run = INVALID_EVENT_ID;
 	}
 
-	if (Stopping(ctx_.control))
-		return;
+	/* Keep event phase, successor dependencies, and events_remaining in sync
+	 * even when Stopping() is set so no event is left half-finished. */
 	event.phase = SharedEventPhase::FINISHED;
 	event.completed_by = ctx_.worker_index;
 	YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_FINISH,

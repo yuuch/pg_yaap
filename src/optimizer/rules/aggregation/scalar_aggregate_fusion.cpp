@@ -878,7 +878,7 @@ IsUnconditionalSingleJoin(const LogicalOperator *op) noexcept
 	const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 	return join->join_type == JOIN_SINGLE &&
 		   !join->dependent &&
-		   !join->has_mark_index &&
+		   !join->mark_index.has_value() &&
 		   !join->null_keys_match &&
 		   join->conditions.empty();
 }

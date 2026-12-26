@@ -436,7 +436,6 @@ TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator> &root,
 	auto plain_join = std::make_unique<LogicalComparisonJoin>(plain_join_type);
 	plain_join->dependent = false;
 	plain_join->mark_index = delim->mark_index;
-	plain_join->has_mark_index = delim->has_mark_index;
 	plain_join->invert_result = delim->invert_result;
 	plain_join->estimated_cardinality = delim->estimated_cardinality;
 	plain_join->conditions = std::move(delim->conditions);
