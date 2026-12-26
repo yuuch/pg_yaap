@@ -17,6 +17,7 @@ extern "C" {
 #include "runtime/pipeline.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "runtime/shared_channel_state.hpp"
 
 namespace pg_yaap {
 namespace pipeline {

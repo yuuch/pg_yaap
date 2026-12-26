@@ -21,7 +21,7 @@ namespace pg_yaap {
 
 struct ExternalCteSpool {
 	pipeline::TupleDataLayoutSpec       layout{};
-	dsa_pointer                         payload_dp = InvalidDsaPointer;
+	uint64_t                            payload_dp = 0;
 	uint64_t                            external_key = 0;
 	std::vector<pipeline::ColumnSchema> output_schema;
 	uint32_t                            estimated_groups = 0;

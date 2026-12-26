@@ -257,7 +257,7 @@ yaap_executor_compiler = static_library(
   'yaap_executor_compiler',
   yaap_executor_compiler_sources,
   include_directories: pg_yaap_inc,
-  cpp_args: common_cpp_args_no_force_inc,
+  cpp_args: yaap_core_cpp_args,
   install: false,
 )
 

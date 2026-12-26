@@ -129,37 +129,37 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/ lower sublayers (util, types, vector, eval, functions) must not depend on expression/ or plan/" \
-  '#include\s+[<"](\.\./)*(core/)?(expression|plan)/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?(expression|plan)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/ src/core/vector/ src/core/eval/ src/core/functions/
 
 check_zero_matches \
   "src/core/ lower sublayers (util, types, vector, eval) must not depend on functions/" \
-  '#include\s+[<"](\.\./)*(core/)?functions/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?functions/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/ src/core/vector/ src/core/eval/
 
 check_zero_matches \
   "src/core/ base sublayers (util, types) must not depend on vector/ or eval/" \
-  '#include\s+[<"](\.\./)*(core/)?(vector|eval)/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?(vector|eval)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/
 
 check_zero_matches \
   "src/core/util/ must not depend on src/core/types/" \
-  '#include\s+[<"](\.\./)*(core/)?types/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?types/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/
 
 check_zero_matches \
   "src/core/vector/ must not depend on src/core/eval/" \
-  '#include\s+[<"](\.\./)*(core/)?eval/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?eval/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/vector/
 
 check_zero_matches \
   "src/core/expression/ must not depend on plan/" \
-  '#include\s+[<"](\.\./)*(core/)?plan/' \
+  '#\s*include\s+[<"](\.\./)*(core/)?plan/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/expression/
 
@@ -222,124 +222,124 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/ and src/optimizer/ must not depend on src/executor/ or src/postgres/" \
-  '#include\s+[<"](\.\./)*(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
+  '#\s*include\s+[<"](\.\./)*(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/ src/optimizer/
 
 check_zero_matches \
   "src/executor/ runtime & kernel modules (excluding compiler/) must not depend on compiler/ or optimizer/" \
-  '#include\s+[<"](\.\./)*(executor/)?(compiler|optimizer)/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?(compiler|optimizer)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/compiler/**' \
   src/executor/
 
 check_zero_matches \
   "src/executor/runtime/ (excluding operator_factory.cpp) must not depend on operators/" \
-  '#include\s+[<"](\.\./)*(executor/)?operators/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?operators/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/runtime/operator_factory.cpp' \
   src/executor/runtime/
 
 check_zero_matches \
   "src/executor/compiler/ must not depend on operators/" \
-  '#include\s+[<"](\.\./)*(executor/)?operators/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?operators/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/
 
 check_zero_matches \
   "src/executor/ lower modules (common, vector, buffer_manager, row_store) must not depend on operators/, runtime/, or compiler/" \
-  '#include\s+[<"](\.\./)*(executor/)?(operators|runtime|compiler)/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?(operators|runtime|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ src/executor/vector/ src/executor/buffer_manager/ src/executor/row_store/
 
 check_zero_matches \
   "src/executor/common/ must not depend on vector/, buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
-  '#include\s+[<"](\.\./)*(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/
 
 check_zero_matches \
   "src/executor/vector/ must not depend on buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
-  '#include\s+[<"](\.\./)*(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/vector/
 
 check_zero_matches \
   "src/executor/buffer_manager/ must not depend on row_store/, vector/, runtime/, operators/, or compiler/" \
-  '#include\s+[<"](\.\./)*(executor/)?(row_store|vector|runtime|operators|compiler)/' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?(row_store|vector|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/buffer_manager/
 
 check_zero_matches \
   "src/executor/ must not depend on postgres/{binding,catalog,functions,routing,extension}/ or type_binder.hpp" \
-  '#include\s+[<"](\.\./)*(postgres/(binding|catalog|functions|routing|extension)/|postgres/types/type_binder\.hpp)' \
+  '#\s*include\s+[<"](\.\./)*(postgres/(binding|catalog|functions|routing|extension)/|postgres/types/type_binder\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/
 
 check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \
-  '#include\s+[<"](\.\./)*(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
+  '#\s*include\s+[<"](\.\./)*(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/postgres/
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
+  '(postgres/extension/|#\s*include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
 
 check_zero_matches \
   "src/postgres/compat/ and src/postgres/types/ must not depend on higher postgres sublayers or YAAP optimizer" \
-  '#include\s+[<"](\.\./)*(postgres/(functions|catalog|binding|routing|extension)/|optimizer/.*\.hpp)' \
+  '#\s*include\s+[<"](\.\./)*(postgres/(functions|catalog|binding|routing|extension)/|optimizer/.*\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/compat/ src/postgres/types/
 
 check_zero_matches \
   "src/postgres/compat/ must not depend on src/postgres/types/" \
-  '#include\s+[<"](\.\./)*postgres/types/' \
+  '#\s*include\s+[<"](\.\./)*postgres/types/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/compat/
 
 check_zero_matches \
   "src/postgres/functions/ must not depend on catalog/, binding/, routing/, extension/, or YAAP optimizer" \
-  '#include\s+[<"](\.\./)*(postgres/(catalog|binding|routing|extension)/|optimizer/)' \
+  '#\s*include\s+[<"](\.\./)*(postgres/(catalog|binding|routing|extension)/|optimizer/)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/functions/
 
 check_zero_matches \
   "src/postgres/catalog/ must not depend on binding/, routing/, or extension/" \
-  '#include\s+[<"](\.\./)*postgres/(binding|routing|extension)/' \
+  '#\s*include\s+[<"](\.\./)*postgres/(binding|routing|extension)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/catalog/
 
 check_zero_matches \
   "src/postgres/binding/ must not depend on routing/, extension/, or direct heap/buffer/prosupport internals" \
-  '(#include\s+[<"](\.\./)*postgres/(routing|extension)/|access/heapam\.h|access/tableam\.h|storage/bufmgr\.h|nodes/supportnodes\.h)' \
+  '(#\s*include\s+[<"](\.\./)*postgres/(routing|extension)/|access/heapam\.h|access/tableam\.h|storage/bufmgr\.h|nodes/supportnodes\.h)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/binding/
 
 check_zero_matches \
   "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers)" \
-  '#include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
+  '#\s*include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/routing/
 
 check_zero_matches \
   "src/postgres/extension/pg_yaap.c must stay a thin hook dispatcher without catalog, clause-walker, or tuplestore internals" \
-  '#include\s+[<"](\.\./)*(access/table\.h|access/relation\.h|catalog/pg_index\.h|optimizer/clauses\.h|utils/syscache\.h|utils/lsyscache\.h|utils/tuplestore\.h)[>"]' \
+  '#\s*include\s+[<"](\.\./)*(access/table\.h|access/relation\.h|catalog/pg_index\.h|optimizer/clauses\.h|utils/syscache\.h|utils/lsyscache\.h|utils/tuplestore\.h)[>"]' \
   src/postgres/extension/pg_yaap.c
 
 check_zero_matches \
   "Removed src/optimizer/logical/ directory must not be included anywhere" \
-  '#include\s+[<"](\.\./)*(optimizer/)?logical/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?logical/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
 
 check_zero_matches \
   "Root src/optimizer/ base headers must not depend on internal optimizer sublayers" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(analysis|rewrite|statistics|rules|planner|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(analysis|rewrite|statistics|rules|planner|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/optimizer/analysis/**' \
   --glob '!src/optimizer/rewrite/**' \
@@ -351,37 +351,37 @@ check_zero_matches \
 
 check_zero_matches \
   "src/optimizer/analysis/ (Layer 1, read-only) must not depend on rewrite/, statistics/, rules/, planner/, or physical/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/analysis/
 
 check_zero_matches \
   "src/optimizer/rewrite/ (Layer 2a, shared IR rewriters) must not depend on statistics/, rules/, planner/, or physical/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(statistics|rules|planner|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(statistics|rules|planner|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/rewrite/
 
 check_zero_matches \
   "src/optimizer/statistics/ (Layer 2b) must not depend on rewrite/, rules/, planner/, or physical/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|rules|planner|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(rewrite|rules|planner|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/statistics/
 
 check_zero_matches \
   "src/optimizer/rules/ (Layer 3a) must not depend on planner/ or physical/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(planner|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(planner|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/rules/
 
 check_zero_matches \
   "src/optimizer/planner/ (Layer 3b) must not depend on rules/ or physical/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(rules|physical)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(rules|physical)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/planner/
 
 check_zero_matches \
   "src/optimizer/physical/ (Layer 4) must only depend on root optimizer interfaces and analysis/ (not rewrite/, statistics/, rules/, or planner/)" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner)/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/physical/
 
@@ -399,13 +399,13 @@ check_zero_matches \
 
 check_zero_matches \
   "src/postgres/ must not include internal optimizer/statistics/ headers (use Layer-0 optimizer/stats_provider.hpp DTOs)" \
-  '#include\s+[<"](\.\./)*optimizer/statistics/' \
+  '#\s*include\s+[<"](\.\./)*optimizer/statistics/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/
 
 check_zero_matches \
   "optimizer_rule.hpp and subtree_rewrite.hpp belong strictly to src/optimizer/rules/" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(rules/)?(optimizer_rule|subtree_rewrite)\.hpp' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(rules/)?(optimizer_rule|subtree_rewrite)\.hpp' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/optimizer/rules/**' \
   src/
@@ -415,7 +415,7 @@ check_peer_rule_isolation() {
 import os, re, sys
 
 rule_cls_pat = re.compile(r':\s*public\s+OptimizerRule\b')
-inc_pat = re.compile(r'^\s*#include\s+"([^"]+)"')
+inc_pat = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 
 rule_headers = {"optimizer/rules/logical_optimizer.hpp"}
 dir_rule_counts = {}
@@ -487,13 +487,13 @@ check_peer_rule_isolation
 
 check_zero_matches \
   "Removed optimizer compatibility forwarding headers, physical workarounds, and rules/expression/ paths must not be included anywhere" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(planner/planner_normalizer\.hpp|planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/|rules/predicate/empty_result_propagation\.hpp)' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?(planner/planner_normalizer\.hpp|planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/|rules/predicate/empty_result_propagation\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
 
 check_zero_matches \
   "LogicalOptimizer driver must schedule only explicit OptimizerRule passes (no direct optimizer/rewrite/ includes)" \
-  '#include\s+[<"](\.\./)*(optimizer/)?rewrite/' \
+  '#\s*include\s+[<"](\.\./)*(optimizer/)?rewrite/' \
   src/optimizer/rules/logical_optimizer.hpp src/optimizer/rules/logical_optimizer.cpp
 
 check_zero_matches \
@@ -511,7 +511,7 @@ check_filter_pushdown_single_responsibility() {
   fpj_lines="$(wc -l < "${fpj_cpp}" | tr -d ' ')"
   total_lines=$((fp_lines + fpj_lines))
   if [[ "${total_lines}" -gt "${max_combined_lines}" ]]; then
-    echo "FAIL: ${fp_cpp} (${fp_lines}) + ${fpj_cpp} (${fpj_lines}) = ${total_lines} lines (budget <= ${max_combined_lines}); keep non-pushdown rewrites in dedicated OptimizerRule passes" >&2
+    echo "FAIL: ${fp_cpp} (${fp_lines}) + ${fpj_cpp} (${fpj_cpp} lines = ${fpj_lines}) = ${total_lines} lines (budget <= ${max_combined_lines}); keep non-pushdown rewrites in dedicated OptimizerRule passes" >&2
     return 1
   fi
   return 0
@@ -604,7 +604,7 @@ check_c_header_extern_c_guards() {
   python3 - <<'PYEOF'
 import os, re, sys
 
-pg_inc = re.compile(r'^\s*#include\s+"postgres\.h"')
+pg_inc = re.compile(r'^\s*#\s*include\s+"postgres\.h"')
 extern_c = re.compile(r'extern\s+"C"\s*\{')
 violations = []
 
@@ -704,7 +704,7 @@ check_zero_matches \
 
 check_zero_matches \
   "Edge deform/codec headers (vector/pg_data_chunk.hpp, vector/data_chunk_deform.hpp) are restricted to executor/vector/ and executor/operators/{scan,sink}/" \
-  '#include\s+[<"](\.\./)*(executor/)?vector/(pg_data_chunk|data_chunk_deform)\.hpp[>"]' \
+  '#\s*include\s+[<"](\.\./)*(executor/)?vector/(pg_data_chunk|data_chunk_deform)\.hpp[>"]' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/vector/**' \
   --glob '!src/executor/operators/scan/**' \
@@ -720,7 +720,7 @@ check_zero_matches \
 
 check_zero_matches \
   "Non-edge executor modules and compiler/ must not include postgres/types/* (use core/types/codec_spec.hpp or common/exec_host_ops.hpp)" \
-  '#include\s+[<"](\.\./)*postgres/types/' \
+  '#\s*include\s+[<"](\.\./)*postgres/types/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ \
   src/executor/buffer_manager/ \
@@ -734,13 +734,22 @@ check_zero_matches \
 
 check_zero_matches \
   "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, or mutable runtime/row_store/buffer_manager headers)" \
-  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
+  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#\s*include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval|shared_channel_state|runtime_filter_state)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/
 
 check_zero_matches \
+  "src/executor/compiler/, src/executor/runtime/plan/, and tuple_data_layout.{hpp,cpp} must have ZERO PostgreSQL headers, typedefs, or macros" \
+  '(postgres\.h|pg_yaap_postgres\.h|utils/dsa\.h|utils/errcodes\.h|PG_VERSION_NUM|\bOid\b|\bInvalidOid\b|\bOidIsValid\b|\bRegProcedure\b|\bdsa_pointer\b|\bInvalidDsaPointer\b|\bDsaPointerIsValid\b|\bDatum\b|\bBlockNumber\b|\bOffsetNumber\b|\bFLEXIBLE_ARRAY_MEMBER\b|\bAssert\b|ERRCODE_|\bYAAP_ERROR\b|\bYAAP_ERROR_CODE\b|\bInvokePgKernelCall\b)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/compiler/ \
+  src/executor/runtime/plan/ \
+  src/executor/row_store/tuple_data_layout.hpp \
+  src/executor/row_store/tuple_data_layout.cpp
+
+check_zero_matches \
   "Host-neutral contract headers (codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
-  '#include\s+[<"](postgres\.h|postgres/compat/pg_yaap_postgres\.h|varatt\.h|utils/|catalog/|access/|storage/|nodes/)' \
+  '#\s*include\s+[<"](postgres\.h|postgres/compat/pg_yaap_postgres\.h|varatt\.h|utils/|catalog/|access/|storage/|nodes/)' \
   src/core/types/codec_spec.hpp \
   src/postgres/types/pg_codec_spec.hpp \
   src/executor/common/exec_runtime_config.hpp \
@@ -751,7 +760,7 @@ check_non_edge_executor_pg_headers() {
   python3 - <<'PYEOF'
 import os, re, sys
 
-inc_pat = re.compile(r'^\s*#include\s+[<"]([^>"]+)[>"]')
+inc_pat = re.compile(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]')
 
 STD_SYSTEM_HEADERS = {
     "algorithm", "arm_neon.h", "array", "atomic", "cassert", "cctype",
@@ -762,20 +771,15 @@ STD_SYSTEM_HEADERS = {
     "iterator", "limits", "list", "map", "memory", "mutex", "new",
     "numeric", "optional", "pthread.h", "queue", "set", "sstream",
     "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
-    "string", "string.h", "string_view", "sys/mman.h", "sys/stat.h",
-    "sys/time.h", "sys/types.h", "time.h", "tuple", "type_traits",
-    "unistd.h", "unordered_map", "unordered_set", "utility", "variant",
-    "vector",
+    "string", "string.h", "string_view", "sys/mman.h", "sys/resource.h",
+    "sys/stat.h", "sys/time.h", "sys/types.h", "time.h", "tuple",
+    "type_traits", "unistd.h", "unordered_map", "unordered_set", "utility",
+    "variant", "vector",
 }
 
 PROJECT_INCLUDE_ROOTS = ("src", "src/executor", "src/optimizer", "src/core")
 
-COMPILER_ALLOWED_PG_HEADERS = {
-    "postgres.h",
-    "postgres/compat/pg_yaap_postgres.h",
-    "utils/dsa.h",
-    "utils/errcodes.h",
-}
+ZERO_PG_ALLOWED_HEADERS = set()
 
 NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres.h",
@@ -799,6 +803,49 @@ NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "storage/spin.h",
 }
 
+RUNTIME_ALLOWED_PG_HEADERS = {
+    "access/parallel.h",
+    "access/xact.h",
+    "catalog/namespace.h",
+    "executor/execdesc.h",
+    "executor/executor.h",
+    "executor/instrument.h",
+    "libpq/pqsignal.h",
+    "miscadmin.h",
+    "pgstat.h",
+    "port/atomics.h",
+    "portability/instr_time.h",
+    "postgres.h",
+    "postgres/compat/pg_chunk_allocator.hpp",
+    "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/compat/pg_server_priv.h",
+    "postgres/compat/pg_yaap_postgres.h",
+    "postmaster/bgworker.h",
+    "storage/dsm.h",
+    "storage/fd.h",
+    "storage/ipc.h",
+    "storage/latch.h",
+    "storage/lmgr.h",
+    "storage/lwlock.h",
+    "storage/proc.h",
+    "storage/procarray.h",
+    "storage/s_lock.h",
+    "storage/sharedfileset.h",
+    "storage/shm_toc.h",
+    "storage/spin.h",
+    "tcop/dest.h",
+    "tcop/tcopprot.h",
+    "utils/dsa.h",
+    "utils/elog.h",
+    "utils/errcodes.h",
+    "utils/guc.h",
+    "utils/inval.h",
+    "utils/memutils.h",
+    "utils/snapmgr.h",
+    "utils/timestamp.h",
+    "utils/wait_event.h",
+}
+
 def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
     if inc.startswith("postgres/") or inc == "postgres.h":
         return False
@@ -812,7 +859,21 @@ def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
     return False
 
 TIERS = [
-    ("src/executor/compiler", COMPILER_ALLOWED_PG_HEADERS, ["src/executor/compiler"]),
+    (
+        "pure-C++ plan/compiler modules (compiler, runtime/plan, tuple_data_layout)",
+        ZERO_PG_ALLOWED_HEADERS,
+        [
+            "src/executor/compiler",
+            "src/executor/runtime/plan",
+            "src/executor/row_store/tuple_data_layout.hpp",
+            "src/executor/row_store/tuple_data_layout.cpp",
+        ],
+    ),
+    (
+        "executor runtime orchestrator (src/executor/runtime excluding plan/)",
+        RUNTIME_ALLOWED_PG_HEADERS,
+        ["src/executor/runtime"],
+    ),
     (
         "non-edge executor modules (common, buffer_manager, row_store, operators/{filter_proj,join,aggregate,sort_window})",
         NON_EDGE_EXEC_ALLOWED_PG_HEADERS,
@@ -829,30 +890,37 @@ TIERS = [
 ]
 
 violations = []
-for tier_name, allowed_pg, dirs in TIERS:
-    for d in dirs:
-        for dp, dirnames, fns in os.walk(d):
-            dirnames.sort()
-            for fn in sorted(fns):
-                if not fn.endswith((".h", ".hpp", ".c", ".cpp")):
+for tier_name, allowed_pg, targets in TIERS:
+    for target in targets:
+        if os.path.isfile(target):
+            candidate_files = [os.path.normpath(target).replace(os.sep, "/")]
+        else:
+            candidate_files = []
+            for dp, dirnames, fns in os.walk(target):
+                norm_dp = os.path.normpath(dp).replace(os.sep, "/")
+                if target == "src/executor/runtime" and norm_dp == "src/executor/runtime" and "plan" in dirnames:
+                    dirnames.remove("plan")
+                dirnames.sort()
+                for fn in sorted(fns):
+                    if fn.endswith((".h", ".hpp", ".c", ".cpp")):
+                        candidate_files.append(os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/"))
+        for full in candidate_files:
+            file_dir = os.path.dirname(full)
+            lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+            for lineno, line in enumerate(lines, 1):
+                m = inc_pat.match(line)
+                if not m:
                     continue
-                full = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
-                file_dir = os.path.dirname(full)
-                lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
-                for lineno, line in enumerate(lines, 1):
-                    m = inc_pat.match(line)
-                    if not m:
-                        continue
-                    inc = m.group(1)
-                    if inc in STD_SYSTEM_HEADERS:
-                        continue
-                    if is_non_postgres_project_header(inc, file_dir):
-                        continue
-                    if inc not in allowed_pg:
-                        violations.append(f"[{tier_name}] {full}:{lineno}: {line.strip()} (disallowed PG/external header '{inc}')")
+                inc = m.group(1)
+                if inc in STD_SYSTEM_HEADERS:
+                    continue
+                if is_non_postgres_project_header(inc, file_dir):
+                    continue
+                if inc not in allowed_pg:
+                    violations.append(f"[{tier_name}] {full}:{lineno}: {line.strip()} (disallowed PG/external header '{inc}')")
 
 if violations:
-    sys.stderr.write("FAIL: Positive PostgreSQL header allowlist violated in non-edge executor / compiler modules\n")
+    sys.stderr.write("FAIL: Positive PostgreSQL header allowlist violated in non-edge executor / runtime / compiler modules\n")
     for v in violations:
         sys.stderr.write(v + "\n")
     sys.exit(1)

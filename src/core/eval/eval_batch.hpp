@@ -65,6 +65,8 @@ enum class CoreErrorCode : uint8_t {
 	NUMERIC_OUT_OF_RANGE = 2,
 	INVALID_TEXT_REPRESENTATION = 3,
 	INVALID_ESCAPE_SEQUENCE = 4,
+	INVALID_ROW_COUNT_IN_LIMIT_CLAUSE = 5,
+	INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE = 6,
 };
 
 class CoreEvalError : public std::runtime_error {

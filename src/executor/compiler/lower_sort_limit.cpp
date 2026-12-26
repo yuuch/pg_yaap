@@ -63,7 +63,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		}
 		const bool asc = (i < order.ascending.size()) ? order.ascending[i] : true;
 		const bool nf = (i < order.nulls_first.size()) ? order.nulls_first[i] : false;
-		const Oid sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
+		const uint32_t sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
 		out.push_back(SortKeyDesc{sort_coll, output_col_idx, asc, nf, 0});
 	}
 	return true;

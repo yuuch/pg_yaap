@@ -3,16 +3,9 @@
 /*
  * runtime/plan/pipeline_spec.hpp
  *
- * Immutable Pipeline, MetaPipeline, and SharedChannel descriptors packed inside
- * a frozen CompiledPlanImage, plus per-stage and per-channel DSA runtime slots.
+ * Host-neutral immutable Pipeline, MetaPipeline, and SharedChannel descriptors
+ * packed inside a frozen CompiledPlanImage.
  */
-
-#include "postgres/compat/pg_yaap_postgres.h"
-
-extern "C" {
-#include "port/atomics.h"
-#include "utils/dsa.h"
-}
 
 #include <cstdint>
 #include <type_traits>
@@ -26,43 +19,6 @@ using StageId         = uint32_t;
 using SharedChannelId = uint32_t;
 using MetaPipelineId  = uint32_t;
 inline constexpr uint32_t kInvalidRuntimeId = UINT32_MAX;
-
-struct OpRuntimeStats {
-	pg_atomic_uint64 rows_out;
-	pg_atomic_uint64 elapsed_ns;
-	pg_atomic_uint64 calls;
-};
-
-/* Per-stage mutable execution slot in DSA, indexed by OpDescriptor::stage_id. */
-struct StageExecSlot {
-	OperatorId     operator_id;
-	int32_t        pipeline_id;
-	dsa_pointer    aux_dp; /* per-stage mutable state (e.g. MaterializeScanShared) */
-	OpRuntimeStats stats;
-};
-
-/* Cross-stage mutable shared-state channel in DSA, indexed by SharedChannelId. */
-struct SharedChannelState {
-	OperatorId       owner_operator_id;
-	StageId          producer_stage_id;
-	StageId          last_consumer_stage_id;
-	uint32_t         payload_borrowed;
-	pg_atomic_uint32 remaining_consumers;
-	pg_atomic_uint32 short_circuited_empty;
-	pg_atomic_uint64 payload_dp;
-};
-
-inline dsa_pointer
-LookupChannelPayload(const SharedChannelState *channels,
-                     uint32_t num_channels,
-                     SharedChannelId cid) noexcept
-{
-	if (channels == nullptr || cid >= num_channels)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(
-		pg_atomic_read_membarrier_u64(
-			const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
-}
 
 /* Per-pipeline scheduling flags packed inside PipelineSpec.
  * kPipelineFlagExclusiveRun is not armed by any compiler lowering today;

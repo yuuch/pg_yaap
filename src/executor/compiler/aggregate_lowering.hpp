@@ -42,8 +42,8 @@ struct ClassifiedOptimizerAgg {
 	uint16_t direct_param_slot = UINT16_MAX;
 	uint16_t state_width = 0;
 	uint16_t state_align = 8;
-	Oid collation_oid = InvalidOid;
-	Oid elem_type_oid = InvalidOid;
+	uint32_t collation_oid = 0;
+	uint32_t elem_type_oid = 0;
 	int32_t elem_typmod = -1;
 	uint64_t agg_hash = 0;
 	double const_direct_f64 = 0.0;
@@ -63,7 +63,7 @@ struct AggBuildState {
 	std::vector<uint16_t> agg_state_widths;
 	std::vector<uint16_t> agg_state_aligns;
 	std::vector<uint64_t> agg_hashes;
-	std::vector<Oid> agg_collations;
+	std::vector<uint32_t> agg_collations;
 	std::vector<ClassifiedOptimizerAgg> classified_aggs;
 	std::vector<pg_yaap::pipeline::ColumnSchema> group_schemas;
 	yaap::core::ExprProgram expr_program;

@@ -726,6 +726,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		bool has_best_str = false;
 		yaap::core::CoreHostVector<char> varnum_acc;
 		yaap::core::CoreHostVector<char> varnum_tmp;
+		yaap::core::CoreHostVector<char> varnum_next;
 
 		auto fold_one = [&](size_t k) {
 			if (!row_passes_filter(rows[k].row))
@@ -781,11 +782,10 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					}
 					else
 					{
-						yaap::core::CoreHostVector<char> next_acc;
 						pg_yaap::host_ops::AddVarNumericPayloads(
 							varnum_acc.data(), static_cast<uint32_t>(varnum_acc.size()),
-							one_ptr, one_len, next_acc);
-						varnum_acc.swap(next_acc);
+							one_ptr, one_len, varnum_next);
+						varnum_acc.swap(varnum_next);
 					}
 					++cnt;
 					return;

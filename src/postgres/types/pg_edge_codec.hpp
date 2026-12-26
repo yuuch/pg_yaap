@@ -6,6 +6,7 @@
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
 #include "types/value.hpp"
+#include "core/vector/allocator.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -148,16 +149,16 @@ public:
 									  const void *const *ptrs,
 									  const uint32_t *lens,
 									  size_t count,
-									  std::vector<char> &out_varlena_body);
+									  yaap::core::CoreHostVector<char> &out_varlena_body);
 	static void AddVarNumericPayloads(const char *lhs_ptr,
 									  uint32_t lhs_len,
 									  const char *rhs_ptr,
 									  uint32_t rhs_len,
-									  std::vector<char> &out_varlena_body);
+									  yaap::core::CoreHostVector<char> &out_varlena_body);
 	static void DivVarNumericPayloadByCount(const char *sum_ptr,
 											uint32_t sum_len,
 											int64_t count,
-											std::vector<char> &out_varlena_body);
+											yaap::core::CoreHostVector<char> &out_varlena_body);
 	static bool BuildArray1DBytes(Oid elem_oid,
 								  int32_t elem_typmod,
 								  yaap::core::PhysicalType elem_phys,
@@ -167,7 +168,7 @@ public:
 								  const uint32_t *elem_lens,
 								  const uint8_t *elem_nulls,
 								  size_t n_elems,
-								  std::vector<char> &out_varlena_body);
+								  yaap::core::CoreHostVector<char> &out_varlena_body);
 	static Datum EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val);
 	static Datum EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val);
 	static Datum EncodeStringSlotDatum(const PgColumnCodecSpec &spec,

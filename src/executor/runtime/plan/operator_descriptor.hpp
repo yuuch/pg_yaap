@@ -3,51 +3,27 @@
 /*
  * runtime/plan/operator_descriptor.hpp
  *
- * Cross-process immutable POD descriptors (OpKind, SchemaDescriptor, per-op
- * OpBody structs, and OpDescriptor) stored inside a frozen CompiledPlanImage.
+ * Host-neutral cross-process immutable POD descriptors (OpKind,
+ * SchemaDescriptor, per-op OpBody structs, and OpDescriptor) stored inside a
+ * frozen CompiledPlanImage.
  *
- * Contains ZERO mutable operator-private DSA shared payload structs.
+ * Contains ZERO PostgreSQL backend headers and ZERO mutable DSA payload structs.
  */
 
-#include "postgres/compat/pg_yaap_postgres.h"
-
-extern "C" {
-#include "storage/block.h"
-#include "storage/off.h"
-#include "utils/dsa.h"
-#include "utils/errcodes.h"
-}
-
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 #include "expression/expr_executor.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "types/codec_spec.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
-#include "runtime/plan/runtime_filter_state.hpp"
+#include "runtime/plan/runtime_filter_spec.hpp"
+#include "types/codec_spec.hpp"
 #include "types/logical_type.hpp"
 #include "types/window_range_offset.hpp"
 
 namespace pg_yaap::pipeline {
-
-inline dsa_pointer
-ResolveArenaDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelOffset off) noexcept
-{
-	return (!off.empty() && DsaPointerIsValid(aligned_base_dp))
-		? static_cast<dsa_pointer>(aligned_base_dp + off.byte_offset)
-		: InvalidDsaPointer;
-}
-
-template <typename T>
-inline dsa_pointer
-ResolveArenaSliceDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelSlice<T> slice) noexcept
-{
-	return (!slice.empty() && DsaPointerIsValid(aligned_base_dp))
-		? static_cast<dsa_pointer>(aligned_base_dp + slice.byte_offset)
-		: InvalidDsaPointer;
-}
 
 /* -------------------------------------------------------------------------
  * Operator kind tag (POD).
@@ -80,7 +56,39 @@ enum class OpKind : uint8_t {
 	HEAP_FETCH             = 24,
 };
 
-const char *OpKindName(OpKind kind) noexcept;
+inline constexpr const char *
+OpKindName(OpKind kind) noexcept
+{
+	switch (kind)
+	{
+		case OpKind::SEQ_SCAN:               return "SEQ_SCAN";
+		case OpKind::BITMAP_HEAP_SCAN:       return "BITMAP_HEAP_SCAN";
+		case OpKind::INDEX_SCAN:             return "INDEX_SCAN";
+		case OpKind::INDEX_ONLY_SCAN:        return "INDEX_ONLY_SCAN";
+		case OpKind::DELIM_SCAN:             return "DELIM_SCAN";
+		case OpKind::HASH_AGGREGATE:         return "HASH_AGGREGATE";
+		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
+		case OpKind::HASH_JOIN:              return "HASH_JOIN";
+		case OpKind::CROSS_PRODUCT:          return "CROSS_PRODUCT";
+		case OpKind::RANGE_JOIN:             return "RANGE_JOIN";
+		case OpKind::ORDER:                  return "ORDER";
+		case OpKind::TOP_N:                  return "TOP_N";
+		case OpKind::OUTPUT:                 return "OUTPUT";
+		case OpKind::FILTER:                 return "FILTER";
+		case OpKind::LIMIT:                  return "LIMIT";
+		case OpKind::EXPAND_ROWS:            return "EXPAND_ROWS";
+		case OpKind::PROJECTION:             return "PROJECTION";
+		case OpKind::HASH_JOIN_PROBE:        return "HASH_JOIN_PROBE";
+		case OpKind::HASH_JOIN_SOURCE:       return "HASH_JOIN_SOURCE";
+		case OpKind::MATERIALIZE:            return "MATERIALIZE";
+		case OpKind::WINDOW:                 return "WINDOW";
+		case OpKind::STREAMING_WINDOW:       return "STREAMING_WINDOW";
+		case OpKind::DUMMY_SCAN:             return "DUMMY_SCAN";
+		case OpKind::VALUES_SCAN:            return "VALUES_SCAN";
+		case OpKind::HEAP_FETCH:             return "HEAP_FETCH";
+	}
+	return "UNKNOWN";
+}
 
 enum ColumnSchemaFlags : uint8_t {
 	kColumnSchemaFlagNone           = 0,
@@ -89,16 +97,16 @@ enum ColumnSchemaFlags : uint8_t {
 };
 
 struct ColumnSchema {
-	Oid                               type_oid;
-	int32                             typmod;
-	int16_t                           typlen;
-	bool                              typbyval;
-	uint8_t                           schema_flags; /* ColumnSchemaFlags */
-	uint16_t                          chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
-	int16_t                           src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
-	yaap::core::PhysicalType          storage_phys; /* canonical PhysicalType storage bank */
-	yaap::core::LogicalType           logical_type{};
-	yaap::core::ColumnCodecSpec       codec{};
+	uint32_t                    type_oid;
+	int32_t                     typmod;
+	int16_t                     typlen;
+	bool                        typbyval;
+	uint8_t                     schema_flags; /* ColumnSchemaFlags */
+	uint16_t                    chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
+	int16_t                     src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
+	yaap::core::PhysicalType    storage_phys; /* canonical PhysicalType storage bank */
+	yaap::core::LogicalType     logical_type{};
+	yaap::core::ColumnCodecSpec codec{};
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
@@ -140,7 +148,7 @@ struct SchemaDescriptor {
 	uint16_t     n_columns;
 	uint16_t     _pad0;
 	uint32_t     _pad1;
-	ColumnSchema columns[FLEXIBLE_ARRAY_MEMBER];
+	ColumnSchema columns[];
 };
 
 inline const SchemaDescriptor *
@@ -334,24 +342,24 @@ struct SeqScanTopNFilterSpec {
 /* Query-local physical Heap tuple locator packed into an INT64 DataChunk slot
  * for cross-pipeline Top-N Late Materialization (`SeqScan -> TopN -> HeapFetch`). */
 inline int64_t
-PackHeapRowRef(uint16_t part_idx, BlockNumber blkno, OffsetNumber offnum) noexcept
+PackHeapRowRef(uint16_t part_idx, uint32_t blkno, uint16_t offnum) noexcept
 {
 	const uint64_t u = (static_cast<uint64_t>(part_idx) << 48) |
-	                   (static_cast<uint64_t>(static_cast<uint32_t>(blkno)) << 16) |
-	                   static_cast<uint64_t>(static_cast<uint16_t>(offnum));
+	                   (static_cast<uint64_t>(blkno) << 16) |
+	                   static_cast<uint64_t>(offnum);
 	return static_cast<int64_t>(u);
 }
 
 inline void
 UnpackHeapRowRef(int64_t packed,
                  uint16_t &out_part_idx,
-                 BlockNumber &out_blkno,
-                 OffsetNumber &out_offnum) noexcept
+                 uint32_t &out_blkno,
+                 uint16_t &out_offnum) noexcept
 {
 	const uint64_t u = static_cast<uint64_t>(packed);
 	out_part_idx = static_cast<uint16_t>(u >> 48);
-	out_blkno = static_cast<BlockNumber>((u >> 16) & UINT64_C(0xFFFFFFFF));
-	out_offnum = static_cast<OffsetNumber>(u & UINT64_C(0xFFFF));
+	out_blkno = static_cast<uint32_t>((u >> 16) & UINT64_C(0xFFFFFFFF));
+	out_offnum = static_cast<uint16_t>(u & UINT64_C(0xFFFF));
 }
 
 struct HashJoinOpBody {
@@ -397,7 +405,7 @@ struct RangeJoinPredDesc {
 	uint16_t       build_col_idx;
 	RangeJoinCmpOp cmp_op;
 	uint8_t        _pad0[3];
-	Oid            collation_oid;
+	uint32_t       collation_oid;
 };
 
 struct RangeJoinOpBody {
@@ -414,7 +422,7 @@ struct RangeJoinOpBody {
 };
 
 struct SeqScanPartitionDesc {
-	Oid      relid;
+	uint32_t relid;
 	uint16_t n_attno_map;
 	uint16_t _pad0;
 	uint32_t attno_map_byte_delta; /* byte offset from &parts[idx] to int16_t[n_attno_map] */
@@ -427,7 +435,7 @@ enum class TableSampleModeDesc : uint8_t {
 };
 
 struct SeqScanOpBody {
-	Oid                                        relid;
+	uint32_t                                   relid;
 	uint32_t                                   n_partitions;
 	yaap::core::RelOffset                      output_schema;
 	yaap::core::RelSlice<FilterInputDesc>      filter_inputs;
@@ -449,7 +457,7 @@ struct SeqScanOpBody {
 };
 
 struct HeapFetchOpBody {
-	Oid                                        relid;
+	uint32_t                                   relid;
 	uint32_t                                   n_partitions;
 	yaap::core::RelOffset                      fetch_schema;
 	yaap::core::RelSlice<SeqScanPartitionDesc> partitions;
@@ -466,16 +474,16 @@ enum class IndexKeyBoundKindDesc : uint8_t {
 };
 
 struct IndexKeyArgSpec {
-	uint64_t                          inline_datum;
-	yaap::core::RelOffset             datum_bytes;
-	uint32_t                          datum_len;
-	uint16_t                          param_slot;
-	uint8_t                           is_const_null;
-	uint8_t                           is_byval;
-	int8_t                            decimal_scale;
-	uint8_t                           is_decimal;
-	uint8_t                           _pad[4];
-	yaap::core::ColumnCodecSpec       codec;
+	uint64_t                    inline_datum;
+	yaap::core::RelOffset       datum_bytes;
+	uint32_t                    datum_len;
+	uint16_t                    param_slot;
+	uint8_t                     is_const_null;
+	uint8_t                     is_byval;
+	int8_t                      decimal_scale;
+	uint8_t                     is_decimal;
+	uint8_t                     _pad[4];
+	yaap::core::ColumnCodecSpec codec;
 };
 
 struct IndexScanKeySpec {
@@ -484,11 +492,11 @@ struct IndexScanKeySpec {
 	uint16_t                              index_attno;
 	int16_t                               strategy_num;
 	uint16_t                              _pad1;
-	Oid                                   subtype_oid;
-	Oid                                   collation_oid;
-	RegProcedure                          op_func_oid;
-	Oid                                   rhs_type_oid;
-	Oid                                   array_type_oid;
+	uint32_t                              subtype_oid;
+	uint32_t                              collation_oid;
+	uint32_t                              op_func_oid;
+	uint32_t                              rhs_type_oid;
+	uint32_t                              array_type_oid;
 	int16_t                               rhs_typlen;
 	uint8_t                               rhs_typbyval;
 	char                                  rhs_typalign;
@@ -504,14 +512,14 @@ enum class BitmapNodeKindDesc : uint8_t {
 struct BitmapNodeSpec {
 	BitmapNodeKindDesc                     kind;
 	uint8_t                                _pad0[3];
-	Oid                                    index_oid;
-	yaap::core::RelSlice<Oid>              partition_index_oids;
+	uint32_t                               index_oid;
+	yaap::core::RelSlice<uint32_t>         partition_index_oids;
 	yaap::core::RelSlice<IndexScanKeySpec> keys;
 	yaap::core::RelSlice<uint32_t>         children;
 };
 
 struct BitmapScanOpBody {
-	Oid                                        relid;
+	uint32_t                                   relid;
 	uint32_t                                   n_partitions;
 	uint32_t                                   bitmap_root;
 	uint32_t                                   estimated_heap_pages;
@@ -536,16 +544,16 @@ struct IndexOnlyColMapSpec {
 };
 
 struct IndexScanPartitionDesc {
-	Oid      relid;
-	Oid      index_oid;
+	uint32_t relid;
+	uint32_t index_oid;
 	uint16_t n_attno_map;
 	uint16_t _pad0;
 	uint32_t attno_map_byte_delta;
 };
 
 struct IndexScanOpBody {
-	Oid                                          relid;
-	Oid                                          index_oid;
+	uint32_t                                     relid;
+	uint32_t                                     index_oid;
 	uint32_t                                     n_partitions;
 	uint32_t                                     estimated_heap_pages;
 	uint64_t                                     estimated_index_rows;
@@ -687,11 +695,11 @@ struct WindowFuncDesc {
 	int64_t                       lag_offset;
 	int64_t                       start_offset;
 	int64_t                       end_offset;
-	Oid                           arg_collation_oid;
+	uint32_t                      arg_collation_oid;
 	uint16_t                      filter_col_idx;
 	uint8_t                       order_key_is_decimal;
 	int8_t                        order_key_scale;
-	Oid                           order_key_type_oid;
+	uint32_t                      order_key_type_oid;
 	yaap::core::WindowRangeOffset start_range_offset;
 	yaap::core::WindowRangeOffset end_range_offset;
 };
@@ -762,13 +770,11 @@ ResolveRuntimeLimitParam(const yaap::core::RuntimeParamTableView &params,
 	{
 		if (is_offset)
 			throw yaap::core::CoreEvalError(
-				yaap::core::CoreErrorCode::INTERNAL,
-				"OFFSET must not be negative",
-				ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+				yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+				"OFFSET must not be negative");
 		throw yaap::core::CoreEvalError(
-			yaap::core::CoreErrorCode::INTERNAL,
-			"LIMIT must not be negative",
-			ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
+			yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+			"LIMIT must not be negative");
 	}
 	out_is_null = false;
 	out_val = static_cast<uint64_t>(sval);

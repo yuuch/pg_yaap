@@ -1,11 +1,7 @@
 #pragma once
 
-#include "postgres/compat/pg_yaap_postgres.h"
-extern "C" {
-#include "utils/dsa.h"
-}
-
 #include <algorithm>
+#include <cstdint>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -39,7 +35,7 @@ namespace pg_yaap {
 
 namespace compiler_detail {
 
-inline int32
+inline int32_t
 MakeNumericTypmod(int precision, int scale)
 {
 	return yaap::core::MakePackedNumericTypmod(precision, scale);
@@ -109,25 +105,25 @@ using yaap::core::IsTransparentCastSpec;
 using yaap::core::UnwrapTransparentCastColumn;
 using yaap::core::UnwrapTransparentCastExpr;
 
-inline Oid
+inline uint32_t
 NormalizeSortCollationOid(const yaap::core::LogicalType &expr_lt,
                           const yaap::core::LogicalType &col_lt) noexcept
 {
 	if (expr_lt.IsStringLike())
 	{
 		if (expr_lt.SupportsByteOrder())
-			return InvalidOid;
+			return 0u;
 		if (expr_lt.collation_tag != 0)
-			return static_cast<Oid>(expr_lt.collation_tag);
+			return expr_lt.collation_tag;
 	}
 	if (col_lt.IsStringLike())
 	{
 		if (col_lt.SupportsByteOrder())
-			return InvalidOid;
+			return 0u;
 		if (col_lt.collation_tag != 0)
-			return static_cast<Oid>(col_lt.collation_tag);
+			return col_lt.collation_tag;
 	}
-	return InvalidOid;
+	return 0u;
 }
 
 struct CompiledStream {

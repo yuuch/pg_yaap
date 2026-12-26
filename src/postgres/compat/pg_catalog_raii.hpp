@@ -224,4 +224,28 @@ private:
 	List *list_ = NIL;
 };
 
+/* Reference-bound RAII guard for a List* field populated incrementally across PG calls. */
+class ScopedPgListRef {
+public:
+	explicit ScopedPgListRef(List *&list_ref) noexcept : list_ref_(&list_ref) {}
+
+	ScopedPgListRef(const ScopedPgListRef &) = delete;
+	ScopedPgListRef &operator=(const ScopedPgListRef &) = delete;
+
+	~ScopedPgListRef() noexcept { Reset(); }
+
+	void Reset() noexcept
+	{
+		if (list_ref_ != nullptr && *list_ref_ != NIL)
+		{
+			List *l = *list_ref_;
+			*list_ref_ = NIL;
+			list_free(l);
+		}
+	}
+
+private:
+	List **list_ref_ = nullptr;
+};
+
 }  // namespace yaap::postgres

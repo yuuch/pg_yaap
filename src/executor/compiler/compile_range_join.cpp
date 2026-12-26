@@ -95,7 +95,7 @@ TryCompileRangeJoinNode(
 		uint16_t                 probe_slot = 0;
 		ColumnRef                build_ref{};
 		pipeline::RangeJoinCmpOp cmp_op = pipeline::RangeJoinCmpOp::LT;
-		Oid                      collation_oid = InvalidOid;
+		uint32_t                 collation_oid = 0;
 	};
 
 	std::vector<ExtractedRangePred> extracted;
@@ -183,11 +183,11 @@ TryCompileRangeJoinNode(
 										   ps == bs;
 					}
 
-					Oid coll = InvalidOid;
+					uint32_t coll = 0;
 					if (types_compatible)
 					{
-						const Oid probe_coll = NormalizeSortCollationOid(probe_bref->return_type, probe_col->logical_type);
-						const Oid build_coll = NormalizeSortCollationOid(build_bref->return_type, build_col->logical_type);
+						const uint32_t probe_coll = NormalizeSortCollationOid(probe_bref->return_type, probe_col->logical_type);
+						const uint32_t build_coll = NormalizeSortCollationOid(build_bref->return_type, build_col->logical_type);
 						if (probe_coll == build_coll)
 							coll = probe_coll;
 						else

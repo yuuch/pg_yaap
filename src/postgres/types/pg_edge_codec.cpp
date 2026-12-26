@@ -592,11 +592,28 @@ PgEdgeCodec::CompareTextCollation(const char *a,
 {
 	const char *sa = a != nullptr ? a : "";
 	const char *sb = b != nullptr ? b : "";
-	if (OidIsValid(collation_oid))
+	if (OidIsValid(collation_oid) &&
+		collation_oid != C_COLLATION_OID)
 	{
-		const bool is_c = InvokePgKernelCall([&]() {
-			return pg_yaap_compat_collation_is_c(collation_oid);
-		});
+		/* PostgreSQL backends are single-threaded and permanently bound to one
+		 * database; cache the last resolved collation OID's C-orderability so
+		 * O(N log N) sorts and aggregates never probe lc_collate_is_c or push a
+		 * second PG_TRY/sigsetjmp frame on every comparison. */
+		static Oid cached_oid = InvalidOid;
+		static bool cached_is_c = false;
+		bool is_c = false;
+		if (collation_oid == cached_oid)
+		{
+			is_c = cached_is_c;
+		}
+		else
+		{
+			is_c = InvokePgKernelCall([&]() {
+				return pg_yaap_compat_collation_is_c(collation_oid);
+			});
+			cached_oid = collation_oid;
+			cached_is_c = is_c;
+		}
 		if (!is_c)
 		{
 			return InvokePgKernelCall([&]() {
@@ -1372,18 +1389,23 @@ PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid)
 
 namespace {
 
-static inline void
-ExtractNumericPayloadBytes(Datum num_datum, std::vector<char> &out_body)
+struct TempNumericSlice {
+	const char *ptr;
+	size_t len;
+	bool ok;
+};
+
+static inline TempNumericSlice
+ExtractTempNumericSlice(Datum num_datum)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(num_datum));
 	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
 		? PG_DETOAST_DATUM_PACKED(num_datum)
 		: raw_vl;
-	const char *data = VARDATA_ANY(packed);
-	const size_t len = static_cast<size_t>(VARSIZE_ANY_EXHDR(packed));
-	out_body.assign(data, data + len);
-	if (packed != raw_vl)
-		pfree(packed);
+	return TempNumericSlice{
+		VARDATA_ANY(packed),
+		static_cast<size_t>(VARSIZE_ANY_EXHDR(packed)),
+		true};
 }
 
 static inline Datum
@@ -1404,38 +1426,43 @@ PgEdgeCodec::AddVarNumericPayloads(const char *lhs_ptr,
 								   uint32_t lhs_len,
 								   const char *rhs_ptr,
 								   uint32_t rhs_len,
-								   std::vector<char> &out_varlena_body)
+								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_add");
-	InvokePgKernelCall([&]() {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char lbuf[256];
 		alignas(8) char rbuf[256];
 		const Datum ld = MakeTempNumericDatumFromPayload(lhs_ptr, lhs_len, lbuf, sizeof(lbuf));
 		const Datum rd = MakeTempNumericDatumFromPayload(rhs_ptr, rhs_len, rbuf, sizeof(rbuf));
 		const Datum sum_d = DirectFunctionCall2(numeric_add, ld, rd);
-		ExtractNumericPayloadBytes(sum_d, out_varlena_body);
+		return ExtractTempNumericSlice(sum_d);
 	});
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	else
+		out_varlena_body.clear();
 }
 
 void
 PgEdgeCodec::DivVarNumericPayloadByCount(const char *sum_ptr,
 										 uint32_t sum_len,
 										 int64_t count,
-										 std::vector<char> &out_varlena_body)
+										 yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_div");
-	InvokePgKernelCall([&]() {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char sbuf[256];
 		const Datum sd = MakeTempNumericDatumFromPayload(sum_ptr, sum_len, sbuf, sizeof(sbuf));
 		if (PgNumericIsSpecial(DatumGetPointer(sd)))
-		{
-			out_varlena_body.assign(sum_ptr, sum_ptr + sum_len);
-			return;
-		}
+			return TempNumericSlice{sum_ptr, static_cast<size_t>(sum_len), true};
 		const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(count));
 		const Datum avg_d = DirectFunctionCall2(numeric_div, sd, cd);
-		ExtractNumericPayloadBytes(avg_d, out_varlena_body);
+		return ExtractTempNumericSlice(avg_d);
 	});
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	else
+		out_varlena_body.clear();
 }
 
 bool
@@ -1446,7 +1473,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 								   const void *const *ptrs,
 								   const uint32_t *lens,
 								   size_t count,
-								   std::vector<char> &out_varlena_body)
+								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	out_varlena_body.clear();
 	if (count == 0)
@@ -1460,7 +1487,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 	dec_spec.scale = static_cast<int8_t>(input_scale);
 
 	ScopedTempMemoryContext tmp_ctx("yaap_varnum_stat");
-	return InvokePgKernelCall([&]() -> bool {
+	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		auto elem_to_numeric = [&](size_t idx, char *sbuf, size_t scap) -> Datum {
 			const void *p = ptrs[idx];
 			const uint32_t len = lens[idx];
@@ -1528,8 +1555,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 				const Datum cd = DirectFunctionCall1(int8_numeric, Int64GetDatum(static_cast<int64_t>(count)));
 				sum_d = DirectFunctionCall2(numeric_div, sum_d, cd);
 			}
-			ExtractNumericPayloadBytes(sum_d, out_varlena_body);
-			return true;
+			return ExtractTempNumericSlice(sum_d);
 		}
 
 		WindowAggState dummy_win{};
@@ -1556,7 +1582,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 			state_null = trans_fcinfo->isnull;
 		}
 		if (state_null)
-			return false;
+			return TempNumericSlice{nullptr, 0, false};
 
 		Oid fin_oid = F_NUMERIC_STDDEV_SAMP;
 		switch (op)
@@ -1577,10 +1603,14 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 		fin_fcinfo->isnull = false;
 		const Datum fin_d = FunctionCallInvoke(fin_fcinfo);
 		if (fin_fcinfo->isnull)
-			return false;
-		ExtractNumericPayloadBytes(fin_d, out_varlena_body);
-		return true;
+			return TempNumericSlice{nullptr, 0, false};
+		return ExtractTempNumericSlice(fin_d);
 	});
+	if (!slice.ok)
+		return false;
+	if (slice.ptr != nullptr && slice.len > 0)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	return true;
 }
 
 void
@@ -1617,7 +1647,7 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 							   const uint32_t *elem_lens,
 							   const uint8_t *elem_nulls,
 							   size_t n_elems,
-							   std::vector<char> &out_varlena_body)
+							   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
 	if (!OidIsValid(elem_oid))
 		return false;

@@ -41,7 +41,7 @@ PipelineMidOpsSafeForTopNScanPushdown(const DraftPipeline &pipe) noexcept
 static bool
 TraceColumnRefToTableScan(const PhysicalOperator *root,
                           ColumnRef key_ref,
-                          Oid expected_relid,
+                          uint32_t expected_relid,
                           uint16_t &out_attno) noexcept
 {
 	const PhysicalOperator *cur = root;
@@ -428,7 +428,7 @@ TryAnalyzeLateMaterializedTopN(const PhysicalOrderBy &order,
 		uint16_t pre_sort_idx = UINT16_MAX;
 		bool     asc = true;
 		bool     nulls_first = false;
-		Oid      sort_coll = InvalidOid;
+		uint32_t sort_coll = 0;
 	};
 	std::vector<ResolvedOrderItem> resolved_orders;
 	std::vector<ColumnSchema> pre_sort_schemas;

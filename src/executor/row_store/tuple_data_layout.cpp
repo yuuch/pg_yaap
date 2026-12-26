@@ -1,21 +1,16 @@
 /*
  * row_store/tuple_data_layout.cpp
  *
- * Dynamic TupleDataLayoutSpec builder and contiguous variable-length
- * TupleDataLayout serialization helpers.
+ * Host-neutral dynamic TupleDataLayoutSpec builder and contiguous
+ * variable-length TupleDataLayout serialization helpers.
  */
 
 #include "row_store/tuple_data_layout.hpp"
-#include "vector/pipeline_chunk.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include <string>
 
 namespace pg_yaap {
 namespace pipeline {
@@ -65,14 +60,15 @@ TupleDataLayoutColumnWidth(TdcColumnKind kind)
 		case TdcColumnKind::INT32:      return 4;
 		case TdcColumnKind::UINT32:     return 4;
 		case TdcColumnKind::INT64:      return 8;
-		case TdcColumnKind::INT128:     return sizeof(NumericWideInt);
+		case TdcColumnKind::INT128:     return sizeof(yaap::core::NumericWideInt);
 		case TdcColumnKind::FLOAT32:    return 4;
 		case TdcColumnKind::FLOAT64:    return 8;
-		case TdcColumnKind::STRING_REF: return sizeof(VecStringRef);
+		case TdcColumnKind::STRING_REF: return sizeof(yaap::core::YaapStringView);
 	}
-	YAAP_ERROR("pg_yaap: TupleDataLayoutColumnWidth: unknown TdcColumnKind %u",
-		 static_cast<unsigned>(kind));
-	return 0;
+	throw yaap::core::CoreEvalError(
+		yaap::core::CoreErrorCode::INTERNAL,
+		"pg_yaap: TupleDataLayoutColumnWidth: unknown TdcColumnKind " +
+			std::to_string(static_cast<unsigned>(kind)));
 }
 
 uint16_t
@@ -92,8 +88,8 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MAX_NUMERIC:             return 8;
 		case TdcAggKind::MIN_INT128:              return 24;
 		case TdcAggKind::MAX_INT128:              return 24;
-		case TdcAggKind::MIN_STRING:              return sizeof(VecStringRef);
-		case TdcAggKind::MAX_STRING:              return sizeof(VecStringRef);
+		case TdcAggKind::MIN_STRING:              return sizeof(yaap::core::YaapStringView);
+		case TdcAggKind::MAX_STRING:              return sizeof(yaap::core::YaapStringView);
 		case TdcAggKind::STDDEV_SAMP:             return 24;
 		case TdcAggKind::GENERIC_CALLBACK:        return 0;
 		case TdcAggKind::STDDEV_POP:              return 24;
@@ -101,15 +97,16 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::VAR_POP:                 return 24;
 		case TdcAggKind::LIST_AGG:                return sizeof(AggListState);
 	}
-	YAAP_ERROR("pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
-		 static_cast<unsigned>(kind));
-	return 0;
+	throw yaap::core::CoreEvalError(
+		yaap::core::CoreErrorCode::INTERNAL,
+		"pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind " +
+			std::to_string(static_cast<unsigned>(kind)));
 }
 
 void
 TupleDataLayoutInit(TupleDataLayoutSpec *spec)
 {
-	Assert(spec != nullptr);
+	assert(spec != nullptr);
 	spec->row_width = 0;
 	spec->validity_width = 0;
 	spec->columns.clear();
@@ -122,13 +119,15 @@ uint16_t
 TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
                             TdcColumnKind kind,
                             uint16_t src_col_idx,
-                            Oid pg_type_oid,
+                            uint32_t pg_type_oid,
                             int16_t numeric_scale,
                             uint8_t flags)
 {
-	Assert(spec != nullptr);
+	assert(spec != nullptr);
 	if (spec->columns.size() >= UINT16_MAX)
-		YAAP_ERROR("pg_yaap: TupleDataLayout column count overflow");
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: TupleDataLayout column count overflow");
 
 	const uint16_t idx = static_cast<uint16_t>(spec->columns.size());
 	const uint16_t width = TupleDataLayoutColumnWidth(kind);
@@ -157,19 +156,23 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
                                uint16_t custom_state_width,
                                uint16_t custom_state_align,
                                uint64_t agg_hash,
-                               Oid collation_oid)
+                               uint32_t collation_oid)
 {
-	Assert(spec != nullptr);
+	assert(spec != nullptr);
 	if (spec->aggregates.size() >= UINT16_MAX)
-		YAAP_ERROR("pg_yaap: TupleDataLayout aggregate count overflow");
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: TupleDataLayout aggregate count overflow");
 
 	const uint16_t idx = static_cast<uint16_t>(spec->aggregates.size());
 	const uint16_t width = (kind == TdcAggKind::GENERIC_CALLBACK)
 		? custom_state_width
 		: TupleDataLayoutAggregateWidth(kind);
 	if (width == 0)
-		YAAP_ERROR("pg_yaap: TupleDataLayoutAppendAggregate zero width for kind %u",
-			 static_cast<unsigned>(kind));
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: TupleDataLayoutAppendAggregate zero width for kind " +
+				std::to_string(static_cast<unsigned>(kind)));
 	const uint16_t align = std::max<uint16_t>(8u, custom_state_align);
 	if (align > 8u)
 	{
@@ -195,7 +198,7 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
 	agg.output_phys            = yaap::core::CanonicalBankType(output_phys);
 	agg.list_subkind           = TdcListAggSubkind::NONE;
 	agg.collation_oid          = collation_oid;
-	agg.elem_type_oid          = InvalidOid;
+	agg.elem_type_oid          = 0;
 	agg.elem_typmod            = -1;
 	agg.agg_hash               = agg_hash;
 	agg.const_direct_f64       = 0.0;
@@ -208,14 +211,14 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
 void
 TupleDataLayoutSeal(TupleDataLayoutSpec *spec)
 {
-	Assert(spec != nullptr);
+	assert(spec != nullptr);
 	spec->row_width = AlignUp8U32(spec->row_width);
 }
 
 void
 TupleDataLayoutEnableValidity(TupleDataLayoutSpec *spec)
 {
-	Assert(spec != nullptr);
+	assert(spec != nullptr);
 	if (spec->columns.empty() || spec->validity_width != 0)
 		return;
 	TupleDataLayoutSeal(spec);
@@ -243,7 +246,7 @@ TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t 
 	uint32_t distinct_off = 0;
 	uint32_t total_bytes = 0;
 	ComputeSectionOffsets(spec, aggs_off, order_off, distinct_off, total_bytes);
-	Assert(dst != nullptr && dst_bytes >= total_bytes);
+	assert(dst != nullptr && dst_bytes >= total_bytes);
 
 	std::memset(dst, 0, total_bytes);
 	auto *out = static_cast<TupleDataLayout *>(dst);

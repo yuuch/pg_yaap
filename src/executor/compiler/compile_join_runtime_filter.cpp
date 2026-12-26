@@ -102,7 +102,7 @@ AttachHashJoinRuntimeFilters(
 					break;
 				const bool is_bmp_src = (probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN);
 				const bool is_idx_src = (probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
-				const Oid src_relid = is_bmp_src
+				const uint32_t src_relid = is_bmp_src
 					? probe_pipe.source.body.bitmap_scan.relid
 					: (is_idx_src
 						? probe_pipe.source.body.index_scan.relid

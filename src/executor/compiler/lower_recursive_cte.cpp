@@ -526,7 +526,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 
 		dry_external_ctes[cte.table_index.index] = ExternalCteSpool{
 			layout,
-			InvalidDsaPointer,
+			0u,
 			static_cast<uint64_t>(cte.table_index.index),
 			std::move(cte_output_schema),
 			producer_out.estimated_groups};
@@ -559,7 +559,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 					return false;
 				dry_external_ctes[rec.working_table_index.index] = ExternalCteSpool{
 					scan_layout,
-					InvalidDsaPointer,
+					0u,
 					static_cast<uint64_t>(rec.working_table_index.index),
 					scan_schema,
 					est_groups};
@@ -570,7 +570,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 					return false;
 				dry_external_ctes[rec.table_index.index] = ExternalCteSpool{
 					scan_layout,
-					InvalidDsaPointer,
+					0u,
 					static_cast<uint64_t>(rec.table_index.index),
 					std::move(scan_schema),
 					est_groups};

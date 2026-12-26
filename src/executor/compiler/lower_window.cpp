@@ -357,8 +357,8 @@ CompileWindowNode(const PhysicalWindow &window,
 		if (!order_key_descs.empty() && order_key_descs[0].col_idx < effective_schema.size())
 		{
 			const ColumnSchema &ok_cs = effective_schema[order_key_descs[0].col_idx];
-			Oid resolved_oid = static_cast<Oid>(pg_yaap::host_ops::PgTypeOidForLogicalType(ok_cs.logical_type));
-			if (!OidIsValid(resolved_oid))
+			uint32_t resolved_oid = pg_yaap::host_ops::PgTypeOidForLogicalType(ok_cs.logical_type);
+			if (resolved_oid == 0)
 				resolved_oid = ok_cs.type_oid;
 			desc.order_key_type_oid = resolved_oid;
 			desc.order_key_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(ok_cs) ? 1 : 0;
@@ -600,10 +600,10 @@ CompileWindowNode(const PhysicalWindow &window,
 				int in_prec = is_dec_in ? static_cast<int>(arg_cs.logical_type.precision) : 0;
 				if (is_dec_in && in_prec <= 0)
 					in_prec = yaap::core::GetNumericPrecisionFromPackedTypmod(arg_cs.typmod);
-				const int32 out_scale = static_cast<int32>(
+				const int32_t out_scale = static_cast<int32_t>(
 					yaap::core::ComputeAvgDecimalScale(in_prec, static_cast<int>(in_scale), is_dec_in));
 				const uint8_t extra_scale = static_cast<uint8_t>(
-					std::max<int32>(0, out_scale - static_cast<int32>(in_scale)));
+					std::max<int32_t>(0, out_scale - static_cast<int32_t>(in_scale)));
 				desc.avg_extra_scale = extra_scale;
 				const yaap::core::LogicalType avg_lt =
 					yaap::core::LogicalType::Decimal(38, static_cast<int8_t>(out_scale));

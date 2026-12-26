@@ -11,7 +11,7 @@ namespace pg_yaap {
 namespace pipeline {
 namespace compiler_layout {
 
-static int32
+static int32_t
 MakeNumericTypmod(int precision, int scale)
 {
 	return yaap::core::MakePackedNumericTypmod(precision, scale);
@@ -45,7 +45,7 @@ LookupRawColumn(const ColumnRef &ref,
 }
 
 int16_t
-ExtractNumericTypmodScale(int32 typmod)
+ExtractNumericTypmodScale(int32_t typmod)
 {
 	return static_cast<int16_t>(yaap::core::GetNumericScaleFromPackedTypmod(typmod));
 }
@@ -93,7 +93,7 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	if (type.id == LogicalTypeId::UNTYPED_NULL && cs.codec.host_type_tag == 0)
 		cs.codec.host_type_tag = pg_yaap::host_ops::PgTypeOidForLogicalType(LogicalType::Varchar());
 
-	cs.type_oid = static_cast<Oid>(cs.codec.host_type_tag);
+	cs.type_oid = cs.codec.host_type_tag;
 	cs.typmod = cs.codec.host_type_mod;
 	if (type.id == LogicalTypeId::DECIMAL)
 	{

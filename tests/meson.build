@@ -67,9 +67,10 @@ compiled_plan_arena_unit_test = executable('compiled_plan_arena_unit_test',
 test('pg_yaap_compiled_plan_arena_unit', compiled_plan_arena_unit_test, timeout: 30)
 
 release_qual_core_compiler_unit_test = executable('release_qual_core_compiler_unit_test',
-  files('release_qual_core_compiler_unit.cpp'),
-  include_directories: [yaap_core_inc, yaap_optimizer_inc],
-  link_with: [yaap_core, yaap_optimizer],
+  [files('release_qual_core_compiler_unit.cpp'),
+   files('../src/executor/row_store/tuple_data_layout.cpp')],
+  include_directories: pg_yaap_inc,
+  link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler],
   cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
   install: false)
 test('pg_yaap_release_qual_core_compiler_unit', release_qual_core_compiler_unit_test, timeout: 30)

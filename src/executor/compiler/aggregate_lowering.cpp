@@ -409,16 +409,16 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			okd.pg_type_oid = ocs.type_oid;
 			if (!build_col_meta(ocs, okd.col_kind, okd.flags, okd.numeric_scale))
 				return false;
-			Oid kcoll = InvalidOid;
+			uint32_t kcoll = 0;
 			if (ocs.logical_type.IsStringLike() || ok.expr->return_type.IsStringLike())
 			{
 				if (ok.byte_orderable)
 				{
-					kcoll = InvalidOid;
+					kcoll = 0;
 				}
 				else if (ok.collation_tag != 0)
 				{
-					kcoll = static_cast<Oid>(ok.collation_tag);
+					kcoll = ok.collation_tag;
 				}
 				else
 				{
@@ -653,10 +653,9 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		if (has_arg2)
 			return false;
 		const auto ret_spec = pg_yaap::host_ops::BuildColumnCodecSpec(agg->return_type, reg);
-		const Oid ret_oid = static_cast<Oid>(ret_spec.host_type_tag);
-		const Oid elem_oid = static_cast<Oid>(
-			pg_yaap::host_ops::ElementOidForArrayOid(static_cast<uint32_t>(ret_oid)));
-		if (!OidIsValid(elem_oid))
+		const uint32_t ret_oid = ret_spec.host_type_tag;
+		const uint32_t elem_oid = pg_yaap::host_ops::ElementOidForArrayOid(ret_oid);
+		if (elem_oid == 0)
 			return false;
 		out.kind = TdcAggKind::LIST_AGG;
 		out.list_subkind = TdcListAggSubkind::ARRAY_AGG;

@@ -171,6 +171,10 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
 			return ERRCODE_INVALID_TEXT_REPRESENTATION;
 		case yaap::core::CoreErrorCode::INVALID_ESCAPE_SEQUENCE:
 			return ERRCODE_INVALID_ESCAPE_SEQUENCE;
+		case yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE:
+			return ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE;
+		case yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE:
+			return ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE;
 		case yaap::core::CoreErrorCode::INTERNAL:
 		default:
 			return ERRCODE_INTERNAL_ERROR;

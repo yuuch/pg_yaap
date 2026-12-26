@@ -16,6 +16,7 @@ extern "C" {
 #include <vector>
 
 #include "common/exec_runtime_config.hpp"
+#include "common/memory.hpp"
 #include "expression/expression.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
@@ -200,8 +201,8 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 	if (specs.empty())
 		return true;
 
-	std::vector<yaap::core::RuntimeParamEntry> entries(specs.size());
-	std::string str_blob;
+	PgVector<yaap::core::RuntimeParamEntry> entries(specs.size());
+	PgVector<char> str_blob;
 
 	for (size_t i = 0; i < specs.size(); ++i)
 	{
@@ -352,7 +353,7 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 				ent.str_offset = static_cast<uint32_t>(str_blob.size());
 				ent.str_len = static_cast<uint32_t>(bytes.size());
 				if (!bytes.empty())
-					str_blob.append(bytes.data(), bytes.size());
+					str_blob.insert(str_blob.end(), bytes.data(), bytes.data() + bytes.size());
 				break;
 			}
 			default:

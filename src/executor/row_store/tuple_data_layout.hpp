@@ -3,8 +3,8 @@
 /*
  * row_store/tuple_data_layout.hpp
  *
- * Variable-length Arena/DSA-resident POD describing row formats for
- * TupleDataCollection and AggregateHashTable, paired with a dynamic
+ * Host-neutral variable-length Arena/DSA-resident POD describing row formats
+ * for TupleDataCollection and AggregateHashTable, paired with a dynamic
  * compile-time builder (TupleDataLayoutSpec).
  *
  * Memory layout of serialized TupleDataLayout (8-byte aligned):
@@ -19,12 +19,6 @@
  * for all column hot loops (`layout->columns[i]`) with zero pointer-chasing
  * indirection and zero fixed-512 array bloat.
  */
-
-#include "postgres/compat/pg_yaap_postgres.h"
-
-extern "C" {
-#include "utils/dsa.h"
-}
 
 #include "eval/eval_batch.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
@@ -135,21 +129,21 @@ enum class TdcListAggSubkind : uint8_t {
 };
 
 struct AggListState {
-	dsa_pointer head_block_dp;
-	dsa_pointer tail_block_dp;
-	uint64_t    count;
-	double      direct_f64;
-	uint8_t     direct_seen;
-	uint8_t     _pad[7];
+	uint64_t head_block_dp;
+	uint64_t tail_block_dp;
+	uint64_t count;
+	double   direct_f64;
+	uint8_t  direct_seen;
+	uint8_t  _pad[7];
 };
 static_assert(sizeof(AggListState) == 40 && alignof(AggListState) == 8);
 
 struct AggListBlock {
-	dsa_pointer next_dp;
-	uint32_t    used;
-	uint32_t    capacity;
-	uint32_t    entry_cnt;
-	uint32_t    _pad;
+	uint64_t next_dp;
+	uint32_t used;
+	uint32_t capacity;
+	uint32_t entry_cnt;
+	uint32_t _pad;
 };
 static_assert(sizeof(AggListBlock) == 24 && alignof(AggListBlock) == 8);
 
@@ -160,8 +154,8 @@ struct TdcAggOrderKeyDesc {
 	uint8_t       ascending;
 	uint8_t       nulls_first;
 	int16_t       numeric_scale;
-	Oid           collation_oid;
-	Oid           pg_type_oid;
+	uint32_t      collation_oid;
+	uint32_t      pg_type_oid;
 };
 
 struct TdcAggDistinctColDesc {
@@ -169,11 +163,11 @@ struct TdcAggDistinctColDesc {
 	TdcColumnKind col_kind;
 	uint8_t       flags;
 	int16_t       numeric_scale;
-	Oid           pg_type_oid;
+	uint32_t      pg_type_oid;
 };
 
 struct SortKeyDesc {
-	Oid      collation_oid;
+	uint32_t collation_oid;
 	uint16_t col_idx;
 	bool     asc;
 	bool     nulls_first;
@@ -250,7 +244,7 @@ struct TdcColumnDesc {
 	uint16_t      src_col_idx = 0;
 	int16_t       numeric_scale = 0;
 	uint32_t      offset = 0;
-	Oid           pg_type_oid = InvalidOid;
+	uint32_t      pg_type_oid = 0;
 };
 static_assert(sizeof(TdcColumnDesc) == 16 && alignof(TdcColumnDesc) == 4);
 
@@ -278,8 +272,8 @@ struct TdcAggregateDesc {
 	uint16_t                 order_key_count = 0;
 	uint16_t                 distinct_col_offset = 0;
 	uint16_t                 distinct_col_count = 0;
-	Oid                      collation_oid = InvalidOid;
-	Oid                      elem_type_oid = InvalidOid;
+	uint32_t                 collation_oid = 0;
+	uint32_t                 elem_type_oid = 0;
 	int32_t                  elem_typmod = -1;
 	uint64_t                 agg_hash = 0;
 	double                   const_direct_f64 = 0.0;
@@ -299,7 +293,7 @@ struct alignas(8) TupleDataLayout {
 	uint32_t      aggregates_byte_off;
 	uint32_t      agg_order_keys_byte_off;
 	uint32_t      agg_distinct_byte_off;
-	TdcColumnDesc columns[FLEXIBLE_ARRAY_MEMBER];
+	TdcColumnDesc columns[];
 
 	inline const TdcAggregateDesc *aggregates() const noexcept
 	{
@@ -350,7 +344,7 @@ void     TupleDataLayoutInit(TupleDataLayoutSpec *spec);
 uint16_t TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
                                      TdcColumnKind kind,
                                      uint16_t src_col_idx,
-                                     Oid pg_type_oid,
+                                     uint32_t pg_type_oid,
                                      int16_t numeric_scale,
                                      uint8_t flags = 0);
 uint16_t TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
@@ -362,7 +356,7 @@ uint16_t TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
                                         uint16_t custom_state_width = 0,
                                         uint16_t custom_state_align = 8,
                                         uint64_t agg_hash = 0,
-                                        Oid collation_oid = InvalidOid);
+                                        uint32_t collation_oid = 0);
 uint16_t TupleDataLayoutAggregateWidth(TdcAggKind kind);
 void     TupleDataLayoutSeal(TupleDataLayoutSpec *spec);
 void     TupleDataLayoutEnableValidity(TupleDataLayoutSpec *spec);

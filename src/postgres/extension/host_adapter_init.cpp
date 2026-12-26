@@ -162,12 +162,8 @@ HostEvalVarNumericStatAgg(yaap::core::VarNumericAggOp op,
                           size_t count,
                           yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	std::vector<char> tmp;
-	if (!yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
-			op, input_phys, input_scale, input_flags, ptrs, lens, count, tmp))
-		return false;
-	out_varlena_body.assign(tmp.begin(), tmp.end());
-	return true;
+	return yaap::postgres::PgEdgeCodec::EvalVarNumericStatAgg(
+		op, input_phys, input_scale, input_flags, ptrs, lens, count, out_varlena_body);
 }
 
 void
@@ -177,9 +173,8 @@ HostAddVarNumericPayloads(const char *lhs_ptr,
                           uint32_t rhs_len,
                           yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	std::vector<char> tmp;
-	yaap::postgres::PgEdgeCodec::AddVarNumericPayloads(lhs_ptr, lhs_len, rhs_ptr, rhs_len, tmp);
-	out_varlena_body.assign(tmp.begin(), tmp.end());
+	yaap::postgres::PgEdgeCodec::AddVarNumericPayloads(
+		lhs_ptr, lhs_len, rhs_ptr, rhs_len, out_varlena_body);
 }
 
 void
@@ -188,9 +183,8 @@ HostDivVarNumericPayloadByCount(const char *sum_ptr,
                                 int64_t count,
                                 yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	std::vector<char> tmp;
-	yaap::postgres::PgEdgeCodec::DivVarNumericPayloadByCount(sum_ptr, sum_len, count, tmp);
-	out_varlena_body.assign(tmp.begin(), tmp.end());
+	yaap::postgres::PgEdgeCodec::DivVarNumericPayloadByCount(
+		sum_ptr, sum_len, count, out_varlena_body);
 }
 
 bool
@@ -205,21 +199,17 @@ HostBuildArray1DBytes(uint32_t elem_oid,
                       size_t n_elems,
                       yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	std::vector<char> tmp;
-	if (!yaap::postgres::PgEdgeCodec::BuildArray1DBytes(
-			static_cast<Oid>(elem_oid),
-			elem_typmod,
-			elem_phys,
-			elem_scale,
-			elem_flags,
-			elem_ptrs,
-			elem_lens,
-			elem_nulls,
-			n_elems,
-			tmp))
-		return false;
-	out_varlena_body.assign(tmp.begin(), tmp.end());
-	return true;
+	return yaap::postgres::PgEdgeCodec::BuildArray1DBytes(
+		static_cast<Oid>(elem_oid),
+		elem_typmod,
+		elem_phys,
+		elem_scale,
+		elem_flags,
+		elem_ptrs,
+		elem_lens,
+		elem_nulls,
+		n_elems,
+		out_varlena_body);
 }
 
 }  // namespace

@@ -1275,17 +1275,20 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 
 	memset(&profile, 0, sizeof(profile));
 	profile.bound_params = boundParams;
-	yaap::postgres::InvokePgKernelCall([&]() {
-		(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
-	});
-	yaap::postgres::ScopedPgList extra_ctes_guard(profile.extra_visited_ctes);
-	profile.extra_visited_ctes = NIL;
+	{
+		yaap::postgres::ScopedPgListRef extra_ctes_guard(profile.extra_visited_ctes);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
+		});
+	}
 
 	if (profile.has_pg_only_feature)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: routing_mode=auto bypassed query with PostgreSQL-only feature");
+			yaap::postgres::InvokePgKernelCall([]() {
+				elog(LOG,
+					 "pg_yaap: routing_mode=auto bypassed query with PostgreSQL-only feature");
+			});
 		return false;
 	}
 
@@ -1293,10 +1296,16 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 	if (profile.user_rel_refs == 0)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: routing_mode=auto bypassed query with zero user tables (catalog_rels=%d, other_sources=%d)",
-				 profile.catalog_rel_refs,
-				 profile.other_from_refs);
+		{
+			const int cat_rels = profile.catalog_rel_refs;
+			const int other_refs = profile.other_from_refs;
+			yaap::postgres::InvokePgKernelCall([cat_rels, other_refs]() {
+				elog(LOG,
+					 "pg_yaap: routing_mode=auto bypassed query with zero user tables (catalog_rels=%d, other_sources=%d)",
+					 cat_rels,
+					 other_refs);
+			});
+		}
 		return false;
 	}
 
@@ -1307,25 +1316,34 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 	if (!profile.has_olap_feature)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: routing_mode=auto bypassed single-table non-OLAP query to PostgreSQL");
+			yaap::postgres::InvokePgKernelCall([]() {
+				elog(LOG,
+					 "pg_yaap: routing_mode=auto bypassed single-table non-OLAP query to PostgreSQL");
+			});
 		return false;
 	}
 
 	if (pg_yaap_is_selective_indexed_oltp_query(parse))
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
+			yaap::postgres::InvokePgKernelCall([]() {
+				elog(LOG,
+					 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
+			});
 		return false;
 	}
 
 	if (pg_yaap_user_rels_below_min_pages(&profile))
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: routing_mode=auto bypassed small-table query below auto_routing_min_pages (%d)",
-				 pg_yaap_auto_routing_min_pages);
+		{
+			const int min_pages = pg_yaap_auto_routing_min_pages;
+			yaap::postgres::InvokePgKernelCall([min_pages]() {
+				elog(LOG,
+					 "pg_yaap: routing_mode=auto bypassed small-table query below auto_routing_min_pages (%d)",
+					 min_pages);
+			});
+		}
 		return false;
 	}
 

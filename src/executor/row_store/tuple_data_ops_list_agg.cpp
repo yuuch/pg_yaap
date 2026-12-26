@@ -292,14 +292,24 @@ CompareSerializedOrderVal(const SerializedValRef &a,
 			}
 			else
 			{
+				const char *sa = pa != nullptr ? pa : "";
+				const char *sb = pb != nullptr ? pb : "";
 				if ((ok.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
 				{
-					la = TrimTrailingAsciiSpaces(pa, la);
-					lb = TrimTrailingAsciiSpaces(pb, lb);
+					la = TrimTrailingAsciiSpaces(sa, la);
+					lb = TrimTrailingAsciiSpaces(sb, lb);
 				}
-				cmp = yaap::postgres::InvokePgKernelCall([&]() {
-					return pg_yaap::host_ops::CompareTextCollation(pa, la, pb, lb, static_cast<uint32_t>(ok.collation_oid));
-				});
+				if (ok.collation_oid != 0)
+				{
+					cmp = pg_yaap::host_ops::CompareTextCollation(
+						sa, la, sb, lb, static_cast<uint32_t>(ok.collation_oid));
+				}
+				else
+				{
+					const uint32_t min_len = std::min(la, lb);
+					const int mc = min_len > 0 ? std::memcmp(sa, sb, min_len) : 0;
+					cmp = (mc != 0) ? (mc < 0 ? -1 : 1) : ((la < lb) ? -1 : (la > lb ? 1 : 0));
+				}
 			}
 			break;
 		}
@@ -1016,18 +1026,17 @@ GatherAggListState(const TupleDataLayout *layout,
 				}
 			}
 			yaap::core::CoreHostVector<char> body;
-			const bool built = yaap::postgres::InvokePgKernelCall([&]() {
-				return pg_yaap::host_ops::BuildArray1DBytes(static_cast<uint32_t>(agg.elem_type_oid),
-													  agg.elem_typmod,
-													  agg.input_phys,
-													  agg.input_numeric_scale,
-													  agg.input_flags,
-													  ptrs.data(),
-													  lens.data(),
-													  nulls.data(),
-													  n,
-													  body);
-			});
+			const bool built = pg_yaap::host_ops::BuildArray1DBytes(
+				static_cast<uint32_t>(agg.elem_type_oid),
+				agg.elem_typmod,
+				agg.input_phys,
+				agg.input_numeric_scale,
+				agg.input_flags,
+				ptrs.data(),
+				lens.data(),
+				nulls.data(),
+				n,
+				body);
 			if (!built)
 				YAAP_ERROR("pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
 				           agg.elem_type_oid);
@@ -1080,13 +1089,11 @@ GatherAggListState(const TupleDataLayout *layout,
 				else
 				{
 					char out16[16]{};
-					yaap::postgres::InvokePgKernelCall([&]() {
-						pg_yaap::host_ops::LerpIntervalBytes(
-							reinterpret_cast<const char *>(lo_ent->val.raw),
-							reinterpret_cast<const char *>(hi_ent->val.raw),
-							prop,
-							out16);
-					});
+					pg_yaap::host_ops::LerpIntervalBytes(
+						reinterpret_cast<const char *>(lo_ent->val.raw),
+						reinterpret_cast<const char *>(hi_ent->val.raw),
+						prop,
+						out16);
 					chunk.string_col(out_col)[row_idx] =
 						chunk.store_column_string_bytes(out_col, out16, 16);
 				}

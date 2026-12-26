@@ -79,7 +79,7 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 
 static bool
 PackConstValueToKeyArg(const yaap::core::Value &val,
-					   Oid rhs_oid,
+					   uint32_t rhs_oid,
 					   int32_t rhs_typmod,
 					   int16_t typlen,
 					   bool typbyval,
@@ -93,7 +93,7 @@ PackConstValueToKeyArg(const yaap::core::Value &val,
 	uint64_t inline_datum = 0;
 	yaap::core::CoreHostVector<uint8_t> raw_bytes;
 	if (!pg_yaap::host_ops::EncodeIndexKeyConst(
-			val, static_cast<uint32_t>(rhs_oid), rhs_typmod, typlen, typbyval,
+			val, rhs_oid, rhs_typmod, typlen, typbyval,
 			reg, isnull, inline_datum, raw_bytes))
 		return false;
 	if (isnull)
@@ -152,11 +152,11 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 		}
 		ks.index_attno = b.index_attno;
 		ks.strategy_num = b.strategy_num;
-		ks.subtype_oid = static_cast<Oid>(b.subtype_tag);
-		ks.collation_oid = static_cast<Oid>(b.collation_tag);
-		ks.op_func_oid = static_cast<RegProcedure>(b.op_func_id);
-		ks.rhs_type_oid = static_cast<Oid>(b.rhs_type_tag);
-		ks.array_type_oid = static_cast<Oid>(b.array_type_tag);
+		ks.subtype_oid = b.subtype_tag;
+		ks.collation_oid = b.collation_tag;
+		ks.op_func_oid = b.op_func_id;
+		ks.rhs_type_oid = b.rhs_type_tag;
+		ks.array_type_oid = b.array_type_tag;
 		ks.rhs_typlen = b.rhs_typlen;
 		ks.rhs_typbyval = b.rhs_typbyval ? 1u : 0u;
 		ks.rhs_typalign = b.rhs_typalign;
@@ -164,9 +164,9 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 		if (b.kind == yaap::IndexKeyBoundKind::SCALAR_CMP ||
 			b.kind == yaap::IndexKeyBoundKind::IN_LIST)
 		{
-			if (b.args.empty() || !OidIsValid(ks.op_func_oid) || !OidIsValid(ks.rhs_type_oid))
+			if (b.args.empty() || ks.op_func_oid == 0 || ks.rhs_type_oid == 0)
 				return false;
-			if (b.kind == yaap::IndexKeyBoundKind::IN_LIST && !OidIsValid(ks.array_type_oid))
+			if (b.kind == yaap::IndexKeyBoundKind::IN_LIST && ks.array_type_oid == 0)
 				return false;
 
 			std::vector<pipeline::IndexKeyArgSpec> arg_specs;
@@ -388,7 +388,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 			for (uint32_t i = 0; i < n_partitions; ++i)
 			{
 				const yaap::PartitionLeafSpec &leaf = pruned_parts[i];
-				const Oid leaf_relid = static_cast<Oid>(leaf.relid);
+				const uint32_t leaf_relid = leaf.relid;
 				const uint16_t n_map = static_cast<uint16_t>(leaf.parent_to_leaf_attno.size());
 				uint32_t byte_delta = 0;
 				if (n_map > 0)
@@ -474,7 +474,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 					const yaap::PartitionLeafSpec &leaf = pruned_parts[i];
 					if (!FindOriginalPartitionIndex(scan.partitions, leaf.relid, orig_part_indices[i]))
 						return false;
-					const Oid leaf_relid = static_cast<Oid>(leaf.relid);
+					const uint32_t leaf_relid = leaf.relid;
 					const uint16_t n_map = static_cast<uint16_t>(leaf.parent_to_leaf_attno.size());
 					uint32_t byte_delta = 0;
 					if (n_map > 0)
@@ -512,21 +512,21 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 				}
 				if (bn.kind == yaap::BitmapNodeKind::INDEX_LEAF)
 				{
-					ns.index_oid = static_cast<Oid>(bn.index_id);
+					ns.index_oid = bn.index_id;
 					if (scan.is_partitioned)
 					{
-						std::vector<Oid> leaf_idx_oids(n_partitions, InvalidOid);
+						std::vector<uint32_t> leaf_idx_oids(n_partitions, 0u);
 						for (uint32_t i = 0; i < n_partitions; ++i)
 						{
 							const size_t orig_idx = orig_part_indices[i];
 							if (orig_idx >= bn.partition_index_ids.size() ||
 								bn.partition_index_ids[orig_idx] == 0)
 								return false;
-							leaf_idx_oids[i] = static_cast<Oid>(bn.partition_index_ids[orig_idx]);
+							leaf_idx_oids[i] = bn.partition_index_ids[orig_idx];
 						}
 						ns.partition_index_oids = arena.AppendSlice(leaf_idx_oids.data(), leaf_idx_oids.size());
 					}
-					else if (!OidIsValid(ns.index_oid))
+					else if (ns.index_oid == 0)
 					{
 						return false;
 					}
@@ -589,15 +589,15 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 							byte_delta = map_slice.byte_offset - part_elem_off;
 						}
 						auto *descs = arena.MutableSlicePtr(partitions_slice);
-						descs[i].relid = static_cast<Oid>(leaf.relid);
-						descs[i].index_oid = static_cast<Oid>(scan.access_path.partition_index_ids[orig_idx]);
+						descs[i].relid = leaf.relid;
+						descs[i].index_oid = scan.access_path.partition_index_ids[orig_idx];
 						descs[i].n_attno_map = n_map;
 						descs[i]._pad0 = 0;
 						descs[i].attno_map_byte_delta = byte_delta;
 					}
 				}
 			}
-			else if (!OidIsValid(static_cast<Oid>(scan.access_path.index_id)))
+			else if (scan.access_path.index_id == 0)
 			{
 				return false;
 			}
@@ -653,7 +653,7 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 				? pipeline::OpKind::INDEX_ONLY_SCAN
 				: pipeline::OpKind::INDEX_SCAN;
 			scan_desc.body.index_scan.relid = scan.relid;
-			scan_desc.body.index_scan.index_oid = static_cast<Oid>(scan.access_path.index_id);
+			scan_desc.body.index_scan.index_oid = scan.access_path.index_id;
 			scan_desc.body.index_scan.n_partitions = n_partitions;
 			scan_desc.body.index_scan.estimated_heap_pages = scan.access_path.estimated_heap_pages;
 			scan_desc.body.index_scan.estimated_index_rows = scan.access_path.estimated_index_rows;

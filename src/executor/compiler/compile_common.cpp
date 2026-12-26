@@ -1,10 +1,6 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 #include "expression/expr_compiler.hpp"
 
-extern "C" {
-#include "utils/errcodes.h"
-}
-
 #include <cerrno>
 #include <cctype>
 #include <cstdlib>
@@ -371,13 +367,11 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 		{
 			if (is_offset)
 				throw yaap::core::CoreEvalError(
-					yaap::core::CoreErrorCode::INTERNAL,
-					"OFFSET must not be negative",
-					ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+					yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+					"OFFSET must not be negative");
 			throw yaap::core::CoreEvalError(
-				yaap::core::CoreErrorCode::INTERNAL,
-				"LIMIT must not be negative",
-				ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
+				yaap::core::CoreErrorCode::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+				"LIMIT must not be negative");
 		}
 		out_is_null = false;
 		out_val = static_cast<uint64_t>(sval);

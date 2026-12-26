@@ -30,7 +30,7 @@ BuildExternalSpoolMap(const std::map<size_t, ExternalCteSpool> &external_ctes,
 {
 	pipeline::ExternalSpoolMap out;
 	for (const auto &kv : external_ctes)
-		out[kv.second.external_key] = kv.second.payload_dp;
+		out[kv.second.external_key] = static_cast<dsa_pointer>(kv.second.payload_dp);
 	if (DsaPointerIsValid(epoch_sink_dp))
 		out[pipeline::kEpochOutputSpoolExternalKey] = epoch_sink_dp;
 	return out;
@@ -119,7 +119,7 @@ MaterializeExternalMaterializedCte(const yaap::PhysicalMaterializedCTE &cte,
 
 	sess.external_ctes[cte.table_index.index] = ExternalCteSpool{
 		layout,
-		payload_dp,
+		static_cast<uint64_t>(payload_dp),
 		static_cast<uint64_t>(cte.table_index.index),
 		std::move(cte_output_schema),
 		estimated_groups};
@@ -181,7 +181,7 @@ LowerAndExecuteRecursiveNode(const yaap::PhysicalRecursiveCTE &rec,
 	fp_cbs.bind_working_spool = [&](dsa_pointer working_dp) {
 		sess.external_ctes[rec.working_table_index.index] = ExternalCteSpool{
 			scan_layout,
-			working_dp,
+			static_cast<uint64_t>(working_dp),
 			static_cast<uint64_t>(rec.working_table_index.index),
 			scan_schema,
 			est_groups};
@@ -205,7 +205,7 @@ LowerAndExecuteRecursiveNode(const yaap::PhysicalRecursiveCTE &rec,
 
 	sess.external_ctes[rec.table_index.index] = ExternalCteSpool{
 		scan_layout,
-		accum_dp,
+		static_cast<uint64_t>(accum_dp),
 		static_cast<uint64_t>(rec.table_index.index),
 		std::move(scan_schema),
 		est_groups};
