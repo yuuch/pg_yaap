@@ -1144,7 +1144,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 						"HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
 				});
 				buffer::YaapSpillStore spill(local.reload_mcxt);
-				spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_flatagg_read");
+				spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 				local.reloaded_tdc = yaap::postgres::InvokePgKernelCall([&]() {
 					return buffer::YaapSegmentedTdcReload(
 						*extent, &spill, local.reload_mcxt, layout_dp_);

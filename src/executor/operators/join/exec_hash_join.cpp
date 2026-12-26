@@ -102,7 +102,7 @@ EnsureLocalSpillStore(ExecCtx &ctx, HashJoinLocalSinkState &local)
 	if (!local.spill_store)
 	{
 		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
-		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return local.spill_store.get();
 }
@@ -240,7 +240,7 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		static_cast<unsigned>(MyProcPid), static_cast<void *>(&tdc),
 		segment->segment_id, segment->generation,
 		kind != nullptr ? kind : "data");
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 	if (!spill_or_already_evicted(&spill))
 		YAAP_ERROR("pg_yaap: hash join tail spill failed");
 }
@@ -285,7 +285,7 @@ SpillDirectHashJoinPublishedSegments(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc
 			if (spill_ptr == nullptr)
 			{
 				fallback_spill = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
-				fallback_spill->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				fallback_spill->AttachSharedFileSet(&ctx.control->spill_fileset);
 				spill_ptr = fallback_spill.get();
 			}
 			buffer::YaapSpillExtent extent{};

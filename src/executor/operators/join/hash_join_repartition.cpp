@@ -307,7 +307,7 @@ StartSkewedSubPartitionChunks(ExecCtx &ctx,
 	const auto *probe_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, p->arena_dp);
 
 	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 
 	auto alloc_dsa = [&](size_t sz) -> dsa_pointer {
 		return yaap::postgres::InvokePgKernelCall([&]() {
@@ -670,7 +670,7 @@ RepartitionAndPushSubItems(ExecCtx &ctx,
 	const auto *probe_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, p->arena_dp);
 
 	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 
 	auto compute_segment_rows = [](const TupleDataLayout *layout, uint32_t seg_size) -> uint32_t {
 		uint32_t rows = 8192;

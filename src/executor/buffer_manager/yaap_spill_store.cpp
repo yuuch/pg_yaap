@@ -38,15 +38,13 @@ YaapSpillStore::~YaapSpillStore()
 }
 
 void
-YaapSpillStore::AttachSharedFileSet(SharedFileSet *fileset, const char *file_prefix)
+YaapSpillStore::AttachSharedFileSet(SharedFileSet *fileset)
 {
 	if (HasOpenStorage())
 		YAAP_ERROR("pg_yaap: cannot attach SharedFileSet after spill storage creation");
 	shared_fileset_ = fileset;
 	/* Generate a process-unique spill filename lazily in EnsureSharedFile()
-	 * unless SetSharedFileName() explicitly overrides it.  Callers may pass
-	 * static or per-task prefixes that collide across tasks or operators. */
-	(void) file_prefix;
+	 * unless SetSharedFileName() explicitly overrides it. */
 	shared_file_name_[0] = '\0';
 }
 

@@ -204,7 +204,7 @@ struct HashJoinReadWindow
 		: dsa(ctx.dsa), arena_dp(segment_arena_dp), spill_store(ctx.mcxt)
 	{
 		if (ctx.control != nullptr)
-			spill_store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+			spill_store.AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 
 	~HashJoinReadWindow() noexcept

@@ -443,7 +443,7 @@ EnsureWindowSpillStore(ExecCtx &ctx, std::optional<buffer::YaapSpillStore> &slot
 	if (!slot.has_value())
 	{
 		slot.emplace(ctx.mcxt);
-		slot->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+		slot->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return &(*slot);
 }
