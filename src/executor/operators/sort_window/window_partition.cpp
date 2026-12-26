@@ -271,9 +271,6 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 			? ctx.control->shared_segment_arena_root
 			: global.payload->arena_dp;
 	const auto *out_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, out_arena_dp);
-	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
-	const size_t usable = out_arena->segment_size > offsetof(TupleDataCollection, rows)
-		? out_arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
 
 	/* Bound sub-bucket fanout by soft_limit/hard_limit so tight spill budgets do
 	 * not thrash-spill nearly-empty tail segments on every row. */
@@ -338,22 +335,8 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 				{
 					uint32_t rows = 1u;
 					uint32_t heap_cap = 0u;
-					if (req_heap == 0u)
-					{
-						rows = static_cast<uint32_t>(std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
-					}
-					else
-					{
-						const size_t est_row = static_cast<size_t>(row_w) + static_cast<size_t>(req_heap);
-						const size_t base_rows = std::max<size_t>(1u, usable / std::max<size_t>(1u, est_row));
-						const size_t mixed_cap = std::max<size_t>(1u, (usable / 8u) / row_w);
-						rows = static_cast<uint32_t>(std::min<size_t>(
-							65535u, std::max<size_t>(base_rows, std::min<size_t>(base_rows * 4u, mixed_cap))));
-						const size_t fixed = offsetof(TupleDataCollection, rows) +
-							static_cast<size_t>(rows) * layout->row_width;
-						if (out_arena->segment_size > fixed)
-							heap_cap = static_cast<uint32_t>(out_arena->segment_size - fixed);
-					}
+					buffer::YaapSegmentedTdcComputeAdaptiveGeometry(
+						out_arena->segment_size, layout->row_width, req_heap, &rows, &heap_cap);
 					buffer::YaapSegmentedTdcInit(&sub_sink.writers[sub], out_arena_dp, global.layout_dp,
 						ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "window subpart");
 					sub_sink.initialized[sub] = 1;
@@ -414,21 +397,23 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 		if (!sub_sink.initialized[s])
 			continue;
 		auto &writer = sub_sink.writers[s];
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-		auto *first_seg = writer.first.IsValid()
-			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
-		if (first_seg != nullptr)
+		(void) buffer::YaapSegmentedTdcSpillChain(
+			ctx.dsa, budget, &writer,
+			ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+			ctx.mcxt, "win", /*force=*/true,
+			/*stop_when_under_soft_limit=*/false, spill_ptr, /*seal_active=*/true);
+		const dsa_pointer first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
+		if (DsaPointerIsValid(first_dp))
 		{
-			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, /*force=*/true, spill_ptr);
 			uint64_t sub_bytes = 0;
-			for (dsa_pointer sdp = first_seg->self_dp; DsaPointerIsValid(sdp);)
+			for (dsa_pointer sdp = first_dp; DsaPointerIsValid(sdp);)
 			{
 				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
 				sub_bytes += seg->capacity;
 				sdp = seg->chain_next_dp;
 			}
 			out_sub_parts.push_back(WindowPendingSubPart{
-				writer.arena_dp, first_seg->self_dp, sub_bytes, rehash_depth + 1u});
+				writer.arena_dp, first_dp, sub_bytes, rehash_depth + 1u});
 		}
 		/* Clear initialized flag so ~WindowLocalSinkState does not destroy transferred segments. */
 		sub_sink.initialized[s] = 0;
@@ -446,21 +431,6 @@ EnsureWindowSpillStore(ExecCtx &ctx, std::optional<buffer::YaapSpillStore> &slot
 		slot->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return &(*slot);
-}
-
-void
-SpillWindowSegments(ExecCtx &ctx,
-                    dsa_pointer arena_dp,
-                    dsa_pointer first_desc_dp,
-                    bool force,
-                    buffer::YaapSpillStore *shared_spill)
-{
-	if (ctx.control == nullptr)
-		return;
-	(void) buffer::YaapSegmentSpillPublishedChain(
-		ctx.dsa, ResolveWindowBufferState(ctx), arena_dp, first_desc_dp,
-		&ctx.control->spill_fileset, ctx.mcxt, "win", force,
-		/*stop_when_under_soft_limit=*/false, shared_spill);
 }
 
 void
@@ -510,31 +480,10 @@ EnsureWindowWriterInitialized(ExecCtx &ctx,
 		return;
 	const TupleDataLayout *layout = global.layout;
 	const auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
-	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
-	const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
-		? arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
 	uint32_t rows = 1u;
 	uint32_t heap_cap = 0u;
-	if (first_row_heap == 0u)
-	{
-		/* Pack inline-string / fixed-width rows densely without reserving
-		 * unused heap bytes; YaapSegmentedTdcAppendWithHeap expands heap
-		 * capacity on demand if a later row carries a non-inline string. */
-		rows = static_cast<uint32_t>(std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
-		heap_cap = 0u;
-	}
-	else
-	{
-		const size_t est_row = static_cast<size_t>(row_w) + static_cast<size_t>(first_row_heap);
-		const size_t base_rows = std::max<size_t>(1u, usable / std::max<size_t>(1u, est_row));
-		const size_t mixed_cap = std::max<size_t>(1u, (usable / 8u) / row_w);
-		rows = static_cast<uint32_t>(std::min<size_t>(
-			65535u, std::max<size_t>(base_rows, std::min<size_t>(base_rows * 4u, mixed_cap))));
-		const size_t fixed = offsetof(TupleDataCollection, rows) +
-			static_cast<size_t>(rows) * layout->row_width;
-		if (arena->segment_size > fixed)
-			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
-	}
+	buffer::YaapSegmentedTdcComputeAdaptiveGeometry(
+		arena->segment_size, layout->row_width, first_row_heap, &rows, &heap_cap);
 	buffer::YaapSegmentedTdcInit(&local.writers[part], arena_dp, global.layout_dp,
 		ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
 	local.initialized[part] = 1;
@@ -560,84 +509,43 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 		uint32_t oldest = UINT32_MAX;
 		for (uint32_t p = 0; p < local.writers.size(); ++p)
 		{
-			if (p == part || !local.initialized[p] || !local.writers[p].active.IsValid())
-				continue;
-			auto *seg = buffer::YaapSharedSegmentResolve(
-				ctx.dsa, local.writers[p].arena_dp, local.writers[p].active);
-			if (seg == nullptr ||
-				pg_atomic_read_u32(&seg->state) !=
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			if (p == part || !local.initialized[p] ||
+			    !buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, local.writers[p]))
 				continue;
 			if (oldest == UINT32_MAX || local.last_used[p] < local.last_used[oldest])
 				oldest = p;
 		}
 		if (oldest == UINT32_MAX)
 			return false;
-		auto &victim = local.writers[oldest];
-		const buffer::YaapSegmentHandle v_active = victim.active;
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &victim);
-		auto *v_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, victim.arena_dp, v_active);
-		if (v_seg != nullptr)
-		{
-			(void) buffer::YaapSegmentSpillSingleIfPublished(
-				ctx.dsa, budget, victim.arena_dp, v_seg,
-				&ctx.control->spill_fileset, ctx.mcxt, "win", shared_spill);
-		}
-		return true;
+		return buffer::YaapSegmentedTdcSealAndSpillActive(
+			ctx.dsa, budget, &local.writers[oldest],
+			&ctx.control->spill_fileset, ctx.mcxt, "win",
+			/*force_spill=*/true, shared_spill);
 	};
 
-	if (writer.active.IsValid())
-	{
-		auto *active_store = buffer::YaapSegmentedTdcResolveStore(ctx.dsa,
-			buffer::YaapSegmentedRowHandle{writer.active, 0}, writer.arena_dp);
-		if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
-		{
-			const buffer::YaapSegmentHandle prev_active = writer.active;
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			if (budget != nullptr && ctx.control != nullptr &&
-			    buffer::YaapBufferOverSoftLimit(budget))
-			{
-				auto *prev_seg = buffer::YaapSharedSegmentResolve(
-					ctx.dsa, writer.arena_dp, prev_active);
-				if (prev_seg != nullptr)
-				{
-					(void) buffer::YaapSegmentSpillSingleIfPublished(
-						ctx.dsa, budget, writer.arena_dp, prev_seg,
-						&ctx.control->spill_fileset, ctx.mcxt, "win", shared_spill);
-				}
-			}
-		}
-	}
-	/* Full segments are already spilled immediately on seal when over soft_limit.
-	 * Under soft/hard memory pressure, proactively cap this worker's concurrent
-	 * WRITABLE_LOCAL tails (and evict published segments when nearing hard_limit)
-	 * BEFORE allocating a new segment, because YaapSharedSegmentArenaAllocate
-	 * raises ERRCODE_OUT_OF_MEMORY directly when its hard charge fails. */
-	bool needs_new_seg = !writer.active.IsValid();
-	if (!needs_new_seg)
-	{
-		auto *cur_seg = buffer::YaapSharedSegmentResolve(
-			ctx.dsa, writer.arena_dp, writer.active);
-		needs_new_seg = (cur_seg == nullptr ||
-			pg_atomic_read_u32(&cur_seg->state) !=
-				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL));
-	}
-	if (needs_new_seg && budget != nullptr && ctx.control != nullptr &&
-	    buffer::YaapBufferOverSoftLimit(budget))
-	{
+	buffer::YaapSegmentedTdcSpillRetryOptions opts{};
+	opts.spill_fileset = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	opts.mcxt = ctx.mcxt;
+	opts.file_prefix_tag = "win";
+	opts.shared_spill = shared_spill;
+	opts.rotate_policy = buffer::YaapSegmentedTdcRotatePolicy::SINGLE_ON_SOFT_LIMIT;
+	opts.large_arena_dp = ctx.control != nullptr
+		? ctx.control->large_shared_segment_arena_root
+		: InvalidDsaPointer;
+	opts.std_arena_dp = ctx.control != nullptr
+		? ctx.control->shared_segment_arena_root
+		: InvalidDsaPointer;
+	opts.oom_err_msg = "window memory budget exhausted";
+	opts.on_before_new_segment = [&]() {
+		if (budget == nullptr || ctx.control == nullptr ||
+		    !buffer::YaapBufferOverSoftLimit(budget))
+			return;
 		uint32_t active_tails = 0;
 		for (uint32_t p = 0; p < local.writers.size(); ++p)
 		{
-			if (p == part || !local.initialized[p] || !local.writers[p].active.IsValid())
-				continue;
-			auto *seg = buffer::YaapSharedSegmentResolve(
-				ctx.dsa, local.writers[p].arena_dp, local.writers[p].active);
-			if (seg != nullptr &&
-				pg_atomic_read_u32(&seg->state) ==
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-			{
+			if (p != part && local.initialized[p] &&
+			    buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, local.writers[p]))
 				++active_tails;
-			}
 		}
 		const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
 		const uint64_t hard = budget->hard_limit;
@@ -659,45 +567,13 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 				ctx.mcxt,
 				1024u * 1024u);
 		}
-	}
-	buffer::YaapSegmentedRowHandle handle{};
-	if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
-	{
-		const buffer::YaapSegmentHandle prev_active = writer.active;
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-		if (prev_active.IsValid() && budget != nullptr && ctx.control != nullptr)
-		{
-			auto *prev_seg = buffer::YaapSharedSegmentResolve(
-				ctx.dsa, writer.arena_dp, prev_active);
-			if (prev_seg != nullptr)
-			{
-				(void) buffer::YaapSegmentSpillSingleIfPublished(
-					ctx.dsa, budget, writer.arena_dp, prev_seg,
-					&ctx.control->spill_fileset, ctx.mcxt, "win", shared_spill);
-			}
-		}
+	};
+	opts.on_oom_reclaim = [&]() {
 		while (evict_oldest_other_tail()) {}
-		auto *first_seg = writer.first.IsValid()
-			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
-		if (first_seg != nullptr)
-			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, true, shared_spill);
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
-		{
-			if (budget != nullptr && ctx.control != nullptr)
-			{
-				(void) buffer::YaapSegmentEvictFromArenas(
-					ctx.dsa,
-					budget,
-					ctx.control->large_shared_segment_arena_root,
-					ctx.control->shared_segment_arena_root,
-					&ctx.control->spill_fileset,
-					ctx.mcxt,
-					1024u * 1024u);
-			}
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
-				YAAP_ERROR("pg_yaap: window memory budget exhausted");
-		}
-	}
+	};
+
+	buffer::YaapSegmentedTdcAppendWithSpillRetry(
+		ctx.dsa, budget, &writer, heap, opts, nullptr, out_store, out_row);
 }
 
 void

@@ -107,16 +107,6 @@ ResolveEffectiveSortKeys(const TupleDataLayout *payload_layout,
 	out_n_keys = cnt;
 }
 
-static void
-SpillOrderRunSegments(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_desc_dp, bool force)
-{
-	if (ctx.control == nullptr)
-		return;
-	(void) buffer::YaapSegmentSpillPublishedChain(
-		ctx.dsa, ResolveBufferState(ctx), arena_dp, first_desc_dp,
-		&ctx.control->spill_fileset, ctx.mcxt, "ord", force,
-		/*stop_when_under_soft_limit=*/true);
-}
 
 static void
 AcquireOrderSegmentRead(ExecCtx &ctx,
@@ -156,29 +146,10 @@ InitOrderSegmentedWriter(ExecCtx &ctx,
 	const auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
 	if (arena == nullptr)
 		YAAP_ERROR("pg_yaap: order shared segment arena missing");
-	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
-	const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
-		? arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
-	uint32_t rows = static_cast<uint32_t>(std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
-	while (rows > 1 && TupleDataCollectionAllocSize(rows, layout->row_width,
-			TupleDataCollectionDefaultHeapCapacity(layout, rows)) > arena->segment_size)
-		rows = std::max<uint32_t>(1u, rows / 2u);
-	while (rows < 65535u)
-	{
-		const uint32_t next = std::min<uint32_t>(65535u, rows + std::max<uint32_t>(1u, rows / 4u));
-		if (next == rows || TupleDataCollectionAllocSize(next, layout->row_width,
-				TupleDataCollectionDefaultHeapCapacity(layout, next)) > arena->segment_size)
-			break;
-		rows = next;
-	}
-	uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout, rows);
-	if (heap_cap > 0)
-	{
-		const size_t fixed = offsetof(TupleDataCollection, rows) +
-			static_cast<size_t>(rows) * layout->row_width;
-		if (arena->segment_size > fixed)
-			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
-	}
+	uint32_t rows = 1u;
+	uint32_t heap_cap = 0u;
+	buffer::YaapSegmentedTdcComputeDefaultGeometry(
+		layout, arena->segment_size, 65535u, /*fill_slack_heap=*/true, &rows, &heap_cap);
 	buffer::YaapSegmentedTdcInit(&writer, arena_dp, layout_dp,
 		ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "order run");
 }
@@ -191,43 +162,20 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
                           TupleDataCollection **out_store,
                           uint8_t **out_row)
 {
-	if (writer.active.IsValid())
-	{
-		auto *active_store = buffer::YaapSegmentedTdcResolveStore(
-			ctx.dsa, buffer::YaapSegmentedRowHandle{writer.active, 0}, writer.arena_dp);
-		if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, req_heap))
-		{
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
-			if (first_seg != nullptr)
-				SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
-		}
-	}
-	buffer::YaapSegmentedRowHandle handle{};
-	if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
-	{
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-		auto *first_seg = writer.first.IsValid()
-			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
-		if (first_seg != nullptr)
-			SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, true);
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
-		{
-			if (budget != nullptr && ctx.control != nullptr)
-			{
-				(void) buffer::YaapSegmentEvictFromArenas(
-					ctx.dsa,
-					budget,
-					ctx.control->large_shared_segment_arena_root,
-					ctx.control->shared_segment_arena_root,
-					&ctx.control->spill_fileset,
-					ctx.mcxt,
-					1024u * 1024u);
-			}
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
-				YAAP_ERROR("pg_yaap: order memory budget exhausted");
-		}
-	}
+	buffer::YaapSegmentedTdcSpillRetryOptions opts{};
+	opts.spill_fileset = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	opts.mcxt = ctx.mcxt;
+	opts.file_prefix_tag = "ord";
+	opts.rotate_policy = buffer::YaapSegmentedTdcRotatePolicy::CHAIN_UNTIL_SOFT_LIMIT;
+	opts.large_arena_dp = ctx.control != nullptr
+		? ctx.control->large_shared_segment_arena_root
+		: InvalidDsaPointer;
+	opts.std_arena_dp = ctx.control != nullptr
+		? ctx.control->shared_segment_arena_root
+		: InvalidDsaPointer;
+	opts.oom_err_msg = "order memory budget exhausted";
+	buffer::YaapSegmentedTdcAppendWithSpillRetry(
+		ctx.dsa, budget, &writer, req_heap, opts, nullptr, out_store, out_row);
 }
 
 static inline void
@@ -585,12 +533,11 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 		CopyRawRowToTdc(layout, src, heap_base, store, dst);
 	}
 
-	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-	auto *first_seg = writer.first.IsValid()
-		? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first)
-		: nullptr;
-	if (first_seg != nullptr)
-		SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+	(void) buffer::YaapSegmentedTdcSpillChain(
+		ctx.dsa, budget, &writer,
+		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.mcxt, "ord", /*force=*/false,
+		/*stop_when_under_soft_limit=*/true, nullptr, /*seal_active=*/true);
 
 	const OrderRunDesc run = BuildOrderRunDescFromWriter(ctx, writer, tracker);
 	if (run.row_count > 0)
@@ -974,12 +921,11 @@ ExecuteMergeGroupTask(ExecCtx &ctx,
 	for (uint32_t i = 0; i < k; ++i)
 		cursors[i].Close();
 
-	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-	auto *first_seg = writer.first.IsValid()
-		? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first)
-		: nullptr;
-	if (first_seg != nullptr)
-		SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+	(void) buffer::YaapSegmentedTdcSpillChain(
+		ctx.dsa, budget, &writer,
+		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.mcxt, "ord", /*force=*/false,
+		/*stop_when_under_soft_limit=*/true, nullptr, /*seal_active=*/true);
 
 	next_runs[group_idx] = BuildOrderRunDescFromWriter(ctx, writer, tracker);
 	writer_guard.committed = true;
@@ -1114,12 +1060,11 @@ ExecuteMergePathTask(ExecCtx &ctx,
 	for (uint32_t r = 0; r < k; ++r)
 		views[r].Release();
 
-	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-	auto *first_seg = writer.first.IsValid()
-		? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first)
-		: nullptr;
-	if (first_seg != nullptr)
-		SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+	(void) buffer::YaapSegmentedTdcSpillChain(
+		ctx.dsa, budget, &writer,
+		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.mcxt, "ord", /*force=*/false,
+		/*stop_when_under_soft_limit=*/true, nullptr, /*seal_active=*/true);
 
 	merged_parts[part_idx] = BuildOrderRunDescFromWriter(ctx, writer, tracker);
 	writer_guard.committed = true;

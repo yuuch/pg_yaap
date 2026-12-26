@@ -548,35 +548,25 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
 		yaap::postgres::InvokePgTryWithCleanup(
 			[&]() {
-				auto *first = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, global.payload->segment_first_desc_dp));
-				auto *tail = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, global.payload->segment_desc_dp));
-				if (first == nullptr || tail == nullptr)
-					YAAP_ERROR("pg_yaap: cross product segment chain missing");
-				uint32_t row_width = global.right_layout->row_width;
-				uint32_t row_cap = std::min<uint32_t>(
+				const uint32_t fallback_row_cap = std::min<uint32_t>(
 					std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
-				uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(
-					global.right_layout, row_cap);
-				if (pg_atomic_read_u32(&tail->state) ==
-						static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL) &&
-					DsaPointerIsValid(tail->payload_dp))
-				{
-					auto *tail_store = static_cast<TupleDataCollection *>(
-						dsa_get_address(ctx.dsa, tail->payload_dp));
-					row_width = tail_store->row_width;
-					row_cap = tail_store->row_capacity;
-					heap_cap = tail_store->heap_capacity;
-				}
+				const uint32_t fallback_heap_cap = TupleDataCollectionDefaultHeapCapacity(
+					global.right_layout, fallback_row_cap);
 				buffer::YaapSegmentedTdc writer;
-				buffer::YaapSegmentedTdcInit(&writer, global.payload->segment_arena_dp,
-					global.right_layout_dp, ExecutionTaskSlot(ctx),
-					row_width, row_cap, heap_cap);
-				writer.first = {first->arena_id, first->segment_id, first->generation};
-				writer.active = {tail->arena_id, tail->segment_id, tail->generation};
-				writer.segment_count = 1;
-				writer.row_count = global.payload->segment_row_count;
+				buffer::YaapSegmentedTdcReattachChain(
+					ctx.dsa,
+					&writer,
+					global.payload->segment_arena_dp,
+					global.right_layout_dp,
+					ExecutionTaskSlot(ctx),
+					global.payload->segment_first_desc_dp,
+					global.payload->segment_desc_dp,
+					global.right_layout->row_width,
+					fallback_row_cap,
+					fallback_heap_cap,
+					global.payload->segment_row_count,
+					0,
+					"cross product combine");
 				for (uint32_t row_idx = 0; row_idx < local_row_count; ++row_idx)
 				{
 					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);

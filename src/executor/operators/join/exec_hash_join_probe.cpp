@@ -1,6 +1,7 @@
 #include "operators/join/exec_hash_join_probe.hpp"
 #include "operators/join/hash_join_batch_manager.hpp"
 
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "vector/pipeline_chunk.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -313,77 +314,59 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 		const uint32_t part = Partition(hash, global.build);
 		auto &writer = local.writers[part];
 		if (!DsaPointerIsValid(writer.arena_dp)) {
-			uint32_t capacity = 8192;
-			while (capacity > 1 && offsetof(TupleDataCollection, rows) +
-				static_cast<uint64_t>(capacity) * global.layout->row_width +
-				TupleDataCollectionDefaultHeapCapacity(global.layout, capacity) > arena->segment_size)
-				capacity /= 2;
+			uint32_t capacity = 1u;
+			uint32_t heap_cap = 0u;
+			buffer::YaapSegmentedTdcComputeDefaultGeometry(
+				global.layout, arena->segment_size, 8192u,
+				/*fill_slack_heap=*/false, &capacity, &heap_cap);
 			buffer::YaapSegmentedTdcInit(&writer, global.payload->arena_dp,
 				global.payload->layout_dp, local.slot, global.layout->row_width, capacity,
-				TupleDataCollectionDefaultHeapCapacity(global.layout, capacity), global.build->owner_tag,
+				heap_cap, global.build->owner_tag,
 				"hash join radix probe input");
 		}
 		const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row_idx);
-		if (writer.active.IsValid()) {
-			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-			if (pg_atomic_read_u32(&segment->state) ==
-				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL)) {
-				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, segment->payload_dp));
-				if (!TupleDataCollectionHasSpaceForAppend(tdc, heap)) {
-					buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-					SpillHybridSegment(ctx, writer.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
-					--local.active_tails;
-				}
-			}
+		SharedFileSet *spill_fs = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+		if (buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, writer) &&
+			!buffer::YaapSegmentedTdcActiveHasSpace(ctx.dsa, writer, heap)) {
+			(void) buffer::YaapSegmentedTdcSealAndSpillActive(
+				ctx.dsa, Budget(ctx), &writer, spill_fs, ctx.mcxt, "probe partition",
+				/*force_spill=*/true, EnsureProbeLocalSpillStore(ctx, local),
+				/*strict_spill_error=*/true);
+			--local.active_tails;
 		}
-		const bool needs_segment = !writer.active.IsValid() ||
-			pg_atomic_read_u32(&buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active)->state) !=
-				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL);
+		const bool needs_segment = !buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, writer);
 		while (needs_segment && HashJoinProbeShouldSpillTail(local.active_tails, tail_limit,
 			buffer::YaapBufferResidentBytes(Budget(ctx)),
 			buffer::YaapBufferEffectiveHardLimit(Budget(ctx)), allocation_headroom)) {
 			uint32_t oldest = UINT32_MAX;
 			for (uint32_t i = 0; i < local.writers.size(); ++i) {
-				const auto &candidate = local.writers[i];
-				if (!candidate.active.IsValid())
-					continue;
-				auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, candidate.arena_dp, candidate.active);
-				if (pg_atomic_read_u32(&segment->state) !=
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+				if (!buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, local.writers[i]))
 					continue;
 				if (oldest == UINT32_MAX || local.last_used[i] < local.last_used[oldest])
 					oldest = i;
 			}
 			if (oldest == UINT32_MAX)
 				YAAP_ERROR("pg_yaap: probe tail accounting mismatch");
-			auto &victim = local.writers[oldest];
-			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, victim.arena_dp, victim.active);
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &victim);
-			SpillHybridSegment(ctx, victim.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
+			(void) buffer::YaapSegmentedTdcSealAndSpillActive(
+				ctx.dsa, Budget(ctx), &local.writers[oldest], spill_fs, ctx.mcxt,
+				"probe partition", /*force_spill=*/true,
+				EnsureProbeLocalSpillStore(ctx, local), /*strict_spill_error=*/true);
 			--local.active_tails;
 		}
 		if (needs_segment && ctx.control != nullptr) {
 			auto *budget = Budget(ctx);
 			if (buffer::YaapBufferResidentBytes(budget) + allocation_headroom >
 				buffer::YaapBufferEffectiveHardLimit(budget)) {
-				uint64_t freed = 0;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					freed += yaap::postgres::InvokePgKernelCall([&]() {
-						return buffer::YaapSharedSegmentArenaEvictPublished(
-							ctx.dsa, budget, ctx.control->large_shared_segment_arena_root,
-							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom);
-					});
-				if (freed < allocation_headroom && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					freed += yaap::postgres::InvokePgKernelCall([&]() {
-						return buffer::YaapSharedSegmentArenaEvictPublished(
-							ctx.dsa, budget, ctx.control->shared_segment_arena_root,
-							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
-					});
+				uint64_t freed = buffer::YaapSegmentEvictFromArenas(
+					ctx.dsa, budget,
+					ctx.control->large_shared_segment_arena_root,
+					ctx.control->shared_segment_arena_root,
+					spill_fs, ctx.mcxt, allocation_headroom);
 				if (freed < allocation_headroom && DsaPointerIsValid(writer.arena_dp))
 					(void) yaap::postgres::InvokePgKernelCall([&]() {
 						return buffer::YaapSharedSegmentArenaEvictPublished(
 							ctx.dsa, budget, writer.arena_dp,
-							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+							spill_fs, ctx.mcxt, allocation_headroom - freed);
 					});
 			}
 		}
@@ -407,18 +390,21 @@ void PublishLocalDeferredProbeChains(ExecCtx &ctx,
                                      const ProbeWriterGlobal &global,
                                      ProbeWriterLocal &local) {
 	auto *chains = Chains(ctx, global.payload);
+	SharedFileSet *spill_fs = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
 	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
 		auto &writer = local.writers[part];
 		if (!writer.first.IsValid())
 			continue;
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+		(void) buffer::YaapSegmentedTdcSealAndSpillActive(
+			ctx.dsa, Budget(ctx), &writer, spill_fs, ctx.mcxt, "probe partition",
+			/*force_spill=*/true, EnsureProbeLocalSpillStore(ctx, local),
+			/*strict_spill_error=*/true);
 		auto *active_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-		SpillHybridSegment(ctx, writer.arena_dp, active_seg, *EnsureProbeLocalSpillStore(ctx, local));
-		auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
+		const dsa_pointer first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
 		auto &chain = chains[local.slot * global.payload->partitions + part];
 		if (DsaPointerIsValid(chain.first))
 			active_seg->chain_next_dp = chain.first;
-		chain.first = first_seg->self_dp;
+		chain.first = first_dp;
 		chain.rows += writer.row_count;
 		writer = buffer::YaapSegmentedTdc{};
 	}

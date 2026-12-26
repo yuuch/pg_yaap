@@ -437,12 +437,13 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (!local.initialized[p])
 			continue;
 		auto &writer = local.writers[p];
-		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-		auto *first_seg = writer.first.IsValid()
-			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
-		if (first_seg != nullptr)
-			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false,
-				EnsureWindowSpillStore(ctx, local.spill_store));
+		(void) buffer::YaapSegmentedTdcSpillChain(
+			ctx.dsa, budget, &writer,
+			ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+			ctx.mcxt, "win", /*force=*/false,
+			/*stop_when_under_soft_limit=*/false,
+			EnsureWindowSpillStore(ctx, local.spill_store),
+			/*seal_active=*/true);
 		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
 		});

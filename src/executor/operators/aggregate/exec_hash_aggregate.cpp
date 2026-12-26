@@ -360,25 +360,26 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			HashAggPartition &part = state->local_partitions[part_idx];
 			if (!part.segment_backed)
 				continue;
-			auto *tail_seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, part.segment_desc_dp));
-			auto *first_seg = DsaPointerIsValid(part.segment_first_desc_dp)
-				? static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, part.segment_first_desc_dp))
-				: tail_seg;
 			auto *writer_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			if (tail_seg == nullptr || first_seg == nullptr || writer_tdc == nullptr)
+			if (writer_tdc == nullptr)
 				YAAP_ERROR("pg_yaap: hash aggregate local segmented partition missing on reattach");
-			buffer::YaapSegmentedTdcInit(&state->segmented_writers[part_idx],
-				part.segment_arena_dp, global.layout_dp, slot,
-				writer_tdc->row_width, writer_tdc->row_capacity, writer_tdc->heap_capacity,
-				0, "hash aggregate local writer");
-			state->segmented_writers[part_idx].first =
-				{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
-			state->segmented_writers[part_idx].active =
-				{tail_seg->arena_id, tail_seg->segment_id, tail_seg->generation};
-			state->segmented_writers[part_idx].segment_count = 1;
-			state->segmented_writers[part_idx].row_count = part.segment_row_count;
+			const dsa_pointer first_dp = DsaPointerIsValid(part.segment_first_desc_dp)
+				? part.segment_first_desc_dp
+				: part.segment_desc_dp;
+			buffer::YaapSegmentedTdcReattachChain(
+				ctx.dsa,
+				&state->segmented_writers[part_idx],
+				part.segment_arena_dp,
+				global.layout_dp,
+				slot,
+				first_dp,
+				part.segment_desc_dp,
+				writer_tdc->row_width,
+				writer_tdc->row_capacity,
+				writer_tdc->heap_capacity,
+				part.segment_row_count,
+				0,
+				"hash aggregate local writer");
 		}
 		state->direct_short_str_eligible =
 			!state->has_distinct_count &&
