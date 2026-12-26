@@ -1334,6 +1334,31 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         out_or_case = h_or_case.evaluate_statement(sql_or_case, analyze_sql_determinism(sql_or_case), recover_on_crash=False)
         self.assertEqual(out_or_case.category, BUG_ERROR_MISMATCH)
 
+        # 92d59c109849: Undefined OR evaluation order with PG array_lt missing type cmp
+        # (aclitem[] < aclitem[]) skips cleanly, while unrelated 42883 still fails.
+        sql_or_acl = (
+            "SELECT NULL AS c0 FROM pg_catalog.pg_database AS ref_0 "
+            "WHERE ref_0.datacl < ref_0.datacl OR ref_0.datname IS NOT NULL"
+        )
+        h_or_acl = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("",)]),
+            yaap_res=SessionResult(
+                ok=False,
+                sqlstate="42883",
+                error_msg="could not identify a comparison function for type aclitem",
+            ),
+        )
+        out_or_acl = h_or_acl.evaluate_statement(sql_or_acl, analyze_sql_determinism(sql_or_acl), recover_on_crash=False)
+        self.assertEqual(out_or_acl.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_or_acl.bug_status)
+
+        h_or_42883 = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("",)]),
+            yaap_res=SessionResult(ok=False, sqlstate="42883", error_msg="function foo(int4) does not exist"),
+        )
+        out_or_42883 = h_or_42883.evaluate_statement(sql_or_acl, analyze_sql_determinism(sql_or_acl), recover_on_crash=False)
+        self.assertEqual(out_or_42883.category, BUG_ERROR_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()

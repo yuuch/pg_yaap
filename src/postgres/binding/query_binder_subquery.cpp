@@ -812,6 +812,24 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					: expression->return_type;
 				replacement_expr = std::make_unique<yaap::BoundColumnRefExpression>(
 					output.binding, "subquery", output.name, col_lt);
+				/*
+				 * Preserve the binding-time type/bank invariant: enclosing
+				 * expressions (host arg codecs, COALESCE/CASE output banks,
+				 * comparison kernels) were already bound against
+				 * expression->return_type, so never silently swap banks.
+				 */
+				const LogicalType &expected_lt = expression->return_type;
+				if (expected_lt.IsValid() &&
+					expected_lt.id != LogicalTypeId::UNTYPED_NULL &&
+					col_lt.IsValid() &&
+					(col_lt.id != expected_lt.id ||
+					 col_lt.StoragePhysicalType() != expected_lt.StoragePhysicalType() ||
+					 (col_lt.id == LogicalTypeId::DECIMAL &&
+					  col_lt.scale != expected_lt.scale)))
+				{
+					replacement_expr = CastOrAdoptType(
+						std::move(replacement_expr), expected_lt, binder.GetTypeRegistry());
+				}
 			}
 
 			auto subquery_plan = std::move(subquery->subquery_plan);
