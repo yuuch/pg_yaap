@@ -90,6 +90,16 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                 details.push_back("parts=" + std::to_string(scan.partitions.size()));
             if (!scan.filters.empty())
                 details.push_back("filters=" + std::to_string(scan.filters.size()));
+            if (scan.emit_rowref)
+                details.push_back("emit_rowref=true");
+            break;
+        }
+        case PhysicalOperatorType::HEAP_FETCH: {
+            const auto &hf = static_cast<const PhysicalHeapFetch &>(op);
+            details.push_back("table=" + hf.table_name);
+            details.push_back("fetch_cols=" + std::to_string(hf.fetch_columns.size()));
+            if (hf.is_partitioned)
+                details.push_back("parts=" + std::to_string(hf.partitions.size()));
             break;
         }
         case PhysicalOperatorType::DUMMY_SCAN:
@@ -130,11 +140,25 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                 details.push_back("with_ties");
             break;
         }
+        case PhysicalOperatorType::TOP_N: {
+            const auto &topn = static_cast<const PhysicalTopN &>(op);
+            details.push_back("limit=" + std::to_string(topn.limit_count));
+            if (topn.limit_offset > 0)
+                details.push_back("offset=" + std::to_string(topn.limit_offset));
+            details.push_back("keys=" + std::to_string(topn.orders.size()));
+            if (!topn.pre_projections.empty())
+                details.push_back("pre_proj=" + std::to_string(topn.pre_projections.size()));
+            if (topn.with_ties)
+                details.push_back("with_ties");
+            break;
+        }
         case PhysicalOperatorType::EXPAND_ROWS:
             break;
         case PhysicalOperatorType::WINDOW: {
             const auto &window = static_cast<const PhysicalWindow &>(op);
             details.push_back("funcs=" + std::to_string(window.function_names.size()));
+            details.push_back(window.exec_mode == PhysicalWindowExecMode::STREAMING
+                ? "mode=streaming" : "mode=partitioned");
             if (!window.partitions.empty())
                 details.push_back("partitions=" + std::to_string(window.partitions.size()));
             if (!window.orders.empty())
@@ -164,6 +188,15 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                 details.push_back("corr=" + std::to_string(join.correlated_columns.size()));
             break;
         }
+        case PhysicalOperatorType::RANGE_JOIN: {
+            const auto &rj = static_cast<const PhysicalRangeJoin &>(op);
+            details.push_back(rj.range_preds.size() >= 2 ? "algo=IEJoin" : "algo=PMJ");
+            details.push_back(rj.build_left ? "build=left" : "build=right");
+            details.push_back("preds=" + std::to_string(rj.range_preds.size()));
+            if (!rj.residual_filters.empty())
+                details.push_back("residual=" + std::to_string(rj.residual_filters.size()));
+            break;
+        }
         case PhysicalOperatorType::DELIM_SCAN: {
             const auto &delim_scan = static_cast<const PhysicalDelimScan &>(op);
             if (!delim_scan.correlated_columns.empty())
@@ -186,12 +219,18 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
             details.push_back("cte=" + scan.cte_name);
             break;
         }
-        case PhysicalOperatorType::CROSS_PRODUCT:
+        case PhysicalOperatorType::CROSS_PRODUCT: {
+            const auto &cp = static_cast<const PhysicalCrossProduct &>(op);
+            details.push_back(cp.build_left ? "build=left" : "build=right");
             break;
+        }
         case PhysicalOperatorType::HASH_GROUP_BY: {
             const auto &agg = static_cast<const PhysicalHashAggregate &>(op);
-            if (!agg.groups.empty())
+            if (!agg.groups.empty()) {
                 details.push_back("groups=" + std::to_string(agg.groups.size()));
+                if (agg.exec_strategy == PhysicalHashAggStrategy::PERFECT_HASH)
+                    details.push_back("strategy=perfect_hash");
+            }
             if (!agg.expressions.empty())
                 details.push_back("aggs=" + std::to_string(agg.expressions.size()));
             if (!agg.pre_projections.empty())
@@ -201,6 +240,10 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
         case PhysicalOperatorType::ORDER_BY: {
             const auto &order = static_cast<const PhysicalOrderBy &>(op);
             details.push_back("keys=" + std::to_string(order.orders.size()));
+            if (order.has_limit_clause)
+                details.push_back("bounded=true");
+            if (order.with_ties)
+                details.push_back("with_ties");
             break;
         }
     }
@@ -245,6 +288,7 @@ const char *FormatPhysicalOperatorName(const PhysicalOperator &op) noexcept {
             }
             return "TABLE_SCAN";
         }
+        case PhysicalOperatorType::HEAP_FETCH: return "HEAP_FETCH";
         case PhysicalOperatorType::DUMMY_SCAN: return "DUMMY_SCAN";
         case PhysicalOperatorType::VALUES_SCAN: return "VALUES_SCAN";
         case PhysicalOperatorType::PROJECTION: return "PROJECTION";
@@ -252,10 +296,20 @@ const char *FormatPhysicalOperatorName(const PhysicalOperator &op) noexcept {
         case PhysicalOperatorType::DISTINCT: return "DISTINCT";
         case PhysicalOperatorType::SET_OPERATION: return "SET_OPERATION";
         case PhysicalOperatorType::LIMIT: return "LIMIT";
+        case PhysicalOperatorType::TOP_N: return "TOP_N";
         case PhysicalOperatorType::EXPAND_ROWS: return "EXPAND_ROWS";
-        case PhysicalOperatorType::WINDOW: return "WINDOW";
+        case PhysicalOperatorType::WINDOW: {
+            const auto &win = static_cast<const PhysicalWindow &>(op);
+            return win.exec_mode == PhysicalWindowExecMode::STREAMING
+                ? "STREAMING_WINDOW"
+                : "WINDOW";
+        }
         case PhysicalOperatorType::HASH_JOIN:
             return FormatJoinOpName(static_cast<const PhysicalHashJoin &>(op));
+        case PhysicalOperatorType::RANGE_JOIN: {
+            const auto &rj = static_cast<const PhysicalRangeJoin &>(op);
+            return rj.delim_join ? "LEFT_DELIM_RANGE_JOIN" : "RANGE_JOIN";
+        }
         case PhysicalOperatorType::DELIM_SCAN: return "DELIM_SCAN";
         case PhysicalOperatorType::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
         case PhysicalOperatorType::RECURSIVE_CTE: return "RECURSIVE_CTE";
@@ -263,7 +317,11 @@ const char *FormatPhysicalOperatorName(const PhysicalOperator &op) noexcept {
         case PhysicalOperatorType::CROSS_PRODUCT: return "CROSS_PRODUCT";
         case PhysicalOperatorType::HASH_GROUP_BY: {
             const auto &agg = static_cast<const PhysicalHashAggregate &>(op);
-            return agg.groups.empty() ? "UNGROUPED_AGGREGATE" : "HASH_GROUP_BY";
+            if (agg.groups.empty())
+                return "UNGROUPED_AGGREGATE";
+            return agg.exec_strategy == PhysicalHashAggStrategy::PERFECT_HASH
+                ? "PERFECT_HASH_GROUP_BY"
+                : "HASH_GROUP_BY";
         }
         case PhysicalOperatorType::ORDER_BY: return "ORDER_BY";
     }

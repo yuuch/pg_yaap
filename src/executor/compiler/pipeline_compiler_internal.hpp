@@ -60,15 +60,18 @@ using yaap::PhysicalExpandRows;
 using yaap::PhysicalFilter;
 using yaap::PhysicalHashAggregate;
 using yaap::PhysicalHashJoin;
+using yaap::PhysicalHeapFetch;
 using yaap::PhysicalLimit;
 using yaap::PhysicalMaterializedCTE;
 using yaap::PhysicalOperator;
 using yaap::PhysicalOperatorType;
 using yaap::PhysicalOrderBy;
 using yaap::PhysicalProjection;
+using yaap::PhysicalRangeJoin;
 using yaap::PhysicalRecursiveCTE;
 using yaap::PhysicalSetOperation;
 using yaap::PhysicalTableScan;
+using yaap::PhysicalTopN;
 using yaap::PhysicalValuesScan;
 using yaap::PhysicalWindow;
 using yaap::SetOperationType;
@@ -155,6 +158,13 @@ struct CteScopeEntry {
 	CteScopeEntry *previous = nullptr;
 };
 
+struct RowRefScanSourceInfo {
+	uint32_t relid = 0;
+	uint8_t is_partitioned = 0;
+	uint32_t n_partitions = 0;
+	yaap::core::RelSlice<pg_yaap::pipeline::SeqScanPartitionDesc> partitions{};
+};
+
 struct LoweringContext {
 	const yaap::core::TypeRegistry &type_registry;
 	PipelineGraphBuilder *builder = nullptr;
@@ -169,6 +179,7 @@ struct LoweringContext {
 	bool partition_probe = false;
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
 	bool under_streaming_limit = false;
+	std::map<std::pair<size_t, size_t>, RowRefScanSourceInfo> rowref_scan_sources{};
 
 	bool Fail(std::string msg) const
 	{
@@ -248,16 +259,6 @@ struct ScopedCteScope {
 const char *OptimizerOpTypeName(const PhysicalOperator &op);
 bool IsScalarPhysicalNode(const PhysicalOperator *op);
 std::string FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan);
-
-inline bool
-IsTopNNode(const PhysicalOperator &op) noexcept
-{
-	if (op.type != PhysicalOperatorType::LIMIT || op.children.size() != 1 || op.children[0] == nullptr)
-		return false;
-	return op.children[0]->type == PhysicalOperatorType::ORDER_BY &&
-	       op.children[0]->children.size() == 1 &&
-	       op.children[0]->children[0] != nullptr;
-}
 
 /* Common helpers (compile_common.cpp). */
 uint32_t EstimateHashJoinBuildRows(size_t estimated_rows);
@@ -351,7 +352,7 @@ bool CollectJoinKeys(const Expression *expr,
 bool AttachOutputSink(CompiledStream &node,
                       LoweringContext &lctx);
 
-/* Per-node compilers. */
+/* Per-node compilers (strictly 1:1 with PhysicalOperatorType). */
 bool CompileProjectionFromStream(const PhysicalProjection &projection,
                                  LoweringContext &lctx,
                                  CompiledStream &child,
@@ -361,6 +362,9 @@ bool CompileProjectionNode(const PhysicalProjection &projection,
                            LoweringContext &lctx,
                            CompiledStream &out);
 bool CompileTableScanNode(const PhysicalTableScan &scan,
+                          LoweringContext &lctx,
+                          CompiledStream &out);
+bool CompileHeapFetchNode(const PhysicalHeapFetch &hf,
                           LoweringContext &lctx,
                           CompiledStream &out);
 bool CompileDummyScanNode(const PhysicalDummyScan &scan,
@@ -393,12 +397,18 @@ bool CompileCteScanNode(const PhysicalCTEScan &scan,
 bool CompileHashJoinNode(const PhysicalHashJoin &join,
                          LoweringContext &lctx,
                          CompiledStream &out);
+bool CompileRangeJoinNode(const PhysicalRangeJoin &join,
+                          LoweringContext &lctx,
+                          CompiledStream &out);
 bool CompileCrossProductNode(const PhysicalCrossProduct &join,
                              LoweringContext &lctx,
                              CompiledStream &out);
 bool CompileOrderByNode(const PhysicalOrderBy &order,
                         LoweringContext &lctx,
                         CompiledStream &out);
+bool CompileTopNNode(const PhysicalTopN &topn,
+                     LoweringContext &lctx,
+                     CompiledStream &out);
 bool CompileLimitNode(const PhysicalLimit &limit,
                       LoweringContext &lctx,
                       CompiledStream &out);

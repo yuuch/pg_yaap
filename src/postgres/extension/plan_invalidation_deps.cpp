@@ -180,6 +180,16 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			}
 			break;
 		}
+		case yaap::PhysicalOperatorType::HEAP_FETCH:
+		{
+			const auto &hf = static_cast<const yaap::PhysicalHeapFetch &>(*op);
+			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(hf.relid));
+			for (const auto &leaf : hf.partitions)
+				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
+			for (const auto &ct : hf.column_types)
+				CollectLogicalTypeDeps(ct.logical_type, bundle);
+			break;
+		}
 		case yaap::PhysicalOperatorType::DUMMY_SCAN:
 			break;
 		case yaap::PhysicalOperatorType::VALUES_SCAN:
@@ -218,6 +228,18 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			const auto &limit = static_cast<const yaap::PhysicalLimit &>(*op);
 			CollectExprPlanDeps(limit.limit_count, bundle);
 			CollectExprPlanDeps(limit.limit_offset, bundle);
+			break;
+		}
+		case yaap::PhysicalOperatorType::TOP_N:
+		{
+			const auto &topn = static_cast<const yaap::PhysicalTopN &>(*op);
+			for (const auto &pp : topn.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
+			for (const yaap::Expression *e : topn.orders)
+				CollectExprPlanDeps(e, bundle);
 			break;
 		}
 		case yaap::PhysicalOperatorType::EXPAND_ROWS:
@@ -266,6 +288,20 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 				CollectExprPlanDeps(e, bundle);
 			break;
 		}
+		case yaap::PhysicalOperatorType::RANGE_JOIN:
+		{
+			const auto &rj = static_cast<const yaap::PhysicalRangeJoin &>(*op);
+			for (const auto &rp : rj.range_preds)
+			{
+				if (rp.collation_tag != 0)
+					AppendUniquePlanOid(bundle.inval_collation_oids, rp.collation_tag);
+				CollectExprPlanDeps(rp.probe_expr, bundle);
+				CollectExprPlanDeps(rp.build_expr, bundle);
+			}
+			for (const yaap::Expression *e : rj.residual_filters)
+				CollectExprPlanDeps(e, bundle);
+			break;
+		}
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
@@ -285,6 +321,8 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, OptimizerPlanBund
 			const auto &ord = static_cast<const yaap::PhysicalOrderBy &>(*op);
 			for (const yaap::Expression *e : ord.orders)
 				CollectExprPlanDeps(e, bundle);
+			CollectExprPlanDeps(ord.limit_count, bundle);
+			CollectExprPlanDeps(ord.limit_offset, bundle);
 			break;
 		}
 		default:

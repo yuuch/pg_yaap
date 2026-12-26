@@ -24,10 +24,6 @@ int16_t ExtractNumericTypmodScale(int32_t typmod);
 uint8_t ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept;
 bool ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out);
 
-bool TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
-			     const std::vector<ColumnRef> &input_cols,
-			     const std::vector<ColumnSchema> &input_columns,
-			     uint32_t &out_capacity);
 bool BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &table_col_types,
 					 const yaap::core::TypeRegistry &reg,
 					 const std::vector<ColumnRef> &cols,

@@ -208,6 +208,7 @@ IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 				cur = cur->children[0].get();
 				continue;
 			case PhysicalOperatorType::CROSS_PRODUCT:
+			case PhysicalOperatorType::RANGE_JOIN:
 				return cur->children.size() == 2 &&
 					   cur->children[0] != nullptr &&
 					   cur->children[1] != nullptr &&
@@ -250,6 +251,7 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 			VerifyNoUnloweredExpressions(scan.filters, "PhysicalTableScan.filters");
 			break;
 		}
+		case PhysicalOperatorType::HEAP_FETCH:
 		case PhysicalOperatorType::DUMMY_SCAN:
 			break;
 		case PhysicalOperatorType::VALUES_SCAN: {
@@ -286,6 +288,16 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 			VerifyNoUnloweredExpressions(limit_exprs, "PhysicalLimit");
 			break;
 		}
+		case PhysicalOperatorType::TOP_N: {
+			const auto &topn = static_cast<const PhysicalTopN &>(op);
+			for (const auto &pp : topn.pre_projections) {
+				if (pp.expr != nullptr) {
+					VerifyNoUnloweredExpressions({pp.expr}, "PhysicalTopN.pre_projections");
+				}
+			}
+			VerifyNoUnloweredExpressions(topn.orders, "PhysicalTopN.orders");
+			break;
+		}
 		case PhysicalOperatorType::EXPAND_ROWS: {
 			const auto &expand = static_cast<const PhysicalExpandRows &>(op);
 			if (expand.repeat_count != nullptr) {
@@ -316,6 +328,19 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 			VerifyNoUnloweredExpressions(join.conditions, "PhysicalHashJoin.conditions");
 			break;
 		}
+		case PhysicalOperatorType::RANGE_JOIN: {
+			const auto &rj = static_cast<const PhysicalRangeJoin &>(op);
+			for (const auto &rp : rj.range_preds) {
+				if (rp.probe_expr != nullptr) {
+					VerifyNoUnloweredExpressions({rp.probe_expr}, "PhysicalRangeJoin.probe_expr");
+				}
+				if (rp.build_expr != nullptr) {
+					VerifyNoUnloweredExpressions({rp.build_expr}, "PhysicalRangeJoin.build_expr");
+				}
+			}
+			VerifyNoUnloweredExpressions(rj.residual_filters, "PhysicalRangeJoin.residual_filters");
+			break;
+		}
 		case PhysicalOperatorType::HASH_GROUP_BY: {
 			const auto &aggregate = static_cast<const PhysicalHashAggregate &>(op);
 			VerifyNoUnloweredExpressions(aggregate.groups, "PhysicalHashAggregate.groups");
@@ -325,6 +350,16 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 		case PhysicalOperatorType::ORDER_BY: {
 			const auto &order = static_cast<const PhysicalOrderBy &>(op);
 			VerifyNoUnloweredExpressions(order.orders, "PhysicalOrderBy.orders");
+			std::vector<Expression *> limit_exprs;
+			if (order.limit_count != nullptr) {
+				limit_exprs.push_back(order.limit_count);
+			}
+			if (order.limit_offset != nullptr) {
+				limit_exprs.push_back(order.limit_offset);
+			}
+			if (!limit_exprs.empty()) {
+				VerifyNoUnloweredExpressions(limit_exprs, "PhysicalOrderBy.limit");
+			}
 			break;
 		}
 		case PhysicalOperatorType::SET_OPERATION:
@@ -408,6 +443,17 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 			VerifyExpressionListBindings(scan.filters, avail, "PhysicalTableScan.filters");
 			return;
 		}
+		case PhysicalOperatorType::HEAP_FETCH: {
+			const auto &hf = static_cast<const PhysicalHeapFetch &>(op);
+			BindingSet child_avail = (!op.children.empty() && op.children[0] != nullptr)
+				? CollectOutputBindings(*op.children[0])
+				: BindingSet{};
+			if (child_avail.count(ToBindingKey(hf.rowref_binding)) == 0) {
+				throw InternalPlanInvariantException(
+					"unresolved rowref binding in PhysicalHeapFetch");
+			}
+			return;
+		}
 		case PhysicalOperatorType::DUMMY_SCAN:
 			return;
 		case PhysicalOperatorType::VALUES_SCAN: {
@@ -449,6 +495,19 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 				: BindingSet{};
 			VerifyExpressionBindings(limit.limit_count, avail, "PhysicalLimit.limit_count");
 			VerifyExpressionBindings(limit.limit_offset, avail, "PhysicalLimit.limit_offset");
+			return;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			const auto &topn = static_cast<const PhysicalTopN &>(op);
+			BindingSet child_avail = (!op.children.empty() && op.children[0] != nullptr)
+				? CollectOutputBindings(*op.children[0])
+				: BindingSet{};
+			BindingSet avail = child_avail;
+			for (const auto &pp : topn.pre_projections) {
+				VerifyExpressionBindings(pp.expr, child_avail, "PhysicalTopN.pre_projections");
+				avail.insert(ToBindingKey(pp.binding));
+			}
+			VerifyExpressionListBindings(topn.orders, avail, "PhysicalTopN.orders");
 			return;
 		}
 		case PhysicalOperatorType::EXPAND_ROWS: {
@@ -498,6 +557,25 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 			VerifyExpressionListBindings(join.conditions, avail, "PhysicalHashJoin.conditions");
 			return;
 		}
+		case PhysicalOperatorType::RANGE_JOIN: {
+			const auto &rj = static_cast<const PhysicalRangeJoin &>(op);
+			BindingSet left_avail = (op.children.size() > 0 && op.children[0] != nullptr)
+				? CollectOutputBindings(*op.children[0])
+				: BindingSet{};
+			BindingSet right_avail = (op.children.size() > 1 && op.children[1] != nullptr)
+				? CollectOutputBindings(*op.children[1])
+				: BindingSet{};
+			const BindingSet &probe_avail = rj.build_left ? right_avail : left_avail;
+			const BindingSet &build_avail = rj.build_left ? left_avail : right_avail;
+			for (const auto &rp : rj.range_preds) {
+				VerifyExpressionBindings(rp.probe_expr, probe_avail, "PhysicalRangeJoin.probe_expr");
+				VerifyExpressionBindings(rp.build_expr, build_avail, "PhysicalRangeJoin.build_expr");
+			}
+			BindingSet avail = left_avail;
+			avail.insert(right_avail.begin(), right_avail.end());
+			VerifyExpressionListBindings(rj.residual_filters, avail, "PhysicalRangeJoin.residual_filters");
+			return;
+		}
 		case PhysicalOperatorType::HASH_GROUP_BY: {
 			const auto &aggregate = static_cast<const PhysicalHashAggregate &>(op);
 			BindingSet child_avail = (!op.children.empty() && op.children[0] != nullptr)
@@ -518,6 +596,8 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 				? CollectOutputBindings(*op.children[0])
 				: BindingSet{};
 			VerifyExpressionListBindings(order.orders, avail, "PhysicalOrderBy.orders");
+			VerifyExpressionBindings(order.limit_count, avail, "PhysicalOrderBy.limit_count");
+			VerifyExpressionBindings(order.limit_offset, avail, "PhysicalOrderBy.limit_offset");
 			return;
 		}
 		case PhysicalOperatorType::SET_OPERATION:

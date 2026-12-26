@@ -156,34 +156,6 @@ MapProjectedExprSchema(const yaap::core::LogicalType &type,
 }
 
 bool
-TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
-			     const std::vector<ColumnRef> &input_cols,
-			     const std::vector<ColumnSchema> &input_columns,
-			     uint32_t &out_capacity)
-{
-	constexpr uint32_t kPerfectHashRadix = 257u; /* 0..255 byte values + 256 NULL code */
-	constexpr uint32_t kPerfectHashMaxCapacity = kPerfectHashRadix * kPerfectHashRadix;
-	if (group_cols.empty())
-		return false;
-	uint32_t capacity = 1;
-	for (const ColumnRef &group_col : group_cols)
-	{
-		const ColumnSchema *col = nullptr;
-		if (!LookupRawColumn(group_col, input_cols, input_columns, col))
-			return false;
-		if (!ColumnSchemaIsSingleByteChar(*col) ||
-			(!col->logical_type.IsSingleByteChar() &&
-			 col->codec.kind != yaap::core::ColumnCodecKind::kBpchar &&
-			 col->codec.kind != yaap::core::ColumnCodecKind::kChar1) ||
-			capacity > kPerfectHashMaxCapacity / kPerfectHashRadix)
-			return false;
-		capacity *= kPerfectHashRadix;
-	}
-	out_capacity = capacity;
-	return capacity > 0 && capacity <= kPerfectHashMaxCapacity;
-}
-
-bool
 BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &table_col_types,
 				    const yaap::core::TypeRegistry &reg,
 				    const std::vector<ColumnRef> &cols,

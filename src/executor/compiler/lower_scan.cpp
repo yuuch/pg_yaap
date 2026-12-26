@@ -427,6 +427,26 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 			scan_desc.body.seq_scan.sample_seed = scan.tablesample.repeat_seed;
 			scan_desc.body.seq_scan.sample_cutoff = scan.tablesample.sample_cutoff;
 		}
+		if (scan.emit_rowref)
+		{
+			const uint16_t rr_slot = NextFreeSlot(visible_schema);
+			ColumnSchema rr_cs{};
+			if (rr_slot >= kDataChunkMaxSlots ||
+			    !MapProjectedExprSchema(yaap::core::LogicalType::Bigint(), lctx.type_registry, rr_slot, rr_cs))
+				return false;
+			rr_cs.src_attno = 0;
+			scan_desc.body.seq_scan.emit_rowref = 1;
+			scan_desc.body.seq_scan.rowref_chunk_slot = rr_slot;
+			visible_cols.push_back(scan.rowref_binding);
+			visible_schema.push_back(rr_cs);
+			lctx.rowref_scan_sources[{scan.rowref_binding.table_index.index,
+			                          scan.rowref_binding.column_index.index}] =
+				RowRefScanSourceInfo{
+					scan.relid,
+					scan_desc.body.seq_scan.is_partitioned,
+					n_partitions,
+					partitions_slice};
+		}
 	}
 	else
 	{
@@ -720,6 +740,134 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 			return false;
 		}
 	}
+	return true;
+}
+
+bool
+CompileHeapFetchNode(const PhysicalHeapFetch &hf,
+                     LoweringContext &lctx,
+                     CompiledStream &out)
+{
+	if (hf.children.size() != 1 || hf.children[0] == nullptr || lctx.builder == nullptr)
+		return false;
+
+	CompiledStream child;
+	if (!CompileOptimizerNode(*hf.children[0], lctx, child) || !child.valid())
+		return false;
+
+	const ColumnSchema *rowref_col = nullptr;
+	if (!LookupRawColumn(hf.rowref_binding, child.cols, child.schema, rowref_col) ||
+	    rowref_col == nullptr)
+		return false;
+	const uint16_t rowref_slot = rowref_col->chunk_slot;
+
+	std::vector<ColumnRef> fetched_refs;
+	std::vector<ColumnSchema> fetch_schema;
+	fetched_refs.reserve(hf.fetch_columns.size());
+	fetch_schema.reserve(hf.fetch_columns.size());
+	uint16_t next_slot = NextFreeSlot(child.schema);
+	for (const auto &fc : hf.fetch_columns)
+	{
+		if (fc.index >= hf.column_types.size() || next_slot >= kDataChunkMaxSlots)
+			return false;
+		ColumnSchema cs{};
+		if (!MapLogicalTypeToColumnSchema(
+				hf.column_types[fc.index].logical_type,
+				lctx.type_registry,
+				next_slot++,
+				static_cast<int16_t>(fc.index + 1),
+				cs))
+			return false;
+		fetched_refs.push_back(ColumnRef{hf.table_index, fc});
+		fetch_schema.push_back(cs);
+	}
+
+	auto &arena = lctx.builder->arena();
+	const yaap::core::RelOffset fetch_schema_off = PackSchemaDescriptor(arena, fetch_schema);
+	if (fetch_schema_off.empty())
+		return false;
+
+	uint32_t relid = hf.relid;
+	uint8_t is_partitioned = hf.is_partitioned ? 1 : 0;
+	uint32_t n_partitions = static_cast<uint32_t>(hf.partitions.size());
+	yaap::core::RelSlice<pg_yaap::pipeline::SeqScanPartitionDesc> partitions_slice{};
+
+	auto src_it = lctx.rowref_scan_sources.find(
+		{hf.rowref_binding.table_index.index, hf.rowref_binding.column_index.index});
+	if (src_it != lctx.rowref_scan_sources.end())
+	{
+		relid = src_it->second.relid;
+		is_partitioned = src_it->second.is_partitioned;
+		n_partitions = src_it->second.n_partitions;
+		partitions_slice = src_it->second.partitions;
+	}
+	else if (hf.is_partitioned && n_partitions > 0)
+	{
+		partitions_slice = arena.AllocateSlice<pg_yaap::pipeline::SeqScanPartitionDesc>(n_partitions);
+		for (uint32_t i = 0; i < n_partitions; ++i)
+		{
+			const yaap::PartitionLeafSpec &leaf = hf.partitions[i];
+			const uint16_t n_map = static_cast<uint16_t>(leaf.parent_to_leaf_attno.size());
+			uint32_t byte_delta = 0;
+			if (n_map > 0)
+			{
+				const auto map_slice = arena.AppendSlice(leaf.parent_to_leaf_attno.data(), n_map);
+				const uint32_t part_elem_off =
+					partitions_slice.byte_offset +
+					i * static_cast<uint32_t>(sizeof(pg_yaap::pipeline::SeqScanPartitionDesc));
+				byte_delta = map_slice.byte_offset - part_elem_off;
+			}
+			auto *descs = arena.MutableSlicePtr(partitions_slice);
+			descs[i].relid = leaf.relid;
+			descs[i].n_attno_map = n_map;
+			descs[i]._pad0 = 0;
+			descs[i].attno_map_byte_delta = byte_delta;
+		}
+	}
+
+	pipeline::OpDescriptor fetch_desc{};
+	fetch_desc.kind = pipeline::OpKind::HEAP_FETCH;
+	fetch_desc.body.heap_fetch.relid = relid;
+	fetch_desc.body.heap_fetch.n_partitions = n_partitions;
+	fetch_desc.body.heap_fetch.fetch_schema = fetch_schema_off;
+	fetch_desc.body.heap_fetch.partitions = partitions_slice;
+	fetch_desc.body.heap_fetch.rowref_chunk_slot = rowref_slot;
+	fetch_desc.body.heap_fetch.is_partitioned = is_partitioned;
+	lctx.builder->AppendMidOp(child.pipeline_id, fetch_desc, false);
+
+	/* Combine eager columns from child (excluding rowref) + fetched deferred columns,
+	 * ordered according to hf.outputs. */
+	std::vector<ColumnRef> avail_cols;
+	std::vector<ColumnSchema> avail_schema;
+	avail_cols.reserve(child.cols.size() + fetched_refs.size());
+	avail_schema.reserve(child.schema.size() + fetch_schema.size());
+	for (size_t i = 0; i < child.cols.size() && i < child.schema.size(); ++i)
+	{
+		if (child.cols[i] == hf.rowref_binding)
+			continue;
+		avail_cols.push_back(child.cols[i]);
+		avail_schema.push_back(child.schema[i]);
+	}
+	for (size_t i = 0; i < fetched_refs.size() && i < fetch_schema.size(); ++i)
+	{
+		avail_cols.push_back(fetched_refs[i]);
+		avail_schema.push_back(fetch_schema[i]);
+	}
+
+	out.pipeline_id = child.pipeline_id;
+	out.cols.clear();
+	out.schema.clear();
+	out.outputs.clear();
+	for (const auto &oc : hf.outputs)
+	{
+		const ColumnSchema *cs = nullptr;
+		if (!LookupRawColumn(oc.binding, avail_cols, avail_schema, cs) || cs == nullptr)
+			return false;
+		out.cols.push_back(oc.binding);
+		out.schema.push_back(*cs);
+		out.outputs.push_back(oc);
+	}
+	out.estimated_groups = child.estimated_groups;
 	return true;
 }
 

@@ -371,6 +371,12 @@ CollectBigintColumnLineage(const yaap::PhysicalOperator &op, BigintLineageMap &l
 			}
 			break;
 		}
+		case yaap::PhysicalOperatorType::TOP_N:
+		{
+			const auto &tn = static_cast<const yaap::PhysicalTopN &>(op);
+			register_pre_projs(tn.pre_projections);
+			break;
+		}
 		case yaap::PhysicalOperatorType::HASH_JOIN:
 		{
 			const auto &j = static_cast<const yaap::PhysicalHashJoin &>(op);
@@ -1440,6 +1446,64 @@ ValidateNode(const yaap::PhysicalOperator &op,
 			break;
 		}
 
+		case yaap::PhysicalOperatorType::HEAP_FETCH:
+		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("HEAP_FETCH requires one non-null child");
+			const auto &hf = static_cast<const yaap::PhysicalHeapFetch &>(op);
+			for (const auto &fc : hf.fetch_columns)
+			{
+				if (fc.index >= hf.column_types.size() ||
+				    !hf.column_types[fc.index].logical_type.IsValid() ||
+				    !hf.column_types[fc.index].logical_type.IsPassThroughSafe())
+					return Reject("HEAP_FETCH unsupported deferred column type");
+			}
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::TOP_N:
+		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("TOP_N requires one non-null child");
+			const auto &tn = static_cast<const yaap::PhysicalTopN &>(op);
+			for (const auto &pp : tn.pre_projections)
+			{
+				auto r = ValidateExpression(pp.expr);
+				if (!r.supported) return r;
+			}
+			for (const yaap::Expression *e : tn.orders)
+			{
+				auto r = ValidateExpression(e);
+				if (!r.supported) return r;
+				if (!IsOrderableOutputType(e->return_type))
+					return Reject("TOP_N expression type is not orderable in engine: " +
+								  e->return_type.ToString());
+			}
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::RANGE_JOIN:
+		{
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return Reject("RANGE_JOIN requires two non-null children");
+			const auto &rj = static_cast<const yaap::PhysicalRangeJoin &>(op);
+			if (rj.range_preds.empty())
+				return Reject("RANGE_JOIN requires at least one range predicate");
+			for (const auto &rp : rj.range_preds)
+			{
+				auto r1 = ValidateExpression(rp.probe_expr);
+				if (!r1.supported) return r1;
+				auto r2 = ValidateExpression(rp.build_expr);
+				if (!r2.supported) return r2;
+			}
+			for (const yaap::Expression *e : rj.residual_filters)
+			{
+				auto r = ValidateExpression(e);
+				if (!r.supported) return r;
+			}
+			break;
+		}
+
 		case yaap::PhysicalOperatorType::ORDER_BY:
 		{
 			if (op.children.size() != 1 || !op.children[0])
@@ -1452,6 +1516,16 @@ ValidateNode(const yaap::PhysicalOperator &op,
 				if (!IsOrderableOutputType(e->return_type))
 					return Reject("ORDER BY expression type is not orderable in engine: " +
 								  e->return_type.ToString());
+			}
+			if (o.limit_count != nullptr)
+			{
+				auto r = ValidateExpression(o.limit_count);
+				if (!r.supported) return r;
+			}
+			if (o.limit_offset != nullptr)
+			{
+				auto ro = ValidateExpression(o.limit_offset);
+				if (!ro.supported) return ro;
 			}
 			break;
 		}
@@ -1584,8 +1658,10 @@ ValidateNode(const yaap::PhysicalOperator &op,
 						{
 							case yaap::PhysicalOperatorType::FILTER:
 							case yaap::PhysicalOperatorType::HASH_JOIN:
+							case yaap::PhysicalOperatorType::RANGE_JOIN:
 							case yaap::PhysicalOperatorType::TABLE_SCAN:
 							case yaap::PhysicalOperatorType::LIMIT:
+							case yaap::PhysicalOperatorType::TOP_N:
 							case yaap::PhysicalOperatorType::DISTINCT:
 							case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 								return true;
@@ -1603,7 +1679,10 @@ ValidateNode(const yaap::PhysicalOperator &op,
 					[&](const yaap::PhysicalOperator *node) -> bool {
 						if (!node)
 							return false;
-						if (node->type == yaap::PhysicalOperatorType::LIMIT)
+						if (node->type == yaap::PhysicalOperatorType::LIMIT ||
+						    node->type == yaap::PhysicalOperatorType::TOP_N ||
+						    (node->type == yaap::PhysicalOperatorType::ORDER_BY &&
+						     static_cast<const yaap::PhysicalOrderBy *>(node)->has_limit_clause))
 							return true;
 						for (const auto &ch : node->children)
 						{

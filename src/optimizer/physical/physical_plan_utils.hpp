@@ -56,7 +56,9 @@ IsScalarPhysicalNode(const PhysicalOperator *op) noexcept
 		return IsScalarPhysicalNode(op->children[2].get());
 	}
 	if ((op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY) &&
+		 op->type == PhysicalOperatorType::ORDER_BY ||
+		 op->type == PhysicalOperatorType::TOP_N ||
+		 op->type == PhysicalOperatorType::HEAP_FETCH) &&
 		op->children.size() == 1 && op->children[0] != nullptr) {
 		return IsScalarPhysicalNode(op->children[0].get());
 	}
