@@ -768,7 +768,7 @@ FoldConstantNullExpressionsInSubtree(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
-			if (j->join_type == JOIN_INNER && !j->null_aware_mark)
+			if (j->join_type == JOIN_INNER && !j->null_aware_mark && !j->null_keys_match)
 			{
 				for (auto &e : j->conditions)
 					FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/true, unsafe_single_tables);

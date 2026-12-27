@@ -347,19 +347,26 @@ FilterPushdown::PushIntoAggregate(std::unique_ptr<LogicalOperator> filter_plan)
 
 	std::vector<std::unique_ptr<Expression>> keep_filters;
 	std::vector<std::unique_ptr<Expression>> push_filters;
+	const std::set<size_t> group_table{aggregate->group_index.index};
 	for (auto &expression : filter->expressions)
 	{
 		std::set<size_t> referenced_tables;
 		CollectReferencedTables(expression.get(), referenced_tables);
-		if (referenced_tables.empty() ||
+		if (!IsNonVolatileScalarProjectionExpr(expression.get()) ||
 			referenced_tables.find(aggregate->aggregate_index.index) != referenced_tables.end() ||
-			!IsSubset(referenced_tables, std::set<size_t>{aggregate->group_index.index}))
+			(!referenced_tables.empty() && !IsSubset(referenced_tables, group_table)))
 		{
 			keep_filters.push_back(std::move(expression));
 			continue;
 		}
-		push_filters.push_back(
-			CloneExpressionWithExpressionReplacements(expression.get(), replacements));
+		auto rewritten =
+			CloneExpressionWithExpressionReplacements(expression.get(), replacements);
+		if (!IsNonVolatileScalarProjectionExpr(rewritten.get()))
+		{
+			keep_filters.push_back(std::move(expression));
+			continue;
+		}
+		push_filters.push_back(std::move(rewritten));
 	}
 
 	if (!push_filters.empty())

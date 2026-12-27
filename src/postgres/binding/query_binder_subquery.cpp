@@ -974,7 +974,10 @@ BindFilterWithSubqueries(QueryBinder &binder,
 
 	std::set<size_t> plan_tables;
 	if (allow_onetime_gate && plan != nullptr)
+	{
 		CollectOutputTables(plan.get(), plan_tables);
+		binder.CollectOuterScopeTables(plan_tables);
+	}
 
 	auto expr_needs_per_row_eval = [&](auto &&self, const yaap::Expression *e) -> bool {
 		if (!e)
@@ -989,6 +992,12 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
 				if (fn->winref != 0)
 					return true;
+				if (fn->bound_fn.IsValid() &&
+					!fn->bound_fn.properties.deterministic &&
+					(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) == 0)
+				{
+					return true;
+				}
 				for (const auto &ch : fn->children)
 					if (self(self, ch.get()))
 						return true;
@@ -1019,7 +1028,16 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				return self(self, c->else_expr.get());
 			}
 			case yaap::ExpressionType::BOUND_CAST:
-				return self(self, static_cast<const yaap::BoundCastExpression *>(e)->child.get());
+			{
+				const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+				if (cast->bound_fn.IsValid() &&
+					!cast->bound_fn.properties.deterministic &&
+					(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) == 0)
+				{
+					return true;
+				}
+				return self(self, cast->child.get());
+			}
 			default:
 				return false;
 		}
@@ -1279,7 +1297,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				break;
 			}
 		}
-		if (all_onetime_pure_non_throwing)
+		if (all_onetime_pure_non_throwing && IsGuaranteedNonThrowingSubplan(plan.get()))
 		{
 			for (auto &op : onetime_pure_filters)
 				pure_filters.push_back(std::move(op));

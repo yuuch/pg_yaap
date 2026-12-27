@@ -246,6 +246,7 @@ SameBinding(yaap::ColumnBinding left, yaap::ColumnBinding right)
 
 yaap::LogicalOperator *SkipTransparentOperators(yaap::LogicalOperator *input);
 std::vector<ProducedOutput> CollectProducedOutputs(yaap::LogicalOperator *input);
+std::vector<::Aggref *> CollectQueryAggregates(::Query *pg_query);
 std::vector<yaap::ColumnBinding> CollectCorrelatedColumnsFromPlan(
     yaap::LogicalOperator *op,
     const std::set<size_t> &allowed_tables);

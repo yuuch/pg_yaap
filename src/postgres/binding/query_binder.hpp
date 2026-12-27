@@ -63,6 +63,7 @@ public:
 	bool SawHostAdapterBound() const noexcept { return saw_host_adapter_ != nullptr && *saw_host_adapter_; }
 	void NoteHostAdapterBound() noexcept { if (saw_host_adapter_ != nullptr) *saw_host_adapter_ = true; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
+	void CollectOuterScopeTables(std::set<size_t> &out) const;
 
 private:
 	void RecordReferencedRelid(uint32_t relid);
@@ -74,6 +75,7 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ctx);
+	std::unique_ptr<yaap::Expression> BindArrayOrRowExpr(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindFilterExpression(::Node *pg_expr);
 	void VerifyImmutableConstNumericFits128Bit(
 		::Node *pg_expr,
@@ -88,6 +90,8 @@ private:
 	void CollectPulledUpSubqueryConsts(int rtindex, ::Query *subq, const QueryBinder &child_binder);
 	void PruneNullablePulledUpConsts();
 
+	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> &input);
 	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
 		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindHaving(

@@ -72,6 +72,70 @@ SubtreeHasReorderableCrossProduct(const LogicalOperator *sub) noexcept
 	return false;
 }
 
+bool
+IsNonVolatileSingleFilterExpr(const Expression *e)
+{
+	if (!e)
+		return false;
+	switch (e->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
+			return true;
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return false;
+			if (fn->bound_fn.IsValid() &&
+				!fn->bound_fn.properties.deterministic &&
+				(fn->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0)
+			{
+				return false;
+			}
+			for (const auto &ch : fn->children)
+			{
+				if (!IsNonVolatileSingleFilterExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(e);
+			if (cast->bound_fn.IsValid() &&
+				!cast->bound_fn.properties.deterministic &&
+				(cast->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0)
+			{
+				return false;
+			}
+			return IsNonVolatileSingleFilterExpr(cast->child.get());
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
+			{
+				if (!IsNonVolatileSingleFilterExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsNonVolatileSingleFilterExpr(chk.when_expr.get()) ||
+					!IsNonVolatileSingleFilterExpr(chk.then_expr.get()))
+				{
+					return false;
+				}
+			}
+			return !c->else_expr || IsNonVolatileSingleFilterExpr(c->else_expr.get());
+		}
+		default:
+			return false;
+	}
+}
+
 }  // namespace
 
 OptimizerPass
@@ -212,6 +276,187 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 					sub_anc);
 				proj_plan->estimated_cardinality = proj->children[0]->estimated_cardinality;
 				return proj_plan;
+			}
+		}
+	}
+
+	/*
+	 * 1b. Push an uncorrelated JOIN_SINGLE chain and group-key-only filters
+	 * below `(LogicalFilter ->)? LogicalAggregate` when any post-aggregate
+	 * predicates are guaranteed non-throwing and independent of the
+	 * JOIN_SINGLE outputs.
+	 */
+	if (!keep_filters.empty())
+	{
+		LogicalFilter *post_agg_filter = nullptr;
+		LogicalAggregate *agg = nullptr;
+		if (inner_op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+		{
+			agg = static_cast<LogicalAggregate *>(inner_op);
+		}
+		else if (inner_op->type == LogicalOperatorType::LOGICAL_FILTER &&
+				 inner_op->children.size() == 1 &&
+				 inner_op->children[0] != nullptr &&
+				 inner_op->children[0]->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+		{
+			post_agg_filter = static_cast<LogicalFilter *>(inner_op);
+			agg = static_cast<LogicalAggregate *>(inner_op->children[0].get());
+		}
+
+		bool post_agg_ok =
+			agg != nullptr &&
+			agg->children.size() == 1 &&
+			agg->children[0] != nullptr &&
+			!agg->groups.empty() &&
+			!IsDummyRootedGateSubtree(agg->children[0].get());
+		if (post_agg_ok && post_agg_filter != nullptr)
+		{
+			for (const auto &pe : post_agg_filter->expressions)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(pe.get()))
+				{
+					post_agg_ok = false;
+					break;
+				}
+			}
+		}
+
+		if (post_agg_ok)
+		{
+			bool single_used_above = false;
+			for (size_t st : chain_single_tables)
+			{
+				if (ancestor_tables.count(st) != 0)
+				{
+					single_used_above = true;
+					break;
+				}
+			}
+			const std::set<size_t> agg_out_tables{
+				agg->group_index.index, agg->aggregate_index.index};
+			bool chain_refs_agg = false;
+			for (const LogicalOperator *s_op : single_chain)
+			{
+				const auto *sj = static_cast<const LogicalComparisonJoin *>(s_op);
+				for (const auto &cond : sj->conditions)
+				{
+					if (ExpressionReferencesAnyAllowedTable(cond.get(), agg_out_tables))
+					{
+						chain_refs_agg = true;
+						break;
+					}
+				}
+				if (!chain_refs_agg &&
+					(s_op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+					 s_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN))
+				{
+					const auto *dj = static_cast<const LogicalDependentJoin *>(s_op);
+					for (const auto &cc : dj->correlated_columns)
+					{
+						if (agg_out_tables.count(cc.table_index.index) != 0)
+						{
+							chain_refs_agg = true;
+							break;
+						}
+					}
+				}
+				if (!chain_refs_agg &&
+					SubtreeReferencesAnyTable(s_op->children[1].get(), agg_out_tables))
+				{
+					chain_refs_agg = true;
+				}
+				if (chain_refs_agg)
+					break;
+			}
+
+			if (!single_used_above && !chain_refs_agg)
+			{
+				std::map<BindingKey, Expression *> replacements;
+				for (size_t i = 0; i < agg->groups.size(); ++i)
+				{
+					replacements.emplace(BindingKey{agg->group_index.index, i},
+										 agg->groups[i].get());
+				}
+				std::set<size_t> allowed_push_tables = chain_single_tables;
+				allowed_push_tables.insert(agg->group_index.index);
+
+				struct CandidatePush {
+					size_t idx = 0;
+					std::unique_ptr<Expression> rewritten;
+				};
+				std::vector<CandidatePush> pushed_candidates;
+				std::vector<size_t> keep_indices;
+				bool can_partition = true;
+				bool any_touches_single = false;
+				for (size_t fi = 0; fi < keep_filters.size(); ++fi)
+				{
+					const Expression *f = keep_filters[fi].get();
+					std::set<size_t> refs;
+					CollectReferencedTables(f, refs);
+					const bool touches_single =
+						ExpressionReferencesAnyAllowedTable(f, chain_single_tables);
+					if (IsSubset(refs, allowed_push_tables) &&
+						IsNonVolatileSingleFilterExpr(f))
+					{
+						auto rw = CloneExpressionWithExpressionReplacements(f, replacements);
+						if (IsNonVolatileSingleFilterExpr(rw.get()))
+						{
+							if (touches_single)
+								any_touches_single = true;
+							pushed_candidates.push_back(CandidatePush{fi, std::move(rw)});
+							continue;
+						}
+					}
+					if (touches_single || !IsGuaranteedNonThrowingOptimizerExpr(f))
+					{
+						can_partition = false;
+						break;
+					}
+					keep_indices.push_back(fi);
+				}
+
+				if (can_partition && any_touches_single)
+				{
+					std::vector<std::unique_ptr<Expression>> pushed_filters;
+					pushed_filters.reserve(pushed_candidates.size());
+					for (auto &cand : pushed_candidates)
+						pushed_filters.push_back(std::move(cand.rewritten));
+
+					std::vector<std::unique_ptr<Expression>> remaining_post_agg;
+					remaining_post_agg.reserve(keep_indices.size());
+					for (size_t ki : keep_indices)
+						remaining_post_agg.push_back(std::move(keep_filters[ki]));
+
+					auto outer_spine = std::move(bottom_single->children[0]);
+					LogicalAggregate *agg_ptr = post_agg_filter != nullptr
+						? static_cast<LogicalAggregate *>(outer_spine->children[0].get())
+						: static_cast<LogicalAggregate *>(outer_spine.get());
+					bottom_single->children[0] = std::move(agg_ptr->children[0]);
+					const size_t base_card = bottom_single->children[0]->estimated_cardinality;
+					for (LogicalOperator *s_op : single_chain)
+						s_op->estimated_cardinality = base_card;
+
+					std::set<size_t> sub_anc;
+					for (const auto &ge : agg_ptr->groups)
+						if (ge) CollectReferencedTables(ge.get(), sub_anc);
+					for (const auto &ae : agg_ptr->expressions)
+						if (ae) CollectReferencedTables(ae.get(), sub_anc);
+
+					agg_ptr->children[0] = Rewrite(
+						MakeFilterNode(std::move(join_plan), std::move(pushed_filters)),
+						sub_anc);
+					if (!remaining_post_agg.empty())
+					{
+						if (post_agg_filter != nullptr)
+						{
+							for (auto &rf : remaining_post_agg)
+								post_agg_filter->expressions.push_back(std::move(rf));
+							return outer_spine;
+						}
+						return MakeFilterNode(std::move(outer_spine), std::move(remaining_post_agg));
+					}
+					return outer_spine;
+				}
 			}
 		}
 	}

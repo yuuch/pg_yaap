@@ -582,7 +582,7 @@ check_zero_matches \
 
 check_zero_matches \
   "Retired PG-18 planner-emulation / eval-order / ACL-in-optimizer hacks must not be reintroduced in src/ (see AGENTS.md Invariant #8)" \
-  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl)\b' \
+  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl|HavingClauseBlocksWhereTransfer|SubtreeContainsVarsAboveLevel|FlattenPgAndConjuncts)\b' \
   --glob '*.{h,hpp,c,cpp}' \
   src/
 
@@ -670,6 +670,17 @@ check_module_line_budget() {
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
+check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
+check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
+check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder_subquery.cpp" 1600
+check_module_line_budget "src/postgres/binding/query_binder_expr.cpp" 1600
+check_module_line_budget "src/postgres/binding/query_binder_expr_call.cpp" 1300
+check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 850
+check_module_line_budget "src/postgres/binding/query_binder_agg_window.cpp" 1000
+check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 1150
 check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
 
 check_zero_matches \
@@ -686,8 +697,10 @@ check_zero_matches \
   --glob '!src/postgres/extension/optimizer_registry.cpp' \
   --glob '!src/postgres/types/type_binder.cpp' \
   --glob '!src/postgres/functions/function_binder.cpp' \
+  --glob '!src/postgres/binding/pg_pullup_const_subst.cpp' \
   --glob '!src/postgres/binding/query_binder_expr.cpp' \
   --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
+  --glob '!src/postgres/binding/query_binder_array_row.cpp' \
   src/
 
 check_zero_matches \

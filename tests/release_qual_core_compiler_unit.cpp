@@ -8024,6 +8024,369 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 	}
 }
 
+static void
+TestAggregateHavingPushdownAndSingleJoinPlacement()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	auto make_scan = [](size_t tid, const char *name) {
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, 45000u + tid, name);
+		g->SetBaseCardinality(128);
+		g->output_names = {"k", "v"};
+		g->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		g->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+		return g;
+	};
+
+	/* 1. FilterPushdown::PushIntoAggregate:
+	 *    - Deterministic group-key filter (k > 10) and 0-table filter ($1 = 1) push below
+	 *      grouped LogicalAggregate;
+	 *    - Volatile group-key filter (volatile_fn(k) > 0) and aggregate filter (count(*) > 1)
+	 *      remain above LogicalAggregate;
+	 *    - Filter referencing a volatile group key expression stays above LogicalAggregate. */
+	{
+		auto g = make_scan(1, "agg_push_t");
+		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+			"count", {}, true, LogicalType::Bigint());
+
+		auto agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{2}, yaap::TableIndex{3});
+		agg->group_names = {"k"};
+		agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"agg_push_t", "k", LogicalType::Integer()));
+		agg->aggregate_names = {"cnt"};
+		agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_fn, false, LogicalType::Bigint()));
+		agg->children.push_back(std::move(g));
+
+		BoundFunction vol_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddI32Checked, "vol_add",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		vol_fn.properties.deterministic = false;
+
+		auto det_grp_pred = yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"grp", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10")));
+
+		auto zero_tbl_pred = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundParamExpression>(
+				1, 23, -1, 0, "$1", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+
+		auto vol_call = std::make_unique<yaap::BoundFunctionExpression>(
+			"vol_add", vol_fn, LogicalType::Integer());
+		vol_call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"grp", "k", LogicalType::Integer()));
+		vol_call->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		auto vol_pred = yaap::MakeBoundComparison(
+			">",
+			std::move(vol_call),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+
+		auto agg_pred = yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+				"agg", "cnt", LogicalType::Bigint()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1, "1")));
+
+		auto having_flt = std::make_unique<yaap::LogicalFilter>();
+		having_flt->expressions.push_back(std::move(det_grp_pred));
+		having_flt->expressions.push_back(std::move(zero_tbl_pred));
+		having_flt->expressions.push_back(std::move(vol_pred));
+		having_flt->expressions.push_back(std::move(agg_pred));
+		having_flt->children.push_back(std::move(agg));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(having_flt));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		const auto *top_flt = static_cast<const yaap::LogicalFilter *>(out.get());
+		/* Only vol_pred and agg_pred stay above LogicalAggregate */
+		assert(top_flt->expressions.size() == 2);
+		assert(top_flt->children[0]->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+		const auto *kept_agg =
+			static_cast<const yaap::LogicalAggregate *>(top_flt->children[0].get());
+		/* det_grp_pred and zero_tbl_pred pushed below LogicalAggregate */
+		size_t pushed_count = 0;
+		const yaap::LogicalOperator *below = kept_agg->children[0].get();
+		if (below->type == yaap::LogicalOperatorType::LOGICAL_FILTER)
+		{
+			pushed_count += static_cast<const yaap::LogicalFilter *>(below)->expressions.size();
+			below = below->children[0].get();
+		}
+		if (below->type == yaap::LogicalOperatorType::LOGICAL_GET)
+			pushed_count += static_cast<const yaap::LogicalGet *>(below)->filters.size();
+		assert(pushed_count == 2);
+
+		/* Volatile group-key expression blocks group-key predicate pushdown */
+		auto g_vol = make_scan(10, "agg_vol_grp");
+		auto agg_vol = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{11}, yaap::TableIndex{12});
+		agg_vol->group_names = {"vk"};
+		auto vol_grp_expr = std::make_unique<yaap::BoundFunctionExpression>(
+			"vol_add", vol_fn, LogicalType::Integer());
+		vol_grp_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{0}},
+			"agg_vol_grp", "k", LogicalType::Integer()));
+		vol_grp_expr->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		agg_vol->groups.push_back(std::move(vol_grp_expr));
+		agg_vol->children.push_back(std::move(g_vol));
+
+		auto flt_vol_grp = std::make_unique<yaap::LogicalFilter>();
+		flt_vol_grp->expressions.push_back(yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{11}, yaap::ProjectionIndex{0}},
+				"grp", "vk", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5"))));
+		flt_vol_grp->children.push_back(std::move(agg_vol));
+
+		auto out_vol = fp.Optimize(std::move(flt_vol_grp));
+		assert(out_vol != nullptr && out_vol->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		assert(static_cast<const yaap::LogicalFilter *>(out_vol.get())->expressions.size() == 1);
+	}
+
+	/* 2. SingleJoinPlacement Step 1b:
+	 *    - Uncorrelated JOIN_SINGLE + group-key filter above (non-throwing agg filter ->)?
+	 *      grouped LogicalAggregate pushes JOIN_SINGLE + group-key filter below LogicalAggregate;
+	 *    - Throwing post-aggregate filter blocks pushing JOIN_SINGLE below LogicalAggregate. */
+	for (bool post_agg_throws : {false, true})
+	{
+		auto base_g = make_scan(20, "having_base");
+		const auto sum_fn = AggregateRegistry::Instance().Resolve(
+			"sum", {LogicalType::Integer()}, false, LogicalType::Bigint());
+
+		auto agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{21}, yaap::TableIndex{22});
+		agg->group_names = {"k"};
+		agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+			"having_base", "k", LogicalType::Integer()));
+		agg->aggregate_names = {"s"};
+		auto sum_expr = std::make_unique<yaap::BoundAggregateExpression>(
+			"sum", sum_fn, false, LogicalType::Bigint());
+		sum_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{1}},
+			"having_base", "v", LogicalType::Integer()));
+		agg->expressions.push_back(std::move(sum_expr));
+		agg->children.push_back(std::move(base_g));
+
+		auto agg_flt = std::make_unique<yaap::LogicalFilter>();
+		if (post_agg_throws)
+		{
+			auto div_agg = std::make_unique<yaap::BoundFunctionExpression>("/");
+			div_agg->return_type = LogicalType::Bigint();
+			div_agg->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kDivI64Checked, "div64",
+				{LogicalType::Bigint(), LogicalType::Bigint()}, LogicalType::Bigint());
+			div_agg->children.push_back(
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(100, "100")));
+			div_agg->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{22}, yaap::ProjectionIndex{0}},
+				"agg", "s", LogicalType::Bigint()));
+			agg_flt->expressions.push_back(yaap::MakeBoundComparison(
+				">",
+				std::move(div_agg),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(0, "0"))));
+		}
+		else
+		{
+			auto safe_cmp = yaap::MakeBoundComparison(
+				">",
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{22}, yaap::ProjectionIndex{0}},
+					"agg", "s", LogicalType::Bigint()),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(0, "0")));
+			safe_cmp->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI64, ">",
+				{LogicalType::Bigint(), LogicalType::Bigint()}, LogicalType::Boolean());
+			agg_flt->expressions.push_back(std::move(safe_cmp));
+		}
+		agg_flt->children.push_back(std::move(agg));
+
+		/* Uncorrelated multi-row scalar subquery (may raise SQLSTATE 21000) */
+		auto subq_g = make_scan(23, "uncorr_subq");
+		auto sj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		sj->children.push_back(std::move(agg_flt));
+		sj->children.push_back(std::move(subq_g));
+
+		auto eq_grp_subq = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"grp", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{23}, yaap::ProjectionIndex{0}},
+				"uncorr_subq", "k", LogicalType::Integer()));
+		eq_grp_subq->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+
+		auto outer_flt = std::make_unique<yaap::LogicalFilter>();
+		outer_flt->expressions.push_back(std::move(eq_grp_subq));
+		outer_flt->children.push_back(std::move(sj));
+
+		auto root_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{24});
+		root_proj->output_names = {"k", "s"};
+		root_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+			"grp", "k", LogicalType::Integer()));
+		root_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{22}, yaap::ProjectionIndex{0}},
+			"agg", "s", LogicalType::Bigint()));
+		root_proj->children.push_back(std::move(outer_flt));
+
+		yaap::SingleJoinPlacement sjp;
+		auto root_out = sjp.Optimize(std::move(root_proj));
+		assert(root_out != nullptr && root_out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		const yaap::LogicalOperator *out = root_out->children[0].get();
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		if (!post_agg_throws)
+		{
+			/* JOIN_SINGLE + group-key filter pushed below LogicalAggregate! */
+			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+			const auto *pushed_agg =
+				static_cast<const yaap::LogicalAggregate *>(out->children[0].get());
+			assert(pushed_agg->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+			assert(pushed_agg->children[0]->children[0]->type ==
+				   yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		}
+		else
+		{
+			/* Throwing post-aggregate filter keeps JOIN_SINGLE above LogicalAggregate */
+			assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		}
+	}
+
+	/* 3. PropagateNonNullableProjectionConstants across LogicalAggregate & INTERSECT ALL:
+	 *    - Constant group key from child LogicalProjection preserves bare BOUND_COLUMN_REF
+	 *      in agg->groups[0] while propagating upward into parent LogicalProjection;
+	 *    - null_keys_match = true (INTERSECT ALL / EXCEPT ALL) preserves all key equalities
+	 *      (including constant NULL group keys) across ConstantSimplification without
+	 *      strict-NULL-folding NULL = NULL to Boolean(false). */
+	{
+		auto g = make_scan(30, "const_grp_t");
+		auto child_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{31});
+		child_proj->output_names = {"const_g", "v"};
+		child_proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(42, "42")));
+		child_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{30}, yaap::ProjectionIndex{1}},
+			"const_grp_t", "v", LogicalType::Integer()));
+		child_proj->children.push_back(std::move(g));
+
+		auto agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{32}, yaap::TableIndex{33});
+		agg->group_names = {"const_g"};
+		agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{31}, yaap::ProjectionIndex{0}},
+			"child_proj", "const_g", LogicalType::Integer()));
+		agg->children.push_back(std::move(child_proj));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{34});
+		top_proj->output_names = {"out_g"};
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{32}, yaap::ProjectionIndex{0}},
+			"grp", "const_g", LogicalType::Integer()));
+		top_proj->children.push_back(std::move(agg));
+
+		bool changed = false;
+		(void) yaap::PropagateNonNullableProjectionConstants(top_proj.get(), changed);
+		assert(changed);
+		const auto *kept_agg =
+			static_cast<const yaap::LogicalAggregate *>(top_proj->children[0].get());
+		assert(kept_agg->groups[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		assert(top_proj->expressions[0]->type == yaap::ExpressionType::BOUND_CONSTANT);
+		const auto *top_c =
+			static_cast<const yaap::BoundConstantExpression *>(top_proj->expressions[0].get());
+		assert(!top_c->IsNull() && top_c->val.GetInt64() == 42);
+
+		/* INTERSECT ALL shape: constant non-null + constant NULL + base column group keys */
+		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+			"count", {}, true, LogicalType::Bigint());
+		auto make_intersect_branch = [&](size_t scan_tid, size_t proj_tid,
+										 size_t grp_tid, size_t agg_tid,
+										 const char *tname) {
+			auto sg = make_scan(scan_tid, tname);
+			auto sp = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{proj_tid});
+			sp->output_names = {"tag", "n", "a"};
+			sp->expressions.push_back(
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")));
+			sp->expressions.push_back(
+				std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+			sp->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{scan_tid}, yaap::ProjectionIndex{0}},
+				tname, "k", LogicalType::Integer()));
+			sp->children.push_back(std::move(sg));
+
+			auto bagg = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{grp_tid}, yaap::TableIndex{agg_tid});
+			bagg->group_names = {"tag", "n", "a"};
+			for (size_t idx = 0; idx < 3; ++idx)
+			{
+				bagg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{proj_tid}, yaap::ProjectionIndex{idx}},
+					"sp", sp->output_names[idx], LogicalType::Integer()));
+			}
+			bagg->aggregate_names = {"__setop_cnt"};
+			bagg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+				"count", cnt_fn, false, LogicalType::Bigint()));
+			bagg->children.push_back(std::move(sp));
+			return bagg;
+		};
+
+		auto agg_l = make_intersect_branch(40, 41, 42, 43, "isect_s1");
+		auto agg_r = make_intersect_branch(44, 45, 46, 47, "isect_s2");
+		auto isect_join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		isect_join->null_keys_match = true;
+		for (size_t idx = 0; idx < 3; ++idx)
+		{
+			auto eq = yaap::MakeBoundComparison(
+				"=",
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{42}, yaap::ProjectionIndex{idx}},
+					"setop_l", "c", LogicalType::Integer()),
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{46}, yaap::ProjectionIndex{idx}},
+					"setop_r", "c", LogicalType::Integer()));
+			eq->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "=",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::EQ));
+			isect_join->conditions.push_back(std::move(eq));
+		}
+		isect_join->children.push_back(std::move(agg_l));
+		isect_join->children.push_back(std::move(agg_r));
+
+		yaap::ConstantSimplification cs;
+		auto simplified = cs.Optimize(std::move(isect_join));
+		assert(simplified != nullptr &&
+			   simplified->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *kept_join =
+			static_cast<const yaap::LogicalComparisonJoin *>(simplified.get());
+		assert(kept_join->null_keys_match && kept_join->conditions.size() == 3);
+		for (const auto &cond : kept_join->conditions)
+		{
+			assert(cond != nullptr && cond->type == yaap::ExpressionType::BOUND_FUNCTION);
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(cond.get());
+			assert(fn->children.size() == 2 &&
+				   fn->children[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+				   fn->children[1]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		}
+	}
+}
+
 }  // namespace
 
 int
@@ -8054,6 +8417,7 @@ main()
 	TestSingleResponsibilityOptimizerPassDecoupling();
 	TestRound2HostBoundaryAndTypedSemanticsInvariants();
 	TestStandaloneExecutorCompilerWithoutPgHeaders();
+	TestAggregateHavingPushdownAndSingleJoinPlacement();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

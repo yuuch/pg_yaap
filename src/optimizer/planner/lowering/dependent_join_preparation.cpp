@@ -189,7 +189,8 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
-			if (j->join_type == JOIN_INNER && !j->null_aware_mark && op->children.size() == 2) {
+			if (j->join_type == JOIN_INNER && !j->null_aware_mark && !j->null_keys_match &&
+				op->children.size() == 2) {
 				extract_from_list(j->conditions, false);
 				bool cond_may_throw = false;
 				for (const auto &c : j->conditions) {
