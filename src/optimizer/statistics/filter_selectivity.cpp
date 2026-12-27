@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cmath>
 #include <cstdlib>
 #include <set>
 
@@ -641,7 +642,39 @@ RelationStatisticsHelper::EstimateCountFilter(const AggregateOutputStats &aggreg
 			estimated_cardinality = aggregate_stats.group_cardinality;
 			return true;
 		}
-		clamp_selectivity(1.0 - ((minimum_count - 1.0) * groups / input));
+		if (minimum_count > input)
+		{
+			estimated_cardinality = 0;
+			return true;
+		}
+		const double lambda = input / groups;
+		double selectivity = 1.0 - ((minimum_count - 1.0) / lambda);
+		if (selectivity <= 0.0)
+		{
+			/*
+			 * The linear bound 1 - (k-1)/lambda collapses to 0 whenever the mean
+			 * group size lambda <= k-1, even when skew or variance leaves many
+			 * groups above k (e.g. TPC-DS Q23 HAVING count(*) > 4). Fall back to
+			 * the Poisson tail P(X >= k) for moderate k, and keep a 1-row floor
+			 * whenever input >= k so downstream join ordering is not poisoned.
+			 */
+			double tail = 0.0;
+			if (minimum_count <= 64.0 && lambda > 0.0)
+			{
+				const int k = static_cast<int>(minimum_count);
+				double term = std::exp(-lambda);
+				double cdf = term;
+				for (int i = 1; i < k && cdf < 1.0; ++i)
+				{
+					term *= lambda / static_cast<double>(i);
+					cdf += term;
+				}
+				tail = std::max(0.0, 1.0 - cdf);
+			}
+			selectivity = std::max(tail, 1.0 / groups);
+		}
+		clamp_selectivity(selectivity);
+		estimated_cardinality = std::max<size_t>(1, estimated_cardinality);
 		return true;
 	}
 

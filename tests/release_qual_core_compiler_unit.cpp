@@ -8403,6 +8403,109 @@ TestAggregateHavingPushdownAndSingleJoinPlacement()
 	}
 }
 
+static void
+TestTpcdsQ14AndQ23OptimizerFixes()
+{
+	/* 1. HAVING count(*) > k must not collapse to 0 rows when avg group size lambda <= k-1. */
+	{
+		yaap::RelationStatisticsHelper helper(nullptr);
+		auto run_count_gt_filter = [&](size_t input_rows, size_t group_rows, int64_t threshold) {
+			yaap::RelationStats stats;
+			stats.cardinality = group_rows;
+			stats.stats_initialized = true;
+			yaap::AggregateOutputStats agg_stats;
+			agg_stats.kind = yaap::AggregateOutputKind::COUNT_STAR;
+			agg_stats.input_cardinality = input_rows;
+			agg_stats.effective_input_cardinality = input_rows;
+			agg_stats.group_cardinality = group_rows;
+			const yaap::ColumnBinding bind{yaap::TableIndex{10}, yaap::ProjectionIndex{0}};
+			stats.aggregate_output_stats[yaap::MakeColumnBindingKey(bind)] = agg_stats;
+
+			std::vector<std::unique_ptr<yaap::Expression>> filters;
+			filters.push_back(yaap::MakeBoundComparison(
+				">",
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					bind, "agg", "cnt", LogicalType::Bigint()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					Value::Bigint(threshold, std::to_string(threshold)))));
+			return helper.EstimateFilterCardinality(stats, filters);
+		};
+
+		/* Poisson(1.0) P(X >= 5) ~= 0.00366 -> ~838K rows */
+		const size_t est_q23 = run_count_gt_filter(229174018, 229174018, 4);
+		assert(est_q23 > 500000 && est_q23 < 2000000);
+
+		/* Impossible threshold (k > input) must still yield 0. */
+		assert(run_count_gt_filter(3, 3, 4) == 0);
+
+		/* Large k with k <= input preserves a 1-row floor. */
+		assert(run_count_gt_filter(1000, 1000, 99) >= 1);
+	}
+
+	/* 2. CommonSubplanElimination handles LOGICAL_DISTINCT (as agg breaker) and null_keys_match. */
+	{
+		const FunctionRegistry &freg = FunctionRegistry::Instance();
+		auto make_get = [](size_t tid, unsigned int relid, size_t rows, const char *name) {
+			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, relid, name);
+			g->output_names.push_back("k");
+			g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(yaap::ProjectionIndex{0});
+			g->SetBaseCardinality(rows);
+			return g;
+		};
+		auto make_col = [](size_t tid, const char *tname) {
+			return std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{0}},
+				tname, "k", LogicalType::Integer());
+		};
+		auto make_eq = [&](size_t ltid, size_t rtid) {
+			bool found = false;
+			BoundFunction eq_fn = freg.ResolveOverload(
+				"=",
+				{LogicalType::Integer(), LogicalType::Integer()},
+				LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::EQ),
+				&found);
+			assert(found && eq_fn.IsValid());
+			auto expr = std::make_unique<yaap::BoundFunctionExpression>(
+				"=", std::move(eq_fn), LogicalType::Boolean());
+			expr->children.push_back(make_col(ltid, "l"));
+			expr->children.push_back(make_col(rtid, "r"));
+			return expr;
+		};
+		auto build_root = [&](bool left_nkm, bool right_nkm) {
+			auto make_branch = [&](size_t ltid, size_t rtid, bool nkm) {
+				auto j = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+				j->null_keys_match = nkm;
+				j->conditions.push_back(make_eq(ltid, rtid));
+				j->children.push_back(make_get(ltid, 9101u, 15000000, "big_a"));
+				j->children.push_back(make_get(rtid, 9102u, 15000000, "big_b"));
+				j->estimated_cardinality = 204000;
+				auto dist = std::make_unique<yaap::LogicalDistinct>();
+				dist->expressions.push_back(make_col(ltid, "big_a"));
+				dist->children.push_back(std::move(j));
+				dist->estimated_cardinality = 204000;
+				return dist;
+			};
+			auto top = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			top->conditions.push_back(make_eq(1, 3));
+			top->children.push_back(make_branch(1, 2, left_nkm));
+			top->children.push_back(make_branch(3, 4, right_nkm));
+			top->estimated_cardinality = 204000;
+			return top;
+		};
+
+		yaap::CommonSubplanElimination cse;
+		auto matched = cse.Optimize(build_root(/*left_nkm=*/true, /*right_nkm=*/true));
+		assert(matched != nullptr &&
+			   matched->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		auto mismatched = cse.Optimize(build_root(/*left_nkm=*/true, /*right_nkm=*/false));
+		assert(mismatched != nullptr &&
+			   mismatched->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+}
+
 }  // namespace
 
 int
@@ -8434,6 +8537,7 @@ main()
 	TestRound2HostBoundaryAndTypedSemanticsInvariants();
 	TestStandaloneExecutorCompilerWithoutPgHeaders();
 	TestAggregateHavingPushdownAndSingleJoinPlacement();
+	TestTpcdsQ14AndQ23OptimizerFixes();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }
