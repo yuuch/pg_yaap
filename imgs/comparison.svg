@@ -37,7 +37,7 @@
   <polygon points="228,48 250,43 233,57" fill="#FFD600" stroke="#111111" stroke-width="1.5"/>
   <text x="256" y="61" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="900" fill="#111111">PG 18.3 vs pg_duckdb v1.2.2 vs pg_yaap</text>
 
-  <text x="58" y="106" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · PG 18.3 UTF8 tpch · SF10 Gemini Neon best-tuned configs (non-identical PG/engine params).</text>
+  <text x="58" y="106" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · PG 18.3 UTF8 tpch · SF10 independently tuned configs (non-identical PG/engine params).</text>
   <text x="58" y="128" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="14" font-weight="600" fill="#1E293B">Totals (30s cap): PG 146.00s+ (19/22 OK, 3×30s TO) · pg_duckdb v1.2.2 58.47s (22/22) · pg_yaap 8.80s (22/22, best2 8.41s).</text>
 
   <g font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#111111">
@@ -65,7 +65,7 @@
   <line x1="318" y1="224" x2="588" y2="224" stroke="#111111" stroke-width="2.5"/>
   <polygon points="330,194 576,194 588,206 588,290 576,302 330,302 318,290 318,206" fill="none" stroke="#111111" stroke-width="3"/>
   <text x="338" y="215" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="900" fill="#25E2FF">METHODOLOGY</text>
-  <text x="338" y="252" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#111111">Gemini Neon best-tuned</text>
+  <text x="338" y="252" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#111111">Independently tuned</text>
   <text x="338" y="278" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="13" font-weight="600" fill="#475569">Non-identical PG/engine params</text>
   <polygon points="621,199 879,199 891,211 891,295 879,307 621,307 609,295 609,211" fill="#25E2FF"/>
   <polygon points="616,194 874,194 886,206 886,290 874,302 616,302 604,290 604,206" fill="#FFFFFF"/>
@@ -383,5 +383,5 @@
   <text x="1140" y="1302" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" font-weight="900" fill="#111111">5.31x</text>
 
   <text x="62" y="1388" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#475569">Right-hand labels show multiplier = slowest_time / fastest_time (timeout = 30s when a query timed out); pill color indicates fastest engine.</text>
-  <text x="62" y="1408" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#475569">SF10: Gemini Neon best-tuned per engine (non-identical PG/engine params); PG 18.3 at 4GB SB, 12w, 30s cap. Matches 22/22 and 19/19.</text>
+  <text x="62" y="1408" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#475569">SF10: independently tuned per engine (non-identical PG/engine params); PG 18.3 at 4GB SB, 12w, 30s cap. Matches 22/22 and 19/19.</text>
 </svg>

@@ -57,15 +57,19 @@ pg_yaap 是基于 PostgreSQL 原生多进程架构构建的高性能 OLAP 查询
 
 ### 使用 Docker 体验
 
-运行 TPC-H SF1，对比原生 PostgreSQL、pg_yaap 和 pg_duckdb：
+提供两种多架构（`amd64` / `arm64`）镜像变体：`:latest`（PostgreSQL 18、`pg_yaap`、`pg_duckdb`、`tpcgen-cli` 与 TPC-H / TPC-DS 基准脚本）和 `:slim`（纯 PostgreSQL 18 + `pg_yaap`）：
 
 ```bash
+# 运行一键三引擎 TPC-H 对比（将 `tpch` 换为 `tpcds` 可运行 TPC-DS）
 docker run --rm --shm-size=2g \
-  ghcr.io/yuuch/pg_yaap:latest \
-  tpch --sf 1
+  ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
+
+# 或直接启动轻量级 PostgreSQL 18 + pg_yaap 服务端
+docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
+  ghcr.io/yuuch/pg_yaap:slim
 ```
 
-其他选项和更大数据集见 [Docker 指南](docs/docker.md)。`latest` 用于快速体验，不保证复现历史基准所用版本。
+持久化数据、参数配置与更大数据集见 [Docker 指南](docs/docker.md)。`latest` 用于快速体验，不保证复现历史基准所用版本。
 
 ### 从源码构建
 
@@ -105,15 +109,13 @@ GROUP BY l_returnflag;
 
 ## 核心特性
 
-- **独立优化器：** 基于代价的 Join 排序、谓词下推、子查询去相关和 CTE 复用。
-- **向量化执行：** 内存中的列式批次、向量化表达式和分析算子。
-- **多进程 Pipeline 运行时：** 事件驱动调度、PostgreSQL worker 和共享执行状态。
-- **并行分析算子：** Radix 分区 Hash Join、运行时 Bloom Filter、Hash 聚合及支持的并行排序路径。
+- **独立优化器：** 逻辑与物理优化、基于代价的 Join 排序、谓词下推、子查询去相关和 CTE 复用。
+- **向量化执行：** 内存中的列式批次、向量化表达式与选择向量过滤。
+- **多进程 Pipeline 运行时：** 显式 Event DAG、MetaPipeline、DSM/DSA 共享状态与 PostgreSQL 并行 worker。
+- **并行分析算子：** Radix 分区 Hybrid Hash Join、范围连接（Range Join）、运行时 Bloom/Min-Max/Top-N 过滤、Hash/Perfect-Hash 聚合、基于 `PrefixSort` 的并行排序（本地有序 Run + 并行 K-way Merge Path）以及流式窗口路径。
 - **超内存处理：** 支持的算子可进行内存感知分区和磁盘落盘。
-- **原生堆表扫描优化：** PostgreSQL ReadStream 集成与可选 LLVM JIT 元组解码。
+- **原生堆表与索引扫描：** PostgreSQL `ReadStream` 堆表扫描、B-tree 索引/位图堆扫描，以及可选 LLVM JIT 元组解码。
 - **执行可观测性：** 支持 `EXPLAIN ANALYZE` 逐算子统计，以及可导出至 Chrome Trace / Perfetto 的每进程执行时间线。
-
-实现细节见 [Pipeline Runtime 文档](docs/pipeline_runtime.md)。
 
 ## 系统架构
 
@@ -180,18 +182,18 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 | 领域 | 支持能力 |
 |---|---|
 | **查询与规划** | `SELECT`（含无 `FROM` 的 `SELECT` 与 `VALUES`）、非 `security_barrier` 视图、预编译语句（`$1` custom 与 generic 计划）、`EXPLAIN` 与 `EXPLAIN ANALYZE`（含逐算子行数、调用次数与耗时统计） |
-| **Join 与子查询** | `INNER`、`LEFT`、`RIGHT`、`FULL OUTER`、`CROSS`、`SEMI`、`ANTI`、`MARK` 与 `SINGLE` Join（含运行时基数校验）；`LATERAL` 子查询；相关及多层嵌套子查询（`EXISTS`、`IN`、`ANY`/`ALL`、标量子查询、`ARRAY(SELECT ...)`） |
+| **Join 与子查询** | `INNER`、`LEFT`、`RIGHT`、`FULL OUTER`、`CROSS`、`SEMI`、`ANTI`、`MARK` 与 `SINGLE` Join（含运行时基数校验），以及不等值范围连接（Range Join）；`LATERAL` 子查询；相关及多层嵌套子查询（`EXISTS`、`IN`、`ANY`/`ALL`、标量子查询、`ARRAY(SELECT ...)`） |
 | **CTE 与集合操作** | 非递归 `WITH` CTE（支持 CTE 复用）、`WITH RECURSIVE`（`UNION` 与 `UNION ALL`）、`UNION`、`INTERSECT`、`EXCEPT`（`DISTINCT` 与 `ALL`） |
 | **聚合与分组** | `GROUP BY`、`ROLLUP`、`CUBE`、`GROUPING SETS`、`GROUP BY DISTINCT`、裸 `HAVING`、聚合 `FILTER (WHERE ...)`、通用及多列 `DISTINCT` 聚合、`SUM`/`COUNT`/`AVG`/`MIN`/`MAX`/`BOOL_*`/`BIT_*`/`STDDEV_*`/`VAR_*`/`STRING_AGG`/`ARRAY_AGG`，以及有序集聚合（`PERCENTILE_CONT`、`PERCENTILE_DISC`、`MODE`） |
 | **窗口函数** | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LAG`/`LEAD`、`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`、`NTILE`、`PERCENT_RANK`、`CUME_DIST` 及聚合窗口函数；`ROWS`、`RANGE`（含偏移与前向帧）与 `GROUPS` 帧；`EXCLUDE` 模式；窗口 `FILTER (WHERE ...)` |
 | **子句与表达式** | `DISTINCT`、`DISTINCT ON`、`ORDER BY`、`LIMIT`（含 `0`、`NULL`/`ALL`）、`OFFSET`、`FETCH FIRST ... WITH TIES`、`TABLESAMPLE SYSTEM \| BERNOULLI`（含常量 `REPEATABLE`）、`GREATEST`/`LEAST`、`SQLValueFunction`（如 `CURRENT_DATE`、`CURRENT_TIMESTAMP`）、`RowExpr`/`RowCompareExpr`、动态 `ArrayExpr` 与 `= ANY(array)` |
-| **表与存储** | PostgreSQL 原生堆表、已填充的物化视图、声明式分区表与继承表（支持静态分区裁剪与多分区并行扫描）、PostgreSQL 18 `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
+| **表与存储** | PostgreSQL 原生堆表（顺序扫描、B-tree 索引扫描与位图堆扫描）、已填充的物化视图、声明式分区表与继承表（支持静态与动态分区裁剪及多分区并行扫描）、PostgreSQL 18 `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
 | **数据类型与排序规则** | `bool`、`int2`/`int4`/`int8`/`oid`、`float4`/`float8`、`numeric`（精度最高 38 位、小数位 ≤ 18，支持 `NaN` 与 `±Infinity`）、`text`/`varchar`/`char(n)`（支持 `bpchar` 尾部空格语义及确定性排序规则下的 `MIN`/`MAX`/`ORDER BY`）、`date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`、`uuid`、`bytea`、枚举类型及一维数组 |
 
 ### 数值与执行说明
 
 - **定界 `NUMERIC` 精度与 `pg_yaap.numeric_mode`：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。默认模式 `pg_yaap.numeric_mode = 'strict'` 下，未指定精度的无约束 `NUMERIC` 以及可能出现固定小数位截断或溢出的表达式会保留给原生 PostgreSQL 执行；显式设置 `pg_yaap.numeric_mode = 'bounded'` 后，无约束 `NUMERIC` 才按默认 `(18, 3)` 接入并允许有界舍入。`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。
-- **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。无 `PARTITION BY` 的窗口函数在单分区上单线程执行，部分最终阶段（如最终 `ORDER BY`）也存在串行步骤。
+- **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。`ORDER BY` 的本地有序 Run 构建与 K-way Merge Path 归并均已并行化，仅最终有序输出发射保持单流有序；无 `PARTITION BY` 但带 `ORDER BY` 的窗口函数会下推为并行排序后的流式窗口，而既无 `PARTITION BY` 也无 `ORDER BY` 的窗口在单分区上单线程执行。
 - **Join 枚举、游标与内存记账边界：** 代价化 Join 排序在关系数 `<= 24` 且连通子图对预算 `<= 10,000` 内使用精确 `DPhyp`，超出预算时自动回退至贪心枚举。前向游标（`DECLARE ... CURSOR` / `FETCH n`）在首次有界拉取时会将完整结果集物化至 `Tuplestore`（超出 `work_mem` 落盘），而非按批增量流式计算。`pg_yaap.memory_limit` 与 `pg_yaap.global_memory_limit` 仅约束共享算子 breaker 载荷；进程私有 `MemoryContext` 与可选 LLVM JIT 状态（由 8 MiB 共享 `.o` 缓存环与 64 项 L1 缓存独立限额）不计入该预算。
 - **`WITH RECURSIVE` 边界：** 支持 `UNION` 与 `UNION ALL` 递归 CTE；带 `SEARCH`/`CYCLE` 子句的递归 CTE 及引用外层 `LATERAL` 列的相关递归 CTE 交由原生 PostgreSQL 执行。
 - **覆盖范围说明：** SQL 能力面向分析型查询，并不完整覆盖所有 PostgreSQL 扩展特性、冷门数据类型和用户定义函数；目标负载的 MVCC 快照、并发写入、权限与 worker 生命周期仍需实际评估。
@@ -213,22 +215,18 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 
 ## 未来方向
 
-- 扩展 PostgreSQL SQL 兼容性和差分正确性测试。
-- 改进取消、资源清理和执行稳定性。
-- 探索 NUMA 局部性与多核扩展性。
-- 评估并发分析负载与资源管理。
-- 扩展 PostgreSQL 版本支持并改进可复现发布。
+当前开发重点包括：SQL 兼容性与差分/随机化正确性验证、取消与 worker 生命周期稳定性、超内存（larger-than-memory）落盘健壮性、CPU 与 NUMA 局部性、并发分析负载与资源管理，以及跨平台测试与可复现发布。不代表具体交付日期承诺。
 
 ## 文档导航
 
 | 领域 | 文档 |
 |---|---|
-| 入门 | [快速开始](docs/quick-start.md)、[Docker](docs/docker.md) |
+| 入门 | [Docker](docs/docker.md)、[快速开始](docs/quick-start.md) |
 | 配置 | [配置参考](docs/configuration.md) |
 | 架构 | [Pipeline Runtime](docs/pipeline_runtime.md) |
-| 性能 | [基准测试](docs/benchmarks/README.md) |
+| 性能 | [基准测试](docs/benchmarks/README.md)、[TPC-H SF100](docs/benchmarks/tpch-sf100-aliyun-ecs.zh.md) |
 | 可观测性 | [执行追踪](docs/execution_trace.md) |
-| 开发 | [测试](docs/testing.md)、[离线构建](docs/offline-linux-build.md) |
+| 开发 | [测试](docs/testing.md)、[发布验证](docs/release_qualification.md)、[离线构建](docs/offline-linux-build.md) |
 
 ## 参与贡献
 
