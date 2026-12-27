@@ -1,5 +1,5 @@
 # pg_yaap extension
-comment = 'YAAP optimizer + executor integration prototype'
+comment = 'Independent OLAP query optimizer and multi-process vectorized execution engine for PostgreSQL'
 default_version = '1.0'
 module_pathname = '$libdir/pg_yaap'
 relocatable = true

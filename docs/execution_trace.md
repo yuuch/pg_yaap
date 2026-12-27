@@ -91,11 +91,11 @@ Files are created exclusively (`O_CREAT | O_EXCL`, mode `0600`) with unique name
 2. Click **"Open trace file"** in the left sidebar (or drag-and-drop the `.json` file onto the page).
 3. Inspect the tracks in deterministic order:
    - **YAAP Pipeline Scheduler**: One track per pipeline (`Pipeline N: <SOURCE> -> <SINK>`) showing `Pipeline Ready`, `Pipeline Schedule`, `Event Schedule`, `Event Finish`, and `Pipeline Finish` markers.
-   - **YAAP Leader (pid ...)** (or **YAAP Leader + Worker X (pid ...)** when `leader_participation = on`):
+   - **YAAP Leader (pid ...)** (or **YAAP Leader + Worker X (pid ...)** when executing in leader-only / single-process mode):
      - `Leader Query` (`tid=100`): `Query Execute`, `Output Emit`, and leader-side wait intervals.
      - `Leader Wait` (`tid=101`): `Leader Wait Workers Ready` and `Leader Wait Event DAG` intervals.
    - **YAAP Worker 0..N-1 (pid ...)**:
-     - `Execution` (`tid=0`): `Worker Start`, `Pipeline P / RUN|COMBINE|FINALIZE / Task T`, nested `Wait: ...` spans (in `detail` mode), and `Worker Exit`.
+     - `Execution` (`tid=0`): `Worker Start`, `Pipeline P / RUN|OPERATOR_WORK|COMBINE|FINALIZE / Task T`, nested `Wait: ...` spans (in `detail` mode), and `Worker Exit`.
      - `Idle` (`tid=1`): `Worker Idle` intervals spent waiting for ready tasks.
      - `Scheduler` (`tid=2`): `Enqueue` and `Dequeue` instant markers.
 4. Click any duration slice to inspect **Wall duration**, **Thread duration (`tdur`)**, `cpu_time_ns`, `off_cpu_time_ns`, and `on_cpu_pct`, or inspect the top-level `yaap_trace.processes` and `yaap_trace.pipelines` JSON summaries.
@@ -115,11 +115,11 @@ Files are created exclusively (`O_CREAT | O_EXCL`, mode `0600`) with unique name
 | `PIPELINE_READY` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline dependencies satisfied. |
 | `PIPELINE_SCHEDULE` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline `RUN` task cohort scheduled. |
 | `PIPELINE_FINISH` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline `FINALIZE` completed. |
-| `EVENT_SCHEDULE` | `basic`+ | `i` | Scheduler / Pipeline N | Event DAG node (`RUN`/`COMBINE`/`FINALIZE`) activated. |
+| `EVENT_SCHEDULE` | `basic`+ | `i` | Scheduler / Pipeline N | Event DAG node (`RUN`/`OPERATOR_WORK`/`COMBINE`/`FINALIZE`/`BARRIER`) activated. |
 | `EVENT_FINISH` | `basic`+ | `i` | Scheduler / Pipeline N | Event DAG node finished. |
 | `TASK_ENQUEUE` | `basic`+ | `i` | Worker / Scheduler | `TaskDescriptor` pushed to `DsmTaskQueue`. |
 | `TASK_DEQUEUE` | `basic`+ | `i` | Worker / Scheduler | `TaskDescriptor` popped from `DsmTaskQueue`. |
-| `TASK_EXECUTE` | `basic`+ | `X` | Worker / Execution | Actual execution interval of one task (`RUN`/`COMBINE`/`FINALIZE`). |
+| `TASK_EXECUTE` | `basic`+ | `X` | Worker / Execution | Actual execution interval of one task (`RUN`/`OPERATOR_WORK`/`COMBINE`/`FINALIZE`). |
 | `WAIT_EVENT` | `detail` | `X` | Worker / Execution (or Leader Query) | Coarse-grained wait interval (`spill_write`, `spill_read`, `spill_prefetch`, `memory_evict`, `segment_reload`, `memory_reservation_backoff`, `lwlock_contended`, `output_ring_backpressure`, `epoch_barrier`). |
 
 ---

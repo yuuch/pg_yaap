@@ -17,7 +17,7 @@ Both engines completed all 22 queries in each run. The engines share the dataset
 
 | Suite | `pg_yaap` | `pg_duckdb` | Native PostgreSQL | Speedup vs `pg_duckdb` | Details |
 |---|---:|---:|---:|---:|---|
-| TPC-H SF10 | **8.80 s** (22/22; best2: 8.41 s) | 58.47 s (best2: 57.80 s) | 146.00 s+ (19/22; 3 × 30 s timeout) | **6.65×** | [Results](tpch-sf10.md); tuning: [`pg_yaap`](../pg_yaap_tpch_sf10_tuning.md), [`pg_duckdb`](../pg_duckdb_tpch_sf10_tuning.md) |
+| TPC-H SF10 | **8.80 s** (22/22; best2: 8.41 s) | 58.47 s (best2: 57.80 s) | 146.00 s+ (19/22; 3 × 30 s timeout) | **6.65×** | [Results](tpch-sf10.md); tuning: [`pg_yaap`](pg_yaap_tpch_sf10_tuning.md), [`pg_duckdb`](pg_duckdb_tpch_sf10_tuning.md) |
 | TPC-DS SF10 | **191.51 s** (100 common); 204.46 s (103 total) | 304.62 s (100 common; 1 timeout, 2 errors) | — | **1.59×** | [Results](tpcds-sf10.md) |
 | TPC-DS SF100 | **1,535.66 s** (98 common); 1,818.64 s (103 total) | 2,384.36 s (98 common; 3 timeouts, 2 errors) | — | **1.55×** | [Results](tpcds-sf100.md) |
 

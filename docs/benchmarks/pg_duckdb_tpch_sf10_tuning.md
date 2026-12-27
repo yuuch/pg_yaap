@@ -1,6 +1,6 @@
 # `pg_duckdb` TPC-H SF10 (PostgreSQL 18.3 Heap) 系统调优记录
 
-> 历史基准记录：文中 pg_yaap worker pool 已从当前版本删除，旧配置仅用于说明当时的测量条件。
+> 历史基准记录：文中对比引用的 `pg_yaap` `worker_pool` 等旧参数已从当前版本删除，旧配置仅用于说明当时的测量条件。
 
 
 本文档记录 `pg_duckdb v1.2.2`（内置 DuckDB `v2.0.1`）在 Apple Silicon 平台上的 PostgreSQL 18.3 原生 Heap 表（TPC-H SF10）系统参数调优过程、敏感度测试数据、最终推荐配置与源码级瓶颈分析。
@@ -16,11 +16,10 @@
 | **扩展版本** | `pg_duckdb v1.2.2`（DuckDB `v2.0.1`），通过 `shared_preload_libraries = pg_duckdb` 加载 |
 | **数据集** | `tpch`（SF10 UTF-8 PostgreSQL Heap，约 `13 GB`，`lineitem` 约 `59,986,052` 行，无二级索引，已 `ANALYZE`） |
 | **正确性与执行路径校验** | 全量 22 条全部走 `Custom Scan (DuckDBScan)`；逐行/高精度校验 `22/22` 匹配参考输出；所有测试期间 `Swapins = 0` / `Swapouts = 0`、`pg.log` 零错误 |
-| **完整原始数据** | `<本地项目目录>/postgres/bench-instance/results/pg_duckdb_sf10_tuning_summary.json` |
 
 ### 分层调优口径
 
-1. **Tier 1（同 PG 服务端基线）**：固定与 [`benchmark.md`](benchmark.md) / `pg_yaap` 一致的 PG 服务端参数：`shared_buffers=4GB, max_parallel_workers=12, max_worker_processes=64, io_method=worker, io_workers=32, effective_io_concurrency=64, io_combine_limit=128kB`，仅调优 `duckdb.*` GUC、DuckDB 内部参数与会话级 PG GUC。
+1. **Tier 1（同 PG 服务端基线）**：固定与 [基准测试索引](README.md) / `pg_yaap` 一致的 PG 服务端参数：`shared_buffers=4GB, max_parallel_workers=12, max_worker_processes=64, io_method=worker, io_workers=32, effective_io_concurrency=64, io_combine_limit=128kB`，仅调优 `duckdb.*` GUC、DuckDB 内部参数与会话级 PG GUC。
 2. **Tier 2（全栈 PG + DuckDB 极限）**：放开 PG 服务端进程池、I/O 模式与 `shared_buffers` 配比，测出本机上限。
 
 ---
@@ -40,9 +39,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../imgs/pg_duckdb_sf10_tuning_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="../imgs/pg_duckdb_sf10_tuning_light.svg" />
-    <img src="../imgs/pg_duckdb_sf10_tuning_light.svg" width="760" alt="pg_duckdb TPC-H SF10 tuning progression, parameter sensitivity curves, and per-query breakdown" />
+    <source media="(prefers-color-scheme: dark)" srcset="../../imgs/pg_duckdb_sf10_tuning_dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../imgs/pg_duckdb_sf10_tuning_light.svg" />
+    <img src="../../imgs/pg_duckdb_sf10_tuning_light.svg" width="760" alt="pg_duckdb TPC-H SF10 tuning progression, parameter sensitivity curves, and per-query breakdown" />
   </picture>
 </p>
 

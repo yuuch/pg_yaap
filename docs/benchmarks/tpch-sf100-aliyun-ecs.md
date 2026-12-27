@@ -44,7 +44,7 @@ For warm runs, all eight main table forks were explicitly prewarmed into 136GB o
 
 ## 5. Engine Configuration and Tuning
 
-Both engines used `shared_buffers=136GB`, `io_method=sync`, `--shm-size=96g`, and `statement_timeout=300s`, with independently selected engine parameters. YAAP used 56 workers, leader participation, `pg_yaap.memory_limit=64GB` and `pg_yaap.jit=auto`; pg_duckdb used 64 threads, 16 PostgreSQL scan workers, 16 scan threads and `duckdb.max_memory=49152` (48 GiB). These memory limits have different semantics and are not directly equivalent.
+Both engines used `shared_buffers=136GB`, `io_method=sync`, `--shm-size=96g`, and `statement_timeout=300s`, with independently selected engine parameters. YAAP used 56 workers, leader participation (note: the `pg_yaap.leader_participation` GUC present in `v0.0.4` has since been removed), `pg_yaap.memory_limit=64GB` and `pg_yaap.jit=auto`; pg_duckdb used 64 threads, 16 PostgreSQL scan workers, 16 scan threads and `duckdb.max_memory=49152` (48 GiB). These memory limits have different semantics and are not directly equivalent.
 
 The initial 180 s timeout was too short for the 243.09 s cold YAAP Q01. A Q01 parameter sweep then selected 64/16/16; it does not establish a workload-wide optimum. For `threads=60, scan_workers=16, scan_threads=16`, Q01 took 46.57 s. The profile reported 16 PostgreSQL parallel scan workers, 707.19 s cumulative Table Scan thread time, 24.21 s cumulative Hash Group By time and 11.48 s across two projections. These are cumulative thread times, not query wall-clock durations.
 
@@ -69,6 +69,14 @@ The warm Q01 sweep held `shared_buffers=136GB`, `io_method=sync`, and `duckdb.ma
 A repeat of the selected configuration after another warmup measured 40.91 s. Additional initial measurements were 49.15 s at 48/16/12, and 50.22 / 48.51 / 49.13 / 51.54 s at 60/16 with scan threads 12 / 16 / 24 / 32 respectively. The chosen 64/16/16 configuration and 300 s timeout were used for the final pg_duckdb passes.
 
 ## 6. Complete Query Results
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../imgs/tpch_sf100_ecs_dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../imgs/tpch_sf100_ecs_light.svg" />
+    <img src="../../imgs/tpch_sf100_ecs_light.svg" width="760" alt="TPC-H SF100 Aliyun ECS 64-core EPYC per-query four-pass runtime comparison (Warm: 50.80s vs 806.50s 15.88x; Cold: 414.91s vs 1072.03s 2.58x)" />
+  </picture>
+</p>
 
 Times are milliseconds except the totals. D/Y is the pg_duckdb time divided by the YAAP time.
 

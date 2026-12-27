@@ -1,6 +1,6 @@
 # `pg_yaap` TPC-H SF10 (PostgreSQL 18.3 Heap) 系统调优记录
 
-> 历史基准记录：文中的 worker pool 及其 GUC 已从当前版本删除；历史测量和当时的配置保留用于对照。
+> 历史基准记录：文中的 `pg_yaap.worker_pool_enabled`、`pg_yaap.leader_participation`、`pg_yaap.memory_soft_limit` 与 `pg_yaap.trace_execution_path` 等旧 GUC 均已在后续版本中删除；历史测量和当时的配置仅保留用于对照参考，现行 GUC 请参见[配置参考](../configuration.md)。
 
 
 本文档记录 `pg_yaap`（提交 [`9dc8889`](https://github.com/yuuch/pg_yaap/commit/9dc8889)）在 Apple Silicon M4 Pro（**10 P-core + 4 E-core / 24 GB 统一内存**）平台上的 PostgreSQL 18.3 原生 Heap 表（TPC-H SF10）系统参数调优过程、参数敏感度规律、诊断踩坑与最终推荐配置。
@@ -15,7 +15,6 @@
 | **PostgreSQL / `pg_yaap`** | PostgreSQL `18.3`（`-Dbuildtype=release -Dllvm=enabled`），端口 `55444` 独立 APFS CoW 克隆，`shared_preload_libraries = pg_yaap` |
 | **正确性与调度校验** | 全量 22 条均通过 `EXPLAIN` 验证走 **`Planner: YAAP optimizer`**，全部 `22/22 EXACT` 校验通过，1 轮 `trace_execution_path=on` 审计 `22/22 yaap_pipeline`、0 fallback、0 PG 日志错误、`0/0 Swap` |
 | **数据集 (`tpch`) 各表大小** | `lineitem` = **8,790.1 MiB** (~8.58 GiB)、`orders` = **2,041.2 MiB** (~1.99 GiB)、`partsupp` = **1,367.6 MiB** (~1.34 GiB)、`part` = `320.3 MiB`、`customer` = `281.1 MiB`、`supplier` = `17.7 MiB`、`region/nation` < `0.1 MiB`（合计约 **12.8 GiB**） |
-| **完整原始数据** | `<本地项目目录>/postgres/bench-instance/results/pg_yaap_sf10_tuning_summary.json` |
 
 ---
 
@@ -36,9 +35,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../imgs/pg_yaap_sf10_tuning_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="../imgs/pg_yaap_sf10_tuning_light.svg" />
-    <img src="../imgs/pg_yaap_sf10_tuning_light.svg" width="760" alt="pg_yaap TPC-H SF10 tuning progression, io_workers and shared_buffers curves, and per-query comparison" />
+    <source media="(prefers-color-scheme: dark)" srcset="../../imgs/pg_yaap_sf10_tuning_dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../imgs/pg_yaap_sf10_tuning_light.svg" />
+    <img src="../../imgs/pg_yaap_sf10_tuning_light.svg" width="760" alt="pg_yaap TPC-H SF10 tuning progression, io_workers and shared_buffers curves, and per-query comparison" />
   </picture>
 </p>
 
@@ -115,7 +114,7 @@
 
 ## 4. 重要踩坑记录：`trace_execution_path = on` 对全量性能的隐藏影响
 
-排查过程中发现：开启 `pg_yaap.trace_execution_path = on` 时，[`physical_hash_join.cpp`](../src/executor/engine/parallel/pipeline/physical_hash_join.cpp#L4492-L4522) 会对每次 2048 行的 `HashJoin` probe 调用输出 `elog(LOG, "pg_yaap hashjoin enter ...")` 和 `payload ready`，PostgreSQL 同时会将整条 SQL `STATEMENT:` 写入 `pg.log`。
+排查过程中发现：在被测历史提交 `9dc8889` 中，开启 `pg_yaap.trace_execution_path = on` 时，原 `physical_hash_join.cpp` 会对每次 2048 行的 `HashJoin` probe 调用输出 `elog(LOG, "pg_yaap hashjoin enter ...")` 和 `payload ready`，PostgreSQL 同时会将整条 SQL `STATEMENT:` 写入 `pg.log`（该旧 GUC 现已移除，路径诊断改由标准 `DEBUG1` 控制）。
 - 长时间压测中仅 `pg.log` 就膨胀到了 **3.42 GB**（162 万行 `STATEMENT`），在 24 GB 内存上抢占了 APFS 文件页缓存，把 `lineitem` 挤出缓存导致热跑回退到 20s–45s；
 - 即便从空日志跑单轮 `Y_best` 审计（`final_Y_best_audit`），打开 `trace_execution_path = on` 仍使 22 条总耗时从 **`8,795.23 ms`** 直接升至 **`12,564.94 ms`**（`+3.77s`，`Q09` 从 `592ms` 涨至 `2,069ms`）。
 - 因此生产与性能评测务必保持默认 **`pg_yaap.trace_execution_path = off`**（仅在审计调度路径时单独开启一轮）。
@@ -152,7 +151,9 @@
 
 ---
 
-## 6. 推荐生产 / 基准参数（Apple Silicon 10P+4E, 24 GB RAM）
+## 6. 历史被测版本参数记录（提交 `9dc8889`，Apple Silicon 10P+4E, 24 GB RAM）
+
+> 注：以下 `SET` 语句为当时测得 `8.80 s` 的历史配置；当前版本已移除 `leader_participation`、`worker_pool_enabled`、`memory_soft_limit` 与 `trace_execution_path`，仅需设置 `pg_yaap.parallel_max_workers` 与 `pg_yaap.memory_limit`。
 
 ```text
 # PostgreSQL 服务端启动参数
