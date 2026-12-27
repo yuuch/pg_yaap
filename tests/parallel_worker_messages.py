@@ -25,7 +25,7 @@ def checked(sql):
 def main():
     library = str(LIBRARY).replace("'", "''")
     setup = (f"LOAD '{library}'; SET search_path TO {SCHEMA}, public; "
-             "SET pg_yaap.parallel_max_workers=4; SET pg_yaap.leader_participation=off; "
+             "SET pg_yaap.parallel_max_workers=4; "
              "SET statement_timeout='15s'; ")
     checked(f'''CREATE SCHEMA {SCHEMA};
         CREATE TABLE {SCHEMA}.items AS SELECT generate_series(1, 1000) AS id;

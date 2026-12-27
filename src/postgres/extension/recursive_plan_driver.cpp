@@ -25,7 +25,7 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 {
 	if (failure_reason != nullptr)
 		*failure_reason = nullptr;
-	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr)
+	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan.Empty())
 	{
 		if (failure_reason != nullptr)
 			*failure_reason = "pg_yaap: recursive optimizer execution missing inputs";
@@ -41,14 +41,15 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 		    pipeline::recursive::RecursiveSpoolTracker &tracker) -> bool {
 			yaap::core::RuntimeValueResolver runtime_resolver =
 				[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
-					return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
+					return EvalOptimizerRuntimeExpr(
+						queryDesc, bundle.physical_plan.type_registry, expr, out_val);
 				};
 
 			RecursivePlanExecutionHost host{};
 			host.publish_runtime_params =
 				[&](const std::vector<yaap::core::RuntimeParamSpec> &specs) -> bool {
 					return BindAndPublishRuntimeParams(
-						queryDesc, state, bundle.type_registry, specs);
+						queryDesc, state, bundle.physical_plan.type_registry, specs);
 				};
 			host.alloc_retained_spool =
 				[&](bool owns_segments, uint64_t &out_spool_handle) -> bool {

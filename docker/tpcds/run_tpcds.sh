@@ -67,7 +67,7 @@ Options:
   --yaap-only              Run pg_yaap only without comparison
   --no-compare             Alias for --yaap-only
   --no-compare-pg          Alias for --yaap-only
-  --trace                  Enable pg_yaap.trace_execution_path = on
+  --trace                  Enable client_min_messages = debug1
   --explain                Print YAAP EXPLAIN plan before executing each query
   --output-dir <dir>       Write per-query outputs and summary.json into <dir>
   -h, --help               Show this help message
@@ -443,7 +443,7 @@ def build_sql(
         if memory_limit:
             lines.append(f"SET pg_yaap.memory_limit = '{memory_limit}';")
         if trace:
-            lines.append("SET pg_yaap.trace_execution_path = on;")
+            lines.append("SET client_min_messages = debug1;")
     elif engine == "pg":
         lines.append(f"SET statement_timeout = '{timeout}';")
         if preload_pg_yaap:

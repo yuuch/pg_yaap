@@ -485,9 +485,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		YaapTraceScope query_trace_scope = YaapTraceBegin(
 			YaapTraceEventType::QUERY_EXECUTE, YaapTraceCategory::EXECUTION);
 
-		const int target_bgworkers = force_leader_only
-			? 0
-			: (pg_yaap::GetExecRuntimeConfig().leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
+		const int target_bgworkers = force_leader_only ? 0 : bgworker_count;
 		const char *lib_path = (pg_yaap::GetExecRuntimeConfig().bgworker_library_path[0] != '\0')
 			? pg_yaap::GetExecRuntimeConfig().bgworker_library_path
 			: "pg_yaap";
@@ -618,8 +616,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			}
 		}
 
-		const bool leader_participates = force_leader_only || pg_yaap::GetExecRuntimeConfig().leader_participation ||
-			handles.empty();
+		const bool leader_participates = force_leader_only || handles.empty();
 		leader_session.SetRingNeeded(!handles.empty());
 
 		int leader_exec_idx = LEADER_WORKER_INDEX;
@@ -631,7 +628,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		control->num_workers = static_cast<int>(registered_pids.size());
 		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-			elog(LOG, "pg_yaap pipeline leader: workers requested=%d ready=%d leader_exec=%d",
+			elog(DEBUG1, "pg_yaap pipeline leader: workers requested=%d ready=%d leader_exec=%d",
 				bgworker_count, control->num_workers, leader_participates ? 1 : 0);
 
 		queue->RegisterWorkerPids(registered_pids.data(),
@@ -1042,7 +1039,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			if (jit_compiled > 0 || generic_count > 0)
 			{
 				const char *deform_method = jit_compiled > 0 ? "LLVM JIT" : "Generic";
-				elog(LOG,
+				elog(DEBUG1,
 					 "pg_yaap pipeline deform summary: Deform Method=%s, "
 					 "JIT Compilation Time=%.2f ms, compiled=%u, cache_hits=%u, generic=%u",
 					 deform_method,

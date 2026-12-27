@@ -39,17 +39,15 @@ def main():
         for name, query in queries.items():
             expected = runtime.checked('SET pg_yaap.enabled=off; ' + query)
             for workers in (1, 4):
-                for partition_probe in ('off', 'on'):
-                    settings = runtime.setup(workers, '256MB') + (
-                        f'SET pg_yaap.hash_join_partition_probe={partition_probe}; ')
-                    result = runtime.run(settings + query)
-                    tag = f'{name}-w{workers}-probe-{partition_probe}'
-                    if result.returncode or result.stdout != expected:
-                        (runtime.OUT / f'{tag}.expected').write_text(expected)
-                        (runtime.OUT / f'{tag}.out').write_text(result.stdout)
-                        (runtime.OUT / f'{tag}.err').write_text(result.stderr)
-                        raise AssertionError(f'{tag}: result mismatch or SQL error; see {runtime.OUT}')
-                    print(f'{tag}: PASS', flush=True)
+                settings = runtime.setup(workers, '256MB')
+                result = runtime.run(settings + query)
+                tag = f'{name}-w{workers}'
+                if result.returncode or result.stdout != expected:
+                    (runtime.OUT / f'{tag}.expected').write_text(expected)
+                    (runtime.OUT / f'{tag}.out').write_text(result.stdout)
+                    (runtime.OUT / f'{tag}.err').write_text(result.stderr)
+                    raise AssertionError(f'{tag}: result mismatch or SQL error; see {runtime.OUT}')
+                print(f'{tag}: PASS', flush=True)
     finally:
         runtime.ddl(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')
 

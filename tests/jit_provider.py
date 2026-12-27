@@ -165,12 +165,10 @@ def test_parity(expect_available):
                 )
 
 
-def test_missing_provider_fallback_and_required_error(custom_provider=None):
-    provider = custom_provider or 'yaap_nonexistent_jit_provider'
+def test_missing_provider_fallback_and_required_error():
     res_auto = checked_sql(f"""
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
-        SET pg_yaap.jit_provider = {quote(provider)};
         SELECT yaap_jit_available();
         SET pg_yaap.jit = 'auto';
         SHOW pg_yaap.jit;
@@ -186,7 +184,6 @@ def test_missing_provider_fallback_and_required_error(custom_provider=None):
     res_req = run_sql(f"""
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
-        SET pg_yaap.jit_provider = {quote(provider)};
         SET pg_yaap.jit = 'required';
         SELECT count(*), sum(price) FROM items;
     """)
@@ -266,8 +263,7 @@ def test_cross_session_shm_obj_cache():
     s2 = checked_sql(f"""
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
-        SET client_min_messages = 'log';
-        SET pg_yaap.trace_hooks = on;
+        SET client_min_messages = 'debug2';
         SET pg_yaap.enabled = on;
         SET pg_yaap.jit = 'required';
         SET pg_yaap.parallel_max_workers = 4;
@@ -277,7 +273,7 @@ def test_cross_session_shm_obj_cache():
         raise AssertionError(f'Session 2 SHM .o cache hit mismatch: {s2.stdout!r} vs {pg_ref!r}')
     assert_contains(s2.stderr, 'deform JIT SHM .o link hit', 'Cross-session DSM .o cache link hit')
 
-    # Session 3: PL/pgSQL nested SPI + SET LOCAL pg_yaap.jit_provider subtransaction rollback
+    # Session 3: PL/pgSQL nested SPI + SET LOCAL pg_yaap.jit subtransaction rollback
     #            + Top-N late materialization ExecHeapFetch with deform JIT active
     topn_q = """
         SELECT k1, amt, s_short, s_long
@@ -302,7 +298,7 @@ def test_cross_session_shm_obj_cache():
         BEGIN
             SELECT count(*) INTO cnt FROM shm_cache_probe_t WHERE k1 >= 10;
             BEGIN
-                SET LOCAL pg_yaap.jit_provider = 'nonexistent_yaap_provider_xyz';
+                SET LOCAL pg_yaap.jit = 'off';
                 RAISE EXCEPTION 'force subxact rollback';
             EXCEPTION WHEN OTHERS THEN
                 NULL;
@@ -335,10 +331,9 @@ def main():
         print('PASS: EXPLAIN output modes')
         test_parity(expect_available)
         print('PASS: Generic vs LLVM JIT parity')
-        test_missing_provider_fallback_and_required_error()
-        if args.broken_provider:
-            test_missing_provider_fallback_and_required_error(args.broken_provider)
-        print('PASS: missing provider fallback warning + required ERROR')
+        if not expect_available:
+            test_missing_provider_fallback_and_required_error()
+            print('PASS: missing provider fallback warning + required ERROR')
         if expect_available:
             test_pg_jit_coexistence()
             print('PASS: PG JIT + YAAP JIT coexistence')

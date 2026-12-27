@@ -11,15 +11,14 @@ class LogicalOperator;
 
 class PhysicalPlanner {
 public:
-	std::unique_ptr<PhysicalOperator> CreatePlan(
+	PhysicalPlan CreatePlan(
 		std::unique_ptr<LogicalOperator> op,
 		const AccessPathProvider *access_path_provider = nullptr,
-		const core::TypeRegistry *type_registry = nullptr);
+		core::TypeRegistry type_registry = {});
 
 	void SelectAccessPaths(
-		std::unique_ptr<PhysicalOperator> &root,
-		const AccessPathProvider &access_path_provider,
-		const core::TypeRegistry *type_registry = nullptr);
+		PhysicalPlan &plan,
+		const AccessPathProvider &access_path_provider);
 };
 
 }  // namespace yaap

@@ -2387,7 +2387,7 @@ ANALYZE fuzz_cp_build;
         'FROM (SELECT a FROM fuzz_cp_probe WHERE a % 20 = 0) fuzz_cp_probe '
         'CROSS JOIN fuzz_cp_build;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -2559,7 +2559,7 @@ ANALYZE ns_cp_right;
         'SELECT count(*), sum(l.id + r.id), max(length(r.big)), min(length(r.big)) '
         'FROM (SELECT id FROM ns_cp_left WHERE id <= 5) l CROSS JOIN ns_cp_right r;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -2798,11 +2798,7 @@ ANALYZE arch_win_right;
         '  ) sub'
         ') q;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.leader_participation = on;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3080,7 +3076,7 @@ $$;
         '  ) sub WHERE TRUE AND r0.id IS NOT NULL'
         ');',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 2),
     )
     assert_parity(
@@ -3106,12 +3102,7 @@ $$;
         '  WHERE s0.id <= 15'
         ') s;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.hash_join_partition_probe = off;\n'
-            'SET pg_yaap.leader_participation = off;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3432,7 +3423,7 @@ ANALYZE r49517_big;
         '  FROM r49517_big GROUP BY g1, g2'
         ') sub;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3572,27 +3563,24 @@ ANALYZE r49517_big;
     # 7. Deep review regressions:
     #    7a. (A INNER JOIN EmptyB) RIGHT JOIN C and FULL OUTER JOIN C must preserve
     #        all unmatched rows of C even when the upstream probe pipeline short-circuits.
-    for pprobe in ('on', 'off'):
-        assert_parity(
-            f'run49517828515_rv_short_circuit_probe_right_join_preserves_build_pprobe_{pprobe}',
-            'SELECT a.id, c.id, c.payload '
-            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
-            'RIGHT JOIN r49517_base c ON a.id = c.id '
-            'ORDER BY c.id;',
-            expect_yaap=True,
-            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
-            workers_list=(1, 4),
-        )
-        assert_parity(
-            f'run49517828515_rv_short_circuit_probe_full_join_preserves_build_pprobe_{pprobe}',
-            'SELECT a.id, c.id, c.payload '
-            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
-            'FULL OUTER JOIN r49517_base c ON a.id = c.id '
-            'ORDER BY c.id NULLS LAST;',
-            expect_yaap=True,
-            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
-            workers_list=(1, 4),
-        )
+    assert_parity(
+        'run49517828515_rv_short_circuit_probe_right_join_preserves_build',
+        'SELECT a.id, c.id, c.payload '
+        'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+        'RIGHT JOIN r49517_base c ON a.id = c.id '
+        'ORDER BY c.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'run49517828515_rv_short_circuit_probe_full_join_preserves_build',
+        'SELECT a.id, c.id, c.payload '
+        'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+        'FULL OUTER JOIN r49517_base c ON a.id = c.id '
+        'ORDER BY c.id NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
 
     #    7b. Merged UNION ALL probe MetaPipeline where one branch short-circuits on a
     #        0-row build gate while a sibling branch probes a partitioned/spilling HashJoin.
@@ -3604,11 +3592,7 @@ ANALYZE r49517_big;
         '  SELECT b.id FROM r49517_big b WHERE b.id <= 400'
         ') u INNER JOIN r49517_big c ON u.id = c.id;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.hash_join_partition_probe = on;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -4647,7 +4631,7 @@ ANALYZE r50097_cp_r;
         'FROM (SELECT a, s FROM r50097_cp_l WHERE a % 2 = 1) l '
         'CROSS JOIN r50097_cp_r r;',
         expect_yaap=True,
-        extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
+        extra_setup="SET pg_yaap.memory_limit = '16MB';\n",
         workers_list=(1, 2),
     )
 
@@ -5327,8 +5311,7 @@ ANALYZE r50778_c;
     force_spill = (
         "SET pg_yaap.routing_mode = 'force';\n"
         "SET pg_yaap.numeric_mode = 'bounded';\n"
-        "SET pg_yaap.memory_limit = '64';\n"
-        "SET pg_yaap.memory_soft_limit = '1';\n"
+        "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #159: LATERAL + JOIN_SINGLE pushdown must preserve inner join condition bindings
@@ -5480,12 +5463,10 @@ ANALYZE r147_a, r147_b, r147_s, r147_txt, r147_dec;
     force_strict = (
         "SET pg_yaap.routing_mode = 'force';\n"
         "SET pg_yaap.numeric_mode = 'strict';\n"
-        "SET pg_yaap.hash_join_partition_probe = 'on';\n"
     )
     force_spill = (
         force_strict
-        + "SET pg_yaap.memory_limit = '64';\n"
-        + "SET pg_yaap.memory_soft_limit = '1';\n"
+        + "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #147: Strip Boolean(true) from JOIN_INNER -> CROSS_PRODUCT & push JOIN_SINGLE below CROSS_PRODUCT
@@ -5644,8 +5625,7 @@ ANALYZE r511_ext, r511_sup, r511_a, r511_b, r511_c, r511_r;
     )
     force_spill_strict = (
         force_strict
-        + "SET pg_yaap.memory_limit = '64';\n"
-        + "SET pg_yaap.memory_soft_limit = '1';\n"
+        + "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #171: numeric_inc preserves input scale (6) instead of rounding to default (3)
@@ -5850,10 +5830,7 @@ ANALYZE r516_c4097, r516_reg;
         expect_yaap=True,
         extra_setup=(
             force_bounded
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
-            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
-            + "SET pg_yaap.leader_participation = 'off';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
         ),
         workers_list=(1, 4),
     )
@@ -5886,8 +5863,7 @@ ANALYZE r517_win_src, r517_win_j2, r517_win_cust, r517_win_ext;
         expect_yaap=True,
         extra_setup=(
             force_bounded
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
             + "SET statement_timeout = '5000';\n"
         ),
         workers_list=(1, 2, 4),
@@ -5946,10 +5922,8 @@ ANALYZE r517_jl, r517_li, r517_ord;
         expect_yaap=True,
         extra_setup=(
             force_strict
-            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
             + "SET pg_yaap.jit = 'off';\n"
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
             + "SET statement_timeout = '8000';\n"
         ),
         workers_list=(1, 2, 4),
@@ -5995,8 +5969,7 @@ ANALYZE r518_win_part;
         expect_yaap=True,
         extra_setup=(
             force_strict
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
         ),
         workers_list=(1, 2, 4),
     )

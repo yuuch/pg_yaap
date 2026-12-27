@@ -666,25 +666,25 @@ def main():
     parity('big: join on g, aggregate', f"select a.g, sum(a.v), sum(b.v), max(b.v) from (select g, v from {big} where id < 600) a "
                                         f"join {big} b on a.g = b.g and b.id < 3000 group by a.g order by 1")
     parity('big: window sum', f"select id, sum(v) over (partition by g order by id), sum(v) over (order by id) "
-                              f"from {big} where id < 5000 order by id", extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+                              f"from {big} where id < 5000 order by id", extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: sorted output', f"select id, v from {big} order by v, id",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: sorted output with arithmetic', f"select id, v + 1, v * 3, -v from {big} order by v, id",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: sorted output desc', f"select id, v, n38 from {big} order by v desc, n38, id",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: order by aggregate under memory pressure', f"select c, g, sum(v), min(v), max(v) from {big} group by c, g "
                                                             f"order by sum(v), c, g",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: join under memory pressure',
            f"select a.g, sum(a.v), sum(b.v), max(b.v), min(b.n38), count(*) from {big} a join {big} b "
            f"on a.id = b.id where a.id % 3 = 0 group by a.g order by a.g",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: many groups under memory pressure',
            f"select id % 9973 as k, sum(v), min(v), max(v), count(*) from {big} group by 1 order by 1 limit 40",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
     parity('big: distinct v under memory pressure', f"select v, count(*) from {big} group by v order by v limit 7",
-           extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+           extra="SET pg_yaap.memory_limit = '16MB';\n")
 
     # --------------------------------------- other entry points and shapes
     # Each query here is planned by pg_yaap too (EXPLAIN is checked).

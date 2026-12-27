@@ -148,19 +148,17 @@ def run_parallel_spill_suite(
             return results
 
     # --- 2. Tight-budget Spill tests (Hash Join, Hash Aggregate, Sort) ---
-    # memory_limit min is 64MB; memory_soft_limit can be set to 1MB to force spill pressure!
+    # memory_limit min is 16MB (automatic 75% soft limit = 12MB) to force spill pressure!
     spill_gucs_inmem = {
         "pg_yaap.enabled": "on",
         "pg_yaap.parallel_max_workers": "2",
         "pg_yaap.memory_limit": "512",
-        "pg_yaap.memory_soft_limit": "384",
     }
     spill_gucs_tight = {
         "pg_yaap.enabled": "on",
         "pg_yaap.parallel_max_workers": "2",
-        "pg_yaap.memory_limit": "64",
-        "pg_yaap.memory_soft_limit": "1",
-        "pg_yaap.trace_execution_path": "on",
+        "pg_yaap.memory_limit": "16",
+        "client_min_messages": "debug1",
     }
     spill_cases = [
         (

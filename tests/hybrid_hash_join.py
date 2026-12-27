@@ -144,20 +144,18 @@ def main():
                     continue
                 check_case(f'{name}-w{workers}', query, workers, memory)
         profile_query = queries['multikey']
-        for tag, memory, soft in (
-            ('all-resident', '8GB', '-1'),
-            ('partial-resident', '256MB', '16MB'),
-            ('no-resident', '256MB', '1MB'),
+        for tag, memory in (
+            ('all-resident', '8GB'),
+            ('partial-resident', '16MB'),
+            ('no-resident', '16MB'),
         ):
-            check_case(tag, profile_query, 4, memory,
-                       f"SET pg_yaap.memory_soft_limit='{soft}'; ")
+            check_case(tag, profile_query, 4, memory)
         # Both paths retain probe strings: mixed chunks copy those strings
         # into a bounded private arena before downstream resumable output.
         check_case(
             'partial-resident-probe-strings',
             profile_query.replace('SELECT a.id,b.s', 'SELECT a.id,a.s,b.s'),
-            4, '256MB',
-            "SET pg_yaap.memory_soft_limit='16MB'; ")
+            4, '16MB')
 
         # Extreme single-key data skew: 100% identical join key on a build table whose
         # payload exceeds a single partition's build window under memory_limit='64MB',
@@ -174,7 +172,6 @@ def main():
             f"ANALYZE {SCHEMA}.skew_build; ANALYZE {SCHEMA}.skew_probe;"
         )
         sb, sp = f'{SCHEMA}.skew_build', f'{SCHEMA}.skew_probe'
-        skew_extra = "SET pg_yaap.memory_soft_limit='1MB'; "
         for skew_tag, skew_q in (
             ('skew-chunked-inner',
              f'SELECT count(*), sum(p.pid + b.bid), min(length(b.pad)) FROM {sp} p JOIN {sb} b ON p.k = b.k WHERE b.bid <= p.cutoff;'),
@@ -189,18 +186,18 @@ def main():
             ('skew-chunked-anti',
              f'SELECT p.pid FROM {sp} p WHERE NOT EXISTS (SELECT 1 FROM {sb} b WHERE b.k = p.k AND b.bid > p.cutoff) ORDER BY p.pid;'),
         ):
-            check_case(skew_tag, skew_q, 4, '64MB', skew_extra)
+            check_case(skew_tag, skew_q, 4, '16MB')
         # Verify global_memory_limit < memory_limit clamps effective spill/eviction watermarks cleanly.
         check_case(
             'global-limit-clamps-local',
             f'SELECT count(*), sum(p.pid + b.bid) FROM {sp} p JOIN {sb} b ON p.k = b.k WHERE b.bid <= p.cutoff;',
             4, '256MB',
-            "SET pg_yaap.global_memory_limit='64MB'; SET pg_yaap.memory_soft_limit='1MB'; ",
+            "SET pg_yaap.global_memory_limit='64MB'; ",
         )
         recovery = f'SELECT k,count(*),sum(id) FROM {a} GROUP BY k ORDER BY k;'
         slow = f'SELECT sum(a.id+b.id+c.id) FROM {a} a JOIN {b} b ON a.k=b.k JOIN {b} c ON b.k=c.k;'
         result = runtime.run(
-            runtime.setup(4, '256MB') + "SET pg_yaap.memory_soft_limit='1MB'; "
+            runtime.setup(4, '16MB') +
             '\n\\set ON_ERROR_STOP off\n'
             "SET statement_timeout='10ms'; " + slow +
             " SET statement_timeout='60s';\n\\set ON_ERROR_STOP on\n" + recovery)
@@ -221,16 +218,14 @@ def main():
                 f'spilled-limit-early-exit-w{w}',
                 spilled_limit_q,
                 w,
-                '64MB',
-                "SET pg_yaap.memory_soft_limit='1MB'; ",
+                '16MB',
             )
             reuse_tag = f'spilled-limit-reuse-w{w}'
             expected_reuse = runtime.checked(
                 'SET pg_yaap.enabled=off; ' + spilled_limit_q + ' ' + followup_q
             )
             res_reuse = runtime.run(
-                runtime.setup(w, '64MB')
-                + "SET pg_yaap.memory_soft_limit='1MB'; "
+                runtime.setup(w, '16MB')
                 + spilled_limit_q + ' ' + followup_q
             )
             (OUT / f'{reuse_tag}.out').write_text(res_reuse.stdout)

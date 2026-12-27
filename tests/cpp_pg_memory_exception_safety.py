@@ -210,8 +210,8 @@ def test_runtime_exception_bridge_and_memory() -> None:
             if "YAAP optimizer" not in plan or "ERROR:" in err:
                 raise AssertionError(f"{label} did not plan with YAAP:\n{plan}\n{err}")
 
-        for leader_part in ("on", "off"):
-            sess.send_and_sync(f"SET pg_yaap.leader_participation = {leader_part};")
+        for workers in (0, 4):
+            sess.send_and_sync(f"SET pg_yaap.parallel_max_workers = {workers};")
             rss_after_warmup = 0
             total_iters = 80
             for i in range(total_iters):
@@ -219,7 +219,7 @@ def test_runtime_exception_bridge_and_memory() -> None:
                 _, err = sess.send_and_sync(q)
                 if "22012:" not in err:
                     raise AssertionError(
-                        f"Expected SQLSTATE 22012 on iter {i} (leader_participation={leader_part}), got:\n{err}"
+                        f"Expected SQLSTATE 22012 on iter {i} (workers={workers}), got:\n{err}"
                     )
                 if "reference leak" in err:
                     raise AssertionError(f"Relcache/catcache leak detected:\n{err}")
@@ -230,7 +230,7 @@ def test_runtime_exception_bridge_and_memory() -> None:
             if drift_kb > 16 * 1024:
                 raise AssertionError(
                     f"Excessive RSS growth ({drift_kb} KB) across runtime exceptions "
-                    f"(leader_participation={leader_part})"
+                    f"(workers={workers})"
                 )
             # Confirm backend and YAAP remain healthy immediately after 80 exceptions.
             ok_val = sess.query_scalar("SELECT sum(id) FROM err_t1;")
@@ -238,7 +238,7 @@ def test_runtime_exception_bridge_and_memory() -> None:
                 raise AssertionError(f"Post-error recovery query returned wrong sum: {ok_val}")
             print(
                 f"PASS [Issues 2,5,6,7]: {total_iters} runtime C++ exceptions "
-                f"(leader_participation={leader_part}, RSS drift={drift_kb} KB)",
+                f"(workers={workers}, RSS drift={drift_kb} KB)",
                 flush=True,
             )
     finally:

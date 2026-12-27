@@ -260,11 +260,10 @@ SelectAccessPathsNode(
 
 void
 SelectPhysicalAccessPaths(
-	std::unique_ptr<PhysicalOperator> &root,
-	const AccessPathProvider &access_path_provider,
-	const core::TypeRegistry *type_registry)
+	PhysicalPlan &plan,
+	const AccessPathProvider &access_path_provider)
 {
-	SelectAccessPathsNode(root, access_path_provider, type_registry, nullptr);
+	SelectAccessPathsNode(plan.root, access_path_provider, &plan.type_registry, nullptr);
 }
 
 }  // namespace yaap

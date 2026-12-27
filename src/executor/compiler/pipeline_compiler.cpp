@@ -11,11 +11,11 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 {
 	if (!bundle.cached_explain_text.empty())
 		return bundle.cached_explain_text;
-	if (bundle.physical_plan == nullptr)
+	if (bundle.physical_plan.Empty())
 		return "NULL";
 	std::string out;
 	out += "\n";
-	out += yaap::FormatPhysicalPlanTree(*bundle.physical_plan);
+	out += yaap::FormatPhysicalPlanTree(*bundle.physical_plan.root);
 	if (!out.empty() && out.back() == '\n')
 		out.pop_back();
 	if (bundle.precompiled_cache != nullptr && !bundle.precompiled_cache->cached_plan.empty())
@@ -28,7 +28,7 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 {
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
-	if (bundle.physical_plan == nullptr)
+	if (bundle.physical_plan.Empty())
 	{
 		if (out_failure_reason != nullptr)
 			*out_failure_reason = "physical plan is null";
@@ -37,11 +37,11 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 
 	auto cache = std::make_shared<PreCompiledPlanCache>();
 	RuntimeParamCollector collector;
-	CollectParamsFromPlan(bundle.physical_plan.get(), collector);
+	CollectParamsFromPlan(bundle.physical_plan.root.get(), collector);
 
 	const bool has_recursive_cte = PlanContainsRecursiveCte(bundle);
 	const bool requires_runtime_compile =
-		has_recursive_cte || PlanRequiresRuntimeCompile(bundle.physical_plan.get());
+		has_recursive_cte || PlanRequiresRuntimeCompile(bundle.physical_plan.root.get());
 
 	if (has_recursive_cte)
 	{
@@ -63,10 +63,9 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			};
 		const bool multi_worker =
 			!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-		const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
-			bundle.type_registry,
+			bundle.physical_plan.type_registry,
 			&builder,
 			nullptr,
 			nullptr,
@@ -76,10 +75,9 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			nullptr,
 			&compile_reason,
 			multi_worker,
-			partition_probe,
 			requires_runtime_compile ? nullptr : bundle.runtime_partition_prune_fn};
 		yaap::core::FrozenCompiledPlan frozen;
-		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, root_stream) &&
+		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan.root, lctx, root_stream) &&
 		    root_stream.valid() &&
 		    compiler_detail::AttachOutputSink(root_stream, lctx))
 		{
@@ -99,7 +97,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 		{
 			cache->cached_plan = std::move(frozen);
 			cache->cached_multi_worker = multi_worker;
-			cache->cached_partition_probe = partition_probe;
 		}
 	}
 
@@ -133,7 +130,7 @@ CompileOptimizerPlanWithExternalCtes(
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
 	out_param_specs.clear();
-	if (bundle.physical_plan == nullptr)
+	if (bundle.physical_plan.Empty())
 	{
 		if (out_failure_reason != nullptr)
 			*out_failure_reason = "missing physical plan";
@@ -144,15 +141,13 @@ CompileOptimizerPlanWithExternalCtes(
 		!bundle.requires_leader_only &&
 		!force_leader_only &&
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
 	if (external_ctes == nullptr &&
 	    bundle.precompiled_cache != nullptr &&
 	    !bundle.precompiled_cache->cached_plan.empty() &&
-	    bundle.precompiled_cache->cached_multi_worker == multi_worker &&
-	    bundle.precompiled_cache->cached_partition_probe == partition_probe)
+	    bundle.precompiled_cache->cached_multi_worker == multi_worker)
 	{
 		out_param_specs = bundle.precompiled_cache->param_specs;
 		return bundle.precompiled_cache->cached_plan.Clone();
@@ -171,7 +166,7 @@ CompileOptimizerPlanWithExternalCtes(
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		bundle.type_registry,
+		bundle.physical_plan.type_registry,
 		&builder,
 		nullptr,
 		nullptr,
@@ -181,9 +176,8 @@ CompileOptimizerPlanWithExternalCtes(
 		bundle.precompiled_cache.get(),
 		reason_sink,
 		multi_worker,
-		partition_probe,
 		bundle.runtime_partition_prune_fn};
-	if (!CompileOptimizerNode(*bundle.physical_plan, lctx, node) || !node.valid())
+	if (!CompileOptimizerNode(*bundle.physical_plan.root, lctx, node) || !node.valid())
 	{
 		lctx.Fail("root physical operator lowering produced invalid pipeline stream");
 		return yaap::core::FrozenCompiledPlan{};

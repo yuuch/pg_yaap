@@ -1300,7 +1300,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap hashjoin release op=%p global_keys=" UINT64_FORMAT " global_rows=" UINT64_FORMAT " local_keys=" UINT64_FORMAT " local_rows=" UINT64_FORMAT " hash=" UINT64_FORMAT " links=" UINT64_FORMAT,
 				static_cast<void *>(this),
 				(uint64) global_keys_bytes,
@@ -1601,7 +1601,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 {
 	auto &op_state = static_cast<HashJoinOperatorState &>(state);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		elog(LOG,
+		elog(DEBUG1,
 			 "pg_yaap hashjoin enter op=%p in_count=%u current_drained=%d join_mode=%u",
 			 static_cast<void *>(this),
 			 in.count,
@@ -1632,7 +1632,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	const HashJoinProbeMode probe_mode = ResolveHashJoinProbeMode(payload, batch);
 	const bool partitioned_build = IsPartitionedProbeMode(probe_mode);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		elog(LOG,
+		elog(DEBUG1,
 			 "pg_yaap hashjoin payload ready op=%p mode=%u build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
 			 static_cast<void *>(this),
 			 static_cast<unsigned>(probe_mode),
@@ -2356,7 +2356,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		op_state.cursor.probe_key_null = false;
 	}
 	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap hashjoin execute worker=%d probe_rows=%u out_rows=%u matched_rows=%u build_rows=%u key_width=%u payload_width=%u",
 				ctx.worker_index,
 				in.count,

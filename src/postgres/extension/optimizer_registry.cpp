@@ -39,12 +39,10 @@ extern "C" {
 
 #include "optimizer_registry.hpp"
 
-extern "C" bool pg_yaap_trace_hooks;
-
 namespace pg_yaap {
 
 struct PlanRegistryEntry {
-	std::unique_ptr<OptimizerPlanBundle> bundle;
+	std::unique_ptr<RegisteredOptimizerPlan> plan;
 	size_t refcount = 0;
 	std::unordered_set<MemoryContext> registered_mcxts;
 };
@@ -60,22 +58,29 @@ OptimizerPlans()
 
 static uint64_t g_next_plan_id = 1;
 
-static OptimizerPlanBundle *
-LookupOptimizerPlanBundleById(uint64 plan_id)
+static RegisteredOptimizerPlan *
+LookupRegisteredOptimizerPlanById(uint64 plan_id)
 {
 	if (plan_id == 0)
 		return nullptr;
 	auto &plans = OptimizerPlans();
 	auto it = plans.find(static_cast<uint64_t>(plan_id));
-	return it == plans.end() ? nullptr : it->second.bundle.get();
+	return it == plans.end() ? nullptr : it->second.plan.get();
+}
+
+RegisteredOptimizerPlan *
+LookupRegisteredOptimizerPlan(PlannedStmt *plannedstmt)
+{
+	if (plannedstmt == nullptr)
+		return nullptr;
+	return LookupRegisteredOptimizerPlanById(pg_yaap_extract_plan_id(plannedstmt));
 }
 
 OptimizerPlanBundle *
 LookupOptimizerPlanBundle(PlannedStmt *plannedstmt)
 {
-	if (plannedstmt == nullptr)
-		return nullptr;
-	return LookupOptimizerPlanBundleById(pg_yaap_extract_plan_id(plannedstmt));
+	auto *registered = LookupRegisteredOptimizerPlan(plannedstmt);
+	return registered != nullptr ? &registered->bundle : nullptr;
 }
 
 namespace {
@@ -111,17 +116,17 @@ OnPlanTagMemoryContextReset(void *arg) noexcept
 }
 
 uint64
-RegisterOwnedOptimizerPlanBundle(std::unique_ptr<OptimizerPlanBundle> owned_bundle,
-								 MemoryContext owner_mcxt)
+RegisterOwnedOptimizerPlan(std::unique_ptr<RegisteredOptimizerPlan> owned_plan,
+                           MemoryContext owner_mcxt)
 {
-	if (!owned_bundle)
+	if (!owned_plan)
 		return 0;
 	const uint64_t plan_id = g_next_plan_id;
 	if (owner_mcxt == nullptr)
 	{
 		auto &plans = OptimizerPlans();
 		auto &entry = plans[plan_id];
-		entry.bundle = std::move(owned_bundle);
+		entry.plan = std::move(owned_plan);
 		entry.refcount = 1;
 		++g_next_plan_id;
 		return static_cast<uint64>(plan_id);
@@ -141,7 +146,7 @@ RegisterOwnedOptimizerPlanBundle(std::unique_ptr<OptimizerPlanBundle> owned_bund
 		auto &plans = OptimizerPlans();
 		auto &entry = plans[plan_id];
 		entry.registered_mcxts.insert(owner_mcxt);
-		entry.bundle = std::move(owned_bundle);
+		entry.plan = std::move(owned_plan);
 		entry.refcount = 1;
 	}
 	catch (...)
@@ -189,19 +194,33 @@ TryBuildOptimizerPlanCpp(Query *parse,
 {
 	try
 	{
-		auto bundle = std::make_unique<OptimizerPlanBundle>();
-		bundle->compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
-		bundle->runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
+		auto registered = std::make_unique<RegisteredOptimizerPlan>();
+		auto &bundle = registered->bundle;
+		auto &host_meta = registered->host_meta;
+		host_meta.compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
+		bundle.runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
-		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
-		auto logical_plan = binder.BindQuery(parse);
-		if (!logical_plan)
+		yaap::core::TypeRegistry type_registry;
+		std::unique_ptr<yaap::LogicalOperator> logical_plan;
+		bool saw_host_adapter_bound = false;
+		std::vector<uint32_t> binder_extra_func_acls;
 		{
-			std::snprintf(error_buf, error_buf_len,
-						  "pg_yaap: host query binding returned null");
-			return BuildPlanOutcome::FATAL_ERROR;
+			yaap::postgres::QueryBinder binder(type_registry, nullptr, bound_params);
+			logical_plan = binder.BindQuery(parse);
+			if (!logical_plan)
+			{
+				std::snprintf(error_buf, error_buf_len,
+							  "pg_yaap: host query binding returned null");
+				return BuildPlanOutcome::FATAL_ERROR;
+			}
+			saw_host_adapter_bound = binder.SawHostAdapterBound();
+			for (uint32_t relid : binder.ReferencedRelids())
+				AppendUniquePlanOid(host_meta.relation_oids, relid);
+			binder_extra_func_acls = binder.ExtraFuncAcls();
+			if (binder.UsesTempTable())
+				bundle.requires_leader_only = true;
 		}
-		if (binder.SawHostAdapterBound() ||
+		if (saw_host_adapter_bound ||
 			yaap::SubtreeUsesHostAdapterFunction(logical_plan.get()))
 		{
 			ErrorData *const_rethrow = nullptr;
@@ -228,9 +247,12 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
 
-		yaap::postgres::PgPartitionPruner partition_pruner(bundle->type_registry);
-		yaap::LogicalOptimizer logical_optimizer(&stats_provider, &partition_pruner);
-		auto optimized_plan = logical_optimizer.Optimize(std::move(logical_plan));
+		std::unique_ptr<yaap::LogicalOperator> optimized_plan;
+		{
+			yaap::postgres::PgPartitionPruner partition_pruner(type_registry);
+			yaap::LogicalOptimizer logical_optimizer(&stats_provider, &partition_pruner);
+			optimized_plan = logical_optimizer.Optimize(std::move(logical_plan));
+		}
 		if (!optimized_plan)
 		{
 			std::snprintf(error_buf, error_buf_len,
@@ -238,74 +260,69 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
 		const auto t_phys_start = Clock::now();
-		bundle->timings.logical_opt_ns = static_cast<uint64_t>(
+		host_meta.timings.logical_opt_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_phys_start - t_log_start).count());
 
 		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
 		yaap::PhysicalPlanner physical_planner;
 		auto physical_plan = physical_planner.CreatePlan(
-			std::move(optimized_plan), &access_path_provider, &bundle->type_registry);
-		if (!physical_plan)
+			std::move(optimized_plan), &access_path_provider, std::move(type_registry));
+		if (physical_plan.Empty())
 		{
 			std::snprintf(error_buf, error_buf_len,
 						  "pg_yaap: optimizer physical planning returned null");
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
 		const auto t_compile_start = Clock::now();
-		bundle->timings.physical_plan_ns = static_cast<uint64_t>(
+		host_meta.timings.physical_plan_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_compile_start - t_phys_start).count());
 
-		bundle->physical_plan = std::move(physical_plan);
-		for (uint32_t relid : binder.ReferencedRelids())
-			AppendUniquePlanOid(bundle->relation_oids, relid);
+		bundle.physical_plan = std::move(physical_plan);
+		if (CollectOptimizerPlanDeps(bundle.physical_plan, host_meta))
+			bundle.requires_leader_only = true;
+		yaap::postgres::CollectParseFuncAcls(parse, host_meta.acl_check_func_oids);
+		for (uint32_t fn_oid : binder_extra_func_acls)
+			AppendUniquePlanOid(host_meta.acl_check_func_oids, fn_oid);
 
-		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
-		yaap::postgres::CollectParseFuncAcls(parse, bundle->acl_check_func_oids);
-		for (uint32_t fn_oid : binder.ExtraFuncAcls())
-			AppendUniquePlanOid(bundle->acl_check_func_oids, fn_oid);
-		if (binder.UsesTempTable())
-			bundle->requires_leader_only = true;
-
-		const auto cap = yaap::postgres::PlanCapabilityValidator::Validate(
-			*bundle->physical_plan, bundle->type_registry);
+		const auto cap = yaap::postgres::PlanCapabilityValidator::Validate(bundle.physical_plan);
 		if (!cap.supported)
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const char *reason_cstr = cap.reason.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: capability validator rejected plan before registration: %s",
+					elog(DEBUG2, "pg_yaap: capability validator rejected plan before registration: %s",
 						 reason_cstr);
 				});
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
 		if (cap.used_live_heap_sample)
-			bundle->transient_plan = true;
+			host_meta.transient_plan = true;
 		std::string precompile_err;
-		if (!PreCompileOptimizerPlan(*bundle, &precompile_err))
+		if (!PreCompileOptimizerPlan(bundle, &precompile_err))
 		{
-			if (pg_yaap_trace_hooks)
+			if (pg_yaap_debug_hooks_enabled())
 			{
 				const char *reason_cstr = precompile_err.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: plan-time precompile rejected plan before registration: %s",
+					elog(DEBUG2, "pg_yaap: plan-time precompile rejected plan before registration: %s",
 						 reason_cstr);
 				});
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
-		bundle->timings.physical_compile_ns = static_cast<uint64_t>(
+		host_meta.timings.physical_compile_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_compile_start).count());
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap_debug_hooks_enabled())
 		{
-			const std::string desc = DescribeOptimizerPlan(*bundle);
+			const std::string desc = DescribeOptimizerPlan(bundle);
 			const char *desc_cstr = desc.c_str();
 			yaap::postgres::InvokePgKernelCall([&]() {
-				elog(LOG, "pg_yaap: built optimizer physical plan %s", desc_cstr);
+				elog(DEBUG2, "pg_yaap: built optimizer physical plan %s", desc_cstr);
 			});
 		}
-		*out_plan_id = RegisterOwnedOptimizerPlanBundle(std::move(bundle), owner_mcxt);
+		*out_plan_id = RegisterOwnedOptimizerPlan(std::move(registered), owner_mcxt);
 		return (*out_plan_id != 0) ? BuildPlanOutcome::BUILT : BuildPlanOutcome::FATAL_ERROR;
 	}
 	catch (yaap::postgres::PgKernelErrorException &e)
@@ -316,14 +333,14 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	}
 	catch (const yaap::UnsupportedQueryException &e)
 	{
-		if (pg_yaap_trace_hooks)
+		if (pg_yaap_debug_hooks_enabled())
 		{
 			char msg_copy[2048];
 			std::snprintf(msg_copy, sizeof(msg_copy), "%s", e.what() != nullptr ? e.what() : "");
 			try
 			{
 				yaap::postgres::InvokePgKernelCall([&]() {
-					elog(LOG, "pg_yaap: optimizer rejected query: %s", msg_copy);
+					elog(DEBUG2, "pg_yaap: optimizer rejected query: %s", msg_copy);
 				});
 			}
 			catch (...)
@@ -426,9 +443,10 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64
 			});
 		}
 
-		if (auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id))
+		if (auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id))
 		{
-			for (uint32_t relid_u32 : bundle->relation_oids)
+			const auto &host_meta = registered->host_meta;
+			for (uint32_t relid_u32 : host_meta.relation_oids)
 			{
 				const Oid relid = static_cast<Oid>(relid_u32);
 				if (OidIsValid(relid))
@@ -457,11 +475,11 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64
 					plannedstmt->invalItems = lappend(plannedstmt->invalItems, item);
 				});
 			};
-			for (uint32_t fn_u32 : bundle->inval_func_oids)
+			for (uint32_t fn_u32 : host_meta.inval_func_oids)
 				append_inval_oid(PROCOID, fn_u32);
-			for (uint32_t type_u32 : bundle->inval_type_oids)
+			for (uint32_t type_u32 : host_meta.inval_type_oids)
 				append_inval_oid(TYPEOID, type_u32);
-			for (uint32_t coll_u32 : bundle->inval_collation_oids)
+			for (uint32_t coll_u32 : host_meta.inval_collation_oids)
 				append_inval_oid(COLLOID, coll_u32);
 		}
 	});
@@ -565,9 +583,9 @@ pg_yaap_verify_optimizer_plan_gucs(uint64 plan_id)
 {
 	if (plan_id == 0)
 		return;
-	const auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
-	if (bundle != nullptr &&
-		bundle->compiled_numeric_mode != static_cast<uint8_t>(pg_yaap_numeric_mode))
+	const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+	if (registered != nullptr &&
+		registered->host_meta.compiled_numeric_mode != static_cast<uint8_t>(pg_yaap_numeric_mode))
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -582,9 +600,9 @@ pg_yaap_check_optimizer_plan_acls(uint64 plan_id)
 		return;
 	pg_yaap_verify_optimizer_plan_gucs(plan_id);
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
-		if (bundle != nullptr)
-			yaap::postgres::CheckHostFunctionExecuteAcls(bundle->acl_check_func_oids);
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered != nullptr)
+			yaap::postgres::CheckHostFunctionExecuteAcls(registered->host_meta.acl_check_func_oids);
 	});
 }
 
@@ -595,8 +613,8 @@ pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
 		return false;
 	try
 	{
-		const auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
-		return bundle != nullptr && bundle->transient_plan;
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		return registered != nullptr && registered->host_meta.transient_plan;
 	}
 	catch (...)
 	{
@@ -609,7 +627,7 @@ pg_yaap_has_optimizer_plan_id(uint64 plan_id)
 {
 	try
 	{
-		return pg_yaap::LookupOptimizerPlanBundleById(plan_id) != nullptr;
+		return pg_yaap::LookupRegisteredOptimizerPlanById(plan_id) != nullptr;
 	}
 	catch (...)
 	{
@@ -622,7 +640,7 @@ pg_yaap_has_optimizer_plan(const PlannedStmt *plannedstmt)
 {
 	try
 	{
-		return pg_yaap::LookupOptimizerPlanBundle(const_cast<PlannedStmt *>(plannedstmt)) != nullptr;
+		return pg_yaap::LookupRegisteredOptimizerPlan(const_cast<PlannedStmt *>(plannedstmt)) != nullptr;
 	}
 	catch (...)
 	{
@@ -637,10 +655,10 @@ pg_yaap_describe_optimizer_plan(uint64 plan_id)
 		return nullptr;
 
 	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> char * {
-		auto *bundle = pg_yaap::LookupOptimizerPlanBundleById(plan_id);
-		if (bundle == nullptr)
+		auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered == nullptr)
 			return nullptr;
-		const std::string text = pg_yaap::DescribeOptimizerPlan(*bundle);
+		const std::string text = pg_yaap::DescribeOptimizerPlan(registered->bundle);
 		const char *cstr = text.c_str();
 		return yaap::postgres::InvokePgKernelCall([&]() { return pstrdup(cstr); });
 	});

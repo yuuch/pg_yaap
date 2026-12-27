@@ -951,7 +951,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			if (out.count > 0)
 			{
 				if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-					elog(LOG,
+					elog(DEBUG1,
 					     "pg_yaap: SeqScan.GetData first_call part_eof out_count=%u exhausted=%d has_filter=%d total_blocks=%u",
 					     out.count,
 					     local.exhausted ? 1 : 0,
@@ -976,7 +976,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 		{
 			if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			{
-				elog(LOG,
+				elog(DEBUG1,
 				     "pg_yaap: SeqScan.GetData first_call full_chunk=%u exhausted=%d has_filter=%d total_blocks=%u",
 				     out.count,
 				     local.exhausted ? 1 : 0,
@@ -988,7 +988,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 
 		ReleaseSeqScanPage(local);
 		if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-			elog(LOG,
+			elog(DEBUG1,
 			     "pg_yaap: SeqScan.GetData first_call out_count=%u exhausted=%d has_filter=%d total_blocks=%u",
 			     out.count,
 			     local.exhausted ? 1 : 0,

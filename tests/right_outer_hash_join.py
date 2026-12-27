@@ -92,16 +92,13 @@ def main():
         ('left-spilled-build-segments',
          f'SELECT a.id,count(b.id) FROM {aw} a LEFT JOIN {bw} b '
          "ON a.k=b.k AND a.payload LIKE 'x%' GROUP BY a.id ORDER BY a.id;",
-         4, '64MB', True),
+         4, '16MB', True),
     ]
     try:
         for name, query, workers, memory, _ in cases:
             expected = runtime.checked('SET pg_yaap.enabled=off; ' + query)
-            extra_sql = ''
-            if name == 'left-spilled-build-segments':
-                extra_sql = "SET pg_yaap.memory_soft_limit='1MB'; "
             start = time.monotonic()
-            result = runtime.run(runtime.setup(workers, memory) + extra_sql + query, timeout=120)
+            result = runtime.run(runtime.setup(workers, memory) + query, timeout=120)
             (OUT / f'{name}.out').write_text(result.stdout)
             (OUT / f'{name}.err').write_text(result.stderr)
             (OUT / f'{name}.expected').write_text(expected)
@@ -119,8 +116,7 @@ def main():
         expected_recovery = runtime.checked('SET pg_yaap.enabled=off; ' + recovery)
         slow = (f'SELECT sum(a.id+b.id+c.id) FROM {aw} a LEFT JOIN {bw} b '
                 f"ON a.k=b.k AND a.payload LIKE 'x%' LEFT JOIN {bw} c ON a.k=c.k;")
-        cancel_sql = (runtime.setup(4, '64MB') +
-                      "SET pg_yaap.memory_soft_limit='1MB';\n"
+        cancel_sql = (runtime.setup(4, '16MB') +
                       '\\set ON_ERROR_STOP off\n'
                       "SET statement_timeout='100ms';\n" + slow + '\n'
                       "SET statement_timeout='60s';\n"

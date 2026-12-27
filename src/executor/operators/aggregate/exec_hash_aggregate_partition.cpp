@@ -2430,7 +2430,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		if (tdc != nullptr)
 		{
 			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				elog(LOG,
+				elog(DEBUG2,
 					 "pg_yaap: HashAgg.Finalize part=%u rows=%u",
 					 part_idx,
 					 pg_atomic_read_u32(&tdc->row_count));

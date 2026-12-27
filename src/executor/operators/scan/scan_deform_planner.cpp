@@ -60,7 +60,7 @@ LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 {
 	if (!pg_yaap::GetExecRuntimeConfig().trace_hooks && !SeqScanTraceEnabled(ctx))
 		return;
-	elog(LOG,
+	elog(DEBUG1,
 		 "pg_yaap: SeqScan %s deformer worker=%d targets=%d last_att=%d method=%s compile_ms=%.2f cache_hit=%d%s%s",
 		 kind,
 		 ctx.worker_index,

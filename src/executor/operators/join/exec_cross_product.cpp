@@ -721,7 +721,7 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 	{
 		yaap::postgres::InvokePgKernelCall([&]() {
-			ereport(LOG,
+			ereport(DEBUG1,
 				(errmsg("pg_yaap crossproduct finalize build_rows=%u payload_width=%u",
 					global.payload->combined_row_count,
 					global.right_layout != nullptr ? global.right_layout->row_width : 0)));
@@ -1074,7 +1074,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 
 	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(LOG,
+		ereport(DEBUG1,
 			(errmsg("pg_yaap crossproduct execute worker=%d probe_rows=%u out_rows=%u build_rows=%u",
 				ctx.worker_index,
 				in.count,
