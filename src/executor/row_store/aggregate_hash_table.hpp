@@ -261,7 +261,8 @@ void AggregateHashTableInit(AggregateHashTable *aht,
 
 void AggregateHashTableEnableSegmentRefs(dsa_area *dsa,
                                          AggregateHashTable *aht,
-                                         uint32_t row_capacity);
+                                         uint32_t row_capacity,
+                                         dsa_pointer budget_dp = InvalidDsaPointer);
 
 bool AggregateHashTableRecordSegmentRow(dsa_area *dsa,
                                         AggregateHashTable *aht,

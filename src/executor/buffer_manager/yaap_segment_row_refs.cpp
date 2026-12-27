@@ -14,9 +14,39 @@ namespace buffer {
 
 namespace {
 
-static constexpr uint32_t kRowsPerPageShift = 14;
+/* 2048 rows/page (32 KiB) keeps per-(worker x partition) overhead small under
+ * tight memory_limit while matching DataChunk<2048> batch granularity. */
+static constexpr uint32_t kRowsPerPageShift = 11;
 static constexpr uint32_t kRowsPerPage = 1u << kRowsPerPageShift;
 static constexpr uint32_t kRowsPerPageMask = kRowsPerPage - 1u;
+static constexpr uint64_t kRowRefPageBytes =
+	static_cast<uint64_t>(kRowsPerPage) * sizeof(YaapSegmentRowRef);
+
+static inline YaapBufferSharedState *
+ResolveRowRefBudget(dsa_area *dsa, dsa_pointer budget_dp)
+{
+	if (dsa == nullptr || !DsaPointerIsValid(budget_dp))
+		return nullptr;
+	return static_cast<YaapBufferSharedState *>(dsa_get_address(dsa, budget_dp));
+}
+
+static void
+EvictForRowRefPage(dsa_area *dsa, YaapBufferSharedState *budget, uint64_t bytes)
+{
+	if (budget == nullptr)
+		return;
+	uint64_t freed = 0;
+	const dsa_pointer arenas[2] = {budget->large_arena_dp, budget->small_arena_dp};
+	for (dsa_pointer arena_dp : arenas)
+	{
+		if (freed >= bytes)
+			break;
+		if (!DsaPointerIsValid(arena_dp))
+			continue;
+		freed += YaapSharedSegmentArenaEvictPublished(
+			dsa, budget, arena_dp, nullptr, nullptr, bytes - freed);
+	}
+}
 
 static YaapSegmentRowRef *
 ResolvePage(dsa_area *dsa, const YaapSegmentRowRefTable *table, uint32_t page)
@@ -32,7 +62,7 @@ ResolvePage(dsa_area *dsa, const YaapSegmentRowRefTable *table, uint32_t page)
 }  /* namespace */
 
 dsa_pointer
-YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity)
+YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity, dsa_pointer budget_dp)
 {
 	if (dsa == nullptr || capacity == 0)
 		YAAP_ERROR("pg_yaap: invalid segment row reference capacity");
@@ -51,6 +81,7 @@ YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity)
 		table->refs_dp = refs_dp;
 			table->page_count = 1;
 			table->_pad = 0;
+			table->budget_dp = budget_dp;
 			},
 		[&]() {
 		if (DsaPointerIsValid(refs_dp))
@@ -69,15 +100,22 @@ YaapSegmentRowRefTableDestroy(dsa_area *dsa, dsa_pointer table_dp)
 	auto *table = static_cast<YaapSegmentRowRefTable *>(dsa_get_address(dsa, table_dp));
 	if (table == nullptr)
 		return;
+	YaapBufferSharedState *budget = ResolveRowRefBudget(dsa, table->budget_dp);
+	uint64_t released_bytes = 0;
 	if (DsaPointerIsValid(table->refs_dp))
 	{
 		auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
 		for (uint32_t i = 0; i < table->page_count; ++i)
 			if (DsaPointerIsValid(directory[i]))
+			{
 				dsa_free(dsa, directory[i]);
+				released_bytes += kRowRefPageBytes;
+			}
 		dsa_free(dsa, table->refs_dp);
 	}
 	dsa_free(dsa, table_dp);
+	if (budget != nullptr && released_bytes > 0)
+		YaapBufferReleaseExternalBytes(budget, released_bytes);
 }
 
 YaapSegmentRowRefId
@@ -117,8 +155,34 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 	if (page >= table->page_count)
 		YAAP_ERROR("pg_yaap: segment row reference page index overflow");
 	if (!DsaPointerIsValid(directory[page]))
-		directory[page] = dsa_allocate(dsa,
-			static_cast<size_t>(kRowsPerPage) * sizeof(YaapSegmentRowRef));
+	{
+		YaapBufferSharedState *budget = ResolveRowRefBudget(dsa, table->budget_dp);
+		volatile bool charged = false;
+		if (budget != nullptr)
+		{
+			if (!YaapBufferTryChargeExternalBytes(budget, kRowRefPageBytes))
+			{
+				EvictForRowRefPage(dsa, budget, std::max<uint64_t>(kRowRefPageBytes, 4u * 1024u * 1024u));
+				YaapBufferChargeExternalBytes(budget, kRowRefPageBytes, "segment row-ref page");
+			}
+			charged = true;
+		}
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
+				directory[page] = dsa_allocate_extended(
+					dsa, static_cast<size_t>(kRowRefPageBytes), DSA_ALLOC_NO_OOM);
+				if (!DsaPointerIsValid(directory[page]))
+				{
+					if (budget != nullptr)
+						EvictForRowRefPage(dsa, budget, 8u * 1024u * 1024u);
+					directory[page] = dsa_allocate(dsa, static_cast<size_t>(kRowRefPageBytes));
+				}
+			},
+			[&]() {
+				if (charged && budget != nullptr)
+					YaapBufferReleaseExternalBytes(budget, kRowRefPageBytes);
+			});
+	}
 	auto *refs = static_cast<YaapSegmentRowRef *>(dsa_get_address(dsa, directory[page]));
 	if (refs == nullptr)
 		YAAP_ERROR("pg_yaap: segment row reference page is missing");

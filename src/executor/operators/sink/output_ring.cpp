@@ -14,10 +14,13 @@ extern "C" {
 #include "utils/wait_event.h"
 }
 
+#include "buffer_manager/yaap_buffer_shared.hpp"
+#include "common/dsa_allocation.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/execution_trace.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline {
@@ -54,9 +57,52 @@ InitializeOutputRingLocked(ExecCtx &ctx,
 	if (payload->ring_initialized != 0 || payload->ring_needed == 0)
 		return;
 
-	const uint32_t slot_count = ComputeRingSlotCount(ctx);
-	const uint32_t default_heap = TupleDataCollectionDefaultHeapCapacity(
+	uint32_t slot_count = ComputeRingSlotCount(ctx);
+	uint32_t default_heap = TupleDataCollectionDefaultHeapCapacity(
 		layout, kOutputRingSlotRowCapacity);
+	if (ctx.control != nullptr && DsaPointerIsValid(ctx.control->buffer_state_root))
+	{
+		const auto *budget = static_cast<const buffer::YaapBufferSharedState *>(
+			dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+		if (budget != nullptr && budget->hard_limit > 0)
+		{
+			/* Bound pre-allocated output ring DSA footprint to 1/4 of hard_limit
+			 * (accounting for YaapDsaSafeAllocBytes rounding) so tight memory_limit
+			 * queries with multiple workers and wide STRING columns do not exhaust
+			 * DSA before emitting rows. output_sink grows slots on demand if needed. */
+			const uint64_t ring_budget = std::max<uint64_t>(1u, budget->hard_limit / 4u);
+			auto slot_alloc_bytes = [&](uint32_t heap_cap) -> uint64_t {
+				return YaapDsaSafeAllocBytes(TupleDataCollectionAllocSize(
+					kOutputRingSlotRowCapacity, layout->row_width, heap_cap));
+			};
+			if (static_cast<uint64_t>(slot_count) * slot_alloc_bytes(default_heap) > ring_budget)
+			{
+				const uint64_t per_slot_budget = ring_budget / slot_count;
+				const uint64_t base_bytes = TupleDataCollectionAllocSize(
+					kOutputRingSlotRowCapacity, layout->row_width, 0);
+				if (base_bytes < per_slot_budget)
+				{
+					const uint64_t raw_heap = per_slot_budget - base_bytes;
+					default_heap = std::min<uint32_t>(
+						default_heap,
+						raw_heap > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(raw_heap));
+					while (default_heap > 0 && slot_alloc_bytes(default_heap) > per_slot_budget)
+						default_heap /= 2u;
+				}
+				else
+				{
+					default_heap = 0;
+				}
+				const uint64_t final_slot_bytes = slot_alloc_bytes(default_heap);
+				if (final_slot_bytes > 0 &&
+				    static_cast<uint64_t>(slot_count) * final_slot_bytes > ring_budget)
+				{
+					slot_count = std::max<uint32_t>(
+						1u, static_cast<uint32_t>(ring_budget / final_slot_bytes));
+				}
+			}
+		}
+	}
 
 	payload->slot_count = slot_count;
 	payload->default_heap_capacity = default_heap;
@@ -69,13 +115,11 @@ InitializeOutputRingLocked(ExecCtx &ctx,
 
 	for (uint32_t i = 0; i < slot_count; ++i)
 	{
-		const dsa_pointer tdc_dp = TupleDataCollectionAllocate(
-			ctx.dsa, kOutputRingSlotRowCapacity, layout->row_width, default_heap);
+		const dsa_pointer tdc_dp = AllocateChargedTdc(
+			ctx, kOutputRingSlotRowCapacity, layout->row_width,
+			layout_dp, default_heap, "output ring slot");
 		if (!DsaPointerIsValid(tdc_dp))
 			YAAP_ERROR("pg_yaap: failed to allocate output ring slot %u", i);
-		auto *tdc = ResolveOutputRingTdc(ctx.dsa, tdc_dp);
-		TupleDataCollectionInit(tdc, kOutputRingSlotRowCapacity,
-			layout->row_width, layout_dp, default_heap);
 		payload->slot_tdcs[i] = tdc_dp;
 		payload->free_stack[i] = i;
 		payload->free_count = i + 1;
@@ -195,15 +239,15 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
 }
 
 void
-ReleaseOutputRingSlots(dsa_area *dsa, OutputSharedPayload *payload)
+ReleaseOutputRingSlots(ExecCtx &ctx, OutputSharedPayload *payload)
 {
-	if (dsa == nullptr || payload == nullptr || payload->ring_initialized == 0)
+	if (ctx.dsa == nullptr || payload == nullptr || payload->ring_initialized == 0)
 		return;
 	for (uint32_t i = 0; i < payload->slot_count && i < kMaxOutputRingSlots; ++i)
 	{
 		if (DsaPointerIsValid(payload->slot_tdcs[i]))
 		{
-			dsa_free(dsa, payload->slot_tdcs[i]);
+			FreeChargedTdc(ctx, payload->slot_tdcs[i]);
 			payload->slot_tdcs[i] = InvalidDsaPointer;
 		}
 	}

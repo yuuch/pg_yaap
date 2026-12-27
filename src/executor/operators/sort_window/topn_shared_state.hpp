@@ -24,6 +24,7 @@ struct TopNSharedPayload {
 	dsa_pointer      tdc_dp;
 	dsa_pointer      tie_tdc_dp;
 	dsa_pointer      sort_indices_dp;
+	uint64_t         sort_indices_charged_bytes;
 	bool             finalized;
 	bool             with_ties;
 	uint8_t          _pad[2];

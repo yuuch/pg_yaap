@@ -22,6 +22,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "common/pipeline_types.hpp"
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
@@ -107,15 +108,53 @@ ResolveAht(dsa_area *dsa, dsa_pointer aht_dp)
 	return static_cast<AggregateHashTable *>(dsa_get_address(dsa, aht_dp));
 }
 
+inline constexpr uint32_t kAhtFlagBudgetCharged = 1u;
+
+inline void
+AllocateChargedAht(ExecCtx &ctx,
+                   uint32_t capacity,
+                   dsa_pointer tdc_dp,
+                   const char *what,
+                   dsa_pointer *out_aht_dp,
+                   AggregateHashTable **out_aht)
+{
+	const size_t raw_bytes = AggregateHashTableAllocSize(capacity);
+	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(raw_bytes);
+	RuntimeAcquireExternalBytes(ctx, charged_bytes, what);
+	dsa_pointer dp = InvalidDsaPointer;
+	try
+	{
+		dp = YaapDsaAllocateZero(ctx.dsa, raw_bytes);
+	}
+	catch (...)
+	{
+		RuntimeReleaseExternalBytes(ctx, charged_bytes);
+		throw;
+	}
+	auto *aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, dp));
+	AggregateHashTableInit(aht, capacity, tdc_dp);
+	aht->_pad |= kAhtFlagBudgetCharged;
+	*out_aht_dp = dp;
+	*out_aht = aht;
+}
+
 inline void
 DestroyAht(ExecCtx &ctx, dsa_pointer aht_dp)
 {
 	if (!DsaPointerIsValid(aht_dp))
 		return;
 	auto *aht = ResolveAht(ctx.dsa, aht_dp);
-	if (aht != nullptr && DsaPointerIsValid(aht->row_refs_dp))
-		buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, aht->row_refs_dp);
+	uint64_t release_bytes = 0;
+	if (aht != nullptr)
+	{
+		if ((aht->_pad & kAhtFlagBudgetCharged) != 0)
+			release_bytes = YaapDsaSafeAllocBytes(AggregateHashTableAllocSize(aht->capacity));
+		if (DsaPointerIsValid(aht->row_refs_dp))
+			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, aht->row_refs_dp);
+	}
 	dsa_free(ctx.dsa, aht_dp);
+	if (release_bytes > 0)
+		RuntimeReleaseExternalBytes(ctx, release_bytes);
 }
 
 inline HashAggSharedPayload *

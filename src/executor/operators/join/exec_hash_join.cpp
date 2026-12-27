@@ -412,16 +412,13 @@ GrowJoinTdc(ExecCtx &ctx,
 				layout->row_width,
 				heap_capacity,
 				required_heap_bytes)));
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-		new_capacity,
-		layout->row_width,
-		heap_capacity);
-	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
-	TupleDataCollectionInit(new_tdc,
+	dsa_pointer new_tdc_dp = AllocateChargedTdc(ctx,
 		new_capacity,
 		layout->row_width,
 		layout_dp,
-		heap_capacity);
+		heap_capacity,
+		"hash join TDC grow");
+	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 
 	for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
 	{
@@ -434,7 +431,7 @@ GrowJoinTdc(ExecCtx &ctx,
 	}
 
 	*tdc_dp = new_tdc_dp;
-	dsa_free(ctx.dsa, old_tdc_dp);
+	FreeChargedTdc(ctx, old_tdc_dp);
 }
 
 static void
@@ -987,38 +984,34 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			part.row_count = 0;
 			if (IsHashJoinSegmentedBuild(payload))
 				continue;
-			part.build_keys_dp = TupleDataCollectionAllocate(ctx.dsa, partition_capacity,
-				build_key_layout->row_width,
-				TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
-			part.build_rows_dp = payload->build_rows_use_keys ? part.build_keys_dp :
-				TupleDataCollectionAllocate(ctx.dsa, partition_capacity, build_layout->row_width,
-					TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
-			auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
-			auto *rows = payload->build_rows_use_keys ? keys : ResolveTdc(ctx.dsa, part.build_rows_dp);
-			TupleDataCollectionInit(keys, partition_capacity, build_key_layout->row_width,
-				build_key_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
-			if (!payload->build_rows_use_keys)
-				TupleDataCollectionInit(rows, partition_capacity, build_layout->row_width,
-					build_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
+			const uint32_t part_key_heap = TupleDataCollectionDefaultHeapCapacity(
+				build_key_layout, partition_capacity);
+			part.build_keys_dp = AllocateChargedTdc(ctx, partition_capacity,
+				build_key_layout->row_width, build_key_layout_dp, part_key_heap,
+				"hash join partition keys");
+			if (payload->build_rows_use_keys)
+				part.build_rows_dp = part.build_keys_dp;
+			else
+			{
+				const uint32_t part_row_heap = TupleDataCollectionDefaultHeapCapacity(
+					build_layout, partition_capacity);
+				part.build_rows_dp = AllocateChargedTdc(ctx, partition_capacity,
+					build_layout->row_width, build_layout_dp, part_row_heap,
+					"hash join partition rows");
+			}
 		}
 	}
 	else if (!IsHashJoinSegmentedBuild(payload))
 	{
-		payload->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
-			global_row_capacity, build_key_layout->row_width, key_heap_capacity);
+		payload->build_keys_dp = AllocateChargedTdc(ctx,
+			global_row_capacity, build_key_layout->row_width, build_key_layout_dp,
+			key_heap_capacity, "hash join global keys");
 		if (payload->build_rows_use_keys)
 			payload->build_rows_dp = payload->build_keys_dp;
 		else
-			payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
-				global_row_capacity, build_layout->row_width, heap_capacity);
-		auto *build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
-		auto *build_rows = payload->build_rows_use_keys
-			? build_keys : ResolveTdc(ctx.dsa, payload->build_rows_dp);
-		TupleDataCollectionInit(build_keys, global_row_capacity,
-			build_key_layout->row_width, build_key_layout_dp, key_heap_capacity);
-		if (!payload->build_rows_use_keys)
-			TupleDataCollectionInit(build_rows, global_row_capacity,
-				build_layout->row_width, build_layout_dp, heap_capacity);
+			payload->build_rows_dp = AllocateChargedTdc(ctx,
+				global_row_capacity, build_layout->row_width, build_layout_dp,
+				heap_capacity, "hash join global rows");
 	}
 	else
 	{
@@ -1181,7 +1174,8 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->key_segmented.segment_count = 1;
 		state->key_refs_dp = DsaPointerIsValid(registry[slot].build_key_refs_dp)
 			? registry[slot].build_key_refs_dp
-			: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
+			: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows,
+				ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 		if (global.payload->build_rows_use_keys)
 		{
 			state->build_rows_dp = state->build_keys_dp;
@@ -1213,34 +1207,26 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			state->row_segmented.segment_count = 1;
 			state->row_refs_dp = DsaPointerIsValid(registry[slot].build_row_refs_dp)
 				? registry[slot].build_row_refs_dp
-				: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
+				: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows,
+					ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 		}
 		state->segmented_writer_initialized = true;
 	}
 	else
 	{
-	state->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
-		local_capacity, state->build_key_layout->row_width, key_heap_capacity);
+	state->build_keys_dp = AllocateChargedTdc(ctx,
+		local_capacity, state->build_key_layout->row_width, global.build_key_layout_dp,
+		key_heap_capacity, "hash join local keys");
 	if (global.payload->build_rows_use_keys)
 		state->build_rows_dp = state->build_keys_dp;
 	else
-		state->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
-			local_capacity, state->build_layout->row_width, heap_capacity);
+		state->build_rows_dp = AllocateChargedTdc(ctx,
+			local_capacity, state->build_layout->row_width, global.build_layout_dp,
+			heap_capacity, "hash join local rows");
 	state->build_keys = ResolveTdc(ctx.dsa, state->build_keys_dp);
 	state->build_rows = global.payload->build_rows_use_keys
 		? state->build_keys
 		: ResolveTdc(ctx.dsa, state->build_rows_dp);
-	TupleDataCollectionInit(state->build_keys,
-		local_capacity,
-		state->build_key_layout->row_width,
-		global.build_key_layout_dp,
-		key_heap_capacity);
-	if (!global.payload->build_rows_use_keys)
-		TupleDataCollectionInit(state->build_rows,
-			local_capacity,
-			state->build_layout->row_width,
-			global.build_layout_dp,
-			heap_capacity);
 	}
 
 	{
@@ -1465,7 +1451,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					YAAP_ERROR("pg_yaap: hash join local radix partition out of range");
 				auto &part = local_partitions[partition_id];
 				if (!IsHashJoinPairedProbeBuild(global.payload) && !DsaPointerIsValid(part.build_key_refs_dp))
-					part.build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u);
+					part.build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u,
+						ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 				auto &key_writer = local.partition_key_segmented[partition_id];
 				initialize_writer(key_writer, local.build_key_layout,
 					global.build_key_layout_dp, "hash join local radix key writer");
@@ -1493,7 +1480,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				else
 				{
 					if (!IsHashJoinPairedProbeBuild(global.payload) && !DsaPointerIsValid(part.build_row_refs_dp))
-						part.build_row_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u);
+						part.build_row_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u,
+							ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 					auto &row_writer = local.partition_row_segmented[partition_id];
 					initialize_writer(row_writer, local.build_layout,
 						global.build_layout_dp, "hash join local radix payload writer");
@@ -2043,12 +2031,17 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		const bool cache_keys = !nkm && integer_key && buffer_state != nullptr &&
 			all_partition_rows * (key_col_width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
 		const uint32_t entry_bytes = cache_keys ? key_col_width : sizeof(uint16_t);
-		const uint64_t directory_bytes = static_cast<uint64_t>(capacity) * sizeof(uint32_t) +
-			static_cast<uint64_t>(part.row_count) * (sizeof(uint32_t) * 3u + entry_bytes);
+		const uint64_t directory_bytes =
+			YaapDsaSafeAllocBytes(static_cast<size_t>(part.row_count) * sizeof(uint32_t)) +
+			YaapDsaSafeAllocBytes(static_cast<size_t>(part.row_count) * sizeof(uint32_t)) +
+			YaapDsaSafeAllocBytes(static_cast<size_t>(capacity) * sizeof(uint32_t)) +
+			YaapDsaSafeAllocBytes(static_cast<size_t>(part.row_count) * sizeof(uint32_t)) +
+			YaapDsaSafeAllocBytes(static_cast<size_t>(part.row_count) * entry_bytes);
 		if (buffer_state == nullptr)
 			YAAP_ERROR("pg_yaap: partitioned segmented hash join buffer state missing during finalize");
 		if (directory_bytes > buffer_state->hard_limit)
-			YAAP_ERROR("pg_yaap: partitioned segmented hash join directory exceeds query memory limit (partition=%u rows=%u bytes=%llu hard=%llu)",
+			YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
+				"pg_yaap: partitioned segmented hash join directory exceeds query memory limit (partition=%u rows=%u bytes=%llu hard=%llu)",
 				partition_id, part.row_count, (unsigned long long) directory_bytes,
 				(unsigned long long) buffer_state->hard_limit);
 		/* Reserve atomically before allocating maps or arrays. Several
@@ -2232,10 +2225,11 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			while (capacity < row_count * 2u)
 				capacity <<= 1;
 			part.hash_table_capacity = capacity;
-			const uint64_t directory_bytes = static_cast<uint64_t>(capacity) * sizeof(uint32_t) +
-				static_cast<uint64_t>(row_count) * (sizeof(uint32_t) + sizeof(uint16_t));
-			buffer::YaapBufferChargeExternalBytes(ResolveBufferState(ctx), directory_bytes,
-				"hash join partition directory");
+			const uint64_t directory_bytes =
+				YaapDsaSafeAllocBytes(static_cast<size_t>(capacity) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint16_t));
+			RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join partition directory");
 			global.payload->directory_charged_bytes += directory_bytes;
 			part.hash_table_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(capacity) * sizeof(uint32_t));
 			part.hash_links_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(row_count) * sizeof(uint32_t));
@@ -2284,11 +2278,11 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				continue;
 			if (!DsaPointerIsValid(global.payload->build_key_refs_dp))
 				global.payload->build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa,
-					8192u);
+					8192u, ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 			if (!global.payload->build_rows_use_keys &&
 				!DsaPointerIsValid(global.payload->build_row_refs_dp))
 				global.payload->build_row_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa,
-					8192u);
+					8192u, ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 			if (global.payload->build_rows_use_keys)
 				global.payload->build_row_refs_dp = global.payload->build_key_refs_dp;
 			auto *key_src = static_cast<const buffer::YaapSegmentRowRefTable *>(
@@ -2354,8 +2348,10 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			while (hash_capacity < row_count * 2u)
 				hash_capacity <<= 1;
 			global.payload->hash_table_capacity = hash_capacity;
-			const uint64_t directory_bytes = static_cast<uint64_t>(hash_capacity) * sizeof(uint32_t) +
-				static_cast<uint64_t>(row_count) * (sizeof(uint32_t) + sizeof(uint16_t));
+			const uint64_t directory_bytes =
+				YaapDsaSafeAllocBytes(static_cast<size_t>(hash_capacity) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint16_t));
 				auto *buffer_state = ResolveBufferState(ctx);
 				if (buffer_state == nullptr || directory_bytes > buffer_state->hard_limit)
 					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash join directory exceeds query memory limit");
@@ -2446,10 +2442,11 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				}
 			}
 			global.payload->hash_table_capacity = hash_capacity;
-			const uint64_t directory_bytes = static_cast<uint64_t>(hash_capacity) * sizeof(uint32_t) +
-				static_cast<uint64_t>(row_count) * (sizeof(uint32_t) + sizeof(uint16_t));
-			buffer::YaapBufferChargeExternalBytes(ResolveBufferState(ctx), directory_bytes,
-				"hash join directory");
+			const uint64_t directory_bytes =
+				YaapDsaSafeAllocBytes(static_cast<size_t>(hash_capacity) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(row_count) * sizeof(uint16_t));
+			RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join directory");
 			global.payload->directory_charged_bytes += directory_bytes;
 			global.payload->hash_table_dp = YaapDsaAllocate(ctx.dsa,
 				static_cast<size_t>(hash_capacity) * sizeof(uint32_t));

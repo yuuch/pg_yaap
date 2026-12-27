@@ -182,12 +182,25 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
 	state->hard_limit = hard_limit;
 	state->soft_limit = soft_limit;
 	state->global_hard_limit = global_hard_limit;
+	state->small_arena_dp = InvalidDsaPointer;
+	state->large_arena_dp = InvalidDsaPointer;
 	pg_atomic_init_u64(&state->resident_bytes, 0);
 	pg_atomic_init_u64(&state->global_charged_bytes, 0);
 	pg_atomic_init_u64(&state->spill_bytes, 0);
 	pg_atomic_init_u64(&state->peak_resident_bytes, 0);
 	pg_atomic_init_u64(&state->allocation_count, 0);
 	pg_atomic_init_u64(&state->pressure_epoch, 0);
+}
+
+void
+YaapBufferRegisterArenas(YaapBufferSharedState *state,
+                         dsa_pointer small_arena_dp,
+                         dsa_pointer large_arena_dp)
+{
+	if (state == nullptr)
+		return;
+	state->small_arena_dp = small_arena_dp;
+	state->large_arena_dp = large_arena_dp;
 }
 
 bool

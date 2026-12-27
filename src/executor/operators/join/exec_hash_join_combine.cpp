@@ -11,6 +11,7 @@ extern "C" {
 #include "common/dsa_allocation.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -194,17 +195,13 @@ EnsureEmptyJoinGlobalCapacity(ExecCtx &ctx,
 	if (new_heap_capacity < target_heap_used)
 		YAAP_ERROR("pg_yaap: hash join combine prepare failed to size string heap");
 
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-		new_row_capacity,
-		layout->row_width,
-		new_heap_capacity);
-	TupleDataCollection *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
-	TupleDataCollectionInit(new_tdc,
+	dsa_pointer new_tdc_dp = AllocateChargedTdc(ctx,
 		new_row_capacity,
 		layout->row_width,
 		layout_dp,
-		new_heap_capacity);
-	dsa_free(ctx.dsa, *tdc_dp);
+		new_heap_capacity,
+		"hash join combine TDC");
+	FreeChargedTdc(ctx, *tdc_dp);
 	*tdc_dp = new_tdc_dp;
 }
 
@@ -266,14 +263,12 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 		}
 		if (static_cast<uint32_t>(total_rows) > 0)
 		{
-			const uint64_t directory_bytes = static_cast<uint64_t>(payload->hash_table_capacity) *
-				sizeof(uint32_t) + total_rows * (2 * sizeof(uint32_t) + sizeof(uint16_t));
-			auto *buffer_state = ctx.control != nullptr &&
-				DsaPointerIsValid(ctx.control->buffer_state_root)
-				? static_cast<buffer::YaapBufferSharedState *>(
-					dsa_get_address(ctx.dsa, ctx.control->buffer_state_root)) : nullptr;
-			buffer::YaapBufferChargeExternalBytes(buffer_state, directory_bytes,
-				"hash join combine directory");
+			const uint64_t directory_bytes =
+				YaapDsaSafeAllocBytes(static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
+				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint16_t));
+			RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join combine directory");
 			payload->directory_charged_bytes += directory_bytes;
 			payload->hash_table_dp = YaapDsaAllocate(ctx.dsa,
 				static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t));
