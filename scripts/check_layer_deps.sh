@@ -765,8 +765,8 @@ check_zero_matches \
   src/executor/operators/sort_window/
 
 check_zero_matches \
-  "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, or mutable runtime/row_store/buffer_manager headers)" \
-  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#\s*include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval|shared_channel_state|runtime_filter_state)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
+  "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, runtime fixpoint drivers, host partition-prune callbacks, or mutable runtime/row_store/buffer_manager headers)" \
+  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|\bDriveRecursiveOptimizerPlan\b|\bRecursivePlanExecutionHost\b|\bRuntimePartitionPruneFn\b|\bruntime_partition_prune_fn\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#\s*include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval|shared_channel_state|runtime_filter_state)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/
 

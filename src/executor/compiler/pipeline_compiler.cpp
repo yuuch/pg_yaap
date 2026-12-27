@@ -24,9 +24,31 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 }
 
 bool
+CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle,
+                        bool force_leader_only) noexcept
+{
+	const bool multi_worker =
+		!bundle.requires_leader_only &&
+		!force_leader_only &&
+		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
+	return bundle.precompiled_cache != nullptr &&
+	       !bundle.precompiled_cache->cached_plan.empty() &&
+	       bundle.precompiled_cache->cached_multi_worker == multi_worker;
+}
+
+std::vector<yaap::core::RuntimeParamSpec>
+GetPrecompiledParamSpecs(const OptimizerPlanBundle &bundle)
+{
+	if (bundle.precompiled_cache == nullptr)
+		return {};
+	return bundle.precompiled_cache->param_specs;
+}
+
+bool
 PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
                         std::string *out_failure_reason,
-                        yaap::core::ChunkMemoryResource plan_cache_res)
+                        yaap::core::ChunkMemoryResource plan_cache_res,
+                        const PrunedScanPartitionMap *pruned_scan_partitions)
 {
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
@@ -80,7 +102,7 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
 			nullptr,
 			&compile_reason,
 			multi_worker,
-			requires_runtime_compile ? nullptr : bundle.runtime_partition_prune_fn};
+			requires_runtime_compile ? nullptr : pruned_scan_partitions};
 		yaap::core::FrozenCompiledPlan frozen;
 		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan.root, lctx, root_stream) &&
 		    root_stream.valid() &&
@@ -117,10 +139,17 @@ CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
                      bool force_leader_only,
                      const yaap::core::RuntimeValueResolver *runtime_resolver,
                      std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
-                     std::string *out_failure_reason)
+                     std::string *out_failure_reason,
+                     const PrunedScanPartitionMap *pruned_scan_partitions)
 {
 	return CompileOptimizerPlanWithExternalCtes(
-		bundle, force_leader_only, runtime_resolver, nullptr, out_param_specs, out_failure_reason);
+		bundle,
+		force_leader_only,
+		runtime_resolver,
+		nullptr,
+		out_param_specs,
+		out_failure_reason,
+		pruned_scan_partitions);
 }
 
 yaap::core::FrozenCompiledPlan
@@ -130,7 +159,8 @@ CompileOptimizerPlanWithExternalCtes(
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     const std::map<size_t, ExternalCteSpool> *external_ctes,
     std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
-    std::string *out_failure_reason)
+    std::string *out_failure_reason,
+    const PrunedScanPartitionMap *pruned_scan_partitions)
 {
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
@@ -149,10 +179,7 @@ CompileOptimizerPlanWithExternalCtes(
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
-	if (external_ctes == nullptr &&
-	    bundle.precompiled_cache != nullptr &&
-	    !bundle.precompiled_cache->cached_plan.empty() &&
-	    bundle.precompiled_cache->cached_multi_worker == multi_worker)
+	if (external_ctes == nullptr && CanReusePrecompiledPlan(bundle, force_leader_only))
 	{
 		out_param_specs = bundle.precompiled_cache->param_specs;
 		return bundle.precompiled_cache->cached_plan.Clone();
@@ -181,7 +208,7 @@ CompileOptimizerPlanWithExternalCtes(
 		bundle.precompiled_cache.get(),
 		reason_sink,
 		multi_worker,
-		bundle.runtime_partition_prune_fn};
+		pruned_scan_partitions};
 	if (!CompileOptimizerNode(*bundle.physical_plan.root, lctx, node) || !node.valid())
 	{
 		lctx.Fail("root physical operator lowering produced invalid pipeline stream");

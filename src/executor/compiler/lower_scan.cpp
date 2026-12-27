@@ -364,15 +364,13 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 	std::vector<yaap::PartitionLeafSpec> pruned_parts;
 	if (scan.is_partitioned)
 	{
-		if (lctx.runtime_partition_prune_fn != nullptr)
+		if (lctx.pruned_scan_partitions != nullptr)
 		{
-			pruned_parts = lctx.runtime_partition_prune_fn(
-				scan.relid,
-				scan.filters,
-				scan.table_index,
-				lctx.type_registry,
-				scan.partitions,
-				lctx.runtime_resolver);
+			auto it = lctx.pruned_scan_partitions->find(&scan);
+			if (it != lctx.pruned_scan_partitions->end())
+				pruned_parts = it->second;
+			else
+				pruned_parts = scan.partitions;
 		}
 		else
 		{

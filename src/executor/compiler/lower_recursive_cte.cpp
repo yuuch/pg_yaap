@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <optional>
 #include <vector>
 
 namespace pg_yaap {
@@ -286,10 +285,12 @@ CompileRecursiveBranchEpochPlan(
     const std::vector<pipeline::ColumnSchema> &target_schema,
     const pipeline::TupleDataLayoutSpec &scan_layout,
     const OptimizerPlanBundle &bundle,
+    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
-    std::string *out_failure_reason)
+    std::string *out_failure_reason,
+    const PrunedScanPartitionMap *pruned_scan_partitions)
 {
 	PipelineGraphBuilder builder;
 	CompiledStream br;
@@ -309,8 +310,9 @@ CompileRecursiveBranchEpochPlan(
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
-		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		bundle.runtime_partition_prune_fn};
+		!bundle.requires_leader_only && !force_leader_only &&
+			pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
+		pruned_scan_partitions};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
 	if (!WrapBranchAsMaterializeSink(br, builder, expected_bindings, target_schema, scan_layout))
@@ -326,13 +328,15 @@ yaap::core::FrozenCompiledPlan
 CompileExternalMaterializedCteEpochPlan(
     const yaap::PhysicalMaterializedCTE &cte,
     const OptimizerPlanBundle &bundle,
+    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
     pipeline::TupleDataLayoutSpec &out_layout,
     std::vector<pipeline::ColumnSchema> &out_schema,
     uint32_t &out_estimated_groups,
-    std::string *out_failure_reason)
+    std::string *out_failure_reason,
+    const PrunedScanPartitionMap *pruned_scan_partitions)
 {
 	if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.output_bindings.empty())
 		return yaap::core::FrozenCompiledPlan{};
@@ -355,8 +359,9 @@ CompileExternalMaterializedCteEpochPlan(
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
-		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		bundle.runtime_partition_prune_fn};
+		!bundle.requires_leader_only && !force_leader_only &&
+			pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
+		pruned_scan_partitions};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return yaap::core::FrozenCompiledPlan{};
 
@@ -530,73 +535,72 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		return true;
 	};
 
-	std::function<bool(const yaap::PhysicalOperator *)> walk_recursive =
-		[&](const yaap::PhysicalOperator *op) -> bool {
-			if (op == nullptr)
-				return true;
-			if (op->type == yaap::PhysicalOperatorType::RECURSIVE_CTE)
-			{
-				const auto &rec = static_cast<const PhysicalRecursiveCTE &>(*op);
-				if (rec.children.size() != 3 ||
-				    rec.children[0] == nullptr ||
-				    rec.children[1] == nullptr ||
-				    rec.children[2] == nullptr)
-					return false;
-				if (!walk_recursive(rec.children[0].get()) ||
-				    !walk_recursive(rec.children[1].get()))
-					return false;
-				std::vector<ColumnSchema> scan_schema;
-				TupleDataLayoutSpec scan_layout{};
-				if (!BuildRecursiveCteScanSchemaAndLayout(
-						rec, bundle.physical_plan.type_registry, scan_schema, scan_layout))
-					return false;
-				const uint32_t est_groups =
-					static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
-				if (!dry_compile_branch(*rec.children[0], rec.output_bindings, scan_schema, scan_layout))
-					return false;
-				dry_external_ctes[rec.working_table_index.index] = ExternalCteSpool{
-					scan_layout,
-					0u,
-					static_cast<uint64_t>(rec.working_table_index.index),
-					scan_schema,
-					est_groups};
-				const bool step_ok = dry_compile_branch(
-					*rec.children[1], rec.recursive_output_bindings, scan_schema, scan_layout);
-				dry_external_ctes.erase(rec.working_table_index.index);
-				if (!step_ok)
-					return false;
-				dry_external_ctes[rec.table_index.index] = ExternalCteSpool{
-					scan_layout,
-					0u,
-					static_cast<uint64_t>(rec.table_index.index),
-					std::move(scan_schema),
-					est_groups};
-				return walk_recursive(rec.children[2].get());
-			}
-			if (op->type == yaap::PhysicalOperatorType::MATERIALIZED_CTE)
-			{
-				const auto &cte = static_cast<const PhysicalMaterializedCTE &>(*op);
-				if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.children[1] == nullptr)
-					return false;
-				if (!walk_recursive(cte.children[0].get()))
-					return false;
-				if (NodeContainsRecursiveCte(cte.children[1].get()) &&
-				    dry_external_ctes.count(cte.table_index.index) == 0)
-				{
-					if (!dry_compile_external_mat_cte(cte))
-						return false;
-				}
-				return walk_recursive(cte.children[1].get());
-			}
-			for (const auto &ch : op->children)
-			{
-				if (!walk_recursive(ch.get()))
-					return false;
-			}
+	auto walk_recursive = [&](auto &self, const yaap::PhysicalOperator *op) -> bool {
+		if (op == nullptr)
 			return true;
-		};
+		if (op->type == yaap::PhysicalOperatorType::RECURSIVE_CTE)
+		{
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(*op);
+			if (rec.children.size() != 3 ||
+			    rec.children[0] == nullptr ||
+			    rec.children[1] == nullptr ||
+			    rec.children[2] == nullptr)
+				return false;
+			if (!self(self, rec.children[0].get()) ||
+			    !self(self, rec.children[1].get()))
+				return false;
+			std::vector<ColumnSchema> scan_schema;
+			TupleDataLayoutSpec scan_layout{};
+			if (!BuildRecursiveCteScanSchemaAndLayout(
+					rec, bundle.physical_plan.type_registry, scan_schema, scan_layout))
+				return false;
+			const uint32_t est_groups =
+				static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
+			if (!dry_compile_branch(*rec.children[0], rec.output_bindings, scan_schema, scan_layout))
+				return false;
+			dry_external_ctes[rec.working_table_index.index] = ExternalCteSpool{
+				scan_layout,
+				0u,
+				static_cast<uint64_t>(rec.working_table_index.index),
+				scan_schema,
+				est_groups};
+			const bool step_ok = dry_compile_branch(
+				*rec.children[1], rec.recursive_output_bindings, scan_schema, scan_layout);
+			dry_external_ctes.erase(rec.working_table_index.index);
+			if (!step_ok)
+				return false;
+			dry_external_ctes[rec.table_index.index] = ExternalCteSpool{
+				scan_layout,
+				0u,
+				static_cast<uint64_t>(rec.table_index.index),
+				std::move(scan_schema),
+				est_groups};
+			return self(self, rec.children[2].get());
+		}
+		if (op->type == yaap::PhysicalOperatorType::MATERIALIZED_CTE)
+		{
+			const auto &cte = static_cast<const PhysicalMaterializedCTE &>(*op);
+			if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.children[1] == nullptr)
+				return false;
+			if (!self(self, cte.children[0].get()))
+				return false;
+			if (NodeContainsRecursiveCte(cte.children[1].get()) &&
+			    dry_external_ctes.count(cte.table_index.index) == 0)
+			{
+				if (!dry_compile_external_mat_cte(cte))
+					return false;
+			}
+			return self(self, cte.children[1].get());
+		}
+		for (const auto &ch : op->children)
+		{
+			if (!self(self, ch.get()))
+				return false;
+		}
+		return true;
+	};
 
-	if (!walk_recursive(bundle.physical_plan.root.get()))
+	if (!walk_recursive(walk_recursive, bundle.physical_plan.root.get()))
 	{
 		if (out_failure_reason != nullptr)
 		{
@@ -638,306 +642,5 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 }
 
 }  // namespace compiler_detail
-
-namespace {
-
-ExternalSpoolHandleList
-BuildExternalSpoolHandles(const std::map<size_t, ExternalCteSpool> &external_ctes,
-                          uint64_t epoch_sink_handle = 0u)
-{
-	ExternalSpoolHandleList out;
-	out.reserve(external_ctes.size() + (epoch_sink_handle != 0u ? 1u : 0u));
-	for (const auto &kv : external_ctes)
-		out.emplace_back(kv.second.external_key, kv.second.payload_dp);
-	if (epoch_sink_handle != 0u)
-		out.emplace_back(pipeline::kEpochOutputSpoolExternalKey, epoch_sink_handle);
-	return out;
-}
-
-bool
-RuntimeParamSpecsEqual(const std::vector<yaap::core::RuntimeParamSpec> &a,
-                       const std::vector<yaap::core::RuntimeParamSpec> &b) noexcept
-{
-	if (a.size() != b.size())
-		return false;
-	for (size_t i = 0; i < a.size(); ++i)
-	{
-		if (a[i].kind != b[i].kind ||
-		    a[i].slot_idx != b[i].slot_idx ||
-		    a[i].param_id_or_op != b[i].param_id_or_op ||
-		    a[i].host_type_tag != b[i].host_type_tag ||
-		    a[i].typmod != b[i].typmod ||
-		    a[i].collation_tag != b[i].collation_tag ||
-		    !a[i].target_type.ExactEquals(b[i].target_type))
-			return false;
-	}
-	return true;
-}
-
-struct RecursivePlanDriveSession {
-	const OptimizerPlanBundle &bundle;
-	const RecursivePlanExecutionHost &host;
-	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
-	std::map<size_t, ExternalCteSpool> external_ctes;
-	std::vector<yaap::core::RuntimeParamSpec> param_specs;
-	std::optional<std::vector<yaap::core::RuntimeParamSpec>> published_param_specs;
-	std::string compile_error{};
-
-	bool SyncPublishedParams()
-	{
-		if (published_param_specs.has_value() &&
-		    RuntimeParamSpecsEqual(*published_param_specs, param_specs))
-			return true;
-		if (!host.publish_runtime_params(param_specs))
-			return false;
-		published_param_specs = param_specs;
-		return true;
-	}
-};
-
-bool MaterializeRecursiveSubtree(const yaap::PhysicalOperator *op,
-                                 RecursivePlanDriveSession &sess);
-
-yaap::core::FrozenCompiledPlan
-CompileAndPrepareBranchPlan(const yaap::PhysicalOperator &branch_op,
-                            const std::vector<yaap::ColumnBinding> &expected_bindings,
-                            const std::vector<pipeline::ColumnSchema> &target_schema,
-                            const pipeline::TupleDataLayoutSpec &scan_layout,
-                            RecursivePlanDriveSession &sess)
-{
-	auto ep_plan = CompileRecursiveBranchEpochPlan(
-		branch_op,
-		expected_bindings,
-		target_schema,
-		scan_layout,
-		sess.bundle,
-		sess.external_ctes,
-		sess.runtime_resolver,
-		sess.param_specs,
-		&sess.compile_error);
-	if (ep_plan.empty() || !sess.SyncPublishedParams())
-		return yaap::core::FrozenCompiledPlan{};
-	return ep_plan;
-}
-
-bool
-MaterializeExternalMaterializedCte(const yaap::PhysicalMaterializedCTE &cte,
-                                   RecursivePlanDriveSession &sess)
-{
-	pipeline::TupleDataLayoutSpec layout{};
-	std::vector<pipeline::ColumnSchema> cte_output_schema;
-	uint32_t estimated_groups = 0;
-	auto ep_plan = CompileExternalMaterializedCteEpochPlan(
-		cte,
-		sess.bundle,
-		sess.external_ctes,
-		sess.runtime_resolver,
-		sess.param_specs,
-		layout,
-		cte_output_schema,
-		estimated_groups,
-		&sess.compile_error);
-	if (ep_plan.empty() || !sess.SyncPublishedParams())
-		return false;
-
-	uint64_t payload_handle = 0u;
-	if (!sess.host.alloc_retained_spool(/*owns_segments=*/true, payload_handle) ||
-	    payload_handle == 0u)
-		return false;
-
-	const auto spools = BuildExternalSpoolHandles(sess.external_ctes, payload_handle);
-	if (!sess.host.run_epoch(std::move(ep_plan), /*is_final_output_epoch=*/false, spools))
-		return false;
-
-	sess.external_ctes[cte.table_index.index] = ExternalCteSpool{
-		layout,
-		payload_handle,
-		static_cast<uint64_t>(cte.table_index.index),
-		std::move(cte_output_schema),
-		estimated_groups};
-	return true;
-}
-
-bool
-LowerAndExecuteRecursiveNode(const yaap::PhysicalRecursiveCTE &rec,
-                             RecursivePlanDriveSession &sess)
-{
-	if (rec.children.size() != 3 ||
-	    rec.children[0] == nullptr ||
-	    rec.children[1] == nullptr ||
-	    rec.children[2] == nullptr)
-		return false;
-
-	if (!MaterializeRecursiveSubtree(rec.children[0].get(), sess) ||
-	    !MaterializeRecursiveSubtree(rec.children[1].get(), sess))
-		return false;
-
-	std::vector<pipeline::ColumnSchema> scan_schema;
-	pipeline::TupleDataLayoutSpec scan_layout{};
-	if (!BuildRecursiveCteScanSchemaAndLayout(
-			rec, sess.bundle.physical_plan.type_registry, scan_schema, scan_layout))
-		return false;
-
-	const uint32_t est_groups =
-		static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
-	uint64_t outer_row_cap = 0;
-	const bool has_outer_row_cap =
-		TryExtractDirectOuterCteRowCap(rec.children[2].get(), rec.table_index, outer_row_cap);
-
-	uint64_t accum_handle = 0u;
-	const bool ok = sess.host.run_fixpoint(
-		scan_layout,
-		rec.union_all,
-		has_outer_row_cap,
-		outer_row_cap,
-		[&](uint64_t round0_handle) -> bool {
-			auto ep_plan = CompileAndPrepareBranchPlan(
-				*rec.children[0], rec.output_bindings, scan_schema, scan_layout, sess);
-			if (ep_plan.empty())
-				return false;
-			const auto spools = BuildExternalSpoolHandles(sess.external_ctes, round0_handle);
-			return sess.host.run_epoch(std::move(ep_plan), /*is_final_output_epoch=*/false, spools);
-		},
-		[&](uint64_t working_handle) {
-			sess.external_ctes[rec.working_table_index.index] = ExternalCteSpool{
-				scan_layout,
-				working_handle,
-				static_cast<uint64_t>(rec.working_table_index.index),
-				scan_schema,
-				est_groups};
-		},
-		[&]() {
-			sess.external_ctes.erase(rec.working_table_index.index);
-		},
-		[&]() -> yaap::core::FrozenCompiledPlan {
-			return CompileAndPrepareBranchPlan(
-				*rec.children[1], rec.recursive_output_bindings, scan_schema, scan_layout, sess);
-		},
-		[&](const yaap::core::FrozenCompiledPlan &step_plan, uint64_t out_handle) -> bool {
-			const auto spools = BuildExternalSpoolHandles(sess.external_ctes, out_handle);
-			return sess.host.run_epoch(step_plan.Clone(), /*is_final_output_epoch=*/false, spools);
-		},
-		accum_handle);
-	if (!ok)
-		return false;
-
-	sess.external_ctes[rec.table_index.index] = ExternalCteSpool{
-		scan_layout,
-		accum_handle,
-		static_cast<uint64_t>(rec.table_index.index),
-		std::move(scan_schema),
-		est_groups};
-
-	return MaterializeRecursiveSubtree(rec.children[2].get(), sess);
-}
-
-bool
-MaterializeRecursiveSubtree(const yaap::PhysicalOperator *op,
-                            RecursivePlanDriveSession &sess)
-{
-	if (op == nullptr)
-		return true;
-
-	if (op->type == yaap::PhysicalOperatorType::RECURSIVE_CTE)
-		return LowerAndExecuteRecursiveNode(static_cast<const yaap::PhysicalRecursiveCTE &>(*op), sess);
-
-	if (op->type == yaap::PhysicalOperatorType::MATERIALIZED_CTE)
-	{
-		const auto &cte = static_cast<const yaap::PhysicalMaterializedCTE &>(*op);
-		if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.children[1] == nullptr)
-			return false;
-		if (!MaterializeRecursiveSubtree(cte.children[0].get(), sess))
-			return false;
-		if (NodeContainsRecursiveCte(cte.children[1].get()) &&
-		    sess.external_ctes.count(cte.table_index.index) == 0)
-		{
-			if (!MaterializeExternalMaterializedCte(cte, sess))
-				return false;
-		}
-		return MaterializeRecursiveSubtree(cte.children[1].get(), sess);
-	}
-
-	for (const auto &ch : op->children)
-	{
-		if (!MaterializeRecursiveSubtree(ch.get(), sess))
-			return false;
-	}
-	return true;
-}
-
-}  // namespace
-
-bool
-DriveRecursiveOptimizerPlan(const OptimizerPlanBundle &bundle,
-                            bool requires_leader_only,
-                            const yaap::core::RuntimeValueResolver *runtime_resolver,
-                            const RecursivePlanExecutionHost &host,
-                            std::string *out_failure_reason)
-{
-	if (bundle.physical_plan.Empty() ||
-	    !host.publish_runtime_params ||
-	    !host.alloc_retained_spool ||
-	    !host.run_epoch ||
-	    !host.run_fixpoint)
-	{
-		if (out_failure_reason != nullptr)
-			*out_failure_reason = "pg_yaap: recursive optimizer execution missing inputs";
-		return false;
-	}
-
-	std::vector<yaap::core::RuntimeParamSpec> init_specs;
-	if (bundle.precompiled_cache != nullptr)
-		init_specs = bundle.precompiled_cache->param_specs;
-
-	RecursivePlanDriveSession sess{
-		bundle, host, runtime_resolver, {}, std::move(init_specs), std::nullopt, {}};
-
-	if (bundle.precompiled_cache != nullptr && !sess.SyncPublishedParams())
-	{
-		if (out_failure_reason != nullptr)
-			*out_failure_reason = "pg_yaap: failed to bind runtime parameters for recursive CTE";
-		return false;
-	}
-
-	if (!MaterializeRecursiveSubtree(bundle.physical_plan.root.get(), sess))
-	{
-		if (out_failure_reason != nullptr)
-		{
-			*out_failure_reason = sess.compile_error.empty()
-				? std::string("pg_yaap: failed to execute recursive CTE fixpoint")
-				: ("pg_yaap: failed to execute recursive CTE fixpoint: " + sess.compile_error);
-		}
-		return false;
-	}
-
-	std::vector<yaap::core::RuntimeParamSpec> final_specs = sess.param_specs;
-	auto final_plan = CompileOptimizerPlanWithExternalCtes(
-		bundle,
-		requires_leader_only,
-		runtime_resolver,
-		&sess.external_ctes,
-		final_specs,
-		&sess.compile_error);
-	if (final_plan.empty())
-	{
-		if (out_failure_reason != nullptr)
-		{
-			*out_failure_reason = sess.compile_error.empty()
-				? std::string("pg_yaap: failed to compile recursive CTE final consumer pipeline")
-				: ("pg_yaap: failed to compile recursive CTE final consumer pipeline: " + sess.compile_error);
-		}
-		return false;
-	}
-	sess.param_specs = std::move(final_specs);
-	if (!sess.SyncPublishedParams())
-	{
-		if (out_failure_reason != nullptr)
-			*out_failure_reason = "pg_yaap: failed to publish runtime parameters for recursive CTE consumer";
-		return false;
-	}
-
-	const auto spools = BuildExternalSpoolHandles(sess.external_ctes);
-	return host.run_epoch(std::move(final_plan), /*is_final_output_epoch=*/true, spools);
-}
 
 }  // namespace pg_yaap

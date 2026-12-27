@@ -26,6 +26,7 @@ extern "C" {
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
 #include "plan_invalidation_deps.hpp"
+#include "plan_partition_locks.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder.hpp"
@@ -218,7 +219,6 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		auto &bundle = registered->bundle;
 		auto &host_meta = registered->host_meta;
 		host_meta.compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
-		bundle.runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
 		yaap::core::TypeRegistry type_registry;
 		std::unique_ptr<yaap::LogicalOperator> logical_plan;
@@ -322,8 +322,21 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
 			&yaap::postgres::PgChunkAllocatorOps(),
 			GetOptimizerPlanCacheMemoryContext());
+		PrunedScanPartitionMap plan_pruned_parts;
+		const bool has_part_scans = PlanHasPartitionedTableScan(bundle.physical_plan.root.get());
+		if (has_part_scans)
+		{
+			plan_pruned_parts = BuildPrunedScanPartitionMap(
+				bundle.physical_plan.root.get(),
+				bundle.physical_plan.type_registry,
+				nullptr);
+		}
 		std::string precompile_err;
-		if (!PreCompileOptimizerPlan(bundle, &precompile_err, plan_cache_res))
+		if (!PreCompileOptimizerPlan(
+				bundle,
+				&precompile_err,
+				plan_cache_res,
+				has_part_scans ? &plan_pruned_parts : nullptr))
 		{
 			if (pg_yaap_debug_hooks_enabled())
 			{
