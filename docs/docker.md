@@ -11,10 +11,9 @@ Two image variants are published:
   - **`pg_yaap`** compiled in release mode (`-O3`, optional LLVM JIT enabled)
   - **`tpcgen-cli`** (`tpcgen-rs`) for parallel zero-temp-disk CSV pipe streaming directly into PostgreSQL native heap tables
   - Built-in **TPC-H** (`docker/tpch`, 22 queries) and **TPC-DS** (`docker/tpcds`, 99 queries / 103 statements) schemas, loaders, and benchmark runners
-  - **`pg_duckdb`** (`PG_DUCKDB_VERSION=latest`) for 3-way isolated comparison (active by default)
-  - **`pg_mooncake`** (`PG_MOONCAKE_VERSION=v0.3`, prebuilt with its bundled `pg_duckdb` fork under `/opt/pg_yaap/ext_bundles/pg_mooncake`; switch cleanly via `pg_yaap_switch_ext pg_mooncake`)
+  - **`pg_duckdb`** (`PG_DUCKDB_VERSION=latest`) for 3-way isolated comparison
 - **Slim runtime image (`:slim`, `:main-slim`, `:vX.Y.Z-slim`)**:
-  - Pure **Ubuntu 24.04 + PostgreSQL 18 + `pg_yaap`** (no `tpcgen-cli`, `pg_duckdb`, `pg_mooncake`, `python3`, TPC-H, or TPC-DS)
+  - Pure **Ubuntu 24.04 + PostgreSQL 18 + `pg_yaap`** (no `tpcgen-cli`, `pg_duckdb`, `python3`, TPC-H, or TPC-DS)
 
 ---
 
@@ -153,30 +152,22 @@ psql -h localhost -U postgres -d tpch
 | `--target runtime` | (full `final`) | Build only pure PostgreSQL 18 + `pg_yaap` runtime image |
 | `WITH_TPCH` | `1` | Include `tpcgen-cli`, TPC-H schema/queries, `pg_yaap_load_tpch`, `pg_yaap_tpch` |
 | `WITH_TPCDS` | `1` | Include `tpcgen-cli`, TPC-DS schema/queries, `pg_yaap_load_tpcds`, `pg_yaap_tpcds` |
-| `WITH_PG_DUCKDB` | `1` | Include upstream `pg_duckdb` extension (archived under `/opt/pg_yaap/ext_bundles/pg_duckdb`, active by default) |
-| `WITH_PG_MOONCAKE` | `1` | Build & archive `pg_mooncake` + its bundled `pg_duckdb` fork under `/opt/pg_yaap/ext_bundles/pg_mooncake` (switch via `pg_yaap_switch_ext`) |
+| `WITH_PG_DUCKDB` | `1` | Include upstream `pg_duckdb` extension |
 | `TPCGEN_VERSION` | `4.0.0` | `tpcgen-cli` crate version compiled from crates.io |
 | `PG_DUCKDB_VERSION` | `latest` | Upstream `pg_duckdb` GitHub release tag |
-| `PG_MOONCAKE_VERSION` | `v0.3` | `Mooncake-Labs/pg_mooncake` Git tag built from source |
 | `YAAP_MARCH` | arch default | Target `-Dmarch=...` compiler flag (e.g. `native`) |
 
 ```bash
-# Full image (TPC-H + TPC-DS + tpcgen-cli + pg_duckdb + pg_mooncake)
+# Full image (TPC-H + TPC-DS + tpcgen-cli + pg_duckdb)
 docker build -t pg_yaap:local .
 
 # Slim pure PG 18 + pg_yaap runtime image
 docker build --target runtime -t pg_yaap:slim .
 
-# TPC-H only without TPC-DS, pg_duckdb, or pg_mooncake
+# TPC-H only without TPC-DS or pg_duckdb
 docker build \
   --build-arg WITH_TPCH=1 \
   --build-arg WITH_TPCDS=0 \
   --build-arg WITH_PG_DUCKDB=0 \
-  --build-arg WITH_PG_MOONCAKE=0 \
   -t pg_yaap:tpch-only .
-
-# Switch between upstream pg_duckdb and pg_mooncake inside a full container (run as root, then restart PG)
-pg_yaap_switch_ext pg_mooncake
-pg_yaap_switch_ext pg_duckdb
-pg_yaap_switch_ext status
 ```

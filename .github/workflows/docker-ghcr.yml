@@ -27,11 +27,6 @@ on:
         type: boolean
         required: false
         default: true
-      with_pg_mooncake:
-        description: 'Include pg_mooncake comparison extension bundle in the full image'
-        type: boolean
-        required: false
-        default: true
       build_slim:
         description: 'Also build and publish pure PG 18 + pg_yaap :slim runtime image'
         type: boolean
@@ -79,13 +74,11 @@ jobs:
           WITH_TPCH="1"
           WITH_TPCDS="1"
           WITH_PG_DUCKDB="1"
-          WITH_PG_MOONCAKE="1"
           BUILD_SLIM="true"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             [[ "${{ inputs.with_tpch }}" == "true" ]] || WITH_TPCH="0"
             [[ "${{ inputs.with_tpcds }}" == "true" ]] || WITH_TPCDS="0"
             [[ "${{ inputs.with_pg_duckdb }}" == "true" ]] || WITH_PG_DUCKDB="0"
-            [[ "${{ inputs.with_pg_mooncake }}" == "true" ]] || WITH_PG_MOONCAKE="0"
             [[ "${{ inputs.build_slim }}" == "true" ]] || BUILD_SLIM="false"
           fi
 
@@ -95,7 +88,6 @@ jobs:
             echo "with_tpch=${WITH_TPCH}"
             echo "with_tpcds=${WITH_TPCDS}"
             echo "with_pg_duckdb=${WITH_PG_DUCKDB}"
-            echo "with_pg_mooncake=${WITH_PG_MOONCAKE}"
             echo "build_slim=${BUILD_SLIM}"
           } >> "$GITHUB_OUTPUT"
 
@@ -123,7 +115,6 @@ jobs:
             WITH_TPCH=${{ steps.meta.outputs.with_tpch }}
             WITH_TPCDS=${{ steps.meta.outputs.with_tpcds }}
             WITH_PG_DUCKDB=${{ steps.meta.outputs.with_pg_duckdb }}
-            WITH_PG_MOONCAKE=${{ steps.meta.outputs.with_pg_mooncake }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
@@ -141,7 +132,6 @@ jobs:
             WITH_TPCH=${{ steps.meta.outputs.with_tpch }}
             WITH_TPCDS=${{ steps.meta.outputs.with_tpcds }}
             WITH_PG_DUCKDB=${{ steps.meta.outputs.with_pg_duckdb }}
-            WITH_PG_MOONCAKE=${{ steps.meta.outputs.with_pg_mooncake }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
@@ -167,48 +157,6 @@ jobs:
               tpcds --sf 0.01 --workers 2 --queries 1,3,7,14,42 --compare
             docker run --rm --shm-size=1g "$IMAGE_REF" \
               tpcds --sf 0.01 --workers 2 --queries 1 --yaap-only
-          fi
-
-          if [[ "${{ steps.meta.outputs.with_pg_mooncake }}" == "1" ]]; then
-            echo "[full-smoke] Testing pg_mooncake bundle activation & mirror query..."
-            docker run --rm --user root --shm-size=1g --entrypoint bash "$IMAGE_REF" -euo pipefail -c '
-              export PATH="/usr/lib/postgresql/18/bin:${PATH}"
-              pg_yaap_switch_ext status
-              pg_yaap_switch_ext pg_mooncake
-              mkdir -p /tmp/mc_pgdata /tmp/mc_data /var/run/postgresql
-              chown -R postgres:postgres /tmp/mc_pgdata /tmp/mc_data /var/run/postgresql
-              chmod 700 /tmp/mc_pgdata /tmp/mc_data
-              gosu postgres initdb -D /tmp/mc_pgdata --encoding=UTF8 --locale=C.UTF-8 --auth=trust >/dev/null
-              printf "%s\n" \
-                "listen_addresses = '\''localhost'\''" \
-                "port = 5432" \
-                "shared_preload_libraries = '\''pg_duckdb,pg_mooncake'\''" \
-                "wal_level = logical" \
-                "duckdb.allow_community_extensions = true" \
-                "mooncake.data_directory = '\''/tmp/mc_data'\''" \
-                >> /tmp/mc_pgdata/postgresql.conf
-              gosu postgres pg_ctl -D /tmp/mc_pgdata -l /tmp/mc_pg.log -w start
-              trap "gosu postgres pg_ctl -D /tmp/mc_pgdata -m fast -w stop >/dev/null 2>&1 || true" EXIT
-              out=$(printf "%s\n" \
-                "CREATE EXTENSION pg_mooncake CASCADE;" \
-                "CREATE TABLE mc_smoke(id int PRIMARY KEY, v int);" \
-                "CALL mooncake.create_table('\''mc_smoke_ice'\'', '\''mc_smoke'\'');" \
-                "INSERT INTO mc_smoke VALUES (1, 42);" \
-                "SELECT v FROM mc_smoke_ice WHERE id = 1;" \
-                | gosu postgres psql -X -v ON_ERROR_STOP=1 -h /var/run/postgresql -U postgres -d postgres -qAt)
-              val=$(printf "%s\n" "$out" | tail -n1 | tr -d "[:space:]")
-              echo "[full-smoke] pg_mooncake query result: ${val}"
-              if [[ "$val" != "42" ]]; then
-                echo "[full-smoke] Expected 42 from pg_mooncake mirror, got: ${val}" >&2
-                cat /tmp/mc_pg.log >&2 || true
-                exit 1
-              fi
-              gosu postgres pg_ctl -D /tmp/mc_pgdata -m fast -w stop
-              trap - EXIT
-              if [[ -d /opt/pg_yaap/ext_bundles/pg_duckdb ]]; then
-                pg_yaap_switch_ext pg_duckdb
-              fi
-            '
           fi
 
       - name: Build and push slim runtime image by digest
@@ -253,9 +201,7 @@ jobs:
           echo "[slim-smoke] Checking optional tooling is absent..."
           docker run --rm "$SLIM_REF" bash -euo pipefail -c '
             ! command -v tpcgen-cli
-            ! command -v pg_yaap_switch_ext
             ! test -e /usr/share/postgresql/18/extension/pg_duckdb.control
-            ! test -e /opt/pg_yaap/ext_bundles/pg_mooncake
             ! test -e /opt/pg_yaap/tpch
             ! test -e /opt/pg_yaap/tpcds
           '

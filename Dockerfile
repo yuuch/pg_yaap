@@ -4,12 +4,10 @@ ARG UBUNTU_VERSION=24.04
 ARG PG_MAJOR=18
 ARG TPCGEN_VERSION=4.0.0
 ARG PG_DUCKDB_VERSION=latest
-ARG PG_MOONCAKE_VERSION=v0.3
 # Optional benchmark & comparison components (0 or 1; default: all enabled)
 ARG WITH_TPCH=1
 ARG WITH_TPCDS=1
 ARG WITH_PG_DUCKDB=1
-ARG WITH_PG_MOONCAKE=1
 
 # ==============================================================================
 # Stage 1: Build pg_yaap against latest PGDG PostgreSQL 18 on Ubuntu 24.04
@@ -175,117 +173,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/pg_duckdb.tar.gz "/tmp/${PKG_DIR}" /var/lib/apt/lists/*
 
 # ==============================================================================
-# Stage 2c (optional): Build pg_mooncake + its bundled pg_duckdb fork
-#                      (pruned when WITH_PG_MOONCAKE=0 or --target runtime)
-# ==============================================================================
-FROM ubuntu:${UBUNTU_VERSION} AS pgmooncake-builder
-
-ARG PG_MAJOR
-ARG PG_MOONCAKE_VERSION
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    PATH="/root/.cargo/bin:/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
-
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential \
-      ca-certificates \
-      clang \
-      cmake \
-      curl \
-      git \
-      gnupg \
-      libclang-dev \
-      libcurl4-openssl-dev \
-      libicu-dev \
-      liblz4-dev \
-      libssl-dev \
-      libxml2-dev \
-      lsb-release \
-      ninja-build \
-      pkg-config \
-      postgresql-common \
-    && install -d /usr/share/postgresql-common/pgdg \
-    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
-         > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-         "postgresql-${PG_MAJOR}" \
-         "postgresql-server-dev-${PG_MAJOR}" \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-
-RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/root/.cargo/git \
-    set -euo pipefail; \
-    PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"; \
-    PGLIB="$("$PG_CONFIG" --pkglibdir)"; \
-    PGEXT="$("$PG_CONFIG" --sharedir)/extension"; \
-    git clone --branch "${PG_MOONCAKE_VERSION}" --depth 1 https://github.com/Mooncake-Labs/pg_mooncake.git /tmp/pg_mooncake; \
-    cd /tmp/pg_mooncake; \
-    git submodule update --init --recursive --depth 1 moonlink pg_duckdb; \
-    PGRX_VER=$(sed -n 's/^pgrx = "=\{0,1\}\([^"]*\)"/\1/p' Cargo.toml | head -n1); \
-    if [ -z "$PGRX_VER" ]; then \
-      echo "Failed to detect pgrx version from pg_mooncake Cargo.toml" >&2; \
-      exit 1; \
-    fi; \
-    echo "[pgmooncake-builder] Installing cargo-pgrx@${PGRX_VER} with stable toolchain..."; \
-    (cd /tmp && cargo +stable install --locked "cargo-pgrx@${PGRX_VER}"); \
-    cargo +stable pgrx init "--pg${PG_MAJOR}" "$PG_CONFIG"; \
-    rustup toolchain install; \
-    echo "[pgmooncake-builder] Building bundled pg_duckdb..."; \
-    make pg_duckdb "PG_VERSION=pg${PG_MAJOR}" "PG_CONFIG=${PG_CONFIG}"; \
-    echo "[pgmooncake-builder] Building pg_mooncake package..."; \
-    make package "PG_VERSION=pg${PG_MAJOR}" "PG_CONFIG=${PG_CONFIG}"; \
-    mkdir -p /tmp/pgmooncake-stage/lib /tmp/pgmooncake-stage/extension; \
-    for lib in pg_duckdb.so libduckdb.so; do \
-      if [ -f "${PGLIB}/${lib}" ]; then \
-        install -m 0755 "${PGLIB}/${lib}" "/tmp/pgmooncake-stage/lib/${lib}"; \
-        strip --strip-unneeded "/tmp/pgmooncake-stage/lib/${lib}" || true; \
-      fi; \
-    done; \
-    cp -a "${PGEXT}"/pg_duckdb* /tmp/pgmooncake-stage/extension/; \
-    PKG_ROOT="/tmp/pg_mooncake/target/release/pg_mooncake-pg${PG_MAJOR}"; \
-    MC_SO=$(find "$PKG_ROOT" -name 'pg_mooncake.so' | head -n1); \
-    if [ -z "$MC_SO" ]; then \
-      echo "pg_mooncake.so not found under ${PKG_ROOT}" >&2; \
-      exit 1; \
-    fi; \
-    install -m 0755 "$MC_SO" /tmp/pgmooncake-stage/lib/pg_mooncake.so; \
-    strip --strip-unneeded /tmp/pgmooncake-stage/lib/pg_mooncake.so || true; \
-    MC_EXT_DIR=$(dirname "$(find "$PKG_ROOT" -name 'pg_mooncake.control' | head -n1)"); \
-    cp -a "${MC_EXT_DIR}"/pg_mooncake* /tmp/pgmooncake-stage/extension/; \
-    : > /tmp/pgmooncake-stage/runtime-apt-deps.txt; \
-    echo "libcurl4t64" >> /tmp/pgmooncake-stage/runtime-apt-deps.txt; \
-    for target_so in /tmp/pgmooncake-stage/lib/*.so; do \
-      while IFS= read -r line; do \
-        if echo "$line" | grep -q "not found"; then \
-          echo "Unresolved shared library dependency in ${target_so}: $line" >&2; \
-          exit 1; \
-        fi; \
-        lib_path=$(echo "$line" | sed -n 's/.*=>[[:space:]]*\(\/[^[:space:]]*\).*/\1/p'); \
-        if [ -n "$lib_path" ] && [[ "$lib_path" != /tmp/pgmooncake-stage/* ]]; then \
-          real_path=$(readlink -f "$lib_path" 2>/dev/null || echo "$lib_path"); \
-          for cand in "$lib_path" "$real_path" "/usr${lib_path}" "${lib_path#/usr}" "/usr${real_path}" "${real_path#/usr}"; do \
-            pkg=$(dpkg -S "$cand" 2>/dev/null | head -n1 | cut -d: -f1 || true); \
-            if [ -n "$pkg" ]; then \
-              echo "$pkg" >> /tmp/pgmooncake-stage/runtime-apt-deps.txt; \
-              break; \
-            fi; \
-          done; \
-        fi; \
-      done < <(LD_LIBRARY_PATH="/tmp/pgmooncake-stage/lib:${PGLIB}" ldd "$target_so"); \
-    done; \
-    sort -u -o /tmp/pgmooncake-stage/runtime-apt-deps.txt /tmp/pgmooncake-stage/runtime-apt-deps.txt; \
-    cat /tmp/pgmooncake-stage/runtime-apt-deps.txt; \
-    ls -lh /tmp/pgmooncake-stage/lib; \
-    rm -rf /tmp/pg_mooncake
-
-# ==============================================================================
 # Stage 3: Pure PG 18 + pg_yaap runtime target (`docker build --target runtime`)
 # ==============================================================================
 FROM ubuntu:${UBUNTU_VERSION} AS runtime
@@ -447,62 +334,19 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 COPY --from=pgduckdb-downloader /tmp/pgduckdb-stage/lib/pg_duckdb.so "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"
 COPY --from=pgduckdb-downloader /tmp/pgduckdb-stage/extension/ "/usr/share/postgresql/${PG_MAJOR}/extension/"
-COPY --from=pgduckdb-downloader /tmp/pgduckdb-stage/ /opt/pg_yaap/ext_bundles/pg_duckdb/
 
 RUN ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" \
  && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" | grep -q "not found"; then \
       echo "Missing runtime shared library for pg_duckdb.so!" >&2; \
       exit 1; \
-    fi \
- && printf 'pg_duckdb\n' > /opt/pg_yaap/ext_bundles/.active
-
-FROM pgduckdb-${WITH_PG_DUCKDB} AS with-pgduckdb
-
-# ==============================================================================
-# Stage 4d (optional): pg_mooncake bundle (`WITH_PG_MOONCAKE=1`)
-#   Archived under /opt/pg_yaap/ext_bundles/pg_mooncake so it coexists cleanly
-#   with upstream pg_duckdb. Switch at runtime via `pg_yaap_switch_ext`.
-# ==============================================================================
-FROM with-pgduckdb AS pgmooncake-0
-
-FROM with-pgduckdb AS pgmooncake-1
-
-ARG PG_MAJOR
-ARG WITH_PG_DUCKDB
-
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-
-COPY --from=pgmooncake-builder /tmp/pgmooncake-stage/lib/ /opt/pg_yaap/ext_bundles/pg_mooncake/lib/
-COPY --from=pgmooncake-builder /tmp/pgmooncake-stage/extension/ /opt/pg_yaap/ext_bundles/pg_mooncake/extension/
-COPY --from=pgmooncake-builder /tmp/pgmooncake-stage/runtime-apt-deps.txt /tmp/pgmooncake-runtime-apt-deps.txt
-COPY docker/common/switch_ext.sh /opt/pg_yaap/bin/switch_ext.sh
-
-RUN chmod 0755 /opt/pg_yaap/bin/switch_ext.sh \
- && ln -sfn /opt/pg_yaap/bin/switch_ext.sh /usr/local/bin/pg_yaap_switch_ext \
- && mapfile -t MC_DEPS < /tmp/pgmooncake-runtime-apt-deps.txt \
- && apt-get update \
- && apt-get install -y --no-install-recommends ${MC_DEPS[@]+"${MC_DEPS[@]}"} \
- && rm -rf /tmp/pgmooncake-runtime-apt-deps.txt /var/lib/apt/lists/* \
- && install -d -o postgres -g postgres -m 0700 "/var/lib/postgresql/${PG_MAJOR}/mooncake" \
- && for so in /opt/pg_yaap/ext_bundles/pg_mooncake/lib/*.so; do \
-      LD_LIBRARY_PATH="/opt/pg_yaap/ext_bundles/pg_mooncake/lib:/usr/lib/postgresql/${PG_MAJOR}/lib" ldd "$so"; \
-      if LD_LIBRARY_PATH="/opt/pg_yaap/ext_bundles/pg_mooncake/lib:/usr/lib/postgresql/${PG_MAJOR}/lib" ldd "$so" | grep -q "not found"; then \
-        echo "Missing runtime shared library for ${so}!" >&2; \
-        exit 1; \
-      fi; \
-    done \
- && if [ "${WITH_PG_DUCKDB}" = "0" ]; then \
-      /usr/local/bin/pg_yaap_switch_ext pg_mooncake; \
     fi
 
-FROM pgmooncake-${WITH_PG_MOONCAKE} AS final
+FROM pgduckdb-${WITH_PG_DUCKDB} AS final
 
 ARG WITH_TPCH
 ARG WITH_TPCDS
 ARG WITH_PG_DUCKDB
-ARG WITH_PG_MOONCAKE
 
 LABEL org.pg_yaap.with_tpch="${WITH_TPCH}" \
       org.pg_yaap.with_tpcds="${WITH_TPCDS}" \
-      org.pg_yaap.with_pg_duckdb="${WITH_PG_DUCKDB}" \
-      org.pg_yaap.with_pg_mooncake="${WITH_PG_MOONCAKE}"
+      org.pg_yaap.with_pg_duckdb="${WITH_PG_DUCKDB}"
