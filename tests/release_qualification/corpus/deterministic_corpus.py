@@ -297,10 +297,12 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
         DiffCase("fb_system_col_ctid", "expected_fallback", "SELECT ctid, id FROM rq.one_t", expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_volatile_random", "expected_fallback", "SELECT COUNT(*) FROM rq.one_t WHERE random() >= 0", expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_srf_generate_series", "expected_fallback", "SELECT x FROM generate_series(1, 5) AS x ORDER BY x", ordered=True, expected_mode="expected_fallback", strict_fallback=True),
-        DiffCase("fb_wide_numeric_50", "expected_fallback", "SELECT id, huge FROM rq.wide_numeric_t ORDER BY id", ordered=True, expected_mode="expected_fallback", strict_fallback=True),
-        DiffCase("fb_strict_numeric_avg", "expected_fallback", "SELECT AVG(d18) FROM rq.type_extremes WHERE id IN (3, 4, 5)", expected_mode="expected_fallback", strict_fallback=True),
-        DiffCase("fb_strict_numeric_div", "expected_fallback", "SELECT d18 / 3.000::numeric(10,3) FROM rq.type_extremes WHERE id = 5", expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_security_barrier_view", "expected_fallback", "SELECT COUNT(*), SUM(val) FROM rq.sec_barrier_v", expected_mode="expected_fallback", strict_fallback=True),
+
+        # --- Exact VARNUMERIC parity (supported natively in strict mode) ---
+        DiffCase("varnumeric_wide_50", "type_extremes", "SELECT id, huge FROM rq.wide_numeric_t ORDER BY id", ordered=True, expected_mode="yaap"),
+        DiffCase("varnumeric_strict_avg", "type_extremes", "SELECT AVG(d18) FROM rq.type_extremes WHERE id IN (3, 4, 5)", expected_mode="yaap"),
+        DiffCase("varnumeric_strict_div", "type_extremes", "SELECT d18 / 3.000::numeric(10,3) FROM rq.type_extremes WHERE id = 5", expected_mode="yaap"),
 
         # --- Mini TPC-H correctness queries (small deterministic dataset) ---
         DiffCase(
