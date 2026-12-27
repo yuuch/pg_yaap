@@ -1049,11 +1049,16 @@ DecorrelateDependentJoin::PushDownJoin(
 
 	std::set<size_t> semi_join_hidden_tables;
 	std::map<std::pair<size_t, size_t>, ColumnBinding> semi_join_replacements;
-	if (!BuildSemiJoinVisibleBindingReplacements(*join, semi_join_hidden_tables, semi_join_replacements) ||
-		!RewriteSemiJoinExpressionsToVisibleOutputs(
-			semi_join_hidden_tables, semi_join_replacements, join->conditions, true)) {
+	if (!BuildSemiJoinVisibleBindingReplacements(*join, semi_join_hidden_tables, semi_join_replacements)) {
 		return false;
 	}
+	/*
+	 * Do NOT rewrite join->conditions through semi_join_replacements:
+	 * join->conditions is the predicate connecting children[0] (visible) and
+	 * children[1] (hidden). Rewriting it with drop_tautologies=true turns
+	 * "left.x = right.y" into "left.x = left.x" and deletes the join predicate,
+	 * breaking correlated EXISTS plans (e.g. DataFusion subquery*.slt).
+	 */
 
 	bool left_has_correlation = SubtreeHasCorrelatedReferences(plan->children[0].get(), allowed_tables);
 	bool right_has_correlation = SubtreeHasCorrelatedReferences(plan->children[1].get(), allowed_tables);
