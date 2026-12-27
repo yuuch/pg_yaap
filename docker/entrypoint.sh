@@ -28,11 +28,7 @@ has_tpcds() {
 }
 
 has_pg_duckdb() {
-  [[ -f "/usr/share/postgresql/${PG_MAJOR}/extension/pg_duckdb.control" || -d /opt/pg_yaap/ext_bundles/pg_duckdb ]]
-}
-
-has_pg_mooncake() {
-  [[ -d /opt/pg_yaap/ext_bundles/pg_mooncake ]]
+  [[ -f "/usr/share/postgresql/${PG_MAJOR}/extension/pg_duckdb.control" ]]
 }
 
 require_component() {
@@ -48,7 +44,6 @@ require_component() {
 usage() {
   local components=("Ubuntu 24.04" "PostgreSQL ${PG_MAJOR}" "pg_yaap")
   if has_pg_duckdb; then components+=("pg_duckdb"); fi
-  if has_pg_mooncake; then components+=("pg_mooncake"); fi
   if has_tpch; then components+=("TPC-H"); fi
   if has_tpcds; then components+=("TPC-DS"); fi
   if command -v tpcgen-cli >/dev/null 2>&1; then components+=("tpcgen-cli"); fi
@@ -77,11 +72,6 @@ EOF
                                run TPC-DS benchmark (default: isolated restart comparison;
                                use --yaap-only for pg_yaap only)
   load-tpcds [options]         Stream & load TPC-DS data into PGDATA without running queries
-EOF
-  fi
-  if has_pg_mooncake; then
-    cat <<'EOF'
-  pg_yaap_switch_ext <mode>    Switch active extension bundle (pg_duckdb | pg_mooncake | status; run as root)
 EOF
   fi
   cat <<'EOF'
