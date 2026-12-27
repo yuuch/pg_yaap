@@ -189,11 +189,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '1'
-            leader_participation: 'on'
             jit: 'off'
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '0'
           - shard: force_strict_w2
@@ -201,35 +198,26 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '2'
-            leader_participation: 'off'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '1'
-          - shard: force_strict_w4_leader
+          - shard: force_strict_w4
             build_kind: release
             routing_mode: force
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'on'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '2'
-          - shard: force_strict_w4_nopp
+          - shard: force_strict_w4_nojit
             build_kind: release
             routing_mode: force
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'off'
-            jit: auto
+            jit: 'off'
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'off'
             exclude_catalog: 'true'
             seed_offset: '3'
           # Group 2: Tight Spill & Memory Pressure (4 shards)
@@ -238,11 +226,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '1'
-            leader_participation: 'on'
             jit: 'off'
-            memory_limit: '64'
-            memory_soft_limit: '1'
-            hash_join_partition_probe: 'on'
+            memory_limit: '16'
             exclude_catalog: 'true'
             seed_offset: '4'
           - shard: force_spill_strict_w4
@@ -250,11 +235,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'on'
             jit: auto
-            memory_limit: '64'
-            memory_soft_limit: '1'
-            hash_join_partition_probe: 'on'
+            memory_limit: '16'
             exclude_catalog: 'true'
             seed_offset: '5'
           - shard: force_spill_bounded_w2
@@ -262,23 +244,17 @@ jobs:
             routing_mode: force
             numeric_mode: bounded
             workers: '2'
-            leader_participation: 'on'
             jit: auto
-            memory_limit: '64'
-            memory_soft_limit: '1'
-            hash_join_partition_probe: 'on'
+            memory_limit: '16'
             exclude_catalog: 'true'
             seed_offset: '6'
-          - shard: force_spill_bounded_w4_nopp
+          - shard: force_spill_bounded_w4
             build_kind: release
             routing_mode: force
             numeric_mode: bounded
             workers: '4'
-            leader_participation: 'off'
             jit: auto
-            memory_limit: '64'
-            memory_soft_limit: '1'
-            hash_join_partition_probe: 'off'
+            memory_limit: '16'
             exclude_catalog: 'true'
             seed_offset: '7'
           # Group 3: Debug + Assertions (4 shards)
@@ -287,11 +263,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '2'
-            leader_participation: 'off'
             jit: 'off'
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '8'
           - shard: debug_strict_w4_spill
@@ -299,11 +272,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'on'
             jit: 'off'
-            memory_limit: '64'
-            memory_soft_limit: '1'
-            hash_join_partition_probe: 'off'
+            memory_limit: '16'
             exclude_catalog: 'true'
             seed_offset: '9'
           - shard: debug_bounded_w2
@@ -311,11 +281,8 @@ jobs:
             routing_mode: force
             numeric_mode: bounded
             workers: '2'
-            leader_participation: 'on'
             jit: 'off'
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '10'
           - shard: debug_catalog_w2
@@ -323,11 +290,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '2'
-            leader_participation: 'on'
             jit: 'off'
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'false'
             seed_offset: '11'
           # Group 4: Bounded Numeric, Release Catalog & Auto Routing (4 shards)
@@ -336,23 +300,17 @@ jobs:
             routing_mode: force
             numeric_mode: bounded
             workers: '2'
-            leader_participation: 'off'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '12'
-          - shard: force_bounded_w4_nopp
+          - shard: force_bounded_w4
             build_kind: release
             routing_mode: force
             numeric_mode: bounded
             workers: '4'
-            leader_participation: 'on'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'off'
             exclude_catalog: 'true'
             seed_offset: '13'
           - shard: force_catalog_release_w4
@@ -360,11 +318,8 @@ jobs:
             routing_mode: force
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'on'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'false'
             seed_offset: '14'
           - shard: auto_strict_w4
@@ -372,11 +327,8 @@ jobs:
             routing_mode: auto
             numeric_mode: strict
             workers: '4'
-            leader_participation: 'on'
             jit: auto
             memory_limit: '256'
-            memory_soft_limit: '-1'
-            hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
             seed_offset: '15'
 
@@ -467,11 +419,8 @@ jobs:
             --routing-mode "${{ matrix.routing_mode }}" \
             --numeric-mode "${{ matrix.numeric_mode }}" \
             --workers "${{ matrix.workers }}" \
-            --leader-participation "${{ matrix.leader_participation }}" \
             --jit "${{ matrix.jit }}" \
             --memory-limit "${{ matrix.memory_limit }}" \
-            --memory-soft-limit "${{ matrix.memory_soft_limit }}" \
-            --hash-join-partition-probe "${{ matrix.hash_join_partition_probe }}" \
             --core-dir /tmp/sqlsmith_cores \
             --minimize-top-k 10 \
             --output-dir "$PWD/sqlsmith-out-${{ matrix.shard }}" \

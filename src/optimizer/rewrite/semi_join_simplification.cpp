@@ -335,8 +335,103 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 					bound_or_recurse_side(node->children[1], right_needed, right_corr_outer);
 					return;
 				}
+				auto all_conds_safe = [&]() {
+					for (const auto &c : j->conditions)
+					{
+						if (!IsGuaranteedNonThrowingOptimizerExpr(c.get()))
+							return false;
+					}
+					return true;
+				};
+				if ((j->join_type == JOIN_LEFT || j->join_type == JOIN_RIGHT) &&
+					!j->dependent &&
+					node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+				{
+					std::set<size_t> right_tables;
+					CollectExposedOutputTables(node->children[1].get(), right_tables);
+					const size_t nullable_side = (j->join_type == JOIN_LEFT) ? 1u : 0u;
+					const size_t preserved_side = 1u - nullable_side;
+					const std::set<size_t> &nullable_tables =
+						(nullable_side == 0u) ? left_tables : right_tables;
+					bool nullable_needed_above = false;
+					for (size_t t : nullable_tables)
+					{
+						if (required_tables_above.count(t) > 0)
+						{
+							nullable_needed_above = true;
+							break;
+						}
+					}
+					const std::set<size_t> &nullable_corr_outer =
+						(nullable_side == 1u) ? right_corr_outer : correlated_outer_tables;
+					if (!nullable_needed_above &&
+						all_conds_safe() &&
+						!SubtreeContainsDelimGet(node->children[nullable_side].get()) &&
+						!SubtreeReferencesAnyTable(node->children[nullable_side].get(), nullable_corr_outer) &&
+						IsSubplanGuaranteedNonThrowing(node->children[nullable_side].get(), true))
+					{
+						node = std::move(node->children[preserved_side]);
+						changed = true;
+						BoundUnusedDuplicateInsensitiveBranches(
+							node, required_tables_above, correlated_outer_tables, changed);
+						return;
+					}
+					return;
+				}
 				if (j->join_type != JOIN_INNER)
 					return;
+				if (!j->dependent &&
+					node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					all_conds_safe())
+				{
+					std::set<size_t> right_tables;
+					CollectExposedOutputTables(node->children[1].get(), right_tables);
+					bool left_needed_above = false;
+					for (size_t t : left_tables)
+					{
+						if (required_tables_above.count(t) > 0)
+						{
+							left_needed_above = true;
+							break;
+						}
+					}
+					bool right_needed_above = false;
+					for (size_t t : right_tables)
+					{
+						if (required_tables_above.count(t) > 0)
+						{
+							right_needed_above = true;
+							break;
+						}
+					}
+					if (!right_needed_above || !left_needed_above)
+					{
+						if (!left_needed_above && right_needed_above)
+						{
+							std::swap(node->children[0], node->children[1]);
+							left_tables = std::move(right_tables);
+						}
+						j->join_type = JOIN_SEMI;
+						changed = true;
+						std::set<size_t> left_needed;
+						for (size_t t : left_tables)
+						{
+							if (needed.count(t) > 0)
+								left_needed.insert(t);
+						}
+						std::set<size_t> post_right_tables;
+						CollectExposedOutputTables(node->children[1].get(), post_right_tables);
+						std::set<size_t> right_needed;
+						for (size_t t : post_right_tables)
+						{
+							if (needed.count(t) > 0)
+								right_needed.insert(t);
+						}
+						bound_or_recurse_side(node->children[0], left_needed, correlated_outer_tables);
+						bound_or_recurse_side(node->children[1], right_needed, right_corr_outer);
+						return;
+					}
+				}
 			}
 			for (size_t s = 0; s < 2; ++s)
 			{

@@ -6080,6 +6080,115 @@ ANALYZE r518_win_part;
         workers_list=(1, 2),
     )
 
+    # Run 51974371412 (#225-#228):
+    # (#225) Statically-empty sibling with a PG scalar function in projection
+    # (current_database()) must still be recognized as non-throwing so
+    # EmptyResultPullup kills the sibling dummy-rooted EXISTS gate.
+    assert_parity(
+        'r5197_issue225_empty_sibling_proj_kills_exists_factorial_gate',
+        'SELECT subq_0.c0, subq_0.c1 '
+        'FROM (SELECT pg_catalog.current_database() AS c0, id AS c1 '
+        '      FROM r511_a WHERE payload IS NOT NULL) AS subq_0, '
+        '     LATERAL (SELECT val AS c0 FROM r511_b WHERE FALSE LIMIT 10) AS subq_1 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE (SELECT pg_catalog.variance(qty) FROM r511_c) >= '
+        '        pg_catalog.factorial(CAST(ref_1.val * 50 AS int8)) '
+        '  LIMIT 5'
+        ');',
+        expect_yaap=True,
+        extra_setup=force_strict + "SET statement_timeout = '5000ms';\n",
+        workers_list=(1, 2),
+    )
+    # (#226) SingleJoinPlacement must push a safe uncorrelated JOIN_SINGLE +
+    # non-throwing filter below an inner LogicalFilter so selective scalar
+    # subquery predicates prune before expensive cross-product/factorial filters.
+    assert_parity(
+        'r5197_issue226_single_join_filter_pushed_below_inner_filter',
+        'SELECT subq_1.c0, subq_1.c1 '
+        'FROM ('
+        '  SELECT a.val AS c0, b.id AS c1 '
+        '  FROM r511_a AS a, '
+        '       LATERAL (SELECT b0.id, b0.val FROM r511_b AS b0 '
+        '                WHERE EXISTS (SELECT 1 FROM r511_r LIMIT 5)) AS b '
+        '  WHERE CASE WHEN (SELECT min(id) FROM r511_ext) > b.val AND FALSE '
+        '             THEN (SELECT max(s_acctbal) FROM r511_sup) '
+        '             ELSE (SELECT s_acctbal FROM r511_sup ORDER BY id LIMIT 1) END '
+        '        >= pg_catalog.factorial(CAST(a.val * 50 AS int8)) '
+        ') AS subq_1 '
+        'WHERE (SELECT k FROM r511_r LIMIT 1 OFFSET 20) > subq_1.c0;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict + "SET statement_timeout = '5000ms';\n",
+        workers_list=(1, 4),
+    )
+    # (#227) Pure-outer branch-guarded uncorrelated JOIN_SINGLE inside COALESCE
+    # must use a LIMIT 1 DELIM_SCAN gate instead of multiplying |distinct(L)| x |S|
+    # (both for ungrouped-aggregate and multi-row/throwing scalar subqueries).
+    assert_parity(
+        'r5197_issue227_pure_outer_branch_guard_single_agg_no_blowup',
+        'SELECT ref_0.id '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE (SELECT status = \'F\' FROM r511_c ORDER BY id LIMIT 1) '
+        '        < COALESCE(CASE WHEN FALSE AND (ref_1.val = ref_0.id) '
+        '                        THEN TRUE ELSE NULL::boolean END, '
+        '                   (SELECT pg_catalog.bool_and(id > 0) FROM r511_c))'
+        ') ORDER BY ref_0.id LIMIT 10;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'r5197_issue227_pure_outer_branch_guard_single_short_circuits_dead_error',
+        'SELECT ref_0.id '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE COALESCE(ref_1.val = ref_0.id OR TRUE, '
+        '                 (SELECT (1 / 0) = 1 FROM r511_c))'
+        ') ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    assert_error(
+        'r5197_issue227_pure_outer_branch_guard_single_multi_row_raises_21000',
+        'SELECT NULL AS c7 '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE COALESCE(ref_1.val = ref_0.id OR NULL, '
+        '                 (SELECT id > 0 FROM r511_c))'
+        ');',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    # (#228) SemiJoinSimplification must run for JOIN_MARK (shape.has_mark_join),
+    # eliminate redundant RIGHT JOIN, cap unused arm with LIMIT 1, and convert
+    # inner delim-key join to JOIN_SEMI to prevent OOM / Cartesian explosion.
+    assert_error(
+        'r5197_issue228_mark_join_exists_semi_simplification_no_oom',
+        'SELECT pg_catalog.timestamp('
+        '  CAST((SELECT ts FROM r511_ext ORDER BY id LIMIT 1 OFFSET 2) AS timestamp), '
+        '  CAST(a.id AS int4)) '
+        'FROM r511_a AS a INNER JOIN r511_r AS r ON (a.id IS NOT NULL) '
+        'WHERE (r.k IS NULL) OR (CASE WHEN EXISTS ('
+        '  SELECT subq_0.c0, a.id, s1.k, ref_1.id '
+        '  FROM r511_r AS s1 RIGHT JOIN r511_a AS ref_1 ON (s1.k = ref_1.id), '
+        '       LATERAL (SELECT ref_1.id AS c0 FROM r511_c AS ref_2 '
+        '                WHERE ((SELECT ts FROM r511_ext ORDER BY id LIMIT 1 OFFSET 1) <> TIMESTAMP \'2025-01-01\') '
+        '                   OR (a.id IS NOT NULL)) AS subq_0 '
+        '  WHERE TRUE LIMIT 20'
+        ') THEN a.val ELSE a.val END IS NOT NULL);',
+        'precision must be between 0 and 6',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()

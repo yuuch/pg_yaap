@@ -658,13 +658,35 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCTERe
 	return physical;
 }
 
+static bool SubtreeHasPhysicalDelimScan(const PhysicalOperator *op) noexcept {
+	if (op == nullptr) {
+		return false;
+	}
+	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
+		return true;
+	}
+	for (const auto &ch : op->children) {
+		if (SubtreeHasPhysicalDelimScan(ch.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCrossProduct &op) {
 	if (op.children.size() != 2) {
 		throw std::runtime_error("LogicalCrossProduct expects two children");
 	}
 	auto left = CreatePlan(*op.children[0]);
 	auto right = CreatePlan(*op.children[1]);
+	const bool left_delim_gate = left->estimated_cardinality <= 1 &&
+								 SubtreeHasPhysicalDelimScan(left.get()) &&
+								 !SubtreeHasPhysicalDelimScan(right.get());
+	const bool right_delim_gate = right->estimated_cardinality <= 1 &&
+								  SubtreeHasPhysicalDelimScan(right.get()) &&
+								  !SubtreeHasPhysicalDelimScan(left.get());
 	if (!IsPhysicalDummyGateSubtree(left.get()) && !IsPhysicalDummyGateSubtree(right.get()) &&
+		!left_delim_gate && !right_delim_gate &&
 		(IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get()))) {
 		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), op.estimated_cardinality);
 	}
