@@ -2,7 +2,6 @@ extern "C" {
 #include "postgres.h"
 
 #include "datatype/timestamp.h"
-#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/ipc.h"
@@ -12,6 +11,7 @@ extern "C" {
 #include "postgres/compat/pg_compat.h"
 }
 
+#include "common/pg_interrupts.hpp"
 #include "vector/yaap_jit_shm_cache.hpp"
 
 #include <cstdlib>

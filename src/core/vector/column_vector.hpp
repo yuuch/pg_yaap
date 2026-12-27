@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <span>
 #include <type_traits>
 
 namespace yaap::core {
@@ -235,18 +234,6 @@ public:
 		return data_buf_.as<const T>();
 	}
 
-	/* Non-owning read-only span over `row_count` FLAT elements (empty if not FLAT or mismatched bank).
-	 * Callers must pass the chunk's logical/physical row count because ColumnVector tracks buffer capacity. */
-	template <ColumnVectorElement T>
-	inline std::span<const T> TryFlatSpan(uint16_t row_count) const noexcept
-	{
-		const T *ptr = TryFlatData<T>();
-		if (ptr == nullptr || row_count == 0)
-			return {};
-		assert(row_count <= capacity_);
-		return std::span<const T>{ptr, row_count};
-	}
-
 	/* Returns read-only payload buffer for FLAT or DICTIONARY (underlying dict domain) vectors
 	 * without triggering Copy-on-Write on shared buffers. */
 	template <ColumnVectorElement T>
@@ -256,16 +243,6 @@ public:
 		if (ptype_ != kBank || encoding_ == VecEncodingKind::CONSTANT || !data_buf_)
 			return nullptr;
 		return data_buf_.as<const T>();
-	}
-
-	template <ColumnVectorElement T>
-	inline std::span<const T> TryPayloadSpan(uint16_t elem_count) const noexcept
-	{
-		const T *ptr = TryPayloadData<T>();
-		if (ptr == nullptr || elem_count == 0)
-			return {};
-		assert(elem_count <= capacity_);
-		return std::span<const T>{ptr, elem_count};
 	}
 
 	/* Returns read-only flat data pointer without triggering Copy-on-Write on

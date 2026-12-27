@@ -81,13 +81,6 @@ struct SelectionVector {
 		return buf.as<uint16_t>();
 	}
 
-	inline std::span<uint16_t> mutable_view(VectorBufferPool &pool,
-											uint16_t capacity = kDefaultChunkCapacity,
-											uint16_t preserve_count = 0)
-	{
-		return std::span<uint16_t>{mutable_data(pool, capacity, preserve_count), capacity};
-	}
-
 	inline uint16_t operator[](uint16_t idx) const noexcept
 	{
 		assert(buf != nullptr && idx < count);
@@ -320,11 +313,6 @@ public:
 	inline const uint16_t *sel_rows() const noexcept
 	{
 		return has_selection ? sel.data() : nullptr;
-	}
-
-	inline std::span<const uint16_t> sel_view() const noexcept
-	{
-		return has_selection ? sel.view() : std::span<const uint16_t>{};
 	}
 
 	inline uint16_t *mutable_sel_rows(uint16_t preserve_count = 0)

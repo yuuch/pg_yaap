@@ -51,7 +51,7 @@ cd pg_yaap-offline
 | pg_yaap 源码 | 必需 | 当前仓库完整源码；带离线机器的架构应与目标 Linux 一致。 |
 | PostgreSQL 服务端安装 | 必需 | 必须是 Linux 上运行的 PostgreSQL。扩展链接到 PostgreSQL 提供的库和头文件。 |
 | `pg_config` 与 server development headers | 必需 | 使用目标实例对应版本的 `pg_config`。通常由 `postgresql-server-dev-<版本>` 包提供；发行版拆包名称有所不同。 |
-| C/C++ 编译器、Meson、Ninja | 必需 | C++17 编译器（GCC 或 Clang）、Meson、Ninja。推荐与目标系统一致的工具链。 |
+| C/C++ 编译器、Meson、Ninja | 必需 | C++20 编译器（GCC 或 Clang）、Meson、Ninja。推荐与目标系统一致的工具链。 |
 | PostgreSQL 内核源码 | 仅从源码构建 PostgreSQL 时需要 | CI 下载 PostgreSQL `REL_18_3` 源码并先构建安装 PostgreSQL；这不是构建扩展本身的必要条件。若要复现 CI 的 PostgreSQL 构建，应离线准备该 tag 的源码和 PostgreSQL 自身构建依赖。 |
 | LLVM | 条件需要 | `pg_config.h` 中定义 `USE_LLVM 1` 时，本扩展 Meson 配置会要求 `llvm-config` 并链接 LLVM ORC JIT；LLVM 版本/开发库须与 PostgreSQL 构建相容。若 PostgreSQL 未启用 LLVM，插件可不带 LLVM 编译，JIT deform 能力不可用。 |
 | TPC-H 数据 | 运行插件不需要 | 只在要复现分析查询或基准时需要。普通加载验证不需要业务数据。 |

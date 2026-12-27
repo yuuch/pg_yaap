@@ -1,11 +1,11 @@
 extern "C" {
 #include "postgres.h"
-#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
 #include "utils/elog.h"
 }
 
+#include "common/pg_interrupts.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 

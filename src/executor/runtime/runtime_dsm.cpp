@@ -1,7 +1,6 @@
 extern "C" {
 #include "postgres.h"
 
-#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/lwlock.h"
@@ -14,6 +13,7 @@ extern "C" {
 #include <new>
 #include <algorithm>
 
+#include "common/pg_interrupts.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"

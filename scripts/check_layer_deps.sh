@@ -819,7 +819,7 @@ STD_SYSTEM_HEADERS = {
     "cstdlib", "cstring", "ctime", "deque", "emmintrin.h", "errno.h",
     "exception", "fcntl.h", "functional", "immintrin.h", "initializer_list",
     "iterator", "limits", "list", "map", "memory", "mutex", "new",
-    "numeric", "optional", "pthread.h", "queue", "set", "source_location",
+    "numeric", "optional", "pthread.h", "queue", "set",
     "span", "sstream", "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
     "string", "string.h", "string_view", "sys/mman.h", "sys/resource.h",
     "sys/stat.h", "sys/time.h", "sys/types.h", "time.h", "tuple",

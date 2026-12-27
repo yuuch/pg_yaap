@@ -4,7 +4,6 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
-#include <span>
 
 namespace yaap::core::bitmask_util {
 
@@ -90,15 +89,6 @@ AnyNonZero(const uint8_t *__restrict bytes, uint16_t count) noexcept
 	uint8_t acc = 0;
 	for (uint16_t i = 0; i < count; ++i)
 		acc |= bytes[i];
-	return acc != 0;
-}
-
-inline bool
-AnyNonZero(std::span<const uint8_t> bytes) noexcept
-{
-	uint8_t acc = 0;
-	for (uint8_t b : bytes)
-		acc |= b;
 	return acc != 0;
 }
 

@@ -16,7 +16,6 @@
 #include "functions/function_registry.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "util/bitmask_util.hpp"
 #include "util/concepts.hpp"
 
 namespace {
@@ -454,13 +453,6 @@ TestCpp20ConceptsSpansAndBitHelpers()
 	static_assert(!RelocatablePod<std::string>);
 	static_assert(!RelocatablePod<PolyType>);
 	static_assert(!ArenaPod<OverAlignedPod, kCompiledPlanAlignment>);
-	static_assert(BitCastable<uint32_t, float>);
-	static_assert(BitCastable<uint64_t, double>);
-	static_assert(!BitCastable<uint32_t, double>);
-	static_assert(NativeArithmetic<int64_t>);
-	static_assert(NativeArithmetic<double>);
-	static_assert(!NativeArithmetic<bool>);
-	static_assert(!NativeArithmetic<std::string>);
 	static_assert(CoreAllocatorFor<CoreHostAllocator<int64_t>, int64_t>);
 	static_assert(ColumnVectorElement<int64_t>);
 	static_assert(ColumnVectorElement<YaapStringView>);
@@ -500,30 +492,14 @@ TestCpp20ConceptsSpansAndBitHelpers()
 	const RelSlice<uint64_t> empty_slice{};
 	assert(empty_slice.ResolveSpan(frozen.data(), frozen.size()).empty());
 
-	/* std::span on DataChunk, SelectionVector, ColumnVector, and bitmask_util */
+	/* std::span on DataChunk and SelectionVector */
 	auto chunk = std::make_unique<DataChunk<kDefaultChunkCapacity>>();
-	chunk->count = 4;
-	int64_t *col0 = chunk->int64_col(0);
-	col0[0] = 11; col0[1] = 22; col0[2] = 33; col0[3] = 44;
-	const std::span<const int64_t> col_span = chunk->col(0).TryFlatSpan<int64_t>(chunk->count);
-	assert(col_span.size() == 4 && col_span[0] == 11 && col_span[3] == 44);
-	assert(chunk->col(0).TryFlatSpan<int32_t>(chunk->count).empty());
-	assert(chunk->col(0).TryFlatSpan<int64_t>(0).empty());
-
 	const uint16_t sel_rows[] = {1, 3};
 	chunk->set_selection(std::span<const uint16_t>{sel_rows});
-	const std::span<const uint16_t> sel_view = chunk->sel_view();
+	const std::span<const uint16_t> sel_view = chunk->sel.view();
 	assert(sel_view.size() == 2 && sel_view[0] == 1 && sel_view[1] == 3);
-	auto mut_sel = chunk->sel.mutable_view(chunk->buffer_pool(), 4, 2);
-	assert(mut_sel.size() == 4 && mut_sel[0] == 1 && mut_sel[1] == 3);
 	chunk->clear_selection();
-	assert(chunk->sel_view().empty());
-
-	const uint8_t zeros[] = {0, 0, 0};
-	const uint8_t nonzero[] = {0, 2, 0};
-	assert(!bitmask_util::AnyNonZero(std::span<const uint8_t>{zeros}));
-	assert(bitmask_util::AnyNonZero(std::span<const uint8_t>{nonzero}));
-	assert(!bitmask_util::AnyNonZero(std::span<const uint8_t>{}));
+	assert(chunk->sel.view().empty());
 }
 
 }  // namespace

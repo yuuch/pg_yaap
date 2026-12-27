@@ -24,24 +24,6 @@ template <typename T, std::size_t MaxAlign = 64>
 concept ArenaPod = RelocatablePod<T> && (alignof(T) <= MaxAlign);
 
 /*
- * BitCastable: types satisfying std::bit_cast<To>(From) preconditions.
- */
-template <typename To, typename From>
-concept BitCastable =
-	sizeof(To) == sizeof(From) &&
-	std::is_trivially_copyable_v<To> &&
-	std::is_trivially_copyable_v<From>;
-
-/*
- * NativeArithmetic: built-in C++ numeric types (excluding bool).
- * Distinct from SQL NUMERIC / DECIMAL / __int128 types handled via YAAP type traits.
- */
-template <typename T>
-concept NativeArithmetic =
-	std::is_arithmetic_v<std::remove_cv_t<T>> &&
-	!std::same_as<std::remove_cv_t<T>, bool>;
-
-/*
  * CoreAllocatorFor: minimal interface contract for YAAP host-backed allocators
  * (e.g., CoreHostAllocator<T> and host memory-context allocators).
  * Does not require std::allocator semantics or alter arena/context lifetimes.

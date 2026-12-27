@@ -69,7 +69,7 @@ docker run --rm --shm-size=2g \
 
 ### 从源码构建
 
-需要 PostgreSQL 18 开发头文件和 `pg_config`、C++17 编译器、Meson 与 Ninja。显式启用可选 JIT provider 时还需要 LLVM 开发库。
+需要 PostgreSQL 18 开发头文件和 `pg_config`、C++20 编译器、Meson 与 Ninja。显式启用可选 JIT provider 时还需要 LLVM 开发库。
 
 ```bash
 meson setup build \

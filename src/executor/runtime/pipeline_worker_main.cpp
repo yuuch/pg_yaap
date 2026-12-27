@@ -7,7 +7,6 @@ extern "C" {
 #include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
-#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "tcop/tcopprot.h"
@@ -35,6 +34,7 @@ extern "C" {
 #include <cstring>
 #include <memory>
 
+#include "common/pg_interrupts.hpp"
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"

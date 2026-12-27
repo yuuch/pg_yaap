@@ -4,7 +4,6 @@ extern "C" {
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "executor/instrument.h"
-#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "portability/instr_time.h"
@@ -33,6 +32,7 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#include "common/pg_interrupts.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
