@@ -552,6 +552,11 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 		return TryParseNonParamLimitUInt64(e, parsed);
 	};
 
+	auto child_statically_empty = [&]() noexcept {
+		return op->children.size() == 1 && op->children[0] != nullptr &&
+			   IsSubtreeStaticallyEmpty(op->children[0].get(), /*check_contradictory_conjuncts=*/false);
+	};
+
 	switch (op->type)
 	{
 		case LogicalOperatorType::LOGICAL_GET:
@@ -559,28 +564,36 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 				return false;
 			break;
 		case LogicalOperatorType::LOGICAL_FILTER:
-			if (!all_safe(static_cast<const LogicalFilter *>(op)->expressions))
+			if (!child_statically_empty() &&
+				!all_safe(static_cast<const LogicalFilter *>(op)->expressions))
 				return false;
 			break;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (!all_safe(static_cast<const LogicalProjection *>(op)->expressions))
+			if (!child_statically_empty() &&
+				!all_safe(static_cast<const LogicalProjection *>(op)->expressions))
 				return false;
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
+			if ((!agg->groups.empty() && child_statically_empty()))
+				break;
 			if (!all_safe(agg->groups) || !all_safe(agg->expressions))
 				return false;
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT:
-			if (!all_safe(static_cast<const LogicalDistinct *>(op)->expressions))
+			if (!child_statically_empty() &&
+				!all_safe(static_cast<const LogicalDistinct *>(op)->expressions))
 				return false;
 			break;
 		case LogicalOperatorType::LOGICAL_ORDER:
-			for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
+			if (!child_statically_empty())
 			{
-				if (!IsGuaranteedNonThrowingOptimizerExpr(o.expression.get()))
-					return false;
+				for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
+				{
+					if (!IsGuaranteedNonThrowingOptimizerExpr(o.expression.get()))
+						return false;
+				}
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_WINDOW: {

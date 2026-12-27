@@ -548,11 +548,29 @@ YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
 
 	YaapSegmentedRowHandle local_handle{};
 	YaapSegmentedRowHandle *handle_ptr = out_handle != nullptr ? out_handle : &local_handle;
-	const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
-		return YaapSegmentedTdcAppendWithHeap(
-			dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
-	});
-	if (appended)
+	auto try_append_catch_oom = [&](bool allow_oom_retry) -> bool {
+		try
+		{
+			return yaap::postgres::InvokePgKernelCall([&]() {
+				return YaapSegmentedTdcAppendWithHeap(
+					dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
+			});
+		}
+		catch (const yaap::postgres::PgKernelErrorException &e)
+		{
+			if (allow_oom_retry && e.sqlerrcode() == ERRCODE_OUT_OF_MEMORY)
+				return false;
+			throw;
+		}
+	};
+
+	const bool has_tier1 = (opts.spill_fileset != nullptr || static_cast<bool>(opts.on_oom_reclaim));
+	const bool has_tier2 =
+		(buffer_state != nullptr && opts.spill_fileset != nullptr &&
+		 opts.arena_evict_bytes > 0 &&
+		 (DsaPointerIsValid(opts.large_arena_dp) || DsaPointerIsValid(opts.std_arena_dp)));
+
+	if (try_append_catch_oom(has_tier1 || has_tier2))
 		return;
 
 	/* Tier 1 OOM fallback: seal + spill own active tail, invoke caller victim
@@ -569,17 +587,11 @@ YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
 		/*stop_when_under_soft_limit=*/false,
 		opts.shared_spill, /*seal_active=*/false);
 
-	const bool retried = yaap::postgres::InvokePgKernelCall([&]() {
-		return YaapSegmentedTdcAppendWithHeap(
-			dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
-	});
-	if (retried)
+	if (try_append_catch_oom(has_tier2))
 		return;
 
 	/* Tier 2 OOM fallback: evict published segments from shared arenas. */
-	if (buffer_state != nullptr && opts.spill_fileset != nullptr &&
-	    opts.arena_evict_bytes > 0 &&
-	    (DsaPointerIsValid(opts.large_arena_dp) || DsaPointerIsValid(opts.std_arena_dp)))
+	if (has_tier2)
 	{
 		(void) YaapSegmentEvictFromArenas(
 			dsa, buffer_state, opts.large_arena_dp, opts.std_arena_dp,

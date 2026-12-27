@@ -335,6 +335,10 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 	spill_opts.file_prefix_tag = "materialize";
 	spill_opts.shared_spill = local_spill;
 	spill_opts.rotate_policy = buffer::YaapSegmentedTdcRotatePolicy::SINGLE_ON_SOFT_LIMIT;
+	spill_opts.large_arena_dp = ctx.control != nullptr
+		? ctx.control->large_shared_segment_arena_root : InvalidDsaPointer;
+	spill_opts.std_arena_dp = ctx.control != nullptr
+		? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
 	spill_opts.oom_err_msg = "materialize memory budget exhausted";
 	for (uint16_t i = 0; i < in.count; ++i)
 	{
