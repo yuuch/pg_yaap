@@ -25,8 +25,8 @@ WHERE o_orderdate >= date '2024-07-01'
 GROUP BY o_region
 ORDER BY o_region;
 
--- Execute via YAAP; server LOG emits "pg_yaap_path: path=pipeline detail=yaap_pipeline":
-SET pg_yaap.trace_execution_path = on;
+-- Execute via YAAP; debug1 output emits "pg_yaap_path: path=pipeline detail=yaap_pipeline":
+SET client_min_messages = debug1;
 SELECT o_region, count(*) AS order_cnt, sum(o_totalprice) AS total_revenue
 FROM orders_demo
 WHERE o_orderdate >= date '2024-07-01'
@@ -57,7 +57,6 @@ The `EXPLAIN` plan indicates whether the YAAP optimizer was selected. The execut
 |---|---|---|
 | `pg_yaap.enabled` | `on` | Enable YAAP for eligible queries |
 | `pg_yaap.parallel_max_workers` | `4` | Maximum workers requested per query |
-| `pg_yaap.leader_participation` | `off` | Allow the leader to participate in execution |
 | `pg_yaap.memory_limit` | `256MB` | Shared operator payload budget; not a whole-query or process RSS limit |
 
 See the [configuration reference](configuration.md) for the full list and details. LLVM tuple-deformation JIT is optional: with the default `pg_yaap.jit = auto`, unavailable JIT uses the generic deformer; `pg_yaap.jit = required` instead raises an error when JIT is unavailable.

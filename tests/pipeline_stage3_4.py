@@ -89,11 +89,8 @@ def main():
                      f'JOIN {SCHEMA}.hj_b b ON a.id = b.id ORDER BY a.id LIMIT 200;')
             res = check_parity(
                 results, 'partial-hybrid-req4-ready1', query,
-                workers=4, memory='64MB',
-                extra=("SET pg_yaap.memory_soft_limit='1MB'; "
-                       "SET pg_yaap.hash_join_partition_probe=on; "
-                       "SET pg_yaap.trace_execution_path=on; "
-                       "SET client_min_messages=log; "))
+                workers=4, memory='16MB',
+                extra="SET client_min_messages=debug1; ")
             assert 'workers requested=4 ready=1' in res.stderr, res.stderr
             rec = {'case': 'partial-hybrid-verified-ready-1', 'pass': True}
             results.append(rec)
@@ -143,8 +140,7 @@ def main():
         for w in (1, 4):
             check_parity(
                 results, f'materialize-spill-w{w}', mat_q,
-                workers=w, memory='64MB',
-                extra="SET pg_yaap.memory_soft_limit='1MB'; ")
+                workers=w, memory='16MB')
 
         # 4. Hybrid HashJoin + independent READY branches under tight budget.
         indep_q = (
@@ -159,8 +155,7 @@ def main():
         for w in (1, 4):
             check_parity(
                 results, f'hybrid-independent-branches-w{w}', indep_q,
-                workers=w, memory='64MB',
-                extra="SET pg_yaap.memory_soft_limit='1MB'; SET pg_yaap.hash_join_partition_probe=on; ")
+                workers=w, memory='16MB')
 
         # 5. PG lifecycle boundaries: EXPLAIN, EXPLAIN ANALYZE, cursors (forward & scroll).
         exp_res = runtime.run(runtime.setup(4, '256MB') + f'EXPLAIN SELECT count(*) FROM {SCHEMA}.hj_a;')
@@ -192,7 +187,7 @@ def main():
         proc = subprocess.Popen(
             runtime.BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
-        proc.stdin.write(runtime.setup(4, '64MB') + "SET pg_yaap.memory_soft_limit='1MB'; " + slow_q)
+        proc.stdin.write(runtime.setup(4, '16MB') + slow_q)
         proc.stdin.close()
         proc.stdin = None
         saw_worker = False

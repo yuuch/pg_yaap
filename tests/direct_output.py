@@ -75,47 +75,47 @@ def main():
         # 1. 4-worker streaming wide rows under tight memory_limit & work_mem without temp spills.
         wide_sql = 'SELECT id, num_val, c1, c2 FROM wide_items;'
         wide_expected = multiset_digest(checked(setup + 'SET pg_yaap.enabled=off; ' + wide_sql))
-        for lp in ('on', 'off'):
+        for workers in (0, 4):
             checked('SELECT pg_stat_force_next_flush();')
             temp_before = int(checked("SELECT coalesce(temp_files, 0) FROM pg_stat_database WHERE datname = current_database();").strip())
             res = run(
                 setup +
-                f"SET pg_yaap.parallel_max_workers=4; SET pg_yaap.leader_participation={lp}; "
+                f"SET pg_yaap.parallel_max_workers={workers}; "
                 "SET pg_yaap.memory_limit='64MB'; SET work_mem='64kB'; "
                 "SET log_temp_files=0; SET client_min_messages=log; " + wide_sql
             )
             if res.returncode:
-                raise AssertionError(f'wide streaming failed (lp={lp}): {res.stderr}')
+                raise AssertionError(f'wide streaming failed (w={workers}): {res.stderr}')
             if 'temporary file:' in res.stderr:
-                raise AssertionError(f'wide streaming spilled temp file (lp={lp}): {res.stderr[-2000:]}')
+                raise AssertionError(f'wide streaming spilled temp file (w={workers}): {res.stderr[-2000:]}')
             checked('SELECT pg_stat_force_next_flush();')
             temp_after = int(checked("SELECT coalesce(temp_files, 0) FROM pg_stat_database WHERE datname = current_database();").strip())
             if temp_after != temp_before:
-                raise AssertionError(f'pg_stat_database temp_files increased (lp={lp}): {temp_before} -> {temp_after}')
+                raise AssertionError(f'pg_stat_database temp_files increased (w={workers}): {temp_before} -> {temp_after}')
             got = multiset_digest(res.stdout)
             if got != wide_expected:
-                raise AssertionError(f'wide streaming parity mismatch (lp={lp}): expected={wide_expected} got={got}')
+                raise AssertionError(f'wide streaming parity mismatch (w={workers}): expected={wide_expected} got={got}')
 
         # 2. Oversized single varlena row (>256KB) emitted from background workers (ring grow + shrink).
         big_sql = 'SELECT id, length(big_txt), md5(big_txt) FROM oversized_items;'
         big_expected = multiset_digest(checked(setup + 'SET pg_yaap.enabled=off; ' + big_sql))
         big_actual = checked(
             setup +
-            'SET pg_yaap.parallel_max_workers=2; SET pg_yaap.leader_participation=off; ' + big_sql
+            'SET pg_yaap.parallel_max_workers=2; ' + big_sql
         )
         if multiset_digest(big_actual) != big_expected:
             raise AssertionError('oversized worker varlena streaming parity mismatch')
         big_direct_sql = 'SELECT id, big_txt FROM oversized_items;'
         if multiset_digest(checked(setup + 'SET pg_yaap.enabled=off; ' + big_direct_sql)) != multiset_digest(
-            checked(setup + 'SET pg_yaap.parallel_max_workers=2; SET pg_yaap.leader_participation=off; ' + big_direct_sql)
+            checked(setup + 'SET pg_yaap.parallel_max_workers=2; ' + big_direct_sql)
         ):
             raise AssertionError('oversized raw text streaming parity mismatch')
 
-        # 3. PL/pgSQL loop early stop + explicit cursor early close with 4 workers.
-        for lp in ('on', 'off'):
+        # 3. PL/pgSQL loop early stop + explicit cursor early close with 4 workers and leader-only.
+        for workers in (0, 4):
             pl_sql = (
                 setup +
-                f'SET pg_yaap.parallel_max_workers=4; SET pg_yaap.leader_participation={lp}; '
+                f'SET pg_yaap.parallel_max_workers={workers}; '
                 '''
                 DO $$
                 DECLARE
@@ -140,10 +140,10 @@ def main():
             )
             pl_out = checked(pl_sql).splitlines()
             if len(pl_out) != 6 or pl_out[-1] != '10000':
-                raise AssertionError(f'early-stop cursor/loop output unexpected (lp={lp}): {pl_out}')
+                raise AssertionError(f'early-stop cursor/loop output unexpected (w={workers}): {pl_out}')
 
         # 4. Multi-worker LIMIT / OFFSET top-level + subquery, WITH TIES, >65536 Top-N, resjunk root ORDER BY.
-        par_setup = setup + 'SET pg_yaap.parallel_max_workers=4; SET pg_yaap.leader_participation=on; '
+        par_setup = setup + 'SET pg_yaap.parallel_max_workers=4; '
         count_only = lambda q: int(checked(par_setup + q).strip())
         base_unsorted = count_only('SELECT count(*) FROM (SELECT id FROM wide_items LIMIT 5000 OFFSET 100) s;')
         if base_unsorted != 5000:
@@ -164,21 +164,21 @@ def main():
         assert_ordered_parity(par_setup, 'SELECT payload FROM resjunk_items ORDER BY sort_key DESC;')
 
         # 5. Subquery LIMIT below RIGHT JOIN + encoded-vector EmitChunkDirect & sink_saturated early stop.
-        for workers, lp in ((1, 'on'), (4, 'on'), (4, 'off')):
-            mode_setup = setup + f'SET pg_yaap.parallel_max_workers={workers}; SET pg_yaap.leader_participation={lp}; '
+        for workers in (0, 1, 4):
+            mode_setup = setup + f'SET pg_yaap.parallel_max_workers={workers}; '
             rj_sql = 'SELECT count(*), sum(b.id) FROM (SELECT id FROM items LIMIT 5) s RIGHT JOIN (SELECT i AS id FROM generate_series(1, 20) i) b ON s.id = b.id;'
             rj_got = checked(mode_setup + rj_sql).strip()
             if rj_got != '20|210':
-                raise AssertionError(f'LIMIT below RIGHT JOIN failed (w={workers}, lp={lp}): {rj_got}')
+                raise AssertionError(f'LIMIT below RIGHT JOIN failed (w={workers}): {rj_got}')
 
             enc_sql = 'SELECT id, 42 AS k, c1 FROM wide_items WHERE id % 100 = 1 LIMIT 15 OFFSET 3;'
             enc_rows = [line.split('|') for line in checked(mode_setup + enc_sql).splitlines()]
             if len(enc_rows) != 15:
-                raise AssertionError(f'filtered LIMIT/OFFSET row count mismatch (w={workers}, lp={lp}): {len(enc_rows)}')
+                raise AssertionError(f'filtered LIMIT/OFFSET row count mismatch (w={workers}): {len(enc_rows)}')
             for col_id, col_k, col_c1 in enc_rows:
                 val_id = int(col_id)
                 if val_id % 100 != 1 or col_k != '42' or col_c1 != col_id.rjust(160, 'a'):
-                    raise AssertionError(f'encoded direct output row mismatch (w={workers}, lp={lp}): {col_id}, {col_k}, len={len(col_c1)}')
+                    raise AssertionError(f'encoded direct output row mismatch (w={workers}): {col_id}, {col_k}, len={len(col_c1)}')
 
         print('PASS: streaming output, wide 4-worker zero-spill, oversized varlena, early-stop cursor, limits & resjunk sort')
     finally:

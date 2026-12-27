@@ -462,6 +462,75 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	}
 
 	/*
+	 * 1c. Push a safe uncorrelated JOIN_SINGLE chain + guaranteed non-throwing
+	 * filters below an inner LogicalFilter so selective scalar-subquery filters
+	 * can continue down into underlying projections, joins, or cross products
+	 * ahead of more expensive inner filters.
+	 */
+	if (!keep_filters.empty() &&
+		chain_all_safe &&
+		inner_op->type == LogicalOperatorType::LOGICAL_FILTER &&
+		inner_op->children.size() == 1 &&
+		inner_op->children[0] &&
+		!inner_has_barrier &&
+		!IsDummyRootedGateSubtree(inner_op))
+	{
+		bool has_pushable_single_filter = false;
+		for (const auto &f : keep_filters)
+		{
+			if (!IsGuaranteedNonThrowingOptimizerExpr(f.get()))
+				continue;
+			std::set<size_t> refs;
+			CollectReferencedTables(f.get(), refs);
+			for (size_t t : refs)
+			{
+				if (chain_single_tables.count(t) != 0)
+				{
+					has_pushable_single_filter = true;
+					break;
+				}
+			}
+			if (has_pushable_single_filter)
+				break;
+		}
+		if (has_pushable_single_filter)
+		{
+			std::vector<std::unique_ptr<Expression>> pushed_filters;
+			std::vector<std::unique_ptr<Expression>> remaining_filters;
+			for (auto &f : keep_filters)
+			{
+				if (IsGuaranteedNonThrowingOptimizerExpr(f.get()))
+					pushed_filters.push_back(std::move(f));
+				else
+					remaining_filters.push_back(std::move(f));
+			}
+			auto inner_filter_plan = std::move(bottom_single->children[0]);
+			auto *inner_flt = static_cast<LogicalFilter *>(inner_filter_plan.get());
+			bottom_single->children[0] = std::move(inner_flt->children[0]);
+			const size_t base_card = bottom_single->children[0]->estimated_cardinality;
+			for (LogicalOperator *s_op : single_chain)
+				s_op->estimated_cardinality = base_card;
+
+			std::set<size_t> sub_anc = ancestor_tables;
+			for (const auto &rf : remaining_filters)
+				if (rf) CollectReferencedTables(rf.get(), sub_anc);
+			for (const auto &inf : inner_flt->expressions)
+				if (inf) CollectReferencedTables(inf.get(), sub_anc);
+
+			inner_flt->children[0] = Rewrite(
+				MakeFilterNode(std::move(join_plan), std::move(pushed_filters)),
+				sub_anc);
+			inner_filter_plan->estimated_cardinality =
+				inner_flt->children[0]->estimated_cardinality;
+			if (remaining_filters.empty())
+				return inner_filter_plan;
+			return Rewrite(
+				MakeFilterNode(std::move(inner_filter_plan), std::move(remaining_filters)),
+				ancestor_tables);
+		}
+	}
+
+	/*
 	 * 2. Push the JOIN_SINGLE chain + referencing filters into the owning arm
 	 * of an underlying CROSS_PRODUCT, COMPARISON_JOIN, or DELIM_JOIN.
 	 */

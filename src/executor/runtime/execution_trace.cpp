@@ -433,8 +433,8 @@ YaapTraceInitQuery(PipelineSharedControl *control,
 		return false;
 	}
 
-	const uint64_t per_slot_bytes =
-		static_cast<uint64_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().trace_buffer_mb)) * 1024u * 1024u;
+	const uint64_t per_slot_mb = (mode == YaapTraceLevel::DETAIL) ? 4u : 1u;
+	const uint64_t per_slot_bytes = per_slot_mb * 1024u * 1024u;
 	const uint32_t capacity_per_slot =
 		static_cast<uint32_t>(per_slot_bytes / sizeof(YaapTraceEvent));
 

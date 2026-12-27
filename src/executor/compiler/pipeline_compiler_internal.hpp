@@ -169,7 +169,6 @@ struct LoweringContext {
 	const PreCompiledPlanCache *expr_cache = nullptr;
 	std::string *failure_reason = nullptr;
 	bool multi_worker = false;
-	bool partition_probe = false;
 	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
 	bool under_streaming_limit = false;
 	std::map<std::pair<size_t, size_t>, RowRefScanSourceInfo> rowref_scan_sources{};

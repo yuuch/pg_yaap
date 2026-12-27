@@ -1275,13 +1275,36 @@ SelectPhysicalOperatorsNode(std::unique_ptr<PhysicalOperator> &node, size_t &nex
 
 }  // namespace
 
+static bool
+PhysicalSubtreeContainsDelimScan(const PhysicalOperator *op) noexcept
+{
+	if (op == nullptr) {
+		return false;
+	}
+	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
+		return true;
+	}
+	for (const auto &ch : op->children) {
+		if (PhysicalSubtreeContainsDelimScan(ch.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool
 ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) noexcept
 {
 	const bool left_is_gate =
-		IsPhysicalExplicitOnetimeGate(left) || IsPhysicalDummyGateSubtree(&left);
+		IsPhysicalExplicitOnetimeGate(left) || IsPhysicalDummyGateSubtree(&left) ||
+		(left.estimated_cardinality <= 1 &&
+		 PhysicalSubtreeContainsDelimScan(&left) &&
+		 !PhysicalSubtreeContainsDelimScan(&right));
 	const bool right_is_gate =
-		IsPhysicalExplicitOnetimeGate(right) || IsPhysicalDummyGateSubtree(&right);
+		IsPhysicalExplicitOnetimeGate(right) || IsPhysicalDummyGateSubtree(&right) ||
+		(right.estimated_cardinality <= 1 &&
+		 PhysicalSubtreeContainsDelimScan(&right) &&
+		 !PhysicalSubtreeContainsDelimScan(&left));
 	if (right_is_gate && !left_is_gate) {
 		return false;
 	}

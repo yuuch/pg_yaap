@@ -1084,6 +1084,91 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
         };
 
     std::vector<ColumnBinding> right_delim_bindings;
+    if (dependent_join->join_type == JOIN_SINGLE &&
+        !dependent_join->null_aware_mark &&
+        dependent_join->conditions.empty() &&
+        post_inner_filters.empty()) {
+        bool pure_outer_single = false;
+        if (top_ungrouped_agg != nullptr) {
+            bool agg_or_proj_has_outer = false;
+            for (const LogicalProjection* proj : top_proj_chain) {
+                for (const auto& e : proj->expressions) {
+                    if (ExpressionReferencesAnyAllowedTable(e.get(), exposed_left_tables)) {
+                        agg_or_proj_has_outer = true;
+                        break;
+                    }
+                }
+                if (agg_or_proj_has_outer) {
+                    break;
+                }
+            }
+            if (!agg_or_proj_has_outer) {
+                for (const auto& e : top_ungrouped_agg->expressions) {
+                    if (ExpressionReferencesAnyAllowedTable(e.get(), exposed_left_tables)) {
+                        agg_or_proj_has_outer = true;
+                        break;
+                    }
+                }
+            }
+            if (!agg_or_proj_has_outer &&
+                top_ungrouped_agg->children.size() == 1 &&
+                top_ungrouped_agg->children[0] &&
+                CanExtractPureOuterPredicatesFromSubtree(
+                    top_ungrouped_agg->children[0].get(), exposed_left_tables)) {
+                pure_outer_single = true;
+            }
+        } else if (CanExtractPureOuterPredicatesFromSubtree(
+                       plan->children[1].get(), exposed_left_tables)) {
+            pure_outer_single = true;
+        }
+        if (pure_outer_single) {
+            std::vector<std::unique_ptr<Expression>> outer_only_preds;
+            if (top_ungrouped_agg != nullptr) {
+                ExtractPureOuterPredicatesFromSubtree(
+                    top_ungrouped_agg->children[0], exposed_left_tables, outer_only_preds);
+            } else {
+                ExtractPureOuterPredicatesFromSubtree(
+                    plan->children[1], exposed_left_tables, outer_only_preds);
+            }
+            if (!outer_only_preds.empty() &&
+                !SubtreeReferencesAnyTable(plan->children[1].get(), exposed_left_tables)) {
+                std::unique_ptr<LogicalOperator> dg_side = make_delim_get(right_delim_bindings);
+                auto rep = build_replacements(right_delim_bindings);
+                for (auto& p : outer_only_preds) {
+                    RewriteExprBindingsInPlace(p.get(), rep);
+                }
+                auto dg_flt = std::make_unique<LogicalFilter>();
+                dg_flt->estimated_cardinality = delim_cardinality;
+                dg_flt->expressions = std::move(outer_only_preds);
+                dg_flt->children.push_back(std::move(dg_side));
+
+                auto gate_lim = std::make_unique<LogicalLimit>();
+                gate_lim->estimated_cardinality = 1;
+                gate_lim->limit_count =
+                    std::make_unique<BoundConstantExpression>(core::Value::Bigint(1));
+                gate_lim->children.push_back(std::move(dg_flt));
+
+                const size_t rhs_card = plan->children[1]->estimated_cardinality;
+                auto cp = std::make_unique<LogicalCrossProduct>();
+                cp->estimated_cardinality = rhs_card;
+                cp->children.push_back(std::move(gate_lim));
+                cp->children.push_back(std::move(plan->children[1]));
+                plan->children[1] = std::move(cp);
+
+                dependent_join->correlated_columns.clear();
+                dependent_join->correlated_columns.reserve(outer_descs.size());
+                for (const auto& od : outer_descs) {
+                    dependent_join->correlated_columns.push_back(od.binding);
+                }
+                dependent_join->conditions.clear();
+                dependent_join->dependent = false;
+                dependent_join->null_keys_match = false;
+                plan->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
+                return true;
+            }
+        }
+    }
+
     bool handled_pure_outer_semi_anti_mark = false;
     if ((dependent_join->join_type == JOIN_MARK ||
          dependent_join->join_type == JOIN_SEMI ||

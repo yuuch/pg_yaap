@@ -915,7 +915,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
 	const bool use_partition_probe =
-		(((lctx.multi_worker && lctx.partition_probe) ||
+		((lctx.multi_worker ||
 		  pipeline::HashJoinScansBuildResults(join_mode)) &&
 		 !probe_keys.empty() && !build_keys.empty());
 

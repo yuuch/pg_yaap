@@ -232,7 +232,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	auto &local = static_cast<DelimScanLocalSourceState &>(input.local_state);
 	out.reset();
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		elog(LOG,
+		elog(DEBUG1,
 			 "pg_yaap delim scan enter op=%p source_partition=%u partition_count=%u finalized=%d",
 			 static_cast<void *>(this),
 			 local.source_partition,

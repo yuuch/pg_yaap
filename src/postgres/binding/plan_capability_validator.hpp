@@ -1,7 +1,6 @@
 #pragma once
 
 #include "physical/physical_plan.hpp"
-#include "types/external_type.hpp"
 
 #include <string>
 
@@ -15,9 +14,7 @@ struct CapabilityValidationResult {
 
 class PlanCapabilityValidator {
 public:
-	static CapabilityValidationResult Validate(
-		const yaap::PhysicalOperator &root,
-		const yaap::core::TypeRegistry &reg);
+	static CapabilityValidationResult Validate(const yaap::PhysicalPlan &plan);
 };
 
 }  // namespace yaap::postgres

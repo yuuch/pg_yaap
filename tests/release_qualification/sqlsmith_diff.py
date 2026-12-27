@@ -2823,11 +2823,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--routing-mode", choices=["auto", "force"], default="force")
     parser.add_argument("--numeric-mode", choices=["strict", "bounded"], default="strict")
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--leader-participation", choices=["on", "off"], default="off")
     parser.add_argument("--jit", choices=["auto", "off", "required"], default="auto")
     parser.add_argument("--memory-limit", type=int, default=256)
-    parser.add_argument("--memory-soft-limit", type=int, default=-1)
-    parser.add_argument("--hash-join-partition-probe", choices=["on", "off"], default="on")
     parser.add_argument("--core-dir", default="", help="Directory where kernel.core_pattern writes core files")
     parser.add_argument("--minimize-top-k", type=int, default=10)
     parser.add_argument("--max-crashes", type=int, default=200)
@@ -2847,11 +2844,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "pg_yaap.routing_mode": args.routing_mode,
         "pg_yaap.numeric_mode": args.numeric_mode,
         "pg_yaap.parallel_max_workers": str(args.workers),
-        "pg_yaap.leader_participation": args.leader_participation,
         "pg_yaap.jit": args.jit,
         "pg_yaap.memory_limit": str(args.memory_limit),
-        "pg_yaap.memory_soft_limit": str(args.memory_soft_limit),
-        "pg_yaap.hash_join_partition_probe": args.hash_join_partition_probe,
     }
 
     pg_ver = subprocess.check_output([str(pg_bin / "postgres"), "--version"], text=True).strip()

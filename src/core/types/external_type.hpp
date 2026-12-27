@@ -36,6 +36,13 @@ struct NestedTypeDescriptor {
  * Never assigns persistent IDs across queries or database restarts. */
 class TypeRegistry {
 public:
+	TypeRegistry() = default;
+	TypeRegistry(TypeRegistry &&) = default;
+	TypeRegistry &operator=(TypeRegistry &&) = default;
+	TypeRegistry(const TypeRegistry &) = delete;
+	TypeRegistry &operator=(const TypeRegistry &) = delete;
+	~TypeRegistry() = default;
+
 	LogicalType RegisterExternal(const std::string &name,
 								 PhysicalType physical_type,
 								 uint16_t fixed_byte_len,

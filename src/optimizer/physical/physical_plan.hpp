@@ -4,10 +4,12 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "optimizer/access_path.hpp"
 #include "optimizer/logical_operator.hpp"
+#include "types/external_type.hpp"
 
 namespace yaap {
 
@@ -508,6 +510,25 @@ public:
           orders(std::move(orders)),
           ascending(std::move(ascending)),
           nulls_first(std::move(nulls_first)) {}
+};
+
+struct PhysicalPlan {
+    std::unique_ptr<PhysicalOperator> root;
+    core::TypeRegistry type_registry;
+
+    PhysicalPlan() = default;
+    explicit PhysicalPlan(std::unique_ptr<PhysicalOperator> root_in,
+                          core::TypeRegistry type_registry_in = {})
+        : root(std::move(root_in)),
+          type_registry(std::move(type_registry_in)) {}
+
+    PhysicalPlan(PhysicalPlan &&) = default;
+    PhysicalPlan &operator=(PhysicalPlan &&) = default;
+    PhysicalPlan(const PhysicalPlan &) = delete;
+    PhysicalPlan &operator=(const PhysicalPlan &) = delete;
+
+    bool Empty() const noexcept { return root == nullptr; }
+    explicit operator bool() const noexcept { return root != nullptr; }
 };
 
 } // namespace yaap

@@ -209,7 +209,7 @@ NodeContainsRecursiveCte(const yaap::PhysicalOperator *op) noexcept
 bool
 PlanContainsRecursiveCte(const OptimizerPlanBundle &bundle)
 {
-	return NodeContainsRecursiveCte(bundle.physical_plan.get());
+	return NodeContainsRecursiveCte(bundle.physical_plan.root.get());
 }
 
 bool
@@ -300,7 +300,7 @@ CompileRecursiveBranchEpochPlan(
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		bundle.type_registry,
+		bundle.physical_plan.type_registry,
 		&builder,
 		nullptr,
 		nullptr,
@@ -310,7 +310,6 @@ CompileRecursiveBranchEpochPlan(
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -347,7 +346,7 @@ CompileExternalMaterializedCteEpochPlan(
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		bundle.type_registry,
+		bundle.physical_plan.type_registry,
 		&builder,
 		nullptr,
 		nullptr,
@@ -357,7 +356,6 @@ CompileExternalMaterializedCteEpochPlan(
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
 		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
-		pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe,
 		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -423,14 +421,13 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
                                RuntimeParamCollector &collector,
                                std::string *out_failure_reason)
 {
-	if (bundle.physical_plan == nullptr)
+	if (bundle.physical_plan.Empty())
 		return false;
 
 	auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
 		&yaap::core::DefaultChunkAllocatorOps(), nullptr);
 	const bool multi_worker =
 		!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
-	const bool partition_probe = pg_yaap::GetExecRuntimeConfig().hash_join_partition_probe;
 	std::map<size_t, ExternalCteSpool> dry_external_ctes;
 	std::string compile_err;
 
@@ -446,7 +443,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		PipelineGraphBuilder builder(heap_res);
 		CompiledStream br;
 		LoweringContext lctx{
-			bundle.type_registry,
+			bundle.physical_plan.type_registry,
 			&builder,
 			nullptr,
 			nullptr,
@@ -456,7 +453,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			nullptr,
 			&compile_err,
 			multi_worker,
-			partition_probe,
 			nullptr};
 		if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 			return false;
@@ -471,7 +467,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		PipelineGraphBuilder builder(heap_res);
 		CompiledStream producer_out;
 		LoweringContext lctx{
-			bundle.type_registry,
+			bundle.physical_plan.type_registry,
 			&builder,
 			nullptr,
 			nullptr,
@@ -481,7 +477,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			nullptr,
 			&compile_err,
 			multi_worker,
-			partition_probe,
 			nullptr};
 		if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 			return false;
@@ -553,7 +548,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 				std::vector<ColumnSchema> scan_schema;
 				TupleDataLayoutSpec scan_layout{};
 				if (!BuildRecursiveCteScanSchemaAndLayout(
-						rec, bundle.type_registry, scan_schema, scan_layout))
+						rec, bundle.physical_plan.type_registry, scan_schema, scan_layout))
 					return false;
 				const uint32_t est_groups =
 					static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
@@ -601,7 +596,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			return true;
 		};
 
-	if (!walk_recursive(bundle.physical_plan.get()))
+	if (!walk_recursive(bundle.physical_plan.root.get()))
 	{
 		if (out_failure_reason != nullptr)
 		{
@@ -615,7 +610,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 	PipelineGraphBuilder root_builder(heap_res);
 	CompiledStream root_stream;
 	LoweringContext root_lctx{
-		bundle.type_registry,
+		bundle.physical_plan.type_registry,
 		&root_builder,
 		nullptr,
 		nullptr,
@@ -625,9 +620,8 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		nullptr,
 		&compile_err,
 		multi_worker,
-		partition_probe,
 		nullptr};
-	if (!CompileOptimizerNode(*bundle.physical_plan, root_lctx, root_stream) ||
+	if (!CompileOptimizerNode(*bundle.physical_plan.root, root_lctx, root_stream) ||
 	    !root_stream.valid() ||
 	    !AttachOutputSink(root_stream, root_lctx) ||
 	    root_builder.Finalize(root_stream.pipeline_id).empty())
@@ -781,7 +775,7 @@ LowerAndExecuteRecursiveNode(const yaap::PhysicalRecursiveCTE &rec,
 	std::vector<pipeline::ColumnSchema> scan_schema;
 	pipeline::TupleDataLayoutSpec scan_layout{};
 	if (!BuildRecursiveCteScanSchemaAndLayout(
-			rec, sess.bundle.type_registry, scan_schema, scan_layout))
+			rec, sess.bundle.physical_plan.type_registry, scan_schema, scan_layout))
 		return false;
 
 	const uint32_t est_groups =
@@ -880,7 +874,7 @@ DriveRecursiveOptimizerPlan(const OptimizerPlanBundle &bundle,
                             const RecursivePlanExecutionHost &host,
                             std::string *out_failure_reason)
 {
-	if (bundle.physical_plan == nullptr ||
+	if (bundle.physical_plan.Empty() ||
 	    !host.publish_runtime_params ||
 	    !host.alloc_retained_spool ||
 	    !host.run_epoch ||
@@ -905,7 +899,7 @@ DriveRecursiveOptimizerPlan(const OptimizerPlanBundle &bundle,
 		return false;
 	}
 
-	if (!MaterializeRecursiveSubtree(bundle.physical_plan.get(), sess))
+	if (!MaterializeRecursiveSubtree(bundle.physical_plan.root.get(), sess))
 	{
 		if (out_failure_reason != nullptr)
 		{

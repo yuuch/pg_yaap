@@ -242,7 +242,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(true, OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns);
 	run_pass(shape.has_projection, OptimizerPass::EMPTY_PROJECTION_ELIMINATION, empty_projection_elimination);
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
-	run_pass(shape.has_semi_or_anti, OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
+	run_pass(shape.has_semi_or_anti || shape.has_mark_join,
+			 OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
 	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
 		PrunePartitionsInPlan(plan.get(), partition_pruner_);
 	}
@@ -268,7 +269,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
 	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
-	run_pass(shape.has_semi_or_anti, OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
+	run_pass(shape.has_semi_or_anti || shape.has_mark_join,
+			 OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
 	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
 		PrunePartitionsInPlan(plan.get(), partition_pruner_);
 	}

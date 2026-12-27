@@ -10,26 +10,26 @@
 
 namespace yaap {
 
-std::unique_ptr<PhysicalOperator>
+PhysicalPlan
 PhysicalPlanner::CreatePlan(
 	std::unique_ptr<LogicalOperator> op,
 	const AccessPathProvider *access_path_provider,
-	const core::TypeRegistry *type_registry)
+	core::TypeRegistry type_registry)
 {
 	if (!op) {
-		return nullptr;
+		return PhysicalPlan{};
 	}
 	PhysicalPlanGenerator generator;
-	auto plan = generator.Plan(std::move(op));
-	if (plan == nullptr) {
-		return nullptr;
+	PhysicalPlan plan(generator.Plan(std::move(op)), std::move(type_registry));
+	if (plan.Empty()) {
+		return PhysicalPlan{};
 	}
 	if (access_path_provider != nullptr) {
-		SelectAccessPaths(plan, *access_path_provider, type_registry);
+		SelectAccessPaths(plan, *access_path_provider);
 	} else {
-		SelectPhysicalOperators(plan);
-		if (plan != nullptr) {
-			ValidatePhysicalPlanBindings(*plan);
+		SelectPhysicalOperators(plan.root);
+		if (!plan.Empty()) {
+			ValidatePhysicalPlanBindings(*plan.root);
 		}
 	}
 	return plan;
@@ -37,19 +37,18 @@ PhysicalPlanner::CreatePlan(
 
 void
 PhysicalPlanner::SelectAccessPaths(
-	std::unique_ptr<PhysicalOperator> &root,
-	const AccessPathProvider &access_path_provider,
-	const core::TypeRegistry *type_registry)
+	PhysicalPlan &plan,
+	const AccessPathProvider &access_path_provider)
 {
-	if (root == nullptr) {
+	if (plan.Empty()) {
 		return;
 	}
-	SelectPhysicalAccessPaths(root, access_path_provider, type_registry);
-	if (root != nullptr) {
-		PrunePhysicalColumns(*root);
-		SelectPhysicalOperators(root);
-		if (root != nullptr) {
-			ValidatePhysicalPlanBindings(*root);
+	SelectPhysicalAccessPaths(plan, access_path_provider);
+	if (!plan.Empty()) {
+		PrunePhysicalColumns(*plan.root);
+		SelectPhysicalOperators(plan.root);
+		if (!plan.Empty()) {
+			ValidatePhysicalPlanBindings(*plan.root);
 		}
 	}
 }

@@ -79,12 +79,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	 * DSA add segments on demand instead of zero-filling the query limit. */
 	const size_t runtime_dsa_size = std::min(runtime_dsa_limit,
 		std::max<size_t>(dsa_minimum_size(), 4u * 1024u * 1024u));
-	const uint64_t configured_soft_bytes = pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb >= 0
-		? static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb) * 1024u * 1024u : 0;
-	const uint64_t soft_limit = pg_yaap::GetExecRuntimeConfig().memory_soft_limit_mb >= 0 &&
-		configured_soft_bytes <= runtime_dsa_limit
-		? configured_soft_bytes
-		: runtime_dsa_limit * 3 / 4;
+	const uint64_t soft_limit = runtime_dsa_limit * 3 / 4;
 
 	const int num_workers = std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers);
 	shm_toc_estimator estimator;
@@ -100,18 +95,17 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	const Size segsize = shm_toc_estimate(&estimator);
 
 	/* The payload budget and total DSA segment ceiling are separate. Keep
-	 * the historical bounded metadata allowance unless explicitly set. */
+	 * a bounded metadata/headroom allowance above the payload budget. */
 	const size_t control_bytes = segsize - runtime_dsa_size;
 	const uint64_t dsa_headroom = std::min<uint64_t>(
 		runtime_dsa_limit / 2, UINT64CONST(4) * 1024u * 1024u * 1024u);
-	const uint64_t dsa_limit = pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb >= 0
-		? static_cast<uint64_t>(pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb) * 1024u * 1024u
-		: runtime_dsa_limit + dsa_headroom - control_bytes;
-	if (dsa_limit > static_cast<uint64_t>(SIZE_MAX) ||
-		(pg_yaap::GetExecRuntimeConfig().dsa_memory_limit_mb >= 0 && dsa_limit < runtime_dsa_limit))
+	const uint64_t dsa_limit = runtime_dsa_limit + dsa_headroom > control_bytes
+		? runtime_dsa_limit + dsa_headroom - control_bytes
+		: runtime_dsa_limit;
+	if (dsa_limit > static_cast<uint64_t>(SIZE_MAX))
 	{
 		if (error_out != nullptr)
-			*error_out = "pg_yaap: dsa_memory_limit must be addressable and at least memory_limit";
+			*error_out = "pg_yaap: memory_limit exceeds addressable DSA capacity";
 		return false;
 	}
 
@@ -199,9 +193,12 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	dsa_pointer buffer_state_dp = dsa_allocate0(area, sizeof(buffer::YaapBufferSharedState));
 	auto *buffer_state = static_cast<buffer::YaapBufferSharedState *>(
 		dsa_get_address(area, buffer_state_dp));
+	const uint64_t hard_payload_limit = runtime_dsa_limit > control_bytes
+		? runtime_dsa_limit - control_bytes
+		: runtime_dsa_limit / 2;
 	buffer::YaapBufferSharedStateInit(buffer_state,
-								  runtime_dsa_limit - control_bytes,
-								  soft_limit,
+								  hard_payload_limit,
+								  std::min(soft_limit, hard_payload_limit),
 								  global_hard_limit);
 	control->buffer_state_root = buffer_state_dp;
 	control->shared_segment_arena_root = buffer::YaapSharedSegmentArenaCreate(
@@ -249,7 +246,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 						state->runtime_dsa, control->shared_segment_arena_root);
 					auto *large_arena = buffer::YaapSharedSegmentArenaResolve(
 						state->runtime_dsa, control->large_shared_segment_arena_root);
-					ereport(LOG, (errmsg("pg_yaap memory resident=%llu peak=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
+					ereport(DEBUG1, (errmsg("pg_yaap memory resident=%llu peak=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->peak_resident_bytes),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),

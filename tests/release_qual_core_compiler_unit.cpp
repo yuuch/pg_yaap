@@ -3947,10 +3947,16 @@ TestOptimizerArchitectureRefactorInvariants()
 
 		PureAccessPathMock ap_mock;
 		yaap::PhysicalPlanner phys_planner;
-		auto phys = phys_planner.CreatePlan(std::move(scan_get), &ap_mock);
+		yaap::core::TypeRegistry test_reg;
+		const auto ext_lt = test_reg.RegisterExternal(
+			"custom_ext", yaap::core::PhysicalType::INT32, 4,
+			yaap::core::kCapByteHashEq, yaap::core::kFlagNone, 0u, 99999u, -1);
+		auto phys = phys_planner.CreatePlan(std::move(scan_get), &ap_mock, std::move(test_reg));
 		assert(scan_get == nullptr);
-		assert(phys != nullptr && phys->type == yaap::PhysicalOperatorType::TABLE_SCAN);
-		const auto *pscan = static_cast<const yaap::PhysicalTableScan *>(phys.get());
+		assert(phys && !phys.Empty());
+		assert(phys.root != nullptr && phys.root->type == yaap::PhysicalOperatorType::TABLE_SCAN);
+		assert(phys.type_registry.Find(ext_lt.ext_handle) != nullptr);
+		const auto *pscan = static_cast<const yaap::PhysicalTableScan *>(phys.root.get());
 		assert(pscan->access_path.method == yaap::TableAccessMethod::INDEX_SCAN);
 		assert(pscan->access_path.index_id == 4242u);
 	}
@@ -4523,7 +4529,7 @@ TestOptimizerArchitectureRefactorInvariants()
 			assert(opt_gset != nullptr && opt_gset->estimated_cardinality == 401);
 			yaap::PhysicalPlanner phys_planner;
 			auto phys_gset = phys_planner.CreatePlan(std::move(opt_gset), nullptr);
-			assert(phys_gset != nullptr);
+			assert(phys_gset && !phys_gset.Empty());
 		}
 	}
 
@@ -7884,12 +7890,23 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 
 	yaap::PhysicalPlanner phys_planner;
 	auto phys = phys_planner.CreatePlan(std::move(logical), nullptr);
-	assert(phys != nullptr);
-	yaap::NormalizePhysicalPlan(*phys);
+	assert(phys && !phys.Empty());
+	yaap::NormalizePhysicalPlan(*phys.root);
+
+	static_assert(std::is_move_constructible_v<yaap::core::TypeRegistry> &&
+	              std::is_move_assignable_v<yaap::core::TypeRegistry> &&
+	              !std::is_copy_constructible_v<yaap::core::TypeRegistry> &&
+	              !std::is_copy_assignable_v<yaap::core::TypeRegistry>,
+	              "TypeRegistry must be move-only");
+	static_assert(std::is_move_constructible_v<yaap::PhysicalPlan> &&
+	              std::is_move_assignable_v<yaap::PhysicalPlan> &&
+	              !std::is_copy_constructible_v<yaap::PhysicalPlan>,
+	              "PhysicalPlan must be move-only");
 
 	pg_yaap::OptimizerPlanBundle bundle;
 	bundle.physical_plan = std::move(phys);
-	bundle.relation_oids = {42001u};
+	assert(phys.Empty());
+	assert(!bundle.physical_plan.Empty());
 
 	std::string fail_reason;
 	assert(pg_yaap::PreCompileOptimizerPlan(bundle, &fail_reason));
@@ -8009,15 +8026,14 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 
 		yaap::PhysicalPlanner planner0;
 		auto phys0 = planner0.CreatePlan(std::move(lim0), nullptr);
-		assert(phys0 != nullptr && phys0->type == yaap::PhysicalOperatorType::LIMIT);
-		const auto &plim0 = static_cast<const yaap::PhysicalLimit &>(*phys0);
+		assert(phys0 && phys0.root->type == yaap::PhysicalOperatorType::LIMIT);
+		const auto &plim0 = static_cast<const yaap::PhysicalLimit &>(*phys0.root);
 		assert(!plim0.with_ties);
 		assert(plim0.children.size() == 1 && plim0.children[0] != nullptr &&
 		       plim0.children[0]->type == yaap::PhysicalOperatorType::TABLE_SCAN);
 
 		pg_yaap::OptimizerPlanBundle bundle0;
 		bundle0.physical_plan = std::move(phys0);
-		bundle0.relation_oids = {42002u};
 		std::string fail0;
 		assert(pg_yaap::PreCompileOptimizerPlan(bundle0, &fail0));
 		assert(fail0.empty() && bundle0.precompiled_cache != nullptr);

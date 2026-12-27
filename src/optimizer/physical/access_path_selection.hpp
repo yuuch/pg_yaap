@@ -13,8 +13,7 @@ namespace yaap {
  * Depends only on AccessPathProvider rather than StatsProvider.
  */
 void SelectPhysicalAccessPaths(
-	std::unique_ptr<PhysicalOperator> &root,
-	const AccessPathProvider &access_path_provider,
-	const core::TypeRegistry *type_registry = nullptr);
+	PhysicalPlan &plan,
+	const AccessPathProvider &access_path_provider);
 
 }  // namespace yaap

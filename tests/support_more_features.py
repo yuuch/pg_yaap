@@ -348,7 +348,7 @@ ANALYZE t4_big_l, t4_big_r, t4_big_r_dup;
     # Correlated scalar subquery with GROUP BY returning >1 group for an outer row -> error!
     assert_error('item04_corr_scalar_groupby_2rows_error', 'SELECT l.id, (SELECT COUNT(*) FROM t4_r r WHERE r.k = l.k GROUP BY r.flag) FROM t4_l l ORDER BY l.id;', 'more than one row', expect_yaap=True)
     # Spilled JOIN_SINGLE under tight memory_limit
-    mem_extra = "SET pg_yaap.memory_limit = '64MB'; SET pg_yaap.hash_join_partition_probe = on;"
+    mem_extra = "SET pg_yaap.memory_limit = '16MB';"
     assert_parity('item04_spilled_single_join_valid', 'SELECT count(*), sum(v) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', expect_yaap=True, extra_setup=mem_extra)
     assert_error('item04_spilled_single_join_dup_error', 'SELECT count(*), sum(v) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', 'more than one row', expect_yaap=True, extra_setup=mem_extra)
     assert_parity('item04_spilled_single_join_unused_pruned', 'SELECT count(*) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', expect_yaap=True, extra_setup=mem_extra)
@@ -1429,26 +1429,25 @@ INSERT INTO t_tmp2 VALUES (1, 't1'), (2, 't2'), (4, 't4'), (5, 't5');
     pg_temp_results = checked_sql(
         setup_prefix(workers=1, enabled=False) + temp_ddl + '\n'.join(temp_queries)
     )
-    for lp in ('off', 'on'):
-        extra = f'SET pg_yaap.leader_participation = {lp};\n'
+    for workers in (0, 4):
         yaap_temp_results = checked_sql(
-            setup_prefix(workers=4, enabled=True, extra=extra) + temp_ddl + '\n'.join(temp_queries)
+            setup_prefix(workers=workers, enabled=True) + temp_ddl + '\n'.join(temp_queries)
         )
         if yaap_temp_results != pg_temp_results:
             raise AssertionError(
-                f'item12_temp_table (leader_participation={lp}) mismatch:\n'
+                f'item12_temp_table (workers={workers}) mismatch:\n'
                 f'--- PG ---\n{pg_temp_results}\n--- YAAP ---\n{yaap_temp_results}'
             )
         exp_lines = ''.join(f'EXPLAIN (COSTS OFF) {q}\n' for q in temp_queries)
         exp_out = checked_sql(
-            setup_prefix(workers=4, enabled=True, extra=extra) + temp_ddl + exp_lines
+            setup_prefix(workers=workers, enabled=True) + temp_ddl + exp_lines
         )
         if exp_out.count('Planner: YAAP optimizer') != len(temp_queries):
             raise AssertionError(
-                f'item12_temp_table (leader_participation={lp}) expected all {len(temp_queries)} queries on YAAP:\n{exp_out}'
+                f'item12_temp_table (workers={workers}) expected all {len(temp_queries)} queries on YAAP:\n{exp_out}'
             )
         ea_out = checked_sql(
-            setup_prefix(workers=4, enabled=True, extra=extra)
+            setup_prefix(workers=workers, enabled=True)
             + temp_ddl
             + 'EXPLAIN ANALYZE SELECT grp, SUM(val) FROM t_tmp GROUP BY grp ORDER BY grp;'
         )
@@ -1476,7 +1475,7 @@ SELECT id, val, v_dbl FROM t_tmp ORDER BY id;
 """
     pg_mvcc = checked_sql(setup_prefix(workers=1, enabled=False) + mvcc_body)
     yaap_mvcc = checked_sql(
-        setup_prefix(workers=4, enabled=True, extra='SET pg_yaap.leader_participation = off;\n') + mvcc_body
+        setup_prefix(workers=4, enabled=True) + mvcc_body
     )
     if yaap_mvcc != pg_mvcc:
         raise AssertionError(f'item12_temp_table_mvcc mismatch:\n--- PG ---\n{pg_mvcc}\n--- YAAP ---\n{yaap_mvcc}')
@@ -2059,7 +2058,7 @@ FROM generate_series(1, 3500) g;
         'SELECT id, iv, tz FROM t_temp14_l ORDER BY iv NULLS FIRST, tz DESC NULLS LAST, id LIMIT 6;',
         expect_yaap=True,
     )
-    spill_extra = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    spill_extra = "SET pg_yaap.memory_limit = '16MB';\n"
     assert_parity(
         'item14_interval_timetz_external_sort_spill',
         'SELECT id, iv, tz FROM t_sort14_big ORDER BY iv DESC, tz ASC, id LIMIT 25;',
@@ -2607,7 +2606,7 @@ FROM generate_series(1, 5000) AS g;
     )
 
     # 6. Parallel 1MB soft-limit spill stress on LIST_AGG + DISTINCT + FILTER (and non-distinct LIST_AGG)
-    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    spill_guc = "SET pg_yaap.memory_limit = '16MB';\n"
     assert_parity(
         'item15_spill_1mb_list_agg_distinct_filter',
         """
@@ -2875,7 +2874,7 @@ FROM generate_series(1, 4000) AS g;
     )
 
     # 6. Parallel 1MB soft-limit spill stress over multi-thousand rows
-    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    spill_guc = "SET pg_yaap.memory_limit = '16MB';\n"
     assert_parity(
         'item16_spill_1mb_parallel_window_all',
         """
@@ -3130,7 +3129,7 @@ def test_item17():
             raise AssertionError(f'item17_distinct_on_no_order mismatch:\nPG:\n{pg_rows}\nYAAP:\n{yaap_rows}')
     print('[PASS] item17_distinct_on_no_order', flush=True)
 
-    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    spill_guc = "SET pg_yaap.memory_limit = '16MB';\n"
     assert_parity(
         'item17_distinct_on_spill_1mb_parallel',
         """
@@ -4388,7 +4387,7 @@ def test_pr38_review_regressions():
         ORDER BY grp;
         """,
         expect_yaap=True,
-        extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
+        extra_setup="SET pg_yaap.memory_limit = '16MB';\n",
         workers_list=(1, 4),
     )
     res_recov = subprocess.run(
@@ -4397,7 +4396,7 @@ def test_pr38_review_regressions():
             '-qAtF', '\t', '-R', '\x1e', '-P', 'null=<<NULL>>', '-P', 'pager=off',
         ],
         input=(
-            setup_prefix(workers=4, enabled=True, extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+            setup_prefix(workers=4, enabled=True, extra="SET pg_yaap.memory_limit = '16MB';\n")
             + "SELECT STRING_AGG(repeat(txt, 16), ',') FROM t_p11_list;\n"
             + "SET pg_yaap.memory_limit = '256MB';\n"
             + "SELECT count(*) FROM t_p11_list;\n"

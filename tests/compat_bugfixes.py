@@ -2387,7 +2387,7 @@ ANALYZE fuzz_cp_build;
         'FROM (SELECT a FROM fuzz_cp_probe WHERE a % 20 = 0) fuzz_cp_probe '
         'CROSS JOIN fuzz_cp_build;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -2559,7 +2559,7 @@ ANALYZE ns_cp_right;
         'SELECT count(*), sum(l.id + r.id), max(length(r.big)), min(length(r.big)) '
         'FROM (SELECT id FROM ns_cp_left WHERE id <= 5) l CROSS JOIN ns_cp_right r;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -2798,11 +2798,7 @@ ANALYZE arch_win_right;
         '  ) sub'
         ') q;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.leader_participation = on;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3080,7 +3076,7 @@ $$;
         '  ) sub WHERE TRUE AND r0.id IS NOT NULL'
         ');',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 2),
     )
     assert_parity(
@@ -3106,12 +3102,7 @@ $$;
         '  WHERE s0.id <= 15'
         ') s;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.hash_join_partition_probe = off;\n'
-            'SET pg_yaap.leader_participation = off;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3432,7 +3423,7 @@ ANALYZE r49517_big;
         '  FROM r49517_big GROUP BY g1, g2'
         ') sub;',
         expect_yaap=True,
-        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -3572,27 +3563,24 @@ ANALYZE r49517_big;
     # 7. Deep review regressions:
     #    7a. (A INNER JOIN EmptyB) RIGHT JOIN C and FULL OUTER JOIN C must preserve
     #        all unmatched rows of C even when the upstream probe pipeline short-circuits.
-    for pprobe in ('on', 'off'):
-        assert_parity(
-            f'run49517828515_rv_short_circuit_probe_right_join_preserves_build_pprobe_{pprobe}',
-            'SELECT a.id, c.id, c.payload '
-            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
-            'RIGHT JOIN r49517_base c ON a.id = c.id '
-            'ORDER BY c.id;',
-            expect_yaap=True,
-            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
-            workers_list=(1, 4),
-        )
-        assert_parity(
-            f'run49517828515_rv_short_circuit_probe_full_join_preserves_build_pprobe_{pprobe}',
-            'SELECT a.id, c.id, c.payload '
-            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
-            'FULL OUTER JOIN r49517_base c ON a.id = c.id '
-            'ORDER BY c.id NULLS LAST;',
-            expect_yaap=True,
-            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
-            workers_list=(1, 4),
-        )
+    assert_parity(
+        'run49517828515_rv_short_circuit_probe_right_join_preserves_build',
+        'SELECT a.id, c.id, c.payload '
+        'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+        'RIGHT JOIN r49517_base c ON a.id = c.id '
+        'ORDER BY c.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'run49517828515_rv_short_circuit_probe_full_join_preserves_build',
+        'SELECT a.id, c.id, c.payload '
+        'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+        'FULL OUTER JOIN r49517_base c ON a.id = c.id '
+        'ORDER BY c.id NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
 
     #    7b. Merged UNION ALL probe MetaPipeline where one branch short-circuits on a
     #        0-row build gate while a sibling branch probes a partitioned/spilling HashJoin.
@@ -3604,11 +3592,7 @@ ANALYZE r49517_big;
         '  SELECT b.id FROM r49517_big b WHERE b.id <= 400'
         ') u INNER JOIN r49517_big c ON u.id = c.id;',
         expect_yaap=True,
-        extra_setup=(
-            'SET pg_yaap.hash_join_partition_probe = on;\n'
-            'SET pg_yaap.memory_limit = 64;\n'
-            'SET pg_yaap.memory_soft_limit = 1;\n'
-        ),
+        extra_setup='SET pg_yaap.memory_limit = 16;\n',
         workers_list=(1, 4),
     )
 
@@ -4647,7 +4631,7 @@ ANALYZE r50097_cp_r;
         'FROM (SELECT a, s FROM r50097_cp_l WHERE a % 2 = 1) l '
         'CROSS JOIN r50097_cp_r r;',
         expect_yaap=True,
-        extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
+        extra_setup="SET pg_yaap.memory_limit = '16MB';\n",
         workers_list=(1, 2),
     )
 
@@ -5327,8 +5311,7 @@ ANALYZE r50778_c;
     force_spill = (
         "SET pg_yaap.routing_mode = 'force';\n"
         "SET pg_yaap.numeric_mode = 'bounded';\n"
-        "SET pg_yaap.memory_limit = '64';\n"
-        "SET pg_yaap.memory_soft_limit = '1';\n"
+        "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #159: LATERAL + JOIN_SINGLE pushdown must preserve inner join condition bindings
@@ -5480,12 +5463,10 @@ ANALYZE r147_a, r147_b, r147_s, r147_txt, r147_dec;
     force_strict = (
         "SET pg_yaap.routing_mode = 'force';\n"
         "SET pg_yaap.numeric_mode = 'strict';\n"
-        "SET pg_yaap.hash_join_partition_probe = 'on';\n"
     )
     force_spill = (
         force_strict
-        + "SET pg_yaap.memory_limit = '64';\n"
-        + "SET pg_yaap.memory_soft_limit = '1';\n"
+        + "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #147: Strip Boolean(true) from JOIN_INNER -> CROSS_PRODUCT & push JOIN_SINGLE below CROSS_PRODUCT
@@ -5644,8 +5625,7 @@ ANALYZE r511_ext, r511_sup, r511_a, r511_b, r511_c, r511_r;
     )
     force_spill_strict = (
         force_strict
-        + "SET pg_yaap.memory_limit = '64';\n"
-        + "SET pg_yaap.memory_soft_limit = '1';\n"
+        + "SET pg_yaap.memory_limit = '16';\n"
     )
 
     # #171: numeric_inc preserves input scale (6) instead of rounding to default (3)
@@ -5850,10 +5830,7 @@ ANALYZE r516_c4097, r516_reg;
         expect_yaap=True,
         extra_setup=(
             force_bounded
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
-            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
-            + "SET pg_yaap.leader_participation = 'off';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
         ),
         workers_list=(1, 4),
     )
@@ -5886,8 +5863,7 @@ ANALYZE r517_win_src, r517_win_j2, r517_win_cust, r517_win_ext;
         expect_yaap=True,
         extra_setup=(
             force_bounded
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
             + "SET statement_timeout = '5000';\n"
         ),
         workers_list=(1, 2, 4),
@@ -5946,10 +5922,8 @@ ANALYZE r517_jl, r517_li, r517_ord;
         expect_yaap=True,
         extra_setup=(
             force_strict
-            + "SET pg_yaap.hash_join_partition_probe = 'off';\n"
             + "SET pg_yaap.jit = 'off';\n"
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
             + "SET statement_timeout = '8000';\n"
         ),
         workers_list=(1, 2, 4),
@@ -5995,8 +5969,7 @@ ANALYZE r518_win_part;
         expect_yaap=True,
         extra_setup=(
             force_strict
-            + "SET pg_yaap.memory_limit = '64';\n"
-            + "SET pg_yaap.memory_soft_limit = '1';\n"
+            + "SET pg_yaap.memory_limit = '16';\n"
         ),
         workers_list=(1, 2, 4),
     )
@@ -6104,6 +6077,115 @@ ANALYZE r518_win_part;
         'FROM r511_sup AS ref_0 ORDER BY ref_0.id LIMIT 5;',
         expect_yaap=True,
         extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+
+    # Run 51974371412 (#225-#228):
+    # (#225) Statically-empty sibling with a PG scalar function in projection
+    # (current_database()) must still be recognized as non-throwing so
+    # EmptyResultPullup kills the sibling dummy-rooted EXISTS gate.
+    assert_parity(
+        'r5197_issue225_empty_sibling_proj_kills_exists_factorial_gate',
+        'SELECT subq_0.c0, subq_0.c1 '
+        'FROM (SELECT pg_catalog.current_database() AS c0, id AS c1 '
+        '      FROM r511_a WHERE payload IS NOT NULL) AS subq_0, '
+        '     LATERAL (SELECT val AS c0 FROM r511_b WHERE FALSE LIMIT 10) AS subq_1 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE (SELECT pg_catalog.variance(qty) FROM r511_c) >= '
+        '        pg_catalog.factorial(CAST(ref_1.val * 50 AS int8)) '
+        '  LIMIT 5'
+        ');',
+        expect_yaap=True,
+        extra_setup=force_strict + "SET statement_timeout = '5000ms';\n",
+        workers_list=(1, 2),
+    )
+    # (#226) SingleJoinPlacement must push a safe uncorrelated JOIN_SINGLE +
+    # non-throwing filter below an inner LogicalFilter so selective scalar
+    # subquery predicates prune before expensive cross-product/factorial filters.
+    assert_parity(
+        'r5197_issue226_single_join_filter_pushed_below_inner_filter',
+        'SELECT subq_1.c0, subq_1.c1 '
+        'FROM ('
+        '  SELECT a.val AS c0, b.id AS c1 '
+        '  FROM r511_a AS a, '
+        '       LATERAL (SELECT b0.id, b0.val FROM r511_b AS b0 '
+        '                WHERE EXISTS (SELECT 1 FROM r511_r LIMIT 5)) AS b '
+        '  WHERE CASE WHEN (SELECT min(id) FROM r511_ext) > b.val AND FALSE '
+        '             THEN (SELECT max(s_acctbal) FROM r511_sup) '
+        '             ELSE (SELECT s_acctbal FROM r511_sup ORDER BY id LIMIT 1) END '
+        '        >= pg_catalog.factorial(CAST(a.val * 50 AS int8)) '
+        ') AS subq_1 '
+        'WHERE (SELECT k FROM r511_r LIMIT 1 OFFSET 20) > subq_1.c0;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict + "SET statement_timeout = '5000ms';\n",
+        workers_list=(1, 4),
+    )
+    # (#227) Pure-outer branch-guarded uncorrelated JOIN_SINGLE inside COALESCE
+    # must use a LIMIT 1 DELIM_SCAN gate instead of multiplying |distinct(L)| x |S|
+    # (both for ungrouped-aggregate and multi-row/throwing scalar subqueries).
+    assert_parity(
+        'r5197_issue227_pure_outer_branch_guard_single_agg_no_blowup',
+        'SELECT ref_0.id '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE (SELECT status = \'F\' FROM r511_c ORDER BY id LIMIT 1) '
+        '        < COALESCE(CASE WHEN FALSE AND (ref_1.val = ref_0.id) '
+        '                        THEN TRUE ELSE NULL::boolean END, '
+        '                   (SELECT pg_catalog.bool_and(id > 0) FROM r511_c))'
+        ') ORDER BY ref_0.id LIMIT 10;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'r5197_issue227_pure_outer_branch_guard_single_short_circuits_dead_error',
+        'SELECT ref_0.id '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE COALESCE(ref_1.val = ref_0.id OR TRUE, '
+        '                 (SELECT (1 / 0) = 1 FROM r511_c))'
+        ') ORDER BY ref_0.id LIMIT 5;',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    assert_error(
+        'r5197_issue227_pure_outer_branch_guard_single_multi_row_raises_21000',
+        'SELECT NULL AS c7 '
+        'FROM r511_b AS ref_0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM r511_a AS ref_1 '
+        '  WHERE COALESCE(ref_1.val = ref_0.id OR NULL, '
+        '                 (SELECT id > 0 FROM r511_c))'
+        ');',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
+        workers_list=(1, 4),
+    )
+    # (#228) SemiJoinSimplification must run for JOIN_MARK (shape.has_mark_join),
+    # eliminate redundant RIGHT JOIN, cap unused arm with LIMIT 1, and convert
+    # inner delim-key join to JOIN_SEMI to prevent OOM / Cartesian explosion.
+    assert_error(
+        'r5197_issue228_mark_join_exists_semi_simplification_no_oom',
+        'SELECT pg_catalog.timestamp('
+        '  CAST((SELECT ts FROM r511_ext ORDER BY id LIMIT 1 OFFSET 2) AS timestamp), '
+        '  CAST(a.id AS int4)) '
+        'FROM r511_a AS a INNER JOIN r511_r AS r ON (a.id IS NOT NULL) '
+        'WHERE (r.k IS NULL) OR (CASE WHEN EXISTS ('
+        '  SELECT subq_0.c0, a.id, s1.k, ref_1.id '
+        '  FROM r511_r AS s1 RIGHT JOIN r511_a AS ref_1 ON (s1.k = ref_1.id), '
+        '       LATERAL (SELECT ref_1.id AS c0 FROM r511_c AS ref_2 '
+        '                WHERE ((SELECT ts FROM r511_ext ORDER BY id LIMIT 1 OFFSET 1) <> TIMESTAMP \'2025-01-01\') '
+        '                   OR (a.id IS NOT NULL)) AS subq_0 '
+        '  WHERE TRUE LIMIT 20'
+        ') THEN a.val ELSE a.val END IS NOT NULL);',
+        'precision must be between 0 and 6',
+        expect_yaap=True,
+        extra_setup=force_spill_strict,
         workers_list=(1, 2),
     )
 
