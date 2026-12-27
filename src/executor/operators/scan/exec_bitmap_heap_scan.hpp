@@ -31,6 +31,7 @@ struct HeapScanDescData;
 }
 
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "runtime/exec_operator.hpp"
@@ -163,39 +164,35 @@ public:
 	                   const void *plan_image_base,
 	                   uint32_t plan_image_bytes,
 	                   const SchemaDescriptor *output_schema,
-	                   const FilterInputDesc *residual_filter_inputs,
-	                   uint16_t n_residual_filter_inputs,
+	                   std::span<const FilterInputDesc> residual_filter_inputs,
 	                   yaap::core::ExprProgram residual_filter_program,
-	                   const FilterInputDesc *recheck_filter_inputs,
-	                   uint16_t n_recheck_filter_inputs,
+	                   std::span<const FilterInputDesc> recheck_filter_inputs,
 	                   yaap::core::ExprProgram recheck_filter_program,
-	                   const BitmapNodeSpec *bitmap_nodes,
-	                   uint32_t n_bitmap_nodes,
+	                   std::span<const BitmapNodeSpec> bitmap_nodes,
 	                   uint32_t bitmap_root,
 	                   uint32_t estimated_heap_pages,
 	                   dsa_pointer shared_payload_dp,
 	                   bool is_partitioned = false,
-	                   const SeqScanPartitionDesc *partitions = nullptr,
-	                   uint32_t n_partitions = 0)
+	                   std::span<const SeqScanPartitionDesc> partitions = {})
 		: ExecOperator(ExecOperatorType::BITMAP_HEAP_SCAN)
 		, relid_(relid)
 		, plan_image_base_(plan_image_base)
 		, plan_image_bytes_(plan_image_bytes)
 		, output_schema_(output_schema)
-		, residual_filter_inputs_(residual_filter_inputs)
-		, n_residual_filter_inputs_(n_residual_filter_inputs)
+		, residual_filter_inputs_(residual_filter_inputs.data())
+		, n_residual_filter_inputs_(static_cast<uint16_t>(residual_filter_inputs.size()))
 		, residual_filter_program_(std::move(residual_filter_program))
-		, recheck_filter_inputs_(recheck_filter_inputs)
-		, n_recheck_filter_inputs_(n_recheck_filter_inputs)
+		, recheck_filter_inputs_(recheck_filter_inputs.data())
+		, n_recheck_filter_inputs_(static_cast<uint16_t>(recheck_filter_inputs.size()))
 		, recheck_filter_program_(std::move(recheck_filter_program))
-		, bitmap_nodes_(bitmap_nodes)
-		, n_bitmap_nodes_(n_bitmap_nodes)
+		, bitmap_nodes_(bitmap_nodes.data())
+		, n_bitmap_nodes_(static_cast<uint32_t>(bitmap_nodes.size()))
 		, bitmap_root_(bitmap_root)
 		, estimated_heap_pages_(estimated_heap_pages)
 		, shared_payload_dp_(shared_payload_dp)
 		, is_partitioned_(is_partitioned)
-		, partitions_(partitions)
-		, n_partitions_(n_partitions)
+		, partitions_(partitions.data())
+		, n_partitions_(static_cast<uint32_t>(partitions.size()))
 	{}
 
 	bool IsSource() const override { return true; }

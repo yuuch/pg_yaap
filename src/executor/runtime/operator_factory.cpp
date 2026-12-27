@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <memory>
+#include <span>
 #include <string>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -76,14 +77,12 @@ ReconstructOp(const OpDescriptor &op,
 			auto scan = std::make_unique<ExecSeqScan>(
 				op.body.seq_scan.relid,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.seq_scan.output_schema),
-				op.body.seq_scan.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				op.body.seq_scan.n_filter_inputs,
+				op.body.seq_scan.filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.seq_scan.filter_program),
 				primary_payload_dp,
 				op.body.seq_scan.is_partitioned != 0,
-				op.body.seq_scan.partitions.Resolve(plan_image_base, plan_image_bytes),
-				op.body.seq_scan.n_partitions);
+				op.body.seq_scan.partitions.ResolveSpan(plan_image_base, plan_image_bytes));
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 			{
 				const SeqScanRuntimeFilterSpec &rf_spec = op.body.seq_scan.runtime_filters[i];
@@ -130,8 +129,7 @@ ReconstructOp(const OpDescriptor &op,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, hf.fetch_schema),
 				hf.rowref_chunk_slot,
 				hf.is_partitioned != 0,
-				hf.partitions.Resolve(plan_image_base, plan_image_bytes),
-				hf.n_partitions);
+				hf.partitions.ResolveSpan(plan_image_base, plan_image_bytes));
 		}
 
 		case OpKind::BITMAP_HEAP_SCAN:
@@ -142,22 +140,18 @@ ReconstructOp(const OpDescriptor &op,
 				plan_image_base,
 				plan_image_bytes,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, b.output_schema),
-				b.residual_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				b.n_residual_filter_inputs,
+				b.residual_filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, b.residual_filter_program),
-				b.recheck_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				b.n_recheck_filter_inputs,
+				b.recheck_filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, b.recheck_filter_program),
-				b.bitmap_nodes.Resolve(plan_image_base, plan_image_bytes),
-				b.bitmap_nodes.count,
+				b.bitmap_nodes.ResolveSpan(plan_image_base, plan_image_bytes),
 				b.bitmap_root,
 				b.estimated_heap_pages,
 				primary_payload_dp,
 				b.is_partitioned != 0,
-				b.partitions.Resolve(plan_image_base, plan_image_bytes),
-				b.n_partitions);
+				b.partitions.ResolveSpan(plan_image_base, plan_image_bytes));
 			for (uint8_t i = 0; i < b.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 			{
 				const SeqScanRuntimeFilterSpec &rf_spec = b.runtime_filters[i];
@@ -183,18 +177,14 @@ ReconstructOp(const OpDescriptor &op,
 				plan_image_base,
 				plan_image_bytes,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, b.output_schema),
-				b.residual_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				b.n_residual_filter_inputs,
+				b.residual_filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, b.residual_filter_program),
-				b.recheck_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				b.n_recheck_filter_inputs,
+				b.recheck_filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, b.recheck_filter_program),
-				b.index_keys.Resolve(plan_image_base, plan_image_bytes),
-				b.index_keys.count,
-				b.index_only_cols.Resolve(plan_image_base, plan_image_bytes),
-				b.index_only_cols.count,
+				b.index_keys.ResolveSpan(plan_image_base, plan_image_bytes),
+				b.index_only_cols.ResolveSpan(plan_image_base, plan_image_bytes),
 				b.estimated_heap_pages,
 				b.estimated_index_rows,
 				b.is_index_only != 0,
@@ -202,8 +192,7 @@ ReconstructOp(const OpDescriptor &op,
 				b.preserves_order != 0,
 				primary_payload_dp,
 				b.is_partitioned != 0,
-				b.partitions.Resolve(plan_image_base, plan_image_bytes),
-				b.n_partitions);
+				b.partitions.ResolveSpan(plan_image_base, plan_image_bytes));
 			for (uint8_t i = 0; i < b.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 			{
 				const SeqScanRuntimeFilterSpec &rf_spec = b.runtime_filters[i];
@@ -241,16 +230,13 @@ ReconstructOp(const OpDescriptor &op,
 		{
 			PgVector<yaap::core::ExprProgram> rows{
 				PgMemoryContextAllocator<yaap::core::ExprProgram>(ctx.mcxt)};
-			if (!op.body.values_scan.row_programs.empty())
+			const auto descs = op.body.values_scan.row_programs.ResolveSpan(
+				plan_image_base, plan_image_bytes);
+			rows.reserve(descs.size());
+			for (const auto &desc : descs)
 			{
-				const auto *descs = op.body.values_scan.row_programs.Resolve(
-					plan_image_base, plan_image_bytes);
-				rows.reserve(op.body.values_scan.row_programs.count);
-				for (uint32_t i = 0; i < op.body.values_scan.row_programs.count; ++i)
-				{
-					rows.push_back(yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
-						plan_image_base, plan_image_bytes, descs[i]));
-				}
+				rows.push_back(yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, desc));
 			}
 			return std::make_unique<ExecValuesScan>(
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.values_scan.output_schema),
@@ -286,8 +272,7 @@ ReconstructOp(const OpDescriptor &op,
 
 		case OpKind::ORDER:
 			return std::make_unique<ExecOrder>(
-				op.body.order.sort_keys.Resolve(plan_image_base, plan_image_bytes),
-				op.body.order.n_sort_keys,
+				op.body.order.sort_keys.ResolveSpan(plan_image_base, plan_image_bytes),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.key_layout),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.order.payload_layout),
@@ -304,8 +289,7 @@ ReconstructOp(const OpDescriptor &op,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.top_n.input_schema),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.top_n.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.top_n.layout),
-				op.body.top_n.sort_keys.Resolve(plan_image_base, plan_image_bytes),
-				op.body.top_n.n_sort_keys,
+				op.body.top_n.sort_keys.ResolveSpan(plan_image_base, plan_image_bytes),
 				primary_payload_dp,
 				op.body.top_n.max_rows,
 				op.body.top_n.offset_rows,
@@ -315,12 +299,9 @@ ReconstructOp(const OpDescriptor &op,
 			return std::make_unique<ExecWindow>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.window.layout),
-				op.body.window.partition_keys.Resolve(plan_image_base, plan_image_bytes),
-				op.body.window.n_partition_keys,
-				op.body.window.order_keys.Resolve(plan_image_base, plan_image_bytes),
-				op.body.window.n_order_keys,
-				op.body.window.window_funcs.Resolve(plan_image_base, plan_image_bytes),
-				op.body.window.n_window_funcs,
+				op.body.window.partition_keys.ResolveSpan(plan_image_base, plan_image_bytes),
+				op.body.window.order_keys.ResolveSpan(plan_image_base, plan_image_bytes),
+				op.body.window.window_funcs.ResolveSpan(plan_image_base, plan_image_bytes),
 				primary_payload_dp,
 				op.body.window.rank_limit);
 
@@ -328,10 +309,8 @@ ReconstructOp(const OpDescriptor &op,
 			return std::make_unique<ExecStreamingWindow>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				op.body.window.n_partition_keys,
-				op.body.window.order_keys.Resolve(plan_image_base, plan_image_bytes),
-				op.body.window.n_order_keys,
-				op.body.window.window_funcs.Resolve(plan_image_base, plan_image_bytes),
-				op.body.window.n_window_funcs);
+				op.body.window.order_keys.ResolveSpan(plan_image_base, plan_image_bytes),
+				op.body.window.window_funcs.ResolveSpan(plan_image_base, plan_image_bytes));
 
 		case OpKind::OUTPUT:
 			return std::make_unique<OutputSink>(
@@ -376,10 +355,8 @@ ReconstructOp(const OpDescriptor &op,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_payload_layout),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.right_payload_layout),
-				op.body.hash_join.output_columns.Resolve(plan_image_base, plan_image_bytes),
-				op.body.hash_join.output_column_count,
-				op.body.hash_join.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				op.body.hash_join.n_filter_inputs,
+				op.body.hash_join.output_columns.ResolveSpan(plan_image_base, plan_image_bytes),
+				op.body.hash_join.filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.hash_join.filter_program),
 				op.body.hash_join.join_mode,
@@ -412,8 +389,7 @@ ReconstructOp(const OpDescriptor &op,
 			return std::make_unique<ExecCrossProduct>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.cross_product.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.cross_product.right_payload_layout),
-				op.body.cross_product.output_columns.Resolve(plan_image_base, plan_image_bytes),
-				op.body.cross_product.output_column_count,
+				op.body.cross_product.output_columns.ResolveSpan(plan_image_base, plan_image_bytes),
 				primary_payload_dp,
 				op.body.cross_product.max_rows);
 
@@ -421,14 +397,11 @@ ReconstructOp(const OpDescriptor &op,
 			return std::make_unique<ExecRangeJoin>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.range_join.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.range_join.right_payload_layout),
-				op.body.range_join.output_columns.Resolve(plan_image_base, plan_image_bytes),
-				op.body.range_join.output_column_count,
-				op.body.range_join.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
-				op.body.range_join.n_filter_inputs,
+				op.body.range_join.output_columns.ResolveSpan(plan_image_base, plan_image_bytes),
+				op.body.range_join.filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.range_join.filter_program),
-				op.body.range_join.preds,
-				op.body.range_join.n_preds,
+				std::span<const RangeJoinPredDesc>{op.body.range_join.preds, op.body.range_join.n_preds},
 				primary_payload_dp,
 				op.body.range_join.max_rows);
 	}
@@ -718,9 +691,9 @@ AttachOperatorKernels(const void *plan_image_base,
 	if (hdr->num_pipelines == 0)
 		return;
 
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
-	if (pipelines == nullptr || stages == nullptr)
+	const auto pipelines = hdr->pipelines.ResolveSpan(plan_image_base, plan_image_bytes);
+	const auto stages = hdr->stages.ResolveSpan(plan_image_base, plan_image_bytes);
+	if (pipelines.empty() || stages.empty())
 		YAAP_ERROR("pg_yaap: CompiledPlanImage missing pipelines or stages slice");
 
 	const auto *stage_slots = (exec_ctx.dsa != nullptr && DsaPointerIsValid(ctl->stage_slots_root))
@@ -749,9 +722,8 @@ AttachOperatorKernels(const void *plan_image_base,
 		return pipe.OwnStage(std::move(op));
 	};
 
-	for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
+	for (const PipelineSpec &ps : pipelines)
 	{
-		const PipelineSpec &ps = pipelines[idx];
 		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
 			YAAP_ERROR("pg_yaap: invalid PipelineSpec stage bounds");
 
@@ -762,14 +734,14 @@ AttachOperatorKernels(const void *plan_image_base,
 		pipeline->exclusive_run = (ps.flags & kPipelineFlagExclusiveRun) != 0;
 		if (!ps.gate_channels.empty() && channels != nullptr)
 		{
-			const uint32_t *gids = ps.gate_channels.Resolve(plan_image_base, plan_image_bytes);
-			if (gids != nullptr)
+			const auto gids = ps.gate_channels.ResolveSpan(plan_image_base, plan_image_bytes);
+			if (!gids.empty())
 			{
-				pipeline->gate_channels.reserve(ps.gate_channels.count);
-				for (uint32_t g = 0; g < ps.gate_channels.count; ++g)
+				pipeline->gate_channels.reserve(gids.size());
+				for (const uint32_t gid : gids)
 				{
-					if (gids[g] < num_channels)
-						pipeline->gate_channels.push_back(&channels[gids[g]]);
+					if (gid < num_channels)
+						pipeline->gate_channels.push_back(&channels[gid]);
 				}
 			}
 		}

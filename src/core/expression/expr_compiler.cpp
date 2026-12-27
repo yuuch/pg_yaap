@@ -5,6 +5,7 @@
 #include "types/decimal.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -1085,7 +1086,7 @@ private:
 			free_scratch_words_.push_back(~uint64_t{0});
 			pinned_cse_words_.push_back(uint64_t{0});
 		}
-		const int bit_idx = __builtin_ctzll(free_scratch_words_[w]);
+		const int bit_idx = std::countr_zero(free_scratch_words_[w]);
 		const size_t full_idx = w * 64u + static_cast<size_t>(bit_idx);
 		if (full_idx >= kExprMaxScratchSlots)
 		{
@@ -1320,8 +1321,7 @@ private:
 						return false;
 					f = static_cast<float>(parsed);
 				}
-				uint32_t bits = 0;
-				std::memcpy(&bits, &f, sizeof(float));
+				const uint32_t bits = std::bit_cast<uint32_t>(f);
 				step.kind = StepKind::CONST_FLOAT32;
 				step.imm_u64 = static_cast<uint64_t>(bits);
 				return EmitStep(step);
@@ -1342,7 +1342,7 @@ private:
 					return false;
 				}
 				step.kind = StepKind::CONST_FLOAT64;
-				std::memcpy(&step.imm_u64, &d, sizeof(double));
+				step.imm_u64 = std::bit_cast<uint64_t>(d);
 				return EmitStep(step);
 			}
 			case PhysicalType::STRING:

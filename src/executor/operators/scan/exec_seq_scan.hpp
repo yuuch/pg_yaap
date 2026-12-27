@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include <memory>
+#include <span>
 
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -225,23 +226,21 @@ class ExecSeqScan final : public ExecOperator {
 public:
 	ExecSeqScan(Oid relid,
 	                const SchemaDescriptor *output_schema,
-	                const FilterInputDesc *filter_inputs,
-	                uint16_t n_filter_inputs,
+	                std::span<const FilterInputDesc> filter_inputs,
 	                yaap::core::ExprProgram filter_program,
 	                dsa_pointer shared_payload_dp,
 	                bool is_partitioned = false,
-	                const SeqScanPartitionDesc *partitions = nullptr,
-	                uint32_t n_partitions = 0)
+	                std::span<const SeqScanPartitionDesc> partitions = {})
 		: ExecOperator(ExecOperatorType::SEQ_SCAN)
 		, relid_(relid)
 		, output_schema_(output_schema)
-		, filter_inputs_(filter_inputs)
-		, n_filter_inputs_(n_filter_inputs)
+		, filter_inputs_(filter_inputs.data())
+		, n_filter_inputs_(static_cast<uint16_t>(filter_inputs.size()))
 		, filter_program_(std::move(filter_program))
 		, shared_payload_dp_(shared_payload_dp)
 		, is_partitioned_(is_partitioned)
-		, partitions_(partitions)
-		, n_partitions_(n_partitions)
+		, partitions_(partitions.data())
+		, n_partitions_(static_cast<uint32_t>(partitions.size()))
 	{}
 
 	bool IsSource() const override { return true; }

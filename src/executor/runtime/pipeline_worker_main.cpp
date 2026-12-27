@@ -7,6 +7,7 @@ extern "C" {
 #include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "tcop/tcopprot.h"
@@ -262,7 +263,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			}
 			PG_CATCH();
 			{
-				HOLD_INTERRUPTS();
+				pg_yaap::HoldInterrupts();
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (in_epoch)
 				{
@@ -278,7 +279,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   1);
 				YaapTraceDetachProcess(true);
 				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
-				RESUME_INTERRUPTS();
+				pg_yaap::ResumeInterrupts();
 				PG_RE_THROW();
 			}
 			PG_END_TRY();

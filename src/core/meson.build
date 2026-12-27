@@ -10,7 +10,7 @@ subdir('functions')
 yaap_core_inc = include_directories('.')
 
 yaap_core_base_cpp_args = [
-  '-std=c++17',
+  '-std=c++20',
   '-fPIC',
   '-fvisibility=hidden',
   '-fvisibility-inlines-hidden',

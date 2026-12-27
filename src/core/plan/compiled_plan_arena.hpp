@@ -16,11 +16,13 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 #include "expression/expr_executor.hpp"
+#include "util/concepts.hpp"
 #include "vector/allocator.hpp"
 
 namespace yaap::core {
@@ -34,19 +36,8 @@ inline constexpr uint32_t kMaxCompiledPlanBytes  = 256u * 1024u * 1024u; /* 256 
  * Enforces strict relocatability at compile time so no raw pointers, STL
  * containers, or polymorphic objects can ever enter a compiled plan image.
  */
-template <typename T>
+template <ArenaPod<kCompiledPlanAlignment> T>
 struct RelSlice {
-	static_assert(std::is_trivially_copyable_v<T>,
-	              "RelSlice<T> requires trivially copyable T");
-	static_assert(std::is_trivially_destructible_v<T>,
-	              "RelSlice<T> requires trivially destructible T");
-	static_assert(std::is_standard_layout_v<T>,
-	              "RelSlice<T> requires standard-layout T");
-	static_assert(!std::is_polymorphic_v<T>,
-	              "RelSlice<T> forbids polymorphic types");
-	static_assert(alignof(T) <= kCompiledPlanAlignment,
-	              "RelSlice<T> alignment exceeds 64-byte arena base alignment");
-
 	uint32_t byte_offset = 0; /* 0 = empty slice */
 	uint32_t count       = 0;
 
@@ -67,10 +58,14 @@ struct RelSlice {
 			throw std::out_of_range("CompiledPlanArena RelSlice misaligned target");
 		return reinterpret_cast<const T *>(ptr);
 	}
+
+	std::span<const T> ResolveSpan(const void *image_base, uint32_t total_bytes) const {
+		const T *ptr = Resolve(image_base, total_bytes);
+		return ptr != nullptr ? std::span<const T>{ptr, count} : std::span<const T>{};
+	}
 };
 
-static_assert(std::is_trivially_copyable_v<RelSlice<uint32_t>>);
-static_assert(std::is_standard_layout_v<RelSlice<uint32_t>>);
+static_assert(RelocatablePod<RelSlice<uint32_t>>);
 
 /*
  * RelOffset: Strongly-typed 32-bit byte offset relative to the 64B-aligned
@@ -100,17 +95,13 @@ struct RelOffset {
 		return ptr;
 	}
 
-	template <typename T>
+	template <ArenaPod<kCompiledPlanAlignment> T>
 	const T *Resolve(const void *image_base, uint32_t total_bytes) const {
-		static_assert(std::is_trivially_copyable_v<T>);
-		static_assert(std::is_standard_layout_v<T>);
-		static_assert(alignof(T) <= kCompiledPlanAlignment);
 		return static_cast<const T *>(ResolveRaw(image_base, total_bytes, sizeof(T), alignof(T)));
 	}
 };
 
-static_assert(std::is_trivially_copyable_v<RelOffset>);
-static_assert(std::is_standard_layout_v<RelOffset>);
+static_assert(RelocatablePod<RelOffset>);
 
 /*
  * FlatExprProgramDesc: Arena-packed equivalent of yaap::core::ExprProgram.
@@ -127,8 +118,7 @@ struct FlatExprProgramDesc {
 	uint16_t                            _pad0 = 0;
 };
 
-static_assert(std::is_trivially_copyable_v<FlatExprProgramDesc>);
-static_assert(std::is_standard_layout_v<FlatExprProgramDesc>);
+static_assert(RelocatablePod<FlatExprProgramDesc>);
 
 /*
  * AlignedByteBuffer: Owns a 64-byte aligned contiguous byte allocation.
@@ -249,11 +239,8 @@ public:
 		return FrozenCompiledPlan(std::move(copy));
 	}
 
-	template <typename HeaderT>
+	template <ArenaPod<kCompiledPlanAlignment> HeaderT>
 	const HeaderT *Header() const noexcept {
-		static_assert(std::is_trivially_copyable_v<HeaderT>);
-		static_assert(std::is_standard_layout_v<HeaderT>);
-		static_assert(alignof(HeaderT) <= kCompiledPlanAlignment);
 		if (buf_.size() < sizeof(HeaderT) || buf_.data() == nullptr)
 			return nullptr;
 		assert(reinterpret_cast<uintptr_t>(buf_.data()) % alignof(HeaderT) == 0);
@@ -274,11 +261,8 @@ public:
 	                                  ChunkMemoryResource res = ChunkMemoryResource::Default())
 		: buf_(res), max_bytes_(max_bytes) {}
 
-	template <typename HeaderT>
+	template <ArenaPod<kCompiledPlanAlignment> HeaderT>
 	HeaderT *ReserveHeader() {
-		static_assert(std::is_trivially_copyable_v<HeaderT>);
-		static_assert(std::is_standard_layout_v<HeaderT>);
-		static_assert(alignof(HeaderT) <= kCompiledPlanAlignment);
 		EnsureMutable();
 		if (buf_.size() != 0)
 			throw std::logic_error("CompiledPlanArenaBuilder::ReserveHeader must be called first");
@@ -329,15 +313,12 @@ public:
 		return off;
 	}
 
-	template <typename T>
+	template <ArenaPod<kCompiledPlanAlignment> T>
 	RelOffset PackPod(const T &val) {
-		static_assert(std::is_trivially_copyable_v<T>);
-		static_assert(std::is_standard_layout_v<T>);
-		static_assert(alignof(T) <= kCompiledPlanAlignment);
 		return PackRawBytes(&val, sizeof(T), alignof(T));
 	}
 
-	template <typename T>
+	template <ArenaPod<kCompiledPlanAlignment> T>
 	RelSlice<T> AllocateSlice(size_t count) {
 		EnsureMutable();
 		RelSlice<T> slice{};
@@ -372,7 +353,7 @@ public:
 		return reinterpret_cast<T *>(buf_.data() + slice.byte_offset);
 	}
 
-	template <typename T>
+	template <ArenaPod<kCompiledPlanAlignment> T>
 	RelSlice<T> AppendSlice(const T *src, size_t count) {
 		RelSlice<T> slice = AllocateSlice<T>(count);
 		if (!slice.empty()) {
@@ -382,25 +363,24 @@ public:
 		return slice;
 	}
 
-	template <typename T, typename Alloc>
+	template <ArenaPod<kCompiledPlanAlignment> T>
+	RelSlice<T> AppendSpan(std::span<const T> values) {
+		return AppendSlice(values.data(), values.size());
+	}
+
+	template <ArenaPod<kCompiledPlanAlignment> T, typename Alloc>
 	RelSlice<T> AppendVector(const std::vector<T, Alloc> &vec) {
-		return AppendSlice(vec.data(), vec.size());
+		return AppendSpan(std::span<const T>{vec.data(), vec.size()});
 	}
 
 	FlatExprProgramDesc PackExprProgram(const ExprProgram &program) {
 		FlatExprProgramDesc out{};
-		const auto ev = program.ExprsView();
-		const auto sv = program.StepsView();
-		const auto av = program.ExtraArgsView();
-		const auto cv = program.ConstBytesView();
-		const auto fv = program.FuncBindingsView();
-		const auto hv = program.HostFuncBlobView();
-		out.exprs = AppendSlice(ev.data(), ev.size());
-		out.steps = AppendSlice(sv.data(), sv.size());
-		out.extra_args = AppendSlice(av.data(), av.size());
-		out.const_bytes = AppendSlice(cv.data(), cv.size());
-		out.func_bindings = AppendSlice(fv.data(), fv.size());
-		out.host_func_blob = AppendSlice(hv.data(), hv.size());
+		out.exprs = AppendSpan(program.ExprsView());
+		out.steps = AppendSpan(program.StepsView());
+		out.extra_args = AppendSpan(program.ExtraArgsView());
+		out.const_bytes = AppendSpan(program.ConstBytesView());
+		out.func_bindings = AppendSpan(program.FuncBindingsView());
+		out.host_func_blob = AppendSpan(program.HostFuncBlobView());
 		out.max_scratch_slots = program.max_scratch_slots > 0
 			? program.max_scratch_slots
 			: program.ComputeMaxScratchSlots();
@@ -411,18 +391,12 @@ public:
 	                                              uint32_t total_bytes,
 	                                              const FlatExprProgramDesc &desc) {
 		ExprProgramView view{};
-		auto bind = [&](auto slice, auto &span) {
-			if (!slice.empty()) {
-				span.ptr = slice.Resolve(image_base, total_bytes);
-				span.count = span.ptr != nullptr ? slice.count : 0u;
-			}
-		};
-		bind(desc.exprs, view.exprs);
-		bind(desc.steps, view.steps);
-		bind(desc.extra_args, view.extra_args);
-		bind(desc.const_bytes, view.const_bytes);
-		bind(desc.func_bindings, view.func_bindings);
-		bind(desc.host_func_blob, view.host_func_blob);
+		view.exprs = desc.exprs.ResolveSpan(image_base, total_bytes);
+		view.steps = desc.steps.ResolveSpan(image_base, total_bytes);
+		view.extra_args = desc.extra_args.ResolveSpan(image_base, total_bytes);
+		view.const_bytes = desc.const_bytes.ResolveSpan(image_base, total_bytes);
+		view.func_bindings = desc.func_bindings.ResolveSpan(image_base, total_bytes);
+		view.host_func_blob = desc.host_func_blob.ResolveSpan(image_base, total_bytes);
 		return view;
 	}
 

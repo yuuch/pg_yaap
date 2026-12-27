@@ -5,6 +5,8 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <span>
+
 #include "operators/join/hash_join_shared_state.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -82,10 +84,8 @@ public:
 	                 const TupleDataLayout *left_payload_layout,
 	                 const TupleDataLayout *right_payload_layout,
 	                 dsa_pointer right_payload_layout_dp,
-	                 const HashJoinOutputColumnDesc *output_columns,
-	                 uint16_t output_column_count,
-	                 const HashJoinFilterInputDesc *filter_inputs,
-	                 uint16_t n_filter_inputs,
+	                 std::span<const HashJoinOutputColumnDesc> output_columns,
+	                 std::span<const HashJoinFilterInputDesc> filter_inputs,
 	                 yaap::core::ExprProgram filter_program,
 	                 HashJoinMatchMode join_mode,
 	                 dsa_pointer shared_payload_dp,
@@ -100,10 +100,10 @@ public:
 		, left_payload_layout_(left_payload_layout)
 		, right_payload_layout_(right_payload_layout)
 		, right_payload_layout_dp_(right_payload_layout_dp)
-		, output_columns_(output_columns)
-		, output_column_count_(output_column_count)
-		, filter_inputs_(filter_inputs)
-		, n_filter_inputs_(n_filter_inputs)
+		, output_columns_(output_columns.data())
+		, output_column_count_(static_cast<uint16_t>(output_columns.size()))
+		, filter_inputs_(filter_inputs.data())
+		, n_filter_inputs_(static_cast<uint16_t>(filter_inputs.size()))
 		, filter_program_(std::move(filter_program))
 		, join_mode_(join_mode)
 		, shared_payload_dp_(shared_payload_dp)

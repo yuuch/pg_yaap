@@ -23,6 +23,8 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <bit>
+
 #include <cstdint>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -190,11 +192,11 @@ AhtSwiss16FirstLane(uint64_t mask)
 {
 	Assert(mask != 0);
 #if defined(__ARM_NEON) || defined(__aarch64__)
-	return static_cast<uint32_t>(__builtin_ctzll(mask)) >> 3;
+	return static_cast<uint32_t>(std::countr_zero(mask)) >> 3;
 #elif defined(__SSE2__)
-	return static_cast<uint32_t>(__builtin_ctzll(mask)) >> 1;
+	return static_cast<uint32_t>(std::countr_zero(mask)) >> 1;
 #else
-	return static_cast<uint32_t>(__builtin_ctzll(mask));
+	return static_cast<uint32_t>(std::countr_zero(mask));
 #endif
 }
 

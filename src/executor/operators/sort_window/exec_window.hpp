@@ -8,6 +8,7 @@ extern "C" {
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -192,23 +193,20 @@ class ExecWindow final : public ExecOperator {
 public:
 	ExecWindow(const TupleDataLayout *layout,
 	               dsa_pointer layout_dp,
-	               const uint16_t *partition_keys,
-	               uint16_t n_partition_keys,
-	               const SortKeyDesc *order_keys,
-	               uint16_t n_order_keys,
-	               const WindowFuncDesc *window_funcs,
-	               uint16_t n_window_funcs,
+	               std::span<const uint16_t> partition_keys,
+	               std::span<const SortKeyDesc> order_keys,
+	               std::span<const WindowFuncDesc> window_funcs,
 	               dsa_pointer shared_payload_dp = InvalidDsaPointer,
 	               uint64_t rank_limit = 0)
 		: ExecOperator(ExecOperatorType::WINDOW)
 		, layout_(layout)
 		, layout_dp_(layout_dp)
-		, partition_keys_(partition_keys)
-		, n_partition_keys_(n_partition_keys)
-		, order_keys_(order_keys)
-		, n_order_keys_(n_order_keys)
-		, window_funcs_(window_funcs)
-		, n_window_funcs_(n_window_funcs)
+		, partition_keys_(partition_keys.data())
+		, n_partition_keys_(static_cast<uint16_t>(partition_keys.size()))
+		, order_keys_(order_keys.data())
+		, n_order_keys_(static_cast<uint16_t>(order_keys.size()))
+		, window_funcs_(window_funcs.data())
+		, n_window_funcs_(static_cast<uint16_t>(window_funcs.size()))
 		, shared_payload_dp_(shared_payload_dp)
 		, rank_limit_(rank_limit)
 	{}

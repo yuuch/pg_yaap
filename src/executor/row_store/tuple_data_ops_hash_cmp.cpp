@@ -4,6 +4,8 @@
 #include "util/simd_dispatch.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
+#include <bit>
+
 namespace pg_yaap {
 namespace pipeline {
 
@@ -141,8 +143,7 @@ HashFloat32CanonicalBits(float f) noexcept
 {
 	if (std::isnan(f))
 		return UINT64_C(0x7fc00000);
-	uint32_t bits = 0;
-	std::memcpy(&bits, &f, sizeof(bits));
+	const uint32_t bits = std::bit_cast<uint32_t>(f);
 	if ((bits & 0x7FFFFFFFu) == 0u)
 		return 0u;
 	return static_cast<uint64_t>(bits);
@@ -153,8 +154,7 @@ HashFloat64CanonicalBits(double d) noexcept
 {
 	if (std::isnan(d))
 		return UINT64_C(0x7ff8000000000000);
-	uint64_t bits = 0;
-	std::memcpy(&bits, &d, sizeof(bits));
+	const uint64_t bits = std::bit_cast<uint64_t>(d);
 	if ((bits & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u)
 		return 0u;
 	return bits;

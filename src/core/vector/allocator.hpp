@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/concepts.hpp"
 #include "util/validity_mask.hpp"
 
 #include <algorithm>
@@ -234,6 +235,9 @@ private:
 
 template <typename T>
 using CoreHostVector = std::vector<T, CoreHostAllocator<T>>;
+
+static_assert(CoreAllocatorFor<CoreHostAllocator<int>, int>,
+			  "CoreHostAllocator must satisfy CoreAllocatorFor");
 
 /* Raw memcpy-backed byte arena bound to a ChunkAllocatorOps instance. */
 class ChunkByteArena {

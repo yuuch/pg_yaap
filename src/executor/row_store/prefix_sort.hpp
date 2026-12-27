@@ -13,6 +13,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -115,7 +116,7 @@ EncodeFloat32Key(float v) noexcept
 	}
 	else
 	{
-		std::memcpy(&bits, &v, sizeof(bits));
+		bits = std::bit_cast<uint32_t>(v);
 	}
 	return (bits & 0x80000000U) ? ~bits : (bits ^ 0x80000000U);
 }
@@ -134,7 +135,7 @@ EncodeFloat64Key(double v) noexcept
 	}
 	else
 	{
-		std::memcpy(&bits, &v, sizeof(bits));
+		bits = std::bit_cast<uint64_t>(v);
 	}
 	return (bits & (UINT64_C(1) << 63)) ? ~bits : (bits ^ (UINT64_C(1) << 63));
 }

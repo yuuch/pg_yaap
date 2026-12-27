@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 namespace yaap::core::bitmask_util {
 
@@ -91,6 +93,15 @@ AnyNonZero(const uint8_t *__restrict bytes, uint16_t count) noexcept
 	return acc != 0;
 }
 
+inline bool
+AnyNonZero(std::span<const uint8_t> bytes) noexcept
+{
+	uint8_t acc = 0;
+	for (uint8_t b : bytes)
+		acc |= b;
+	return acc != 0;
+}
+
 inline uint64_t
 PackNonZeroBytes64(const uint8_t *__restrict bytes, uint16_t limit) noexcept
 {
@@ -158,7 +169,7 @@ ExtractMask64ToSel(uint64_t mask,
 	}
 	while (mask != 0)
 	{
-		out_sel[out_n++] = static_cast<uint16_t>(base + static_cast<uint16_t>(__builtin_ctzll(mask)));
+		out_sel[out_n++] = static_cast<uint16_t>(base + static_cast<uint16_t>(std::countr_zero(mask)));
 		mask &= (mask - 1u);
 	}
 }

@@ -8,6 +8,7 @@
 #include "util/validity_mask.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -120,10 +121,10 @@ MaxSignMagnitudeFoldOr2_16(const int16_t *__restrict lp,
 	return acc;
 }
 
-inline uint8_t
+inline constexpr uint8_t
 SignMagnitudeBitsFromFold16(uint16_t fold) noexcept
 {
-	return fold == 0 ? 0 : static_cast<uint8_t>(16 - __builtin_clz(static_cast<uint32_t>(fold) << 16));
+	return static_cast<uint8_t>(std::bit_width(fold));
 }
 
 inline uint32_t
@@ -153,10 +154,10 @@ MaxSignMagnitudeFoldOr2_32(const int32_t *__restrict lp,
 	return acc;
 }
 
-inline uint8_t
+inline constexpr uint8_t
 SignMagnitudeBitsFromFold32(uint32_t fold) noexcept
 {
-	return fold == 0 ? 0 : static_cast<uint8_t>(32 - __builtin_clz(fold));
+	return static_cast<uint8_t>(std::bit_width(fold));
 }
 
 inline uint64_t
@@ -186,10 +187,10 @@ MaxSignMagnitudeFoldOr2_64(const int64_t *__restrict lp,
 	return acc;
 }
 
-inline uint8_t
+inline constexpr uint8_t
 SignMagnitudeBitsFromFold(uint64_t fold) noexcept
 {
-	return fold == 0 ? 0 : static_cast<uint8_t>(64 - __builtin_clzll(fold));
+	return static_cast<uint8_t>(std::bit_width(fold));
 }
 
 inline bool
@@ -334,11 +335,10 @@ DecimalNarrowTo64(NumericWideInt value)
  * float4_cmp_internal / float8_cmp_internal:
  * - NaN == NaN is true; NaN > any non-NaN;
  * - -0.0 == +0.0 is true (safe under -ffast-math via bit inspection). */
-inline bool
+inline constexpr bool
 FloatIsNanBits(float f) noexcept
 {
-	uint32_t bits = 0;
-	std::memcpy(&bits, &f, sizeof(bits));
+	const uint32_t bits = std::bit_cast<uint32_t>(f);
 	return ((bits & 0x7F800000U) == 0x7F800000U) &&
 		   ((bits & 0x007FFFFFU) != 0);
 }
@@ -361,11 +361,10 @@ CompareFloatPg(float a, float b) noexcept
 	return 0;
 }
 
-inline bool
+inline constexpr bool
 DoubleIsNanBits(double d) noexcept
 {
-	uint64_t bits = 0;
-	std::memcpy(&bits, &d, sizeof(bits));
+	const uint64_t bits = std::bit_cast<uint64_t>(d);
 	return ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) &&
 		   ((bits & 0x000FFFFFFFFFFFFFULL) != 0);
 }
@@ -671,7 +670,7 @@ TryEvalUnaryOnDictionaryDomain(EvalCtx &ctx,
 
 	uint32_t unique_refs = 0;
 	for (uint16_t w = 0; w < n_words; ++w)
-		unique_refs += static_cast<uint32_t>(__builtin_popcountll(ref_words[w]));
+		unique_refs += static_cast<uint32_t>(std::popcount(ref_words[w]));
 	if (unique_refs == 0 || unique_refs * 2u > static_cast<uint32_t>(count))
 		return false;
 
@@ -700,7 +699,7 @@ TryEvalUnaryOnDictionaryDomain(EvalCtx &ctx,
 		uint64_t bits = ref_words[w];
 		while (bits != 0)
 		{
-			const uint16_t bit = static_cast<uint16_t>(__builtin_ctzll(bits));
+			const uint16_t bit = static_cast<uint16_t>(std::countr_zero(bits));
 			const uint16_t d = static_cast<uint16_t>((w << 6) + bit);
 			bits &= (bits - 1u);
 			if (in_has_nulls && in_v->row_is_null(d))
@@ -808,7 +807,7 @@ TryEvalBinaryOnDictionaryDomain(EvalCtx &ctx,
 
 	uint32_t unique_refs = 0;
 	for (uint16_t w = 0; w < n_words; ++w)
-		unique_refs += static_cast<uint32_t>(__builtin_popcountll(ref_words[w]));
+		unique_refs += static_cast<uint32_t>(std::popcount(ref_words[w]));
 	if (unique_refs == 0 || unique_refs * 2u > static_cast<uint32_t>(count))
 		return false;
 
@@ -833,7 +832,7 @@ TryEvalBinaryOnDictionaryDomain(EvalCtx &ctx,
 		uint64_t bits = ref_words[w];
 		while (bits != 0)
 		{
-			const uint16_t bit = static_cast<uint16_t>(__builtin_ctzll(bits));
+			const uint16_t bit = static_cast<uint16_t>(std::countr_zero(bits));
 			const uint16_t d = static_cast<uint16_t>((w << 6) + bit);
 			bits &= (bits - 1u);
 			if ((l_has_nulls && l_v->row_is_null(d)) ||

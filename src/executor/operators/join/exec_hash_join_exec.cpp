@@ -1,6 +1,8 @@
 #include "operators/join/exec_hash_join_internal.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
+#include <bit>
+
 namespace pg_yaap {
 namespace pipeline {
 
@@ -1061,7 +1063,7 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 			}
 			while (emit_mask != 0 && staged < room)
 			{
-				const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(emit_mask));
+				const uint32_t bit = static_cast<uint32_t>(std::countr_zero(static_cast<uint32_t>(emit_mask)));
 				const uint32_t ridx = word_base + bit;
 				emit_mask &= (emit_mask - 1u);
 				TupleDataCollection *store = nullptr;

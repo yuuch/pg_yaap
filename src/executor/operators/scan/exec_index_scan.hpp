@@ -39,6 +39,7 @@ extern "C" {
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "runtime/exec_operator.hpp"
@@ -187,16 +188,12 @@ public:
 	              const void *plan_image_base,
 	              uint32_t plan_image_bytes,
 	              const SchemaDescriptor *output_schema,
-	              const FilterInputDesc *residual_filter_inputs,
-	              uint16_t n_residual_filter_inputs,
+	              std::span<const FilterInputDesc> residual_filter_inputs,
 	              yaap::core::ExprProgram residual_filter_program,
-	              const FilterInputDesc *recheck_filter_inputs,
-	              uint16_t n_recheck_filter_inputs,
+	              std::span<const FilterInputDesc> recheck_filter_inputs,
 	              yaap::core::ExprProgram recheck_filter_program,
-	              const IndexScanKeySpec *index_keys,
-	              uint32_t n_index_keys,
-	              const IndexOnlyColMapSpec *index_only_cols,
-	              uint32_t n_index_only_cols,
+	              std::span<const IndexScanKeySpec> index_keys,
+	              std::span<const IndexOnlyColMapSpec> index_only_cols,
 	              uint32_t estimated_heap_pages,
 	              uint64_t estimated_index_rows,
 	              bool is_index_only,
@@ -204,8 +201,7 @@ public:
 	              bool preserves_order,
 	              dsa_pointer shared_payload_dp,
 	              bool is_partitioned = false,
-	              const IndexScanPartitionDesc *partitions = nullptr,
-	              uint32_t n_partitions = 0)
+	              std::span<const IndexScanPartitionDesc> partitions = {})
 		: ExecOperator(is_index_only ? ExecOperatorType::INDEX_ONLY_SCAN
 		                             : ExecOperatorType::INDEX_SCAN)
 		, relid_(relid)
@@ -213,16 +209,16 @@ public:
 		, plan_image_base_(plan_image_base)
 		, plan_image_bytes_(plan_image_bytes)
 		, output_schema_(output_schema)
-		, residual_filter_inputs_(residual_filter_inputs)
-		, n_residual_filter_inputs_(n_residual_filter_inputs)
+		, residual_filter_inputs_(residual_filter_inputs.data())
+		, n_residual_filter_inputs_(static_cast<uint16_t>(residual_filter_inputs.size()))
 		, residual_filter_program_(std::move(residual_filter_program))
-		, recheck_filter_inputs_(recheck_filter_inputs)
-		, n_recheck_filter_inputs_(n_recheck_filter_inputs)
+		, recheck_filter_inputs_(recheck_filter_inputs.data())
+		, n_recheck_filter_inputs_(static_cast<uint16_t>(recheck_filter_inputs.size()))
 		, recheck_filter_program_(std::move(recheck_filter_program))
-		, index_keys_(index_keys)
-		, n_index_keys_(n_index_keys)
-		, index_only_cols_(index_only_cols)
-		, n_index_only_cols_(n_index_only_cols)
+		, index_keys_(index_keys.data())
+		, n_index_keys_(static_cast<uint32_t>(index_keys.size()))
+		, index_only_cols_(index_only_cols.data())
+		, n_index_only_cols_(static_cast<uint32_t>(index_only_cols.size()))
 		, estimated_heap_pages_(estimated_heap_pages)
 		, estimated_index_rows_(estimated_index_rows)
 		, is_index_only_(is_index_only)
@@ -230,8 +226,8 @@ public:
 		, preserves_order_(preserves_order)
 		, shared_payload_dp_(shared_payload_dp)
 		, is_partitioned_(is_partitioned)
-		, partitions_(partitions)
-		, n_partitions_(n_partitions)
+		, partitions_(partitions.data())
+		, n_partitions_(static_cast<uint32_t>(partitions.size()))
 	{}
 
 	bool IsSource() const override { return true; }

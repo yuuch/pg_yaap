@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -110,17 +111,7 @@ struct ResolvedFuncTarget {
 };
 
 template <typename T>
-struct ExprProgramSpan {
-	const T *ptr = nullptr;
-	uint32_t count = 0;
-
-	constexpr const T *data() const noexcept { return ptr; }
-	constexpr size_t size() const noexcept { return count; }
-	constexpr bool empty() const noexcept { return count == 0 || ptr == nullptr; }
-	constexpr const T *begin() const noexcept { return ptr; }
-	constexpr const T *end() const noexcept { return ptr != nullptr ? ptr + count : nullptr; }
-	constexpr const T &operator[](size_t i) const noexcept { return ptr[i]; }
-};
+using ExprProgramSpan = std::span<const T>;
 
 struct ExprProgramView {
 	ExprProgramSpan<BoundExprDesc>             exprs;
@@ -155,42 +146,42 @@ struct ExprProgram {
 	{
 		return has_external_view
 			? external_view.exprs
-			: ExprProgramSpan<BoundExprDesc>{exprs.data(), static_cast<uint32_t>(exprs.size())};
+			: ExprProgramSpan<BoundExprDesc>{exprs.data(), exprs.size()};
 	}
 
 	inline ExprProgramSpan<SerializedExprStep> StepsView() const noexcept
 	{
 		return has_external_view
 			? external_view.steps
-			: ExprProgramSpan<SerializedExprStep>{steps.data(), static_cast<uint32_t>(steps.size())};
+			: ExprProgramSpan<SerializedExprStep>{steps.data(), steps.size()};
 	}
 
 	inline ExprProgramSpan<StepOperand> ExtraArgsView() const noexcept
 	{
 		return has_external_view
 			? external_view.extra_args
-			: ExprProgramSpan<StepOperand>{extra_args.data(), static_cast<uint32_t>(extra_args.size())};
+			: ExprProgramSpan<StepOperand>{extra_args.data(), extra_args.size()};
 	}
 
 	inline ExprProgramSpan<char> ConstBytesView() const noexcept
 	{
 		return has_external_view
 			? external_view.const_bytes
-			: ExprProgramSpan<char>{const_bytes.data(), static_cast<uint32_t>(const_bytes.size())};
+			: ExprProgramSpan<char>{const_bytes.data(), const_bytes.size()};
 	}
 
 	inline ExprProgramSpan<SerializedFunctionBinding> FuncBindingsView() const noexcept
 	{
 		return has_external_view
 			? external_view.func_bindings
-			: ExprProgramSpan<SerializedFunctionBinding>{func_bindings.data(), static_cast<uint32_t>(func_bindings.size())};
+			: ExprProgramSpan<SerializedFunctionBinding>{func_bindings.data(), func_bindings.size()};
 	}
 
 	inline ExprProgramSpan<uint8_t> HostFuncBlobView() const noexcept
 	{
 		return has_external_view
 			? external_view.host_func_blob
-			: ExprProgramSpan<uint8_t>{host_func_blob.data(), static_cast<uint32_t>(host_func_blob.size())};
+			: ExprProgramSpan<uint8_t>{host_func_blob.data(), host_func_blob.size()};
 	}
 
 	inline bool Empty() const noexcept { return ExprsView().empty(); }

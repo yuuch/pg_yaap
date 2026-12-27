@@ -7,6 +7,7 @@
 #include "optimizer/rules/join_order/join_order_plan_node.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -342,7 +343,7 @@ JoinOrderOptimizer::FindJoinComponents(const std::vector<JoinRelation> &relation
 		if (condition.from_residual_predicate) {
 			continue;
 		}
-		if (__builtin_popcountll(condition.relation_mask) < 2) {
+		if (std::popcount(condition.relation_mask) < 2) {
 			continue;
 		}
 

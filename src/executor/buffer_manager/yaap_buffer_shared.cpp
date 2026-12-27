@@ -1,5 +1,6 @@
 extern "C" {
 #include "postgres.h"
+#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
 #include "utils/elog.h"
@@ -101,7 +102,7 @@ YaapBufferPreattachGlobalBudget(void)
 {
 	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
 		return;
-	HOLD_INTERRUPTS();
+	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
 		bool found = false;
@@ -121,7 +122,7 @@ YaapBufferPreattachGlobalBudget(void)
 		FlushErrorState();
 	}
 	PG_END_TRY();
-	RESUME_INTERRUPTS();
+	pg_yaap::ResumeInterrupts();
 }
 
 uint64_t

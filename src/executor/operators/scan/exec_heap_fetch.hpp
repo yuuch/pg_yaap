@@ -8,6 +8,7 @@ extern "C" {
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "runtime/exec_operator.hpp"
@@ -57,15 +58,14 @@ public:
 	              const SchemaDescriptor *fetch_schema,
 	              uint16_t rowref_chunk_slot,
 	              bool is_partitioned = false,
-	              const SeqScanPartitionDesc *partitions = nullptr,
-	              uint32_t n_partitions = 0)
+	              std::span<const SeqScanPartitionDesc> partitions = {})
 		: ExecOperator(ExecOperatorType::HEAP_FETCH)
 		, relid_(relid)
 		, fetch_schema_(fetch_schema)
 		, rowref_chunk_slot_(rowref_chunk_slot)
 		, is_partitioned_(is_partitioned)
-		, partitions_(partitions)
-		, n_partitions_(n_partitions)
+		, partitions_(partitions.data())
+		, n_partitions_(static_cast<uint32_t>(partitions.size()))
 	{}
 
 	bool IsSource() const override { return false; }

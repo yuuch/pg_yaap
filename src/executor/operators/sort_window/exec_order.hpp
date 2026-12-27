@@ -8,6 +8,7 @@ extern "C" {
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
@@ -131,8 +132,7 @@ public:
 
 class ExecOrder final : public ExecOperator {
 public:
-	explicit ExecOrder(const SortKeyDesc *sort_keys = nullptr,
-	                   uint16_t n_sort_keys = 0,
+	explicit ExecOrder(std::span<const SortKeyDesc> sort_keys = {},
 	                   const TupleDataLayout *key_layout = nullptr,
 	                   const TupleDataLayout *payload_layout = nullptr,
 	                   dsa_pointer payload_layout_dp = InvalidDsaPointer,
@@ -144,8 +144,8 @@ public:
 	                   uint16_t limit_param_slot = UINT16_MAX,
 	                   uint16_t offset_param_slot = UINT16_MAX)
 		: ExecOperator(ExecOperatorType::ORDER)
-		, sort_keys_(sort_keys)
-		, n_sort_keys_(n_sort_keys)
+		, sort_keys_(sort_keys.data())
+		, n_sort_keys_(static_cast<uint16_t>(sort_keys.size()))
 		, key_layout_(key_layout)
 		, payload_layout_(payload_layout)
 		, payload_layout_dp_(payload_layout_dp)

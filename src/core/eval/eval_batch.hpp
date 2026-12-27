@@ -3,6 +3,7 @@
 #include "vector/data_chunk.hpp"
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
+#include "util/concepts.hpp"
 #include "util/validity_mask.hpp"
 
 #include <algorithm>
@@ -636,10 +637,8 @@ struct RuntimeParamSpec {
 	LogicalType            target_type{};
 };
 
-static_assert(std::is_trivially_copyable_v<RuntimeParamSpec>,
-			  "RuntimeParamSpec must remain trivially copyable for CompiledPlanArena");
-static_assert(std::is_standard_layout_v<RuntimeParamSpec>,
-			  "RuntimeParamSpec must remain standard-layout for CompiledPlanArena");
+static_assert(RelocatablePod<RuntimeParamSpec>,
+			  "RuntimeParamSpec must remain relocatable POD for CompiledPlanArena");
 
 struct RuntimeParamEntry {
 	PhysicalType bank_type = PhysicalType::INVALID;
@@ -661,10 +660,8 @@ struct RuntimeParamEntry {
 	} val{};
 };
 
-static_assert(std::is_trivially_copyable_v<RuntimeParamEntry>,
-			  "RuntimeParamEntry must remain trivially copyable for DSA placement");
-static_assert(std::is_standard_layout_v<RuntimeParamEntry>,
-			  "RuntimeParamEntry must remain standard-layout for DSA placement");
+static_assert(RelocatablePod<RuntimeParamEntry>,
+			  "RuntimeParamEntry must remain relocatable POD for DSA placement");
 
 struct RuntimeParamTableView {
 	const RuntimeParamEntry *entries = nullptr;

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/exec_operator.hpp"
@@ -21,17 +22,15 @@ class ExecStreamingWindow final : public ExecOperator {
 public:
 	ExecStreamingWindow(const TupleDataLayout *layout,
 	                    uint16_t n_partition_keys,
-	                    const SortKeyDesc *order_keys,
-	                    uint16_t n_order_keys,
-	                    const WindowFuncDesc *window_funcs,
-	                    uint16_t n_window_funcs)
+	                    std::span<const SortKeyDesc> order_keys,
+	                    std::span<const WindowFuncDesc> window_funcs)
 		: ExecOperator(ExecOperatorType::STREAMING_WINDOW)
 		, layout_(layout)
 		, n_partition_keys_(n_partition_keys)
-		, order_keys_(order_keys)
-		, n_order_keys_(n_order_keys)
-		, window_funcs_(window_funcs)
-		, n_window_funcs_(n_window_funcs)
+		, order_keys_(order_keys.data())
+		, n_order_keys_(static_cast<uint16_t>(order_keys.size()))
+		, window_funcs_(window_funcs.data())
+		, n_window_funcs_(static_cast<uint16_t>(window_funcs.size()))
 	{}
 
 	bool IsSource() const override { return false; }

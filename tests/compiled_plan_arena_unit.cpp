@@ -2,16 +2,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
+#include "functions/kernels/kernel_common.hpp"
 #include "plan/compiled_plan_arena.hpp"
+#include "util/bitmask_util.hpp"
+#include "util/concepts.hpp"
 
 namespace {
 
@@ -437,6 +443,89 @@ TestReleaseBoundsAndAlignmentChecks()
 	}
 }
 
+static void
+TestCpp20ConceptsSpansAndBitHelpers()
+{
+	/* Concepts */
+	struct PolyType { virtual ~PolyType() = default; };
+	struct alignas(128) OverAlignedPod { uint64_t x; };
+	static_assert(RelocatablePod<RelSlice<uint32_t>>);
+	static_assert(ArenaPod<TestAligned32>);
+	static_assert(!RelocatablePod<std::string>);
+	static_assert(!RelocatablePod<PolyType>);
+	static_assert(!ArenaPod<OverAlignedPod, kCompiledPlanAlignment>);
+	static_assert(BitCastable<uint32_t, float>);
+	static_assert(BitCastable<uint64_t, double>);
+	static_assert(!BitCastable<uint32_t, double>);
+	static_assert(NativeArithmetic<int64_t>);
+	static_assert(NativeArithmetic<double>);
+	static_assert(!NativeArithmetic<bool>);
+	static_assert(!NativeArithmetic<std::string>);
+	static_assert(CoreAllocatorFor<CoreHostAllocator<int64_t>, int64_t>);
+	static_assert(ColumnVectorElement<int64_t>);
+	static_assert(ColumnVectorElement<YaapStringView>);
+	static_assert(!ColumnVectorElement<std::string>);
+	static_assert(std::same_as<ExprProgramSpan<StepOperand>, std::span<const StepOperand>>);
+
+	/* constexpr std::bit_cast & std::bit_width helpers */
+	static_assert(!kernels::FloatIsNanBits(0.0f));
+	static_assert(!kernels::FloatIsNanBits(-0.0f));
+	static_assert(!kernels::FloatIsNanBits(std::numeric_limits<float>::infinity()));
+	static_assert(kernels::FloatIsNanBits(std::numeric_limits<float>::quiet_NaN()));
+	static_assert(!kernels::DoubleIsNanBits(0.0));
+	static_assert(!kernels::DoubleIsNanBits(std::numeric_limits<double>::infinity()));
+	static_assert(kernels::DoubleIsNanBits(std::numeric_limits<double>::quiet_NaN()));
+	static_assert(kernels::SignMagnitudeBitsFromFold16(0) == 0);
+	static_assert(kernels::SignMagnitudeBitsFromFold16(1) == 1);
+	static_assert(kernels::SignMagnitudeBitsFromFold16(0x8000u) == 16);
+	static_assert(kernels::SignMagnitudeBitsFromFold32(0) == 0);
+	static_assert(kernels::SignMagnitudeBitsFromFold32(1u << 30) == 31);
+	static_assert(kernels::SignMagnitudeBitsFromFold(0) == 0);
+	static_assert(kernels::SignMagnitudeBitsFromFold(uint64_t{1} << 63) == 64);
+
+	/* std::span on CompiledPlanArena */
+	CompiledPlanArenaBuilder builder;
+	auto *hdr = builder.ReserveHeader<TestHeader>();
+	hdr->magic = kCompiledPlanMagic;
+	const uint64_t vals[] = {10, 20, 30, 40};
+	const RelSlice<uint64_t> slice = builder.AppendSpan(std::span<const uint64_t>{vals});
+	hdr = builder.MutableHeader<TestHeader>();
+	hdr->u64_slice = slice;
+	FrozenCompiledPlan frozen = builder.Freeze();
+	const auto *rhdr = frozen.Header<TestHeader>();
+	assert(rhdr != nullptr);
+	const std::span<const uint64_t> resolved = rhdr->u64_slice.ResolveSpan(frozen.data(), frozen.size());
+	assert(resolved.size() == 4);
+	assert(resolved[0] == 10 && resolved[3] == 40);
+	const RelSlice<uint64_t> empty_slice{};
+	assert(empty_slice.ResolveSpan(frozen.data(), frozen.size()).empty());
+
+	/* std::span on DataChunk, SelectionVector, ColumnVector, and bitmask_util */
+	auto chunk = std::make_unique<DataChunk<kDefaultChunkCapacity>>();
+	chunk->count = 4;
+	int64_t *col0 = chunk->int64_col(0);
+	col0[0] = 11; col0[1] = 22; col0[2] = 33; col0[3] = 44;
+	const std::span<const int64_t> col_span = chunk->col(0).TryFlatSpan<int64_t>(chunk->count);
+	assert(col_span.size() == 4 && col_span[0] == 11 && col_span[3] == 44);
+	assert(chunk->col(0).TryFlatSpan<int32_t>(chunk->count).empty());
+	assert(chunk->col(0).TryFlatSpan<int64_t>(0).empty());
+
+	const uint16_t sel_rows[] = {1, 3};
+	chunk->set_selection(std::span<const uint16_t>{sel_rows});
+	const std::span<const uint16_t> sel_view = chunk->sel_view();
+	assert(sel_view.size() == 2 && sel_view[0] == 1 && sel_view[1] == 3);
+	auto mut_sel = chunk->sel.mutable_view(chunk->buffer_pool(), 4, 2);
+	assert(mut_sel.size() == 4 && mut_sel[0] == 1 && mut_sel[1] == 3);
+	chunk->clear_selection();
+	assert(chunk->sel_view().empty());
+
+	const uint8_t zeros[] = {0, 0, 0};
+	const uint8_t nonzero[] = {0, 2, 0};
+	assert(!bitmask_util::AnyNonZero(std::span<const uint8_t>{zeros}));
+	assert(bitmask_util::AnyNonZero(std::span<const uint8_t>{nonzero}));
+	assert(!bitmask_util::AnyNonZero(std::span<const uint8_t>{}));
+}
+
 }  // namespace
 
 int
@@ -447,6 +536,7 @@ main()
 	TestLoadRuntimeParamRebindAndShortCircuit();
 	TestZeroCopyExprProgramViewAndDeepScratchRegisters();
 	TestReleaseBoundsAndAlignmentChecks();
+	TestCpp20ConceptsSpansAndBitHelpers();
 	std::printf("compiled_plan_arena_unit: PASS\n");
 	return 0;
 }

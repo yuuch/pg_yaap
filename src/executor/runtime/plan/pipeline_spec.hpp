@@ -8,7 +8,6 @@
  */
 
 #include <cstdint>
-#include <type_traits>
 
 #include "plan/compiled_plan_arena.hpp"
 
@@ -39,8 +38,7 @@ struct PipelineSpec {
 	uint8_t                        _pad0[3];
 };
 
-static_assert(std::is_trivially_copyable_v<PipelineSpec>);
-static_assert(std::is_standard_layout_v<PipelineSpec>);
+static_assert(yaap::core::RelocatablePod<PipelineSpec>);
 
 /* Immutable shared-sink lifecycle group packed inside CompiledPlanImage. */
 struct MetaPipelineSpec {
@@ -53,8 +51,7 @@ struct MetaPipelineSpec {
 	yaap::core::RelSlice<uint32_t> pipelines;
 };
 
-static_assert(std::is_trivially_copyable_v<MetaPipelineSpec>);
-static_assert(std::is_standard_layout_v<MetaPipelineSpec>);
+static_assert(yaap::core::RelocatablePod<MetaPipelineSpec>);
 
 /* Declarative runtime shared-payload kind materialized by PublishPlanImage.
  * Operator-private payloads use NONE and initialize their own shared state
@@ -80,7 +77,6 @@ struct SharedChannelSpec {
 	uint64_t          external_key;
 };
 
-static_assert(std::is_trivially_copyable_v<SharedChannelSpec>);
-static_assert(std::is_standard_layout_v<SharedChannelSpec>);
+static_assert(yaap::core::RelocatablePod<SharedChannelSpec>);
 
 }  // namespace pg_yaap::pipeline

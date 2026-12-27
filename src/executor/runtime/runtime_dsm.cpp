@@ -1,6 +1,7 @@
 extern "C" {
 #include "postgres.h"
 
+#include "common/pg_interrupts.hpp"
 #include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/lwlock.h"
@@ -223,7 +224,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 {
 	if (state == nullptr)
 		return;
-	HOLD_INTERRUPTS();
+	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
 		if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
@@ -282,11 +283,11 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	}
 	PG_CATCH();
 	{
-		RESUME_INTERRUPTS();
+		pg_yaap::ResumeInterrupts();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	RESUME_INTERRUPTS();
+	pg_yaap::ResumeInterrupts();
 }
 
 void

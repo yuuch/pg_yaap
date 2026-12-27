@@ -309,10 +309,10 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	std::memcpy(aligned_dst, plan.data(), plan.size());
 	const dsa_pointer aligned_dp = static_cast<dsa_pointer>(raw_dp + pad);
 
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(aligned_dst, plan.size());
-	const OpDescriptor *stages = hdr->stages.Resolve(aligned_dst, plan.size());
-	const SharedChannelSpec *ch_specs = hdr->channels.Resolve(aligned_dst, plan.size());
-	const RuntimeFilterSpec *rf_specs = hdr->runtime_filters.Resolve(aligned_dst, plan.size());
+	const auto pipelines = hdr->pipelines.ResolveSpan(aligned_dst, plan.size());
+	const auto stages = hdr->stages.ResolveSpan(aligned_dst, plan.size());
+	const auto ch_specs = hdr->channels.ResolveSpan(aligned_dst, plan.size());
+	const auto rf_specs = hdr->runtime_filters.ResolveSpan(aligned_dst, plan.size());
 
 	dsa_pointer stage_slots_dp = (hdr->num_stages > 0)
 		? yaap::postgres::InvokePgKernelCall([&]() {
@@ -322,11 +322,10 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	auto *stage_slots = DsaPointerIsValid(stage_slots_dp)
 		? static_cast<StageExecSlot *>(dsa_get_address(dsa, stage_slots_dp))
 		: nullptr;
-	if (stage_slots != nullptr && pipelines != nullptr && stages != nullptr)
+	if (stage_slots != nullptr && !pipelines.empty() && !stages.empty())
 	{
-		for (uint32_t p = 0; p < hdr->num_pipelines; ++p)
+		for (const PipelineSpec &ps : pipelines)
 		{
-			const PipelineSpec &ps = pipelines[p];
 			for (uint32_t i = 0; i < ps.stage_count; ++i)
 			{
 				const StageId sid = ps.stage_offset + i;
@@ -349,7 +348,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	auto *rf_dps = DsaPointerIsValid(rf_root_dp)
 		? static_cast<dsa_pointer *>(dsa_get_address(dsa, rf_root_dp))
 		: nullptr;
-	if (rf_dps != nullptr && rf_specs != nullptr)
+	if (rf_dps != nullptr && !rf_specs.empty())
 	{
 		for (uint32_t f = 0; f < hdr->num_runtime_filters; ++f)
 		{
@@ -380,7 +379,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	auto *channels = DsaPointerIsValid(channels_dp)
 		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_dp))
 		: nullptr;
-	if (channels != nullptr && ch_specs != nullptr)
+	if (channels != nullptr && !ch_specs.empty())
 	{
 		for (uint32_t c = 0; c < hdr->num_shared_channels; ++c)
 		{
@@ -441,18 +440,17 @@ FindPublishedOutputSink(dsa_area *dsa,
 	    hdr->total_bytes != plan_bytes)
 		return false;
 
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
-	if (pipelines == nullptr || stages == nullptr)
+	const auto pipelines = hdr->pipelines.ResolveSpan(plan_base, plan_bytes);
+	const auto stages = hdr->stages.ResolveSpan(plan_base, plan_bytes);
+	if (pipelines.empty() || stages.empty())
 		return false;
 
 	const auto *channels = DsaPointerIsValid(ctl->shared_channels_root)
 		? static_cast<const SharedChannelState *>(dsa_get_address(dsa, ctl->shared_channels_root))
 		: nullptr;
 
-	for (uint32_t i = 0; i < hdr->num_pipelines; ++i)
+	for (const PipelineSpec &ps : pipelines)
 	{
-		const PipelineSpec &ps = pipelines[i];
 		if (ps.stage_count == 0 || ps.stage_offset + ps.stage_count > hdr->num_stages)
 			continue;
 		const OpDescriptor &sink = stages[ps.stage_offset + ps.stage_count - 1];

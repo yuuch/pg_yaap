@@ -10,6 +10,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 
@@ -1519,7 +1520,7 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 					op_state.ie_scan_word = end_word;
 					break;
 				}
-				const uint32_t found_w = (sw << 6) + static_cast<uint32_t>(__builtin_ctzll(smask));
+				const uint32_t found_w = (sw << 6) + static_cast<uint32_t>(std::countr_zero(smask));
 				if (found_w >= end_word)
 				{
 					op_state.ie_scan_word = end_word;
@@ -1538,7 +1539,7 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 			while (op_state.ie_scan_mask != 0 &&
 			       out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
 			{
-				const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(op_state.ie_scan_mask));
+				const uint32_t bit = static_cast<uint32_t>(std::countr_zero(op_state.ie_scan_mask));
 				op_state.ie_scan_mask &= (op_state.ie_scan_mask - 1u);
 				const uint32_t j = (cur_w << 6) + bit;
 				const uint32_t b = sorted_l2[j];

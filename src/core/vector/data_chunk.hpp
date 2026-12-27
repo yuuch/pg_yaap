@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -58,6 +59,13 @@ struct SelectionVector {
 		return buf ? buf.as<const uint16_t>() : nullptr;
 	}
 
+	inline std::span<const uint16_t> view() const noexcept
+	{
+		const uint16_t *ptr = data();
+		return (ptr != nullptr && count > 0) ? std::span<const uint16_t>{ptr, count}
+											 : std::span<const uint16_t>{};
+	}
+
 	inline uint16_t *mutable_data(VectorBufferPool &pool,
 								  uint16_t capacity = kDefaultChunkCapacity,
 								  uint16_t preserve_count = 0)
@@ -71,6 +79,13 @@ struct SelectionVector {
 			std::memcpy(fresh.as<uint16_t>(), buf.as<const uint16_t>(), keep * sizeof(uint16_t));
 		buf = std::move(fresh);
 		return buf.as<uint16_t>();
+	}
+
+	inline std::span<uint16_t> mutable_view(VectorBufferPool &pool,
+											uint16_t capacity = kDefaultChunkCapacity,
+											uint16_t preserve_count = 0)
+	{
+		return std::span<uint16_t>{mutable_data(pool, capacity, preserve_count), capacity};
 	}
 
 	inline uint16_t operator[](uint16_t idx) const noexcept
@@ -307,6 +322,11 @@ public:
 		return has_selection ? sel.data() : nullptr;
 	}
 
+	inline std::span<const uint16_t> sel_view() const noexcept
+	{
+		return has_selection ? sel.view() : std::span<const uint16_t>{};
+	}
+
 	inline uint16_t *mutable_sel_rows(uint16_t preserve_count = 0)
 	{
 		return sel.mutable_data(buffer_pool(), Capacity, preserve_count);
@@ -319,6 +339,12 @@ public:
 			std::memcpy(dst, rows, static_cast<size_t>(n) * sizeof(uint16_t));
 		sel.count = n;
 		has_selection = true;
+	}
+
+	inline void set_selection(std::span<const uint16_t> rows)
+	{
+		assert(rows.size() <= Capacity);
+		set_selection(rows.data(), static_cast<uint16_t>(rows.size()));
 	}
 
 	inline void clear_selection() noexcept
@@ -445,7 +471,7 @@ public:
 				columns_[i].DeepCopyFrom(other.columns_[i], other.count);
 		}
 		if (other.has_selection)
-			set_selection(other.sel.data(), other.sel.count);
+			set_selection(other.sel.view());
 		else
 			clear_selection();
 	}
