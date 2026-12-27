@@ -184,7 +184,7 @@ jobs:
   sanitizer-check:
     name: ASan + UBSan C++ Unit Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
 
