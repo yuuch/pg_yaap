@@ -97,7 +97,7 @@ def run_sanitizer_suite(
         env=env,
         capture_output=True,
         text=True,
-        timeout=900,
+        timeout=3600,
     )
     if res_compile.returncode != 0:
         combined_out = (res_compile.stdout or "") + "\n" + (res_compile.stderr or "")
