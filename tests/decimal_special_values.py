@@ -281,7 +281,7 @@ def setup():
         f"UPDATE {sv} SET bt = 'nanx' WHERE id = 2;\n"
         f"UPDATE {sv} SET bt = 'Infinity' WHERE id = 3;\n"
         f"UPDATE {sv} SET bt = '-INF' WHERE id = 4;\n"
-        f"CREATE TABLE {big}(id int NOT NULL, g int NOT NULL, v numeric, n38 numeric(38, 4), c varchar(16));\n"
+        f"CREATE TABLE {big}(id int NOT NULL, g int NOT NULL, v numeric, n38 numeric(38, 4), c varchar(16)) WITH (autovacuum_enabled = false);\n"
         f"INSERT INTO {big}(id, g, v, n38, c)\n"
         "SELECT i,\n"
         "       i % 37,\n"
@@ -928,6 +928,40 @@ def main():
            f"case when id = 1 then trim_scale('Infinity'::numeric) else u end, "
            f"coalesce(trim_scale('NaN'::numeric), u) "
            f"from {fd} order by id")
+
+    # Regression: bare NUMERIC columns analyzed with trailing-zero dscale > 18
+    # (e.g., PostgreSQL numeric_div producing dscale=20 for -0.63000000000000000000)
+    # must stay on YAAP in bounded mode, while genuinely >18 significant fractional
+    # digits must still fall back to PostgreSQL.
+    tz = f'{SCHEMA}.bare_dscale20_zeros'
+    sig = f'{SCHEMA}.bare_dscale20_sig'
+    checked_sql(
+        "SET pg_yaap.enabled = off;\n"
+        f"CREATE TABLE {tz}(id int NOT NULL, v numeric) WITH (autovacuum_enabled = false);\n"
+        f"INSERT INTO {tz} SELECT i, CASE i % 200 WHEN 0 THEN 'NaN' ELSE ((i % 7 - 3)::numeric) / 100 END "
+        "FROM generate_series(1, 2000) i;\n"
+        f"ANALYZE {tz};\n"
+        f"CREATE TABLE {sig}(id int NOT NULL, v numeric) WITH (autovacuum_enabled = false);\n"
+        f"INSERT INTO {sig} SELECT i, 0.12345678901234567891::numeric + (i % 5) * 0.00000000000000000001::numeric "
+        "FROM generate_series(1, 200) i;\n"
+        f"ANALYZE {sig};\n"
+    )
+    tz_stats_scale = int(checked_sql(
+        "SET pg_yaap.enabled = off;\n"
+        "SELECT COALESCE(MAX(scale(x)), 0) FROM pg_stats, unnest(most_common_vals::text::numeric[]) x "
+        f"WHERE schemaname = '{SCHEMA}' AND tablename = 'bare_dscale20_zeros' AND attname = 'v';"
+    ).strip())
+    assert tz_stats_scale > 18, f'Expected trailing-zero dscale > 18 in pg_stats, got {tz_stats_scale}'
+    parity('analyzed bare numeric with trailing-zero dscale=20 stays on YAAP',
+           f"select count(*), min(v), max(v), sum(v) from {tz} where v <> 'NaN'")
+    parity('analyzed bare numeric with >18 significant fractional digits falls back to PG',
+           f"select count(*), min(v), max(v) from {sig}", any_planner=True)
+    CHECKS += 1
+    if yaap_plans(f"select count(*), min(v), max(v) from {sig}", 1):
+        report('analyzed bare numeric with >18 significant fractional digits rejected by YAAP',
+               False, 'expected fallback to PostgreSQL for >18 significant fractional digits')
+    else:
+        report('analyzed bare numeric with >18 significant fractional digits rejected by YAAP', True)
 
     print(f'\nchecks={CHECKS} pass={PASS} fail={len(FAILURES)}')
     if FAILURES:
