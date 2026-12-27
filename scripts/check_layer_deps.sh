@@ -675,7 +675,9 @@ check_module_line_budget() {
 }
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
-check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/optimizer/physical/physical_bigint_lineage.cpp" 500
+check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
+check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
 check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
 check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
