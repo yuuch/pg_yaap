@@ -52,13 +52,14 @@ def setup_prefix(workers=4, enabled=True, jit_deform=True, extra=''):
     )
 
 
-def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=False, workers_list=(1, 4)):
+def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=False, workers_list=(1, 4), yaap_extra_setup=''):
     expected = checked_sql(setup_prefix(workers=1, enabled=False, extra=extra_setup) + query)
+    yaap_extra = extra_setup + yaap_extra_setup
     jit_modes = (True, False) if test_jit_modes else (True,)
     for jit_deform in jit_modes:
         for workers in workers_list:
             exp_res = checked_sql(
-                setup_prefix(workers=workers, enabled=True, jit_deform=jit_deform, extra=extra_setup)
+                setup_prefix(workers=workers, enabled=True, jit_deform=jit_deform, extra=yaap_extra)
                 + f'EXPLAIN (COSTS OFF) {query}'
             )
             has_yaap = 'Planner: YAAP optimizer' in exp_res
@@ -71,7 +72,7 @@ def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=
                     f'{name} (workers={workers}, jit={jit_deform}) unexpectedly planned by YAAP:\n{exp_res}\nSQL:\n{query}'
                 )
             actual = checked_sql(
-                setup_prefix(workers=workers, enabled=True, jit_deform=jit_deform, extra=extra_setup)
+                setup_prefix(workers=workers, enabled=True, jit_deform=jit_deform, extra=yaap_extra)
                 + query
             )
             if actual != expected:
@@ -6097,7 +6098,8 @@ ANALYZE r518_win_part;
         '  LIMIT 5'
         ');',
         expect_yaap=True,
-        extra_setup=force_strict + "SET statement_timeout = '5000ms';\n",
+        extra_setup=force_strict,
+        yaap_extra_setup="SET statement_timeout = '5000ms';\n",
         workers_list=(1, 2),
     )
     # (#226) SingleJoinPlacement must push a safe uncorrelated JOIN_SINGLE +
@@ -6118,7 +6120,8 @@ ANALYZE r518_win_part;
         ') AS subq_1 '
         'WHERE (SELECT k FROM r511_r LIMIT 1 OFFSET 20) > subq_1.c0;',
         expect_yaap=True,
-        extra_setup=force_spill_strict + "SET statement_timeout = '5000ms';\n",
+        extra_setup=force_spill_strict,
+        yaap_extra_setup="SET statement_timeout = '5000ms';\n",
         workers_list=(1, 4),
     )
     # (#227) Pure-outer branch-guarded uncorrelated JOIN_SINGLE inside COALESCE
