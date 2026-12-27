@@ -41,6 +41,42 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
 }
 
+struct UngroupedVarWalkContext {
+	std::vector<Var *> *vars = nullptr;
+	std::exception_ptr cpp_exc;
+};
+
+bool
+CollectUngroupedVarsWalker(::Node *node, void *context)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, Aggref) || IsA(node, GroupingFunc))
+		return false;
+	if (IsA(node, SubLink))
+	{
+		auto *sublink = reinterpret_cast<SubLink *>(node);
+		return CollectUngroupedVarsWalker(sublink->testexpr, context);
+	}
+	auto *ctx = static_cast<UngroupedVarWalkContext *>(context);
+	if (IsA(node, Var))
+	{
+		try
+		{
+			auto *var = reinterpret_cast<Var *>(node);
+			if (var->varlevelsup == 0 && var->varattno > 0)
+				ctx->vars->push_back(var);
+			return false;
+		}
+		catch (...)
+		{
+			ctx->cpp_exc = std::current_exception();
+			return true;
+		}
+	}
+	return expression_tree_walker(node, CollectUngroupedVarsWalker, context);
+}
+
 }  // namespace
 
 namespace binder_detail {
@@ -502,6 +538,68 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 		aggregate->raw_aggregate_keys.push_back(raw_fp);
 		aggregate->aggregate_names.push_back(
 			DerivedColumnName(aggregate->expressions.back().get(), aggregate->aggregate_names.size()));
+	}
+
+	/*
+	 * PostgreSQL permits ungrouped base columns that are functionally dependent
+	 * on a PRIMARY KEY present in GROUP BY (recorded via Query::constraintDeps).
+	 * Because each FD column has a single value per group, appending it to the
+	 * group list preserves exact PG semantics (including NULL-extended outer
+	 * join rows) and keeps every downstream reference bound to the aggregate.
+	 */
+	if (pg_query->groupClause != nullptr &&
+		pg_query->groupingSets == nullptr &&
+		pg_query->constraintDeps != nullptr)
+	{
+		std::vector<Var *> candidate_vars;
+		UngroupedVarWalkContext walk_ctx{&candidate_vars, nullptr};
+		auto walk_ungrouped = [&](::Node *n) {
+			InvokePgKernelCall([&]() { (void) CollectUngroupedVarsWalker(n, &walk_ctx); });
+			if (walk_ctx.cpp_exc)
+				std::rethrow_exception(walk_ctx.cpp_exc);
+		};
+		ListCell *tlc = nullptr;
+		foreach(tlc, pg_query->targetList)
+		{
+			auto *te = static_cast<TargetEntry *>(lfirst(tlc));
+			if (te != nullptr && te->expr != nullptr)
+				walk_ungrouped(reinterpret_cast<::Node *>(te->expr));
+		}
+		if (pg_query->havingQual != nullptr)
+			walk_ungrouped(pg_query->havingQual);
+		if (!candidate_vars.empty())
+		{
+			std::set<std::string> group_key_set(
+				aggregate->raw_group_keys.begin(), aggregate->raw_group_keys.end());
+			const auto produced_outputs = CollectProducedOutputs(input.get());
+			for (Var *var : candidate_vars)
+			{
+				auto var_expr = BindExpression(reinterpret_cast<::Node *>(var));
+				if (!var_expr || var_expr->type != yaap::ExpressionType::BOUND_COLUMN_REF)
+					continue;
+				const std::string raw_key = ExpressionSemanticKey(var_expr.get());
+				if (group_key_set.count(raw_key) > 0)
+					continue;
+				const auto &binding = static_cast<yaap::BoundColumnRefExpression *>(var_expr.get())->binding;
+				bool found_in_input = false;
+				for (const auto &out : produced_outputs)
+				{
+					if (SameBinding(out.binding, binding) ||
+						(out.has_source_binding && SameBinding(out.source_binding, binding)))
+					{
+						found_in_input = true;
+						break;
+					}
+				}
+				if (!found_in_input)
+					continue;
+				group_key_set.insert(raw_key);
+				aggregate->group_names.push_back(
+					DerivedColumnName(var_expr.get(), aggregate->group_names.size()));
+				aggregate->groups.push_back(std::move(var_expr));
+				aggregate->raw_group_keys.push_back(raw_key);
+			}
+		}
 	}
 
 	aggregate->children.push_back(std::move(input));

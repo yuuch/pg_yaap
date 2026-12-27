@@ -4060,6 +4060,7 @@ def main():
         test_sqlsmith_runs_50778_50844_fixes()
         test_sqlsmith_hang_timeout_147_152_fixes()
         test_sqlsmith_runs_51032_51108_fixes()
+        test_rq_datafusion_pk_fd_and_exists_join()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -6190,6 +6191,86 @@ ANALYZE r518_win_part;
         expect_yaap=True,
         extra_setup=force_spill_strict,
         workers_list=(1, 2),
+    )
+
+
+def test_rq_datafusion_pk_fd_and_exists_join():
+    """Regressions from Release Qualification run 52097436450 (DataFusion SLT)."""
+    checked_sql(
+        f'SET search_path TO {SCHEMA}, public;\n'
+        'CREATE TABLE rq_df_pk (x INT PRIMARY KEY, y INT);\n'
+        'INSERT INTO rq_df_pk VALUES (1, 10), (2, 20);\n'
+        'CREATE TABLE rq_df_left (k INT);\n'
+        'INSERT INTO rq_df_left VALUES (1), (3), (4);\n'
+        'CREATE TABLE rq_df_right_pk (a INT PRIMARY KEY, b INT);\n'
+        'INSERT INTO rq_df_right_pk VALUES (1, 10), (2, 20);\n'
+        'CREATE TABLE rq_df_cpk (ts INT, sn INT, amount INT, PRIMARY KEY (ts, sn));\n'
+        'INSERT INTO rq_df_cpk VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30);\n'
+        'CREATE TABLE rq_df_t1 (a INT);\n'
+        'INSERT INTO rq_df_t1 VALUES (1), (2);\n'
+        'CREATE TABLE rq_df_t2 (a INT);\n'
+        'INSERT INTO rq_df_t2 VALUES (1), (2);\n'
+        'CREATE TABLE rq_df_t3 (a INT);\n'
+        'INSERT INTO rq_df_t3 VALUES (1);\n'
+        'CREATE TABLE rq_df_u1 (t1_id INT, t1_name TEXT, t1_int INT);\n'
+        "INSERT INTO rq_df_u1 VALUES (11,'a',1),(22,'b',2),(33,'c',3),(44,'d',4);\n"
+        'CREATE TABLE rq_df_u2 (t2_id INT, t2_name TEXT, t2_int INT);\n'
+        "INSERT INTO rq_df_u2 VALUES (11,'z',3),(22,'y',1),(44,'x',3),(55,'w',3);\n"
+        'CREATE TABLE rq_df_u3 (t3_id INT PRIMARY KEY, t3_name TEXT, t3_int INT);\n'
+        "INSERT INTO rq_df_u3 VALUES (11,'e',3),(22,'f',1),(44,'g',3),(55,'h',3);\n"
+    )
+    assert_parity(
+        'rq_df_pk_fd_single',
+        'SELECT x, y FROM rq_df_pk GROUP BY x ORDER BY x;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_pk_fd_left_join',
+        'SELECT p.a, p.b FROM rq_df_left l LEFT JOIN rq_df_right_pk p ON l.k = p.a '
+        'GROUP BY p.a ORDER BY p.a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_pk_fd_expr',
+        'SELECT s.x, 2 * s.y, 2 * s.x FROM rq_df_pk AS s GROUP BY s.x ORDER BY s.x;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_pk_fd_composite_join',
+        'SELECT r.sn, SUM(l.amount), r.amount '
+        'FROM rq_df_cpk AS l JOIN rq_df_cpk AS r ON l.sn >= r.sn '
+        'GROUP BY r.ts, r.sn ORDER BY r.sn;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_exists_join_outer_on_rhs',
+        'SELECT a FROM rq_df_t1 '
+        'WHERE EXISTS (SELECT 1 FROM rq_df_t2 JOIN rq_df_t3 ON rq_df_t2.a = rq_df_t3.a AND rq_df_t3.a = rq_df_t1.a) '
+        'ORDER BY a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_exists_join_outer_on_lhs',
+        'SELECT a FROM rq_df_t1 '
+        'WHERE EXISTS (SELECT 1 FROM rq_df_t2 JOIN rq_df_t3 ON rq_df_t2.a = rq_df_t3.a AND rq_df_t2.a = rq_df_t1.a) '
+        'ORDER BY a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_exists_join_limit1',
+        'SELECT t1_id FROM rq_df_u1 '
+        'WHERE EXISTS (SELECT 1 FROM (SELECT * FROM rq_df_u2 WHERE t2_id = t1_id) a '
+        'JOIN (SELECT * FROM rq_df_u3 ORDER BY t3_id LIMIT 1) b ON a.t2_int = b.t3_int) '
+        'ORDER BY t1_id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rq_df_exists_join_limit1_offset1',
+        'SELECT t1_id FROM rq_df_u1 '
+        'WHERE EXISTS (SELECT 1 FROM (SELECT * FROM rq_df_u2 WHERE t2_id = t1_id) a '
+        'JOIN (SELECT * FROM rq_df_u3 ORDER BY t3_id LIMIT 1 OFFSET 1) b ON a.t2_int = b.t3_int) '
+        'ORDER BY t1_id;',
+        expect_yaap=True,
     )
 
 
