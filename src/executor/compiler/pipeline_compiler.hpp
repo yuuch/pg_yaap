@@ -44,8 +44,12 @@ CompileOptimizerPlanWithExternalCtes(
     std::string *out_failure_reason = nullptr);
 
 bool
-PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
-                        std::string *out_failure_reason = nullptr);
+PreCompileOptimizerPlan(
+	OptimizerPlanBundle &bundle,
+	std::string *out_failure_reason = nullptr,
+	yaap::core::ChunkMemoryResource plan_cache_res =
+		yaap::core::ChunkMemoryResource::FromOps(
+			&yaap::core::DefaultChunkAllocatorOps(), nullptr));
 
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);

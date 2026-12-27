@@ -744,7 +744,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				PgVector<SortKeyDesc> combined_keys;
 				combined_keys.reserve(static_cast<size_t>(global.n_partition_keys) + global.n_order_keys);
 				for (uint16_t k = 0; k < global.n_partition_keys; ++k)
-					combined_keys.push_back(SortKeyDesc{InvalidOid, global.partition_keys[k], true, false, 0});
+					combined_keys.push_back(SortKeyDesc{0u, global.partition_keys[k], true, false, 0});
 				for (uint16_t k = 0; k < global.n_order_keys; ++k)
 					combined_keys.push_back(global.order_keys[k]);
 				PrefixSortRowSlices(layout,

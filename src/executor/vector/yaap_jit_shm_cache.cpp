@@ -401,10 +401,13 @@ shm_cache_lookup_impl(uint64_t key_hash,
 	auto try_lease_ready_slot = [&](int32_t slot_idx,
 									uint64_t expected_ring_start,
 									uint32_t expected_obj_len) -> int {
-		/* Allocate lease buffer OUTSIDE seg->lock, then re-verify under LW_SHARED. */
+		/* Allocate lease buffer OUTSIDE seg->lock and publish to *out_lease
+		 * immediately so outer PG_CATCH always frees it if LWLockAcquire is
+		 * interrupted by ereport(ERROR) / query cancel. */
 		uint8_t *buf = static_cast<uint8_t *>(std::malloc(expected_obj_len));
 		if (buf == nullptr)
 			return -1;
+		*out_lease = buf;
 
 		LWLockAcquire(&seg->lock, LW_SHARED);
 		YaapJitShmSlot &s = seg->slots[slot_idx];
@@ -428,10 +431,10 @@ shm_cache_lookup_impl(uint64_t key_hash,
 			LWLockRelease(&seg->lock);
 			*out_bytes = buf;
 			*out_len = expected_obj_len;
-			*out_lease = buf;
 			return 1;
 		}
 		LWLockRelease(&seg->lock);
+		*out_lease = nullptr;
 		std::free(buf);
 		return 0;
 	};

@@ -24,7 +24,9 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 }
 
 bool
-PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_reason)
+PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
+                        std::string *out_failure_reason,
+                        yaap::core::ChunkMemoryResource plan_cache_res)
 {
 	if (out_failure_reason != nullptr)
 		out_failure_reason->clear();
@@ -51,9 +53,12 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 	}
 	else
 	{
-		auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
-			&yaap::core::DefaultChunkAllocatorOps(), nullptr);
-		compiler_detail::PipelineGraphBuilder builder(heap_res);
+		if (plan_cache_res.ops == nullptr)
+		{
+			plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
+				&yaap::core::DefaultChunkAllocatorOps(), nullptr);
+		}
+		compiler_detail::PipelineGraphBuilder builder(plan_cache_res);
 		compiler_detail::CompiledStream root_stream;
 		yaap::core::RuntimeParamBinder param_binder =
 			[&](const yaap::Expression &expr,

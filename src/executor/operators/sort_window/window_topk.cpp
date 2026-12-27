@@ -15,7 +15,7 @@ CompareLocalColumn(const TupleDataLayout *layout,
                    const char *heap_b,
                    bool asc,
                    bool nulls_first,
-                   Oid collation_oid = InvalidOid)
+                   uint32_t collation_oid = 0)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, row_b, col_idx);
@@ -236,7 +236,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		PgVector<SortKeyDesc> combined_keys;
 		combined_keys.reserve(static_cast<size_t>(n_part_keys) + n_order_keys);
 		for (uint16_t k = 0; k < n_part_keys; ++k)
-			combined_keys.push_back(SortKeyDesc{InvalidOid, part_keys[k], true, false, 0});
+			combined_keys.push_back(SortKeyDesc{0u, part_keys[k], true, false, 0});
 		for (uint16_t k = 0; k < n_order_keys; ++k)
 			combined_keys.push_back(order_keys[k]);
 		PrefixSortRawRowIndices(layout,

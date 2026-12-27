@@ -359,7 +359,7 @@ CompileWindowNode(const PhysicalWindow &window,
 			const ColumnSchema &ok_cs = effective_schema[order_key_descs[0].col_idx];
 			uint32_t resolved_oid = pg_yaap::host_ops::BuildColumnCodecSpec(ok_cs.logical_type, reg).host_type_tag;
 			if (resolved_oid == 0)
-				resolved_oid = ok_cs.type_oid;
+				resolved_oid = ok_cs.host_type_tag();
 			desc.order_key_type_oid = resolved_oid;
 			desc.order_key_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(ok_cs) ? 1 : 0;
 			if (desc.order_key_is_decimal != 0)

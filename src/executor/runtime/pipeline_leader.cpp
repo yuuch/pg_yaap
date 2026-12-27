@@ -354,7 +354,7 @@ static bool
 RunPipelineEngineInternal(QueryDesc *queryDesc,
                           PgYaapQueryState *state,
                           yaap::core::FrozenCompiledPlan initial_plan,
-                          const std::function<bool(PipelineEpochRunner &)> &driver,
+                          CallableRef<bool(PipelineEpochRunner &)> driver,
                           const char **failure_reason)
 {
 	static uint32 wait_event_id = 0;
@@ -1195,7 +1195,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 bool
 PgYaapPipelineRunWithDriver(QueryDesc *queryDesc,
                             PgYaapQueryState *state,
-                            const std::function<bool(PipelineEpochRunner &)> &driver,
+                            CallableRef<bool(PipelineEpochRunner &)> driver,
                             const char **failure_reason)
 {
 	if (failure_reason != nullptr)

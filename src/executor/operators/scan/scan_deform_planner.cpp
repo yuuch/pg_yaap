@@ -184,8 +184,8 @@ MapColumnToDeformKind(const ColumnSchema &col,
 	yaap::postgres::PgDeformSpec spec{};
 	if (!yaap::postgres::BuildPgDeformSpec(
 			col.codec,
-			static_cast<uint32_t>(col.type_oid),
-			col.typlen,
+			col.host_type_tag(),
+			col.derived_typlen(),
 			col.storage_phys,
 			ColumnSchemaIsSingleByteChar(col),
 			ColumnSchemaIsDecimal(col),
@@ -365,7 +365,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 			return false;
 		used_slots[col.chunk_slot] = 1;
 		local.single_pass_deform_program.add_target(
-			(int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.typmod);
+			(int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.host_type_mod());
 	}
 
 	uint16_t next_target_idx = n_proj;
@@ -522,7 +522,7 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 			return false;
 		if (!MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		program.add_target((int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.typmod);
+		program.add_target((int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.host_type_mod());
 	}
 	program.finalize();
 	return true;

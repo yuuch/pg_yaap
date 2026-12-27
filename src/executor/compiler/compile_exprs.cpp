@@ -26,8 +26,8 @@ SchemaLogicalType(const ColumnSchema &col)
 		return lt;
 	}
 	return pg_yaap::host_ops::BindLogicalTypeFallback(
-		static_cast<uint32_t>(col.type_oid),
-		col.typmod,
+		col.host_type_tag(),
+		col.host_type_mod(),
 		col.storage_phys,
 		pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col),
 		pg_yaap::pipeline::ColumnSchemaIsDecimal(col));

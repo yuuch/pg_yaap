@@ -1116,6 +1116,26 @@ PYEOF
 
 check_no_throwing_pg_calls_in_destructors
 
+check_zero_matches \
+  "Non-edge executor modules must not reference PostgreSQL Oid / InvalidOid / OidIsValid / RegProcedure typedefs or macros" \
+  '\b(Oid|InvalidOid|OidIsValid|RegProcedure)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/ \
+  src/executor/buffer_manager/ \
+  src/executor/row_store/ \
+  src/executor/runtime/ \
+  src/executor/compiler/ \
+  src/executor/operators/source/ \
+  src/executor/operators/filter_proj/ \
+  src/executor/operators/join/ \
+  src/executor/operators/aggregate/ \
+  src/executor/operators/sort_window/
+
+check_zero_matches \
+  "Standalone LLVM JIT provider (src/executor/vector/yaap_llvmjit.cpp) must have ZERO PostgreSQL headers, typedefs, or backend macros" \
+  '(postgres\.h|pg_yaap_postgres\.h|\bOid\b|\bInvalidOid\b|\bDatum\b|\bMemoryContext\b|\bpalloc\b|\bpfree\b|\bereport\b|\belog\b|\bPG_TRY\b|\bPG_CATCH\b)' \
+  src/executor/vector/yaap_llvmjit.cpp
+
 check_no_bare_stl_in_executor() {
   python3 - <<'PYEOF'
 import os, re, sys
@@ -1124,7 +1144,6 @@ EXEMPT_FILES = {
     "src/executor/common/memory.hpp",
     "src/executor/row_store/tuple_data_layout.hpp",
     "src/executor/runtime/pipeline_dsm_lookup.hpp",
-    "src/executor/vector/deform_jit_host.cpp",
     "src/executor/vector/yaap_llvmjit.cpp",
 }
 

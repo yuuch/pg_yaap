@@ -32,6 +32,7 @@ extern "C" {
 #include "postgres/catalog/partition_pruner.hpp"
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
@@ -54,6 +55,25 @@ OptimizerPlans()
 {
 	static BundleMap plans;
 	return plans;
+}
+
+static MemoryContext
+GetOptimizerPlanCacheMemoryContext()
+{
+	static MemoryContext s_plan_cache_mcxt = nullptr;
+	if (s_plan_cache_mcxt == nullptr)
+	{
+		MemoryContext parent = (CacheMemoryContext != nullptr)
+			? CacheMemoryContext
+			: TopMemoryContext;
+		s_plan_cache_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+			return AllocSetContextCreate(
+				parent,
+				"pg_yaap plan cache",
+				ALLOCSET_DEFAULT_SIZES);
+		});
+	}
+	return s_plan_cache_mcxt;
 }
 
 static uint64_t g_next_plan_id = 1;
@@ -299,8 +319,11 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		}
 		if (cap.used_live_heap_sample)
 			host_meta.transient_plan = true;
+		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
+			&yaap::postgres::PgChunkAllocatorOps(),
+			GetOptimizerPlanCacheMemoryContext());
 		std::string precompile_err;
-		if (!PreCompileOptimizerPlan(bundle, &precompile_err))
+		if (!PreCompileOptimizerPlan(bundle, &precompile_err, plan_cache_res))
 		{
 			if (pg_yaap_debug_hooks_enabled())
 			{
@@ -534,20 +557,22 @@ pg_yaap_check_explain_table_permissions(Query *parse)
 {
 	if (parse == nullptr)
 		return;
-	MemoryContext old_mcxt = CurrentMemoryContext;
-	MemoryContext tmp_mcxt = AllocSetContextCreate(old_mcxt, "yaap_explain_acl", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(tmp_mcxt);
-	PlannedStmt *dummy = makeNode(PlannedStmt);
-	dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
-	dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
-	pg_yaap_flatten_subquery_permissions(parse, dummy);
-	MemoryContextSwitchTo(old_mcxt);
+	MemoryContext volatile old_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
+		old_mcxt, "yaap_explain_acl", ALLOCSET_SMALL_SIZES);
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(tmp_mcxt);
+		PlannedStmt *dummy = makeNode(PlannedStmt);
+		dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
+		dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
+		pg_yaap_flatten_subquery_permissions(parse, dummy);
+		MemoryContextSwitchTo(old_mcxt);
 		(void) ExecCheckPermissions(dummy->rtable, dummy->permInfos, true);
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(old_mcxt);
 		MemoryContextDelete(tmp_mcxt);
 		PG_RE_THROW();
 	}

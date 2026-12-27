@@ -78,8 +78,8 @@ BuildFetchDeformProgram(const SchemaDescriptor *schema,
 		yaap::postgres::PgDeformSpec spec{};
 		if (!yaap::postgres::BuildPgDeformSpec(
 				col.codec,
-				static_cast<uint32_t>(col.type_oid),
-				col.typlen,
+				col.host_type_tag(),
+				col.derived_typlen(),
 				col.storage_phys,
 				ColumnSchemaIsSingleByteChar(col),
 				ColumnSchemaIsDecimal(col),
@@ -91,7 +91,7 @@ BuildFetchDeformProgram(const SchemaDescriptor *schema,
 		                   spec.kind,
 		                   spec.fixed_byte_len,
 		                   col.chunk_slot,
-		                   col.typmod);
+		                   col.host_type_mod());
 	}
 	program.finalize();
 	return true;

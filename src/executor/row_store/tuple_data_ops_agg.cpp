@@ -138,7 +138,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
                       uint32_t cand_len,
                       bool is_max,
                       uint8_t input_flags,
-                      Oid collation_oid)
+                      uint32_t collation_oid)
 {
 	TdcStringRef cur{};
 	std::memcpy(&cur, row_ptr + agg_offset, sizeof(cur));

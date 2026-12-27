@@ -378,8 +378,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 			const ColumnSchema &dst = target_schema[c];
 			if (!column_needs_cast(src, dst))
 			{
-				effective_schema[c].typmod = dst.typmod;
-				effective_schema[c].codec.host_type_mod = dst.typmod;
+				effective_schema[c].codec.host_type_mod = dst.host_type_mod();
 				effective_schema[c].logical_type.precision = dst.logical_type.precision;
 				continue;
 			}

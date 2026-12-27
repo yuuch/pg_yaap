@@ -97,16 +97,26 @@ enum ColumnSchemaFlags : uint8_t {
 };
 
 struct ColumnSchema {
-	uint32_t                 type_oid;
-	int32_t                  typmod;
-	int16_t                  typlen;
-	bool                     typbyval;
 	uint8_t                  schema_flags; /* ColumnSchemaFlags */
+	yaap::core::PhysicalType storage_phys; /* canonical PhysicalType storage bank */
 	uint16_t                 chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
 	int16_t                  src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
-	yaap::core::PhysicalType storage_phys; /* canonical PhysicalType storage bank */
+	uint16_t                 _pad0;
 	yaap::core::LogicalType  logical_type{};
 	pg_yaap::ColumnCodecSpec codec{};
+
+	constexpr uint32_t host_type_tag() const noexcept { return codec.host_type_tag; }
+	constexpr int32_t host_type_mod() const noexcept { return codec.host_type_mod; }
+
+	constexpr int16_t derived_typlen() const noexcept
+	{
+		if (logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+			return -1;
+		if (yaap::core::PhysicalTypeUsesStringBank(logical_type.physical_type) &&
+		    !logical_type.IsSingleByteChar())
+			return (codec.fixed_len > 0) ? static_cast<int16_t>(codec.fixed_len) : int16_t{-1};
+		return (codec.byval_len > 0) ? static_cast<int16_t>(codec.byval_len) : int16_t{-1};
+	}
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
