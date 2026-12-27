@@ -81,6 +81,53 @@ HandleFor(const YaapSharedSegmentDesc *segment)
 	return YaapSegmentHandle{segment->arena_id, segment->segment_id, segment->generation};
 }
 
+static uint64_t
+EvictAcrossRegisteredArenas(dsa_area *dsa,
+                            YaapBufferSharedState *state,
+                            dsa_pointer own_arena_dp,
+                            uint64_t bytes)
+{
+	uint64_t freed = 0;
+	if (DsaPointerIsValid(own_arena_dp))
+	{
+		freed += YaapSharedSegmentArenaEvictPublished(
+			dsa, state, own_arena_dp, nullptr, nullptr, bytes);
+	}
+	if (freed < bytes && state != nullptr)
+	{
+		const dsa_pointer siblings[2] = {state->large_arena_dp, state->small_arena_dp};
+		for (dsa_pointer sib_dp : siblings)
+		{
+			if (freed >= bytes)
+				break;
+			if (!DsaPointerIsValid(sib_dp) || sib_dp == own_arena_dp)
+				continue;
+			freed += YaapSharedSegmentArenaEvictPublished(
+				dsa, state, sib_dp, nullptr, nullptr, bytes - freed);
+		}
+	}
+	return freed;
+}
+
+static dsa_pointer
+AllocSegmentPayloadWithEvict(dsa_area *dsa,
+                             YaapBufferSharedState *state,
+                             dsa_pointer arena_dp,
+                             uint32_t payload_capacity,
+                             bool zero_payload)
+{
+	const int base_flags = zero_payload ? DSA_ALLOC_ZERO : 0;
+	dsa_pointer dp = dsa_allocate_extended(dsa, payload_capacity, base_flags | DSA_ALLOC_NO_OOM);
+	if (!DsaPointerIsValid(dp))
+	{
+		(void) EvictAcrossRegisteredArenas(
+			dsa, state, arena_dp,
+			std::max<uint64_t>(payload_capacity, 8u * 1024u * 1024u));
+		dp = dsa_allocate_extended(dsa, payload_capacity, base_flags);
+	}
+	return dp;
+}
+
 static YaapSharedSegmentDesc *
 AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 				YaapSharedSegmentArena *arena, dsa_pointer arena_dp,
@@ -92,8 +139,7 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	{
 		if (!YaapBufferTryChargeExternalBytes(state, bytes))
 		{
-			(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
-				nullptr, nullptr, bytes);
+			(void) EvictAcrossRegisteredArenas(dsa, state, arena_dp, bytes);
 			char purpose[64];
 			std::snprintf(purpose, sizeof(purpose), "shared-segment arena=%u",
 				arena->arena_id);
@@ -105,9 +151,8 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	yaap::postgres::InvokePgTryWithCleanup(
 		[&]() {
 		desc_dp = dsa_allocate0(dsa, sizeof(YaapSharedSegmentDesc));
-		payload_dp = zero_payload
-			? dsa_allocate0(dsa, payload_capacity)
-			: dsa_allocate(dsa, payload_capacity);
+		payload_dp = AllocSegmentPayloadWithEvict(
+			dsa, state, arena_dp, payload_capacity, zero_payload);
 		auto *segment = ResolveDesc(dsa, desc_dp);
 		if (segment == nullptr || !DsaPointerIsValid(payload_dp))
 			YAAP_ERROR("pg_yaap: shared segment allocation failed");
@@ -791,17 +836,15 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 				[&]() {
 					if (!YaapBufferTryChargeExternalBytes(state, bytes))
 					{
-						(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
-							nullptr, nullptr, bytes);
+						(void) EvictAcrossRegisteredArenas(dsa, state, arena_dp, bytes);
 						char purpose[64];
 						std::snprintf(purpose, sizeof(purpose),
 							"shared-segment-reuse arena=%u", arena->arena_id);
 						YaapBufferChargeExternalBytes(state, bytes, purpose);
 					}
 					charged = true;
-					segment->payload_dp = zero_payload
-						? dsa_allocate0(dsa, segment->capacity)
-						: dsa_allocate(dsa, segment->capacity);
+					segment->payload_dp = AllocSegmentPayloadWithEvict(
+						dsa, state, arena_dp, segment->capacity, zero_payload);
 				
 							},
 				[&]() {

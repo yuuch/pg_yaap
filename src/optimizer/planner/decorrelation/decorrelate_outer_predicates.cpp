@@ -2,6 +2,7 @@
 
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
@@ -404,6 +405,193 @@ void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator>& op,
     }
 }
 
+
+namespace {
+
+bool MatchGuardedInnerCase(const Expression* expr,
+                           const std::set<size_t>& outer_tables,
+                           const Expression*& out_guard) {
+    if (!expr || expr->type != ExpressionType::BOUND_CASE) {
+        return false;
+    }
+    const auto* c = static_cast<const BoundCaseExpression*>(expr);
+    if (c->case_checks.size() != 1 || !c->else_expr) {
+        return false;
+    }
+    bool else_val = true;
+    if (!TryGetBoolConstantValue(c->else_expr.get(), else_val) || else_val) {
+        return false;
+    }
+    const Expression* when_e = c->case_checks[0].when_expr.get();
+    const Expression* then_e = c->case_checks[0].then_expr.get();
+    if (!when_e || !then_e) {
+        return false;
+    }
+    if (!ExpressionReferencesAnyAllowedTable(when_e, outer_tables) ||
+        !IsPureOuterOnlyExpr(when_e, outer_tables) ||
+        !IsGuaranteedNonThrowingOptimizerExpr(when_e)) {
+        return false;
+    }
+    if (ExpressionReferencesAnyAllowedTable(then_e, outer_tables)) {
+        return false;
+    }
+    out_guard = when_e;
+    return true;
+}
+
+void PushUniqueGuardExpr(std::vector<std::unique_ptr<Expression>>& out,
+                         std::unique_ptr<Expression> expr) {
+    if (!expr) {
+        return;
+    }
+    for (const auto& existing : out) {
+        if (ExpressionsSemanticallyEqual(existing.get(), expr.get())) {
+            return;
+        }
+    }
+    out.push_back(std::move(expr));
+}
+
+} // namespace
+
+bool CanUnwrapGuardedOuterPredicates(const LogicalOperator* op,
+                                     const std::set<size_t>& outer_tables,
+                                     bool& saw_guarded_case,
+                                     bool& saw_outer_guard) {
+    if (!op) {
+        return true;
+    }
+    auto check_list = [&](const std::vector<std::unique_ptr<Expression>>& exprs) -> bool {
+        for (const auto& e : exprs) {
+            if (!e) {
+                continue;
+            }
+            if (!ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
+                continue;
+            }
+            const Expression* g = nullptr;
+            if (IsPureOuterOnlyExpr(e.get(), outer_tables) &&
+                IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
+                saw_outer_guard = true;
+                continue;
+            }
+            if (MatchGuardedInnerCase(e.get(), outer_tables, g)) {
+                saw_guarded_case = true;
+                saw_outer_guard = true;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            return check_list(static_cast<const LogicalGet*>(op)->filters);
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* flt = static_cast<const LogicalFilter*>(op);
+            return flt->children.size() == 1 &&
+                   check_list(flt->expressions) &&
+                   CanUnwrapGuardedOuterPredicates(
+                       flt->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            const auto* proj = static_cast<const LogicalProjection*>(op);
+            if (proj->children.size() != 1) {
+                return false;
+            }
+            for (const auto& e : proj->expressions) {
+                if (ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
+                    return false;
+                }
+            }
+            return CanUnwrapGuardedOuterPredicates(
+                proj->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            return op->children.size() == 2 &&
+                   CanUnwrapGuardedOuterPredicates(
+                       op->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard) &&
+                   CanUnwrapGuardedOuterPredicates(
+                       op->children[1].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            const auto* join = static_cast<const LogicalComparisonJoin*>(op);
+            if (join->dependent || join->join_type != JOIN_INNER || join->children.size() != 2) {
+                return false;
+            }
+            return check_list(join->conditions) &&
+                   CanUnwrapGuardedOuterPredicates(
+                       join->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard) &&
+                   CanUnwrapGuardedOuterPredicates(
+                       join->children[1].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        }
+        default:
+            return !SubtreeReferencesAnyTable(op, outer_tables);
+    }
+}
+
+void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator>& op,
+                                  const std::set<size_t>& outer_tables,
+                                  std::vector<std::unique_ptr<Expression>>& extracted) {
+    if (!op || !SubtreeReferencesAnyTable(op.get(), outer_tables)) {
+        return;
+    }
+    auto rewrite_list = [&](std::vector<std::unique_ptr<Expression>>& exprs) {
+        SplitConjunctionList(exprs);
+        std::vector<std::unique_ptr<Expression>> kept;
+        kept.reserve(exprs.size());
+        for (auto& e : exprs) {
+            if (!e || !ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
+                kept.push_back(std::move(e));
+                continue;
+            }
+            if (IsPureOuterOnlyExpr(e.get(), outer_tables)) {
+                PushUniqueGuardExpr(extracted, std::move(e));
+                continue;
+            }
+            const Expression* g = nullptr;
+            if (MatchGuardedInnerCase(e.get(), outer_tables, g)) {
+                auto* c = static_cast<BoundCaseExpression*>(e.get());
+                PushUniqueGuardExpr(extracted, std::move(c->case_checks[0].when_expr));
+                kept.push_back(std::move(c->case_checks[0].then_expr));
+                continue;
+            }
+            kept.push_back(std::move(e));
+        }
+        exprs = std::move(kept);
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            rewrite_list(static_cast<LogicalGet*>(op.get())->filters);
+            return;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto* flt = static_cast<LogicalFilter*>(op.get());
+            rewrite_list(flt->expressions);
+            if (!flt->children.empty()) {
+                UnwrapGuardedOuterPredicates(flt->children[0], outer_tables, extracted);
+            }
+            if (flt->expressions.empty() && flt->children.size() == 1) {
+                op = std::move(flt->children[0]);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (auto& ch : op->children) {
+                UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            rewrite_list(join->conditions);
+            for (auto& ch : join->children) {
+                UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
 
 void CapUncorrelatedCrossArmsUnderLimit(std::unique_ptr<LogicalOperator>& op, int64_t limit_val) {
     if (!op || limit_val <= 0) {

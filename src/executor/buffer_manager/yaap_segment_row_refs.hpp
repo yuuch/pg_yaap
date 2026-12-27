@@ -21,6 +21,7 @@ struct YaapSegmentRowRefTable
 	dsa_pointer refs_dp; /* dsa_pointer page directory */
 	uint32_t page_count;
 	uint32_t _pad;
+	dsa_pointer budget_dp; /* optional YaapBufferSharedState for exact page accounting */
 };
 
 struct YaapSegmentRowRefCache
@@ -33,7 +34,9 @@ struct YaapSegmentRowRefCache
 	const YaapSegmentRowRef *cached_read_ptr = nullptr;
 };
 
-dsa_pointer YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity);
+dsa_pointer YaapSegmentRowRefTableCreate(dsa_area *dsa,
+										 uint32_t capacity,
+										 dsa_pointer budget_dp = InvalidDsaPointer);
 void YaapSegmentRowRefTableDestroy(dsa_area *dsa, dsa_pointer table_dp);
 
 YaapSegmentRowRefId YaapSegmentRowRefAppend(dsa_area *dsa,

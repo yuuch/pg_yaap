@@ -631,8 +631,39 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 
 			const uint64_t final_est_rows = part_bytes /
 				std::max<uint64_t>(8u, layout != nullptr ? layout->row_width : 16u);
-			const uint64_t final_est_bytes =
+			uint64_t final_est_bytes =
 				part_bytes + final_est_rows * per_row_working_bytes;
+
+			/* Before failing fast on the rough part_bytes / row_width estimate
+			 * (which badly overcounts rows for wide STRING_REF payloads whose
+			 * heap bytes are excluded from layout->row_width), compute the exact
+			 * row count across input_chains one segment at a time. */
+			if (budget != nullptr && final_est_bytes > budget->hard_limit &&
+				part_bytes <= budget->hard_limit)
+			{
+				uint64_t exact_rows = 0;
+				auto *spill_ptr = EnsureWindowSpillStore(ctx, local.spill_store);
+				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
+				{
+					for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+					{
+						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+							dsa_get_address(ctx.dsa, seg_dp));
+						const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+						if (seg != nullptr)
+						{
+							buffer::YaapSharedSegmentReadLease lease{};
+							AcquireWindowSegmentRead(ctx, in_arena_dp, seg, &lease, spill_ptr);
+							const auto *store = static_cast<const TupleDataCollection *>(lease.data);
+							exact_rows += pg_atomic_read_u32(
+								const_cast<pg_atomic_uint32 *>(&store->row_count));
+							buffer::YaapSharedSegmentReleaseRead(ctx.dsa, in_arena_dp, &lease);
+						}
+						seg_dp = next_seg;
+					}
+				}
+				final_est_bytes = part_bytes + exact_rows * per_row_working_bytes;
+			}
 
 			/* Fail fast with ERRCODE_OUT_OF_MEMORY instead of spinning on reload
 			 * if a single unsplittable partition exceeds the hard memory limit. */

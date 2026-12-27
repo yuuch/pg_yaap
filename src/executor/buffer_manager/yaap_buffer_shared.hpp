@@ -3,6 +3,7 @@
 extern "C" {
 #include "postgres.h"
 #include "port/atomics.h"
+#include "utils/dsa.h"
 }
 
 #include <cstdint>
@@ -22,6 +23,8 @@ struct YaapBufferSharedState
 	uint64_t hard_limit;
 	uint64_t soft_limit;
 	uint64_t global_hard_limit;
+	dsa_pointer small_arena_dp;
+	dsa_pointer large_arena_dp;
 	pg_atomic_uint64 resident_bytes;
 	pg_atomic_uint64 global_charged_bytes;
 	pg_atomic_uint64 spill_bytes;
@@ -34,6 +37,10 @@ void YaapBufferSharedStateInit(YaapBufferSharedState *state,
 							   uint64_t hard_limit,
 							   uint64_t soft_limit,
 							   uint64_t global_hard_limit = 0);
+
+void YaapBufferRegisterArenas(YaapBufferSharedState *state,
+							  dsa_pointer small_arena_dp,
+							  dsa_pointer large_arena_dp);
 
 void YaapBufferPreattachGlobalBudget(void);
 void YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state);

@@ -1887,18 +1887,68 @@ PhysicalSubtreeContainsDelimScan(const PhysicalOperator *op) noexcept
 }
 
 bool
+PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
+{
+	if (op == nullptr) {
+		return false;
+	}
+	switch (op->type) {
+		case PhysicalOperatorType::TABLE_SCAN: {
+			const auto *scan = static_cast<const PhysicalTableScan *>(op);
+			for (const Expression *e : scan->filters) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const Expression *e : scan->access_path.residual_filters) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::FILTER: {
+			for (const Expression *e : static_cast<const PhysicalFilter *>(op)->expressions) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::PROJECTION: {
+			for (const Expression *e : static_cast<const PhysicalProjection *>(op)->select_list) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &ch : op->children) {
+		if (PhysicalSubtreeMayThrow(ch.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
 ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) noexcept
 {
+	const bool left_has_delim = PhysicalSubtreeContainsDelimScan(&left);
+	const bool right_has_delim = PhysicalSubtreeContainsDelimScan(&right);
 	const bool left_is_gate =
 		IsPhysicalExplicitOnetimeGate(left) || IsPhysicalDummyGateSubtree(&left) ||
-		(left.estimated_cardinality <= 1 &&
-		 PhysicalSubtreeContainsDelimScan(&left) &&
-		 !PhysicalSubtreeContainsDelimScan(&right));
+		(left_has_delim && !right_has_delim &&
+		 (left.estimated_cardinality <= 1 ||
+		  (!PhysicalSubtreeMayThrow(&left) && PhysicalSubtreeMayThrow(&right))));
 	const bool right_is_gate =
 		IsPhysicalExplicitOnetimeGate(right) || IsPhysicalDummyGateSubtree(&right) ||
-		(right.estimated_cardinality <= 1 &&
-		 PhysicalSubtreeContainsDelimScan(&right) &&
-		 !PhysicalSubtreeContainsDelimScan(&left));
+		(right_has_delim && !left_has_delim &&
+		 (right.estimated_cardinality <= 1 ||
+		  (!PhysicalSubtreeMayThrow(&right) && PhysicalSubtreeMayThrow(&left))));
 	if (right_is_gate && !left_is_gate) {
 		return false;
 	}

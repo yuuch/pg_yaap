@@ -276,9 +276,14 @@ DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, ui
 		plan.directory_bytes = UINT64_MAX;
 		return plan;
 	}
-	plan.directory_bytes = hash_table_bytes + hash_links_bytes + hash_salts_bytes +
-		ref_array_count * row_refs_bytes +
-		matched_bytes + segments_bytes + map_bytes;
+	plan.directory_bytes =
+		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_table_bytes)) +
+		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_links_bytes)) +
+		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_salts_bytes)) +
+		ref_array_count * YaapDsaSafeAllocBytes(static_cast<size_t>(row_refs_bytes)) +
+		YaapDsaSafeAllocBytes(static_cast<size_t>(matched_bytes)) +
+		YaapDsaSafeAllocBytes(static_cast<size_t>(segments_bytes)) +
+		YaapDsaSafeAllocBytes(static_cast<size_t>(map_bytes));
 	return plan;
 }
 

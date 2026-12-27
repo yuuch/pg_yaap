@@ -19,6 +19,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -438,11 +439,10 @@ RebuildGlobalTdc(ExecCtx &ctx,
 		heap_needed += TupleDataCollectionRequiredHeapBytesForRow(global.layout, append_tdc, append_row_ptr);
 
 	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(global.layout, target_cap, heap_needed);
-	dsa_pointer new_tdc_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return TupleDataCollectionAllocate(ctx.dsa, target_cap, global.layout->row_width, heap_capacity);
-	});
+	dsa_pointer new_tdc_dp = AllocateChargedTdc(ctx, target_cap,
+		global.layout->row_width, global.layout_dp, heap_capacity,
+		"global top-N TDC");
 	auto *new_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_tdc_dp));
-	TupleDataCollectionInit(new_tdc, target_cap, global.layout->row_width, global.layout_dp, heap_capacity);
 
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
@@ -482,11 +482,10 @@ AppendGlobalTieRow(ExecCtx &ctx,
 	{
 		const uint32_t init_cap = 64u;
 		const uint32_t heap_cap = AmortizedTopNHeapCapacity(global.layout, init_cap, req_heap);
-		dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return TupleDataCollectionAllocate(ctx.dsa, init_cap, global.layout->row_width, heap_cap);
-		});
+		dsa_pointer dp = AllocateChargedTdc(ctx, init_cap,
+			global.layout->row_width, global.layout_dp, heap_cap,
+			"global top-N tie TDC");
 		tie_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, dp));
-		TupleDataCollectionInit(tie_tdc, init_cap, global.layout->row_width, global.layout_dp, heap_cap);
 		global.payload->tie_tdc_dp = dp;
 	}
 	else if (!TupleDataCollectionHasSpaceForAppend(tie_tdc, req_heap))
@@ -501,11 +500,10 @@ AppendGlobalTieRow(ExecCtx &ctx,
 				global.layout, tie_tdc, TupleDataCollectionGetRowConst(tie_tdc, i));
 		const uint32_t new_heap = AmortizedTopNHeapCapacity(global.layout, new_cap, heap_needed);
 		dsa_pointer old_dp = global.payload->tie_tdc_dp;
-		dsa_pointer new_dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return TupleDataCollectionAllocate(ctx.dsa, new_cap, global.layout->row_width, new_heap);
-		});
+		dsa_pointer new_dp = AllocateChargedTdc(ctx, new_cap,
+			global.layout->row_width, global.layout_dp, new_heap,
+			"global top-N tie TDC grow");
 		auto *grown = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_dp));
-		TupleDataCollectionInit(grown, new_cap, global.layout->row_width, global.layout_dp, new_heap);
 		for (uint32_t i = 0; i < old_count; ++i)
 		{
 			uint8_t *dst = nullptr;
@@ -516,7 +514,7 @@ AppendGlobalTieRow(ExecCtx &ctx,
 		global.payload->tie_tdc_dp = new_dp;
 		tie_tdc = grown;
 		if (DsaPointerIsValid(old_dp))
-			dsa_free(ctx.dsa, old_dp);
+			FreeChargedTdc(ctx, old_dp);
 	}
 
 	uint8_t *dst = nullptr;
@@ -585,7 +583,7 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 				global.payload->tdc_dp = new_dp;
 				global.global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_dp));
 				if (DsaPointerIsValid(old_dp))
-					dsa_free(ctx.dsa, old_dp);
+					FreeChargedTdc(ctx, old_dp);
 			}
 
 			gheap[0].prefix_w0 = w0;
@@ -621,7 +619,7 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 				global.payload->tdc_dp = new_dp;
 				global.global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_dp));
 				if (DsaPointerIsValid(old_dp))
-					dsa_free(ctx.dsa, old_dp);
+					FreeChargedTdc(ctx, old_dp);
 				gheap.clear();
 			}
 			else
@@ -679,17 +677,16 @@ ExecTopN::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u64(&sp->global_worst_w0, UINT64_MAX);
 	sp->tie_tdc_dp = InvalidDsaPointer;
 	sp->sort_indices_dp = InvalidDsaPointer;
+	sp->sort_indices_charged_bytes = 0;
 	sp->finalized = false;
 	sp->with_ties = with_ties_;
 	sp->offset_rows = offset_rows_;
 
 	const uint32_t init_cap = ComputeInitialTopNCapacity(max_rows_);
 	const uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout_, init_cap);
-	sp->tdc_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return TupleDataCollectionAllocate(ctx.dsa, init_cap, layout_->row_width, heap_cap);
-	});
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, sp->tdc_dp));
-	TupleDataCollectionInit(tdc, init_cap, layout_->row_width, layout_dp_, heap_cap);
+	sp->tdc_dp = AllocateChargedTdc(ctx, init_cap,
+		layout_->row_width, layout_dp_, heap_cap,
+		"top-N shared TDC");
 
 	shared_payload_dp_ = payload_dp;
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
@@ -988,11 +985,10 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 			const uint32_t heap_cap = AmortizedTopNHeapCapacity(global.layout, total_count, heap_needed);
 			dsa_pointer old_dp = global.payload->tdc_dp;
-			dsa_pointer merged_dp = yaap::postgres::InvokePgKernelCall([&]() {
-				return TupleDataCollectionAllocate(ctx.dsa, total_count, global.layout->row_width, heap_cap);
-			});
+			dsa_pointer merged_dp = AllocateChargedTdc(ctx, total_count,
+				global.layout->row_width, global.layout_dp, heap_cap,
+				"top-N merged TDC");
 			auto *merged = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, merged_dp));
-			TupleDataCollectionInit(merged, total_count, global.layout->row_width, global.layout_dp, heap_cap);
 
 			for (uint32_t i = 0; i < base_count; ++i)
 			{
@@ -1016,15 +1012,26 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			if (DsaPointerIsValid(old_dp))
 				dsa_free(ctx.dsa, old_dp);
 		}
-		dsa_free(ctx.dsa, global.payload->tie_tdc_dp);
+		FreeChargedTdc(ctx, global.payload->tie_tdc_dp);
 		global.payload->tie_tdc_dp = InvalidDsaPointer;
 	}
 
 	const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
 	const Size indices_bytes = sizeof(OrderSortIndices) + static_cast<Size>(row_count) * sizeof(uint32_t);
-	global.sort_indices_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return YaapDsaAllocateZero(ctx.dsa, indices_bytes);
-	});
+	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(indices_bytes);
+	RuntimeAcquireExternalBytes(ctx, charged_bytes, "top-n sort indices");
+	try
+	{
+		global.sort_indices_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return YaapDsaAllocateZero(ctx.dsa, indices_bytes);
+		});
+	}
+	catch (...)
+	{
+		RuntimeReleaseExternalBytes(ctx, charged_bytes);
+		throw;
+	}
+	global.payload->sort_indices_charged_bytes = charged_bytes;
 	auto *indices_obj = static_cast<OrderSortIndices *>(dsa_get_address(ctx.dsa, global.sort_indices_dp));
 	indices_obj->count = row_count;
 	for (uint32_t i = 0; i < row_count; ++i)
@@ -1098,18 +1105,23 @@ ExecTopN::ReleaseAtQueryEnd(ExecCtx &ctx)
 		return;
 	if (DsaPointerIsValid(sp->tdc_dp))
 	{
-		dsa_free(ctx.dsa, sp->tdc_dp);
+		FreeChargedTdc(ctx, sp->tdc_dp);
 		sp->tdc_dp = InvalidDsaPointer;
 	}
 	if (DsaPointerIsValid(sp->tie_tdc_dp))
 	{
-		dsa_free(ctx.dsa, sp->tie_tdc_dp);
+		FreeChargedTdc(ctx, sp->tie_tdc_dp);
 		sp->tie_tdc_dp = InvalidDsaPointer;
 	}
 	if (DsaPointerIsValid(sp->sort_indices_dp))
 	{
 		dsa_free(ctx.dsa, sp->sort_indices_dp);
 		sp->sort_indices_dp = InvalidDsaPointer;
+		if (sp->sort_indices_charged_bytes > 0)
+		{
+			RuntimeReleaseExternalBytes(ctx, sp->sort_indices_charged_bytes);
+			sp->sort_indices_charged_bytes = 0;
+		}
 	}
 }
 

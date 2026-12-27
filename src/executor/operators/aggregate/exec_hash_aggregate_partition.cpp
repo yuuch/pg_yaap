@@ -394,7 +394,7 @@ SpillHashAggFlatPartition(ExecCtx &ctx, HashAggPartition &part,
 	auto *dst = static_cast<buffer::YaapSpillExtent *>(dsa_get_address(ctx.dsa, extent_dp));
 	*dst = extent;
 	part.flat_spill_extent_dp = extent_dp;
-	dsa_free(ctx.dsa, part.tdc_dp);
+	FreeChargedTdc(ctx, part.tdc_dp);
 	part.tdc_dp = InvalidDsaPointer;
 	part.all_spilled = true;
 }
@@ -545,9 +545,9 @@ ChooseCombineAhtCapacity(ExecCtx &ctx, uint64_t expected_rows, uint32_t workers)
 	if (auto *budget = ResolveBufferState(ctx); budget != nullptr && budget->hard_limit > 0)
 	{
 		const uint64_t max_bytes = std::max<uint64_t>(
-			AggregateHashTableAllocSize(32u),
+			YaapDsaSafeAllocBytes(AggregateHashTableAllocSize(32u)),
 			budget->hard_limit / 4u / std::max<uint64_t>(1u, workers));
-		while (cap > 32u && AggregateHashTableAllocSize(cap) > max_bytes)
+		while (cap > 32u && YaapDsaSafeAllocBytes(AggregateHashTableAllocSize(cap)) > max_bytes)
 			cap >>= 1;
 	}
 	return cap;
@@ -566,10 +566,10 @@ GrowSegmentedAhtToCapacity(ExecCtx &ctx, HashAggPartition &part,
 	uint32_t new_capacity = std::max(old_aht->capacity * 2u, target_capacity);
 	if (new_capacity > kMaxSegmentedAhtCapacity)
 		new_capacity = kMaxSegmentedAhtCapacity;
-	const dsa_pointer new_dp = YaapDsaAllocateZero(ctx.dsa,
-		AggregateHashTableAllocSize(new_capacity));
-	auto *new_aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, new_dp));
-	AggregateHashTableInit(new_aht, new_capacity, InvalidDsaPointer);
+	dsa_pointer new_dp = InvalidDsaPointer;
+	AggregateHashTable *new_aht = nullptr;
+	AllocateChargedAht(ctx, new_capacity, InvalidDsaPointer,
+		"segmented aggregate hash table", &new_dp, &new_aht);
 	/* Transfer row_refs ownership in O(1) instead of copying every reference. */
 	new_aht->row_refs_dp = old_aht->row_refs_dp;
 	new_aht->row_ref_capacity = old_aht->row_ref_capacity;
@@ -624,7 +624,7 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 	{
 		if (TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp))
 			FreeAggListBlocksForTdc(ctx.dsa, ResolveLayout(ctx.dsa, tdc->layout_dp), tdc, state);
-		dsa_free(ctx.dsa, part.tdc_dp);
+		FreeChargedTdc(ctx, part.tdc_dp);
 	}
 	if (part.segment_backed)
 	{
@@ -1138,9 +1138,7 @@ AllocAhtForTdc(ExecCtx &ctx,
                AggregateHashTable **out_aht)
 {
 	const uint32_t capacity = AggregateHashTableChooseCapacity(max_groups);
-	*out_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(capacity));
-	*out_aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, *out_aht_dp));
-	AggregateHashTableInit(*out_aht, capacity, tdc_dp);
+	AllocateChargedAht(ctx, capacity, tdc_dp, "aggregate hash table", out_aht_dp, out_aht);
 }
 
 
@@ -1169,13 +1167,18 @@ ResizeAhtForTdc(ExecCtx &ctx,
 	if (!AggregateHashTableNeedsResizeForCount(old_aht->capacity, total_rows))
 		return;
 
+	if (old_aht->capacity >= kMaxSegmentedAhtCapacity)
+		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: aggregate exceeds maximum AHT capacity");
 	uint32_t new_capacity = old_aht->capacity << 1;
 	while (AggregateHashTableNeedsResizeForCount(new_capacity, total_rows) &&
-		   new_capacity < (1u << 27))
+		   new_capacity < kMaxSegmentedAhtCapacity)
 		new_capacity <<= 1;
-	dsa_pointer new_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(new_capacity));
-	AggregateHashTable *new_aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, new_aht_dp));
-	AggregateHashTableInit(new_aht, new_capacity, tdc_dp);
+	if (new_capacity > kMaxSegmentedAhtCapacity)
+		new_capacity = kMaxSegmentedAhtCapacity;
+	dsa_pointer new_aht_dp = InvalidDsaPointer;
+	AggregateHashTable *new_aht = nullptr;
+	AllocateChargedAht(ctx, new_capacity, tdc_dp, "aggregate hash table resize",
+		&new_aht_dp, &new_aht);
 	if (old_aht->row_refs_dp != InvalidDsaPointer)
 	{
 		if (!DsaPointerIsValid(segment_arena_dp))
@@ -1220,12 +1223,13 @@ GrowTdcForPartition(ExecCtx &ctx,
 		old_tdc,
 		new_capacity,
 		required_heap_bytes);
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+	dsa_pointer new_tdc_dp = AllocateChargedTdc(ctx,
 		new_capacity,
 		layout->row_width,
-		heap_capacity);
+		layout_dp,
+		heap_capacity,
+		"hash aggregate partition TDC grow");
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
-	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
 
 	if (old_count > 0 && !TdcLayoutHasAnyString(layout) && !TdcLayoutHasStringAgg(layout))
 	{
@@ -1248,9 +1252,10 @@ GrowTdcForPartition(ExecCtx &ctx,
 	}
 
 	const uint32_t capacity = AggregateHashTableChooseCapacity(new_capacity);
-	dsa_pointer new_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(capacity));
-	AggregateHashTable *new_aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, new_aht_dp));
-	AggregateHashTableInit(new_aht, capacity, new_tdc_dp);
+	dsa_pointer new_aht_dp = InvalidDsaPointer;
+	AggregateHashTable *new_aht = nullptr;
+	AllocateChargedAht(ctx, capacity, new_tdc_dp, "aggregate partition hash table",
+		&new_aht_dp, &new_aht);
 	AggregateHashTableRehash(new_aht, new_tdc, layout);
 	part.tdc_dp = new_tdc_dp;
 	part.aht_dp = new_aht_dp;
@@ -1263,7 +1268,7 @@ GrowTdcForPartition(ExecCtx &ctx,
 		part.segment_backed = false;
 	}
 	else
-		dsa_free(ctx.dsa, old_tdc_dp);
+		FreeChargedTdc(ctx, old_tdc_dp);
 }
 
 uint64_t
@@ -1326,16 +1331,13 @@ GrowLocalTdc(ExecCtx &ctx,
 		old_tdc,
 		new_capacity,
 		required_heap_bytes);
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-		new_capacity,
-		layout->row_width,
-		heap_capacity);
-	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
-	TupleDataCollectionInit(new_tdc,
+	dsa_pointer new_tdc_dp = AllocateChargedTdc(ctx,
 		new_capacity,
 		layout->row_width,
 		layout_dp,
-		heap_capacity);
+		heap_capacity,
+		"local hash aggregate TDC grow");
+	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 
 	if (old_count > 0 && !TdcLayoutHasAnyString(layout) && !TdcLayoutHasStringAgg(layout))
 	{
@@ -1367,9 +1369,10 @@ GrowLocalTdc(ExecCtx &ctx,
 	else
 	{
 		const uint32_t capacity = AggregateHashTableChooseCapacity(new_capacity);
-		dsa_pointer new_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(capacity));
-		AggregateHashTable *new_aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, new_aht_dp));
-		AggregateHashTableInit(new_aht, capacity, new_tdc_dp);
+		dsa_pointer new_aht_dp = InvalidDsaPointer;
+		AggregateHashTable *new_aht = nullptr;
+		AllocateChargedAht(ctx, capacity, new_tdc_dp, "local aggregate hash table",
+			&new_aht_dp, &new_aht);
 		AggregateHashTableRehash(new_aht, new_tdc, layout);
 		part.aht_dp = new_aht_dp;
 		DestroyAht(ctx, old_aht_dp);
@@ -1382,7 +1385,7 @@ GrowLocalTdc(ExecCtx &ctx,
 		part.segment_backed = false;
 	}
 	else
-		dsa_free(ctx.dsa, old_tdc_dp);
+		FreeChargedTdc(ctx, old_tdc_dp);
 }
 
 
@@ -1515,12 +1518,14 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		while (AggregateHashTableNeedsResizeForCount(
 			   aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + batch))
 		{
+			if (aht->capacity >= kMaxSegmentedAhtCapacity)
+				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash aggregate combine exceeds maximum AHT capacity");
 			const uint32_t new_capacity = aht->capacity << 1;
 			dsa_pointer old_aht_dp = global_part.aht_dp;
-			dsa_pointer new_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(new_capacity));
-			AggregateHashTable *new_aht = static_cast<AggregateHashTable *>(
-				dsa_get_address(ctx.dsa, new_aht_dp));
-			AggregateHashTableInit(new_aht, new_capacity, global_part.tdc_dp);
+			dsa_pointer new_aht_dp = InvalidDsaPointer;
+			AggregateHashTable *new_aht = nullptr;
+			AllocateChargedAht(ctx, new_capacity, global_part.tdc_dp,
+				"aggregate combine hash table", &new_aht_dp, &new_aht);
 			AggregateHashTableRehash(new_aht, tdc, global.layout);
 			global_part.aht_dp = new_aht_dp;
 			DestroyAht(ctx, old_aht_dp);
@@ -1882,11 +1887,9 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	const uint32_t init_rows = local.initial_partition_rows > 0
 		? local.initial_partition_rows : 256u;
 	const uint32_t init_heap = TupleDataCollectionDefaultHeapCapacity(local_layout, init_rows);
-	local_part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa, init_rows,
-		local_layout->row_width, init_heap);
-	auto *fresh_tdc = ResolveTdc(ctx.dsa, local_part.tdc_dp);
-	TupleDataCollectionInit(fresh_tdc, init_rows, local_layout->row_width,
-		local_layout_dp, init_heap);
+	local_part.tdc_dp = AllocateChargedTdc(ctx, init_rows,
+		local_layout->row_width, local_layout_dp, init_heap,
+		"local hash aggregate fresh TDC");
 	if (keep_mode != HashAggLocalMode::BYPASS_AHT)
 	{
 		AggregateHashTable *fresh_aht = nullptr;

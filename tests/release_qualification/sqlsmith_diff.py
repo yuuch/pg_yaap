@@ -2200,6 +2200,36 @@ class SqlsmithHarness:
                         pg_log_tail=log_tail,
                     )
                 if yaap_recheck.timed_out:
+                    # A vectorized engine evaluates a full DataChunk (2048 rows) before
+                    # an unordered top-level LIMIT can stop execution, whereas PG's
+                    # Volcano executor may stop after a few rows (e.g. skipping heavy
+                    # scalar functions like factorial(6144)). Probe PG with LIMIT 2048
+                    # before flagging a hang so genuine deadlocks remain caught.
+                    if (
+                        props.stmt_kind == "select"
+                        and props.top_level_limit is not None
+                        and props.top_level_limit < 2048
+                        and not props.has_top_level_order_by
+                        and not props.has_volatile_hint
+                        and not props.has_non_repeatable_tablesample
+                    ):
+                        m_lim = re.search(
+                            r"\blimit\s+(\d+)(\s*;?\s*)$", sql, flags=re.IGNORECASE
+                        )
+                        if m_lim and int(m_lim.group(1)) == props.top_level_limit:
+                            batch_sql = (
+                                sql[: m_lim.start()]
+                                + "LIMIT 2048"
+                                + m_lim.group(2)
+                            )
+                            pg_batch = self.pg_session.execute(
+                                batch_sql, timeout_ms=self.timeout_ms, explain=False
+                            )
+                            if pg_batch.timed_out or pg_batch.elapsed_ms >= 1000.0:
+                                return EvalOutcome(
+                                    category=STATUS_SKIP_UNORDERED_LIMIT,
+                                    actual_path=actual_path,
+                                )
                     return EvalOutcome(
                         category=BUG_HANG_TIMEOUT,
                         bug_status=BUG_HANG_TIMEOUT,

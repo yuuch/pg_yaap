@@ -1176,37 +1176,52 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
         !dependent_join->null_aware_mark &&
         dependent_join->conditions.empty() &&
         top_ungrouped_agg == nullptr &&
-        !originally_ungrouped &&
-        IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true) &&
-        CanExtractPureOuterPredicatesFromSubtree(plan->children[1].get(), exposed_left_tables)) {
+        !originally_ungrouped) {
         std::vector<std::unique_ptr<Expression>> outer_only_preds;
-        ExtractPureOuterPredicatesFromSubtree(
-            plan->children[1], exposed_left_tables, outer_only_preds);
-        CapUncorrelatedCrossArmsUnderLimit(plan->children[1], 1);
-        auto one_lim = std::make_unique<LogicalLimit>();
-        one_lim->estimated_cardinality = 1;
-        one_lim->limit_count =
-            std::make_unique<BoundConstantExpression>(core::Value::Bigint(1));
-        one_lim->children.push_back(std::move(plan->children[1]));
-
-        std::unique_ptr<LogicalOperator> dg_side = make_delim_get(right_delim_bindings);
-        auto rep = build_replacements(right_delim_bindings);
-        if (!outer_only_preds.empty()) {
-            for (auto& p : outer_only_preds) {
-                RewriteExprBindingsInPlace(p.get(), rep);
+        bool matched_guard_extract = false;
+        if (IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true) &&
+            CanExtractPureOuterPredicatesFromSubtree(plan->children[1].get(), exposed_left_tables)) {
+            ExtractPureOuterPredicatesFromSubtree(
+                plan->children[1], exposed_left_tables, outer_only_preds);
+            matched_guard_extract = true;
+        } else {
+            bool saw_guarded_case = false;
+            bool saw_outer_guard = false;
+            if (CanUnwrapGuardedOuterPredicates(
+                    plan->children[1].get(), exposed_left_tables, saw_guarded_case, saw_outer_guard) &&
+                saw_guarded_case && saw_outer_guard) {
+                UnwrapGuardedOuterPredicates(
+                    plan->children[1], exposed_left_tables, outer_only_preds);
+                matched_guard_extract = !outer_only_preds.empty();
             }
-            auto dg_flt = std::make_unique<LogicalFilter>();
-            dg_flt->estimated_cardinality = delim_cardinality;
-            dg_flt->expressions = std::move(outer_only_preds);
-            dg_flt->children.push_back(std::move(dg_side));
-            dg_side = std::move(dg_flt);
         }
-        auto cp = std::make_unique<LogicalCrossProduct>();
-        cp->estimated_cardinality = delim_cardinality;
-        cp->children.push_back(std::move(dg_side));
-        cp->children.push_back(std::move(one_lim));
-        plan->children[1] = std::move(cp);
-        handled_pure_outer_semi_anti_mark = (right_delim_bindings.size() == outer_descs.size());
+        if (matched_guard_extract) {
+            CapUncorrelatedCrossArmsUnderLimit(plan->children[1], 1);
+            auto one_lim = std::make_unique<LogicalLimit>();
+            one_lim->estimated_cardinality = 1;
+            one_lim->limit_count =
+                std::make_unique<BoundConstantExpression>(core::Value::Bigint(1));
+            one_lim->children.push_back(std::move(plan->children[1]));
+
+            std::unique_ptr<LogicalOperator> dg_side = make_delim_get(right_delim_bindings);
+            auto rep = build_replacements(right_delim_bindings);
+            if (!outer_only_preds.empty()) {
+                for (auto& p : outer_only_preds) {
+                    RewriteExprBindingsInPlace(p.get(), rep);
+                }
+                auto dg_flt = std::make_unique<LogicalFilter>();
+                dg_flt->estimated_cardinality = delim_cardinality;
+                dg_flt->expressions = std::move(outer_only_preds);
+                dg_flt->children.push_back(std::move(dg_side));
+                dg_side = std::move(dg_flt);
+            }
+            auto cp = std::make_unique<LogicalCrossProduct>();
+            cp->estimated_cardinality = delim_cardinality;
+            cp->children.push_back(std::move(dg_side));
+            cp->children.push_back(std::move(one_lim));
+            plan->children[1] = std::move(cp);
+            handled_pure_outer_semi_anti_mark = (right_delim_bindings.size() == outer_descs.size());
+        }
     }
     if (!handled_pure_outer_semi_anti_mark &&
         (!push_down(plan->children[1], top_ungrouped_agg != nullptr, right_delim_bindings) ||

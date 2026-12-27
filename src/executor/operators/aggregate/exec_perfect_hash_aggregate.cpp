@@ -1,3 +1,4 @@
+#include "common/dsa_allocation.hpp"
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
 
 extern "C" {
@@ -69,8 +70,8 @@ AllocateChargedPerfectHashTdc(ExecCtx &ctx,
                               uint64_t *out_bytes,
                               const char *what)
 {
-	const uint64_t bytes = TupleDataCollectionCheckedAllocSize(
-		row_capacity, row_width, heap_capacity);
+	const uint64_t bytes = YaapDsaSafeAllocBytes(TupleDataCollectionCheckedAllocSize(
+		row_capacity, row_width, heap_capacity));
 	RuntimeAcquireExternalBytes(ctx, bytes, what);
 	dsa_pointer dp = InvalidDsaPointer;
 	try

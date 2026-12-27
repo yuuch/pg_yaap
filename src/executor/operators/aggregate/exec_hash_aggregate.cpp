@@ -176,21 +176,18 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 			AggregateHashTable *aht = nullptr;
 			AllocAhtForTdc(ctx, part.tdc_dp, global_aht_init_rows,
 					   &part.aht_dp, &aht);
-			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows);
+			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows,
+				ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 			continue;
 		}
 		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
 			initial_global_partition_rows);
-		part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-			initial_global_partition_rows,
-			layout->row_width,
-			heap_capacity);
-		auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		TupleDataCollectionInit(tdc,
+		part.tdc_dp = AllocateChargedTdc(ctx,
 			initial_global_partition_rows,
 			layout->row_width,
 			layout_dp,
-			heap_capacity);
+			heap_capacity,
+			"hash aggregate global TDC");
 		AggregateHashTable *aht = nullptr;
 		AllocAhtForTdc(ctx, part.tdc_dp, initial_global_partition_rows, &part.aht_dp, &aht);
 	}
@@ -436,7 +433,8 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			AggregateHashTable *aht = nullptr;
 			AllocAhtForTdc(ctx, part.tdc_dp, initial_local_partition_rows,
 						   &part.aht_dp, &aht);
-			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, per_partition_groups);
+			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, per_partition_groups,
+				ctx.control != nullptr ? ctx.control->buffer_state_root : InvalidDsaPointer);
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, part.segment_desc_dp));
 			auto *writer_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
@@ -454,16 +452,12 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		}
 		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(local_layout,
 			initial_local_partition_rows);
-		part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-			initial_local_partition_rows,
-			local_layout->row_width,
-			heap_capacity);
-		auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		TupleDataCollectionInit(tdc,
+		part.tdc_dp = AllocateChargedTdc(ctx,
 			initial_local_partition_rows,
 			local_layout->row_width,
 			local_layout_dp,
-			heap_capacity);
+			heap_capacity,
+			"hash aggregate local TDC");
 		AggregateHashTable *aht = nullptr;
 		AllocAhtForTdc(ctx, part.tdc_dp, initial_local_partition_rows, &part.aht_dp, &aht);
 	}
@@ -1201,7 +1195,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 			}
 			if (DsaPointerIsValid(part.tdc_dp))
 			{
-				dsa_free(ctx.dsa, part.tdc_dp);
+				FreeChargedTdc(ctx, part.tdc_dp);
 				part.tdc_dp = InvalidDsaPointer;
 			}
 			local.source_partition = UINT32_MAX;

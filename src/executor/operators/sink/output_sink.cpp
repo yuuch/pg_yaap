@@ -25,6 +25,7 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/execution_trace.hpp"
 #include "runtime/plan_publication.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "vector/pg_data_chunk.hpp"
 
 namespace pg_yaap {
@@ -418,15 +419,27 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		{
 			try
 			{
-				shrink_new_dp = yaap::postgres::InvokePgKernelCall([&]() {
-					return TupleDataCollectionAllocate(
-						ctx_.dsa, kOutputRingSlotRowCapacity,
-						layout_->row_width, shared_payload_->default_heap_capacity);
-				});
+				shrink_new_dp = AllocateChargedTdc(
+					ctx_, kOutputRingSlotRowCapacity,
+					layout_->row_width, layout_dp_,
+					shared_payload_->default_heap_capacity,
+					"output ring slot shrink");
 			}
 			catch (const yaap::postgres::PgKernelErrorException &e)
 			{
 				if (e.sqlerrcode() == ERRCODE_OUT_OF_MEMORY)
+				{
+					shrink_new_dp = InvalidDsaPointer;
+				}
+				else
+				{
+					release_slot_on_error();
+					throw;
+				}
+			}
+			catch (const yaap::postgres::YaapPgError &e)
+			{
+				if (e.sqlstate() == ERRCODE_OUT_OF_MEMORY)
 				{
 					shrink_new_dp = InvalidDsaPointer;
 				}
@@ -443,28 +456,6 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			}
 			if (DsaPointerIsValid(shrink_new_dp))
 			{
-				try
-				{
-					yaap::postgres::InvokePgKernelCall([&]() {
-						auto *fresh = ResolveOutputRingTdc(ctx_.dsa, shrink_new_dp);
-						TupleDataCollectionInit(fresh, kOutputRingSlotRowCapacity,
-							layout_->row_width, layout_dp_, shared_payload_->default_heap_capacity);
-					});
-				}
-				catch (...)
-				{
-					try
-					{
-						yaap::postgres::InvokePgKernelCall([&]() {
-							dsa_free(ctx_.dsa, shrink_new_dp);
-						});
-					}
-					catch (...)
-					{
-					}
-					release_slot_on_error();
-					throw;
-				}
 				shrink_old_dp = tdc_dp;
 			}
 			else
@@ -485,11 +476,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		LWLockRelease(&shared_payload_->mutex);
 
 		if (DsaPointerIsValid(shrink_old_dp))
-		{
-			yaap::postgres::InvokePgKernelCall([&]() {
-				dsa_free(ctx_.dsa, shrink_old_dp);
-			});
-		}
+			FreeChargedTdc(ctx_, shrink_old_dp);
 		if (wake && queue_ != nullptr)
 			queue_->WakeRegisteredWorkers();
 	}
@@ -723,13 +710,12 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			const uint32_t new_rows = TupleDataCollectionClampRowCapacity(
 				kOutputRingSlotRowCapacity, global.layout->row_width, need_heap, 1);
 			const uint32_t new_heap = std::max<uint32_t>(payload->default_heap_capacity, need_heap);
-			const dsa_pointer new_dp = TupleDataCollectionAllocate(
-				ctx.dsa, new_rows, global.layout->row_width, new_heap);
+			const dsa_pointer new_dp = AllocateChargedTdc(
+				ctx, new_rows, global.layout->row_width, global.layout_dp,
+				new_heap, "output ring oversized slot");
 			if (!DsaPointerIsValid(new_dp))
 				YAAP_ERROR("pg_yaap: failed to allocate oversized output ring slot");
 			auto *new_tdc = ResolveOutputRingTdc(ctx.dsa, new_dp);
-			TupleDataCollectionInit(new_tdc, new_rows,
-				global.layout->row_width, global.layout_dp, new_heap);
 
 			YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 			const dsa_pointer old_dp = payload->slot_tdcs[local.leased_slot];
@@ -737,11 +723,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			LWLockRelease(&payload->mutex);
 
 			if (DsaPointerIsValid(old_dp))
-			{
-				yaap::postgres::InvokePgKernelCall([&]() {
-					dsa_free(ctx.dsa, old_dp);
-				});
-			}
+				FreeChargedTdc(ctx, old_dp);
 			local.leased_tdc = new_tdc;
 			local.leased_oversized = true;
 		}
@@ -799,7 +781,7 @@ OutputSink::ReleaseAtQueryEnd(ExecCtx &ctx)
 
 	auto *payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
-	ReleaseOutputRingSlots(ctx.dsa, payload);
+	ReleaseOutputRingSlots(ctx, payload);
 
 	ClearSharedPayloadOnDescriptor(this);
 	dsa_free(ctx.dsa, payload_dp);

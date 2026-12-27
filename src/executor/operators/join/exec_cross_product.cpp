@@ -1,3 +1,4 @@
+#include "common/dsa_allocation.hpp"
 #include "operators/join/exec_cross_product.hpp"
 #include "common/trace_probe.hpp"
 
@@ -244,8 +245,8 @@ AllocateChargedCrossProductTdc(ExecCtx &ctx,
                                uint64_t *out_bytes,
                                const char *what)
 {
-	const uint64_t bytes = TupleDataCollectionCheckedAllocSize(
-		row_capacity, row_width, heap_capacity);
+	const uint64_t bytes = YaapDsaSafeAllocBytes(TupleDataCollectionCheckedAllocSize(
+		row_capacity, row_width, heap_capacity));
 	RuntimeAcquireExternalBytes(ctx, bytes, what);
 	dsa_pointer dp = InvalidDsaPointer;
 	try

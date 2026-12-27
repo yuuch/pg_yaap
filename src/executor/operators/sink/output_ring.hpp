@@ -93,7 +93,7 @@ bool PublishOutputRingLeasedSlot(ExecCtx &ctx,
                                  OutputSharedPayload *payload,
                                  OutputLocalState &local);
 
-void ReleaseOutputRingSlots(dsa_area *dsa,
+void ReleaseOutputRingSlots(ExecCtx &ctx,
                             OutputSharedPayload *payload);
 
 }  // namespace pg_yaap::pipeline

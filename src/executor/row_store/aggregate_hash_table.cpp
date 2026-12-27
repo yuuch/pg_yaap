@@ -139,13 +139,13 @@ AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, dsa_pointer t
 
 void
 AggregateHashTableEnableSegmentRefs(dsa_area *dsa, AggregateHashTable *aht,
-                                    uint32_t row_capacity)
+                                    uint32_t row_capacity, dsa_pointer budget_dp)
 {
 	if (dsa == nullptr || aht == nullptr || row_capacity == 0)
 		YAAP_ERROR("pg_yaap: invalid AHT segment reference parameters");
 	if (DsaPointerIsValid(aht->row_refs_dp))
 		return;
-	aht->row_refs_dp = buffer::YaapSegmentRowRefTableCreate(dsa, row_capacity);
+	aht->row_refs_dp = buffer::YaapSegmentRowRefTableCreate(dsa, row_capacity, budget_dp);
 	aht->row_ref_capacity = row_capacity;
 }
 
@@ -314,7 +314,7 @@ AggregateHashTableCopySegmentRefs(dsa_area *dsa, const AggregateHashTable *src,
 	const uint32_t count = pg_atomic_read_u32(
 		const_cast<pg_atomic_uint32 *>(&src_table->count));
 	AggregateHashTableEnableSegmentRefs(dsa, dst, dst->row_ref_capacity > 0 ?
-		dst->row_ref_capacity : src->row_ref_capacity);
+		dst->row_ref_capacity : src->row_ref_capacity, src_table->budget_dp);
 	auto *dst_table = static_cast<buffer::YaapSegmentRowRefTable *>(
 		dsa_get_address(dsa, dst->row_refs_dp));
 	for (uint32_t i = 0; i < count; ++i)

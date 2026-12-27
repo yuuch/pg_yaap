@@ -140,11 +140,9 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 			LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
 			const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(distinct_layout,
 				initial_rows);
-			part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa, initial_rows,
-				distinct_layout->row_width, heap_capacity);
-			auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			TupleDataCollectionInit(tdc, initial_rows, distinct_layout->row_width,
-				dlayout_dp, heap_capacity);
+			part.tdc_dp = AllocateChargedTdc(ctx, initial_rows,
+				distinct_layout->row_width, dlayout_dp, heap_capacity,
+				"hash aggregate distinct TDC");
 			AggregateHashTable *aht = nullptr;
 			AllocAhtForTdc(ctx, part.tdc_dp, initial_rows, &part.aht_dp, &aht);
 		}
