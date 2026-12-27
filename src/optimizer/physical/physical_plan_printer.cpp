@@ -9,7 +9,7 @@ namespace {
 
 const char *FormatJoinOpName(const PhysicalHashJoin &join) noexcept {
     if (join.delim_join) {
-        if (join.join_type == JOIN_SEMI && join.build_output)
+        if (join.exec_mode == PhysicalHashJoinExecMode::BUILD_SEMI)
             return "RIGHT_DELIM_HASH_JOIN";
         return "LEFT_DELIM_HASH_JOIN";
     }
@@ -17,19 +17,19 @@ const char *FormatJoinOpName(const PhysicalHashJoin &join) noexcept {
 }
 
 const char *FormatJoinTypeName(const PhysicalHashJoin &join) noexcept {
-    if (join.join_type == JOIN_SEMI && join.build_output)
+    if (join.exec_mode == PhysicalHashJoinExecMode::BUILD_SEMI)
         return "RIGHT_SEMI";
     switch (join.join_type) {
-        case JOIN_INNER: return "INNER";
-        case JOIN_LEFT: return "LEFT";
-        case JOIN_FULL: return "FULL";
-        case JOIN_RIGHT: return "RIGHT";
-        case JOIN_SEMI: return "SEMI";
-        case JOIN_ANTI: return "ANTI";
-        case JOIN_MARK: return "MARK";
-        case JOIN_SINGLE: return "SINGLE";
-        default: return "UNKNOWN";
+        case JoinType::INNER:  return "INNER";
+        case JoinType::LEFT:   return "LEFT";
+        case JoinType::FULL:   return "FULL";
+        case JoinType::RIGHT:  return "RIGHT";
+        case JoinType::SEMI:   return "SEMI";
+        case JoinType::ANTI:   return "ANTI";
+        case JoinType::MARK:   return "MARK";
+        case JoinType::SINGLE: return "SINGLE";
     }
+    return "UNKNOWN";
 }
 
 const char *FormatSetOperationName(SetOperationType setop_type) noexcept {
@@ -90,6 +90,10 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                 details.push_back("parts=" + std::to_string(scan.partitions.size()));
             if (!scan.filters.empty())
                 details.push_back("filters=" + std::to_string(scan.filters.size()));
+            if (!scan.runtime_filters.empty())
+                details.push_back("rf=" + std::to_string(scan.runtime_filters.size()));
+            if (scan.has_topn_dynamic_filter)
+                details.push_back("topn_filter=true");
             if (scan.emit_rowref)
                 details.push_back("emit_rowref=true");
             break;
@@ -148,6 +152,12 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
             details.push_back("keys=" + std::to_string(topn.orders.size()));
             if (!topn.pre_projections.empty())
                 details.push_back("pre_proj=" + std::to_string(topn.pre_projections.size()));
+            if (topn.dynamic_filter.kind == PhysicalTopNDynamicFilterKind::SCAN_BOUND)
+                details.push_back("dyn_filter=scan");
+            else if (topn.dynamic_filter.kind == PhysicalTopNDynamicFilterKind::HASH_AGG_PREFIX)
+                details.push_back(topn.dynamic_filter.has_scan_pushdown
+                    ? "dyn_filter=agg+scan"
+                    : "dyn_filter=agg");
             if (topn.with_ties)
                 details.push_back("with_ties");
             break;
@@ -172,9 +182,11 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
         case PhysicalOperatorType::HASH_JOIN: {
             const auto &join = static_cast<const PhysicalHashJoin &>(op);
             details.push_back(std::string("type=") + FormatJoinTypeName(join));
-            details.push_back(join.build_left ? "build=left" : "build=right");
-            if (join.join_type == JOIN_SEMI || join.join_type == JOIN_ANTI)
-                details.push_back(join.build_output ? "output=build" : "output=probe");
+            details.push_back(join.BuildLeft() ? "build=left" : "build=right");
+            if (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI)
+                details.push_back(join.BuildOutput() ? "output=build" : "output=probe");
+            if (join.exec_mode == PhysicalHashJoinExecMode::MARK_FILTER_NOT)
+                details.push_back("mode=filter_not");
             if (!join.conditions.empty())
                 details.push_back("conds=" + std::to_string(join.conditions.size()));
             if (!join.left_key_projections.empty() || !join.right_key_projections.empty()) {
@@ -182,6 +194,8 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                     std::to_string(join.left_key_projections.size()) + "/" +
                     std::to_string(join.right_key_projections.size()));
             }
+            if (!join.runtime_filters.empty())
+                details.push_back("rf=" + std::to_string(join.runtime_filters.size()));
             if (join.dependent)
                 details.push_back("dependent=true");
             if (join.delim_join && !join.correlated_columns.empty())
@@ -235,14 +249,16 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
                 details.push_back("aggs=" + std::to_string(agg.expressions.size()));
             if (!agg.pre_projections.empty())
                 details.push_back("pre_proj=" + std::to_string(agg.pre_projections.size()));
+            if (agg.has_topn_prefix_pruning)
+                details.push_back("topn_prune=true");
             break;
         }
         case PhysicalOperatorType::ORDER_BY: {
             const auto &order = static_cast<const PhysicalOrderBy &>(op);
             details.push_back("keys=" + std::to_string(order.orders.size()));
-            if (order.has_limit_clause)
+            if (order.HasLimitClause())
                 details.push_back("bounded=true");
-            if (order.with_ties)
+            if (order.WithTies())
                 details.push_back("with_ties");
             break;
         }

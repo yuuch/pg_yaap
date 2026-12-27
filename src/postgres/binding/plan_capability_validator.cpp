@@ -1416,7 +1416,7 @@ ValidateNode(const yaap::PhysicalOperator &op,
 				}
 			}
 
-			if (j.join_type == yaap::JOIN_MARK)
+			if (j.join_type == yaap::JoinType::MARK)
 			{
 				if (j.null_aware_mark)
 				{
@@ -1428,9 +1428,9 @@ ValidateNode(const yaap::PhysicalOperator &op,
 					return Reject("MARK hash join requires at least one equi-join key");
 				}
 			}
-			else if (j.join_type == yaap::JOIN_LEFT ||
-					 j.join_type == yaap::JOIN_RIGHT ||
-					 j.join_type == yaap::JOIN_FULL)
+			else if (j.join_type == yaap::JoinType::LEFT ||
+					 j.join_type == yaap::JoinType::RIGHT ||
+					 j.join_type == yaap::JoinType::FULL)
 			{
 				if (!has_equi_key)
 					return Reject("outer hash join requires at least one equi-join key");
@@ -1684,7 +1684,7 @@ ValidateNode(const yaap::PhysicalOperator &op,
 						if (node->type == yaap::PhysicalOperatorType::LIMIT ||
 						    node->type == yaap::PhysicalOperatorType::TOP_N ||
 						    (node->type == yaap::PhysicalOperatorType::ORDER_BY &&
-						     static_cast<const yaap::PhysicalOrderBy *>(node)->has_limit_clause))
+						     static_cast<const yaap::PhysicalOrderBy *>(node)->HasLimitClause()))
 							return true;
 						for (const auto &ch : node->children)
 						{

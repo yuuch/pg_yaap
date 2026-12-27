@@ -508,6 +508,12 @@ check_zero_matches \
   --glob '*.{h,hpp,cpp}' \
   src/executor/compiler/
 
+check_zero_matches \
+  "Dynamic runtime filter and TopN filter lowering in src/executor/compiler/ must wire PhysicalPlan specs 1:1 without walking PhysicalOperator trees" \
+  '(->children\b|\.children\b|\bTraceColumnRefToTableScan\b)' \
+  src/executor/compiler/compile_join_runtime_filter.cpp \
+  src/executor/compiler/topn_pipeline_opt.cpp
+
 check_filter_pushdown_single_responsibility() {
   local fp_cpp="src/optimizer/rules/predicate/filter_pushdown.cpp"
   local fpj_cpp="src/optimizer/rules/predicate/filter_pushdown_join.cpp"
