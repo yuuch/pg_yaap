@@ -656,7 +656,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		out.kind = TdcAggKind::LIST_AGG;
 		out.list_subkind = TdcListAggSubkind::ARRAY_AGG;
 		out.elem_type_oid = elem_oid;
-		out.elem_typmod = cs0.typmod;
+		out.elem_typmod = cs0.host_type_mod();
 		out.input_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
 			? compiled.type.scale : int16_t{0};
 		out.numeric_scale = out.input_numeric_scale;

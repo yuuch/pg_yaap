@@ -176,8 +176,8 @@ MapColumnToDeformKind(const ColumnSchema &col,
 	yaap::postgres::PgDeformSpec spec{};
 	if (!yaap::postgres::BuildPgDeformSpec(
 			col.codec,
-			static_cast<uint32_t>(col.type_oid),
-			col.typlen,
+			col.host_type_tag(),
+			col.derived_typlen(),
 			col.storage_phys,
 			ColumnSchemaIsSingleByteChar(col),
 			ColumnSchemaIsDecimal(col),
@@ -276,7 +276,7 @@ BuildHeapProjDeformProgram(const SchemaDescriptor *out_schema,
 		                   kind,
 		                   fixed_len,
 		                   col.chunk_slot,
-		                   col.typmod);
+		                   col.host_type_mod());
 	}
 	program.finalize();
 	return true;
@@ -306,7 +306,7 @@ BuildIndexOnlyProjDeformProgram(const SchemaDescriptor *out_schema,
 		                   kind,
 		                   fixed_len,
 		                   col.chunk_slot,
-		                   col.typmod);
+		                   col.host_type_mod());
 	}
 	program.finalize();
 	return true;

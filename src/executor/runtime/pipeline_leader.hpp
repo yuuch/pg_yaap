@@ -7,9 +7,9 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
-#include <functional>
 #include <memory>
 
+#include "common/callable_ref.hpp"
 #include "common/query_state.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -37,7 +37,7 @@ bool PgYaapPipelineRun(QueryDesc *queryDesc,
 
 bool PgYaapPipelineRunWithDriver(QueryDesc *queryDesc,
                                    PgYaapQueryState *state,
-                                   const std::function<bool(PipelineEpochRunner &)> &driver,
+                                   CallableRef<bool(PipelineEpochRunner &)> driver,
                                    const char **failure_reason);
 
 }

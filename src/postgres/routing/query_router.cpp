@@ -1,32 +1,22 @@
 extern "C" {
 #include "postgres.h"
-#include "access/relation.h"
-#include "access/table.h"
-#include "catalog/pg_am_d.h"
-#include "catalog/pg_index.h"
+#include "access/transam.h"
 #include "catalog/pg_type_d.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
-#include "optimizer/clauses.h"
-#include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
-#include "storage/bufmgr.h"
-#include "utils/builtins.h"
-#include "utils/lsyscache.h"
-#include "utils/rel.h"
-#include "utils/syscache.h"
 }
 
-#include <cstdlib>
 #include <cstring>
 
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/routing/query_router.h"
+#include "postgres/routing/query_router_oltp_index.hpp"
 
 extern "C" bool
 pg_yaap_has_unsupported_cursor_options(int cursorOptions)
@@ -568,13 +558,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 						return true;
 					break;
 				case RTE_FUNCTION:
-					profile->other_from_refs++;
-					profile->has_pg_only_feature = true;
-					return true;
 				case RTE_TABLEFUNC:
-					profile->other_from_refs++;
-					profile->has_pg_only_feature = true;
-					return true;
 				case RTE_NAMEDTUPLESTORE:
 					profile->other_from_refs++;
 					profile->has_pg_only_feature = true;
@@ -613,609 +597,6 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 	return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
 }
 
-#define YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES 1000
-#define YAAP_OLTP_MAX_JOIN_RELS 4
-#define YAAP_OLTP_MAX_TRACKED_ATTS 32
-
-typedef struct YaapOltpRelPreds
-{
-	Index		rtindex;
-	Oid			relid;
-	AttrNumber	eq_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
-	int			num_eq_const;
-	AttrNumber	lower_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
-	int			num_lower_const;
-	AttrNumber	upper_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
-	int			num_upper_const;
-	AttrNumber	eq_join_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
-	uint8		eq_join_partners[YAAP_OLTP_MAX_TRACKED_ATTS];
-	int			num_eq_join;
-} YaapOltpRelPreds;
-
-static void
-pg_yaap_record_att(AttrNumber *atts, int *count, AttrNumber attno)
-{
-	int			i;
-
-	if (attno <= 0)
-		return;
-	for (i = 0; i < *count; i++)
-	{
-		if (atts[i] == attno)
-			return;
-	}
-	if (*count < YAAP_OLTP_MAX_TRACKED_ATTS)
-		atts[(*count)++] = attno;
-}
-
-static void
-pg_yaap_record_join_att(YaapOltpRelPreds *rp, AttrNumber attno, int partner_slot)
-{
-	int			i;
-	uint8		bit = (partner_slot >= 0 && partner_slot < 8) ? (uint8) (1u << partner_slot) : 0;
-
-	if (attno <= 0 || bit == 0)
-		return;
-	for (i = 0; i < rp->num_eq_join; i++)
-	{
-		if (rp->eq_join_atts[i] == attno)
-		{
-			rp->eq_join_partners[i] |= bit;
-			return;
-		}
-	}
-	if (rp->num_eq_join < YAAP_OLTP_MAX_TRACKED_ATTS)
-	{
-		rp->eq_join_atts[rp->num_eq_join] = attno;
-		rp->eq_join_partners[rp->num_eq_join] = bit;
-		rp->num_eq_join++;
-	}
-}
-
-static uint8
-pg_yaap_join_att_partners(const YaapOltpRelPreds *rp, AttrNumber attno)
-{
-	int			i;
-
-	for (i = 0; i < rp->num_eq_join; i++)
-	{
-		if (rp->eq_join_atts[i] == attno)
-			return rp->eq_join_partners[i];
-	}
-	return 0;
-}
-
-static bool
-pg_yaap_has_att(const AttrNumber *atts, int count, AttrNumber attno)
-{
-	int			i;
-
-	for (i = 0; i < count; i++)
-	{
-		if (atts[i] == attno)
-			return true;
-	}
-	return false;
-}
-
-static const Node *
-pg_yaap_unwrap_relabel(const Node *expr)
-{
-	while (expr != NULL && IsA(expr, RelabelType))
-		expr = (const Node *) ((const RelabelType *) expr)->arg;
-	return expr;
-}
-
-static bool
-pg_yaap_is_const_or_extern_param(const Node *expr)
-{
-	const Node *unwrapped = pg_yaap_unwrap_relabel(expr);
-
-	if (unwrapped == NULL)
-		return false;
-	if (IsA(unwrapped, Const))
-		return !((const Const *) unwrapped)->constisnull;
-	if (IsA(unwrapped, Param))
-		return ((const Param *) unwrapped)->paramkind == PARAM_EXTERN;
-	return false;
-}
-
-static const Var *
-pg_yaap_extract_base_var(const Node *expr)
-{
-	const Node *unwrapped = pg_yaap_unwrap_relabel(expr);
-
-	if (unwrapped != NULL && IsA(unwrapped, Var))
-	{
-		const Var  *v = (const Var *) unwrapped;
-
-		if (v->varlevelsup == 0 && v->varattno > 0)
-			return v;
-	}
-	return NULL;
-}
-
-static int
-pg_yaap_find_rel_slot(const YaapOltpRelPreds *rels, int nrels, Index rtindex)
-{
-	int			i;
-
-	for (i = 0; i < nrels; i++)
-	{
-		if (rels[i].rtindex == rtindex)
-			return i;
-	}
-	return -1;
-}
-
-static void
-pg_yaap_collect_oltp_quals(const Node *qual, YaapOltpRelPreds *rels, int nrels)
-{
-	if (qual == NULL)
-		return;
-
-	if (IsA(qual, List))
-	{
-		ListCell   *lc;
-
-		foreach(lc, (const List *) qual)
-			pg_yaap_collect_oltp_quals((const Node *) lfirst(lc), rels, nrels);
-		return;
-	}
-
-	if (IsA(qual, BoolExpr))
-	{
-		const BoolExpr *be = (const BoolExpr *) qual;
-
-		if (be->boolop == AND_EXPR)
-		{
-			ListCell   *lc;
-
-			foreach(lc, be->args)
-				pg_yaap_collect_oltp_quals((const Node *) lfirst(lc), rels, nrels);
-		}
-		return;
-	}
-
-	if (IsA(qual, OpExpr))
-	{
-		const OpExpr *op = (const OpExpr *) qual;
-		const Node *lhs;
-		const Node *rhs;
-		const Var  *lvar;
-		const Var  *rvar;
-		char	   *opname;
-
-		if (list_length(op->args) != 2)
-			return;
-		lhs = (const Node *) linitial(op->args);
-		rhs = (const Node *) lsecond(op->args);
-		yaap::postgres::ScopedPallocPtr<char> opname_guard(
-			yaap::postgres::InvokePgKernelCall([&]() { return get_opname(op->opno); }));
-		opname = opname_guard.get();
-		if (opname == NULL)
-			return;
-
-		lvar = pg_yaap_extract_base_var(lhs);
-		rvar = pg_yaap_extract_base_var(rhs);
-
-		if (strcmp(opname, "=") == 0)
-		{
-			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].eq_const_atts,
-									   &rels[slot].num_eq_const,
-									   lvar->varattno);
-			}
-			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].eq_const_atts,
-									   &rels[slot].num_eq_const,
-									   rvar->varattno);
-			}
-			else if (lvar != NULL && rvar != NULL && lvar->varno != rvar->varno)
-			{
-				int			lslot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
-				int			rslot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
-
-				if (lslot >= 0 && rslot >= 0)
-				{
-					pg_yaap_record_join_att(&rels[lslot], lvar->varattno, rslot);
-					pg_yaap_record_join_att(&rels[rslot], rvar->varattno, lslot);
-				}
-			}
-		}
-		else if (strcmp(opname, "<") == 0 || strcmp(opname, "<=") == 0)
-		{
-			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].upper_const_atts,
-									   &rels[slot].num_upper_const,
-									   lvar->varattno);
-			}
-			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].lower_const_atts,
-									   &rels[slot].num_lower_const,
-									   rvar->varattno);
-			}
-		}
-		else if (strcmp(opname, ">") == 0 || strcmp(opname, ">=") == 0)
-		{
-			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].lower_const_atts,
-									   &rels[slot].num_lower_const,
-									   lvar->varattno);
-			}
-			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
-			{
-				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
-
-				if (slot >= 0)
-					pg_yaap_record_att(rels[slot].upper_const_atts,
-									   &rels[slot].num_upper_const,
-									   rvar->varattno);
-			}
-		}
-
-	}
-}
-
-static bool
-pg_yaap_collect_flat_inner_rels(const Query *parse,
-								const Node *from_node,
-								YaapOltpRelPreds *rels,
-								int *nrels,
-								const Node **join_quals,
-								int *num_join_quals)
-{
-	if (from_node == NULL)
-		return false;
-
-	if (IsA(from_node, RangeTblRef))
-	{
-		Index		rtindex = ((const RangeTblRef *) from_node)->rtindex;
-		const RangeTblEntry *rte;
-
-		if (*nrels >= YAAP_OLTP_MAX_JOIN_RELS || rtindex == 0 || rtindex > (Index) list_length(parse->rtable))
-			return false;
-		rte = rt_fetch(rtindex, parse->rtable);
-		if (rte->rtekind != RTE_RELATION ||
-			rte->relid < FirstNormalObjectId ||
-			rte->tablesample != NULL)
-			return false;
-
-		memset(&rels[*nrels], 0, sizeof(YaapOltpRelPreds));
-		rels[*nrels].rtindex = rtindex;
-		rels[*nrels].relid = rte->relid;
-		(*nrels)++;
-		return true;
-	}
-
-	if (IsA(from_node, JoinExpr))
-	{
-		const JoinExpr *j = (const JoinExpr *) from_node;
-
-		if (j->jointype != JOIN_INNER || j->isNatural)
-			return false;
-		if (!pg_yaap_collect_flat_inner_rels(parse, j->larg, rels, nrels, join_quals, num_join_quals))
-			return false;
-		if (!pg_yaap_collect_flat_inner_rels(parse, j->rarg, rels, nrels, join_quals, num_join_quals))
-			return false;
-		if (j->quals != NULL)
-		{
-			if (*num_join_quals >= YAAP_OLTP_MAX_JOIN_RELS)
-				return false;
-			join_quals[(*num_join_quals)++] = j->quals;
-		}
-		return true;
-	}
-
-	return false;
-}
-
-typedef struct YaapOltpRelIndexSummary
-{
-	bool		is_large;
-	bool		selective_driving;
-	int			num_unique_reqs;
-	uint8		unique_req_masks[YAAP_OLTP_MAX_TRACKED_ATTS];
-} YaapOltpRelIndexSummary;
-
-/*
- * Check whether an index's nkeys columns can all be satisfied by eq_const_atts
- * plus equality joins to a single bitmask of required partner tables. If an
- * attribute is equated to multiple tables (a.k = b.k AND a.k = c.k), any one
- * of those partners suffices; record up to YAAP_OLTP_MAX_TRACKED_ATTS disjunct
- * requirement masks for this relation.
- */
-static void
-pg_yaap_record_unique_req_masks(YaapOltpRelIndexSummary *sum,
-								const uint8 *key_partner_masks,
-								int num_join_keys,
-								int idx,
-								uint8 acc_mask)
-{
-	int			p;
-
-	if (sum->num_unique_reqs >= YAAP_OLTP_MAX_TRACKED_ATTS)
-		return;
-	if (idx == num_join_keys)
-	{
-		if (acc_mask != 0)
-		{
-			int			m;
-
-			for (m = 0; m < sum->num_unique_reqs; m++)
-			{
-				if (sum->unique_req_masks[m] == acc_mask)
-					return;
-			}
-			sum->unique_req_masks[sum->num_unique_reqs++] = acc_mask;
-		}
-		return;
-	}
-	for (p = 0; p < YAAP_OLTP_MAX_JOIN_RELS; p++)
-	{
-		if ((key_partner_masks[idx] & (1u << p)) != 0)
-			pg_yaap_record_unique_req_masks(sum,
-											key_partner_masks,
-											num_join_keys,
-											idx + 1,
-											(uint8) (acc_mask | (uint8) (1u << p)));
-	}
-}
-
-static void
-pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
-							YaapOltpRelIndexSummary *out_sum)
-{
-	ListCell   *lc;
-
-	memset(out_sum, 0, sizeof(*out_sum));
-
-	/*
-	 * The planner already holds AccessShareLock on every RTE_RELATION in the
-	 * query, so NoLock avoids redundant lock-table traffic. Inspect unique
-	 * B-tree join-lookup indexes even on small dimension/lookup tables (< 1000
-	 * pages) so a selective indexed lookup on a large table joined against a
-	 * small PK lookup table is also recognized as an OLTP point join.
-	 */
-	auto rel_guard = yaap::postgres::ScopedRelation::OpenTable(rp->relid, NoLock);
-	Relation rel = rel_guard.get();
-	out_sum->is_large = (rel->rd_rel->relpages >= YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES);
-
-	yaap::postgres::ScopedPgList index_oids_guard(
-		yaap::postgres::InvokePgKernelCall([&]() { return RelationGetIndexList(rel); }));
-	foreach(lc, index_oids_guard.get())
-	{
-		Oid			idx_oid = lfirst_oid(lc);
-		auto		idx_guard = yaap::postgres::ScopedRelation::Open(idx_oid, AccessShareLock);
-		Relation	idx_rel = idx_guard.get();
-		Form_pg_index idx_form = idx_rel->rd_index;
-		int			nkeys;
-		int			k;
-		int			eq_const_prefix = 0;
-		bool		has_bounded_next = false;
-		bool		all_covered_by_join_or_const = true;
-		uint8		join_key_partners[INDEX_MAX_KEYS];
-		int			num_join_keys = 0;
-
-		List *idx_pred = yaap::postgres::InvokePgKernelCall([&]() {
-			return RelationGetIndexPredicate(idx_rel);
-		});
-		yaap::postgres::ScopedPgList idx_pred_guard(idx_pred);
-		if (idx_form == NULL ||
-			idx_rel->rd_rel->relam != BTREE_AM_OID ||
-			!idx_form->indisvalid ||
-			!idx_form->indisready ||
-			!idx_form->indislive ||
-			idx_pred != NIL)
-		{
-			continue;
-		}
-
-		nkeys = idx_form->indnkeyatts;
-		if (nkeys <= 0 || nkeys > INDEX_MAX_KEYS)
-		{
-			continue;
-		}
-
-		for (k = 0; k < nkeys; k++)
-		{
-			AttrNumber	attno = idx_form->indkey.values[k];
-			bool		is_const_eq;
-			uint8		partners;
-
-			if (attno <= 0)
-			{
-				all_covered_by_join_or_const = false;
-				break;
-			}
-			is_const_eq = pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno);
-			if (k == eq_const_prefix && is_const_eq)
-			{
-				eq_const_prefix++;
-			}
-			else if (k == eq_const_prefix && !has_bounded_next &&
-					 pg_yaap_has_att(rp->lower_const_atts, rp->num_lower_const, attno) &&
-					 pg_yaap_has_att(rp->upper_const_atts, rp->num_upper_const, attno))
-			{
-				has_bounded_next = true;
-			}
-
-			if (!is_const_eq)
-			{
-				partners = pg_yaap_join_att_partners(rp, attno);
-				if (partners != 0)
-					join_key_partners[num_join_keys++] = partners;
-				else
-					all_covered_by_join_or_const = false;
-			}
-		}
-
-		if ((idx_form->indisunique && eq_const_prefix == nkeys) ||
-			eq_const_prefix >= 3 ||
-			(eq_const_prefix >= 2 && (has_bounded_next || eq_const_prefix == nkeys)))
-		{
-			out_sum->selective_driving = true;
-		}
-
-		if (idx_form->indisunique && all_covered_by_join_or_const && num_join_keys > 0)
-			pg_yaap_record_unique_req_masks(out_sum, join_key_partners, num_join_keys, 0, 0);
-
-	}
-}
-
-/*
- * Detect selective indexed OLTP queries on large tables (e.g. TPC-C Delivery,
- * Payment/OrderStatus customer-by-name, StockLevel) that have a flat 1..4-table
- * shape with an aggregate, ORDER BY, or inner join, where PostgreSQL's B-tree
- * index scan + nested-loop unique lookups touch only tens of rows while YAAP's
- * full-table SeqScan would scan millions of rows.
- */
-static bool
-pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
-{
-	YaapOltpRelPreds rels[YAAP_OLTP_MAX_JOIN_RELS];
-	YaapOltpRelIndexSummary sums[YAAP_OLTP_MAX_JOIN_RELS];
-	int			nrels = 0;
-	const Node *join_quals[YAAP_OLTP_MAX_JOIN_RELS];
-	int			num_join_quals = 0;
-	ListCell   *lc;
-	int			i;
-	bool		any_large = false;
-	uint8		all_mask;
-
-	if (parse == NULL ||
-		parse->commandType != CMD_SELECT ||
-		parse->jointree == NULL ||
-		parse->jointree->fromlist == NIL ||
-		parse->groupClause != NIL ||
-		parse->groupingSets != NIL ||
-		parse->havingQual != NULL ||
-		parse->hasGroupRTE ||
-		parse->hasWindowFuncs ||
-		parse->windowClause != NIL ||
-		parse->distinctClause != NIL ||
-		parse->setOperations != NULL ||
-		parse->hasSubLinks ||
-		parse->cteList != NIL)
-		return false;
-
-	foreach(lc, parse->jointree->fromlist)
-	{
-		if (!pg_yaap_collect_flat_inner_rels(parse,
-											 (const Node *) lfirst(lc),
-											 rels,
-											 &nrels,
-											 join_quals,
-											 &num_join_quals))
-			return false;
-	}
-
-	if (nrels < 1 || nrels > YAAP_OLTP_MAX_JOIN_RELS)
-		return false;
-
-	pg_yaap_collect_oltp_quals(parse->jointree->quals, rels, nrels);
-	for (i = 0; i < num_join_quals; i++)
-		pg_yaap_collect_oltp_quals(join_quals[i], rels, nrels);
-
-	if (nrels == 1)
-	{
-		if (rels[0].num_eq_const == 0)
-			return false;
-		pg_yaap_inspect_rel_indexes(&rels[0], &sums[0]);
-		return sums[0].is_large && sums[0].selective_driving;
-	}
-
-	/*
-	 * 2..4-table inner join: require at least one large table, and at least
-	 * one selective driving relation from which all remaining relations are
-	 * topologically reachable via step-by-step unique B-tree index lookups.
-	 */
-	for (i = 0; i < nrels; i++)
-	{
-		if (rels[i].num_eq_join == 0)
-			return false;
-		pg_yaap_inspect_rel_indexes(&rels[i], &sums[i]);
-		if (sums[i].is_large)
-			any_large = true;
-	}
-	if (!any_large)
-		return false;
-
-	all_mask = (uint8) ((1u << nrels) - 1u);
-	for (i = 0; i < nrels; i++)
-	{
-		uint8		resolved;
-		bool		progressed = true;
-
-		if (!sums[i].selective_driving)
-			continue;
-		resolved = (uint8) (1u << i);
-		while (progressed && resolved != all_mask)
-		{
-			int			j;
-
-			progressed = false;
-			for (j = 0; j < nrels; j++)
-			{
-				int			m;
-
-				if ((resolved & (1u << j)) != 0)
-					continue;
-				if (sums[j].selective_driving)
-				{
-					/* Another table independently selective on constants alone
-					 * (still required to have num_eq_join > 0 above). */
-					for (m = 0; m < rels[j].num_eq_join; m++)
-					{
-						if ((rels[j].eq_join_partners[m] & resolved) != 0)
-						{
-							resolved |= (uint8) (1u << j);
-							progressed = true;
-							break;
-						}
-					}
-					if ((resolved & (1u << j)) != 0)
-						continue;
-				}
-				for (m = 0; m < sums[j].num_unique_reqs; m++)
-				{
-					uint8		req = sums[j].unique_req_masks[m];
-
-					if (req != 0 && (req & resolved) == req)
-					{
-						resolved |= (uint8) (1u << j);
-						progressed = true;
-						break;
-					}
-				}
-			}
-		}
-		if (resolved == all_mask)
-			return true;
-	}
-	return false;
-}
-
 extern "C" bool
 pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams)
 {
@@ -1225,73 +606,72 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 		return true;
 
 	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
-	YaapQueryTreeProfile profile;
-	int			total_sources;
+		YaapQueryTreeProfile profile;
+		int			total_sources;
 
-	memset(&profile, 0, sizeof(profile));
-	profile.bound_params = boundParams;
-	{
-		yaap::postgres::ScopedPgListRef extra_ctes_guard(profile.extra_visited_ctes);
-		yaap::postgres::InvokePgKernelCall([&]() {
-			(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
-		});
-	}
-
-	if (profile.has_pg_only_feature)
-	{
-		if (pg_yaap_debug_hooks_enabled())
-			yaap::postgres::InvokePgKernelCall([]() {
-				elog(DEBUG2,
-					 "pg_yaap: routing_mode=auto bypassed query with PostgreSQL-only feature");
-			});
-		return false;
-	}
-
-	/* Table-free queries and pure system-catalog queries stay on PostgreSQL. */
-	if (profile.user_rel_refs == 0)
-	{
-		if (pg_yaap_debug_hooks_enabled())
+		memset(&profile, 0, sizeof(profile));
+		profile.bound_params = boundParams;
 		{
-			const int cat_rels = profile.catalog_rel_refs;
-			const int other_refs = profile.other_from_refs;
-			yaap::postgres::InvokePgKernelCall([cat_rels, other_refs]() {
-				elog(DEBUG2,
-					 "pg_yaap: routing_mode=auto bypassed query with zero user tables (catalog_rels=%d, other_sources=%d)",
-					 cat_rels,
-					 other_refs);
+			yaap::postgres::ScopedPgListRef extra_ctes_guard(profile.extra_visited_ctes);
+			yaap::postgres::InvokePgKernelCall([&]() {
+				(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
 			});
 		}
-		return false;
-	}
 
-	total_sources = profile.user_rel_refs + profile.catalog_rel_refs + profile.other_from_refs;
-	if (total_sources > 1)
-		profile.has_olap_feature = true;
+		if (profile.has_pg_only_feature)
+		{
+			if (pg_yaap_debug_hooks_enabled())
+				yaap::postgres::InvokePgKernelCall([]() {
+					elog(DEBUG2,
+						 "pg_yaap: routing_mode=auto bypassed query with PostgreSQL-only feature");
+				});
+			return false;
+		}
 
-	if (!profile.has_olap_feature)
-	{
-		if (pg_yaap_debug_hooks_enabled())
-			yaap::postgres::InvokePgKernelCall([]() {
-				elog(DEBUG2,
-					 "pg_yaap: routing_mode=auto bypassed single-table non-OLAP query to PostgreSQL");
-			});
-		return false;
-	}
+		/* Table-free queries and pure system-catalog queries stay on PostgreSQL. */
+		if (profile.user_rel_refs == 0)
+		{
+			if (pg_yaap_debug_hooks_enabled())
+			{
+				const int cat_rels = profile.catalog_rel_refs;
+				const int other_refs = profile.other_from_refs;
+				yaap::postgres::InvokePgKernelCall([cat_rels, other_refs]() {
+					elog(DEBUG2,
+						 "pg_yaap: routing_mode=auto bypassed query with zero user tables (catalog_rels=%d, other_sources=%d)",
+						 cat_rels,
+						 other_refs);
+				});
+			}
+			return false;
+		}
 
-	if (pg_yaap_is_selective_indexed_oltp_query(parse))
-	{
-		if (pg_yaap_debug_hooks_enabled())
-			yaap::postgres::InvokePgKernelCall([]() {
-				elog(DEBUG2,
-					 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
-			});
-		return false;
-	}
+		total_sources = profile.user_rel_refs + profile.catalog_rel_refs + profile.other_from_refs;
+		if (total_sources > 1)
+			profile.has_olap_feature = true;
 
-	return true;
+		if (!profile.has_olap_feature)
+		{
+			if (pg_yaap_debug_hooks_enabled())
+				yaap::postgres::InvokePgKernelCall([]() {
+					elog(DEBUG2,
+						 "pg_yaap: routing_mode=auto bypassed single-table non-OLAP query to PostgreSQL");
+				});
+			return false;
+		}
+
+		if (yaap::postgres::IsSelectiveIndexedOltpQuery(parse))
+		{
+			if (pg_yaap_debug_hooks_enabled())
+				yaap::postgres::InvokePgKernelCall([]() {
+					elog(DEBUG2,
+						 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
+				});
+			return false;
+		}
+
+		return true;
 	});
 }
-
 
 extern "C" bool
 pg_yaap_is_bare_result_driver_plan(const PlannedStmt *pstmt)
@@ -1317,4 +697,3 @@ pg_yaap_is_bare_result_driver_plan(const PlannedStmt *pstmt)
 	}
 	return true;
 }
-

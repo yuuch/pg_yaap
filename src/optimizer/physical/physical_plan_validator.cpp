@@ -219,16 +219,16 @@ IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
 				if (cur->children.size() != 2 || cur->children[0] == nullptr)
 					return false;
-				if (hj->join_type == JOIN_INNER)
+				if (hj->join_type == JoinType::INNER)
 				{
 					return cur->children[1] != nullptr &&
 						   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
 						   IsPhysicalDummyGateSubtree(cur->children[1].get());
 				}
-				if (hj->join_type == JOIN_SEMI ||
-					hj->join_type == JOIN_ANTI ||
-					hj->join_type == JOIN_MARK ||
-					hj->join_type == JOIN_SINGLE)
+				if (hj->join_type == JoinType::SEMI ||
+					hj->join_type == JoinType::ANTI ||
+					hj->join_type == JoinType::MARK ||
+					hj->join_type == JoinType::SINGLE)
 				{
 					cur = cur->children[0].get();
 					continue;

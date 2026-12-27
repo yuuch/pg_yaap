@@ -102,7 +102,7 @@ ResolveEffectiveSortKeys(const TupleDataLayout *payload_layout,
 	synth_keys.clear();
 	synth_keys.reserve(cnt);
 	for (uint16_t k = 0; k < cnt; ++k)
-		synth_keys.push_back(SortKeyDesc{InvalidOid, k, true, false, 0});
+		synth_keys.push_back(SortKeyDesc{0u, k, true, false, 0});
 	out_keys = synth_keys.empty() ? nullptr : synth_keys.data();
 	out_n_keys = cnt;
 }

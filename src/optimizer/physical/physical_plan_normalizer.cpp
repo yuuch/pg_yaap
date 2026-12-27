@@ -3,6 +3,7 @@
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/physical/physical_operator_selection.hpp"
 #include "optimizer/physical/physical_plan_utils.hpp"
 
 #include <algorithm>
@@ -1373,10 +1374,10 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr) {
 				return;
 			}
-			const bool semi_or_anti = (join.join_type == JOIN_SEMI || join.join_type == JOIN_ANTI);
-			const bool mark_join = (join.join_type == JOIN_MARK);
+			const bool semi_or_anti = (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
+			const bool mark_join = (join.join_type == JoinType::MARK);
 			const bool has_valid_mark = mark_join && join.mark_index.has_value();
-			const bool scalar_delim = (join.delim_join && join.join_type == JOIN_SINGLE);
+			const bool scalar_delim = (join.delim_join && join.join_type == JoinType::SINGLE);
 			const ColumnBinding mark_ref{has_valid_mark ? *join.mark_index : TableIndex{static_cast<size_t>(-1)}, ProjectionIndex{0}};
 			bool had_mark_output = false;
 			if (has_valid_mark) {
@@ -1388,7 +1389,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 				}
 			}
 			const bool mark_requested = has_valid_mark &&
-			    !join.invert_result &&
+			    !join.mark_inverted &&
 			    (required_from_parent == nullptr
 			        ? had_mark_output
 			        : ContainsBinding(*required_from_parent, mark_ref));
@@ -1398,12 +1399,9 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			const size_t left_req_cnt = semi_or_anti ? CountOutputMatches(join.children[0].get(), required_from_parent) : 0;
 			const size_t right_req_cnt = semi_or_anti ? CountOutputMatches(join.children[1].get(), required_from_parent) : 0;
 			const bool use_req_side = semi_or_anti && (left_req_cnt != right_req_cnt) && (left_req_cnt > 0 || right_req_cnt > 0);
-			const bool use_join_side = semi_or_anti && join.join_type == JOIN_SEMI && (left_matches != right_matches);
+			const bool use_join_side = semi_or_anti && join.join_type == JoinType::SEMI && (left_matches != right_matches);
 			const bool right_output_semi = semi_or_anti &&
 			    (use_req_side ? (right_req_cnt > left_req_cnt) : (use_join_side ? right_matches : false));
-			if (semi_or_anti) {
-				join.build_output = (join.build_left != right_output_semi);
-			}
 
 			std::vector<ColumnBinding> cond_req;
 			for (const Expression* e : join.conditions) {
@@ -1505,6 +1503,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 					join.outputs = filtered.empty() ? std::move(avail) : std::move(filtered);
 				}
 			}
+			FinalizePhysicalHashJoinExecMode(join, semi_or_anti, right_output_semi);
 			return;
 		}
 	}

@@ -466,7 +466,7 @@ CanPrefixEncodeOrderKey(const TdcAggOrderKeyDesc &ok) noexcept
 		if ((ok.flags & kTdcColFlagIsVarNumeric) != 0)
 			return false;
 		if ((ok.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
-		    OidIsValid(ok.collation_oid))
+		    ok.collation_oid != 0)
 			return false;
 	}
 	return true;

@@ -87,23 +87,6 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 	if (type.id == LogicalTypeId::UNTYPED_NULL && cs.codec.host_type_tag == 0)
 		cs.codec.host_type_tag = pg_yaap::host_ops::BuildColumnCodecSpec(LogicalType::Varchar(), reg).host_type_tag;
 
-	cs.type_oid = cs.codec.host_type_tag;
-	cs.typmod = cs.codec.host_type_mod;
-	if (type.id == LogicalTypeId::DECIMAL)
-	{
-		cs.typlen = -1;
-		cs.typbyval = false;
-	}
-	else if (PhysicalTypeUsesStringBank(type.physical_type) && !type.IsSingleByteChar())
-	{
-		cs.typlen = (cs.codec.fixed_len > 0) ? static_cast<int16_t>(cs.codec.fixed_len) : -1;
-		cs.typbyval = false;
-	}
-	else
-	{
-		cs.typlen = (cs.codec.byval_len > 0) ? static_cast<int16_t>(cs.codec.byval_len) : -1;
-		cs.typbyval = (cs.codec.byval_len > 0);
-	}
 	cs.chunk_slot = slot;
 	cs.src_attno = src_attno;
 	cs.storage_phys = type.StoragePhysicalType();

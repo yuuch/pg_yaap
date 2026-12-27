@@ -5,10 +5,67 @@ extern "C" {
 #include "storage/lmgr.h"
 }
 
+#include "postgres/catalog/partition_pruner.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 
 namespace pg_yaap {
+
+bool
+PlanHasPartitionedTableScan(const yaap::PhysicalOperator *root) noexcept
+{
+	if (root == nullptr)
+		return false;
+	if (root->type == yaap::PhysicalOperatorType::TABLE_SCAN &&
+	    static_cast<const yaap::PhysicalTableScan *>(root)->is_partitioned)
+		return true;
+	for (const auto &ch : root->children)
+	{
+		if (PlanHasPartitionedTableScan(ch.get()))
+			return true;
+	}
+	return false;
+}
+
+namespace {
+
+void
+CollectPrunedScanPartitions(const yaap::PhysicalOperator *op,
+                            const yaap::core::TypeRegistry &reg,
+                            const yaap::core::RuntimeValueResolver *runtime_resolver,
+                            PrunedScanPartitionMap &out_map)
+{
+	if (op == nullptr)
+		return;
+	if (op->type == yaap::PhysicalOperatorType::TABLE_SCAN)
+	{
+		const auto *scan = static_cast<const yaap::PhysicalTableScan *>(op);
+		if (scan->is_partitioned)
+		{
+			out_map[scan] = yaap::postgres::PrunePartitionedTableScan(
+				scan->relid,
+				scan->filters,
+				scan->table_index,
+				reg,
+				scan->partitions,
+				runtime_resolver);
+		}
+	}
+	for (const auto &ch : op->children)
+		CollectPrunedScanPartitions(ch.get(), reg, runtime_resolver, out_map);
+}
+
+}  // namespace
+
+PrunedScanPartitionMap
+BuildPrunedScanPartitionMap(const yaap::PhysicalOperator *root,
+                            const yaap::core::TypeRegistry &reg,
+                            const yaap::core::RuntimeValueResolver *runtime_resolver)
+{
+	PrunedScanPartitionMap out;
+	CollectPrunedScanPartitions(root, reg, runtime_resolver, out);
+	return out;
+}
 
 void
 AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan)

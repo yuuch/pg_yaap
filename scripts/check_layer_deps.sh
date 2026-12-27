@@ -327,10 +327,15 @@ check_zero_matches \
   src/postgres/binding/
 
 check_zero_matches \
-  "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers)" \
-  '#\s*include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
+  "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers, no storage/bufmgr.h)" \
+  '(#\s*include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)|storage/bufmgr\.h)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/routing/
+
+check_zero_matches \
+  "src/postgres/routing/query_router.cpp must stay a pure QueryTree AST profiler without relcache, index, or lsyscache headers" \
+  '#\s*include\s+[<"](access/relation\.h|access/table\.h|catalog/pg_index\.h|utils/rel\.h|utils/syscache\.h|utils/lsyscache\.h)[>"]' \
+  src/postgres/routing/query_router.cpp
 
 check_zero_matches \
   "src/postgres/extension/pg_yaap.c must stay a thin hook dispatcher without catalog, clause-walker, or tuplestore internals" \
@@ -508,6 +513,12 @@ check_zero_matches \
   --glob '*.{h,hpp,cpp}' \
   src/executor/compiler/
 
+check_zero_matches \
+  "Dynamic runtime filter and TopN filter lowering in src/executor/compiler/ must wire PhysicalPlan specs 1:1 without walking PhysicalOperator trees" \
+  '(->children\b|\.children\b|\bTraceColumnRefToTableScan\b)' \
+  src/executor/compiler/compile_join_runtime_filter.cpp \
+  src/executor/compiler/topn_pipeline_opt.cpp
+
 check_filter_pushdown_single_responsibility() {
   local fp_cpp="src/optimizer/rules/predicate/filter_pushdown.cpp"
   local fpj_cpp="src/optimizer/rules/predicate/filter_pushdown_join.cpp"
@@ -669,7 +680,9 @@ check_module_line_budget() {
 }
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
-check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/optimizer/physical/physical_bigint_lineage.cpp" 500
+check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
+check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
 check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
 check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
@@ -682,6 +695,8 @@ check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 850
 check_module_line_budget "src/postgres/binding/query_binder_agg_window.cpp" 1000
 check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 1150
 check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
+check_module_line_budget "src/postgres/routing/query_router.cpp" 750
+check_module_line_budget "src/postgres/routing/query_router_oltp_index.cpp" 600
 
 check_zero_matches \
   "src/optimizer/access_path.hpp must use opaque host_key_binding instead of mirroring PostgreSQL ScanKeyData fields" \
@@ -765,8 +780,8 @@ check_zero_matches \
   src/executor/operators/sort_window/
 
 check_zero_matches \
-  "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, or mutable runtime/row_store/buffer_manager headers)" \
-  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#\s*include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval|shared_channel_state|runtime_filter_state)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
+  "src/executor/compiler/ must remain a pure PhysicalOperator -> FrozenCompiledPlan lowering pass (no PG execution state, Datum, PgEdgeCodec, yaap::postgres, pg_cpp_guard, elog/ereport, runtime fixpoint drivers, host partition-prune callbacks, or mutable runtime/row_store/buffer_manager headers)" \
+  '(\bQueryDesc\b|\bEState\b|\bParamListInfo\b|\bDatum\b|yaap::postgres|\bPgEdgeCodec\b|\bDriveRecursiveOptimizerPlan\b|\bRecursivePlanExecutionHost\b|\bRuntimePartitionPruneFn\b|\bruntime_partition_prune_fn\b|postgres/compat/pg_cpp_guard\.hpp|\b(elog|ereport)\s*\(|#\s*include\s+[<"](\.\./)*(executor/)?(runtime/(pipeline_descriptor|operator_factory|plan_publication|dsm_control|pipeline_leader|pipeline_expr_eval|shared_channel_state|runtime_filter_state)\.hpp|runtime/recursive/|row_store/(tuple_data_collection|tuple_data_ops|yaap_segmented_tdc)\.hpp|buffer_manager/))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/
 
@@ -1116,6 +1131,26 @@ PYEOF
 
 check_no_throwing_pg_calls_in_destructors
 
+check_zero_matches \
+  "Non-edge executor modules must not reference PostgreSQL Oid / InvalidOid / OidIsValid / RegProcedure typedefs or macros" \
+  '\b(Oid|InvalidOid|OidIsValid|RegProcedure)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/ \
+  src/executor/buffer_manager/ \
+  src/executor/row_store/ \
+  src/executor/runtime/ \
+  src/executor/compiler/ \
+  src/executor/operators/source/ \
+  src/executor/operators/filter_proj/ \
+  src/executor/operators/join/ \
+  src/executor/operators/aggregate/ \
+  src/executor/operators/sort_window/
+
+check_zero_matches \
+  "Standalone LLVM JIT provider (src/executor/vector/yaap_llvmjit.cpp) must have ZERO PostgreSQL headers, typedefs, or backend macros" \
+  '(postgres\.h|pg_yaap_postgres\.h|\bOid\b|\bInvalidOid\b|\bDatum\b|\bMemoryContext\b|\bpalloc\b|\bpfree\b|\bereport\b|\belog\b|\bPG_TRY\b|\bPG_CATCH\b)' \
+  src/executor/vector/yaap_llvmjit.cpp
+
 check_no_bare_stl_in_executor() {
   python3 - <<'PYEOF'
 import os, re, sys
@@ -1124,7 +1159,6 @@ EXEMPT_FILES = {
     "src/executor/common/memory.hpp",
     "src/executor/row_store/tuple_data_layout.hpp",
     "src/executor/runtime/pipeline_dsm_lookup.hpp",
-    "src/executor/vector/deform_jit_host.cpp",
     "src/executor/vector/yaap_llvmjit.cpp",
 }
 

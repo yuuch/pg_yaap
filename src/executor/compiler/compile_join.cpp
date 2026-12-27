@@ -58,19 +58,35 @@ AddRightFilterPayloadRefs(const std::vector<HashJoinFilterInputDesc> &filter_inp
 	return true;
 }
 
-static bool
-OutputBindingsMatch(const std::vector<yaap::PhysicalOperator::OutputColumn> &lhs,
-					  const std::vector<yaap::PhysicalOperator::OutputColumn> &rhs)
+static pg_yaap::pipeline::HashJoinMatchMode
+ToPipelineHashJoinMatchMode(yaap::PhysicalHashJoinExecMode mode) noexcept
 {
-	if (lhs.size() != rhs.size())
-		return false;
-	for (size_t i = 0; i < lhs.size(); ++i)
+	switch (mode)
 	{
-		if (lhs[i].binding.table_index.index != rhs[i].binding.table_index.index ||
-			lhs[i].binding.column_index.index != rhs[i].binding.column_index.index)
-			return false;
+		case yaap::PhysicalHashJoinExecMode::INNER:
+			return pg_yaap::pipeline::HashJoinMatchMode::INNER;
+		case yaap::PhysicalHashJoinExecMode::LEFT:
+			return pg_yaap::pipeline::HashJoinMatchMode::LEFT;
+		case yaap::PhysicalHashJoinExecMode::RIGHT:
+			return pg_yaap::pipeline::HashJoinMatchMode::RIGHT;
+		case yaap::PhysicalHashJoinExecMode::FULL:
+			return pg_yaap::pipeline::HashJoinMatchMode::FULL;
+		case yaap::PhysicalHashJoinExecMode::SEMI:
+			return pg_yaap::pipeline::HashJoinMatchMode::SEMI;
+		case yaap::PhysicalHashJoinExecMode::ANTI:
+			return pg_yaap::pipeline::HashJoinMatchMode::ANTI;
+		case yaap::PhysicalHashJoinExecMode::BUILD_SEMI:
+			return pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI;
+		case yaap::PhysicalHashJoinExecMode::BUILD_ANTI:
+			return pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI;
+		case yaap::PhysicalHashJoinExecMode::MARK:
+			return pg_yaap::pipeline::HashJoinMatchMode::MARK;
+		case yaap::PhysicalHashJoinExecMode::MARK_FILTER_NOT:
+			return pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT;
+		case yaap::PhysicalHashJoinExecMode::SINGLE:
+			return pg_yaap::pipeline::HashJoinMatchMode::SINGLE;
 	}
-	return true;
+	return pg_yaap::pipeline::HashJoinMatchMode::INNER;
 }
 
 
@@ -279,44 +295,35 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: invalid children/builder");
 		return false;
 	}
-	const bool single_join = join.join_type == yaap::JOIN_SINGLE;
+	const bool single_join = (join.join_type == yaap::JoinType::SINGLE);
 	const bool scalar_delim_join = join.delim_join && single_join;
-	const bool semi_or_anti_join = join.join_type == yaap::JOIN_SEMI || join.join_type == yaap::JOIN_ANTI;
-	const bool mark_join = join.join_type == yaap::JOIN_MARK;
+	const bool semi_or_anti_join =
+		(join.join_type == yaap::JoinType::SEMI || join.join_type == yaap::JoinType::ANTI);
+	const bool mark_join = (join.join_type == yaap::JoinType::MARK);
 	const ColumnRef mark_output_ref{
 		join.mark_index.value_or(yaap::TableIndex{static_cast<size_t>(-1)}),
 		yaap::ProjectionIndex{0}};
-	bool mark_output_requested = false;
-	if (mark_join)
-	{
-		for (const auto &oc : join.outputs)
-		{
-			if (oc.binding == mark_output_ref)
-			{
-				mark_output_requested = true;
-				break;
-			}
-		}
-	}
+	const bool mark_output_requested =
+		mark_join && (join.exec_mode == yaap::PhysicalHashJoinExecMode::MARK) &&
+		std::any_of(join.outputs.begin(), join.outputs.end(),
+			[&](const auto &oc) { return oc.binding == mark_output_ref; });
 	/* A scalar subquery SINGLE join preserves every outer row (NULL-extended on
 	 * 0 matches) and raises CARDINALITY_VIOLATION at runtime on >1 matches. */
-	const bool left_outer_single = single_join;
-	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
-	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
-	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;
+	const bool left_outer_join = (join.join_type == yaap::JoinType::LEFT || single_join);
+	const bool right_outer_join = (join.join_type == yaap::JoinType::RIGHT);
+	const bool full_outer_join = (join.join_type == yaap::JoinType::FULL);
 	const bool outer_join = left_outer_join || right_outer_join || full_outer_join;
-	if (join.join_type != yaap::JOIN_INNER && !outer_join && !single_join && !semi_or_anti_join && !mark_join)
+	if (join.join_type != yaap::JoinType::INNER && !outer_join && !single_join && !semi_or_anti_join && !mark_join)
 	{
 		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: join_type=%d", join.join_type);
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer hash join rejected: join_type=%d",
+				static_cast<int>(join.join_type));
 		return false;
 	}
-	const bool right_output_semi_or_anti =
-		semi_or_anti_join &&
-		((join.build_left != join.build_output) ||
-		 (!OutputBindingsMatch(join.outputs, join.children[0]->outputs) &&
-		  OutputBindingsMatch(join.outputs, join.children[1]->outputs)));
-	const bool effective_build_left = left_outer_single ? false : join.build_left;
+	const bool swap_sides = join.BuildLeft();
+	const bool output_from_build = join.BuildOutput();
+	const bool right_output_semi_or_anti = semi_or_anti_join && (swap_sides != output_from_build);
+	const bool effective_build_left = swap_sides;
 
 	uint32_t left_first_pid = 0;
 	uint32_t left_end_pid = 0;
@@ -469,35 +476,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		return false;
 	const size_t left_rows = join.children[0]->estimated_cardinality;
 	const size_t right_rows = join.children[1]->estimated_cardinality;
-	const bool build_left = left_outer_single ? false : join.build_left;
-	/* `swap_sides` makes the logical left input the hash build side. The
-	 * executor normally emits SEMI/ANTI matches from the probe side. When the
-	 * preserved output side is also the smaller build side, use a bitmap-backed
-	 * build-output mode so a large correlated subquery can be streamed as probe. */
-	bool swap_sides = build_left;
-	const bool semi_anti_output_right = right_output_semi_or_anti;
-	bool semi_anti_output_on_build = semi_or_anti_join &&
-		(build_left != semi_anti_output_right);
-	bool preserve_probe_side =
-		(left_outer_join && !swap_sides) || (right_outer_join && swap_sides);
-	pg_yaap::pipeline::HashJoinMatchMode join_mode =
-		mark_join ? (join.invert_result && !mark_output_requested
-			? pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT
-			: pg_yaap::pipeline::HashJoinMatchMode::MARK) :
-		single_join
-			? pg_yaap::pipeline::HashJoinMatchMode::SINGLE :
-		join.join_type == yaap::JOIN_SEMI
-			? (semi_anti_output_on_build ? pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI
-												 : pg_yaap::pipeline::HashJoinMatchMode::SEMI) :
-		join.join_type == yaap::JOIN_ANTI
-			? (semi_anti_output_on_build ? pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI
-											 : pg_yaap::pipeline::HashJoinMatchMode::ANTI) :
-		full_outer_join
-			? pg_yaap::pipeline::HashJoinMatchMode::FULL :
-		outer_join
-			? (preserve_probe_side ? pg_yaap::pipeline::HashJoinMatchMode::LEFT
-									 : pg_yaap::pipeline::HashJoinMatchMode::RIGHT) :
-		pg_yaap::pipeline::HashJoinMatchMode::INNER;
+	const pg_yaap::pipeline::HashJoinMatchMode join_mode =
+		ToPipelineHashJoinMatchMode(join.exec_mode);
 
 	/* Materialize optimizer-planned join key projections (expression equi-join
 	 * keys and cross-type aligned equi-join keys prepared by PhysicalPlanGenerator). */
@@ -585,20 +565,20 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			 right_rows,
 			 left_scalar ? 1 : 0,
 			 right_scalar ? 1 : 0,
-			 join.join_type,
+			 static_cast<int>(join.join_type),
 			 join.conditions.size());
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks && semi_or_anti_join)
 		pg_yaap::host_ops::TraceLogf("pg_yaap: semi/anti build selection left_rows=%zu right_rows=%zu left_width=%zu right_width=%zu build_left=%d output_right=%d output_on_build=%d mode=%d",
 			 left_rows, right_rows, left_child.schema.size(), right_child.schema.size(),
-			 build_left ? 1 : 0, semi_anti_output_right ? 1 : 0,
-			 semi_anti_output_on_build ? 1 : 0, static_cast<int>(join_mode));
+			 swap_sides ? 1 : 0, right_output_semi_or_anti ? 1 : 0,
+			 output_from_build ? 1 : 0, static_cast<int>(join_mode));
 	const bool scalar_residual_join =
-		(join.join_type == yaap::JOIN_INNER || single_join) &&
+		(join.join_type == yaap::JoinType::INNER || single_join) &&
 		left_keys.empty() &&
 		right_keys.empty() &&
 		!residuals.empty();
 	const bool scalar_zero_key_join =
-		(join.join_type == yaap::JOIN_INNER || single_join) &&
+		(join.join_type == yaap::JoinType::INNER || single_join) &&
 		left_keys.empty() &&
 		right_keys.empty() &&
 		residuals.empty();
@@ -606,15 +586,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		semi_or_anti_join &&
 		left_keys.empty() &&
 		right_keys.empty();
-	if (zero_key_semi_anti_join && semi_anti_output_on_build)
-	{
-		swap_sides = semi_anti_output_right;
-		semi_anti_output_on_build = false;
-		preserve_probe_side = false;
-		join_mode = (join.join_type == yaap::JOIN_SEMI)
-			? pg_yaap::pipeline::HashJoinMatchMode::SEMI
-			: pg_yaap::pipeline::HashJoinMatchMode::ANTI;
-	}
+	if (zero_key_semi_anti_join && output_from_build)
+		return false;
 	if ((!scalar_residual_join && !scalar_zero_key_join && !zero_key_semi_anti_join && left_keys.empty()) ||
 		left_keys.size() != right_keys.size())
 	{
@@ -680,7 +653,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const auto &probe_keys = swap_sides ? right_keys : left_keys;
 	const auto &build_keys = swap_sides ? left_keys : right_keys;
 
-	const bool output_from_build = semi_or_anti_join && semi_anti_output_on_build;
 	std::vector<ColumnRef> raw_output_cols = output_from_build ? build_cols : probe_cols;
 	if (!semi_or_anti_join && !mark_join)
 		raw_output_cols.insert(raw_output_cols.end(), build_cols.begin(), build_cols.end());
@@ -943,7 +915,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		join,
 		join_mode,
 		probe_pid,
-		probe_source_op,
 		probe_keys,
 		build_keys,
 		probe_key_layout,
@@ -952,7 +923,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		probe_schema,
 		build_cols,
 		build_schema,
-		swap_sides ? left_rows : right_rows,
 		lctx,
 		hj_desc);
 
@@ -1058,7 +1028,7 @@ bool
 IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 {
 	if (op.type == yaap::PhysicalOperatorType::HASH_JOIN &&
-	    static_cast<const PhysicalHashJoin &>(op).join_type == yaap::JOIN_SINGLE)
+	    static_cast<const PhysicalHashJoin &>(op).join_type == yaap::JoinType::SINGLE)
 		return false;
 	if (op.type == yaap::PhysicalOperatorType::WINDOW)
 	{
@@ -1098,7 +1068,7 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 	if (op.type == yaap::PhysicalOperatorType::ORDER_BY)
 	{
 		const auto &ord = static_cast<const PhysicalOrderBy &>(op);
-		if (ord.has_limit_clause)
+		if (ord.HasLimitClause())
 		{
 			uint64_t dummy = 0;
 			if ((!yaap::core::IsNullLimitConstantExpr(ord.limit_count) &&

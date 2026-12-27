@@ -92,7 +92,7 @@ CompareSortStrings(const char *lhs_ptr,
                    const char *rhs_ptr,
                    uint32_t rhs_len,
                    uint8_t col_flags,
-                   Oid collation_oid)
+                   uint32_t collation_oid)
 {
 	if ((col_flags & kTdcColFlagIsInterval) != 0)
 		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
@@ -109,9 +109,9 @@ CompareSortStrings(const char *lhs_ptr,
 		while (rhs_len > 0 && rptr[rhs_len - 1] == ' ')
 			--rhs_len;
 	}
-	if (OidIsValid(collation_oid))
+	if (collation_oid != 0)
 		return pg_yaap::host_ops::CompareTextCollation(
-			lptr, lhs_len, rptr, rhs_len, static_cast<uint32_t>(collation_oid));
+			lptr, lhs_len, rptr, rhs_len, collation_oid);
 	const uint32_t min_len = std::min(lhs_len, rhs_len);
 	int cmp = min_len > 0 ? std::memcmp(lptr, rptr, min_len) : 0;
 	if (cmp != 0)
@@ -126,7 +126,7 @@ CompareTdcColumn(const TupleDataLayout *layout,
                  const WindowRowPtr &b,
                  bool asc,
                  bool nulls_first,
-                 Oid collation_oid = InvalidOid)
+                 uint32_t collation_oid = 0)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, a.row, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, b.row, col_idx);

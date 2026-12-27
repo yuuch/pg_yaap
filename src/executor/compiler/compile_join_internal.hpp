@@ -48,7 +48,6 @@ void AttachHashJoinRuntimeFilters(
 	const PhysicalHashJoin &join,
 	pg_yaap::pipeline::HashJoinMatchMode join_mode,
 	uint32_t probe_pid,
-	const PhysicalOperator *probe_source_op,
 	const std::vector<ColumnRef> &probe_keys,
 	const std::vector<ColumnRef> &build_keys,
 	const TupleDataLayoutSpec &probe_key_layout,
@@ -57,7 +56,6 @@ void AttachHashJoinRuntimeFilters(
 	const std::vector<ColumnSchema> &probe_schema,
 	const std::vector<ColumnRef> &build_cols,
 	const std::vector<ColumnSchema> &build_schema,
-	uint64_t build_estimated_rows,
 	LoweringContext &lctx,
 	pipeline::OpDescriptor &hj_desc);
 

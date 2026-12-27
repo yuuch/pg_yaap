@@ -9,7 +9,7 @@ bool
 RunRecursiveExecutionSession(QueryDesc *queryDesc,
                              PgYaapQueryState *state,
                              const RecursiveSpoolOps &spool_ops,
-                             const RecursiveSessionCallback &session_cb,
+                             RecursiveSessionCallback session_cb,
                              const char **failure_reason)
 {
 	if (failure_reason != nullptr)
@@ -52,11 +52,11 @@ SerializeLayoutAndRunFixpoint(
     bool union_all,
     bool has_outer_row_cap,
     uint64_t outer_row_cap,
-    const std::function<bool(uint64_t round0_handle)> &run_anchor,
-    const std::function<void(uint64_t working_handle)> &bind_working,
-    const std::function<void()> &unbind_working,
-    const std::function<yaap::core::FrozenCompiledPlan()> &compile_step,
-    const std::function<bool(const yaap::core::FrozenCompiledPlan &, uint64_t out_handle)> &run_step,
+    CallableRef<bool(uint64_t round0_handle)> run_anchor,
+    CallableRef<void(uint64_t working_handle)> bind_working,
+    CallableRef<void()> unbind_working,
+    CallableRef<yaap::core::FrozenCompiledPlan()> compile_step,
+    CallableRef<bool(const yaap::core::FrozenCompiledPlan &, uint64_t out_handle)> run_step,
     uint64_t &out_accum_handle)
 {
 	dsa_area *dsa = runner.dsa();
@@ -76,19 +76,23 @@ SerializeLayoutAndRunFixpoint(
 	fp_spec.has_outer_row_cap = has_outer_row_cap;
 	fp_spec.outer_row_cap = outer_row_cap;
 
-	RecursiveFixpointCallbacks fp_cbs{};
-	fp_cbs.run_anchor_epoch = [&](dsa_pointer round0_dp) -> bool {
+	auto anchor_thunk = [&](dsa_pointer round0_dp) -> bool {
 		return run_anchor(static_cast<uint64_t>(round0_dp));
 	};
-	fp_cbs.bind_working_spool = [&](dsa_pointer working_dp) {
+	auto bind_thunk = [&](dsa_pointer working_dp) {
 		bind_working(static_cast<uint64_t>(working_dp));
 	};
-	fp_cbs.unbind_working_spool = unbind_working;
-	fp_cbs.compile_recursive_step = compile_step;
-	fp_cbs.run_recursive_epoch = [&](const yaap::core::FrozenCompiledPlan &step_plan,
-	                                 dsa_pointer out_spool_dp) -> bool {
+	auto step_thunk = [&](const yaap::core::FrozenCompiledPlan &step_plan,
+	                      dsa_pointer out_spool_dp) -> bool {
 		return run_step(step_plan, static_cast<uint64_t>(out_spool_dp));
 	};
+
+	RecursiveFixpointCallbacks fp_cbs{};
+	fp_cbs.run_anchor_epoch = anchor_thunk;
+	fp_cbs.bind_working_spool = bind_thunk;
+	fp_cbs.unbind_working_spool = unbind_working;
+	fp_cbs.compile_recursive_step = compile_step;
+	fp_cbs.run_recursive_epoch = step_thunk;
 
 	dsa_pointer accum_dp = InvalidDsaPointer;
 	if (!ExecuteRecursiveFixpoint(fp_spec, tracker, fp_cbs, accum_dp))

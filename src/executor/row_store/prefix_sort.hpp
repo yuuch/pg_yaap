@@ -267,7 +267,7 @@ struct PrefixSortKeyPlan {
 	uint8_t       col_flags = 0;
 	uint8_t       prefix_offset = 0;  /* byte offset within [0, 24) */
 	uint8_t       value_bytes = 0;    /* number of value bytes encoded */
-	Oid           collation_oid = InvalidOid;
+	uint32_t      collation_oid = 0;
 	bool          asc = true;
 	bool          nulls_first = false;
 	bool          has_null = true;
@@ -334,7 +334,7 @@ struct PrefixSortPlan {
 			const bool is_var_str = (col.kind == TdcColumnKind::STRING_REF) &&
 				((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0);
 			const bool non_c_coll = is_var_str &&
-				(OidIsValid(sk.collation_oid) || (col.flags & kTdcColFlagIsVarNumeric) != 0);
+				(sk.collation_oid != 0 || (col.flags & kTdcColFlagIsVarNumeric) != 0);
 
 			if (non_c_coll)
 			{
@@ -1635,7 +1635,7 @@ int CompareSortStringsPg(const char *lhs_ptr,
                          const char *rhs_ptr,
                          uint32_t rhs_len,
                          uint8_t col_flags,
-                         Oid collation_oid);
+                         uint32_t collation_oid);
 
 int CompareTdcRowsExact(const TupleDataLayout *layout,
                         const SortKeyDesc *sort_keys,

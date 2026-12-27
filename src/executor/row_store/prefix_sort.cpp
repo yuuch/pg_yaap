@@ -22,7 +22,7 @@ CompareSortStringsPg(const char *lhs_ptr,
                      const char *rhs_ptr,
                      uint32_t rhs_len,
                      uint8_t col_flags,
-                     Oid collation_oid)
+                     uint32_t collation_oid)
 {
 	if ((col_flags & kTdcColFlagIsInterval) != 0)
 		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
@@ -39,9 +39,9 @@ CompareSortStringsPg(const char *lhs_ptr,
 		while (rhs_len > 0 && rptr[rhs_len - 1] == ' ')
 			--rhs_len;
 	}
-	if (OidIsValid(collation_oid))
+	if (collation_oid != 0)
 		return pg_yaap::host_ops::CompareTextCollation(
-			lptr, lhs_len, rptr, rhs_len, static_cast<uint32_t>(collation_oid));
+			lptr, lhs_len, rptr, rhs_len, collation_oid);
 	const uint32_t cmp_len = lhs_len < rhs_len ? lhs_len : rhs_len;
 	const int cmp = cmp_len > 0 ? std::memcmp(lptr, rptr, cmp_len) : 0;
 	if (cmp != 0)
@@ -320,7 +320,7 @@ BuildAdaptivePlanByScan(const TupleDataLayout *layout,
 		const TdcColumnDesc &col = layout->columns[cidx];
 		if (col.kind == TdcColumnKind::STRING_REF &&
 		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz | kTdcColFlagIsVarNumeric)) == 0 &&
-		    !OidIsValid(sort_keys[k].collation_oid))
+		    sort_keys[k].collation_oid == 0)
 		{
 			any_var_str = true;
 		}
@@ -344,7 +344,7 @@ BuildAdaptivePlanByScan(const TupleDataLayout *layout,
 				const TdcColumnDesc &col = layout->columns[cidx];
 				if (col.kind == TdcColumnKind::STRING_REF &&
 				    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz | kTdcColFlagIsVarNumeric)) == 0 &&
-				    !OidIsValid(sort_keys[k].collation_oid))
+				    sort_keys[k].collation_oid == 0)
 				{
 					TdcStringRef ref{};
 					std::memcpy(&ref, row + col.offset, sizeof(ref));

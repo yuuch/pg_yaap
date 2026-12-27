@@ -4,7 +4,7 @@
  * runtime/recursive/recursive_iteration.hpp
  *
  * Compiler-independent recursive CTE fixpoint iteration engine:
- *   - RecursiveSpoolOps: operator-agnostic callback table for DSA spool
+ *   - RecursiveSpoolOps: stateless function-pointer table for DSA spool
  *     creation, row count query, chain copy-append, chunk streaming, lazy
  *     chunk writing, and retirement (keeps runtime/ decoupled from operators/).
  *   - RecursiveSpoolTracker: RAII tracker for retained DSA spools and
@@ -21,8 +21,9 @@ extern "C" {
 }
 
 #include <cstdint>
-#include <functional>
+#include <memory>
 
+#include "common/callable_ref.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 #include "plan/compiled_plan_arena.hpp"
@@ -33,7 +34,7 @@ namespace pg_yaap::pipeline::recursive {
 
 using pg_yaap::pipeline::kEpochOutputSpoolExternalKey;
 
-class AbstractSpoolWriter {
+class AbstractSpoolWriter : public PgMemoryContextObject {
 public:
 	virtual ~AbstractSpoolWriter() = default;
 	virtual void WriteChunk(PipelineChunk &chunk) = 0;
@@ -41,23 +42,23 @@ public:
 };
 
 struct RecursiveSpoolOps {
-	std::function<dsa_pointer(dsa_area *dsa)> create_retained_spool;
-	std::function<uint64_t(dsa_area *dsa, dsa_pointer spool_dp)> get_total_rows;
-	std::function<void(dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp)> append_chains_copy;
-	std::function<void(ExecCtx &ctx, dsa_pointer spool_dp)> retire_spool_segments;
-	std::function<void(dsa_area *dsa, dsa_pointer spool_dp)> free_chain_nodes_only;
-	std::function<std::unique_ptr<AbstractSpoolWriter>(
+	dsa_pointer (*create_retained_spool)(dsa_area *dsa) = nullptr;
+	uint64_t (*get_total_rows)(dsa_area *dsa, dsa_pointer spool_dp) = nullptr;
+	void (*append_chains_copy)(dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) = nullptr;
+	void (*retire_spool_segments)(ExecCtx &ctx, dsa_pointer spool_dp) = nullptr;
+	void (*free_chain_nodes_only)(dsa_area *dsa, dsa_pointer spool_dp) = nullptr;
+	std::unique_ptr<AbstractSpoolWriter> (*create_lazy_writer)(
 	    ExecCtx &ctx,
 	    const TupleDataLayout &layout,
 	    dsa_pointer layout_dp,
-	    dsa_pointer spool_dp)> create_lazy_writer;
-	std::function<void(
+	    dsa_pointer spool_dp) = nullptr;
+	void (*stream_spool_chunks)(
 	    ExecCtx &ctx,
 	    dsa_area *dsa,
 	    const TupleDataLayout *layout,
 	    dsa_pointer layout_dp,
 	    dsa_pointer spool_dp,
-	    const std::function<void(PipelineChunk &)> &on_chunk)> stream_spool_chunks;
+	    CallableRef<void(PipelineChunk &)> on_chunk) = nullptr;
 };
 
 struct TrackedSpool {
@@ -95,12 +96,12 @@ private:
 };
 
 struct RecursiveFixpointCallbacks {
-	std::function<bool(dsa_pointer round0_spool_dp)> run_anchor_epoch;
-	std::function<void(dsa_pointer working_spool_dp)> bind_working_spool;
-	std::function<void()> unbind_working_spool;
-	std::function<yaap::core::FrozenCompiledPlan()> compile_recursive_step;
-	std::function<bool(const yaap::core::FrozenCompiledPlan &step_plan,
-	                   dsa_pointer out_spool_dp)> run_recursive_epoch;
+	CallableRef<bool(dsa_pointer round0_spool_dp)> run_anchor_epoch;
+	CallableRef<void(dsa_pointer working_spool_dp)> bind_working_spool;
+	CallableRef<void()> unbind_working_spool;
+	CallableRef<yaap::core::FrozenCompiledPlan()> compile_recursive_step;
+	CallableRef<bool(const yaap::core::FrozenCompiledPlan &step_plan,
+	                 dsa_pointer out_spool_dp)> run_recursive_epoch;
 };
 
 struct RecursiveFixpointSpec {

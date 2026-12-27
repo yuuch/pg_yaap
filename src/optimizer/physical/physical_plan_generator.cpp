@@ -93,14 +93,17 @@ std::unique_ptr<PhysicalHashJoin> MakeScalarBroadcastInnerJoin(
 	std::unique_ptr<PhysicalOperator> right,
 	size_t estimated_cardinality) {
 	auto join = std::make_unique<PhysicalHashJoin>(
-		JOIN_INNER,
+		JoinType::INNER,
 		std::vector<Expression *>{},
 		estimated_cardinality);
 	join->children.push_back(std::move(left));
 	join->children.push_back(std::move(right));
 	AppendPhysicalOutputs(*join, *join->children[0]);
 	AppendPhysicalOutputs(*join, *join->children[1]);
-	join->build_left = ChooseHashJoinBuildLeft(*join->children[0], *join->children[1]);
+	join->build_side = ChooseHashJoinBuildLeft(*join->children[0], *join->children[1])
+		? PhysicalJoinBuildSide::BUILD_LEFT
+		: PhysicalJoinBuildSide::BUILD_RIGHT;
+	FinalizePhysicalHashJoinExecMode(*join);
 	return join;
 }
 
@@ -476,26 +479,29 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 	}
 	auto left = CreatePlan(*op.children[0]);
 	auto right = CreatePlan(*op.children[1]);
+	const JoinType jt = static_cast<JoinType>(op.join_type);
 	auto hash_join = std::make_unique<PhysicalHashJoin>(
-		op.join_type,
+		jt,
 		std::vector<Expression *>{},
 		op.estimated_cardinality);
 	hash_join->conditions = hash_join->OwnExpressions(op.conditions);
 	hash_join->dependent = op.dependent;
 	hash_join->mark_index = op.mark_index;
-	hash_join->invert_result = op.invert_result;
+	hash_join->mark_inverted = op.invert_result;
 	hash_join->null_keys_match = op.null_keys_match;
 	hash_join->null_aware_mark = op.null_aware_mark;
 	hash_join->children.push_back(std::move(left));
 	hash_join->children.push_back(std::move(right));
-	const bool semi_or_anti = op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI;
-	const bool mark_join = op.join_type == JOIN_MARK;
+	const bool semi_or_anti = (jt == JoinType::SEMI || jt == JoinType::ANTI);
+	const bool mark_join = (jt == JoinType::MARK);
+	const bool pin_right_build = (mark_join || jt == JoinType::SINGLE);
 	AppendPhysicalOutputs(*hash_join, *hash_join->children[0]);
 	if (!semi_or_anti && !mark_join) {
 		AppendPhysicalOutputs(*hash_join, *hash_join->children[1]);
 	}
-	hash_join->build_left = mark_join ? false : ChooseHashJoinBuildLeft(*hash_join->children[0], *hash_join->children[1]);
-	hash_join->build_output = semi_or_anti && hash_join->build_left;
+	hash_join->build_side = (!pin_right_build && ChooseHashJoinBuildLeft(*hash_join->children[0], *hash_join->children[1]))
+		? PhysicalJoinBuildSide::BUILD_LEFT
+		: PhysicalJoinBuildSide::BUILD_RIGHT;
 	if (op.mark_index.has_value()) {
 		hash_join->outputs.push_back(OutputColumn{
 			ColumnBinding{*op.mark_index, ProjectionIndex{0}},
@@ -503,6 +509,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 			"mark",
 			core::LogicalType::Boolean()});
 	}
+	FinalizePhysicalHashJoinExecMode(*hash_join);
 	return hash_join;
 }
 
@@ -512,7 +519,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 	hash_join->correlated_columns = op.correlated_columns;
 	hash_join->delim_join = LogicalJoinRequiresDelim(op);
 	hash_join->mark_index = op.mark_index;
-	hash_join->invert_result = op.invert_result;
+	hash_join->mark_inverted = op.invert_result;
+	FinalizePhysicalHashJoinExecMode(*hash_join);
 	if (hash_join->delim_join &&
 		hash_join->children.size() == 2 &&
 		hash_join->children[0] != nullptr &&

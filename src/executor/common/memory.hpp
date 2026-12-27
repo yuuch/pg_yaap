@@ -99,7 +99,7 @@ public:
 
 	PgMemoryContextAllocator select_on_container_copy_construction() const noexcept
 	{
-		return PgMemoryContextAllocator();
+		return PgMemoryContextAllocator(context_);
 	}
 
 	T *allocate(std::size_t n)

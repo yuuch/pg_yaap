@@ -26,12 +26,14 @@ extern "C" {
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
 #include "plan_invalidation_deps.hpp"
+#include "plan_partition_locks.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/partition_pruner.hpp"
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
@@ -54,6 +56,25 @@ OptimizerPlans()
 {
 	static BundleMap plans;
 	return plans;
+}
+
+static MemoryContext
+GetOptimizerPlanCacheMemoryContext()
+{
+	static MemoryContext s_plan_cache_mcxt = nullptr;
+	if (s_plan_cache_mcxt == nullptr)
+	{
+		MemoryContext parent = (CacheMemoryContext != nullptr)
+			? CacheMemoryContext
+			: TopMemoryContext;
+		s_plan_cache_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+			return AllocSetContextCreate(
+				parent,
+				"pg_yaap plan cache",
+				ALLOCSET_DEFAULT_SIZES);
+		});
+	}
+	return s_plan_cache_mcxt;
 }
 
 static uint64_t g_next_plan_id = 1;
@@ -198,7 +219,6 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		auto &bundle = registered->bundle;
 		auto &host_meta = registered->host_meta;
 		host_meta.compiled_numeric_mode = static_cast<uint8_t>(pg_yaap_numeric_mode);
-		bundle.runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
 		yaap::core::TypeRegistry type_registry;
 		std::unique_ptr<yaap::LogicalOperator> logical_plan;
@@ -299,8 +319,24 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		}
 		if (cap.used_live_heap_sample)
 			host_meta.transient_plan = true;
+		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
+			&yaap::postgres::PgChunkAllocatorOps(),
+			GetOptimizerPlanCacheMemoryContext());
+		PrunedScanPartitionMap plan_pruned_parts;
+		const bool has_part_scans = PlanHasPartitionedTableScan(bundle.physical_plan.root.get());
+		if (has_part_scans)
+		{
+			plan_pruned_parts = BuildPrunedScanPartitionMap(
+				bundle.physical_plan.root.get(),
+				bundle.physical_plan.type_registry,
+				nullptr);
+		}
 		std::string precompile_err;
-		if (!PreCompileOptimizerPlan(bundle, &precompile_err))
+		if (!PreCompileOptimizerPlan(
+				bundle,
+				&precompile_err,
+				plan_cache_res,
+				has_part_scans ? &plan_pruned_parts : nullptr))
 		{
 			if (pg_yaap_debug_hooks_enabled())
 			{
@@ -534,20 +570,22 @@ pg_yaap_check_explain_table_permissions(Query *parse)
 {
 	if (parse == nullptr)
 		return;
-	MemoryContext old_mcxt = CurrentMemoryContext;
-	MemoryContext tmp_mcxt = AllocSetContextCreate(old_mcxt, "yaap_explain_acl", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(tmp_mcxt);
-	PlannedStmt *dummy = makeNode(PlannedStmt);
-	dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
-	dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
-	pg_yaap_flatten_subquery_permissions(parse, dummy);
-	MemoryContextSwitchTo(old_mcxt);
+	MemoryContext volatile old_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
+		old_mcxt, "yaap_explain_acl", ALLOCSET_SMALL_SIZES);
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(tmp_mcxt);
+		PlannedStmt *dummy = makeNode(PlannedStmt);
+		dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
+		dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
+		pg_yaap_flatten_subquery_permissions(parse, dummy);
+		MemoryContextSwitchTo(old_mcxt);
 		(void) ExecCheckPermissions(dummy->rtable, dummy->permInfos, true);
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(old_mcxt);
 		MemoryContextDelete(tmp_mcxt);
 		PG_RE_THROW();
 	}
@@ -619,6 +657,79 @@ pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
 	catch (...)
 	{
 		return false;
+	}
+}
+
+double
+pg_yaap_optimizer_plan_estimated_rows(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return 1.0;
+	try
+	{
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered == nullptr || registered->bundle.physical_plan.Empty())
+			return 1.0;
+		const size_t est = registered->bundle.physical_plan.root->estimated_cardinality;
+		return est > 1 ? static_cast<double>(est) : 1.0;
+	}
+	catch (...)
+	{
+		return 1.0;
+	}
+}
+
+int
+pg_yaap_optimizer_plan_estimated_width(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return 0;
+	try
+	{
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered == nullptr || registered->bundle.physical_plan.Empty())
+			return 0;
+		int total_width = 0;
+		for (const auto &oc : registered->bundle.physical_plan.root->outputs)
+		{
+			int col_w = 8;
+			switch (yaap::core::CanonicalBankType(oc.logical_type.StoragePhysicalType()))
+			{
+				case yaap::core::PhysicalType::BOOL:
+				case yaap::core::PhysicalType::INT8:
+					col_w = 1;
+					break;
+				case yaap::core::PhysicalType::INT16:
+					col_w = 2;
+					break;
+				case yaap::core::PhysicalType::INT32:
+				case yaap::core::PhysicalType::UINT32:
+				case yaap::core::PhysicalType::FLOAT32:
+					col_w = 4;
+					break;
+				case yaap::core::PhysicalType::INT64:
+				case yaap::core::PhysicalType::FLOAT64:
+					col_w = 8;
+					break;
+				case yaap::core::PhysicalType::INT128:
+					col_w = 16;
+					break;
+				case yaap::core::PhysicalType::STRING:
+				case yaap::core::PhysicalType::VAR_BYTES:
+					col_w = 32;
+					break;
+				default:
+					col_w = 8;
+					break;
+			}
+			if (total_width <= 65536 - col_w)
+				total_width += col_w;
+		}
+		return total_width;
+	}
+	catch (...)
+	{
+		return 0;
 	}
 }
 

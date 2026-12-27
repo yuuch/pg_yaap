@@ -15,21 +15,21 @@ extern "C" {
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <utility>
 
+#include "common/callable_ref.hpp"
 #include "common/query_state.hpp"
 #include "runtime/recursive/recursive_iteration.hpp"
 
 namespace pg_yaap::pipeline::recursive {
 
-using RecursiveSessionCallback = std::function<bool(PipelineEpochRunner &runner,
-                                                    RecursiveSpoolTracker &tracker)>;
+using RecursiveSessionCallback = CallableRef<bool(PipelineEpochRunner &runner,
+                                                  RecursiveSpoolTracker &tracker)>;
 
 bool RunRecursiveExecutionSession(QueryDesc *queryDesc,
                                   PgYaapQueryState *state,
                                   const RecursiveSpoolOps &spool_ops,
-                                  const RecursiveSessionCallback &session_cb,
+                                  RecursiveSessionCallback session_cb,
                                   const char **failure_reason);
 
 bool PrepareAndRunEpochPlan(PipelineEpochRunner &runner,
@@ -45,11 +45,11 @@ bool SerializeLayoutAndRunFixpoint(
     bool union_all,
     bool has_outer_row_cap,
     uint64_t outer_row_cap,
-    const std::function<bool(uint64_t round0_handle)> &run_anchor,
-    const std::function<void(uint64_t working_handle)> &bind_working,
-    const std::function<void()> &unbind_working,
-    const std::function<yaap::core::FrozenCompiledPlan()> &compile_step,
-    const std::function<bool(const yaap::core::FrozenCompiledPlan &, uint64_t out_handle)> &run_step,
+    CallableRef<bool(uint64_t round0_handle)> run_anchor,
+    CallableRef<void(uint64_t working_handle)> bind_working,
+    CallableRef<void()> unbind_working,
+    CallableRef<yaap::core::FrozenCompiledPlan()> compile_step,
+    CallableRef<bool(const yaap::core::FrozenCompiledPlan &, uint64_t out_handle)> run_step,
     uint64_t &out_accum_handle);
 
 }  // namespace pg_yaap::pipeline::recursive

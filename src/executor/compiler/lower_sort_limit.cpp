@@ -132,7 +132,7 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	uint64_t limit_offset = 0;
 	uint16_t limit_param_slot = UINT16_MAX;
 	uint16_t offset_param_slot = UINT16_MAX;
-	if (order.has_limit_clause)
+	if (order.HasLimitClause())
 	{
 		if (!ResolveLimitClauseOperands(
 				order.limit_count, order.limit_offset, lctx,
@@ -181,10 +181,10 @@ CompileOrderByNode(const PhysicalOrderBy &order,
 	desc.body.order.limit_offset = limit_offset;
 	desc.body.order.limit_param_slot = limit_param_slot;
 	desc.body.order.offset_param_slot = offset_param_slot;
-	if (!order.has_limit_clause || (!has_limit && limit_param_slot == UINT16_MAX))
+	if (!order.HasLimitClause() || (!has_limit && limit_param_slot == UINT16_MAX))
 		desc.body.order.limit_mode = pipeline::OrderLimitMode::NONE;
 	else
-		desc.body.order.limit_mode = order.with_ties
+		desc.body.order.limit_mode = order.WithTies()
 			? pipeline::OrderLimitMode::WITH_TIES
 			: pipeline::OrderLimitMode::EXACT;
 	desc.body.order.max_rows = max_rows;

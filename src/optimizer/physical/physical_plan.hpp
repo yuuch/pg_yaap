@@ -54,6 +54,62 @@ enum class PhysicalRangeCmpOp : uint8_t {
     GE = 3,
 };
 
+enum class PhysicalOrderLimitMode : uint8_t {
+    NONE      = 0,
+    EXACT     = 1,
+    WITH_TIES = 2,
+};
+
+enum class PhysicalJoinBuildSide : uint8_t {
+    BUILD_RIGHT = 0,
+    BUILD_LEFT  = 1,
+};
+
+enum class PhysicalHashJoinExecMode : uint8_t {
+    INNER           = 0,
+    LEFT            = 1,
+    RIGHT           = 2,
+    FULL            = 3,
+    SEMI            = 4,
+    ANTI            = 5,
+    BUILD_SEMI      = 6,
+    BUILD_ANTI      = 7,
+    MARK            = 8,
+    MARK_FILTER_NOT = 9,
+    SINGLE          = 10,
+};
+
+struct PhysicalJoinRuntimeFilter {
+    uint16_t plan_filter_id = 0;
+    ColumnBinding probe_key_binding{};
+    ColumnBinding build_key_binding{};
+    uint32_t target_scan_relid = 0;
+    uint16_t target_scan_attno = 0;
+    core::PhysicalType storage_phys = core::PhysicalType::INVALID;
+    uint64_t estimated_build_rows = 0;
+};
+
+struct PhysicalScanRuntimeFilter {
+    uint16_t plan_filter_id = 0;
+    uint16_t column_idx = 0;
+    core::PhysicalType storage_phys = core::PhysicalType::INVALID;
+};
+
+enum class PhysicalTopNDynamicFilterKind : uint8_t {
+    NONE            = 0,
+    SCAN_BOUND      = 1,
+    HASH_AGG_PREFIX = 2,
+};
+
+struct PhysicalTopNDynamicFilterSpec {
+    PhysicalTopNDynamicFilterKind kind = PhysicalTopNDynamicFilterKind::NONE;
+    uint32_t target_scan_relid = 0;
+    uint16_t target_scan_attno = 0;
+    uint16_t target_group_col_idx = 0;
+    core::PhysicalType lead_bank = core::PhysicalType::INVALID;
+    bool has_scan_pushdown = false;
+};
+
 class PhysicalOperator {
 public:
     struct OutputColumn {
@@ -109,6 +165,8 @@ public:
     TableAccessPath access_path;
     bool emit_rowref = false;
     ColumnBinding rowref_binding{};
+    std::vector<PhysicalScanRuntimeFilter> runtime_filters;
+    bool has_topn_dynamic_filter = false;
 
     PhysicalTableScan(TableIndex table_index, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
@@ -264,6 +322,7 @@ public:
     std::vector<bool> ascending;
     std::vector<bool> nulls_first;
     std::vector<PhysicalPreProjection> pre_projections;
+    PhysicalTopNDynamicFilterSpec dynamic_filter{};
 
     PhysicalTopN(uint64_t limit_count,
                  uint64_t limit_offset,
@@ -353,21 +412,31 @@ class PhysicalHashJoin : public PhysicalOperator {
 public:
     using JoinKeyProjection = PhysicalPreProjection;
 
-    int join_type;
+    JoinType join_type;
+    PhysicalJoinBuildSide build_side = PhysicalJoinBuildSide::BUILD_RIGHT;
+    PhysicalHashJoinExecMode exec_mode = PhysicalHashJoinExecMode::INNER;
     bool dependent = false;
     bool delim_join = false;
-    bool build_left = false;
-    bool build_output = false;
     std::optional<TableIndex> mark_index;
-    bool invert_result = false;
+    bool mark_inverted = false;
     bool null_keys_match = false;
     bool null_aware_mark = false;
     std::vector<ColumnBinding> correlated_columns;
     std::vector<Expression*> conditions;
     std::vector<JoinKeyProjection> left_key_projections;
     std::vector<JoinKeyProjection> right_key_projections;
+    std::vector<PhysicalJoinRuntimeFilter> runtime_filters;
 
-    PhysicalHashJoin(int join_type, std::vector<Expression*> conditions, size_t estimated_cardinality)
+    bool BuildLeft() const noexcept {
+        return build_side == PhysicalJoinBuildSide::BUILD_LEFT;
+    }
+
+    bool BuildOutput() const noexcept {
+        return exec_mode == PhysicalHashJoinExecMode::BUILD_SEMI ||
+               exec_mode == PhysicalHashJoinExecMode::BUILD_ANTI;
+    }
+
+    PhysicalHashJoin(JoinType join_type, std::vector<Expression*> conditions, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::HASH_JOIN, estimated_cardinality),
           join_type(join_type), conditions(std::move(conditions)) {}
 };
@@ -481,6 +550,7 @@ public:
     std::vector<PhysicalPreProjection> pre_projections;
     PhysicalHashAggStrategy exec_strategy = PhysicalHashAggStrategy::RADIX_HASH;
     uint32_t perfect_hash_capacity = 0;
+    bool has_topn_prefix_pruning = false;
 
     PhysicalHashAggregate(TableIndex group_index, TableIndex aggregate_index,
                           std::vector<Expression*> groups, std::vector<Expression*> expressions,
@@ -497,10 +567,17 @@ public:
     std::vector<Expression*> orders;
     std::vector<bool> ascending;
     std::vector<bool> nulls_first;
-    bool has_limit_clause = false;
+    PhysicalOrderLimitMode limit_mode = PhysicalOrderLimitMode::NONE;
     Expression* limit_count = nullptr;
     Expression* limit_offset = nullptr;
-    bool with_ties = false;
+
+    bool HasLimitClause() const noexcept {
+        return limit_mode != PhysicalOrderLimitMode::NONE;
+    }
+
+    bool WithTies() const noexcept {
+        return limit_mode == PhysicalOrderLimitMode::WITH_TIES;
+    }
 
     PhysicalOrderBy(std::vector<Expression*> orders,
                     size_t estimated_cardinality,

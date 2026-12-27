@@ -559,12 +559,12 @@ CreateRecursiveMaterializeSpoolOps()
 		-> std::unique_ptr<recursive::AbstractSpoolWriter> {
 		return std::make_unique<MaterializeSpoolWriter>(ctx, layout, layout_dp, spool_dp);
 	};
-	ops.stream_spool_chunks = [](ExecCtx &ctx,
-	                             dsa_area *dsa,
-	                             const TupleDataLayout *layout,
-	                             dsa_pointer layout_dp,
-	                             dsa_pointer spool_dp,
-	                             const std::function<void(PipelineChunk &)> &on_chunk) {
+	ops.stream_spool_chunks = +[](ExecCtx &ctx,
+	                              dsa_area *dsa,
+	                              const TupleDataLayout *layout,
+	                              dsa_pointer layout_dp,
+	                              dsa_pointer spool_dp,
+	                              CallableRef<void(PipelineChunk &)> on_chunk) {
 		LocalChunkPool chunk_pool;
 		const dsa_pointer src_scan_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return CreateMaterializeScan(dsa);
