@@ -660,6 +660,79 @@ pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
 	}
 }
 
+double
+pg_yaap_optimizer_plan_estimated_rows(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return 1.0;
+	try
+	{
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered == nullptr || registered->bundle.physical_plan.Empty())
+			return 1.0;
+		const size_t est = registered->bundle.physical_plan.root->estimated_cardinality;
+		return est > 1 ? static_cast<double>(est) : 1.0;
+	}
+	catch (...)
+	{
+		return 1.0;
+	}
+}
+
+int
+pg_yaap_optimizer_plan_estimated_width(uint64 plan_id)
+{
+	if (plan_id == 0)
+		return 0;
+	try
+	{
+		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+		if (registered == nullptr || registered->bundle.physical_plan.Empty())
+			return 0;
+		int total_width = 0;
+		for (const auto &oc : registered->bundle.physical_plan.root->outputs)
+		{
+			int col_w = 8;
+			switch (yaap::core::CanonicalBankType(oc.logical_type.StoragePhysicalType()))
+			{
+				case yaap::core::PhysicalType::BOOL:
+				case yaap::core::PhysicalType::INT8:
+					col_w = 1;
+					break;
+				case yaap::core::PhysicalType::INT16:
+					col_w = 2;
+					break;
+				case yaap::core::PhysicalType::INT32:
+				case yaap::core::PhysicalType::UINT32:
+				case yaap::core::PhysicalType::FLOAT32:
+					col_w = 4;
+					break;
+				case yaap::core::PhysicalType::INT64:
+				case yaap::core::PhysicalType::FLOAT64:
+					col_w = 8;
+					break;
+				case yaap::core::PhysicalType::INT128:
+					col_w = 16;
+					break;
+				case yaap::core::PhysicalType::STRING:
+				case yaap::core::PhysicalType::VAR_BYTES:
+					col_w = 32;
+					break;
+				default:
+					col_w = 8;
+					break;
+			}
+			if (total_width <= 65536 - col_w)
+				total_width += col_w;
+		}
+		return total_width;
+	}
+	catch (...)
+	{
+		return 0;
+	}
+}
+
 bool
 pg_yaap_has_optimizer_plan_id(uint64 plan_id)
 {

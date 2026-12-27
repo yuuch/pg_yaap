@@ -327,10 +327,15 @@ check_zero_matches \
   src/postgres/binding/
 
 check_zero_matches \
-  "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers)" \
-  '#\s*include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
+  "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers, no storage/bufmgr.h)" \
+  '(#\s*include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)|storage/bufmgr\.h)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/routing/
+
+check_zero_matches \
+  "src/postgres/routing/query_router.cpp must stay a pure QueryTree AST profiler without relcache, index, or lsyscache headers" \
+  '#\s*include\s+[<"](access/relation\.h|access/table\.h|catalog/pg_index\.h|utils/rel\.h|utils/syscache\.h|utils/lsyscache\.h)[>"]' \
+  src/postgres/routing/query_router.cpp
 
 check_zero_matches \
   "src/postgres/extension/pg_yaap.c must stay a thin hook dispatcher without catalog, clause-walker, or tuplestore internals" \
@@ -690,6 +695,8 @@ check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 850
 check_module_line_budget "src/postgres/binding/query_binder_agg_window.cpp" 1000
 check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 1150
 check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
+check_module_line_budget "src/postgres/routing/query_router.cpp" 750
+check_module_line_budget "src/postgres/routing/query_router_oltp_index.cpp" 600
 
 check_zero_matches \
   "src/optimizer/access_path.hpp must use opaque host_key_binding instead of mirroring PostgreSQL ScanKeyData fields" \
