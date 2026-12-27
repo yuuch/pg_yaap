@@ -597,9 +597,11 @@ CompileWindowNode(const PhysicalWindow &window,
 				const bool is_dec_in = pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs);
 				if (is_dec_in)
 					(void) ColumnNumericScale(arg_cs, in_scale);
-				int in_prec = is_dec_in ? static_cast<int>(arg_cs.logical_type.precision) : 0;
-				if (is_dec_in && in_prec <= 0)
-					in_prec = yaap::core::GetNumericPrecisionFromPackedTypmod(arg_cs.typmod);
+				const int in_prec = is_dec_in
+					? (arg_cs.logical_type.precision > 0
+						   ? static_cast<int>(arg_cs.logical_type.precision)
+						   : (arg_cs.storage_phys == yaap::core::PhysicalType::INT128 ? 38 : 18))
+					: 0;
 				const int32_t out_scale = static_cast<int32_t>(
 					yaap::core::ComputeAvgDecimalScale(in_prec, static_cast<int>(in_scale), is_dec_in));
 				const uint8_t extra_scale = static_cast<uint8_t>(
@@ -609,8 +611,6 @@ CompileWindowNode(const PhysicalWindow &window,
 					yaap::core::LogicalType::Decimal(38, static_cast<int8_t>(out_scale));
 				if (!MapLogicalTypeToColumnSchema(avg_lt, reg, out_slot, 0, out_cs))
 					return false;
-				out_cs.typmod = MakeNumericTypmod(38, out_scale);
-				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 		}
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM)
@@ -643,8 +643,6 @@ CompileWindowNode(const PhysicalWindow &window,
 					yaap::core::LogicalType::Decimal(38, in_scale);
 				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
 					return false;
-				out_cs.typmod = MakeNumericTypmod(38, in_scale);
-				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 			else if (arg_cs.storage_phys == yaap::core::PhysicalType::INT64)
 			{
@@ -652,8 +650,6 @@ CompileWindowNode(const PhysicalWindow &window,
 					yaap::core::LogicalType::Decimal(38, 0);
 				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
 					return false;
-				out_cs.typmod = MakeNumericTypmod(38, 0);
-				out_cs.codec.host_type_mod = out_cs.typmod;
 			}
 			else
 			{

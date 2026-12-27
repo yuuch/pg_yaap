@@ -237,8 +237,11 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				PropagateNonNullableProjectionConstants(op->children[1].get(), changed, false);
 			ProjectionConstantMap cond_map = lm;
 			cond_map.insert(rm.begin(), rm.end());
-			for (auto &c : j->conditions)
-				RewriteExprWithConstMap(c, cond_map, changed);
+			if (!j->null_keys_match)
+			{
+				for (auto &c : j->conditions)
+					RewriteExprWithConstMap(c, cond_map, changed);
+			}
 			if (j->join_type == JOIN_INNER)
 				return cond_map;
 			if (j->join_type == JOIN_LEFT || j->join_type == JOIN_SEMI ||
@@ -258,6 +261,45 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 			if (j->join_type == JOIN_RIGHT)
 				return rm;
 			return {};
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			auto *agg = static_cast<LogicalAggregate *>(op);
+			ProjectionConstantMap child_map = !op->children.empty()
+				? PropagateNonNullableProjectionConstants(
+					  op->children[0].get(), changed, false)
+				: ProjectionConstantMap{};
+			for (auto &g : agg->groups)
+			{
+				if (g && g->type != ExpressionType::BOUND_COLUMN_REF)
+					RewriteExprWithConstMap(g, child_map, changed);
+			}
+			for (auto &e : agg->expressions)
+				RewriteExprWithConstMap(e, child_map, changed);
+			ProjectionConstantMap out;
+			for (size_t idx = 0; idx < agg->groups.size(); ++idx)
+			{
+				if (!agg->groups[idx])
+					continue;
+				if (agg->groups[idx]->type == ExpressionType::BOUND_CONSTANT)
+				{
+					const auto *c =
+						static_cast<const BoundConstantExpression *>(agg->groups[idx].get());
+					if (c->return_type.IsValid())
+						out[{agg->group_index.index, idx}] = PropagatedConstant{c};
+				}
+				else if (agg->groups[idx]->type == ExpressionType::BOUND_COLUMN_REF)
+				{
+					const auto *cr =
+						static_cast<const BoundColumnRefExpression *>(agg->groups[idx].get());
+					auto it = child_map.find(ToBindingKey(cr->binding));
+					if (it != child_map.end() && it->second.expr != nullptr &&
+						it->second.expr->return_type.ExactEquals(cr->return_type))
+					{
+						out[{agg->group_index.index, idx}] = it->second;
+					}
+				}
+			}
+			return out;
 		}
 		default:
 			for (auto &ch : op->children)

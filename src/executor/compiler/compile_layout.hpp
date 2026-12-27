@@ -20,7 +20,6 @@ bool LookupRawColumn(const ColumnRef &ref,
 			     const std::vector<ColumnSchema> &raw_cols,
 			     const ColumnSchema *&out_col);
 bool ColumnNumericScale(const ColumnSchema &col, int8_t &out);
-int16_t ExtractNumericTypmodScale(int32_t typmod);
 uint8_t ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept;
 bool ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out);
 

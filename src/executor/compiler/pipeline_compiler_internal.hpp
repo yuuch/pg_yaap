@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/codec_spec.hpp"
 #include "common/exec_host_ops.hpp"
 #include "common/exec_runtime_config.hpp"
 #include "compiler/aggregate_lowering.hpp"
@@ -27,19 +28,12 @@
 #include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
-#include "types/codec_spec.hpp"
 #include "types/decimal.hpp"
 #include "vector/allocator.hpp"
 
 namespace pg_yaap {
 
 namespace compiler_detail {
-
-inline int32_t
-MakeNumericTypmod(int precision, int scale)
-{
-	return yaap::core::MakePackedNumericTypmod(precision, scale);
-}
 
 using yaap::BoundAggregateExpression;
 using yaap::BoundCaseExpression;
@@ -94,7 +88,6 @@ using pg_yaap::pipeline::compiler_layout::BuildOrderedSeqScanColumnsFromTypes;
 using pg_yaap::pipeline::compiler_layout::ColumnNumericScale;
 using pg_yaap::pipeline::compiler_layout::PackSchemaDescriptor;
 using pg_yaap::pipeline::compiler_layout::ColumnRef;
-using pg_yaap::pipeline::compiler_layout::ExtractNumericTypmodScale;
 using pg_yaap::pipeline::compiler_layout::LookupRawColumn;
 using pg_yaap::pipeline::compiler_layout::MapLogicalTypeToColumnSchema;
 using pg_yaap::pipeline::compiler_layout::MapProjectedExprSchema;

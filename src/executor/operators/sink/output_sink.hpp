@@ -18,11 +18,8 @@ extern "C" {
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
-namespace yaap::core {
-struct ColumnCodecSpec;
-}
-
 namespace pg_yaap {
+struct ColumnCodecSpec;
 namespace pipeline {
 
 class DsmTaskQueue;
@@ -89,7 +86,7 @@ private:
 	const SchemaDescriptor            *schema_ = nullptr;
 	const TupleDataLayout             *layout_ = nullptr;
 	OutputSharedPayload               *shared_payload_ = nullptr;
-	yaap::core::ColumnCodecSpec       *out_specs_ = nullptr;
+	pg_yaap::ColumnCodecSpec          *out_specs_ = nullptr;
 	int16_t                           *out_scales_ = nullptr;
 	uint16_t                           emit_natts_ = 0;
 	TupleTableSlot                    *slot_ = nullptr;

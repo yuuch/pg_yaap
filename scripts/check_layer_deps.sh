@@ -221,8 +221,8 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
-  "src/core/ and src/optimizer/ must not depend on src/executor/ or src/postgres/" \
-  '#\s*include\s+[<"](\.\./)*(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
+  "src/core/ and src/optimizer/ must not depend on src/executor/, codec_spec.hpp, or src/postgres/" \
+  '#\s*include\s+[<"](\.\./)*(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|types/codec_spec\.hpp|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(codec_spec|exec_host_ops|exec_runtime_config|memory|pipeline_types|query_state))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/ src/optimizer/
 
@@ -277,11 +277,17 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
-  "Lower src/postgres/ modules must not depend on src/executor/" \
+  "Lower src/postgres/ modules (except pg_codec_spec.hpp bridging common/codec_spec.hpp) must not depend on src/executor/" \
   '#\s*include\s+[<"](\.\./)*(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
+  --glob '!src/postgres/types/pg_codec_spec.hpp' \
   src/postgres/
+
+check_zero_matches \
+  "src/postgres/types/pg_codec_spec.hpp must only bridge common/codec_spec.hpp (no other executor or postgres headers)" \
+  '#\s*include\s+[<"](\.\./)*(executor/|vector/|buffer_manager/|row_store/|runtime/|compiler/|operators/|common/[^c]|postgres/)' \
+  src/postgres/types/pg_codec_spec.hpp
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
@@ -576,7 +582,7 @@ check_zero_matches \
 
 check_zero_matches \
   "Retired PG-18 planner-emulation / eval-order / ACL-in-optimizer hacks must not be reintroduced in src/ (see AGENTS.md Invariant #8)" \
-  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl)\b' \
+  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl|HavingClauseBlocksWhereTransfer|SubtreeContainsVarsAboveLevel|FlattenPgAndConjuncts)\b' \
   --glob '*.{h,hpp,c,cpp}' \
   src/
 
@@ -664,6 +670,17 @@ check_module_line_budget() {
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 1800
+check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
+check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
+check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
+check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder_subquery.cpp" 1600
+check_module_line_budget "src/postgres/binding/query_binder_expr.cpp" 1600
+check_module_line_budget "src/postgres/binding/query_binder_expr_call.cpp" 1300
+check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 850
+check_module_line_budget "src/postgres/binding/query_binder_agg_window.cpp" 1000
+check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 1150
 check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
 
 check_zero_matches \
@@ -680,8 +697,10 @@ check_zero_matches \
   --glob '!src/postgres/extension/optimizer_registry.cpp' \
   --glob '!src/postgres/types/type_binder.cpp' \
   --glob '!src/postgres/functions/function_binder.cpp' \
+  --glob '!src/postgres/binding/pg_pullup_const_subst.cpp' \
   --glob '!src/postgres/binding/query_binder_expr.cpp' \
   --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
+  --glob '!src/postgres/binding/query_binder_array_row.cpp' \
   src/
 
 check_zero_matches \
@@ -718,14 +737,20 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "postgres/types/pg_codec_spec.hpp is restricted to src/postgres/ (use core/types/codec_spec.hpp in executor/)" \
+  "postgres/types/pg_codec_spec.hpp is restricted to src/postgres/ (use common/codec_spec.hpp in executor/)" \
   'postgres/types/pg_codec_spec\.hpp' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/**' \
   src/
 
 check_zero_matches \
-  "Non-edge executor modules and compiler/ must not include postgres/types/* (use core/types/codec_spec.hpp or common/exec_host_ops.hpp)" \
+  "Camouflaged PostgreSQL typmod bit-packing and tuple-deform decode types must not exist outside src/postgres/types/pg_codec_spec.hpp" \
+  '\b(kPackedTypmodHeaderBias|kCompactNumericDecDigits|kCompactNumericNBase|GetNumericScaleFromPackedTypmod|GetNumericPrecisionFromPackedTypmod|DecodePackedNumericTypmod|MakePackedNumericTypmod|DeformDecodeKind|DeformDecodeSpec)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Non-edge executor modules and compiler/ must not include postgres/types/* (use common/codec_spec.hpp or common/exec_host_ops.hpp)" \
   '#\s*include\s+[<"](\.\./)*postgres/types/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ \
@@ -746,18 +771,21 @@ check_zero_matches \
   src/executor/compiler/
 
 check_zero_matches \
-  "src/executor/compiler/, src/executor/runtime/plan/, and tuple_data_layout.{hpp,cpp} must have ZERO PostgreSQL headers, typedefs, or macros" \
+  "src/executor/compiler/, src/executor/runtime/plan/, tuple_data_layout.{hpp,cpp}, and common/{codec_spec,exec_host_ops,exec_runtime_config}.hpp must have ZERO PostgreSQL headers, typedefs, or macros" \
   '(postgres\.h|pg_yaap_postgres\.h|utils/dsa\.h|utils/errcodes\.h|PG_VERSION_NUM|\bOid\b|\bInvalidOid\b|\bOidIsValid\b|\bRegProcedure\b|\bdsa_pointer\b|\bInvalidDsaPointer\b|\bDsaPointerIsValid\b|\bDatum\b|\bBlockNumber\b|\bOffsetNumber\b|\bFLEXIBLE_ARRAY_MEMBER\b|\bAssert\b|ERRCODE_|\bYAAP_ERROR\b|\bYAAP_ERROR_CODE\b|\bInvokePgKernelCall\b)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/ \
   src/executor/runtime/plan/ \
   src/executor/row_store/tuple_data_layout.hpp \
-  src/executor/row_store/tuple_data_layout.cpp
+  src/executor/row_store/tuple_data_layout.cpp \
+  src/executor/common/codec_spec.hpp \
+  src/executor/common/exec_host_ops.hpp \
+  src/executor/common/exec_runtime_config.hpp
 
 check_zero_matches \
-  "Host-neutral contract headers (codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
+  "Host-neutral contract headers (common/codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
   '#\s*include\s+[<"](postgres\.h|postgres/compat/pg_yaap_postgres\.h|varatt\.h|utils/|catalog/|access/|storage/|nodes/)' \
-  src/core/types/codec_spec.hpp \
+  src/executor/common/codec_spec.hpp \
   src/postgres/types/pg_codec_spec.hpp \
   src/executor/common/exec_runtime_config.hpp \
   src/executor/common/exec_host_ops.hpp \
@@ -937,13 +965,17 @@ def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
 
 TIERS = [
     (
-        "pure-C++ plan/compiler modules (compiler, runtime/plan, tuple_data_layout)",
+        "pure-C++ plan/compiler/contract modules (compiler, runtime/plan, tuple_data_layout, common/{codec_spec,exec_host_ops,exec_runtime_config}.hpp, pg_codec_spec.hpp)",
         ZERO_PG_ALLOWED_HEADERS,
         [
             "src/executor/compiler",
             "src/executor/runtime/plan",
             "src/executor/row_store/tuple_data_layout.hpp",
             "src/executor/row_store/tuple_data_layout.cpp",
+            "src/executor/common/codec_spec.hpp",
+            "src/executor/common/exec_host_ops.hpp",
+            "src/executor/common/exec_runtime_config.hpp",
+            "src/postgres/types/pg_codec_spec.hpp",
         ],
     ),
     (

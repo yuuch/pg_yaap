@@ -423,8 +423,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			yaap::core::CoreHostVector<char> body;
 			const auto op = (wf.kind == WindowFuncKind::AVG)
-				? yaap::core::VarNumericAggOp::kAvg
-				: yaap::core::VarNumericAggOp::kSum;
+				? pg_yaap::VarNumericAggOp::kAvg
+				: pg_yaap::VarNumericAggOp::kSum;
 			if (!pg_yaap::host_ops::EvalVarNumericStatAgg(
 			        op, arg_phys, col.numeric_scale, col.flags,
 			        ptrs.data(), lens.data(), ptrs.size(), body))
@@ -770,7 +770,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						const void *raw_p = rows[k].row + col.offset;
 						const uint32_t raw_l = col.width;
 						pg_yaap::host_ops::EvalVarNumericStatAgg(
-							yaap::core::VarNumericAggOp::kSum,
+							pg_yaap::VarNumericAggOp::kSum,
 							arg_phys, col.numeric_scale, col.flags,
 							&raw_p, &raw_l, 1, varnum_tmp);
 						one_ptr = varnum_tmp.data();

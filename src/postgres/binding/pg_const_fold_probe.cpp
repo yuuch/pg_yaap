@@ -11,37 +11,41 @@ extern "C" {
 
 namespace yaap::postgres::binder_detail {
 
-bool
-PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round)
+/* Pure-C variant for callers already executing inside an isolated PG_TRY()
+ * scratch context (e.g. FoldConstTreeWithPgMutator), avoiding throwing a C++
+ * PgKernelErrorException across an active PG_TRY() frame. */
+static bool
+PgNumericDatumFits128BitInPgTry(Datum raw_datum, bool allow_bounded_scale_round = false)
 {
 	const struct varlena *raw_vl =
 		reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_datum));
 	if (raw_vl == nullptr)
 		return true;
 	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
-		? InvokePgKernelCall([&]() {
-			  return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
-		  })
+		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
 		: const_cast<struct varlena *>(raw_vl);
-	struct Guard {
-		const struct varlena *raw;
-		struct varlena *det;
-		~Guard() noexcept
-		{
-			if (det != nullptr && det != raw)
-				InvokePgCleanupNoThrow([p = det]() { pfree(p); });
-		}
-	} guard{raw_vl, packed};
 
 	if (PgNumericIsSpecial(packed))
+	{
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
 		return true;
+	}
 	const int dscale = PgNumericDscale(packed);
 	if (dscale < 0)
+	{
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
 		return false;
+	}
 	if (dscale > 18)
 	{
 		if (!allow_bounded_scale_round)
+		{
+			if (packed != nullptr && packed != raw_vl)
+				pfree(packed);
 			return false;
+		}
 		/*
 		 * In bounded numeric_mode, immutable constant expressions such as
 		 * 2.0/3.0 or 95/100.0 fold under PG eval_const_expressions to
@@ -49,26 +53,37 @@ PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round)
 		 * once rounded to the 18-digit scale cap.  Verify that the rounded
 		 * magnitude still fits 128-bit so genuine overflow falls back to PG.
 		 */
-		return InvokePgKernelCall([&]() -> bool {
-			Datum rounded = DirectFunctionCall2(
-				numeric_round, PointerGetDatum(packed), Int32GetDatum(18));
-			struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-			struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
-				? pg_detoast_datum_packed(r_raw)
-				: r_raw;
-			yaap::core::NumericWideInt wide_val = 0;
-			const bool fits = TryFastNumericToScaledWideInt(
-				PointerGetDatum(r_packed), 18, &wide_val);
-			if (r_packed != nullptr && r_packed != r_raw)
-				pfree(r_packed);
-			if (r_raw != nullptr && r_raw != packed && r_raw != raw_vl)
-				pfree(r_raw);
-			return fits;
-		});
+		Datum rounded = DirectFunctionCall2(
+			numeric_round, PointerGetDatum(packed), Int32GetDatum(18));
+		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
+			? pg_detoast_datum_packed(r_raw)
+			: r_raw;
+		yaap::core::NumericWideInt wide_val = 0;
+		const bool fits = TryFastNumericToScaledWideInt(
+			PointerGetDatum(r_packed), 18, &wide_val);
+		if (r_packed != nullptr && r_packed != r_raw)
+			pfree(r_packed);
+		if (r_raw != nullptr && r_raw != packed && r_raw != raw_vl)
+			pfree(r_raw);
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
+		return fits;
 	}
 	const int eff_scale = std::max(yaap::core::kDefaultNumericScale, dscale);
 	yaap::core::NumericWideInt wide_val = 0;
-	return TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
+	const bool fits = TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
+	if (packed != nullptr && packed != raw_vl)
+		pfree(packed);
+	return fits;
+}
+
+bool
+PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round)
+{
+	return InvokePgKernelCall([&]() {
+		return PgNumericDatumFits128BitInPgTry(raw_datum, allow_bounded_scale_round);
+	});
 }
 
 bool
@@ -373,66 +388,6 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 			depth + 1);
 		return;
 	}
-}
-
-/* Pure-C variant for callers already executing inside an isolated PG_TRY()
- * scratch context (e.g. VerifyImmutableConstNumericFits128Bit), avoiding
- * throwing a C++ PgKernelErrorException across an active PG_TRY() frame. */
-static bool
-PgNumericDatumFits128BitInPgTry(Datum raw_datum, bool allow_bounded_scale_round = false)
-{
-	const struct varlena *raw_vl =
-		reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_datum));
-	if (raw_vl == nullptr)
-		return true;
-	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
-		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
-		: const_cast<struct varlena *>(raw_vl);
-
-	if (PgNumericIsSpecial(packed))
-	{
-		if (packed != nullptr && packed != raw_vl)
-			pfree(packed);
-		return true;
-	}
-	const int dscale = PgNumericDscale(packed);
-	if (dscale < 0)
-	{
-		if (packed != nullptr && packed != raw_vl)
-			pfree(packed);
-		return false;
-	}
-	if (dscale > 18)
-	{
-		if (!allow_bounded_scale_round)
-		{
-			if (packed != nullptr && packed != raw_vl)
-				pfree(packed);
-			return false;
-		}
-		Datum rounded = DirectFunctionCall2(
-			numeric_round, PointerGetDatum(packed), Int32GetDatum(18));
-		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
-			? pg_detoast_datum_packed(r_raw)
-			: r_raw;
-		yaap::core::NumericWideInt wide_val = 0;
-		const bool fits = TryFastNumericToScaledWideInt(
-			PointerGetDatum(r_packed), 18, &wide_val);
-		if (r_packed != nullptr && r_packed != r_raw)
-			pfree(r_packed);
-		if (r_raw != nullptr && r_raw != packed && r_raw != raw_vl)
-			pfree(r_raw);
-		if (packed != nullptr && packed != raw_vl)
-			pfree(packed);
-		return fits;
-	}
-	const int eff_scale = std::max(yaap::core::kDefaultNumericScale, dscale);
-	yaap::core::NumericWideInt wide_val = 0;
-	const bool fits = TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
-	if (packed != nullptr && packed != raw_vl)
-		pfree(packed);
-	return fits;
 }
 
 static ::Node *
@@ -876,29 +831,15 @@ TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
 	if (has_runtime_or_sublink)
 		return false;
 
-	ErrorData *rethrow_edata = nullptr;
-	bool folded_to_bool = false;
-	bool truth_val = false;
-	const bool ok = RunInPgPlannerSandbox(
-		"yaap_static_when_probe",
-		[&](MemoryContext /*saved_mcxt*/) {
-			::Node *folded = eval_const_expressions(nullptr, const_cast<::Node *>(n));
-			if (folded != nullptr && IsA(folded, Const))
-			{
-				const auto *con = reinterpret_cast<const Const *>(folded);
-				if (con->consttype == BOOLOID)
-				{
-					truth_val = (!con->constisnull && DatumGetBool(con->constvalue));
-					folded_to_bool = true;
-				}
-			}
-		},
-		&rethrow_edata);
-	if (rethrow_edata != nullptr)
-		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-	if (!ok || !folded_to_bool)
+	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
+		const_cast<::Node *>(n),
+		/*allow_scale_round=*/false,
+		/*allow_builtin_stable=*/false,
+		/*check_numeric_128=*/false);
+	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+	if (!folded.eval_ok || !folded.got_const || folded.type != BOOLOID)
 		return false;
-	out_truth = truth_val;
+	out_truth = (!folded.isnull && DatumGetBool(folded.datum));
 	return true;
 }
 

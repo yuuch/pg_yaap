@@ -14,12 +14,12 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "common/codec_spec.hpp"
 #include "expression/expr_executor.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/plan/runtime_filter_spec.hpp"
-#include "types/codec_spec.hpp"
 #include "types/logical_type.hpp"
 #include "types/window_range_offset.hpp"
 
@@ -97,16 +97,16 @@ enum ColumnSchemaFlags : uint8_t {
 };
 
 struct ColumnSchema {
-	uint32_t                    type_oid;
-	int32_t                     typmod;
-	int16_t                     typlen;
-	bool                        typbyval;
-	uint8_t                     schema_flags; /* ColumnSchemaFlags */
-	uint16_t                    chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
-	int16_t                     src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
-	yaap::core::PhysicalType    storage_phys; /* canonical PhysicalType storage bank */
-	yaap::core::LogicalType     logical_type{};
-	yaap::core::ColumnCodecSpec codec{};
+	uint32_t                 type_oid;
+	int32_t                  typmod;
+	int16_t                  typlen;
+	bool                     typbyval;
+	uint8_t                  schema_flags; /* ColumnSchemaFlags */
+	uint16_t                 chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
+	int16_t                  src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
+	yaap::core::PhysicalType storage_phys; /* canonical PhysicalType storage bank */
+	yaap::core::LogicalType  logical_type{};
+	pg_yaap::ColumnCodecSpec codec{};
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
@@ -130,18 +130,15 @@ ColumnSchemaIsSingleByteChar(const ColumnSchema &cs) noexcept
 }
 
 inline bool
-ColumnSchemaIsWideNumeric(const ColumnSchema &cs)
+ColumnSchemaIsWideNumeric(const ColumnSchema &cs) noexcept
 {
 	if (!ColumnSchemaIsDecimal(cs))
 		return false;
 	if (cs.storage_phys == yaap::core::PhysicalType::INT128)
 		return true;
-	if (cs.logical_type.IsValid() && cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
-		return cs.logical_type.precision > 18;
-	if (cs.typmod < yaap::core::kPackedTypmodHeaderBias)
-		return false;
-	const int32_t precision = yaap::core::GetNumericPrecisionFromPackedTypmod(cs.typmod);
-	return precision > 18;
+	return cs.logical_type.IsValid() &&
+	       cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+	       cs.logical_type.precision > 18;
 }
 
 struct SchemaDescriptor {
@@ -483,7 +480,7 @@ struct IndexKeyArgSpec {
 	int8_t                      decimal_scale;
 	uint8_t                     is_decimal;
 	uint8_t                     _pad[4];
-	yaap::core::ColumnCodecSpec codec;
+	pg_yaap::ColumnCodecSpec    codec;
 };
 
 struct IndexScanKeySpec {
