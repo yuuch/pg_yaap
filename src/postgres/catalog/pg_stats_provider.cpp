@@ -1046,11 +1046,17 @@ PgStatsProvider::InspectBareNumericAttrStats(
 			return true;
 
 		const int dscale = PgNumericDscale(packed);
+		if (dscale < 0)
+			return false;
 		const int ndigits = PgNumericNDigits(packed);
 		const int weight = PgNumericWeight(packed);
 		const char *digits_bytes = PgNumericDigitsBytes(packed);
 
-		int actual_scale = std::max(0, dscale);
+		/* Measure significant fractional precision from base-10000 digits rather
+		 * than raw dscale: PostgreSQL numeric_div pads trailing zeros (e.g.
+		 * dscale=20 for -0.63000000000000000000), which should neither force a
+		 * false fallback nor widen bounded bare NUMERIC columns unnecessarily. */
+		int actual_scale = 0;
 		int int_digits = 0;
 		if (ndigits > 0)
 		{

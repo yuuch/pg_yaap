@@ -65,8 +65,9 @@ MarkOuterJoinNullableRtes(const ::JoinExpr *jexpr, std::set<int> &nullable_rtis)
 /*
  * Plan A (Strategy 1) pre-execution check for bare NUMERIC columns (typmod < VARHDRSZ):
  * inspect pg_statistic MCV and histogram boundary samples in syscache.
- * - If any sample exceeds 128-bit fixed-point capacity (scale > 18 or
- *   max_int_digits + eff_scale > 38 or fails TryFastNumericToScaledWideInt),
+ * - If any sample exceeds 128-bit fixed-point capacity (significant fractional
+ *   scale > 18 or max_int_digits + eff_scale > 38 or fails
+ *   TryFastNumericToScaledWideInt),
  *   return false so QueryBinder throws UnsupportedQueryException and falls back
  *   to PostgreSQL's native arbitrary-precision numeric planner before execution.
  * - If all samples fit in 128-bit but require >3 fractional digits or exceed
