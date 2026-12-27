@@ -1,5 +1,7 @@
 #include "optimizer/rules/join_order/join_order_query_graph.hpp"
 
+#include <bit>
+
 namespace yaap {
 
 JoinOrderQueryGraphManager::JoinOrderQueryGraphManager(uint64_t subset_mask)
@@ -16,7 +18,7 @@ JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinRelation> &rela
 	size_t filter_index = 0;
 	for (const auto &condition : conditions) {
 		auto condition_mask = condition.relation_mask & subset_mask_;
-		if (__builtin_popcountll(condition_mask) < 2) {
+		if (std::popcount(condition_mask) < 2) {
 			continue;
 		}
 		uint64_t left = condition.left_relation_mask & subset_mask_;
@@ -59,7 +61,7 @@ JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinRelation> &rela
 		}
 
 		if (derived_sides && left != 0 && right != 0 &&
-			((__builtin_popcountll(left) == 1 && __builtin_popcountll(right) == 1) ||
+			((std::popcount(left) == 1 && std::popcount(right) == 1) ||
 			 condition.preserve_join_sides ||
 			 IsSemiOrAntiJoinType(condition.join_type))) {
 			emit_filter(left, right, false, true);

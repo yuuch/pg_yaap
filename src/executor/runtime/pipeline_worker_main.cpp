@@ -34,6 +34,7 @@ extern "C" {
 #include <cstring>
 #include <memory>
 
+#include "common/pg_interrupts.hpp"
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -262,7 +263,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			}
 			PG_CATCH();
 			{
-				HOLD_INTERRUPTS();
+				pg_yaap::HoldInterrupts();
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (in_epoch)
 				{
@@ -278,7 +279,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   1);
 				YaapTraceDetachProcess(true);
 				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
-				RESUME_INTERRUPTS();
+				pg_yaap::ResumeInterrupts();
 				PG_RE_THROW();
 			}
 			PG_END_TRY();

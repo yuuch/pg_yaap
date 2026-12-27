@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
@@ -158,7 +159,7 @@ ExtractMask64ToSel(uint64_t mask,
 	}
 	while (mask != 0)
 	{
-		out_sel[out_n++] = static_cast<uint16_t>(base + static_cast<uint16_t>(__builtin_ctzll(mask)));
+		out_sel[out_n++] = static_cast<uint16_t>(base + static_cast<uint16_t>(std::countr_zero(mask)));
 		mask &= (mask - 1u);
 	}
 }

@@ -13,6 +13,7 @@ extern "C" {
 #include <new>
 #include <algorithm>
 
+#include "common/pg_interrupts.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
@@ -223,7 +224,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 {
 	if (state == nullptr)
 		return;
-	HOLD_INTERRUPTS();
+	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
 		if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
@@ -282,11 +283,11 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	}
 	PG_CATCH();
 	{
-		RESUME_INTERRUPTS();
+		pg_yaap::ResumeInterrupts();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	RESUME_INTERRUPTS();
+	pg_yaap::ResumeInterrupts();
 }
 
 void

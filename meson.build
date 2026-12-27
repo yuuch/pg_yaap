@@ -3,7 +3,7 @@ project(
   ['c', 'cpp'],
   version: '0.0.4',
   default_options: [
-    'cpp_std=c++17',
+    'cpp_std=c++20',
     'warning_level=2',
     'werror=true',
   ],

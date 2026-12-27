@@ -8,6 +8,7 @@
 #include "optimizer/trace_logger.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <set>
@@ -574,7 +575,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		auto result = std::move(relations[0].plan);
 		std::vector<std::unique_ptr<Expression>> residual_filters;
 		for (auto &condition : conditions) {
-			if (__builtin_popcountll(condition.relation_mask) < 2) {
+			if (std::popcount(condition.relation_mask) < 2) {
 				residual_filters.push_back(std::move(condition.expression));
 			}
 		}
@@ -796,7 +797,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 			}
 		}
 		condition.relation_mask = ReferencedRelationMask(condition.expression.get(), relations);
-		if (__builtin_popcountll(condition.relation_mask) < 2) {
+		if (std::popcount(condition.relation_mask) < 2) {
 			residual_filters.push_back(std::move(condition.expression));
 			continue;
 		}

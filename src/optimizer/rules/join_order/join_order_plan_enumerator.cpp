@@ -1,6 +1,7 @@
 #include "optimizer/rules/join_order/join_order_plan_enumerator.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace yaap {
 
@@ -87,7 +88,7 @@ JoinOrderPlanEnumerator::JoinOrderPlanEnumerator(JoinOrderOptimizer &optimizer,
 	  subset_mask_(subset_mask),
 	  relations_(relations),
 	  conditions_(conditions),
-	  component_relation_count_(__builtin_popcountll(subset_mask)),
+	  component_relation_count_(std::popcount(subset_mask)),
 	  query_graph_manager_(subset_mask),
 	  cost_model_(optimizer)
 {
@@ -336,7 +337,7 @@ JoinOrderPlanEnumerator::EmitCSG(uint64_t node)
 	if (exact_budget_exceeded_) {
 		return false;
 	}
-	if (static_cast<size_t>(__builtin_popcountll(node)) == component_relation_count_) {
+	if (static_cast<size_t>(std::popcount(node)) == component_relation_count_) {
 		return true;
 	}
 	uint64_t exclusion = LowerRelationsMask(LowestRelationIndex(node)) | node;

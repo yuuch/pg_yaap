@@ -18,18 +18,17 @@ FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan)
 	const void *base = plan.data();
 	const uint32_t bytes = plan.size();
 	const auto *hdr = static_cast<const pipeline::CompiledPlanHeader *>(base);
-	const pipeline::PipelineSpec *pipelines = hdr->pipelines.Resolve(base, bytes);
-	const pipeline::MetaPipelineSpec *metas = hdr->meta_pipelines.Resolve(base, bytes);
-	const pipeline::EventSpec *events = hdr->events.Resolve(base, bytes);
-	const pipeline::OpDescriptor *stages = hdr->stages.Resolve(base, bytes);
-	if (pipelines == nullptr || stages == nullptr || hdr->pipelines.count == 0)
+	const auto pipelines = hdr->pipelines.ResolveSpan(base, bytes);
+	const auto metas = hdr->meta_pipelines.ResolveSpan(base, bytes);
+	const auto events = hdr->events.ResolveSpan(base, bytes);
+	const auto stages = hdr->stages.ResolveSpan(base, bytes);
+	if (pipelines.empty() || stages.empty())
 		return {};
 
 	std::string out;
-	out += "\nCompiled Pipelines (" + std::to_string(hdr->pipelines.count) + "):";
-	for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
+	out += "\nCompiled Pipelines (" + std::to_string(pipelines.size()) + "):";
+	for (const pipeline::PipelineSpec &ps : pipelines)
 	{
-		const pipeline::PipelineSpec &ps = pipelines[p];
 		if (ps.stage_count == 0)
 			continue;
 		out += "\n  Pipeline " + std::to_string(ps.pipeline_id) +
@@ -66,44 +65,39 @@ FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan)
 		}
 	}
 
-	if (metas != nullptr && hdr->meta_pipelines.count > 0)
+	if (!metas.empty())
 	{
-		out += "\nMetaPipelines (" + std::to_string(hdr->meta_pipelines.count) + "):";
-		for (uint32_t m = 0; m < hdr->meta_pipelines.count; ++m)
+		out += "\nMetaPipelines (" + std::to_string(metas.size()) + "):";
+		for (const auto &ms : metas)
 		{
-			const auto &ms = metas[m];
 			out += "\n  MetaPipeline " + std::to_string(ms.meta_pipeline_id) + ": pipelines=[";
-			const uint32_t *mpipes = ms.pipelines.Resolve(base, bytes);
-			if (mpipes != nullptr)
+			const auto mpipes = ms.pipelines.ResolveSpan(base, bytes);
+			for (size_t i = 0; i < mpipes.size(); ++i)
 			{
-				for (uint32_t i = 0; i < ms.pipelines.count; ++i)
-				{
-					if (i > 0)
-						out += ", ";
-					out += std::to_string(mpipes[i]);
-				}
+				if (i > 0)
+					out += ", ";
+				out += std::to_string(mpipes[i]);
 			}
 			out += "], completion_event=" + std::to_string(ms.completion_event_id);
 		}
 	}
 
-	if (events != nullptr && hdr->events.count > 0)
+	if (!events.empty())
 	{
-		out += "\nCompiled Event Graph (" + std::to_string(hdr->events.count) + "):";
-		for (uint32_t e = 0; e < hdr->events.count; ++e)
+		out += "\nCompiled Event Graph (" + std::to_string(events.size()) + "):";
+		for (const auto &ev : events)
 		{
-			const auto &ev = events[e];
 			out += "\n  Event " + std::to_string(ev.event_id) + ": " +
 			       pipeline::EventActionName(ev.action);
 			if (ev.pipeline_id >= 0)
 				out += "(P" + std::to_string(ev.pipeline_id) +
 				       ", M" + std::to_string(ev.meta_pipeline_id) + ")";
 			out += " deps=" + std::to_string(ev.initial_deps);
-			const uint32_t *succs = ev.successors.Resolve(base, bytes);
-			if (succs != nullptr && ev.successors.count > 0)
+			const auto succs = ev.successors.ResolveSpan(base, bytes);
+			if (!succs.empty())
 			{
 				out += " -> [";
-				for (uint32_t s = 0; s < ev.successors.count; ++s)
+				for (size_t s = 0; s < succs.size(); ++s)
 				{
 					if (s > 0)
 						out += ", ";

@@ -813,14 +813,14 @@ import os, re, sys
 inc_pat = re.compile(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]')
 
 STD_SYSTEM_HEADERS = {
-    "algorithm", "arm_neon.h", "array", "atomic", "cassert", "cctype",
+    "algorithm", "arm_neon.h", "array", "atomic", "bit", "cassert", "cctype",
     "cerrno", "cfenv", "cfloat", "charconv", "chrono", "cinttypes",
-    "climits", "cmath", "cstdarg", "cstddef", "cstdint", "cstdio",
+    "climits", "cmath", "concepts", "cstdarg", "cstddef", "cstdint", "cstdio",
     "cstdlib", "cstring", "ctime", "deque", "emmintrin.h", "errno.h",
     "exception", "fcntl.h", "functional", "immintrin.h", "initializer_list",
     "iterator", "limits", "list", "map", "memory", "mutex", "new",
-    "numeric", "optional", "pthread.h", "queue", "set", "sstream",
-    "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
+    "numeric", "optional", "pthread.h", "queue", "set",
+    "span", "sstream", "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
     "string", "string.h", "string_view", "sys/mman.h", "sys/resource.h",
     "sys/stat.h", "sys/time.h", "sys/types.h", "time.h", "tuple",
     "type_traits", "unistd.h", "unordered_map", "unordered_set", "utility",

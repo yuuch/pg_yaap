@@ -7,6 +7,8 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <span>
+
 #include "runtime/exec_operator.hpp"
 #include "operators/sort_window/exec_order.hpp"
 #include "operators/sort_window/topn_shared_state.hpp"
@@ -71,8 +73,7 @@ public:
 	ExecTopN(const SchemaDescriptor *input_schema,
 	         const TupleDataLayout *layout,
 	         dsa_pointer layout_dp,
-	         const SortKeyDesc *sort_keys,
-	         uint16_t n_sort_keys,
+	         std::span<const SortKeyDesc> sort_keys,
 	         dsa_pointer shared_payload_dp,
 	         uint32_t max_rows,
 	         uint32_t offset_rows = 0,
@@ -81,8 +82,8 @@ public:
 		, input_schema_(input_schema)
 		, layout_(layout)
 		, layout_dp_(layout_dp)
-		, sort_keys_(sort_keys)
-		, n_sort_keys_(n_sort_keys)
+		, sort_keys_(sort_keys.data())
+		, n_sort_keys_(static_cast<uint16_t>(sort_keys.size()))
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
 		, offset_rows_(offset_rows)

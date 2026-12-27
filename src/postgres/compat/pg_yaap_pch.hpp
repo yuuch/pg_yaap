@@ -5,13 +5,15 @@
  * Precompiled header for pg_yaap C++ translation units that interact with
  * PostgreSQL server headers. Replaces `-include postgres/compat/pg_yaap_postgres.h`
  * on targets that enable `cpp_pch`, avoiding repeated parsing of PostgreSQL
- * server headers and high-frequency C++17 standard library headers.
+ * server headers and high-frequency C++20 standard library headers.
  */
 #include "postgres/compat/pg_yaap_postgres.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>

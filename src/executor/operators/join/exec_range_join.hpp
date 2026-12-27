@@ -7,6 +7,7 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <span>
 #include <utility>
 
 #include "expression/expr_executor.hpp"
@@ -76,24 +77,21 @@ class ExecRangeJoin final : public ExecOperator {
 public:
 	ExecRangeJoin(const TupleDataLayout *right_payload_layout,
 	              dsa_pointer right_payload_layout_dp,
-	              const HashJoinOutputColumnDesc *output_columns,
-	              uint16_t output_column_count,
-	              const HashJoinFilterInputDesc *filter_inputs,
-	              uint16_t n_filter_inputs,
+	              std::span<const HashJoinOutputColumnDesc> output_columns,
+	              std::span<const HashJoinFilterInputDesc> filter_inputs,
 	              yaap::core::ExprProgram filter_program,
-	              const RangeJoinPredDesc *preds,
-	              uint8_t n_preds,
+	              std::span<const RangeJoinPredDesc> preds,
 	              dsa_pointer shared_payload_dp,
 	              uint32_t max_rows = 1024)
 		: ExecOperator(ExecOperatorType::RANGE_JOIN)
 		, right_payload_layout_(right_payload_layout)
 		, right_payload_layout_dp_(right_payload_layout_dp)
-		, output_columns_(output_columns)
-		, output_column_count_(output_column_count)
-		, filter_inputs_(filter_inputs)
-		, n_filter_inputs_(n_filter_inputs)
+		, output_columns_(output_columns.data())
+		, output_column_count_(static_cast<uint16_t>(output_columns.size()))
+		, filter_inputs_(filter_inputs.data())
+		, n_filter_inputs_(static_cast<uint16_t>(filter_inputs.size()))
 		, filter_program_(std::move(filter_program))
-		, n_preds_(n_preds > 2 ? 2 : n_preds)
+		, n_preds_(static_cast<uint8_t>(preds.size() > 2 ? 2 : preds.size()))
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
 	{

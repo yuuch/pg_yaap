@@ -10,6 +10,7 @@
  * Contains zero host backend headers.
  */
 
+#include <concepts>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -25,11 +26,9 @@ public:
 	constexpr CallableRef() noexcept = default;
 	constexpr CallableRef(std::nullptr_t) noexcept {}
 
-	template <
-		typename F,
-		typename = std::enable_if_t<
-			!std::is_same_v<std::decay_t<F>, CallableRef> &&
-			std::is_invocable_r_v<Ret, F &, Args...>>>
+	template <typename F>
+		requires(!std::same_as<std::decay_t<F>, CallableRef> &&
+				 std::is_invocable_r_v<Ret, F &, Args...>)
 	CallableRef(F &&fn) noexcept
 		: obj_(const_cast<void *>(static_cast<const void *>(std::addressof(fn)))),
 		  thunk_([](void *ptr, Args... args) -> Ret {

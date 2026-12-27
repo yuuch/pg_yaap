@@ -2,6 +2,7 @@
 #include "functions/function_registry.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace yaap::core {
@@ -1013,8 +1014,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_FLOAT32:
 			{
 				const uint32_t bits = static_cast<uint32_t>(step.imm_u64);
-				float f = 0.0f;
-				std::memcpy(&f, &bits, sizeof(float));
+				const float f = std::bit_cast<float>(bits);
 				if (can_emit_const_slot(step.out.slot))
 					arena.SetFloat32Constant(step.out.slot, f, false);
 				else
@@ -1028,8 +1028,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_FLOAT64:
 			{
-				double d = 0.0;
-				std::memcpy(&d, &step.imm_u64, sizeof(double));
+				const double d = std::bit_cast<double>(step.imm_u64);
 				if (can_emit_const_slot(step.out.slot))
 					arena.SetDoubleConstant(step.out.slot, d, false);
 				else

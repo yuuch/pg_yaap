@@ -7,6 +7,8 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <span>
+
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -67,15 +69,14 @@ class ExecCrossProduct final : public ExecOperator {
 public:
 	ExecCrossProduct(const TupleDataLayout *right_payload_layout,
 	                     dsa_pointer right_payload_layout_dp,
-	                     const HashJoinOutputColumnDesc *output_columns,
-	                     uint16_t output_column_count,
+	                     std::span<const HashJoinOutputColumnDesc> output_columns,
 	                     dsa_pointer shared_payload_dp,
 	                     uint32_t max_rows = 1024)
 		: ExecOperator(ExecOperatorType::CROSS_PRODUCT)
 		, right_payload_layout_(right_payload_layout)
 		, right_payload_layout_dp_(right_payload_layout_dp)
-		, output_columns_(output_columns)
-		, output_column_count_(output_column_count)
+		, output_columns_(output_columns.data())
+		, output_column_count_(static_cast<uint16_t>(output_columns.size()))
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
 	{}

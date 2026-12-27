@@ -2064,7 +2064,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (input.local_state == nullptr)
 			YAAP_ERROR("pg_yaap: hash aggregate combine local state missing");
 		auto &local = static_cast<HashAggLocalSinkState &>(*input.local_state);
-		for (volatile uint32_t idx = 0; idx < local.partition_count; ++idx)
+		for (uint32_t idx = 0; idx < local.partition_count; ++idx)
 		{
 			const uint32_t cur_idx = idx;
 			if (PipelineCancelRequestedEvery(ctx, cur_idx))

@@ -2,6 +2,8 @@
 #include "operators/join/hash_join_repartition.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
+#include <bit>
+
 namespace pg_yaap::pipeline::hash_join_hybrid {
 
 namespace {
@@ -889,7 +891,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 
 	if (p->stage_phase == HybridStagePhase::BATCH_PIN) {
 		const uint32_t active_parts =
-			static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
+			static_cast<uint32_t>(std::popcount(batch->partition_mask));
 		if (active_parts > 0) {
 			pg_atomic_write_u32(&batch->next_partition, 0);
 			p->stage_phase = HybridStagePhase::BATCH_BUILD;
@@ -1019,7 +1021,7 @@ PlanHashJoinBuildPrepWork(ExecCtx &ctx, ExecHashJoin &join, uint32_t max_workers
 	}
 	if (p->stage_phase == HybridStagePhase::PRE_PIN) {
 		const uint32_t active_parts =
-			static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
+			static_cast<uint32_t>(std::popcount(batch->partition_mask));
 		if (active_parts > 0) {
 			pg_atomic_write_u32(&batch->next_partition, 0);
 			p->stage_phase = HybridStagePhase::PRE_BUILD;

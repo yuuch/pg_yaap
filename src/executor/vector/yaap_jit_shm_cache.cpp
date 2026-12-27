@@ -11,6 +11,7 @@ extern "C" {
 #include "postgres/compat/pg_compat.h"
 }
 
+#include "common/pg_interrupts.hpp"
 #include "vector/yaap_jit_shm_cache.hpp"
 
 #include <cstdlib>
@@ -150,7 +151,7 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 
 	bool found = false;
 	void *raw = nullptr;
-	HOLD_INTERRUPTS();
+	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
 		/* Resolve & cache tranche ID BEFORE acquiring dsm_registry partition lock
@@ -161,7 +162,7 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 			sizeof(YaapJitShmSegment),
 			init_shm_cache_segment,
 			&found);
-		RESUME_INTERRUPTS();
+		pg_yaap::ResumeInterrupts();
 	}
 	PG_CATCH();
 	{

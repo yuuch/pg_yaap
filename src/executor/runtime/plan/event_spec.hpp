@@ -8,7 +8,6 @@
  */
 
 #include <cstdint>
-#include <type_traits>
 
 #include "plan/compiled_plan_arena.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
@@ -61,7 +60,6 @@ struct EventSpec {
 	yaap::core::RelSlice<uint32_t> successors;
 };
 
-static_assert(std::is_trivially_copyable_v<EventSpec>);
-static_assert(std::is_standard_layout_v<EventSpec>);
+static_assert(yaap::core::RelocatablePod<EventSpec>);
 
 }  // namespace pg_yaap::pipeline

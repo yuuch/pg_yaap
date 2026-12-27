@@ -70,7 +70,7 @@ See the [Docker guide](docs/docker.md) for persistent data, configuration, and b
 
 ### Build from Source
 
-Requires PostgreSQL 18 development headers, `pg_config`, a C++17 compiler, Meson, and Ninja. LLVM is required to explicitly enable the optional JIT provider.
+Requires PostgreSQL 18 development headers, `pg_config`, a C++20 compiler, Meson, and Ninja. LLVM is required to explicitly enable the optional JIT provider.
 
 ```bash
 meson setup build -Dpg_config="$(command -v pg_config)" \

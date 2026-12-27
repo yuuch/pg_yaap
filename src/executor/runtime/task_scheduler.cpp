@@ -104,16 +104,15 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 		    hdr->num_events == 0)
 			YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader during BuildEvents");
 
-		const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
-		const MetaPipelineSpec *meta_specs = hdr->meta_pipelines.Resolve(plan_image_base, plan_image_bytes);
-		const EventSpec *event_specs = hdr->events.Resolve(plan_image_base, plan_image_bytes);
-		const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
-		if (pipelines == nullptr || meta_specs == nullptr || event_specs == nullptr || stages == nullptr)
+		const auto pipelines = hdr->pipelines.ResolveSpan(plan_image_base, plan_image_bytes);
+		const auto meta_specs = hdr->meta_pipelines.ResolveSpan(plan_image_base, plan_image_bytes);
+		const auto event_specs = hdr->events.ResolveSpan(plan_image_base, plan_image_bytes);
+		const auto stages = hdr->stages.ResolveSpan(plan_image_base, plan_image_bytes);
+		if (pipelines.empty() || meta_specs.empty() || event_specs.empty() || stages.empty())
 			YAAP_ERROR("pg_yaap: CompiledPlanImage missing descriptors during BuildEvents");
 
-		for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
+		for (const PipelineSpec &ps : pipelines)
 		{
-			const PipelineSpec &ps = pipelines[idx];
 			if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
 				YAAP_ERROR("pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
 			if (ps.meta_pipeline_id >= hdr->num_meta_pipelines)
@@ -216,12 +215,11 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 			ev.successor_count = es.successors.count;
 			if (!es.successors.empty())
 			{
-				const uint32_t *succ_ids = es.successors.Resolve(plan_image_base, plan_image_bytes);
-				if (succ_ids == nullptr)
+				const auto succ_ids = es.successors.ResolveSpan(plan_image_base, plan_image_bytes);
+				if (succ_ids.empty())
 					YAAP_ERROR("pg_yaap: invalid successors slice on EventSpec %u", id);
-				for (uint32_t j = 0; j < es.successors.count; ++j)
+				for (const EventId succ : succ_ids)
 				{
-					const EventId succ = succ_ids[j];
 					if (succ >= count)
 						YAAP_ERROR("pg_yaap: EventSpec %u successor %u out of range", id, succ);
 					successors[edge_cursor++] = succ;

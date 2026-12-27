@@ -111,6 +111,9 @@ PhysicalTypeForCppType() noexcept
 		return PhysicalType::INVALID;
 }
 
+template <typename T>
+concept ColumnVectorElement = (PhysicalTypeForCppType<T>() != PhysicalType::INVALID);
+
 /*
  * Self-contained vectorized column (DuckDB Vector + Velox BaseVector/FlatVector
  * hybrid) owning or sharing its primary value buffer, lazy null bitmap,
@@ -209,11 +212,10 @@ public:
 								  uint16_t preserve_rows = 0,
 								  bool zero_on_fresh = false);
 
-	template <typename T>
+	template <ColumnVectorElement T>
 	inline T *EnsureWritableFlat(uint16_t preserve_rows = 0, bool zero_on_fresh = false)
 	{
 		constexpr PhysicalType kBank = PhysicalTypeForCppType<T>();
-		static_assert(kBank != PhysicalType::INVALID, "Unsupported ColumnVector element type");
 		if (__builtin_expect(ptype_ == kBank &&
 							 encoding_ == VecEncodingKind::FLAT &&
 							 data_buf_.IsUnique(), 1))
@@ -223,7 +225,7 @@ public:
 		return static_cast<T *>(EnsureWritableFlatBytes(kBank, preserve_rows, zero_on_fresh));
 	}
 
-	template <typename T>
+	template <ColumnVectorElement T>
 	inline const T *TryFlatData() const noexcept
 	{
 		constexpr PhysicalType kBank = PhysicalTypeForCppType<T>();
@@ -234,7 +236,7 @@ public:
 
 	/* Returns read-only payload buffer for FLAT or DICTIONARY (underlying dict domain) vectors
 	 * without triggering Copy-on-Write on shared buffers. */
-	template <typename T>
+	template <ColumnVectorElement T>
 	inline const T *TryPayloadData() const noexcept
 	{
 		constexpr PhysicalType kBank = PhysicalTypeForCppType<T>();
@@ -245,11 +247,10 @@ public:
 
 	/* Returns read-only flat data pointer without triggering Copy-on-Write on
 	 * shared FLAT buffers; flattens DICTIONARY/CONSTANT if needed. */
-	template <typename T>
+	template <ColumnVectorElement T>
 	inline const T *ReadFlat(uint16_t logical_count = kDefaultChunkCapacity)
 	{
 		constexpr PhysicalType kBank = PhysicalTypeForCppType<T>();
-		static_assert(kBank != PhysicalType::INVALID, "Unsupported ColumnVector element type");
 		if (__builtin_expect(ptype_ == kBank &&
 							 encoding_ == VecEncodingKind::FLAT &&
 							 data_buf_ != nullptr, 1))
@@ -401,7 +402,7 @@ public:
 	UnifiedVectorView ToUnifiedView() const noexcept;
 
 	/* ---- Typed Row Getters (decode FLAT / CONSTANT / DICTIONARY transparently) ---- */
-	template <typename T>
+	template <ColumnVectorElement T>
 	inline T GetValue(uint16_t row_idx) const noexcept
 	{
 		if (__builtin_expect(encoding_ == VecEncodingKind::CONSTANT, 0))

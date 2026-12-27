@@ -842,9 +842,7 @@ struct OpDescriptor {
 	} body;
 };
 
-static_assert(std::is_trivially_copyable_v<OpDescriptor>,
-              "OpDescriptor must be trivially copyable for CompiledPlanArena");
-static_assert(std::is_standard_layout_v<OpDescriptor>,
-              "OpDescriptor must be standard-layout for CompiledPlanArena");
+static_assert(yaap::core::RelocatablePod<OpDescriptor>,
+              "OpDescriptor must be relocatable POD for CompiledPlanArena");
 
 }  // namespace pg_yaap::pipeline

@@ -612,8 +612,9 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				/* Another completed RUN may have grown the shared TDC. The shared
 				 * root is authoritative, not this task's earlier wrapper snapshot. */
 				global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
-				for (uint32_t cur = row_idx; cur < batch_end; ++cur, row_idx = cur)
+				for (uint32_t cur = row_idx; cur < batch_end; ++cur)
 				{
+					row_idx = cur;
 					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, cur);
 					while (TdcNeedsGrowForStoredRow(global.right_layout,
 							global.build_rows,
@@ -633,6 +634,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						YAAP_ERROR("pg_yaap: cross product global build row capacity exceeded during combine");
 					CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
 				}
+				row_idx = batch_end;
 			
 					},
 			[&]() {

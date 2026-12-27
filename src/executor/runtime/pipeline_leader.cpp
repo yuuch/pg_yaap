@@ -32,6 +32,7 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#include "common/pg_interrupts.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
@@ -279,8 +280,8 @@ FormatEpochPipelineStats(const void *plan_base,
 	if (plan_base == nullptr || plan_bytes < sizeof(CompiledPlanHeader) || control == nullptr)
 		return;
 	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
+	const auto pipelines = hdr->pipelines.ResolveSpan(plan_base, plan_bytes);
+	const auto stages = hdr->stages.ResolveSpan(plan_base, plan_bytes);
 	auto *stage_slots = (dsa != nullptr && DsaPointerIsValid(control->stage_slots_root))
 		? static_cast<StageExecSlot *>(dsa_get_address(dsa, control->stage_slots_root))
 		: nullptr;
@@ -288,9 +289,8 @@ FormatEpochPipelineStats(const void *plan_base,
 		? static_cast<SharedChannelState *>(dsa_get_address(dsa, control->shared_channels_root))
 		: nullptr;
 	char num_buf[128];
-	for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
+	for (const PipelineSpec &ps : pipelines)
 	{
-		const PipelineSpec &ps = pipelines[p];
 		if (ps.stage_count == 0)
 			continue;
 		if (include_epoch_header)
@@ -1130,7 +1130,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				error_control = static_cast<PipelineSharedControl *>(shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, false));
 		}
 		cleanup.control = error_control;
-		HOLD_INTERRUPTS();
+		pg_yaap::HoldInterrupts();
 		SignalShutdownAndWaitRaw(cleanup, true);
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		cleanup.control = nullptr;
@@ -1150,7 +1150,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		 * never pfree(). leader_mcxt is a child of the caller's context
 		 * and dies on AbortCurrentTransaction / ExecutorEnd cleanup.
 		 */
-		RESUME_INTERRUPTS();
+		pg_yaap::ResumeInterrupts();
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();

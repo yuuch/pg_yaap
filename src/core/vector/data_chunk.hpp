@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -56,6 +57,13 @@ struct SelectionVector {
 	inline const uint16_t *data() const noexcept
 	{
 		return buf ? buf.as<const uint16_t>() : nullptr;
+	}
+
+	inline std::span<const uint16_t> view() const noexcept
+	{
+		const uint16_t *ptr = data();
+		return (ptr != nullptr && count > 0) ? std::span<const uint16_t>{ptr, count}
+											 : std::span<const uint16_t>{};
 	}
 
 	inline uint16_t *mutable_data(VectorBufferPool &pool,
@@ -321,6 +329,12 @@ public:
 		has_selection = true;
 	}
 
+	inline void set_selection(std::span<const uint16_t> rows)
+	{
+		assert(rows.size() <= Capacity);
+		set_selection(rows.data(), static_cast<uint16_t>(rows.size()));
+	}
+
 	inline void clear_selection() noexcept
 	{
 		has_selection = false;
@@ -445,7 +459,7 @@ public:
 				columns_[i].DeepCopyFrom(other.columns_[i], other.count);
 		}
 		if (other.has_selection)
-			set_selection(other.sel.data(), other.sel.count);
+			set_selection(other.sel.view());
 		else
 			clear_selection();
 	}
