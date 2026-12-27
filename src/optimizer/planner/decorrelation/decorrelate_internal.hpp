@@ -53,6 +53,15 @@ void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator> &op,
 										   const std::set<size_t> &outer_tables,
 										   std::vector<std::unique_ptr<Expression>> &extracted);
 
+bool CanUnwrapGuardedOuterPredicates(const LogicalOperator *op,
+									 const std::set<size_t> &outer_tables,
+									 bool &saw_guarded_case,
+									 bool &saw_outer_guard);
+
+void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator> &op,
+								  const std::set<size_t> &outer_tables,
+								  std::vector<std::unique_ptr<Expression>> &extracted);
+
 void CapUncorrelatedCrossArmsUnderLimit(std::unique_ptr<LogicalOperator> &op, int64_t limit_val);
 
 void CollectOuterColumnDescriptors(const LogicalOperator *op,

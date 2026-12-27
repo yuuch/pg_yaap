@@ -199,6 +199,19 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 				for (const auto &e : proj->expressions)
 					CollectReferencedTables(e.get(), child_req);
 			}
+			else if (proj->guards.preserve_throwing_expressions)
+			{
+				for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
+				{
+					const auto &e = proj->expressions[idx];
+					if (proj->guards.IsPinned(idx) ||
+						!IsGuaranteedNonThrowingOptimizerExpr(e.get()) ||
+						ProjectionExprRefsThrowingWindow(e.get(), proj->children[0].get()))
+					{
+						CollectReferencedTables(e.get(), child_req);
+					}
+				}
+			}
 			BoundUnusedDuplicateInsensitiveBranches(
 				node->children[0], child_req, correlated_outer_tables, changed);
 			return;
