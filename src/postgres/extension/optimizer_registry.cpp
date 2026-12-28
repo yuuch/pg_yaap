@@ -229,6 +229,14 @@ TryBuildOptimizerPlanCpp(Query *parse,
 {
 	try
 	{
+		struct PlanCacheResetOnFailureGuard {
+			bool active = false;
+			~PlanCacheResetOnFailureGuard() noexcept
+			{
+				if (active)
+					MaybeResetOptimizerPlanCacheMemoryContext();
+			}
+		} plan_cache_reset_guard;
 		auto registered = std::make_unique<RegisteredOptimizerPlan>();
 		auto &bundle = registered->bundle;
 		auto &host_meta = registered->host_meta;
@@ -333,9 +341,11 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		}
 		if (cap.used_live_heap_sample)
 			host_meta.transient_plan = true;
+		MemoryContext plan_cache_mcxt = GetOptimizerPlanCacheMemoryContext();
+		plan_cache_reset_guard.active = true;
 		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
 			&yaap::postgres::PgChunkAllocatorOps(),
-			GetOptimizerPlanCacheMemoryContext());
+			plan_cache_mcxt);
 		PrunedScanPartitionMap plan_pruned_parts;
 		const bool has_part_scans = PlanHasPartitionedTableScan(bundle.physical_plan.root.get());
 		if (has_part_scans)
@@ -373,7 +383,12 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			});
 		}
 		*out_plan_id = RegisterOwnedOptimizerPlan(std::move(registered), owner_mcxt);
-		return (*out_plan_id != 0) ? BuildPlanOutcome::BUILT : BuildPlanOutcome::FATAL_ERROR;
+		if (*out_plan_id != 0)
+		{
+			plan_cache_reset_guard.active = false;
+			return BuildPlanOutcome::BUILT;
+		}
+		return BuildPlanOutcome::FATAL_ERROR;
 	}
 	catch (yaap::postgres::PgKernelErrorException &e)
 	{

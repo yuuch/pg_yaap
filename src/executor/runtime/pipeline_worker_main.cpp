@@ -139,7 +139,16 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 	Assert(worker_index >= 0);
 
+	/*
+	 * ParallelWorkerMain runs pg_yaap_parallel_worker_main strictly inside the
+	 * restored parallel transaction (TopTransactionContext) and never commits
+	 * mid-entry. Parenting worker_mcxt under prev_mcxt relies on that invariant
+	 * so transaction/worker cleanup reclaims it (and child epoch_mcxt) if an
+	 * error exits via PG_RE_THROW() before MemoryContextDelete(worker_mcxt).
+	 */
+	Assert(IsTransactionState());
 	MemoryContext prev_mcxt = CurrentMemoryContext;
+	Assert(prev_mcxt != nullptr && prev_mcxt != TopMemoryContext);
 	MemoryContext worker_mcxt = AllocSetContextCreate(prev_mcxt,
 	                                                 "pg_yaap worker",
 	                                                 ALLOCSET_DEFAULT_SIZES);
