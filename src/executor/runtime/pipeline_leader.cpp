@@ -96,16 +96,18 @@ SignalShutdownAndWaitRaw(LeaderCleanupState &cleanup,
 						 bool terminate_workers = false)
 {
 	if (cleanup.control != nullptr)
-		pg_atomic_write_u32(&cleanup.control->shutdown_requested, 1u);
+		pg_atomic_write_membarrier_u32(&cleanup.control->shutdown_requested, 1u);
 
 	if (cleanup.parallel_context != nullptr)
 	{
+		/* Wake idle workers directly even on the forced-termination path so
+		 * WaitLatch sleepers observe shutdown_requested immediately without
+		 * waiting for Postmaster SIGTERM relay; DestroyParallelContext then
+		 * detaches error queues and waits synchronously for all workers to exit. */
+		if (cleanup.handles != nullptr)
+			WakeStartedWorkers(*cleanup.handles);
 		if (!terminate_workers)
-		{
-			if (cleanup.handles != nullptr)
-				WakeStartedWorkers(*cleanup.handles);
 			WaitForParallelWorkersToFinish(cleanup.parallel_context);
-		}
 		DestroyParallelContext(cleanup.parallel_context);
 		cleanup.parallel_context = nullptr;
 	}

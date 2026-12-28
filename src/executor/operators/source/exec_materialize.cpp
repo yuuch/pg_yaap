@@ -535,7 +535,8 @@ ExecMaterialize::ReleaseAfterConsumerRun(ExecCtx &ctx)
 		return;
 	}
 	const uint32_t prev = pg_atomic_fetch_sub_u32(&shared->remaining_consumers, 1);
-	Assert(prev > 0);
+	if (prev == 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap: materialize remaining_consumers underflow");
 	if (prev != 1)
 		return;
 	RetireMaterializeShared(ctx, payload_dp);

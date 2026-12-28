@@ -439,7 +439,13 @@ TaskScheduler::AdvanceSourceWave(EventId id)
 bool
 TaskScheduler::Activate(EventId id)
 {
+	if (id >= ctx_.control->event_count) [[unlikely]]
+		YAAP_ERROR("pg_yaap: Activate event_id %u out of range (%u)",
+		           id, ctx_.control->event_count);
 	auto &event = events_[id];
+	if (event.phase != SharedEventPhase::WAITING || event.dependencies_remaining != 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap: invalid event activation transition on event %u (phase=%u, deps=%u)",
+		           id, static_cast<unsigned>(event.phase), event.dependencies_remaining);
 	const uint32_t trace_pid = event.pipeline_id >= 0
 		? static_cast<uint32_t>(event.pipeline_id)
 		: YAAP_TRACE_INVALID_ID;
@@ -645,7 +651,18 @@ TaskScheduler::Activate(EventId id)
 void
 TaskScheduler::FinishEvent(EventId id)
 {
+	if (id >= ctx_.control->event_count) [[unlikely]]
+		YAAP_ERROR("pg_yaap: FinishEvent event_id %u out of range (%u)",
+		           id, ctx_.control->event_count);
 	auto &event = events_[id];
+	if (event.phase != SharedEventPhase::RUNNING) [[unlikely]]
+		YAAP_ERROR("pg_yaap: invalid event finish transition on event %u (phase=%u)",
+		           id, static_cast<unsigned>(event.phase));
+	const uint32_t rem_tasks = pg_atomic_read_membarrier_u32(&event.tasks_remaining);
+	const uint32_t inflight_tasks = pg_atomic_read_membarrier_u32(&event.tasks_in_flight);
+	if (rem_tasks != 0 || inflight_tasks != 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap: finishing event %u with active tasks (remaining=%u, in_flight=%u)",
+		           id, rem_tasks, inflight_tasks);
 	const uint32_t trace_pid = event.pipeline_id >= 0
 		? static_cast<uint32_t>(event.pipeline_id)
 		: YAAP_TRACE_INVALID_ID;
@@ -680,11 +697,17 @@ TaskScheduler::FinishEvent(EventId id)
 	}
 	for (uint32_t j = 0; j < event.successor_count; ++j)
 	{
-		auto &next = events_[successors_[event.successor_offset + j]];
-		Assert(next.dependencies_remaining > 0 && next.phase == SharedEventPhase::WAITING);
+		const EventId succ_id = successors_[event.successor_offset + j];
+		auto &next = events_[succ_id];
+		if (next.dependencies_remaining == 0 || next.phase != SharedEventPhase::WAITING) [[unlikely]]
+			YAAP_ERROR("pg_yaap: invalid successor state on event %u from %u (phase=%u, deps=%u)",
+			           succ_id, id, static_cast<unsigned>(next.phase), next.dependencies_remaining);
 		--next.dependencies_remaining;
 	}
-	if (pg_atomic_sub_fetch_u32(&ctx_.control->events_remaining, 1) == 0)
+	const uint32_t prev_events_rem = pg_atomic_fetch_sub_u32(&ctx_.control->events_remaining, 1);
+	if (prev_events_rem == 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap: events_remaining underflow on event %u", id);
+	if (prev_events_rem == 1)
 		WakeProcessCached(ctx_.control->leader_pid, ctx_.control->leader_proc);
 }
 
@@ -754,130 +777,158 @@ bool
 TaskScheduler::Advance()
 {
 	auto *control = ctx_.control;
-	if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&control->epoch_state)) ||
-		pg_atomic_read_u32(&control->events_remaining) == 0 || Stopping(control))
-		return false;
-	uint32_t expected = 0;
-	if (!pg_atomic_compare_exchange_u32(&control->scheduler_busy, &expected, 1))
-		return false;
-
 	volatile bool progress = false;
-	PG_TRY();
+
+	for (;;)
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
-		const uint32_t total_events = control->event_count;
-		do
+		if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&control->epoch_state)) ||
+			pg_atomic_read_u32(&control->events_remaining) == 0 || Stopping(control))
+			return progress;
+		uint32_t expected = 0;
+		if (!pg_atomic_compare_exchange_u32(&control->scheduler_busy, &expected, 1))
+			return progress;
+
+		PG_TRY();
 		{
-			pg_atomic_write_membarrier_u32(&control->scheduler_dirty, 0);
-			bool changed;
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
+			const uint32_t total_events = control->event_count;
 			do
 			{
-				changed = false;
-				bool any_running = false;
-				uint32_t running_concurrency = 0;
-				for (EventId id = 0; id < total_events && !Stopping(control); ++id)
+				pg_atomic_write_membarrier_u32(&control->scheduler_dirty, 0);
+				bool changed;
+				do
 				{
-					auto &event = events_[id];
-					if (event.phase == SharedEventPhase::WAITING &&
-						event.dependencies_remaining == 0 &&
-						event.action != EventAction::PIPELINE_RUN)
+					changed = false;
+					bool any_running = false;
+					uint32_t running_concurrency = 0;
+					for (EventId id = 0; id < total_events && !Stopping(control); ++id)
 					{
-						changed |= Activate(id);
-					}
-					if (event.phase == SharedEventPhase::RUNNING &&
-						pg_atomic_read_membarrier_u32(&event.tasks_remaining) == 0)
-					{
-						if (event.action == EventAction::OPERATOR_WORK && AdvanceOperatorWorkWave(id))
-						{
-							changed = true;
-						}
-						else if (event.action == EventAction::PIPELINE_RUN && AdvanceSourceWave(id))
-						{
-							changed = true;
-						}
-						else
-						{
-							FinishEvent(id);
-							changed = true;
-						}
-					}
-					if (event.phase == SharedEventPhase::RUNNING)
-					{
-						any_running = true;
-						running_concurrency += event.max_concurrency;
-					}
-				}
-
-				const bool over_soft_memory = PipelineMemoryOverSoftLimit(ctx_.dsa, control);
-				const bool can_admit_run = !Stopping(control) &&
-					(!any_running ||
-					 (control->active_exclusive_run == INVALID_EVENT_ID &&
-					  !over_soft_memory &&
-					  running_concurrency < worker_budget));
-
-				if (can_admit_run)
-				{
-					/* Explicit topological drain-first priority (smallest
-					 * distance_to_sink first via drain_order_). */
-					for (uint32_t ord = 0; ord < total_events && !Stopping(control); ++ord)
-					{
-						const EventId id = (drain_order_ != nullptr)
-							? drain_order_[ord]
-							: static_cast<EventId>(total_events - 1u - ord);
 						auto &event = events_[id];
-						if (event.phase != SharedEventPhase::WAITING ||
-							event.dependencies_remaining != 0 ||
-							event.action != EventAction::PIPELINE_RUN ||
-							event.pipeline_id < 0)
-							continue;
-
-						const Pipeline *candidate =
-							pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id));
-						const bool candidate_exclusive =
-							candidate != nullptr && PipelineNeedsExclusiveRun(*candidate);
-						if (candidate_exclusive && any_running)
-							continue;
-
-						if (Activate(id))
+						if (event.phase == SharedEventPhase::WAITING &&
+							event.dependencies_remaining == 0 &&
+							event.action != EventAction::PIPELINE_RUN)
 						{
-							changed = true;
-							if (event.phase == SharedEventPhase::RUNNING &&
-							    pg_atomic_read_membarrier_u32(&event.tasks_remaining) > 0)
+							changed |= Activate(id);
+						}
+						if (event.phase == SharedEventPhase::RUNNING &&
+							pg_atomic_read_membarrier_u32(&event.tasks_remaining) == 0)
+						{
+							if (event.action == EventAction::OPERATOR_WORK && AdvanceOperatorWorkWave(id))
 							{
-								any_running = true;
-								running_concurrency += event.max_concurrency;
-								if (candidate_exclusive || over_soft_memory ||
-								    running_concurrency >= worker_budget)
-									break;
+								changed = true;
+							}
+							else if (event.action == EventAction::PIPELINE_RUN && AdvanceSourceWave(id))
+							{
+								changed = true;
+							}
+							else
+							{
+								FinishEvent(id);
+								changed = true;
+							}
+						}
+						if (event.phase == SharedEventPhase::RUNNING)
+						{
+							any_running = true;
+							running_concurrency += event.max_concurrency;
+						}
+					}
+
+					const bool over_soft_memory = PipelineMemoryOverSoftLimit(ctx_.dsa, control);
+					const bool can_admit_run = !Stopping(control) &&
+						(!any_running ||
+						 (control->active_exclusive_run == INVALID_EVENT_ID &&
+						  !over_soft_memory &&
+						  running_concurrency < worker_budget));
+
+					if (can_admit_run)
+					{
+						/* Explicit topological drain-first priority (smallest
+						 * distance_to_sink first via drain_order_). */
+						for (uint32_t ord = 0; ord < total_events && !Stopping(control); ++ord)
+						{
+							const EventId id = (drain_order_ != nullptr)
+								? drain_order_[ord]
+								: static_cast<EventId>(total_events - 1u - ord);
+							auto &event = events_[id];
+							if (event.phase != SharedEventPhase::WAITING ||
+								event.dependencies_remaining != 0 ||
+								event.action != EventAction::PIPELINE_RUN ||
+								event.pipeline_id < 0)
+								continue;
+
+							const Pipeline *candidate =
+								pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id));
+							const bool candidate_exclusive =
+								candidate != nullptr && PipelineNeedsExclusiveRun(*candidate);
+							if (candidate_exclusive && any_running)
+								continue;
+
+							if (Activate(id))
+							{
+								changed = true;
+								if (event.phase == SharedEventPhase::RUNNING &&
+								    pg_atomic_read_membarrier_u32(&event.tasks_remaining) > 0)
+								{
+									any_running = true;
+									running_concurrency += event.max_concurrency;
+									if (candidate_exclusive || over_soft_memory ||
+									    running_concurrency >= worker_budget)
+										break;
+								}
 							}
 						}
 					}
-				}
-				progress |= changed;
-			} while (changed && !Stopping(control));
-			progress |= DispatchReadyTasks();
-		} while (!Stopping(control) &&
-		         pg_atomic_exchange_u32(&control->scheduler_dirty, 0) != 0);
-		});
-	}
-	PG_CATCH();
-	{
-		pg_atomic_write_membarrier_u32(&control->shutdown_requested, 1);
+					progress |= changed;
+				} while (changed && !Stopping(control));
+				progress |= DispatchReadyTasks();
+			} while (!Stopping(control) &&
+			         pg_atomic_exchange_u32(&control->scheduler_dirty, 0) != 0);
+			});
+		}
+		PG_CATCH();
+		{
+			if (control->active_exclusive_run != INVALID_EVENT_ID)
+				control->active_exclusive_run = INVALID_EVENT_ID;
+			pg_atomic_write_membarrier_u32(&control->shutdown_requested, 1);
+			pg_atomic_write_membarrier_u32(&control->scheduler_busy, 0);
+			queue_.WakeRegisteredWorkers();
+			WakeProcessCached(control->leader_pid, control->leader_proc);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		pg_atomic_write_membarrier_u32(&control->scheduler_busy, 0);
-		PG_RE_THROW();
+
+		/* Close the dirty-publication vs. busy-release window: if a worker set
+		 * scheduler_dirty after our final exchange(scheduler_dirty, 0) == 0 but
+		 * before scheduler_busy dropped to 0, that worker lost the CAS on
+		 * scheduler_busy and may have gone to sleep (and a non-participating
+		 * leader does not re-call Advance() before WaitLatch). Re-check dirty
+		 * after the full barrier above and iteratively re-acquire ownership. */
+		if (Stopping(control) ||
+		    !EpochStateIsActive(pg_atomic_read_membarrier_u32(&control->epoch_state)) ||
+		    pg_atomic_read_u32(&control->events_remaining) == 0 ||
+		    pg_atomic_read_membarrier_u32(&control->scheduler_dirty) == 0)
+			break;
 	}
-	PG_END_TRY();
-	pg_atomic_write_membarrier_u32(&control->scheduler_busy, 0);
 	return progress;
 }
 
 void
 TaskScheduler::CompleteTask(EventId id)
 {
+	if (id >= ctx_.control->event_count) [[unlikely]]
+		YAAP_ERROR("pg_yaap: CompleteTask event_id %u out of range (%u)",
+		           id, ctx_.control->event_count);
 	auto &event = events_[id];
-	const uint32_t in_flight = pg_atomic_sub_fetch_u32(&event.tasks_in_flight, 1);
-	const uint32_t rem = pg_atomic_sub_fetch_u32(&event.tasks_remaining, 1);
+	const uint32_t prev_in_flight = pg_atomic_fetch_sub_u32(&event.tasks_in_flight, 1);
+	const uint32_t prev_rem = pg_atomic_fetch_sub_u32(&event.tasks_remaining, 1);
+	if (prev_in_flight == 0 || prev_rem == 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap: CompleteTask counter underflow on event %u (prev_in_flight=%u, prev_rem=%u)",
+		           id, prev_in_flight, prev_rem);
+	const uint32_t in_flight = prev_in_flight - 1u;
+	const uint32_t rem = prev_rem - 1u;
 	if (rem == 0 || rem > in_flight)
 	{
 		pg_atomic_write_membarrier_u32(&ctx_.control->scheduler_dirty, 1);

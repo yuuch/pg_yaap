@@ -15,12 +15,18 @@ extern "C" {
 
 static PGPROC processes[3];
 static int wake_count[3];
+static pg_atomic_uint32 *g_shared_latches = nullptr;
 extern "C" PGPROC *BackendPidGetProc(int pid) {
     return pid >= 11 && pid <= 13 ? &processes[pid - 11] : nullptr;
 }
 extern "C" void SetLatch(Latch *latch) {
-    for (int i = 0; i < 3; ++i)
-        if (latch == &processes[i].procLatch) ++wake_count[i];
+    for (int i = 0; i < 3; ++i) {
+        if (latch == &processes[i].procLatch) {
+            ++wake_count[i];
+            if (g_shared_latches != nullptr)
+                pg_atomic_write_membarrier_u32(&g_shared_latches[i], 1);
+        }
+    }
 }
 extern "C" void ExceptionalCondition(const char *, const char *, int) { abort(); }
 extern "C" bool errstart_cold(int, const char *) { abort(); }
@@ -165,5 +171,99 @@ int main()
     assert(q->TryPop(&out) && out.pipeline_id == 42);
 
     assert(munmap(mem, many_bytes) == 0);
+
+    // Timeout-free Dekker sleep/wakeup race test across forked processes:
+    // Workers block strictly on SetLatch without any polling timeout fallback,
+    // verifying that `queue not empty => a worker wakes or rechecks` holds
+    // across tens of thousands of empty -> non-empty transitions.
+    constexpr uint32_t race_count = 30000;
+    struct RaceShared {
+        pg_atomic_uint32 latches[3];
+        pg_atomic_uint32 consumed;
+        pg_atomic_uint64 checksum;
+    };
+    const size_t q_race_bytes = DsmTaskQueue::EstimateSize(64, 3);
+    const size_t race_total_bytes = MAXALIGN(q_race_bytes) +
+                                    MAXALIGN(sizeof(RaceShared)) +
+                                    sizeof(pg_atomic_uint32) * race_count;
+    void *race_mem = mmap(nullptr, race_total_bytes, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANON, -1, 0);
+    assert(race_mem != MAP_FAILED);
+    auto *q_race = DsmTaskQueue::InitInPlace(race_mem, 64, 3);
+    auto *race_shared = reinterpret_cast<RaceShared *>(
+        static_cast<char *>(race_mem) + MAXALIGN(q_race_bytes));
+    auto *seen_race = reinterpret_cast<pg_atomic_uint32 *>(
+        reinterpret_cast<char *>(race_shared) + MAXALIGN(sizeof(RaceShared)));
+    for (int i = 0; i < 3; ++i)
+        pg_atomic_init_u32(&race_shared->latches[i], 0);
+    pg_atomic_init_u32(&race_shared->consumed, 0);
+    pg_atomic_init_u64(&race_shared->checksum, 0);
+    for (uint32_t i = 0; i < race_count; ++i)
+        pg_atomic_init_u32(&seen_race[i], 0);
+
+    g_shared_latches = race_shared->latches;
+    const pid_t race_pids[] = {11, 12, 13};
+    q_race->RegisterWorkerPids(race_pids, 3);
+    q_race->EnableSleepTracking();
+
+    pid_t race_kids[3];
+    for (int consumer = 0; consumer < 3; ++consumer) {
+        race_kids[consumer] = fork();
+        assert(race_kids[consumer] >= 0);
+        if (race_kids[consumer] == 0) {
+            auto *attached = DsmTaskQueue::AttachInPlace(race_mem);
+            TaskDescriptor popped{};
+            for (;;) {
+                pg_atomic_write_membarrier_u32(&race_shared->latches[consumer], 0);
+                if (attached->TryPop(&popped)) {
+                    if (popped.pipeline_id == UINT32_MAX) {
+                        attached->WakeRegisteredWorkers();
+                        break;
+                    }
+                    const uint32_t id = popped.pipeline_id;
+                    assert(id < race_count);
+                    uint32_t exp = 0;
+                    assert(pg_atomic_compare_exchange_u32(&seen_race[id], &exp, 1));
+                    pg_atomic_fetch_add_u64(&race_shared->checksum, id);
+                    pg_atomic_fetch_add_u32(&race_shared->consumed, 1);
+                    continue;
+                }
+                attached->SetWorkerSleeping(static_cast<uint32_t>(consumer), true);
+                if (attached->HasPendingTasks()) {
+                    attached->SetWorkerSleeping(static_cast<uint32_t>(consumer), false);
+                    continue;
+                }
+                while (pg_atomic_read_membarrier_u32(&race_shared->latches[consumer]) == 0)
+                    sched_yield();
+                attached->SetWorkerSleeping(static_cast<uint32_t>(consumer), false);
+            }
+            _exit(0);
+        }
+    }
+
+    for (uint32_t i = 0; i < race_count; ++i) {
+        if ((i & 3u) == 0) {
+            while (pg_atomic_read_u32(&race_shared->consumed) < i)
+                sched_yield();
+        }
+        while (!q_race->TryPush(descriptor(i & 63u, i), false))
+            sched_yield();
+        q_race->WakeIdleWorkers(1);
+    }
+    while (pg_atomic_read_u32(&race_shared->consumed) < race_count)
+        sched_yield();
+    for (int i = 0; i < 3; ++i) {
+        while (!q_race->TryPush(descriptor(0, UINT32_MAX), false))
+            sched_yield();
+        q_race->WakeRegisteredWorkers();
+    }
+    for (pid_t kid : race_kids)
+        wait_ok(kid);
+    g_shared_latches = nullptr;
+
+    assert(pg_atomic_read_u32(&race_shared->consumed) == race_count);
+    assert(pg_atomic_read_u64(&race_shared->checksum) ==
+           static_cast<uint64_t>(race_count) * (race_count - 1) / 2);
+    assert(munmap(race_mem, race_total_bytes) == 0);
     return 0;
 }
