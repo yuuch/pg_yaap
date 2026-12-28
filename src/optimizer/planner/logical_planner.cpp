@@ -9,6 +9,7 @@
 #include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/constant_propagation.hpp"
 #include "optimizer/rewrite/mark_join_normalization.hpp"
+#include "optimizer/rewrite/semi_join_simplification.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <cstddef>
@@ -98,7 +99,12 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		if (!lifted_replacements.empty()) {
 			RemapPlanColumnBindings(plan.get(), lifted_replacements);
 		}
-		if (prep_changed || !lifted_replacements.empty()) {
+		bool bound_changed = false;
+		BoundAllSemiAntiMarkUnusedBranches(plan, bound_changed);
+		if (bound_changed) {
+			iteration_changed = true;
+		}
+		if (prep_changed || !lifted_replacements.empty() || bound_changed) {
 			plan = PruneUnusedColumnsInPlan(std::move(plan));
 			cardinality_estimator.Estimate(*plan);
 		}

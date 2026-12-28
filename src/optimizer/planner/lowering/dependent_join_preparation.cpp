@@ -949,11 +949,7 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		for (auto &cond : join->conditions) {
 			RemapExpressionBindings(cond.get(), replacements);
 		}
-		RemapPlanColumnBindings(plan->children[0].get(), replacements);
-		RemapPlanColumnBindings(plan->children[1].get(), replacements);
 	}
-
-	BoundSemiAntiMarkUnusedBranchesOnNode(plan, hoistable_outer_tables, changed);
 
 	if (!dependent_join->has_branch_guard &&
 		join->join_type != JOIN_MARK &&

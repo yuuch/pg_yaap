@@ -34,6 +34,7 @@
 
 #include "eval/eval_batch.hpp"
 #include "optimizer/planner/lowering/dependent_join_preparation.hpp"
+#include "optimizer/rewrite/semi_join_simplification.hpp"
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/expression.hpp"
@@ -8524,11 +8525,11 @@ TestSqlsmithRun52136697312Remediation()
 		return g;
 	};
 
-	/* #246: PrepareDependentJoinsForDecorrelation must remap children through
-	 * pending lifted_replacements before BoundSemiAntiMarkUnusedBranchesOnNode
-	 * runs on an enclosing JOIN_MARK. Otherwise a RIGHT JOIN nullable side
-	 * (sample_0) referenced only via the lifted lateral binding (subq_1.c2 ->
-	 * sample_0.val) looks unused and gets dropped. */
+	/* #246: PrepareDependentJoinsForDecorrelation records lifted_replacements;
+	 * BoundAllSemiAntiMarkUnusedBranches must run after RemapPlanColumnBindings
+	 * has resolved them so a RIGHT JOIN nullable side (sample_0) referenced
+	 * only via the lifted lateral binding (subq_1.c2 -> sample_0.val) is not
+	 * treated as unused and dropped. */
 	{
 		auto outer = make_int_get(0, "subq_0", 1);
 		auto sample_0 = make_int_get(2, "sample_0", 3);
@@ -8586,6 +8587,7 @@ TestSqlsmithRun52136697312Remediation()
 		if (!replacements.empty()) {
 			yaap::RemapPlanColumnBindings(plan.get(), replacements);
 		}
+		yaap::BoundAllSemiAntiMarkUnusedBranches(plan, changed);
 		assert(plan != nullptr);
 		std::set<size_t> right_exposed;
 		yaap::CollectExposedOutputTables(plan->children[1].get(), right_exposed);
@@ -8641,6 +8643,7 @@ TestSqlsmithRun52136697312Remediation()
 		if (!replacements.empty()) {
 			yaap::RemapPlanColumnBindings(plan.get(), replacements);
 		}
+		yaap::BoundAllSemiAntiMarkUnusedBranches(plan, changed);
 		assert(plan != nullptr);
 		assert(plan->children[1]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		const auto *p12 = static_cast<const yaap::LogicalProjection *>(plan->children[1].get());
