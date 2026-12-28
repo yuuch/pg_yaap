@@ -4,7 +4,7 @@
 
 <h1 align="center">pg_yaap</h1>
 
-<p align="center"><sub>YET ANOTHER ANALYTIC PROCESSING</sub></p>
+<p align="center"><sub>YET ANOTHER ANALYTICAL PROCESSING ENGINE</sub></p>
 
 <h2 align="center">Yet another. Unlike any other.</h2>
 
