@@ -826,7 +826,10 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 					{
 						if (yaap::core::DecimalClassify(w) == yaap::core::DecimalSpecial::kNaN)
 							return false;
-						out_datum = NumericGetDatum(MakePgNumericSpecial(yaap::core::DecimalClassify(w)));
+						const auto kind = yaap::core::DecimalClassify(w);
+						out_datum = InvokePgKernelCall([&]() {
+							return NumericGetDatum(MakePgNumericSpecial(kind));
+						});
 						return true;
 					}
 					out_datum = EncodeWideDecimalDatum(w, vt.scale);
@@ -839,10 +842,15 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 					{
 						if (yaap::core::DecimalClassify(iv) == yaap::core::DecimalSpecial::kNaN)
 							return false;
-						out_datum = NumericGetDatum(MakePgNumericSpecial(yaap::core::DecimalClassify(iv)));
+						const auto kind = yaap::core::DecimalClassify(iv);
+						out_datum = InvokePgKernelCall([&]() {
+							return NumericGetDatum(MakePgNumericSpecial(kind));
+						});
 						return true;
 					}
-					out_datum = NumericGetDatum(::int64_div_fast_to_numeric(iv, vt.scale));
+					out_datum = InvokePgKernelCall([&]() {
+						return NumericGetDatum(::int64_div_fast_to_numeric(iv, vt.scale));
+					});
 					return true;
 				}
 				return false;
@@ -850,16 +858,21 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 			if (vt.id == LogicalTypeId::VARNUMERIC && val.HasRawBytes())
 			{
 				const std::string &b = val.GetRawBytes();
-				bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
-				SET_VARSIZE(res, VARHDRSZ + b.size());
-				if (!b.empty())
-					std::memcpy(VARDATA(res), b.data(), b.size());
-				out_datum = PointerGetDatum(res);
+				out_datum = InvokePgKernelCall([&]() {
+					bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
+					SET_VARSIZE(res, VARHDRSZ + b.size());
+					if (!b.empty())
+						std::memcpy(VARDATA(res), b.data(), b.size());
+					return PointerGetDatum(res);
+				});
 				return true;
 			}
 			if (vt.IsIntegral() && val.HasInt64())
 			{
-				out_datum = NumericGetDatum(::int64_div_fast_to_numeric(val.GetInt64(), 0));
+				const int64_t iv = val.GetInt64();
+				out_datum = InvokePgKernelCall([&]() {
+					return NumericGetDatum(::int64_div_fast_to_numeric(iv, 0));
+				});
 				return true;
 			}
 			return false;
@@ -888,9 +901,12 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 		{
 			if (vt.id != LogicalTypeId::UUID || !val.HasRawBytes() || val.GetRawBytes().size() != UUID_LEN)
 				return false;
-			pg_uuid_t *u = static_cast<pg_uuid_t *>(palloc(sizeof(pg_uuid_t)));
-			std::memcpy(u->data, val.GetRawBytes().data(), UUID_LEN);
-			out_datum = UUIDPGetDatum(u);
+			const std::string &b = val.GetRawBytes();
+			out_datum = InvokePgKernelCall([&]() {
+				pg_uuid_t *u = static_cast<pg_uuid_t *>(palloc(sizeof(pg_uuid_t)));
+				std::memcpy(u->data, b.data(), UUID_LEN);
+				return UUIDPGetDatum(u);
+			});
 			return true;
 		}
 		case BYTEAOID:
@@ -898,29 +914,37 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 			if (vt.id != LogicalTypeId::VARBINARY || !val.HasRawBytes())
 				return false;
 			const std::string &b = val.GetRawBytes();
-			bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
-			SET_VARSIZE(res, VARHDRSZ + b.size());
-			if (!b.empty())
-				std::memcpy(VARDATA(res), b.data(), b.size());
-			out_datum = PointerGetDatum(res);
+			out_datum = InvokePgKernelCall([&]() {
+				bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
+				SET_VARSIZE(res, VARHDRSZ + b.size());
+				if (!b.empty())
+					std::memcpy(VARDATA(res), b.data(), b.size());
+				return PointerGetDatum(res);
+			});
 			return true;
 		}
 		case INTERVALOID:
 		{
 			if (vt.id != LogicalTypeId::INTERVAL || !val.HasRawBytes() || val.GetRawBytes().size() != 16)
 				return false;
-			char *buf = static_cast<char *>(palloc0(sizeof(Interval)));
-			std::memcpy(buf, val.GetRawBytes().data(), 16);
-			out_datum = PointerGetDatum(buf);
+			const std::string &b = val.GetRawBytes();
+			out_datum = InvokePgKernelCall([&]() {
+				char *buf = static_cast<char *>(palloc0(sizeof(Interval)));
+				std::memcpy(buf, b.data(), 16);
+				return PointerGetDatum(buf);
+			});
 			return true;
 		}
 		case TIMETZOID:
 		{
 			if (vt.id != LogicalTypeId::TIMETZ || !val.HasRawBytes() || val.GetRawBytes().size() != 12)
 				return false;
-			char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
-			std::memcpy(buf, val.GetRawBytes().data(), 12);
-			out_datum = PointerGetDatum(buf);
+			const std::string &b = val.GetRawBytes();
+			out_datum = InvokePgKernelCall([&]() {
+				char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
+				std::memcpy(buf, b.data(), 12);
+				return PointerGetDatum(buf);
+			});
 			return true;
 		}
 		case TEXTOID:
@@ -1142,10 +1166,12 @@ PgEdgeCodec::EncodeUInt8SlotDatum(const PgColumnCodecSpec &spec, uint8_t val)
 		case PgCodecKind::kChar1: return CharGetDatum(static_cast<char>(val));
 		case PgCodecKind::kBpchar:
 		{
-			BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
-			SET_VARSIZE(bp, VARHDRSZ + 1);
-			VARDATA(bp)[0] = static_cast<char>(val);
-			return PointerGetDatum(bp);
+			return InvokePgKernelCall([&]() {
+				BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
+				SET_VARSIZE(bp, VARHDRSZ + 1);
+				VARDATA(bp)[0] = static_cast<char>(val);
+				return PointerGetDatum(bp);
+			});
 		}
 		case PgCodecKind::kByValPassThrough:
 			if (spec.byval_len == 1)
@@ -1188,10 +1214,12 @@ PgEdgeCodec::EncodeInt32SlotDatum(const PgColumnCodecSpec &spec, int32_t val)
 		case PgCodecKind::kChar1:    return CharGetDatum(static_cast<char>(val));
 		case PgCodecKind::kBpchar:
 		{
-			BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
-			SET_VARSIZE(bp, VARHDRSZ + 1);
-			VARDATA(bp)[0] = static_cast<char>(val);
-			return PointerGetDatum(bp);
+			return InvokePgKernelCall([&]() {
+				BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
+				SET_VARSIZE(bp, VARHDRSZ + 1);
+				VARDATA(bp)[0] = static_cast<char>(val);
+				return PointerGetDatum(bp);
+			});
 		}
 		case PgCodecKind::kInt2:     return Int16GetDatum(static_cast<int16>(val));
 		case PgCodecKind::kDate:     return DateADTGetDatum(static_cast<DateADT>(val));
@@ -1200,7 +1228,9 @@ PgEdgeCodec::EncodeInt32SlotDatum(const PgColumnCodecSpec &spec, int32_t val)
 		case PgCodecKind::kFloat4:   return Float4GetDatum(static_cast<float>(val));
 		case PgCodecKind::kFloat8:   return Float8GetDatum(static_cast<double>(val));
 		case PgCodecKind::kNumericScaled:
-			return EncodeNumericAs(spec, ::int64_div_fast_to_numeric(val, 0));
+			return EncodeNumericAs(spec, InvokePgKernelCall([&]() {
+				return ::int64_div_fast_to_numeric(val, 0);
+			}));
 		case PgCodecKind::kByValPassThrough:
 			if (spec.byval_len == 1) return Int8GetDatum(static_cast<int8>(val));
 			if (spec.byval_len == 2) return Int16GetDatum(static_cast<int16>(val));
@@ -1221,8 +1251,15 @@ PgEdgeCodec::EncodeInt64SlotDatum(const PgColumnCodecSpec &spec, int64_t val)
 	{
 		case PgCodecKind::kNumericScaled:
 			if (yaap::core::IsDecimalSpecial(val))
-				return EncodeNumericAs(spec, MakePgNumericSpecial(yaap::core::DecimalClassify(val)));
-			return NumericGetDatum(::int64_div_fast_to_numeric(val, spec.scale));
+			{
+				const auto kind = yaap::core::DecimalClassify(val);
+				return EncodeNumericAs(spec, InvokePgKernelCall([&]() {
+					return MakePgNumericSpecial(kind);
+				}));
+			}
+			return InvokePgKernelCall([&]() {
+				return NumericGetDatum(::int64_div_fast_to_numeric(val, spec.scale));
+			});
 		case PgCodecKind::kFloat8:     return Float8GetDatum(static_cast<double>(val));
 		case PgCodecKind::kFloat4:     return Float4GetDatum(static_cast<float>(val));
 		case PgCodecKind::kBool:       return BoolGetDatum(val != 0);
@@ -1268,8 +1305,8 @@ PgEdgeCodec::EncodeScaledInt64SlotDatum(const PgColumnCodecSpec &spec,
 {
 	const int scale = (scale_override >= 0) ? scale_override : spec.scale;
 	const Numeric num_val = yaap::core::IsDecimalSpecial(val)
-		? MakePgNumericSpecial(yaap::core::DecimalClassify(val))
-		: ::int64_div_fast_to_numeric(val, scale);
+		? InvokePgKernelCall([&]() { return MakePgNumericSpecial(yaap::core::DecimalClassify(val)); })
+		: InvokePgKernelCall([&]() { return ::int64_div_fast_to_numeric(val, scale); });
 	return EncodeNumericAs(spec, num_val);
 }
 
@@ -1313,13 +1350,17 @@ PgEdgeCodec::EncodeWide128SlotDatum(const PgColumnCodecSpec &spec,
 {
 	const int scale = (scale_override >= 0) ? scale_override : spec.scale;
 	/* NaN / +/-Infinity are PostgreSQL's own; they cast like any numeric. */
-	return EncodeNumericAs(spec, WideIntToNumeric(val, scale));
+	return EncodeNumericAs(spec, InvokePgKernelCall([&]() {
+		return WideIntToNumeric(val, scale);
+	}));
 }
 
 Datum
 PgEdgeCodec::EncodeWideDecimalDatum(NumericWideInt val, int scale)
 {
-	return NumericGetDatum(WideIntToNumeric(val, scale));
+	return InvokePgKernelCall([&]() {
+		return NumericGetDatum(WideIntToNumeric(val, scale));
+	});
 }
 
 namespace {

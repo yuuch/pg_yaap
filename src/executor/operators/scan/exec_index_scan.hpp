@@ -145,8 +145,10 @@ public:
 	/* IndexTuple deformers (used by INDEX_ONLY_SCAN). */
 	DeformProgram                        idx_proj_program{};
 	DeformProgram                        idx_residual_program{};
+	DeformProgram                        idx_recheck_program{};
 	std::unique_ptr<DataChunkDeformer>   idx_proj_deformer;
 	std::unique_ptr<DataChunkDeformer>   idx_residual_deformer;
+	std::unique_ptr<DataChunkDeformer>   idx_recheck_deformer;
 
 	bool                                 deform_programs_built = false;
 

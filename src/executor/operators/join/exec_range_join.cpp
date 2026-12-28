@@ -1339,7 +1339,8 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 
 		const uint16_t probe_slot0 = preds_[0].probe_chunk_slot;
 		while (op_state.pmj_probe_logical_idx < in_logical &&
-		       out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
+		       out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+		       (out.count == 0 || !out.string_budget_reached()))
 		{
 			if (PipelineCancelRequestedEvery(ctx, op_state.pmj_probe_logical_idx))
 				break;
@@ -1452,7 +1453,8 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 	const uint32_t n_summary = static_cast<uint32_t>(op_state.summary_words.size());
 
 	while (op_state.ie_probe_idx < op_state.sorted_probe_count &&
-	       out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	       out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		if (PipelineCancelRequestedEvery(ctx, op_state.ie_probe_idx))
 			break;

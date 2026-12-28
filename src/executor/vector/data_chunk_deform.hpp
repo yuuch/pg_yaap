@@ -116,6 +116,7 @@ public:
 	void set_jit_batch_func(JitDeformBatchFunc f) { jit_batch_func_ = f; }
 	void deform_tuple_header(HeapTupleHeader tuphdr, uint32 row_idx, const DeformBindings &bindings);
 	void deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs, uint32 n, uint32 base_row_idx, const DeformBindings &bindings);
+	void deform_tuple_headers_indexed(const HeapTupleHeader *tuphdrs, const uint16_t *out_rows, uint32 n, const DeformBindings &bindings);
 	void deform_index_tuple(const IndexTupleData *itup, uint32 row_idx, const DeformBindings &bindings);
 	void deform_index_tuples_batch(const IndexTupleData *const *itups, uint32 n, uint32 base_row_idx, const DeformBindings &bindings);
 private:

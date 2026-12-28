@@ -59,7 +59,8 @@ ExecExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Ope
 		}
 	}
 
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		while (st.remaining <= 0 && st.cur_row < in.count)
 		{

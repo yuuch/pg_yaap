@@ -1024,7 +1024,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 	if (!global.payload->finalized)
 		return SourceResultType::FINISHED;
 
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		if (PipelineCancelRequestedEvery(ctx, local.source_cursor))
 			break;
@@ -1066,6 +1067,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 					[&]() {
 						if (CanBatchGatherDenseOutput(global.layout))
 						{
+							if (out.count > 0 && out.string_budget_reached())
+								return;
 							const uint32_t avail = segment_rows - local.source_cursor;
 							const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
 							const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
@@ -1076,7 +1079,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 						}
 						else
 						{
-							while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+							while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+							       (out.count == 0 || !out.string_budget_reached()))
 							{
 								const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
 									local.source_cursor++);
@@ -1105,7 +1109,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 					local.source_segment_desc_dp = next;
 					local.source_cursor = 0;
 				}
-				if (out.count == PIPELINE_DEFAULT_CHUNK_SIZE)
+				if (out.count == PIPELINE_DEFAULT_CHUNK_SIZE ||
+				    (out.count > 0 && out.string_budget_reached()))
 					break;
 			}
 
@@ -1162,6 +1167,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
 		if (local.source_cursor < row_count && CanBatchGatherDenseOutput(global.layout))
 		{
+			if (out.count > 0 && out.string_budget_reached())
+				break;
 			const uint32_t avail = row_count - local.source_cursor;
 			const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
 			const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
@@ -1172,7 +1179,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		}
 		else
 		{
-			while (local.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+			while (local.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+			       (out.count == 0 || !out.string_budget_reached()))
 			{
 				const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.source_cursor++);
 				GatherDense(global.layout, tdc, row, out, out.count++, ctx.dsa, &ctx.runtime_params);

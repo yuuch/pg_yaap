@@ -699,15 +699,53 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		current_cte_scope.push_back(static_cast<CommonTableExpr *>(lfirst(cte_lc)));
 	cte_scopes_.push_back(std::move(current_cte_scope));
 
-	std::vector<std::unique_ptr<yaap::LogicalRecursiveCTE>> local_recursive_ctes;
+	std::vector<std::unique_ptr<yaap::LogicalOperator>> local_ctes;
+	const size_t saved_active_cte_count = active_recursive_ctes_.size();
+	struct ActiveCteScopeGuard {
+		std::vector<ActiveRecursiveCteEntry> &vec;
+		size_t saved;
+		~ActiveCteScopeGuard() { vec.resize(saved); }
+	} active_cte_guard{active_recursive_ctes_, saved_active_cte_count};
 	foreach(cte_lc, pg_query->cteList)
 	{
 		auto *cte = static_cast<CommonTableExpr *>(lfirst(cte_lc));
-		if (cte != nullptr && cte->cterecursive)
+		if (cte == nullptr || cte->cterefcount == 0)
+			continue;
+		if (cte->cterecursive)
 		{
-			if (cte->cterefcount == 0)
-				continue;
-			local_recursive_ctes.push_back(BindRecursiveCte(cte));
+			local_ctes.push_back(BindRecursiveCte(cte));
+		}
+		else if (parent_ == nullptr &&
+				 cte->ctematerialized == CTEMaterializeAlways &&
+				 cte->ctequery != nullptr &&
+				 IsA(cte->ctequery, Query))
+		{
+			QueryBinder cte_binder = MakeUncorrelatedSubBinder();
+			auto cte_body = cte_binder.BindQuery(reinterpret_cast<::Query *>(cte->ctequery));
+			if (!cte_body)
+				throw yaap::UnsupportedQueryException("Failed to bind MATERIALIZED CTE");
+			next_table_index_ = cte_binder.next_table_index_;
+			const auto outputs = CollectProducedOutputs(cte_body.get());
+			const yaap::TableIndex cte_idx = GenerateTableIndex();
+			const std::string cte_name = cte->ctename ? std::string(cte->ctename) : "cte";
+			auto mat_cte = std::make_unique<yaap::LogicalMaterializedCTE>(cte_idx, cte_name);
+			mat_cte->estimated_cardinality = cte_body->estimated_cardinality;
+			ActiveRecursiveCteEntry entry;
+			entry.cte = cte;
+			entry.final_cte_index = cte_idx;
+			entry.working_cte_index = cte_idx;
+			entry.cte_name = cte_name;
+			entry.is_self_scope = false;
+			for (const auto &oc : outputs)
+			{
+				mat_cte->output_bindings.push_back(oc.binding);
+				mat_cte->output_names.push_back(oc.name);
+				entry.output_names.push_back(oc.name);
+				entry.output_types.push_back(oc.logical_type);
+			}
+			mat_cte->children.push_back(std::move(cte_body));
+			active_recursive_ctes_.push_back(std::move(entry));
+			local_ctes.push_back(std::move(mat_cte));
 		}
 	}
 
@@ -792,7 +830,7 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		plan = std::move(outer_proj);
 	}
 
-	for (auto it = local_recursive_ctes.rbegin(); it != local_recursive_ctes.rend(); ++it)
+	for (auto it = local_ctes.rbegin(); it != local_ctes.rend(); ++it)
 	{
 		(*it)->children.push_back(std::move(plan));
 		plan = std::move(*it);

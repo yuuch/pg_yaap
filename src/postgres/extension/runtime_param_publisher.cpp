@@ -35,8 +35,13 @@ public:
 	{
 		if (estate_ != nullptr)
 		{
-			MemoryContextSwitchTo(old_mcxt_);
-			FreeExecutorState(estate_);
+			EState *es = estate_;
+			MemoryContext old = old_mcxt_;
+			estate_ = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([es, old]() {
+				MemoryContextSwitchTo(old);
+				FreeExecutorState(es);
+			});
 		}
 	}
 

@@ -48,7 +48,7 @@ RunPgProsupportInSandbox(
 			FuncExpr *fcall = build_fcall();
 			if (fcall == nullptr)
 				return;
-			SupportRequestSimplify req;
+			SupportRequestSimplify req{};
 			req.type = T_SupportRequestSimplify;
 			req.root = nullptr;
 			req.fcall = fcall;

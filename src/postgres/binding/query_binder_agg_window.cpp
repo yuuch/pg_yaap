@@ -183,6 +183,7 @@ struct YaapWindowFuncCollectContext
 	std::vector<std::pair<::WindowFunc *, std::string>> *out;
 	std::string name;
 	bool		at_top = true;
+	std::exception_ptr cpp_exc;
 };
 
 /*
@@ -205,8 +206,16 @@ pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
 		return false;
 	if (IsA(node, WindowFunc))
 	{
-		ctx->out->emplace_back(reinterpret_cast<::WindowFunc *>(node),
-							   ctx->at_top ? ctx->name : std::string{});
+		try
+		{
+			ctx->out->emplace_back(reinterpret_cast<::WindowFunc *>(node),
+								   ctx->at_top ? ctx->name : std::string{});
+		}
+		catch (...)
+		{
+			ctx->cpp_exc = std::current_exception();
+			return true;
+		}
 		return false;
 	}
 	const bool saved_at_top = ctx->at_top;
@@ -228,6 +237,8 @@ CollectWindowFuncsInNode(::Node *node,
 	ctx.name = top_name;
 	ctx.at_top = true;
 	InvokePgKernelCall([&]() { (void) pg_yaap_collect_window_funcs_walker(node, &ctx); });
+	if (ctx.cpp_exc)
+		std::rethrow_exception(ctx.cpp_exc);
 }
 
 bool

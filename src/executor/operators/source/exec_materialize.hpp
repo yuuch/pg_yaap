@@ -54,6 +54,7 @@ public:
 	int  MaxThreads(ExecCtx &) const override { return 0; }
 	bool CombineIsTrivial() const override { return true; }
 
+	void                               InitializeSharedSinkState(ExecCtx &) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &, GlobalSinkState &) override;
 	SinkResultType                     SinkChunk(ExecCtx &, PipelineChunk &, OperatorSinkInput &) override;

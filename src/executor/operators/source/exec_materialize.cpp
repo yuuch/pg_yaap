@@ -288,6 +288,17 @@ AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_point
 		(void) pg_atomic_add_fetch_u64(&dst->total_rows, added);
 }
 
+void
+ExecMaterialize::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	if (!DsaPointerIsValid(payload_dp))
+		return;
+	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
+	if (shared != nullptr && ctx.control != nullptr &&
+	    DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+		shared->arena_dp = ctx.control->shared_segment_arena_root;
+}
+
 std::unique_ptr<GlobalSinkState>
 ExecMaterialize::GetGlobalSinkState(ExecCtx &)
 {
@@ -305,7 +316,6 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 {
 	auto &local = static_cast<MaterializeLocalSink &>(input.local_state);
 	const TupleDataLayout *row_layout = this->layout;
-	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
 	if (in.is_encoded())
 		in.flatten();
 	if (in.count == 0)
@@ -314,7 +324,6 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 	{
 		if (!ctx.control || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
 			YAAP_ERROR("pg_yaap: materialize requires shared segment arena");
-		shared->arena_dp = ctx.control->shared_segment_arena_root;
 		const auto *arena = buffer::YaapSharedSegmentArenaResolve(
 			ctx.dsa, ctx.control->shared_segment_arena_root);
 		const uint32_t first_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(row_layout, in, 0);
@@ -435,7 +444,8 @@ ExecMaterialize::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
 	auto *scan = static_cast<MaterializeScanShared *>(dsa_get_address(ctx.dsa, scan_dp));
 	const TupleDataLayout *row_layout = this->layout;
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		if (!local.chain_active)
 		{

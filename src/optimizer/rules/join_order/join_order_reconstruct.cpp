@@ -2,6 +2,7 @@
 
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rules/join_order/join_order_plan_node.hpp"
 
@@ -36,7 +37,8 @@ TryExtractColumnEquality(Expression *expression, ColumnBinding &left, ColumnBind
 		return false;
 	}
 	auto *function = static_cast<BoundFunctionExpression *>(expression);
-	if (function->function_name != "=" || function->children.size() != 2) {
+	if (function->function_name != "=" || function->children.size() != 2 ||
+		!CanPropagateNativeEquality(function)) {
 		return false;
 	}
 	if (function->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||

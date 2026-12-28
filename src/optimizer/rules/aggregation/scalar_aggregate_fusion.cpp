@@ -313,6 +313,7 @@ struct FusedRelationKey {
 	unsigned int relid = 0;
 	bool is_partitioned = false;
 	size_t num_cols = 0;
+	std::vector<uint32_t> partition_relids;
 
 	bool operator<(const FusedRelationKey &o) const
 	{
@@ -320,7 +321,9 @@ struct FusedRelationKey {
 			return relid < o.relid;
 		if (is_partitioned != o.is_partitioned)
 			return is_partitioned < o.is_partitioned;
-		return num_cols < o.num_cols;
+		if (num_cols != o.num_cols)
+			return num_cols < o.num_cols;
+		return partition_relids < o.partition_relids;
 	}
 };
 
@@ -331,6 +334,13 @@ MakeFusedRelationKey(const LogicalGet &get)
 	k.relid = get.relid;
 	k.is_partitioned = get.is_partitioned;
 	k.num_cols = get.output_types.size();
+	if (get.is_partitioned)
+	{
+		k.partition_relids.reserve(get.partitions.size());
+		for (const auto &p : get.partitions)
+			k.partition_relids.push_back(p.relid);
+		std::sort(k.partition_relids.begin(), k.partition_relids.end());
+	}
 	return k;
 }
 

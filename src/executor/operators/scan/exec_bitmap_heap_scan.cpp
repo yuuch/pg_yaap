@@ -123,33 +123,45 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
 		Page page = BufferGetPage(buffer);
 		const OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
 		const Oid rel_oid = RelationGetRelid(local.rel);
-		for (OffsetNumber offnum = FirstOffsetNumber;
-		     offnum <= maxoff;
-		     offnum = OffsetNumberNext(offnum))
+		try
 		{
-			ItemId lp = PageGetItemId(page, offnum);
-			if (!ItemIdIsNormal(lp))
-				continue;
-			HeapTupleData loctup;
-			loctup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lp));
-			loctup.t_len = ItemIdGetLength(lp);
-			loctup.t_tableOid = rel_oid;
-			ItemPointerSet(&loctup.t_self, block, offnum);
-			const bool valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
-			if (valid)
+			for (OffsetNumber offnum = FirstOffsetNumber;
+			     offnum <= maxoff;
+			     offnum = OffsetNumberNext(offnum))
 			{
-				local.scan_desc->rs_vistuples[ntup++] = offnum;
+				ItemId lp = PageGetItemId(page, offnum);
+				if (!ItemIdIsNormal(lp))
+					continue;
+				HeapTupleData loctup;
+				loctup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lp));
+				loctup.t_len = ItemIdGetLength(lp);
+				loctup.t_tableOid = rel_oid;
+				ItemPointerSet(&loctup.t_self, block, offnum);
+				const bool valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
+				if (valid)
+				{
+					local.scan_desc->rs_vistuples[ntup++] = offnum;
+					if (local.check_serializable)
+					{
+						yaap::postgres::InvokePgKernelCall([&]() {
+							PredicateLockTID(local.rel, &loctup.t_self, snapshot,
+							                 HeapTupleHeaderGetXmin(loctup.t_data));
+						});
+					}
+				}
 				if (local.check_serializable)
 				{
-					PredicateLockTID(local.rel, &loctup.t_self, snapshot,
-					                 HeapTupleHeaderGetXmin(loctup.t_data));
+					yaap::postgres::InvokePgKernelCall([&]() {
+						HeapCheckForSerializableConflictOut(
+							valid, local.rel, &loctup, buffer, snapshot);
+					});
 				}
 			}
-			if (local.check_serializable)
-			{
-				HeapCheckForSerializableConflictOut(
-					valid, local.rel, &loctup, buffer, snapshot);
-			}
+		}
+		catch (...)
+		{
+			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			throw;
 		}
 	}
 
@@ -551,25 +563,70 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 				build_mcxt,
 				keys);
 
-			TIDBitmap *tbm = (or_target != nullptr)
-				? or_target
-				: tbm_create(tbm_max_bytes, target_dsa);
+			struct ScopedTidBitmap {
+				TIDBitmap *ptr = nullptr;
+				bool owned = false;
+				~ScopedTidBitmap() noexcept {
+					if (owned && ptr != nullptr) {
+						TIDBitmap *p = ptr;
+						ptr = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([p]() { tbm_free(p); });
+					}
+				}
+				TIDBitmap *release() noexcept {
+					owned = false;
+					TIDBitmap *p = ptr;
+					ptr = nullptr;
+					return p;
+				}
+			};
+			struct ScopedBitmapIndexScan {
+				Relation rel = nullptr;
+				IndexScanDesc iscan = nullptr;
+				~ScopedBitmapIndexScan() noexcept {
+					if (iscan != nullptr) {
+						IndexScanDesc s = iscan;
+						iscan = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([s]() { index_endscan(s); });
+					}
+					if (rel != nullptr) {
+						Relation r = rel;
+						rel = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([r]() { index_close(r, AccessShareLock); });
+					}
+				}
+			};
 
-			Relation idx_rel = index_open(idx_oid, AccessShareLock);
-			IndexScanDesc iscan = index_beginscan_bitmap(
-				idx_rel,
-				GetActiveSnapshot(),
-				nullptr,
-				static_cast<int>(keys.size()));
-			index_rescan(iscan,
-			             keys.empty() ? nullptr : keys.data(),
-			             static_cast<int>(keys.size()),
-			             nullptr,
-			             0);
-			(void) index_getbitmap(iscan, tbm);
-			index_endscan(iscan);
-			index_close(idx_rel, AccessShareLock);
-			return tbm;
+			ScopedTidBitmap tbm_guard;
+			if (or_target != nullptr)
+			{
+				tbm_guard.ptr = or_target;
+				tbm_guard.owned = false;
+			}
+			else
+			{
+				tbm_guard.ptr = yaap::postgres::InvokePgKernelCall([&]() {
+					return tbm_create(tbm_max_bytes, target_dsa);
+				});
+				tbm_guard.owned = true;
+			}
+
+			ScopedBitmapIndexScan scan_guard;
+			yaap::postgres::InvokePgKernelCall([&]() {
+				scan_guard.rel = index_open(idx_oid, AccessShareLock);
+				scan_guard.iscan = index_beginscan_bitmap(
+					scan_guard.rel,
+					GetActiveSnapshot(),
+					nullptr,
+					static_cast<int>(keys.size()));
+				index_rescan(scan_guard.iscan,
+				             keys.empty() ? nullptr : keys.data(),
+				             static_cast<int>(keys.size()),
+				             nullptr,
+				             0);
+				(void) index_getbitmap(scan_guard.iscan, tbm_guard.ptr);
+			});
+			return tbm_guard.release();
 		}
 
 		case BitmapNodeKindDesc::BITMAP_AND:
@@ -579,39 +636,57 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 			if (children == nullptr || node.children.count == 0)
 				YAAP_ERROR("pg_yaap: empty BITMAP_AND node");
 
+			struct ScopedTidBitmap {
+				TIDBitmap *ptr = nullptr;
+				~ScopedTidBitmap() noexcept {
+					if (ptr != nullptr) {
+						TIDBitmap *p = ptr;
+						ptr = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([p]() { tbm_free(p); });
+					}
+				}
+				TIDBitmap *release() noexcept {
+					TIDBitmap *p = ptr;
+					ptr = nullptr;
+					return p;
+				}
+			};
+
 			/* First arm allocates in target_dsa (if root/shared); secondary arms
 			 * allocate in private memory and free immediately after tbm_intersect
 			 * so temporary bitmaps never leak DSA pages. */
-			TIDBitmap *result = BuildBitmapSubtree(
+			ScopedTidBitmap result{BuildBitmapSubtree(
 				children[0],
 				partition_idx,
 				(or_target == nullptr) ? target_dsa : nullptr,
 				nullptr,
 				build_mcxt,
-				ctx);
+				ctx)};
 
 			for (uint32_t i = 1; i < node.children.count; ++i)
 			{
-				if (tbm_is_empty(result) || PipelineCancelRequested(ctx))
+				if (tbm_is_empty(result.ptr) || PipelineCancelRequested(ctx))
 					break;
-				TIDBitmap *sub = BuildBitmapSubtree(
+				ScopedTidBitmap sub{BuildBitmapSubtree(
 					children[i],
 					partition_idx,
 					nullptr,
 					nullptr,
 					build_mcxt,
-					ctx);
-				tbm_intersect(result, sub);
-				tbm_free(sub);
+					ctx)};
+				yaap::postgres::InvokePgKernelCall([&]() {
+					tbm_intersect(result.ptr, sub.ptr);
+				});
 			}
 
 			if (or_target != nullptr)
 			{
-				tbm_union(or_target, result);
-				tbm_free(result);
+				yaap::postgres::InvokePgKernelCall([&]() {
+					tbm_union(or_target, result.ptr);
+				});
 				return or_target;
 			}
-			return result;
+			return result.release();
 		}
 
 		case BitmapNodeKindDesc::BITMAP_OR:
@@ -621,9 +696,37 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 			if (children == nullptr || node.children.count == 0)
 				YAAP_ERROR("pg_yaap: empty BITMAP_OR node");
 
-			TIDBitmap *result = (or_target != nullptr)
-				? or_target
-				: tbm_create(tbm_max_bytes, target_dsa);
+			struct ScopedTidBitmap {
+				TIDBitmap *ptr = nullptr;
+				bool owned = false;
+				~ScopedTidBitmap() noexcept {
+					if (owned && ptr != nullptr) {
+						TIDBitmap *p = ptr;
+						ptr = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([p]() { tbm_free(p); });
+					}
+				}
+				TIDBitmap *release() noexcept {
+					owned = false;
+					TIDBitmap *p = ptr;
+					ptr = nullptr;
+					return p;
+				}
+			};
+
+			ScopedTidBitmap result;
+			if (or_target != nullptr)
+			{
+				result.ptr = or_target;
+				result.owned = false;
+			}
+			else
+			{
+				result.ptr = yaap::postgres::InvokePgKernelCall([&]() {
+					return tbm_create(tbm_max_bytes, target_dsa);
+				});
+				result.owned = true;
+			}
 
 			for (uint32_t i = 0; i < node.children.count; ++i)
 			{
@@ -635,17 +738,20 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 				{
 					/* OR leaf index entries directly into `result` in-place (zero tbm_union copy). */
 					(void) BuildBitmapSubtree(
-						ch_idx, partition_idx, nullptr, result, build_mcxt, ctx);
+						ch_idx, partition_idx, nullptr, result.ptr, build_mcxt, ctx);
 				}
 				else
 				{
-					TIDBitmap *sub = BuildBitmapSubtree(
+					ScopedTidBitmap sub;
+					sub.ptr = BuildBitmapSubtree(
 						ch_idx, partition_idx, nullptr, nullptr, build_mcxt, ctx);
-					tbm_union(result, sub);
-					tbm_free(sub);
+					sub.owned = true;
+					yaap::postgres::InvokePgKernelCall([&]() {
+						tbm_union(result.ptr, sub.ptr);
+					});
 				}
 			}
-			return result;
+			return result.release();
 		}
 	}
 

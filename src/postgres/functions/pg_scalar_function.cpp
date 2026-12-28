@@ -208,8 +208,7 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(TopMemoryContext);
-		captured_edata = CopyErrorData();
+		captured_edata = CaptureErrorDataInOwnContext();
 		FlushErrorState();
 		MemoryContextSwitchTo(old_mcxt);
 		if (owns_temp_mcxt)
@@ -369,8 +368,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(TopMemoryContext);
-		captured_edata = CopyErrorData();
+		captured_edata = CaptureErrorDataInOwnContext();
 		FlushErrorState();
 		MemoryContextSwitchTo(old_mcxt);
 	}
@@ -616,7 +614,6 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 	(void) arena->EnsureValiditySlot(step.out.slot);
 
 	yaap::core::CoreHostVector<Datum> datums(std::max<uint16_t>(1, n_elems));
-	yaap::core::CoreHostVector<bool> nulls_vec(std::max<uint16_t>(1, n_elems), false);
 	auto *nulls_raw = static_cast<bool *>(
 		yaap::core::GetDefaultChunkAllocatorOps()->alloc_aligned(
 			yaap::core::GetDefaultChunkAllocatorOps()->capture_context(),
@@ -630,7 +627,6 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 				yaap::core::GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
 		}
 	} nulls_guard{nulls_raw};
-	(void) nulls_vec;
 	const Oid elem_oid = static_cast<Oid>(header_.elem_type_oid);
 	const int dims[1] = {static_cast<int>(n_elems)};
 	const int lbound[1] = {1};
@@ -715,8 +711,7 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(TopMemoryContext);
-		captured_edata = CopyErrorData();
+		captured_edata = CaptureErrorDataInOwnContext();
 		FlushErrorState();
 		MemoryContextSwitchTo(old_mcxt);
 	}

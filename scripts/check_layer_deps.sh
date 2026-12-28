@@ -842,6 +842,7 @@ NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "utils/errcodes.h",
     "utils/memutils.h",
     "utils/palloc.h",
+    "utils/resowner.h",
     "utils/wait_event.h",
     "storage/buffile.h",
     "storage/dsm_registry.h",
@@ -960,6 +961,7 @@ EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "utils/memutils.h",
     "utils/numeric.h",
     "utils/rel.h",
+    "utils/resowner.h",
     "utils/snapmgr.h",
     "utils/snapshot.h",
     "utils/wait_event.h",
@@ -1199,5 +1201,38 @@ PYEOF
 }
 
 check_no_bare_stl_in_executor
+
+check_no_bare_check_for_interrupts_in_executor() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+def strip_comments(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(r'//[^\n]*|/\*.*?\*/', repl, src, flags=re.S)
+
+violations = []
+for dp, dirnames, fns in os.walk("src/executor"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+        cleaned = strip_comments(raw)
+        raw_lines = raw.splitlines()
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if "CHECK_FOR_INTERRUPTS()" in line and "InvokePgKernelCall" not in line:
+                violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+
+if violations:
+    sys.stderr.write("FAIL: Bare CHECK_FOR_INTERRUPTS() is forbidden in src/executor/ (wrap inside yaap::postgres::InvokePgKernelCall)\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_bare_check_for_interrupts_in_executor
 
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

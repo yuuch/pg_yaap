@@ -2451,7 +2451,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 		const uint32_t raw_len = sv.len;
 		if (likely(raw_len == 1u))
 		{
-			const uint8_t b = static_cast<uint8_t>(sv.prefix[0]);
+			const uint8_t b = static_cast<uint8_t>(sv.prefix_bytes()[0]);
 			out_code = (trim && b == static_cast<uint8_t>(' '))
 				? 256u
 				: static_cast<uint32_t>(b);

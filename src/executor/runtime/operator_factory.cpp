@@ -548,7 +548,12 @@ CreateRecursiveMaterializeSpoolOps()
 			~ScanDsaGuard() noexcept
 			{
 				if (dsa != nullptr && DsaPointerIsValid(dp))
-					dsa_free(dsa, dp);
+				{
+					dsa_area *a = dsa;
+					dsa_pointer p = dp;
+					dp = InvalidDsaPointer;
+					yaap::postgres::InvokePgCleanupNoThrow([a, p]() { dsa_free(a, p); });
+				}
 			}
 		} scan_guard{dsa, src_scan_dp};
 		ExecMaterialize src_op(layout, layout_dp, spool_dp, src_scan_dp);

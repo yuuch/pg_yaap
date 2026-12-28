@@ -90,17 +90,34 @@ YaapSpillStore::HasOpenStorage() const
 void
 YaapSpillStore::Close()
 {
+	std::exception_ptr first_exc;
 	if (local_file_ != nullptr)
 	{
 		BufFile *bf = local_file_;
 		local_file_ = nullptr;
-		yaap::postgres::InvokePgKernelCall([&]() { BufFileClose(bf); });
+		try
+		{
+			yaap::postgres::InvokePgKernelCall([&]() { BufFileClose(bf); });
+		}
+		catch (...)
+		{
+			if (!first_exc)
+				first_exc = std::current_exception();
+		}
 	}
 	if (shared_file_ >= 0)
 	{
 		const File sf = shared_file_;
 		shared_file_ = -1;
-		yaap::postgres::InvokePgKernelCall([&]() { FileClose(sf); });
+		try
+		{
+			yaap::postgres::InvokePgKernelCall([&]() { FileClose(sf); });
+		}
+		catch (...)
+		{
+			if (!first_exc)
+				first_exc = std::current_exception();
+		}
 	}
 	for (auto &entry : read_file_cache_)
 	{
@@ -108,7 +125,15 @@ YaapSpillStore::Close()
 		{
 			const File cf = entry.file;
 			entry = ReadFileCacheEntry{};
-			yaap::postgres::InvokePgKernelCall([&]() { FileClose(cf); });
+			try
+			{
+				yaap::postgres::InvokePgKernelCall([&]() { FileClose(cf); });
+			}
+			catch (...)
+			{
+				if (!first_exc)
+					first_exc = std::current_exception();
+			}
 		}
 		else
 		{
@@ -116,6 +141,8 @@ YaapSpillStore::Close()
 		}
 	}
 	read_cache_clock_ = 0;
+	if (first_exc)
+		std::rethrow_exception(first_exc);
 }
 
 void

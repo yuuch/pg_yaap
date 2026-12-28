@@ -35,15 +35,16 @@ struct alignas(8) YaapStringView {
 	static constexpr uint32_t kInlineLength = 12;
 
 	uint32_t len;
-	char prefix[kPrefixLength];
 	union {
-		char inlined[8];
-		const char *ptr;
-		uint64_t raw_u64;
-	} tail;
+		char inlined_all[kInlineLength];
+		struct {
+			char prefix[kPrefixLength];
+			unsigned char ptr_bytes[sizeof(const char *)];
+		} ext;
+	} rep;
 
 	constexpr YaapStringView() noexcept
-		: len(0), prefix{0, 0, 0, 0}, tail{{0, 0, 0, 0, 0, 0, 0, 0}}
+		: len(0), rep{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}
 	{
 	}
 
@@ -58,7 +59,7 @@ struct alignas(8) YaapStringView {
 		YaapStringView out{};
 		out.len = length;
 		if (length > 0 && src != nullptr)
-			std::memcpy(out.prefix, src, length);
+			std::memcpy(out.rep.inlined_all, src, length);
 		return out;
 	}
 
@@ -69,8 +70,8 @@ struct alignas(8) YaapStringView {
 		assert(external_ptr != nullptr);
 		YaapStringView out{};
 		out.len = length;
-		std::memcpy(out.prefix, external_ptr, kPrefixLength);
-		out.tail.ptr = external_ptr;
+		std::memcpy(out.rep.ext.prefix, external_ptr, kPrefixLength);
+		std::memcpy(out.rep.ext.ptr_bytes, &external_ptr, sizeof(external_ptr));
 		return out;
 	}
 
@@ -78,9 +79,26 @@ struct alignas(8) YaapStringView {
 	constexpr bool empty() const noexcept { return len == 0; }
 	constexpr bool is_inline() const noexcept { return len <= kInlineLength; }
 
+	inline const char *prefix_bytes() const noexcept
+	{
+		return rep.inlined_all;
+	}
+
+	inline const char *external_ptr() const noexcept
+	{
+		const char *p = nullptr;
+		std::memcpy(&p, rep.ext.ptr_bytes, sizeof(p));
+		return p;
+	}
+
+	inline void set_external_ptr(const char *p) noexcept
+	{
+		std::memcpy(rep.ext.ptr_bytes, &p, sizeof(p));
+	}
+
 	inline const char *data() const & noexcept
 	{
-		return len <= kInlineLength ? prefix : tail.ptr;
+		return len <= kInlineLength ? rep.inlined_all : external_ptr();
 	}
 
 	/* Prevent taking an interior inline pointer into a dying rvalue temporary. */
@@ -103,21 +121,21 @@ struct alignas(8) YaapStringView {
 	inline uint64_t word1() const noexcept
 	{
 		uint64_t w = 0;
-		std::memcpy(&w, &tail, sizeof(uint64_t));
+		std::memcpy(&w, reinterpret_cast<const char *>(this) + sizeof(uint64_t), sizeof(uint64_t));
 		return w;
 	}
 
 	inline uint32_t prefix_u32_le() const noexcept
 	{
 		uint32_t u = 0;
-		std::memcpy(&u, prefix, sizeof(uint32_t));
+		std::memcpy(&u, reinterpret_cast<const char *>(this) + sizeof(uint32_t), sizeof(uint32_t));
 		return u;
 	}
 
 	inline uint32_t prefix_u32_be() const noexcept
 	{
 		uint32_t u = 0;
-		std::memcpy(&u, prefix, sizeof(uint32_t));
+		std::memcpy(&u, reinterpret_cast<const char *>(this) + sizeof(uint32_t), sizeof(uint32_t));
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 		return u;
 #else
@@ -128,7 +146,7 @@ struct alignas(8) YaapStringView {
 	inline uint64_t inline_tail_u64_be() const noexcept
 	{
 		uint64_t u = 0;
-		std::memcpy(&u, tail.inlined, sizeof(uint64_t));
+		std::memcpy(&u, rep.inlined_all + kPrefixLength, sizeof(uint64_t));
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 		return u;
 #else
@@ -142,9 +160,11 @@ struct alignas(8) YaapStringView {
 			return false;
 		if (len <= kInlineLength)
 			return word1() == other.word1();
-		return tail.ptr == other.tail.ptr ||
-			   std::memcmp(tail.ptr + kPrefixLength,
-						   other.tail.ptr + kPrefixLength,
+		const char *p1 = external_ptr();
+		const char *p2 = other.external_ptr();
+		return p1 == p2 ||
+			   std::memcmp(p1 + kPrefixLength,
+						   p2 + kPrefixLength,
 						   len - kPrefixLength) == 0;
 	}
 
@@ -189,8 +209,7 @@ struct alignas(8) YaapStringView {
 
 static_assert(sizeof(YaapStringView) == 16, "YaapStringView must remain 16 bytes");
 static_assert(offsetof(YaapStringView, len) == 0, "YaapStringView::len must be at offset 0");
-static_assert(offsetof(YaapStringView, prefix) == 4, "YaapStringView::prefix must be at offset 4");
-static_assert(offsetof(YaapStringView, tail) == 8, "YaapStringView::tail must be at offset 8");
+static_assert(offsetof(YaapStringView, rep) == 4, "YaapStringView::rep must be at offset 4");
 static_assert(std::is_trivially_copyable_v<YaapStringView>,
 			  "YaapStringView must remain trivially copyable");
 
@@ -213,18 +232,19 @@ struct alignas(8) TdcStringRef {
 	static constexpr uint32_t kUninitializedAggTag = UINT32_MAX - 1u;
 
 	uint32_t len;
-	char prefix[kPrefixLength];
 	union {
-		char inlined[8];
+		char inlined_all[kInlineLength];
 		struct {
-			uint32_t offset;
-			uint32_t tag;
-		} heap;
-		uint64_t raw_u64;
-	} tail;
+			char prefix[kPrefixLength];
+			struct {
+				uint32_t offset;
+				uint32_t tag;
+			} heap;
+		} ext;
+	} rep;
 
 	constexpr TdcStringRef() noexcept
-		: len(0), prefix{0, 0, 0, 0}, tail{{0, 0, 0, 0, 0, 0, 0, 0}}
+		: len(0), rep{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}
 	{
 	}
 
@@ -237,8 +257,8 @@ struct alignas(8) TdcStringRef {
 	{
 		TdcStringRef r{};
 		r.len = 0;
-		r.tail.heap.offset = 0;
-		r.tail.heap.tag = kUninitializedAggTag;
+		r.rep.ext.heap.offset = 0;
+		r.rep.ext.heap.tag = kUninitializedAggTag;
 		return r;
 	}
 
@@ -248,7 +268,7 @@ struct alignas(8) TdcStringRef {
 		TdcStringRef out{};
 		out.len = length;
 		if (length > 0 && src != nullptr)
-			std::memcpy(out.prefix, src, length);
+			std::memcpy(out.rep.inlined_all, src, length);
 		return out;
 	}
 
@@ -260,18 +280,21 @@ struct alignas(8) TdcStringRef {
 		TdcStringRef out{};
 		out.len = length;
 		if (src != nullptr)
-			std::memcpy(out.prefix, src, kPrefixLength);
-		out.tail.heap.offset = heap_offset;
-		out.tail.heap.tag = 0;
+			std::memcpy(out.rep.ext.prefix, src, kPrefixLength);
+		out.rep.ext.heap.offset = heap_offset;
+		out.rep.ext.heap.tag = 0;
 		return out;
 	}
 
 	constexpr bool is_inline() const noexcept { return len <= kInlineLength; }
 
+	inline uint32_t heap_offset() const noexcept { return rep.ext.heap.offset; }
+	inline void set_heap_offset(uint32_t off) noexcept { rep.ext.heap.offset = off; }
+
 	inline uint32_t prefix_u32_le() const noexcept
 	{
 		uint32_t u = 0;
-		std::memcpy(&u, prefix, sizeof(uint32_t));
+		std::memcpy(&u, reinterpret_cast<const char *>(this) + sizeof(uint32_t), sizeof(uint32_t));
 		return u;
 	}
 
@@ -285,15 +308,14 @@ struct alignas(8) TdcStringRef {
 	inline uint64_t word1() const noexcept
 	{
 		uint64_t w = 0;
-		std::memcpy(&w, &tail, sizeof(uint64_t));
+		std::memcpy(&w, reinterpret_cast<const char *>(this) + sizeof(uint64_t), sizeof(uint64_t));
 		return w;
 	}
 };
 
 static_assert(sizeof(TdcStringRef) == 16, "TdcStringRef must remain 16 bytes");
 static_assert(offsetof(TdcStringRef, len) == 0, "TdcStringRef::len must be at offset 0");
-static_assert(offsetof(TdcStringRef, prefix) == 4, "TdcStringRef::prefix must be at offset 4");
-static_assert(offsetof(TdcStringRef, tail) == 8, "TdcStringRef::tail must be at offset 8");
+static_assert(offsetof(TdcStringRef, rep) == 4, "TdcStringRef::rep must be at offset 4");
 static_assert(std::is_trivially_copyable_v<TdcStringRef>,
 			  "TdcStringRef must remain trivially copyable POD");
 
@@ -312,7 +334,7 @@ TdcStringRefHeapBytes(uint32_t len) noexcept
 inline constexpr bool
 IsUninitializedTdcStringAgg(const TdcStringRef &ref) noexcept
 {
-	return ref.len == 0 && ref.tail.heap.tag == TdcStringRef::kUninitializedAggTag;
+	return ref.len == 0 && ref.rep.ext.heap.tag == TdcStringRef::kUninitializedAggTag;
 }
 
 inline const char *
@@ -321,10 +343,10 @@ TdcStringRefDataPtr(const TdcStringRef &ref, const char *heap_base) noexcept
 	if (ref.len == 0)
 		return "";
 	if (ref.len <= TdcStringRef::kInlineLength)
-		return ref.prefix;
+		return ref.rep.inlined_all;
 	if (heap_base == nullptr)
 		return nullptr;
-	return heap_base + ref.tail.heap.offset;
+	return heap_base + ref.rep.ext.heap.offset;
 }
 
 const char *TdcStringRefDataPtr(TdcStringRef &&, const char *) = delete;
@@ -333,7 +355,7 @@ inline void
 AddTdcStringRefHeapOffset(TdcStringRef &ref, uint32_t delta) noexcept
 {
 	if (ref.len > TdcStringRef::kInlineLength)
-		ref.tail.heap.offset += delta;
+		ref.rep.ext.heap.offset += delta;
 }
 
 }  // namespace yaap::core

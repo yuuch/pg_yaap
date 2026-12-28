@@ -55,6 +55,10 @@ MemoryContext TopMemoryContext = nullptr;
 
 extern "C" {
 
+MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size) { return nullptr; }
+MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
+void MemoryContextSetParent(MemoryContext, MemoryContext) {}
+void MemoryContextDelete(MemoryContext) {}
 ErrorData *CopyErrorData(void) { return nullptr; }
 void FlushErrorState(void) {}
 void FreeErrorData(ErrorData *edata) { std::free(edata); }
@@ -303,8 +307,8 @@ TestRowCopyPrimitives()
 	assert(ReadStringFromTdc(dst_tdc, got_short) == kShort);
 	assert(ReadStringFromTdc(dst_tdc, got_long) == kLong);
 	assert(ReadStringFromTdc(dst_tdc, got_agg_str) == kAggStr);
-	assert(got_long.tail.heap.offset != ref_long.tail.heap.offset);
-	assert(got_agg_str.tail.heap.offset != ref_agg_str.tail.heap.offset);
+	assert(got_long.heap_offset() != ref_long.heap_offset());
+	assert(got_agg_str.heap_offset() != ref_agg_str.heap_offset());
 
 	int64_t got_sum = 0;
 	assert(yaap::core::agg_kernels::Int64SumStateOps::Finalize(
@@ -360,7 +364,7 @@ TestRowCopyPrimitives()
 		third_row0);
 	TdcStringRef third_long{};
 	std::memcpy(&third_long, third_row0 + layout->columns[2].offset, sizeof(third_long));
-	assert(third_long.tail.heap.offset == 0u);
+	assert(third_long.heap_offset() == 0u);
 	assert(ReadStringFromTdc(third_tdc, third_long) == kLong);
 
 	uint8_t *third_row1 = nullptr;

@@ -105,8 +105,54 @@ typedef struct YaapScanState
 	QueryDesc *active_query_desc;
 	PgYaapQueryState *active_yaap_state;
 	bool allow_standard_exec;
+	bool stream_direct;
 	bool store_materialized;
 } YaapScanState;
+
+typedef struct YaapCountingReceiver
+{
+	DestReceiver receiver;
+	DestReceiver *target;
+	uint64 rows;
+} YaapCountingReceiver;
+
+static bool
+yaap_receive_slot(TupleTableSlot *slot, DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	bool accepted = receiver->target->receiveSlot(slot, receiver->target);
+	if (accepted)
+		receiver->rows++;
+	return accepted;
+}
+
+static void
+yaap_receiver_start(DestReceiver *dest, int operation, TupleDesc tupdesc)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rStartup(receiver->target, operation, tupdesc);
+}
+
+static void
+yaap_receiver_shutdown(DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rShutdown(receiver->target);
+}
+
+static void
+yaap_noop_receiver_start(DestReceiver *dest, int operation, TupleDesc tupdesc)
+{
+	(void) dest;
+	(void) operation;
+	(void) tupdesc;
+}
+
+static void
+yaap_noop_receiver_shutdown(DestReceiver *dest)
+{
+	(void) dest;
+}
 
 static const CustomExecMethods yaap_plan_exec_methods;
 
@@ -197,6 +243,50 @@ yaap_plan_exec_custom_scan(CustomScanState *node)
 
 	queryDesc = scan->active_query_desc;
 	state = scan->active_yaap_state;
+
+	if (scan->stream_direct && scan->store == NULL)
+	{
+		DestReceiver *saved_dest = queryDesc->dest;
+		YaapCountingReceiver receiver = {{0}, saved_dest, 0};
+
+		if (scan->store_materialized)
+			return NULL;
+		/* standard_ExecutorRun already called saved_dest->rStartup and will
+		 * call saved_dest->rShutdown after ExecutePlan returns; suppress
+		 * duplicate startup/shutdown inside YAAP's OutputSink while streaming
+		 * directly without buffering the entire result in a tuplestore. */
+		receiver.receiver.receiveSlot = yaap_receive_slot;
+		receiver.receiver.rStartup = yaap_noop_receiver_start;
+		receiver.receiver.rShutdown = yaap_noop_receiver_shutdown;
+		receiver.receiver.mydest = saved_dest->mydest;
+		queryDesc->dest = &receiver.receiver;
+		PG_TRY();
+		{
+			const char *stats;
+
+			if (!pg_yaap_execute_query(queryDesc, state, ForwardScanDirection, 0))
+				ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+			stats = pg_yaap_get_explain_stats(state);
+			if (stats != NULL && scan->explain_analyze_stats == NULL)
+				scan->explain_analyze_stats =
+					MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
+			scan->store_materialized = true;
+			/* Release DSM/DSA shared memory immediately once streaming completes
+			 * so open cursors do not pin DSM across subsequent fetches. */
+			pg_yaap_delete_plan(state);
+		}
+		PG_CATCH();
+		{
+			queryDesc->dest = saved_dest;
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		queryDesc->dest = saved_dest;
+		queryDesc->estate->es_processed += receiver.rows;
+		if (node->ss.ps.instrument != NULL)
+			node->ss.ps.instrument->tuplecount += (double) receiver.rows;
+		return NULL;
+	}
 
 	if (!scan->store_materialized)
 		yaap_materialize_query_to_tuplestore(scan, queryDesc, state, ForwardScanDirection);
@@ -462,37 +552,6 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	return result;
 }
 
-typedef struct YaapCountingReceiver
-{
-	DestReceiver receiver;
-	DestReceiver *target;
-	uint64 rows;
-} YaapCountingReceiver;
-
-static bool
-yaap_receive_slot(TupleTableSlot *slot, DestReceiver *dest)
-{
-	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
-	bool accepted = receiver->target->receiveSlot(slot, receiver->target);
-	if (accepted)
-		receiver->rows++;
-	return accepted;
-}
-
-static void
-yaap_receiver_start(DestReceiver *dest, int operation, TupleDesc tupdesc)
-{
-	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
-	receiver->target->rStartup(receiver->target, operation, tupdesc);
-}
-
-static void
-yaap_receiver_shutdown(DestReceiver *dest)
-{
-	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
-	receiver->target->rShutdown(receiver->target);
-}
-
 void
 pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 							 PgYaapQueryState *state,
@@ -515,6 +574,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 		scan->active_query_desc = queryDesc;
 		scan->active_yaap_state = state;
 		scan->allow_standard_exec = true;
+		scan->stream_direct = (count == 0 && direction == ForwardScanDirection);
 		PG_TRY();
 		{
 			prev_exec_run(queryDesc, direction, count);
@@ -522,12 +582,14 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 		PG_CATCH();
 		{
 			scan->allow_standard_exec = false;
+			scan->stream_direct = false;
 			scan->active_query_desc = NULL;
 			scan->active_yaap_state = NULL;
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
 		scan->allow_standard_exec = false;
+		scan->stream_direct = false;
 		scan->active_query_desc = NULL;
 		scan->active_yaap_state = NULL;
 		return;

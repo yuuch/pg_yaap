@@ -13,6 +13,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
@@ -74,8 +75,10 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
 	auto *buffer_state = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 1000; ++attempt)
+	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
+		if (PipelineCancelRequested(ctx))
+			return;
 		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -244,7 +247,8 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	if (!global.payload->finalized)
 		return SourceResultType::FINISHED;
 
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		if (local.segment_backed && local.source_partition != UINT32_MAX &&
 			!DsaPointerIsValid(local.segment_desc_dp))
@@ -319,7 +323,8 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 			yaap::postgres::InvokePgTryWithCleanup(
 				[&]() {
 					while (local.segment_row_cursor < segment_rows &&
-						   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+						   out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+						   (out.count == 0 || !out.string_budget_reached()))
 					{
 						const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
 							local.segment_row_cursor++);

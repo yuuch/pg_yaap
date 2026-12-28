@@ -915,7 +915,7 @@ PredicatePropagation::BuildPropagatedFilters(
 				column_name,
 				col_type);
 			std::unique_ptr<BoundConstantExpression> constant;
-			if (col_type == cls.constant->return_type)
+			if (col_type.ExactEquals(cls.constant->return_type))
 			{
 				constant = cls.constant->Clone();
 			}

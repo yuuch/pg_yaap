@@ -9,6 +9,7 @@ extern "C" {
 
 #include "vector/pipeline_chunk.hpp"
 #include "common/dsa_allocation.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -215,85 +216,101 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 	uint32 expected = 0;
 	if (pg_atomic_compare_exchange_u32(&payload->combine_prepare_state, &expected, 1))
 	{
-		HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
-		if (registry == nullptr)
-			YAAP_ERROR("pg_yaap: hash join combine registry missing");
-
-		uint64_t total_rows = 0;
-		uint64_t total_key_heap = 0;
-		uint64_t total_row_heap = 0;
-		for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
+		try
 		{
-			TupleDataCollection *key_tdc = ResolveTdc(ctx.dsa, registry[slot].build_keys_dp);
-			TupleDataCollection *row_tdc = ResolveTdc(ctx.dsa, registry[slot].build_rows_dp);
-			registry[slot].row_count = ReadTdcRowCount(key_tdc);
-			registry[slot].key_heap_used = ReadTdcHeapUsed(key_tdc);
-			registry[slot].row_heap_used = ReadTdcHeapUsed(row_tdc);
-			registry[slot].global_row_offset = static_cast<uint32_t>(total_rows);
-			registry[slot].global_key_heap_offset = static_cast<uint32_t>(total_key_heap);
-			registry[slot].global_row_heap_offset = static_cast<uint32_t>(total_row_heap);
-			total_rows += registry[slot].row_count;
-			total_key_heap += registry[slot].key_heap_used;
-			total_row_heap += registry[slot].row_heap_used;
-		}
-		if (total_rows > UINT32_MAX || total_key_heap > UINT32_MAX || total_row_heap > UINT32_MAX)
-			YAAP_ERROR("pg_yaap: hash join combine totals exceed uint32 range");
-		payload->hash_table_capacity = static_cast<uint32_t>(total_rows) > 0
-			? ComputeHashTableCapacity(static_cast<uint32_t>(total_rows))
-			: 0u;
+			HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
+			if (registry == nullptr)
+				YAAP_ERROR("pg_yaap: hash join combine registry missing");
 
-		/* combine_prepare_state elects exactly one preparer; followers wait
-		 * for state 2 below. No allocation needs the payload spinlock. */
-		EnsureEmptyJoinGlobalCapacity(ctx,
-			global.build_key_layout,
-			global.build_key_layout_dp,
-			&payload->build_keys_dp,
-			static_cast<uint32_t>(total_rows),
-			static_cast<uint32_t>(total_key_heap));
-		if (payload->build_rows_use_keys)
-			payload->build_rows_dp = payload->build_keys_dp;
-		else
-		{
+			uint64_t total_rows = 0;
+			uint64_t total_key_heap = 0;
+			uint64_t total_row_heap = 0;
+			for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
+			{
+				TupleDataCollection *key_tdc = ResolveTdc(ctx.dsa, registry[slot].build_keys_dp);
+				TupleDataCollection *row_tdc = ResolveTdc(ctx.dsa, registry[slot].build_rows_dp);
+				registry[slot].row_count = ReadTdcRowCount(key_tdc);
+				registry[slot].key_heap_used = ReadTdcHeapUsed(key_tdc);
+				registry[slot].row_heap_used = ReadTdcHeapUsed(row_tdc);
+				registry[slot].global_row_offset = static_cast<uint32_t>(total_rows);
+				registry[slot].global_key_heap_offset = static_cast<uint32_t>(total_key_heap);
+				registry[slot].global_row_heap_offset = static_cast<uint32_t>(total_row_heap);
+				total_rows += registry[slot].row_count;
+				total_key_heap += registry[slot].key_heap_used;
+				total_row_heap += registry[slot].row_heap_used;
+			}
+			if (total_rows > UINT32_MAX || total_key_heap > UINT32_MAX || total_row_heap > UINT32_MAX)
+				YAAP_ERROR("pg_yaap: hash join combine totals exceed uint32 range");
+			payload->hash_table_capacity = static_cast<uint32_t>(total_rows) > 0
+				? ComputeHashTableCapacity(static_cast<uint32_t>(total_rows))
+				: 0u;
+
+			/* combine_prepare_state elects exactly one preparer; followers wait
+			 * for state 2 (ready) or 3 (failed) below. */
 			EnsureEmptyJoinGlobalCapacity(ctx,
-				global.build_layout,
-				global.build_layout_dp,
-				&payload->build_rows_dp,
+				global.build_key_layout,
+				global.build_key_layout_dp,
+				&payload->build_keys_dp,
 				static_cast<uint32_t>(total_rows),
-				static_cast<uint32_t>(total_row_heap));
-		}
-		if (static_cast<uint32_t>(total_rows) > 0)
-		{
-			const uint64_t directory_bytes =
-				YaapDsaSafeAllocBytes(static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t)) +
-				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
-				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
-				YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint16_t));
-			RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join combine directory");
-			payload->directory_charged_bytes += directory_bytes;
-			payload->hash_table_dp = YaapDsaAllocate(ctx.dsa,
-				static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t));
-			payload->hash_buckets_dp = YaapDsaAllocate(ctx.dsa,
-				static_cast<size_t>(total_rows) * sizeof(uint32_t));
-			payload->hash_links_dp = YaapDsaAllocate(ctx.dsa,
-				static_cast<size_t>(total_rows) * sizeof(uint32_t));
-			payload->hash_salts_dp = YaapDsaAllocate(ctx.dsa,
-				static_cast<size_t>(total_rows) * sizeof(uint16_t));
-			std::memset(dsa_get_address(ctx.dsa, payload->hash_table_dp),
-				0xFF,
-				static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t));
-		}
+				static_cast<uint32_t>(total_key_heap));
+			if (payload->build_rows_use_keys)
+				payload->build_rows_dp = payload->build_keys_dp;
+			else
+			{
+				EnsureEmptyJoinGlobalCapacity(ctx,
+					global.build_layout,
+					global.build_layout_dp,
+					&payload->build_rows_dp,
+					static_cast<uint32_t>(total_rows),
+					static_cast<uint32_t>(total_row_heap));
+			}
+			if (static_cast<uint32_t>(total_rows) > 0)
+			{
+				const uint64_t directory_bytes =
+					YaapDsaSafeAllocBytes(static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t)) +
+					YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
+					YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint32_t)) +
+					YaapDsaSafeAllocBytes(static_cast<size_t>(total_rows) * sizeof(uint16_t));
+				RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join combine directory");
+				payload->directory_charged_bytes += directory_bytes;
+				payload->hash_table_dp = YaapDsaAllocate(ctx.dsa,
+					static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t));
+				payload->hash_buckets_dp = YaapDsaAllocate(ctx.dsa,
+					static_cast<size_t>(total_rows) * sizeof(uint32_t));
+				payload->hash_links_dp = YaapDsaAllocate(ctx.dsa,
+					static_cast<size_t>(total_rows) * sizeof(uint32_t));
+				payload->hash_salts_dp = YaapDsaAllocate(ctx.dsa,
+					static_cast<size_t>(total_rows) * sizeof(uint16_t));
+				std::memset(dsa_get_address(ctx.dsa, payload->hash_table_dp),
+					0xFF,
+					static_cast<size_t>(payload->hash_table_capacity) * sizeof(uint32_t));
+			}
 
-		payload->combined_row_count = static_cast<uint32_t>(total_rows);
-		payload->combined_key_heap_used = static_cast<uint32_t>(total_key_heap);
-		payload->combined_row_heap_used = payload->build_rows_use_keys
-			? static_cast<uint32_t>(total_key_heap)
-			: static_cast<uint32_t>(total_row_heap);
-		pg_atomic_write_membarrier_u32(&payload->combine_prepare_state, 2u);
+			payload->combined_row_count = static_cast<uint32_t>(total_rows);
+			payload->combined_key_heap_used = static_cast<uint32_t>(total_key_heap);
+			payload->combined_row_heap_used = payload->build_rows_use_keys
+				? static_cast<uint32_t>(total_key_heap)
+				: static_cast<uint32_t>(total_row_heap);
+			pg_atomic_write_membarrier_u32(&payload->combine_prepare_state, 2u);
+		}
+		catch (...)
+		{
+			pg_atomic_write_membarrier_u32(&payload->combine_prepare_state, 3u);
+			throw;
+		}
 	}
 	else
 	{
-		while (pg_atomic_read_membarrier_u32(&payload->combine_prepare_state) != 2u)
+		for (;;)
 		{
+			const uint32_t st = pg_atomic_read_membarrier_u32(&payload->combine_prepare_state);
+			if (st == 2u)
+				break;
+			if (st == 3u)
+				YAAP_ERROR("pg_yaap: hash join combine prepare failed on peer worker");
+			if (PipelineCancelRequested(ctx))
+				return;
+			ctx.PollLeaderWork();
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			pg_usleep(1000L);
 		}
@@ -332,7 +349,7 @@ CopyStringAwareRowsIntoGlobal(const TupleDataLayout *layout,
 			if (ref.len == 0 || TdcStringRefIsInline(ref))
 				continue;
 
-			ref.tail.heap.offset += heap_offset;
+			AddTdcStringRefHeapOffset(ref, heap_offset);
 			std::memcpy(dst_row + col.offset, &ref, sizeof(ref));
 		}
 	}

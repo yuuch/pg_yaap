@@ -121,6 +121,7 @@ struct PerfectHashAggSharedPayload
 	uint64_t    global_index_charged_bytes;
 	dsa_pointer segment_arena_dp;
 	dsa_pointer segment_desc_dp;
+	uint32_t    segment_arena_id;
 	uint32_t    segment_id;
 	uint32_t    segment_generation;
 	bool        segment_backed;

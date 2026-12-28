@@ -860,7 +860,8 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 		}
 
 		/* Stream pass-through columns + window output columns */
-		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && local.emit_cursor < local.rows.size())
+		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && local.emit_cursor < local.rows.size() &&
+		       (out.count == 0 || !out.string_budget_reached()))
 		{
 			const size_t idx = local.emit_cursor++;
 			const uint16_t dst_row = out.count++;
@@ -1010,10 +1011,15 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 		}
 		const dsa_pointer pdp = wp->partitions_dp;
 		wp->partitions_dp = InvalidDsaPointer;
-		yaap::postgres::InvokePgKernelCall([&]() {
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
 			dsa_free(ctx.dsa, pdp);
 		});
 	}
+	ClearSharedPayloadOnDescriptor(this);
+	shared_payload_dp_ = InvalidDsaPointer;
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		dsa_free(ctx.dsa, payload_dp);
+	});
 }
 
 }  // namespace pg_yaap::pipeline

@@ -64,7 +64,24 @@ ComputeSubtreeSignatures(LogicalOperator *op,
 				break;
 			std::sort(fkeys.begin(), fkeys.end());
 			std::stringstream ss;
-			ss << "GET(" << get->relid << ";";
+			ss << "GET(" << get->relid << ";part=" << (get->is_partitioned ? 1 : 0);
+			if (get->is_partitioned)
+			{
+				std::vector<uint32_t> part_oids;
+				part_oids.reserve(get->partitions.size());
+				for (const auto &p : get->partitions)
+					part_oids.push_back(p.relid);
+				std::sort(part_oids.begin(), part_oids.end());
+				ss << "[";
+				for (size_t i = 0; i < part_oids.size(); ++i)
+				{
+					if (i > 0)
+						ss << ",";
+					ss << part_oids[i];
+				}
+				ss << "]";
+			}
+			ss << ";";
 			for (size_t i = 0; i < fkeys.size(); ++i)
 			{
 				if (i > 0)

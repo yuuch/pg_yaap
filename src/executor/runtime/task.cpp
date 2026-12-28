@@ -625,6 +625,16 @@ PipelineRunTask::Execute()
 	MetaSlotLeaseGuard slot_guard(ctx, rt.control, pipeline_->meta_pipeline_id, task_index_);
 	ProcessPipelineSharedState shared;
 	RunTaskExecState run;
+	struct RunChunksReleaseGuard {
+		WorkerTaskRuntime &rt_ref;
+		RunTaskExecState &run_ref;
+		~RunChunksReleaseGuard() noexcept
+		{
+			yaap::postgres::InvokePgCleanupNoThrow([this]() {
+				ReleaseRunChunks(rt_ref, run_ref);
+			});
+		}
+	} run_chunks_guard{rt, run};
 	LocalStageStatsFlushGuard stats_guard(ctx, run, inst);
 	EnsureSharedStates(shared, *pipeline_, ctx);
 	InitRunLocalStates(run, shared, *pipeline_, ctx);
@@ -661,7 +671,8 @@ PipelineRunTask::Execute()
 		if (rt.control != nullptr &&
 		    pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
 			return finish_run();
-		CHECK_FOR_INTERRUPTS();
+		if (unlikely(InterruptPending))
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (rt.poll_leader_hook != nullptr)
 			rt.poll_leader_hook(rt.poll_leader_arg);
 		if (is_sink_saturated() || is_pipeline_finished())

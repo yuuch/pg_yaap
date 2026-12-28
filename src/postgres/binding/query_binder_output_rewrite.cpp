@@ -444,7 +444,10 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_CONSTANT:
 		{
 			auto *constant = static_cast<yaap::BoundConstantExpression *>(expression);
-			ss << "const:" << (constant->IsNull() ? "NULL" : constant->Text());
+			ss << "const:" << constant->return_type.ToString()
+			   << ":" << constant->return_type.collation_tag
+			   << ":" << static_cast<unsigned>(constant->return_type.flags)
+			   << ":" << (constant->IsNull() ? "NULL" : constant->Text());
 			break;
 		}
 		case yaap::ExpressionType::BOUND_SQL_VALUE:
@@ -462,7 +465,26 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression);
-			ss << "fn:" << function->function_name << "(";
+			ss << "fn:" << function->function_name
+			   << ":" << function->return_type.ToString()
+			   << ":" << function->return_type.collation_tag
+			   << ":" << static_cast<unsigned>(function->return_type.flags)
+			   << ":w" << function->winref
+			   << ":k" << static_cast<uint16_t>(function->bound_fn.native_kernel_id)
+			   << ":bd(" << function->bound_fn.bind_data.i64
+			   << "," << function->bound_fn.bind_data.i32
+			   << "," << static_cast<unsigned>(function->bound_fn.bind_data.sub_op)
+			   << "," << static_cast<unsigned>(function->bound_fn.bind_data.flags) << ")";
+			if (!function->bound_fn.host_payload.empty())
+			{
+				static constexpr char kHex[] = "0123456789abcdef";
+				ss << ":hp";
+				for (uint8_t b : function->bound_fn.host_payload)
+				{
+					ss << kHex[b >> 4] << kHex[b & 0x0Fu];
+				}
+			}
+			ss << "(";
 			for (size_t i = 0; i < function->children.size(); ++i)
 			{
 				if (i > 0) ss << ",";
@@ -557,8 +579,10 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_CAST:
 		{
 			auto *cast = static_cast<yaap::BoundCastExpression *>(expression);
-			ss << "cast:" << cast->return_type.ToString() << "("
-			   << ExpressionSemanticKey(cast->child.get()) << ")";
+			ss << "cast:" << cast->return_type.ToString()
+			   << ":" << cast->return_type.collation_tag
+			   << ":" << static_cast<unsigned>(cast->return_type.flags)
+			   << "(" << ExpressionSemanticKey(cast->child.get()) << ")";
 			break;
 		}
 		default:

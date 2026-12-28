@@ -664,7 +664,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		tail_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, st.tail_block_dp));
 
 	/* O(1) in-block partial-sum compaction for unordered VARNUMERIC SUM/AVG over STRING_REF */
-	if (tail_blk != nullptr && tail_blk->used + need > tail_blk->capacity &&
+	if (tail_blk != nullptr && static_cast<uint64_t>(tail_blk->used) + need > tail_blk->capacity &&
 	    tail_blk->entry_cnt >= 2 && n_stored_keys == 0 && !has_delim &&
 	    val_kind == TdcColumnKind::STRING_REF &&
 	    (agg.list_subkind == TdcListAggSubkind::VARNUMERIC_SUM ||
@@ -711,33 +711,34 @@ UpdateAggListState(const TupleDataLayout *layout,
 		}
 	}
 
-	if (tail_blk == nullptr || tail_blk->used + need > tail_blk->capacity)
+	if (tail_blk == nullptr || static_cast<uint64_t>(tail_blk->used) + need > tail_blk->capacity)
 	{
-		const uint32_t prev_cap = (tail_blk != nullptr) ? tail_blk->capacity : 0u;
-		const uint32_t target_cap = (prev_cap > 0)
-			? std::min<uint32_t>(prev_cap * 2u, 65536u)
+		const uint64_t prev_cap = (tail_blk != nullptr) ? tail_blk->capacity : 0u;
+		const uint64_t target_cap = (prev_cap > 0)
+			? (prev_cap < 65536u ? std::min<uint64_t>(prev_cap * 2u, 65536u) : 65536u)
 			: 512u;
-		const uint32_t alloc_sz = std::max<uint32_t>(
-			static_cast<uint32_t>(sizeof(AggListBlock)) + need, target_cap);
+		const uint64_t raw_alloc_sz = std::max<uint64_t>(
+			sizeof(AggListBlock) + static_cast<uint64_t>(need), target_cap);
+		const uint64_t charged_sz = YaapDsaSafeAllocBytes(raw_alloc_sz);
 		if (buffer_state != nullptr)
-			buffer::YaapBufferChargeExternalBytes(buffer_state, alloc_sz, "agg_list_block");
+			buffer::YaapBufferChargeExternalBytes(buffer_state, charged_sz, "agg_list_block");
 		dsa_pointer new_dp = InvalidDsaPointer;
 		try
 		{
 			new_dp = yaap::postgres::InvokePgKernelCall([&]() {
-				return YaapDsaAllocateZero(dsa, alloc_sz);
+				return YaapDsaAllocateZero(dsa, charged_sz);
 			});
 		}
 		catch (...)
 		{
 			if (buffer_state != nullptr)
-				buffer::YaapBufferReleaseExternalBytes(buffer_state, alloc_sz);
+				buffer::YaapBufferReleaseExternalBytes(buffer_state, charged_sz);
 			throw;
 		}
 		auto *new_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, new_dp));
 		new_blk->next_dp = InvalidDsaPointer;
 		new_blk->used = static_cast<uint32_t>(sizeof(AggListBlock));
-		new_blk->capacity = alloc_sz;
+		new_blk->capacity = charged_sz;
 		new_blk->entry_cnt = 0;
 
 		if (!DsaPointerIsValid(st.head_block_dp))
@@ -769,6 +770,9 @@ UpdateAggListState(const TupleDataLayout *layout,
 	Assert(static_cast<uint32_t>(dst - start_dst) == need);
 	(void) start_dst;
 
+	if (static_cast<uint64_t>(tail_blk->used) + need > UINT32_MAX)
+		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+			"pg_yaap: aggregate list block offset exceeds uint32 range");
 	tail_blk->used += need;
 	tail_blk->entry_cnt += 1;
 	st.count += 1;
@@ -1235,7 +1239,7 @@ FreeAggListBlocksForTdc(dsa_area *dsa,
 				auto *blk = static_cast<AggListBlock *>(dsa_get_address(dsa, dp));
 				dsa_pointer next = blk->next_dp;
 				const uint64_t blk_cap = blk->capacity;
-				dsa_free(dsa, dp);
+				yaap::postgres::InvokePgCleanupNoThrow([dsa, dp]() { dsa_free(dsa, dp); });
 				if (buffer_state != nullptr)
 					buffer::YaapBufferReleaseExternalBytes(buffer_state, blk_cap);
 				dp = next;

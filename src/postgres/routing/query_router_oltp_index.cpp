@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "postgres.h"
+#include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/transam.h"
 #include "catalog/pg_am_d.h"
@@ -368,16 +369,17 @@ InspectRelIndexes(const YaapOltpRelPreds *rp, YaapOltpRelIndexSummary *out_sum)
 		uint8 join_key_partners[INDEX_MAX_KEYS];
 		int num_join_keys = 0;
 
-		List *idx_pred = InvokePgKernelCall([&]() {
-			return RelationGetIndexPredicate(idx_rel);
+		const bool has_pred = InvokePgKernelCall([&]() {
+			if (idx_rel->rd_indextuple == NULL)
+				return true;
+			return !heap_attisnull(idx_rel->rd_indextuple, Anum_pg_index_indpred, NULL);
 		});
-		ScopedPgList idx_pred_guard(idx_pred);
 		if (idx_form == NULL ||
 		    idx_rel->rd_rel->relam != BTREE_AM_OID ||
 		    !idx_form->indisvalid ||
 		    !idx_form->indisready ||
 		    !idx_form->indislive ||
-		    idx_pred != NIL)
+		    has_pred)
 		{
 			continue;
 		}

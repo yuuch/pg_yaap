@@ -2259,6 +2259,8 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		uint64_t part_total_rows = 0;
 		for (uint32_t partition_id = 0; partition_id < global.payload->build_partition_count; ++partition_id)
 			part_total_rows += partitions[partition_id].row_count;
+		global.payload->combined_row_count = static_cast<uint32_t>(
+			std::min<uint64_t>(part_total_rows, static_cast<uint64_t>(UINT32_MAX)));
 		FinalizeAllHashJoinRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
@@ -2501,6 +2503,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.build_keys->finalized = true;
 	if (global.build_rows != nullptr)
 		global.build_rows->finalized = true;
+	global.payload->combined_row_count = row_count;
 	FinalizeAllHashJoinRuntimeFilters(global);
 	global.payload->finalized = true;
 	global.finalized = true;

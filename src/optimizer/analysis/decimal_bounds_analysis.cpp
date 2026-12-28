@@ -96,7 +96,7 @@ InferTightDecimalBounds(const Expression *expr,
 					return false;
 				const core::NumericWideInt w = c.val.HasInt128()
 					? c.val.GetInt128()
-					: core::WideIntFromInt64(c.val.GetInt64());
+					: core::DecimalWiden(c.val.GetInt64());
 				if (core::IsDecimalSpecial(w))
 				{
 					out_int_digits = 0;

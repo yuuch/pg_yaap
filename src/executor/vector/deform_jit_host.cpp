@@ -160,10 +160,16 @@ pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
 static void
 pg_yaap_jit_store_bpchar1_uint8(const char *ptr, uint8_t *dst)
 {
-	struct varlena *v = (struct varlena *) ptr;
-	const char *vptr = VARDATA_ANY(v);
-	int len = VARSIZE_ANY_EXHDR(v);
-	*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : 0;
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		struct varlena *v = (struct varlena *) ptr;
+		struct varlena *detoasted = (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
+			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
+			: v;
+		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
+		const char *vptr = VARDATA_ANY(detoasted);
+		const int len = VARSIZE_ANY_EXHDR(detoasted);
+		*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : 0;
+	});
 }
 
 static void

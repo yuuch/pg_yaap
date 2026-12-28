@@ -63,6 +63,7 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	if (!null_aware && batch.IsDenseForArithmetic(ctx) &&
 		l_bank == PhysicalType::INT64 &&
 		r_bank == PhysicalType::INT64 &&
+		(lhs_op.type.id == LogicalTypeId::DECIMAL) == (rhs_op.type.id == LogicalTypeId::DECIMAL) &&
 		step.out.BankType() == PhysicalType::INT8 &&
 		!arena.HasDictionary(lhs_op.slot) &&
 		!arena.HasDictionary(rhs_op.slot))
@@ -322,7 +323,7 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 					return lr.word0() == target_w0 && lr.word1() == target_w1;
 				if (lr.len != rlen || lr.prefix_u32_le() != r_masked_prefix)
 					return false;
-				const char *lp = lr.tail.ptr;
+				const char *lp = lr.external_ptr();
 				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
 													 rp + EvalStringRef::kPrefixLength,
 													 rlen - EvalStringRef::kPrefixLength) == 0;
@@ -480,6 +481,7 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 	if (!null_aware &&
 		l_bank == PhysicalType::INT64 &&
 		r_bank == PhysicalType::INT64 &&
+		(lhs_op.type.id == LogicalTypeId::DECIMAL) == (rhs_op.type.id == LogicalTypeId::DECIMAL) &&
 		!arena.HasDictionary(lhs_op.slot) &&
 		!arena.HasDictionary(rhs_op.slot))
 	{
@@ -743,7 +745,7 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 					return lr.word0() == target_w0 && lr.word1() == target_w1;
 				if (lr.len != rlen || lr.prefix_u32_le() != r_masked_prefix)
 					return false;
-				const char *lp = lr.tail.ptr;
+				const char *lp = lr.external_ptr();
 				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
 													 rp + EvalStringRef::kPrefixLength,
 													 rlen - EvalStringRef::kPrefixLength) == 0;

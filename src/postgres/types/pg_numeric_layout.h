@@ -10,6 +10,7 @@ extern "C" {
 #include "varatt.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_codec_spec.hpp"
 #include "types/decimal.hpp"
 
@@ -38,7 +39,11 @@ PgEffectiveAttTypmod(Oid atttypid, int32_t atttypmod)
 	int32_t typmod = atttypmod;
 
 	if (typmod < 0 && atttypid != NUMERICOID)
-		(void) getBaseTypeAndTypmod(atttypid, &typmod);
+	{
+		InvokePgKernelCall([&]() {
+			(void) getBaseTypeAndTypmod(atttypid, &typmod);
+		});
+	}
 	return typmod;
 }
 

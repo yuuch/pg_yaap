@@ -132,7 +132,8 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 			YaapTraceEnd(&task_trace_scope,
 			             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
 			YaapTraceClearCurrentTask();
-			CHECK_FOR_INTERRUPTS();
+			if (unlikely(InterruptPending))
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			if (!hooks.IsCancelled())
 			{
 				scheduler.CompleteTask(desc.event_id);
@@ -142,14 +143,12 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 	}
 	PG_CATCH();
 	{
-		ErrorData *edata = CopyErrorData();
-		const YaapTraceTaskOutcome outcome = (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+		const YaapTraceTaskOutcome outcome = (geterrcode() == ERRCODE_QUERY_CANCELED)
 			? YaapTraceTaskOutcome::CANCELLED
 			: YaapTraceTaskOutcome::FAILED;
 		YaapTraceEnd(&task_trace_scope,
 		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
 		YaapTraceClearCurrentTask();
-		FreeErrorData(edata);
 		hooks.OnTaskException();
 		PG_RE_THROW();
 	}
@@ -188,6 +187,8 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 			if (hooks.PollWhileEmptyAndShouldStop())
 			{
 				queue.SetWorkerSleeping(worker_slot, false);
+				if (queue.HasPendingTasks())
+					queue.WakeIdleWorkers(1);
 				break;
 			}
 			if (queue.HasPendingTasks() ||
