@@ -117,7 +117,11 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		max_groups, partition_count, workers);
 
 	if (!DsaPointerIsValid(shared_payload_dp))
-		shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashAggSharedPayload));
+	{
+		shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(HashAggSharedPayload));
+		});
+	}
 	payload = ResolvePayload(ctx.dsa, shared_payload_dp);
 	payload->layout_dp = layout_dp;
 	payload->partition_count = partition_count;
@@ -126,12 +130,14 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->local_state_slot_count = workers;
 	payload->finalized = false;
 	pg_atomic_init_u32(&payload->source_partition_next, 0);
-	payload->partitions_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(partition_count) * sizeof(HashAggPartition));
-	payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
-	payload->local_bypass_slabs_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
+	yaap::postgres::InvokePgKernelCall([&]() {
+		payload->partitions_dp = dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(partition_count) * sizeof(HashAggPartition));
+		payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
+		payload->local_bypass_slabs_dp = dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
+	});
 	payload->publication_dp = InvalidDsaPointer;
 	pg_atomic_init_u64(&payload->topn_bound_w0, UINT64_MAX);
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
@@ -387,8 +393,10 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		return state;
 	}
 
-	state->local_partitions_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(state->partition_count) * sizeof(HashAggPartition));
+	state->local_partitions_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(state->partition_count) * sizeof(HashAggPartition));
+	});
 	state->local_partitions = static_cast<HashAggPartition *>(
 		dsa_get_address(ctx.dsa, state->local_partitions_dp));
 	state->segmented_writers.resize(state->partition_count);

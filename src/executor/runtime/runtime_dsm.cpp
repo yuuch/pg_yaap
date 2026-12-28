@@ -169,6 +169,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->large_shared_segment_arena_root = InvalidDsaPointer;
 	pg_atomic_init_u32(&control->next_partition_probe_arena_id, 3);
 	pg_atomic_init_u64(&control->hybrid_resident_bytes, 0);
+	control->spill_fileset_initialized = 0;
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_CONTROL, control);
 
 	void *ready_mem = shm_toc_allocate(toc, worker_ready_bytes);
@@ -184,6 +185,14 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 										 tranche_id,
 										 seg);
 	dsa_pin_mapping(area);
+	/* Publish ownership and register detach callback immediately after
+	 * dsa_pin_mapping() detaches `area` from CurrentResourceOwner so any
+	 * subsequent PG error or C++ exception during init still detaches `area`
+	 * and releases its TopMemoryContext control block. */
+	state->runtime_dsm = seg;
+	state->runtime_dsa = area;
+	on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
+
 	control->dsa_limit_bytes = dsa_limit;
 	dsa_set_size_limit(area, static_cast<size_t>(dsa_limit));
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_DSA, dsa_place);
@@ -213,15 +222,13 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 									 control->shared_segment_arena_root,
 									 control->large_shared_segment_arena_root);
 	SharedFileSetInit(&control->spill_fileset, seg);
+	control->spill_fileset_initialized = 1;
 
 	void *queue_mem = shm_toc_allocate(toc,
 									   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
 	(void) DsmTaskQueue::InitInPlace(queue_mem, kRuntimeTaskQueueCapacity, num_workers);
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_TASK_QUEUE, queue_mem);
 
-	state->runtime_dsm = seg;
-	state->runtime_dsa = area;
-	on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
 	return true;
 }
 
@@ -273,7 +280,8 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 				 * below reclaim all arena slabs in O(1) without walking up to 150K+
 				 * segments for individual dsa_free() calls. Only spill files need
 				 * explicit unlinking. */
-				SharedFileSetDeleteAll(&control->spill_fileset);
+				if (control->spill_fileset_initialized != 0)
+					SharedFileSetDeleteAll(&control->spill_fileset);
 			}
 		}
 		if (state->runtime_dsa != nullptr)
