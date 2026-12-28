@@ -22,6 +22,14 @@ namespace pipeline {
 struct SharedChannelState;
 
 struct Pipeline : public PgMemoryContextObject {
+	Pipeline() = default;
+	explicit Pipeline(MemoryContext mcxt)
+		: ops(PgMemoryContextAllocator<ExecOperator *>(mcxt)),
+		  gate_channels(PgMemoryContextAllocator<SharedChannelState *>(mcxt)),
+		  owned_stages(PgMemoryContextAllocator<std::unique_ptr<ExecOperator>>(mcxt))
+	{
+	}
+
 	PipelineId                              id               = INVALID_PIPELINE_ID;
 	uint32_t                                meta_pipeline_id = UINT32_MAX;
 	uint32_t                                max_workers      = 0;

@@ -747,10 +747,10 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 		return false;
 	}
 
-	local.prewhere_deformer = std::make_unique<DataChunkDeformer>(
-		tupdesc, &local.prewhere_deform_program);
-	local.late_filter_deformer = std::make_unique<DataChunkDeformer>(
-		tupdesc, &local.late_filter_deform_program);
+	local.prewhere_deformer = MakePgUnique<DataChunkDeformer>(
+		parent_mcxt, parent_mcxt, tupdesc, &local.prewhere_deform_program);
+	local.late_filter_deformer = MakePgUnique<DataChunkDeformer>(
+		parent_mcxt, parent_mcxt, tupdesc, &local.late_filter_deform_program);
 
 	yaap::core::ExprProgram pre_prog;
 	pre_prog.CopyOwnedFrom(prog);
@@ -824,8 +824,8 @@ EnsureSeqScanDeformersBuilt(const ExecCtx &ctx,
 	{
 		local.proj_cols_data.assign(out_schema->n_columns, nullptr);
 		local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
-		local.proj_deformer = std::make_unique<DataChunkDeformer>(
-			local.scan_tupdesc, &local.proj_deform_program);
+		local.proj_deformer = MakePgUnique<DataChunkDeformer>(
+			parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.proj_deform_program);
 		if (!has_filter_tape)
 		{
 			TryAttachSeqScanJitDeformer(ctx,
@@ -845,7 +845,7 @@ EnsureSeqScanDeformersBuilt(const ExecCtx &ctx,
 		if (!local.filter_eval.initialized)
 			local.filter_eval.Init(parent_mcxt, filter_program);
 		if (local.filter_chunk == nullptr)
-			local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+			local.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent_mcxt);
 		if (n_filter_inputs > 0)
 		{
 			if (!BuildFilterDeformProgram(filter_inputs,
@@ -857,8 +857,8 @@ EnsureSeqScanDeformersBuilt(const ExecCtx &ctx,
 				YAAP_ERROR("pg_yaap: failed to build SeqScan filter deformer");
 			local.filter_cols_data.assign(n_filter_inputs, nullptr);
 			local.filter_cols_validity.assign(n_filter_inputs, nullptr);
-			local.filter_deformer = std::make_unique<DataChunkDeformer>(
-				local.scan_tupdesc, &local.filter_deform_program);
+			local.filter_deformer = MakePgUnique<DataChunkDeformer>(
+				parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.filter_deform_program);
 			(void) TryBuildPrewhereSplit(
 				filter_inputs, n_filter_inputs, local.scan_tupdesc, parent_mcxt, local);
 		}
@@ -889,8 +889,8 @@ MaybeAdaptSeqScanDeformMode(const ExecCtx &ctx,
 	        out_schema, filter_inputs, n_filter_inputs, local.scan_tupdesc,
 	        parent_mcxt, local, emit_rowref, rowref_chunk_slot))
 	{
-		local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
-			local.scan_tupdesc, &local.single_pass_deform_program);
+		local.single_pass_deformer = MakePgUnique<DataChunkDeformer>(
+			parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.single_pass_deform_program);
 		TryAttachSeqScanJitDeformer(ctx,
 		                            global,
 		                            local.scan_tupdesc,

@@ -1076,6 +1076,11 @@ ExecuteMergePathTask(ExecCtx &ctx,
  * OrderMergeStreamState (owned by OrderLocalSourceState during GetData)
  * ------------------------------------------------------------------------- */
 struct OrderMergeStreamState : public PgMemoryContextObject {
+	explicit OrderMergeStreamState(MemoryContext mcxt)
+		: synth_keys(PgMemoryContextAllocator<SortKeyDesc>(mcxt))
+	{
+	}
+
 	bool                            sequential_mode = true;
 	PgVector<SortKeyDesc>           synth_keys;
 	const SortKeyDesc              *eff_keys = nullptr;
@@ -1188,7 +1193,7 @@ ExecOrder::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecOrder::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<OrderGlobalState>();
+	auto state = MakePgUnique<OrderGlobalState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->n_sort_keys = n_sort_keys_;
 	state->payload_layout_dp = payload_layout_dp_;
@@ -1212,7 +1217,7 @@ ExecOrder::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (global.shared_payload == nullptr)
 		YAAP_ERROR("pg_yaap: order sink payload not initialized");
 
-	auto local = std::make_unique<OrderLocalSinkState>();
+	auto local = MakePgUnique<OrderLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	auto *budget = ResolveBufferState(ctx);
 	const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
 	if (budget != nullptr && budget->soft_limit > 0)
@@ -1564,7 +1569,7 @@ ExecOrder::ExecuteOperatorWorkTask(ExecCtx &ctx,
 std::unique_ptr<GlobalSourceState>
 ExecOrder::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<OrderGlobalState>();
+	auto state = MakePgUnique<OrderGlobalState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->n_sort_keys = n_sort_keys_;
 	state->payload_layout_dp = payload_layout_dp_;
@@ -1604,9 +1609,8 @@ ExecOrder::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecOrder::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<OrderLocalSourceState>();
+	return MakePgUnique<OrderLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -1631,7 +1635,7 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 			return SourceResultType::FINISHED;
 		}
 
-		local.stream = std::make_unique<OrderMergeStreamState>();
+		local.stream = MakePgUnique<OrderMergeStreamState>(ctx.mcxt, ctx.mcxt);
 		auto &st = *local.stream;
 		ResolveEffectiveSortKeys(layout, global.key_layout, global.sort_keys, global.n_sort_keys,
 			st.synth_keys, st.eff_keys, st.eff_n_keys);

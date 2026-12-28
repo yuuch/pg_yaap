@@ -69,6 +69,24 @@ public:
 
 class SeqScanLocalState final : public LocalSourceState {
 public:
+	explicit SeqScanLocalState(MemoryContext mcxt)
+		: proj_deform_program(mcxt),
+		  filter_deform_program(mcxt),
+		  proj_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  proj_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  filter_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  filter_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  prewhere_deform_program(mcxt),
+		  late_filter_deform_program(mcxt),
+		  prewhere_inputs(PgMemoryContextAllocator<FilterInputDesc>(mcxt)),
+		  late_filter_inputs(PgMemoryContextAllocator<FilterInputDesc>(mcxt)),
+		  single_pass_deform_program(mcxt),
+		  single_pass_extra_bindings(PgMemoryContextAllocator<SinglePassExtraBinding>(mcxt)),
+		  single_pass_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  single_pass_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt))
+	{
+	}
+
 	Relation        rel = nullptr;
 	HeapScanDesc    scan_desc = nullptr;
 	ReadStream     *read_stream = nullptr;
@@ -144,8 +162,8 @@ public:
 	 * (15.4% of worker time) on rejected rows by short-circuiting projection
 	 * deform after the qual fails. Both deformers JIT-compile via the same
 	 * factory; gated by pg_yaap.jit. */
-	DeformProgram                          proj_deform_program{};
-	DeformProgram                          filter_deform_program{};
+	DeformProgram                          proj_deform_program;
+	DeformProgram                          filter_deform_program;
 	bool                                   deform_programs_built = false;
 	std::unique_ptr<DataChunkDeformer>     proj_deformer;
 	std::unique_ptr<DataChunkDeformer>     filter_deformer;
@@ -176,8 +194,8 @@ public:
 	 * surviving tuple headers. */
 	bool                                   use_prewhere_split = false;
 	uint32_t                               prewhere_stage1_pass_rows = 0;
-	DeformProgram                          prewhere_deform_program{};
-	DeformProgram                          late_filter_deform_program{};
+	DeformProgram                          prewhere_deform_program;
+	DeformProgram                          late_filter_deform_program;
 	std::unique_ptr<DataChunkDeformer>     prewhere_deformer;
 	std::unique_ptr<DataChunkDeformer>     late_filter_deformer;
 	ExprEvalScratchState                   prewhere_eval{};
@@ -204,7 +222,7 @@ public:
 	uint32_t                               adaptive_pass_rows = 0;
 	bool                                   adaptive_decision_made = false;
 	bool                                   use_single_pass_deform = false;
-	DeformProgram                          single_pass_deform_program{};
+	DeformProgram                          single_pass_deform_program;
 	std::unique_ptr<DataChunkDeformer>     single_pass_deformer;
 	ExprEvalScratchState                   single_pass_filter_eval{};
 	PgVector<SinglePassExtraBinding>       single_pass_extra_bindings;

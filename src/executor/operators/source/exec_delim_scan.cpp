@@ -177,7 +177,7 @@ ExecDelimScan::MaxThreads(ExecCtx &ctx) const
 std::unique_ptr<GlobalSourceState>
 ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<DelimScanGlobalSourceState>();
+	auto state = MakePgUnique<DelimScanGlobalSourceState>(ctx.mcxt);
 	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
@@ -225,9 +225,8 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecDelimScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<DelimScanLocalSourceState>();
+	return MakePgUnique<DelimScanLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -285,8 +284,10 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 						dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
 					if (extent != nullptr)
 					{
-						local.reload_mcxt = AllocSetContextCreate(ctx.mcxt,
-							"DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+						local.reload_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+							return AllocSetContextCreate(ctx.mcxt,
+								"DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+						});
 						buffer::YaapSpillStore spill(local.reload_mcxt);
 						spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 						local.reloaded_tdc = buffer::YaapSegmentedTdcReload(

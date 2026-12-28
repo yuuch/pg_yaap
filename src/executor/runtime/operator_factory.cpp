@@ -74,7 +74,8 @@ ReconstructOp(const OpDescriptor &op,
 	{
 		case OpKind::SEQ_SCAN:
 		{
-			auto scan = std::make_unique<ExecSeqScan>(
+			auto scan = MakePgUnique<ExecSeqScan>(
+				ctx.mcxt,
 				op.body.seq_scan.relid,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.seq_scan.output_schema),
 				op.body.seq_scan.filter_inputs.ResolveSpan(plan_image_base, plan_image_bytes),
@@ -124,7 +125,8 @@ ReconstructOp(const OpDescriptor &op,
 		case OpKind::HEAP_FETCH:
 		{
 			const HeapFetchOpBody &hf = op.body.heap_fetch;
-			return std::make_unique<ExecHeapFetch>(
+			return MakePgUnique<ExecHeapFetch>(
+				ctx.mcxt,
 				hf.relid,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, hf.fetch_schema),
 				hf.rowref_chunk_slot,
@@ -135,7 +137,8 @@ ReconstructOp(const OpDescriptor &op,
 		case OpKind::BITMAP_HEAP_SCAN:
 		{
 			const BitmapScanOpBody &b = op.body.bitmap_scan;
-			auto scan = std::make_unique<ExecBitmapHeapScan>(
+			auto scan = MakePgUnique<ExecBitmapHeapScan>(
+				ctx.mcxt,
 				b.relid,
 				plan_image_base,
 				plan_image_bytes,
@@ -171,7 +174,8 @@ ReconstructOp(const OpDescriptor &op,
 		case OpKind::INDEX_ONLY_SCAN:
 		{
 			const IndexScanOpBody &b = op.body.index_scan;
-			auto scan = std::make_unique<ExecIndexScan>(
+			auto scan = MakePgUnique<ExecIndexScan>(
+				ctx.mcxt,
 				b.relid,
 				b.index_oid,
 				plan_image_base,
@@ -213,7 +217,8 @@ ReconstructOp(const OpDescriptor &op,
 			const dsa_pointer scan_dp = (stage_slots != nullptr && op.stage_id < num_stages)
 				? stage_slots[op.stage_id].aux_dp
 				: InvalidDsaPointer;
-			return std::make_unique<ExecMaterialize>(
+			return MakePgUnique<ExecMaterialize>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.materialize.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.materialize.layout),
 				primary_payload_dp,
@@ -221,10 +226,10 @@ ReconstructOp(const OpDescriptor &op,
 		}
 
 		case OpKind::DELIM_SCAN:
-			return std::make_unique<ExecDelimScan>(primary_payload_dp);
+			return MakePgUnique<ExecDelimScan>(ctx.mcxt, primary_payload_dp);
 
 		case OpKind::DUMMY_SCAN:
-			return std::make_unique<ExecDummyScan>(primary_payload_dp);
+			return MakePgUnique<ExecDummyScan>(ctx.mcxt, primary_payload_dp);
 
 		case OpKind::VALUES_SCAN:
 		{
@@ -238,7 +243,8 @@ ReconstructOp(const OpDescriptor &op,
 				rows.push_back(yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, desc));
 			}
-			return std::make_unique<ExecValuesScan>(
+			return MakePgUnique<ExecValuesScan>(
+				ctx.mcxt,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.values_scan.output_schema),
 				std::move(rows),
 				primary_payload_dp);
@@ -253,14 +259,16 @@ ReconstructOp(const OpDescriptor &op,
 			const auto *layout = ResolveArenaLayout(plan_image_base, plan_image_bytes, body.layout);
 			const dsa_pointer layout_dp = ResolveArenaDsaPointer(aligned_base_dp, body.layout);
 			if (op.kind == OpKind::PERFECT_HASH_AGGREGATE)
-				return std::make_unique<ExecPerfectHashAggregate>(
+				return MakePgUnique<ExecPerfectHashAggregate>(
+					ctx.mcxt,
 					layout,
 					layout_dp,
 					primary_payload_dp,
 					body.max_groups,
 					body.perfect_hash_capacity);
 
-			auto agg_op = std::make_unique<ExecHashAggregate>(
+			auto agg_op = MakePgUnique<ExecHashAggregate>(
+				ctx.mcxt,
 				layout,
 				layout_dp,
 				primary_payload_dp,
@@ -271,7 +279,8 @@ ReconstructOp(const OpDescriptor &op,
 		}
 
 		case OpKind::ORDER:
-			return std::make_unique<ExecOrder>(
+			return MakePgUnique<ExecOrder>(
+				ctx.mcxt,
 				op.body.order.sort_keys.ResolveSpan(plan_image_base, plan_image_bytes),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.key_layout),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.payload_layout),
@@ -285,7 +294,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.order.offset_param_slot);
 
 		case OpKind::TOP_N:
-			return std::make_unique<ExecTopN>(
+			return MakePgUnique<ExecTopN>(
+				ctx.mcxt,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.top_n.input_schema),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.top_n.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.top_n.layout),
@@ -296,7 +306,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.top_n.with_ties != 0);
 
 		case OpKind::WINDOW:
-			return std::make_unique<ExecWindow>(
+			return MakePgUnique<ExecWindow>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.window.layout),
 				op.body.window.partition_keys.ResolveSpan(plan_image_base, plan_image_bytes),
@@ -306,26 +317,30 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.window.rank_limit);
 
 		case OpKind::STREAMING_WINDOW:
-			return std::make_unique<ExecStreamingWindow>(
+			return MakePgUnique<ExecStreamingWindow>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				op.body.window.n_partition_keys,
 				op.body.window.order_keys.ResolveSpan(plan_image_base, plan_image_bytes),
 				op.body.window.window_funcs.ResolveSpan(plan_image_base, plan_image_bytes));
 
 		case OpKind::OUTPUT:
-			return std::make_unique<OutputSink>(
+			return MakePgUnique<OutputSink>(
+				ctx.mcxt,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.output.input_schema),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.output.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.output.layout),
 				primary_payload_dp);
 
 		case OpKind::FILTER:
-			return std::make_unique<ExecFilter>(
+			return MakePgUnique<ExecFilter>(
+				ctx.mcxt,
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.filter.program));
 
 		case OpKind::LIMIT:
-			return std::make_unique<ExecLimit>(
+			return MakePgUnique<ExecLimit>(
+				ctx.mcxt,
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				primary_payload_dp,
@@ -334,12 +349,14 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.limit.offset_param_slot);
 
 		case OpKind::EXPAND_ROWS:
-			return std::make_unique<ExecExpandRows>(
+			return MakePgUnique<ExecExpandRows>(
+				ctx.mcxt,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.expand_rows.schema),
 				op.body.expand_rows.count_slot);
 
 		case OpKind::PROJECTION:
-			return std::make_unique<ExecProjection>(
+			return MakePgUnique<ExecProjection>(
+				ctx.mcxt,
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.project.program));
 
@@ -347,7 +364,8 @@ ReconstructOp(const OpDescriptor &op,
 		case OpKind::HASH_JOIN_PROBE:
 		case OpKind::HASH_JOIN_SOURCE:
 		{
-			auto join = std::make_unique<ExecHashJoin>(
+			auto join = MakePgUnique<ExecHashJoin>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_key_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.left_key_layout),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.right_key_layout),
@@ -379,14 +397,15 @@ ReconstructOp(const OpDescriptor &op,
 			join->set_null_aware_mark(op.body.hash_join.null_aware_mark != 0);
 			join->set_has_partition_probe(op.body.hash_join.has_partition_probe != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
-				return std::make_unique<ExecHashJoinProbe>(std::move(join));
+				return MakePgUnique<ExecHashJoinProbe>(ctx.mcxt, std::move(join));
 			if (op.kind == OpKind::HASH_JOIN_SOURCE)
-				return std::make_unique<ExecHashJoinSource>(std::move(join));
+				return MakePgUnique<ExecHashJoinSource>(ctx.mcxt, std::move(join));
 			return join;
 		}
 
 		case OpKind::CROSS_PRODUCT:
-			return std::make_unique<ExecCrossProduct>(
+			return MakePgUnique<ExecCrossProduct>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.cross_product.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.cross_product.right_payload_layout),
 				op.body.cross_product.output_columns.ResolveSpan(plan_image_base, plan_image_bytes),
@@ -394,7 +413,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.cross_product.max_rows);
 
 		case OpKind::RANGE_JOIN:
-			return std::make_unique<ExecRangeJoin>(
+			return MakePgUnique<ExecRangeJoin>(
+				ctx.mcxt,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.range_join.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.range_join.right_payload_layout),
 				op.body.range_join.output_columns.ResolveSpan(plan_image_base, plan_image_bytes),
@@ -431,9 +451,9 @@ BindChannelsForReconstructedOp(ExecOperator &op,
 }  // namespace
 
 std::unique_ptr<AbstractLeaderOutputSession>
-CreateLeaderOutputSession()
+CreateLeaderOutputSession(MemoryContext mcxt)
 {
-	return std::make_unique<LeaderOutputSession>();
+	return MakePgUnique<LeaderOutputSession>(mcxt);
 }
 
 namespace {
@@ -472,7 +492,8 @@ private:
 	{
 		if (initialized_)
 			return;
-		op_ = std::make_unique<ExecMaterialize>(
+		op_ = MakePgUnique<ExecMaterialize>(
+			ctx_.mcxt,
 			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
 		gs_ = op_->GetGlobalSinkState(ctx_);
 		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
@@ -530,7 +551,7 @@ CreateRecursiveMaterializeSpoolOps()
 	                            dsa_pointer layout_dp,
 	                            dsa_pointer spool_dp)
 		-> std::unique_ptr<recursive::AbstractSpoolWriter> {
-		return std::make_unique<MaterializeSpoolWriter>(ctx, layout, layout_dp, spool_dp);
+		return MakePgUnique<MaterializeSpoolWriter>(ctx.mcxt, ctx, layout, layout_dp, spool_dp);
 	};
 	ops.stream_spool_chunks = +[](ExecCtx &ctx,
 	                              dsa_area *dsa,
@@ -538,7 +559,7 @@ CreateRecursiveMaterializeSpoolOps()
 	                              dsa_pointer layout_dp,
 	                              dsa_pointer spool_dp,
 	                              CallableRef<void(PipelineChunk &)> on_chunk) {
-		LocalChunkPool chunk_pool;
+		LocalChunkPool chunk_pool{ctx.mcxt};
 		const dsa_pointer src_scan_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return CreateMaterializeScan(dsa);
 		});
@@ -732,7 +753,7 @@ AttachOperatorKernels(const void *plan_image_base,
 		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
 			YAAP_ERROR("pg_yaap: invalid PipelineSpec stage bounds");
 
-		auto pipeline = std::make_unique<Pipeline>();
+		auto pipeline = MakePgUnique<Pipeline>(exec_ctx.mcxt, exec_ctx.mcxt);
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
 		pipeline->meta_pipeline_id = ps.meta_pipeline_id;
 		pipeline->max_workers = ps.max_workers;

@@ -61,6 +61,12 @@ public:
 };
 
 struct WindowLocalTopKBuffer {
+	explicit WindowLocalTopKBuffer(MemoryContext mcxt)
+		: row_bytes(PgMemoryContextAllocator<uint8_t>(mcxt)),
+		  str_heap(PgMemoryContextAllocator<char>(mcxt))
+	{
+	}
+
 	PgVector<uint8_t> row_bytes;
 	PgVector<char>    str_heap;
 	uint32_t          row_count = 0;
@@ -69,6 +75,15 @@ struct WindowLocalTopKBuffer {
 
 class WindowLocalSinkState final : public LocalSinkState {
 public:
+	explicit WindowLocalSinkState(MemoryContext mcxt)
+		: writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
+		  initialized(PgMemoryContextAllocator<uint8_t>(mcxt)),
+		  last_used(PgMemoryContextAllocator<uint64_t>(mcxt)),
+		  topk_bufs(PgMemoryContextAllocator<WindowLocalTopKBuffer>(mcxt)),
+		  unordered_key_counts(mcxt)
+	{
+	}
+
 	~WindowLocalSinkState() override;
 
 	dsa_area *dsa = nullptr;
@@ -117,6 +132,11 @@ struct WindowOwnedByteArena {
 	PgVector<PgVector<char>> slabs;
 	size_t tail_used = 0;
 
+	explicit WindowOwnedByteArena(MemoryContext mcxt)
+		: slabs(PgMemoryContextAllocator<PgVector<char>>(mcxt))
+	{
+	}
+
 	void clear() noexcept
 	{
 		slabs.clear();
@@ -130,7 +150,7 @@ struct WindowOwnedByteArena {
 		if (slabs.empty() || tail_used + len > slabs.back().size())
 		{
 			const size_t cap = std::max<size_t>(kDefaultSlabBytes, len);
-			PgVector<char> slab(cap);
+			PgVector<char> slab(cap, PgMemoryContextAllocator<char>(slabs.get_allocator().context()));
 			slabs.push_back(std::move(slab));
 			tail_used = 0;
 		}
@@ -143,6 +163,16 @@ struct WindowOwnedByteArena {
 };
 
 struct WindowFuncOutputCol {
+	explicit WindowFuncOutputCol(MemoryContext mcxt)
+		: int64_vals(PgMemoryContextAllocator<int64_t>(mcxt)),
+		  wide_vals(PgMemoryContextAllocator<NumericWideInt>(mcxt)),
+		  double_vals(PgMemoryContextAllocator<double>(mcxt)),
+		  str_vals(PgMemoryContextAllocator<std::pair<const char *, uint32_t>>(mcxt)),
+		  owned_arena(mcxt),
+		  nulls(PgMemoryContextAllocator<uint8_t>(mcxt))
+	{
+	}
+
 	PgVector<int64_t> int64_vals;
 	PgVector<NumericWideInt> wide_vals;
 	PgVector<double> double_vals;
@@ -165,10 +195,17 @@ struct WindowPendingSubPart {
 
 class WindowLocalSourceState final : public LocalSourceState {
 public:
-	explicit WindowLocalSourceState(dsa_area *dsa,
+	explicit WindowLocalSourceState(MemoryContext mcxt,
+	                                dsa_area *dsa,
 	                                WindowSharedPayload *payload = nullptr,
 	                                buffer::YaapBufferSharedState *budget = nullptr)
-		: dsa_(dsa), payload_(payload), budget_(budget) {}
+		: dsa_(dsa),
+		  payload_(payload),
+		  budget_(budget),
+		  pinned_segs(PgMemoryContextAllocator<WindowPinnedSeg>(mcxt)),
+		  pending_sub_parts(PgMemoryContextAllocator<WindowPendingSubPart>(mcxt)),
+		  rows(PgMemoryContextAllocator<WindowRowPtr>(mcxt)),
+		  func_outputs(PgMemoryContextAllocator<WindowFuncOutputCol>(mcxt)) {}
 	~WindowLocalSourceState() override;
 
 	void ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget);

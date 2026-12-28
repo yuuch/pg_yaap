@@ -399,11 +399,11 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 		}
 	}
 	if (buf.row_bytes.capacity() > 64u * 1024u)
-		PgVector<uint8_t>().swap(buf.row_bytes);
+		PgVector<uint8_t>(buf.row_bytes.get_allocator()).swap(buf.row_bytes);
 	else
 		buf.row_bytes.clear();
 	if (buf.str_heap.capacity() > 64u * 1024u)
-		PgVector<char>().swap(buf.str_heap);
+		PgVector<char>(buf.str_heap.get_allocator()).swap(buf.str_heap);
 	else
 		buf.str_heap.clear();
 	buf.row_count = 0;

@@ -5,6 +5,7 @@
 
 #include "vector/pipeline_chunk.hpp"
 #include "common/pipeline_types.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
@@ -32,15 +33,22 @@ struct ChunkLease
 class LocalChunkPool
 {
 public:
-	LocalChunkPool()
-		: pool_(::yaap::core::VectorBufferPoolPtr::Create())
+	explicit LocalChunkPool(MemoryContext mcxt)
+		: mcxt_(mcxt != nullptr ? mcxt : CurrentMemoryContext),
+		  pool_(::yaap::core::VectorBufferPoolPtr::Create(
+		      ::yaap::core::ChunkMemoryResource::FromOps(&::yaap::postgres::PgChunkAllocatorOps(), mcxt_))),
+		  chunks_(PgMemoryContextAllocator<std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>>(mcxt_)),
+		  generations_(PgMemoryContextAllocator<uint32_t>(mcxt_)),
+		  free_slots_(PgMemoryContextAllocator<uint32_t>(mcxt_)),
+		  leased_(PgMemoryContextAllocator<uint8_t>(mcxt_))
 	{
 	}
 
 	::yaap::core::VectorBufferPool *BufferPool() noexcept
 	{
 		if (!pool_)
-			pool_ = ::yaap::core::VectorBufferPoolPtr::Create();
+			pool_ = ::yaap::core::VectorBufferPoolPtr::Create(
+			    ::yaap::core::ChunkMemoryResource::FromOps(&::yaap::postgres::PgChunkAllocatorOps(), mcxt_));
 		return pool_.get();
 	}
 
@@ -50,7 +58,7 @@ public:
 		if (free_slots_.empty())
 		{
 			slot = static_cast<uint32_t>(chunks_.size());
-			chunks_.push_back(std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(BufferPool()));
+			chunks_.push_back(MakePgDataChunkWithPool<PIPELINE_DEFAULT_CHUNK_SIZE>(mcxt_, BufferPool()));
 			generations_.push_back(1);
 			leased_.push_back(0);
 		}
@@ -100,6 +108,7 @@ public:
 	}
 
 private:
+	MemoryContext mcxt_;
 	::yaap::core::VectorBufferPoolPtr pool_;
 	PgVector<std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>> chunks_;
 	PgVector<uint32_t> generations_;

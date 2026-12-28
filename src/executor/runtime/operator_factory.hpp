@@ -34,7 +34,7 @@ namespace recursive {
 struct RecursiveSpoolOps;
 }  // namespace recursive
 
-std::unique_ptr<AbstractLeaderOutputSession> CreateLeaderOutputSession();
+std::unique_ptr<AbstractLeaderOutputSession> CreateLeaderOutputSession(MemoryContext mcxt);
 
 recursive::RecursiveSpoolOps CreateRecursiveMaterializeSpoolOps();
 

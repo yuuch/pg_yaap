@@ -196,7 +196,7 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<WindowGlobalSinkState>();
+	auto state = MakePgUnique<WindowGlobalSinkState>(ctx.mcxt);
 	state->layout_dp = layout_dp_;
 	state->layout = layout_;
 	state->n_partition_keys = n_partition_keys_;
@@ -231,7 +231,7 @@ std::unique_ptr<LocalSinkState>
 ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSinkState &>(gstate);
-	auto local = std::make_unique<WindowLocalSinkState>();
+	auto local = MakePgUnique<WindowLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	local->dsa = ctx.dsa;
 	local->budget = ResolveWindowBufferState(ctx);
 	const uint32_t nparts = global.payload->partition_count;
@@ -240,7 +240,9 @@ ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	local->last_used.assign(nparts, 0);
 	if (global.use_local_topk)
 	{
-		local->topk_bufs.resize(nparts);
+		local->topk_bufs.reserve(nparts);
+		for (uint32_t i = 0; i < nparts; ++i)
+			local->topk_bufs.emplace_back(ctx.mcxt);
 		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
 		const uint64_t hard = (local->budget != nullptr && local->budget->hard_limit > 0)
 			? local->budget->hard_limit
@@ -457,7 +459,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
-	PgVector<WindowLocalTopKBuffer>().swap(local.topk_bufs);
+	PgVector<WindowLocalTopKBuffer>(local.topk_bufs.get_allocator()).swap(local.topk_bufs);
 	if (local.spill_store)
 		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
@@ -476,7 +478,7 @@ ExecWindow::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 std::unique_ptr<GlobalSourceState>
 ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<WindowGlobalSourceState>();
+	auto state = MakePgUnique<WindowGlobalSourceState>(ctx.mcxt);
 	state->layout = layout_;
 	state->layout_dp = layout_dp_;
 	state->n_partition_keys = n_partition_keys_;
@@ -504,8 +506,8 @@ std::unique_ptr<LocalSourceState>
 ExecWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSourceState &>(gstate);
-	return std::make_unique<WindowLocalSourceState>(
-		ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
+	return MakePgUnique<WindowLocalSourceState>(
+		ctx.mcxt, ctx.mcxt, ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
 }
 
 SourceResultType
@@ -792,7 +794,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				static_cast<uint64_t>(nrows) * per_row_working_bytes;
 			RuntimeAcquireExternalBytes(ctx, actual_working_bytes, "window partition working buffers");
 			local.charged_working_bytes_ = actual_working_bytes;
-			local.func_outputs.resize(global.n_window_funcs);
+			while (local.func_outputs.size() > global.n_window_funcs)
+				local.func_outputs.pop_back();
+			local.func_outputs.reserve(global.n_window_funcs);
+			while (local.func_outputs.size() < global.n_window_funcs)
+				local.func_outputs.emplace_back(ctx.mcxt);
 			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
 			{
 				auto &fo = local.func_outputs[w];
@@ -830,8 +836,8 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					break;
 				}
 			}
-			WindowRunPeerInfo peer_info;
-			WindowAccelScratch accel_scratch;
+			WindowRunPeerInfo peer_info{ctx.mcxt};
+			WindowAccelScratch accel_scratch{ctx.mcxt};
 			size_t run_start = 0;
 			while (run_start < nrows)
 			{

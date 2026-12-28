@@ -595,6 +595,13 @@ EvaluateJoinFilter(ExecCtx &ctx,
 
 class HashJoinOperatorState final : public OperatorState {
 public:
+	explicit HashJoinOperatorState(MemoryContext mcxt)
+		: cached_segment_tdcs(PgMemoryContextAllocator<TupleDataCollection *>(mcxt)),
+		  cached_segment_caps(PgMemoryContextAllocator<uint32_t>(mcxt)),
+		  fast_probe(mcxt)
+	{
+	}
+
 	bool initialized = false;
 	uint64_t skew_chunk_base_ord = 0;
 	dsa_pointer batch_dp = InvalidDsaPointer;
@@ -734,7 +741,7 @@ InitializeHashJoinOutputState(ExecCtx &ctx, ExecHashJoin &join,
 		const yaap::core::ExprProgram &prog = join.filter_program();
 		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
 		state.filter_eval.Init(parent, prog);
-		state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+		state.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent);
 		if (resolved_n_filter_inputs > 0)
 		{
 			const HashJoinFilterInputDesc *f_inputs = join.filter_inputs();
@@ -756,8 +763,7 @@ InitializeHashJoinOutputState(ExecCtx &ctx, ExecHashJoin &join,
 std::unique_ptr<OperatorState>
 ExecHashJoin::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	return std::make_unique<HashJoinOperatorState>();
+	return MakePgUnique<HashJoinOperatorState>(ctx.mcxt, ctx.mcxt);
 }
 
 void

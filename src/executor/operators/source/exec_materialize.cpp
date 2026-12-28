@@ -83,7 +83,7 @@ EnsureMaterializeSpillStore(ExecCtx &ctx, std::unique_ptr<buffer::YaapSpillStore
 		return nullptr;
 	if (!slot)
 	{
-		slot = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		slot = MakePgUnique<buffer::YaapSpillStore>(ctx.mcxt, ctx.mcxt);
 		slot->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return slot.get();
@@ -303,15 +303,15 @@ ExecMaterialize::InitializeSharedSinkState(ExecCtx &ctx)
 }
 
 std::unique_ptr<GlobalSinkState>
-ExecMaterialize::GetGlobalSinkState(ExecCtx &)
+ExecMaterialize::GetGlobalSinkState(ExecCtx &ctx)
 {
-	return std::make_unique<MaterializeSinkState>();
+	return MakePgUnique<MaterializeSinkState>(ctx.mcxt);
 }
 
 std::unique_ptr<LocalSinkState>
-ExecMaterialize::GetLocalSinkState(ExecCtx &, GlobalSinkState &)
+ExecMaterialize::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &)
 {
-	return std::make_unique<MaterializeLocalSink>();
+	return MakePgUnique<MaterializeLocalSink>(ctx.mcxt);
 }
 
 SinkResultType
@@ -426,15 +426,15 @@ ExecMaterialize::Finalize(ExecCtx &ctx, GlobalSinkState &)
 }
 
 std::unique_ptr<GlobalSourceState>
-ExecMaterialize::GetGlobalSourceState(ExecCtx &)
+ExecMaterialize::GetGlobalSourceState(ExecCtx &ctx)
 {
-	return std::make_unique<MaterializeSourceState>();
+	return MakePgUnique<MaterializeSourceState>(ctx.mcxt);
 }
 
 std::unique_ptr<LocalSourceState>
 ExecMaterialize::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &)
 {
-	return std::make_unique<MaterializeLocalSource>(ctx.dsa);
+	return MakePgUnique<MaterializeLocalSource>(ctx.mcxt, ctx.dsa);
 }
 
 SourceResultType

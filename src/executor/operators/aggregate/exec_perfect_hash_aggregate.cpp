@@ -836,7 +836,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecPerfectHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<PerfectHashAggGlobalSinkState>();
+	auto state = MakePgUnique<PerfectHashAggGlobalSinkState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->layout_dp = layout_dp();
 	state->layout = layout();
@@ -863,7 +863,7 @@ std::unique_ptr<LocalSinkState>
 ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<PerfectHashAggGlobalSinkState &>(gstate);
-	auto state = std::make_unique<PerfectHashAggLocalSinkState>();
+	auto state = MakePgUnique<PerfectHashAggLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	state->layout = global.layout;
 	state->layout_dp = global.layout_dp;
 	state->max_groups = global.max_groups;
@@ -1046,7 +1046,7 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 std::unique_ptr<GlobalSourceState>
 ExecPerfectHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<PerfectHashAggGlobalSourceState>();
+	auto state = MakePgUnique<PerfectHashAggGlobalSourceState>(ctx.mcxt);
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp()) ? shared_payload_dp() :
 		LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolvePayload(ctx.dsa, payload_dp);
@@ -1066,9 +1066,8 @@ ExecPerfectHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecPerfectHashAggregate::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<PerfectHashAggLocalSourceState>();
+	return MakePgUnique<PerfectHashAggLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -1178,8 +1177,7 @@ ExecPerfectHashAggregate::ReleaseAtQueryEnd(ExecCtx &ctx)
 std::unique_ptr<OperatorState>
 ExecPerfectHashAggregate::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	return std::make_unique<PerfectHashAggOperatorState>();
+	return MakePgUnique<PerfectHashAggOperatorState>(ctx.mcxt);
 }
 
 OperatorResultType

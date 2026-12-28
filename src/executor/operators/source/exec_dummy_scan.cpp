@@ -217,7 +217,7 @@ ExecDummyScan::InitializeSharedSourceState(ExecCtx &ctx)
 std::unique_ptr<GlobalSourceState>
 ExecDummyScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<DummyScanGlobalSourceState>();
+	auto state = MakePgUnique<DummyScanGlobalSourceState>(ctx.mcxt);
 	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
@@ -236,9 +236,8 @@ ExecDummyScan::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecDummyScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<DummyScanLocalSourceState>();
+	return MakePgUnique<DummyScanLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -296,7 +295,7 @@ ExecValuesScan::InitializeSharedSourceState(ExecCtx &ctx)
 std::unique_ptr<GlobalSourceState>
 ExecValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<ValuesScanGlobalSourceState>();
+	auto state = MakePgUnique<ValuesScanGlobalSourceState>(ctx.mcxt);
 	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
@@ -313,9 +312,8 @@ ExecValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecValuesScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<ValuesScanLocalSourceState>();
+	return MakePgUnique<ValuesScanLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -342,7 +340,7 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 		});
 	}
 	if (local.cell_chunk == nullptr)
-		local.cell_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+		local.cell_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
 
 	out.reset();
 	const uint32_t end = std::min<uint32_t>(total, start + PIPELINE_DEFAULT_CHUNK_SIZE);

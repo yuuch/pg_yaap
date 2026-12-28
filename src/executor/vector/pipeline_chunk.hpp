@@ -13,6 +13,7 @@
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 #include "expression/expr_executor.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -69,5 +70,25 @@ using PgByteArena = ::yaap::core::ChunkByteArena;
 
 template <uint16_t Capacity = DEFAULT_CHUNK_SIZE>
 using ValidityMask = ::yaap::core::ValidityMask<Capacity>;
+
+template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
+inline std::unique_ptr<DataChunk<Capacity>>
+MakePgDataChunk(MemoryContext mcxt)
+{
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
+	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
+	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
+	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(ops, target));
+}
+
+template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
+inline std::unique_ptr<DataChunk<Capacity>>
+MakePgDataChunkWithPool(MemoryContext mcxt, VectorBufferPool *pool)
+{
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
+	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
+	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
+	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(pool));
+}
 
 } // namespace pg_yaap

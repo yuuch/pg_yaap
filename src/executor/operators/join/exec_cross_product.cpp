@@ -339,6 +339,11 @@ GrowTdcCopyRows(ExecCtx &ctx,
 
 class CrossProductOperatorState final : public OperatorState {
 public:
+	explicit CrossProductOperatorState(MemoryContext mcxt)
+		: output_state(mcxt)
+	{
+	}
+
 	bool initialized = false;
 	bool current_input_drained = false;
 	uint16_t probe_row_idx = 0;
@@ -427,7 +432,7 @@ ExecCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<CrossProductGlobalSinkState>();
+	auto state = MakePgUnique<CrossProductGlobalSinkState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
@@ -459,7 +464,7 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		YAAP_ERROR("pg_yaap: cross product local build registry missing");
 
-	auto state = std::make_unique<CrossProductLocalSinkState>();
+	auto state = MakePgUnique<CrossProductLocalSinkState>(ctx.mcxt);
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
 	if (DsaPointerIsValid(registry[slot].build_rows_dp))
@@ -752,8 +757,7 @@ ExecCrossProduct::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 std::unique_ptr<OperatorState>
 ExecCrossProduct::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	return std::make_unique<CrossProductOperatorState>();
+	return MakePgUnique<CrossProductOperatorState>(ctx.mcxt, ctx.mcxt);
 }
 
 void

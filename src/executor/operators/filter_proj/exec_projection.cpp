@@ -11,8 +11,8 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 ExecProjection::GetOperatorState(ExecCtx &ctx)
 {
-	auto st = std::make_unique<ProjectionOperatorState>();
 	MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	auto st = MakePgUnique<ProjectionOperatorState>(parent);
 	st->eval_state.Init(parent, program_);
 	return st;
 }

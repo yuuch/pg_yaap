@@ -180,7 +180,7 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 	local.segment = InvalidDsaPointer;
 	local.row = 0;
 	if (!local.chunk)
-		local.chunk = std::make_unique<PipelineChunk>();
+		local.chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
 	local.join_state = join.GetOperatorState(ctx);
 	join.SetProbeBatch(*local.join_state, p->current_batch_dp);
 	return PairClaimResult::CLAIMED;
@@ -278,7 +278,7 @@ buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeWriterLoca
 	if (ctx.control == nullptr)
 		return nullptr;
 	if (!local.spill_store) {
-		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		local.spill_store = MakePgUnique<buffer::YaapSpillStore>(ctx.mcxt, ctx.mcxt);
 		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return local.spill_store.get();
@@ -442,7 +442,7 @@ struct HybridProbeState final : OperatorState {
 				RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
 			});
 			chunk_charged_bytes = need;
-			stream_chunk = std::make_unique<PipelineChunk>();
+			stream_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
 		}
 	}
 
@@ -506,7 +506,7 @@ std::unique_ptr<OperatorState> ExecHashJoinProbe::GetOperatorState(ExecCtx &ctx)
 	auto *build = BuildPayload(ctx, *join_);
 	if (p == nullptr || !p->hybrid || build == nullptr || !build->finalized)
 		YAAP_ERROR("pg_yaap: hybrid hash join probe ran before build preparation completed");
-	auto state = std::make_unique<HybridProbeState>(ctx, *join_, build, p);
+	auto state = MakePgUnique<HybridProbeState>(ctx.mcxt, ctx, *join_, build, p);
 	state->stream_join = join_->GetOperatorState(ctx);
 	if (DsaPointerIsValid(p->initial_batch_dp))
 		join_->SetProbeBatch(*state->stream_join, p->initial_batch_dp);
@@ -658,7 +658,7 @@ ExecHashJoinSource::ExecuteOperatorWorkTask(ExecCtx &ctx,
 }
 
 std::unique_ptr<GlobalSourceState> ExecHashJoinSource::GetGlobalSourceState(ExecCtx &ctx) {
-	auto global = std::make_unique<ProbeSourceGlobal>();
+	auto global = MakePgUnique<ProbeSourceGlobal>(ctx.mcxt);
 	global->payload = PayloadFromOp(ctx, *this);
 	global->build = BuildPayload(ctx, *join_);
 	if (global->payload == nullptr ||
@@ -678,7 +678,7 @@ ExecHashJoinSource::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) 
 		? global.build->segment_arena_dp
 		: InvalidDsaPointer;
 	const dsa_pointer probe_arena_dp = p != nullptr ? p->arena_dp : InvalidDsaPointer;
-	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, probe_arena_dp);
+	auto local = MakePgUnique<ProbeSourceLocal>(ctx.mcxt, ctx, build_arena_dp, probe_arena_dp);
 	local->payload = p;
 	if (p == nullptr || !HybridLive(ctx, p))
 		return local;

@@ -672,6 +672,14 @@ struct IeJoinProbeEntry {
 
 class RangeJoinOperatorState final : public OperatorState {
 public:
+	explicit RangeJoinOperatorState(MemoryContext mcxt)
+		: output_state(mcxt),
+		  chunk_slots{PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt)),
+		              PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt))},
+		  bitset_words(PgMemoryContextAllocator<uint64_t>(mcxt)),
+		  summary_words(PgMemoryContextAllocator<uint64_t>(mcxt))
+	{
+	}
 	bool initialized = false;
 	bool current_input_drained = false;
 	bool active_chunk = false;
@@ -791,7 +799,7 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecRangeJoin::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<RangeJoinGlobalSinkState>();
+	auto state = MakePgUnique<RangeJoinGlobalSinkState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
@@ -822,7 +830,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		YAAP_ERROR("pg_yaap: range join local build registry missing");
 
-	auto state = std::make_unique<RangeJoinLocalSinkState>();
+	auto state = MakePgUnique<RangeJoinLocalSinkState>(ctx.mcxt);
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
 	state->registry_slot = slot;
@@ -1134,8 +1142,7 @@ ExecRangeJoin::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 std::unique_ptr<OperatorState>
 ExecRangeJoin::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	return std::make_unique<RangeJoinOperatorState>();
+	return MakePgUnique<RangeJoinOperatorState>(ctx.mcxt, ctx.mcxt);
 }
 
 void
@@ -1248,7 +1255,7 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 		if (has_join_filter)
 		{
 			op_state.filter_eval.Init(parent, filter_program_);
-			op_state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+			op_state.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent);
 		}
 		const bool kNoNull = false;
 		for (uint8_t k = 0; k < n_preds_; ++k)

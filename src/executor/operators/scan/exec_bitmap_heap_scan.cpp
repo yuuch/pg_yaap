@@ -833,10 +833,12 @@ ExecBitmapHeapScan::ExecuteOperatorWorkTask(ExecCtx &ctx,
 	}
 
 	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-	MemoryContext build_mcxt = AllocSetContextCreate(
-		parent_mcxt,
-		"pg_yaap bitmap build",
-		ALLOCSET_DEFAULT_SIZES);
+	MemoryContext build_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+		return AllocSetContextCreate(
+			parent_mcxt,
+			"pg_yaap bitmap build",
+			ALLOCSET_DEFAULT_SIZES);
+	});
 	MemoryContext old_mcxt = MemoryContextSwitchTo(build_mcxt);
 	struct BuildMcxtGuard {
 		MemoryContext prev;
@@ -876,7 +878,7 @@ ExecBitmapHeapScan::ExecuteOperatorWorkTask(ExecCtx &ctx,
 std::unique_ptr<GlobalSourceState>
 ExecBitmapHeapScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<BitmapHeapScanGlobalState>();
+	auto state = MakePgUnique<BitmapHeapScanGlobalState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
@@ -892,7 +894,7 @@ std::unique_ptr<LocalSourceState>
 ExecBitmapHeapScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<BitmapHeapScanGlobalState &>(gstate);
-	auto local = std::make_unique<BitmapHeapScanLocalState>();
+	auto local = MakePgUnique<BitmapHeapScanLocalState>(ctx.mcxt, ctx.mcxt);
 
 	if (is_partitioned_)
 	{
@@ -979,8 +981,8 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 			{
 				local.proj_cols_data.assign(out_schema->n_columns, nullptr);
 				local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
-				local.proj_deformer = std::make_unique<DataChunkDeformer>(
-					local.scan_tupdesc, &local.proj_deform_program);
+				local.proj_deformer = MakePgUnique<DataChunkDeformer>(
+					parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.proj_deform_program);
 				scan_detail::TryAttachScanJitDeformer(
 					ctx,
 					estimated_heap_pages_,
@@ -997,7 +999,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 			{
 				if (local.filter_chunk == nullptr)
 				{
-					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+					local.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent_mcxt);
 				}
 			}
 
@@ -1015,8 +1017,8 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 							local.attno_map_len,
 							local.residual_deform_program))
 						YAAP_ERROR("pg_yaap: failed to build BitmapHeapScan residual deformer");
-					local.residual_deformer = std::make_unique<DataChunkDeformer>(
-						local.scan_tupdesc, &local.residual_deform_program);
+					local.residual_deformer = MakePgUnique<DataChunkDeformer>(
+						parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.residual_deform_program);
 					scan_detail::TryAttachScanJitDeformer(
 						ctx,
 						estimated_heap_pages_,
@@ -1044,8 +1046,8 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 							local.attno_map_len,
 							local.recheck_deform_program))
 						YAAP_ERROR("pg_yaap: failed to build BitmapHeapScan recheck deformer");
-					local.recheck_deformer = std::make_unique<DataChunkDeformer>(
-						local.scan_tupdesc, &local.recheck_deform_program);
+					local.recheck_deformer = MakePgUnique<DataChunkDeformer>(
+						parent_mcxt, parent_mcxt, local.scan_tupdesc, &local.recheck_deform_program);
 				}
 			}
 

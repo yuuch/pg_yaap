@@ -398,7 +398,6 @@ clear_all_jit_contexts()
 			entry.context = nullptr;
 		}
 	}
-	cache.clear();
 
 	auto &live = LiveNonCachedContexts();
 	while (!live.empty())
@@ -407,6 +406,13 @@ clear_all_jit_contexts()
 		live.pop_back();
 		release_provider_context(ctx);
 	}
+
+	/* Release PgVector backing buffers while g_deform_jit_cache_mcxt is still
+	 * alive so static destructors at __cxa_finalize become no-ops. */
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		PgVector<void *>(JitCacheAlloc<void *>()).swap(live);
+		PgVector<DeformJitCacheEntry>(JitCacheAlloc<DeformJitCacheEntry>()).swap(cache);
+	});
 }
 
 static void
@@ -970,17 +976,7 @@ pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
 		pg_yaap::unload_provider();
 		return;
 	}
-	if (pg_yaap::g_deform_jit_cache_mcxt != nullptr)
-	{
-		auto &live = pg_yaap::LiveNonCachedContexts();
-		while (!live.empty())
-		{
-			void *ctx = live.back();
-			live.pop_back();
-			pg_yaap::release_provider_context(ctx);
-		}
-	}
-	pg_yaap::trim_deform_jit_cache_at_query_boundary();
+	pg_yaap::clear_all_jit_contexts();
 }
 
 extern "C" bool

@@ -693,7 +693,7 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<OutputGlobalState>();
+	auto state = MakePgUnique<OutputGlobalState>(ctx.mcxt);
 	const dsa_pointer layout_dp = layout_dp_;
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
@@ -718,9 +718,8 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 std::unique_ptr<LocalSinkState>
 OutputSink::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<OutputLocalState>();
+	return MakePgUnique<OutputLocalState>(ctx.mcxt);
 }
 
 SinkResultType

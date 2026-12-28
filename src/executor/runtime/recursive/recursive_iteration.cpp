@@ -144,7 +144,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 
 	auto accum_writer = ops.create_lazy_writer(
 		leader_ctx, *spec.scan_layout, spec.scan_layout_dp, accum_dp);
-	LocalChunkPool chunk_pool;
+	LocalChunkPool chunk_pool{leader_ctx.mcxt};
 	uint64_t accum_rows_emitted = 0;
 
 	if (spec.union_all)

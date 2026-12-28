@@ -161,6 +161,11 @@ uint8_t BuildFrameSlices(size_t f_lo,
                          FrameSlice slices[3]) noexcept;
 
 struct WindowPrefixCount {
+	explicit WindowPrefixCount(MemoryContext mcxt)
+		: prefix(PgMemoryContextAllocator<int64_t>(mcxt))
+	{
+	}
+
 	size_t run_start = 0;
 	PgVector<int64_t> prefix;
 
@@ -199,6 +204,12 @@ struct WindowPrefixCount {
 };
 
 struct WindowPrefixIntSum {
+	explicit WindowPrefixIntSum(MemoryContext mcxt)
+		: prefix_sum(PgMemoryContextAllocator<NumericWideInt>(mcxt)),
+		  prefix_cnt(PgMemoryContextAllocator<int64_t>(mcxt))
+	{
+	}
+
 	size_t run_start = 0;
 	PgVector<NumericWideInt> prefix_sum;
 	PgVector<int64_t> prefix_cnt;
@@ -254,6 +265,11 @@ struct WindowPrefixIntSum {
 };
 
 struct WindowDecimalSumSegTree {
+	explicit WindowDecimalSumSegTree(MemoryContext mcxt)
+		: tree(PgMemoryContextAllocator<DecimalFrameSum>(mcxt))
+	{
+	}
+
 	size_t run_start = 0;
 	size_t n = 0;
 	PgVector<DecimalFrameSum> tree;
@@ -312,6 +328,11 @@ struct WindowDecimalSumSegTree {
 
 struct WindowMinMaxSegTree {
 	static constexpr size_t kEmpty = SIZE_MAX;
+
+	explicit WindowMinMaxSegTree(MemoryContext mcxt)
+		: tree(PgMemoryContextAllocator<size_t>(mcxt))
+	{
+	}
 
 	size_t run_start = 0;
 	size_t n = 0;
@@ -383,6 +404,11 @@ struct WindowMinMaxSegTree {
 
 struct WindowMonotonicDeque {
 	static constexpr size_t kEmpty = SIZE_MAX;
+
+	explicit WindowMonotonicDeque(MemoryContext mcxt)
+		: dq(PgMemoryContextAllocator<size_t>(mcxt))
+	{
+	}
 
 	bool enabled = false;
 	size_t head = 0;
@@ -460,6 +486,15 @@ struct WindowMonotonicDeque {
 };
 
 struct WindowAccelScratch {
+	explicit WindowAccelScratch(MemoryContext mcxt)
+		: prefix_cnt(mcxt),
+		  prefix_int(mcxt),
+		  dec_seg(mcxt),
+		  minmax_seg(mcxt),
+		  minmax_deque(mcxt)
+	{
+	}
+
 	WindowPrefixCount       prefix_cnt;
 	WindowPrefixIntSum      prefix_int;
 	WindowDecimalSumSegTree dec_seg;

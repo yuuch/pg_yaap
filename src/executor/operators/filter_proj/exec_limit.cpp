@@ -55,7 +55,7 @@ ExecLimit::GetOperatorState(ExecCtx &ctx)
 	auto *payload = static_cast<LimitSharedPayload *>(dsa_get_address(ctx.dsa, sp_dp));
 	if (payload == nullptr)
 		YAAP_ERROR("pg_yaap: limit shared payload resolve failed");
-	auto st = std::make_unique<LimitOperatorState>();
+	auto st = MakePgUnique<LimitOperatorState>(ctx.mcxt);
 	st->shared_payload = payload;
 	st->limit_offset = limit_offset_;
 	switch (limit_mode_)

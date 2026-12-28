@@ -12,6 +12,11 @@ using namespace window_detail;
 namespace {
 
 struct StreamingSavedVal {
+	explicit StreamingSavedVal(MemoryContext mcxt)
+		: str_bytes(PgMemoryContextAllocator<char>(mcxt))
+	{
+	}
+
 	bool           is_null = true;
 	int64_t        i64 = 0;
 	NumericWideInt wide = 0;
@@ -21,6 +26,13 @@ struct StreamingSavedVal {
 };
 
 struct StreamingWinFuncState {
+	explicit StreamingWinFuncState(MemoryContext mcxt)
+		: best_str(PgMemoryContextAllocator<char>(mcxt)),
+		  first_val(mcxt),
+		  lag_ring(PgMemoryContextAllocator<StreamingSavedVal>(mcxt))
+	{
+	}
+
 	int64_t                    cnt = 0;
 	NumericWideInt             acc_i = 0;
 	double                     acc_d = 0.0;
@@ -38,6 +50,13 @@ struct StreamingWinFuncState {
 
 class StreamingWindowOperatorState final : public OperatorState {
 public:
+	explicit StreamingWindowOperatorState(MemoryContext mcxt)
+		: prev_partition_keys(PgMemoryContextAllocator<StreamingSavedVal>(mcxt)),
+		  prev_order_keys(PgMemoryContextAllocator<StreamingSavedVal>(mcxt)),
+		  func_states(PgMemoryContextAllocator<StreamingWinFuncState>(mcxt))
+	{
+	}
+
 	uint64_t                        row_num = 0;
 	uint64_t                        peer_start_row = 0;
 	int64_t                         dense_rank = 0;
@@ -400,34 +419,44 @@ WriteStreamingWindowOutput(PipelineChunk &chunk,
 std::unique_ptr<OperatorState>
 ExecStreamingWindow::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	auto state = std::make_unique<StreamingWindowOperatorState>();
-	state->func_states.resize(n_window_funcs_);
+	auto state = MakePgUnique<StreamingWindowOperatorState>(ctx.mcxt, ctx.mcxt);
+	state->func_states.reserve(n_window_funcs_);
 	for (uint16_t w = 0; w < n_window_funcs_; ++w)
 	{
+		state->func_states.emplace_back(ctx.mcxt);
 		const WindowFuncDesc &wf = window_funcs_[w];
 		if (wf.kind == WindowFuncKind::RANK || wf.kind == WindowFuncKind::DENSE_RANK)
 			state->need_order_key_cmp = true;
 		if (wf.kind == WindowFuncKind::LAG && wf.lag_offset > 0)
 		{
-			state->func_states[w].lag_cap = static_cast<uint32_t>(wf.lag_offset);
-			state->func_states[w].lag_ring.resize(state->func_states[w].lag_cap);
+			auto &fs = state->func_states[w];
+			fs.lag_cap = static_cast<uint32_t>(wf.lag_offset);
+			fs.lag_ring.reserve(fs.lag_cap);
+			for (uint32_t i = 0; i < fs.lag_cap; ++i)
+				fs.lag_ring.emplace_back(ctx.mcxt);
 		}
 	}
 	const uint16_t eff_n_order_keys = (n_order_keys_ > n_partition_keys_)
 		? static_cast<uint16_t>(n_order_keys_ - n_partition_keys_)
 		: 0u;
 	if (n_partition_keys_ > 0)
-		state->prev_partition_keys.resize(n_partition_keys_);
+	{
+		state->prev_partition_keys.reserve(n_partition_keys_);
+		for (uint16_t i = 0; i < n_partition_keys_; ++i)
+			state->prev_partition_keys.emplace_back(ctx.mcxt);
+	}
 	if (state->need_order_key_cmp && eff_n_order_keys > 0)
-		state->prev_order_keys.resize(eff_n_order_keys);
+	{
+		state->prev_order_keys.reserve(eff_n_order_keys);
+		for (uint16_t i = 0; i < eff_n_order_keys; ++i)
+			state->prev_order_keys.emplace_back(ctx.mcxt);
+	}
 	return state;
 }
 
 OperatorResultType
 ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &op_state)
 {
-	(void) ctx;
 	if (chunk.count == 0)
 		return OperatorResultType::NEED_MORE_INPUT;
 	if (layout_ == nullptr)
@@ -529,7 +558,7 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 				{
 					if (wf.lag_offset == 0)
 					{
-						StreamingSavedVal cur{};
+						StreamingSavedVal cur{ctx.mcxt};
 						SaveChunkValueForFunc(layout_, wf.arg_col_idx, wf, chunk, r, cur);
 						WriteStreamingWindowOutput(
 							chunk, wf, r, cur.is_null,
@@ -542,7 +571,7 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 					{
 						if (wf.default_col_idx != UINT16_MAX)
 						{
-							StreamingSavedVal def{};
+							StreamingSavedVal def{ctx.mcxt};
 							SaveChunkValueForFunc(layout_, wf.default_col_idx, wf, chunk, r, def);
 							WriteStreamingWindowOutput(
 								chunk, wf, r, def.is_null,

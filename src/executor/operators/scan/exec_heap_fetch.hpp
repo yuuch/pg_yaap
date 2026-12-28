@@ -22,9 +22,14 @@ namespace pipeline {
 class HeapFetchOperatorState final : public OperatorState {
 public:
 	struct PartFetchCache {
+		explicit PartFetchCache(MemoryContext mcxt)
+			: deform_program(mcxt)
+		{
+		}
+
 		Relation                            rel = nullptr;
 		TupleDesc                           tupdesc = nullptr;
-		DeformProgram                       deform_program{};
+		DeformProgram                       deform_program;
 		std::unique_ptr<DataChunkDeformer>  deformer;
 		void                               *jit_context = nullptr;
 		uint64_t                            fetched_rows = 0;
@@ -32,8 +37,16 @@ public:
 		bool                                initialized = false;
 	};
 
+	explicit HeapFetchOperatorState(MemoryContext mcxt)
+		: single_cache(mcxt),
+		  part_caches(PgMemoryContextAllocator<PartFetchCache>(mcxt)),
+		  cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt))
+	{
+	}
+
 	bool                                        current_input_drained = false;
-	PartFetchCache                              single_cache{};
+	PartFetchCache                              single_cache;
 	PgVector<PartFetchCache>                    part_caches;
 	PgVector<void *>                            cols_data;
 	PgVector<ValidityMask<DEFAULT_CHUNK_SIZE> *> cols_validity;
@@ -85,7 +98,8 @@ public:
 private:
 	HeapFetchOperatorState::PartFetchCache &GetOrOpenPartitionCache(
 		HeapFetchOperatorState &op_state,
-		uint16_t part_idx) const;
+		uint16_t part_idx,
+		MemoryContext mcxt) const;
 
 	Oid                         relid_ = InvalidOid;
 	const SchemaDescriptor     *fetch_schema_ = nullptr;

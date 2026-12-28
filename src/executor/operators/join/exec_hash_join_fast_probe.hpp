@@ -49,6 +49,11 @@ enum class HashJoinFastKeyKind : uint8_t {
 };
 
 struct HashJoinFastProbeState {
+	explicit HashJoinFastProbeState(MemoryContext mcxt)
+		: resolved_output_columns(PgMemoryContextAllocator<HashJoinResolvedOutputColumn>(mcxt))
+	{
+	}
+
 	HashJoinFastProbeMode probe_mode = HashJoinFastProbeMode::UNINITIALIZED;
 	HashJoinFastKeyKind key_kind = HashJoinFastKeyKind::NONE;
 	uint16_t probe_chunk_slot = 0;

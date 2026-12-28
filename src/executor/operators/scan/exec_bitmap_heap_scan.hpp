@@ -107,6 +107,19 @@ struct ActiveScanRuntimeFilter {
 
 class BitmapHeapScanLocalState final : public LocalSourceState {
 public:
+	explicit BitmapHeapScanLocalState(MemoryContext mcxt)
+		: proj_deform_program(mcxt),
+		  residual_deform_program(mcxt),
+		  recheck_deform_program(mcxt),
+		  proj_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  proj_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  residual_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  residual_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  recheck_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  recheck_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt))
+	{
+	}
+
 	Relation          rel = nullptr;
 	HeapScanDescData *scan_desc = nullptr;
 	TupleDesc         scan_tupdesc = nullptr;
@@ -123,9 +136,9 @@ public:
 	uint8_t                              n_active_runtime_filters = 0;
 	bool                                 runtime_filter_empty_shortcircuit = false;
 
-	DeformProgram                        proj_deform_program{};
-	DeformProgram                        residual_deform_program{};
-	DeformProgram                        recheck_deform_program{};
+	DeformProgram                        proj_deform_program;
+	DeformProgram                        residual_deform_program;
+	DeformProgram                        recheck_deform_program;
 	bool                                 deform_programs_built = false;
 
 	std::unique_ptr<DataChunkDeformer>   proj_deformer;

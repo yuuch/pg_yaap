@@ -101,7 +101,7 @@ EnsureLocalSpillStore(ExecCtx &ctx, HashJoinLocalSinkState &local)
 		return nullptr;
 	if (!local.spill_store)
 	{
-		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		local.spill_store = MakePgUnique<buffer::YaapSpillStore>(ctx.mcxt, ctx.mcxt);
 		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset);
 	}
 	return local.spill_store.get();
@@ -284,7 +284,7 @@ SpillDirectHashJoinPublishedSegments(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc
 		{
 			if (spill_ptr == nullptr)
 			{
-				fallback_spill = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+				fallback_spill = MakePgUnique<buffer::YaapSpillStore>(ctx.mcxt, ctx.mcxt);
 				fallback_spill->AttachSharedFileSet(&ctx.control->spill_fileset);
 				spill_ptr = fallback_spill.get();
 			}
@@ -1026,7 +1026,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<HashJoinGlobalSinkState>();
+	auto state = MakePgUnique<HashJoinGlobalSinkState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->probe_key_layout_dp = left_key_layout_dp_;
 	state->build_key_layout_dp = right_key_layout_dp_;
@@ -1077,7 +1077,7 @@ std::unique_ptr<LocalSinkState>
 ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<HashJoinGlobalSinkState &>(gstate);
-	auto state = std::make_unique<HashJoinLocalSinkState>();
+	auto state = MakePgUnique<HashJoinLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	state->build_key_layout = global.build_key_layout;
 	state->build_layout = global.build_layout;
 	const uint32_t initial_rows = HashJoinInitialRows(max_rows_);
@@ -1843,7 +1843,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	}
 	/* A flat single-partition COMBINE can be claimed by any executor.
 	 * Rebuild its producer view from DSA handles, not process-private RUN state. */
-	HashJoinLocalSinkState published;
+	HashJoinLocalSinkState published{ctx.mcxt};
 	LocalSinkState *volatile local_state_ptr = input.local_state;
 	if (local_state_ptr == nullptr)
 	{

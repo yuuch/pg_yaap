@@ -138,6 +138,13 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		return ops->alloc_aligned(ops->capture_context(), size, alignof(DataChunk), false);
 	}
 
+	static void *operator new(std::size_t size, const ChunkAllocatorOps *ops, void *context)
+	{
+		const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+		void *ctx = (context != nullptr) ? context : use_ops->capture_context();
+		return use_ops->alloc_aligned(ctx, size, alignof(DataChunk), false);
+	}
+
 	static void operator delete(void *ptr) noexcept
 	{
 		if (ptr != nullptr)
@@ -148,6 +155,15 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (ptr != nullptr)
 			GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+	}
+
+	static void operator delete(void *ptr, const ChunkAllocatorOps *ops, void *context) noexcept
+	{
+		if (ptr != nullptr)
+		{
+			const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+			use_ops->free_ptr(context, ptr);
+		}
 	}
 
 	uint16_t count = 0;
@@ -170,6 +186,15 @@ public:
 		: count(0),
 		  has_selection(false),
 		  pool_(VectorBufferPoolPtr::Create(ChunkMemoryResource::FromOps(alloc_ops))),
+		  columns_(CoreHostAllocator<ColumnVector>(pool_->resource().ops, pool_->resource().context)),
+		  shared_string_bufs_(pool_->resource().ops, pool_->resource().context)
+	{
+	}
+
+	explicit DataChunk(const ChunkAllocatorOps *alloc_ops, void *context)
+		: count(0),
+		  has_selection(false),
+		  pool_(VectorBufferPoolPtr::Create(ChunkMemoryResource::FromOps(alloc_ops, context))),
 		  columns_(CoreHostAllocator<ColumnVector>(pool_->resource().ops, pool_->resource().context)),
 		  shared_string_bufs_(pool_->resource().ops, pool_->resource().context)
 	{

@@ -25,6 +25,11 @@ struct DeformTarget {
 };
 
 struct DeformProgram {
+	explicit DeformProgram(MemoryContext mcxt)
+		: targets(PgMemoryContextAllocator<DeformTarget>(mcxt))
+	{
+	}
+
 	int ntargets = 0;
 	int last_att_index = -1;
 	PgVector<DeformTarget> targets;
@@ -111,7 +116,7 @@ void ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 
 class DataChunkDeformer : public PgMemoryContextObject {
 public:
-	DataChunkDeformer(TupleDesc desc, const DeformProgram *program);
+	explicit DataChunkDeformer(MemoryContext mcxt, TupleDesc desc, const DeformProgram *program);
 	void set_jit_func(JitDeformFunc f) { jit_func_ = f; }
 	void set_jit_batch_func(JitDeformBatchFunc f) { jit_batch_func_ = f; }
 	void deform_tuple_header(HeapTupleHeader tuphdr, uint32 row_idx, const DeformBindings &bindings);

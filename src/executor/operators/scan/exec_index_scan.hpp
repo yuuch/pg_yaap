@@ -111,6 +111,24 @@ struct ActiveScanRuntimeFilter {
 
 class IndexScanLocalState final : public LocalSourceState {
 public:
+	explicit IndexScanLocalState(MemoryContext mcxt)
+		: scan_keys(PgMemoryContextAllocator<ScanKeyData>(mcxt)),
+		  heap_proj_program(mcxt),
+		  heap_residual_program(mcxt),
+		  heap_recheck_program(mcxt),
+		  idx_proj_program(mcxt),
+		  idx_residual_program(mcxt),
+		  idx_recheck_program(mcxt),
+		  proj_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  proj_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  residual_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  residual_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  recheck_cols_data(PgMemoryContextAllocator<void *>(mcxt)),
+		  recheck_cols_validity(PgMemoryContextAllocator<ValidityMask<DEFAULT_CHUNK_SIZE> *>(mcxt)),
+		  itup_staging_buf(PgMemoryContextAllocator<uint8_t>(mcxt))
+	{
+	}
+
 	MemoryContext           key_mcxt = nullptr;
 	Relation                heap_rel = nullptr;
 	Relation                index_rel = nullptr;
@@ -135,17 +153,17 @@ public:
 	bool                                 runtime_filter_empty_shortcircuit = false;
 
 	/* Heap-tuple deformers (used by INDEX_SCAN and xs_hitup fallback). */
-	DeformProgram                        heap_proj_program{};
-	DeformProgram                        heap_residual_program{};
-	DeformProgram                        heap_recheck_program{};
+	DeformProgram                        heap_proj_program;
+	DeformProgram                        heap_residual_program;
+	DeformProgram                        heap_recheck_program;
 	std::unique_ptr<DataChunkDeformer>   heap_proj_deformer;
 	std::unique_ptr<DataChunkDeformer>   heap_residual_deformer;
 	std::unique_ptr<DataChunkDeformer>   heap_recheck_deformer;
 
 	/* IndexTuple deformers (used by INDEX_ONLY_SCAN). */
-	DeformProgram                        idx_proj_program{};
-	DeformProgram                        idx_residual_program{};
-	DeformProgram                        idx_recheck_program{};
+	DeformProgram                        idx_proj_program;
+	DeformProgram                        idx_residual_program;
+	DeformProgram                        idx_recheck_program;
 	std::unique_ptr<DataChunkDeformer>   idx_proj_deformer;
 	std::unique_ptr<DataChunkDeformer>   idx_residual_deformer;
 	std::unique_ptr<DataChunkDeformer>   idx_recheck_deformer;

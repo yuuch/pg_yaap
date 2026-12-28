@@ -29,6 +29,11 @@ struct PipelineSharedControl;
 
 /* Process-local views over shared pipeline state (reusable across tasks). */
 struct ProcessPipelineSharedState : PgMemoryContextObject {
+	explicit ProcessPipelineSharedState(MemoryContext mcxt)
+		: global_ops(PgMemoryContextAllocator<std::unique_ptr<GlobalOperatorState>>(mcxt))
+	{
+	}
+
 	std::unique_ptr<GlobalSourceState> global_source;
 	std::unique_ptr<GlobalSinkState> global_sink;
 	PgVector<std::unique_ptr<GlobalOperatorState>> global_ops;
@@ -42,6 +47,15 @@ struct LocalStageStatDelta {
 
 /* Private execution state owned exclusively by one claimed PIPELINE_RUN task. */
 struct RunTaskExecState : PgMemoryContextObject {
+	explicit RunTaskExecState(MemoryContext mcxt)
+		: local_ops(PgMemoryContextAllocator<std::unique_ptr<OperatorState>>(mcxt)),
+		  run_op_outputs(PgMemoryContextAllocator<ChunkLease>(mcxt)),
+		  stage_inputs(PgMemoryContextAllocator<PipelineChunk *>(mcxt)),
+		  in_process_ops(PgMemoryContextAllocator<size_t>(mcxt)),
+		  local_stage_stats(PgMemoryContextAllocator<LocalStageStatDelta>(mcxt))
+	{
+	}
+
 	std::unique_ptr<LocalSourceState> local_source;
 	std::unique_ptr<LocalSinkState> local_sink;
 	PgVector<std::unique_ptr<OperatorState>> local_ops;
@@ -58,6 +72,14 @@ struct RunTaskExecState : PgMemoryContextObject {
 };
 
 struct WorkerTaskRuntime {
+	explicit WorkerTaskRuntime(ExecCtx ctx, PipelineSharedControl *ctl = nullptr)
+		: exec_ctx(ctx),
+		  control(ctl),
+		  per_pipeline(PgMemoryContextAllocator<std::unique_ptr<ProcessPipelineSharedState>>(ctx.mcxt)),
+		  chunk_pool(ctx.mcxt)
+	{
+	}
+
 	ExecCtx exec_ctx;
 	PipelineSharedControl *control;
 	PgVector<std::unique_ptr<ProcessPipelineSharedState>> per_pipeline;
@@ -72,7 +94,7 @@ struct WorkerTaskRuntime {
 		if (per_pipeline.size() <= idx)
 			per_pipeline.resize(idx + 1);
 		if (!per_pipeline[idx])
-			per_pipeline[idx] = std::make_unique<ProcessPipelineSharedState>();
+			per_pipeline[idx] = MakePgUnique<ProcessPipelineSharedState>(exec_ctx.mcxt, exec_ctx.mcxt);
 		return *per_pipeline[idx];
 	}
 };

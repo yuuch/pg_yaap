@@ -287,7 +287,7 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 			kSubParts >>= 1;
 	}
 
-	WindowLocalSinkState sub_sink;
+	WindowLocalSinkState sub_sink{ctx.mcxt};
 	sub_sink.dsa = ctx.dsa;
 	sub_sink.budget = budget;
 	sub_sink.writers.resize(kSubParts);

@@ -411,7 +411,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	volatile bool jit_exec_active = true;
 	pg_yaap_jit_enter_execution();
 	std::unique_ptr<AbstractLeaderOutputSession> const leader_session_owner =
-		CreateLeaderOutputSession();
+		CreateLeaderOutputSession(leader_mcxt);
 	AbstractLeaderOutputSession &leader_session = *leader_session_owner;
 
 	bool success = false;
@@ -779,9 +779,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				if (leader_participates)
 				{
-					WorkerTaskRuntime leader_rt;
-					leader_rt.exec_ctx = attach_ctx;
-					leader_rt.control = control;
+					WorkerTaskRuntime leader_rt{attach_ctx, control};
 					leader_rt.poll_leader_arg = &leader_session;
 					leader_rt.poll_leader_hook = [](void *arg) {
 						(void) static_cast<AbstractLeaderOutputSession *>(arg)->DrainReadyRingSlots();

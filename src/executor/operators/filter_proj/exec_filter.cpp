@@ -13,8 +13,8 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 ExecFilter::GetOperatorState(ExecCtx &ctx)
 {
-	auto st = std::make_unique<FilterOperatorState>();
 	MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	auto st = MakePgUnique<FilterOperatorState>(parent);
 	st->eval_state.Init(parent, program_);
 	return st;
 }
