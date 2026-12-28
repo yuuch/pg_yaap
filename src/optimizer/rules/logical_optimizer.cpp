@@ -216,7 +216,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
 	run_pass(shape.has_join_or_cross && shape.has_filter,
 			 OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
 	run_pass(shape.has_mark_join, OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification);
 	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
@@ -224,16 +225,19 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
 	run_pass(shape.has_single_join && shape.has_filter,
 			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(shape.has_join_or_cross && shape.has_filter,
 			 OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction);
 
 	/* Phase 2: Equivalence & cross-side constant propagation, contradiction pruning & window rank bounds. */
 	run_pass(shape.has_filter || shape.has_join_conditions,
 			 OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
 	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
 
@@ -260,12 +264,14 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	}
 
 	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(shape.has_filter && (shape.has_projection || shape.has_single_join),
 			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
 	run_pass(shape.has_single_join && shape.has_filter,
 			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
 	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
@@ -311,7 +317,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 
 	/* Phase 6: Final constant simplification, scan/partition folding, limit pushdown, projection cleanup, residual join folding & cost ordering. */
 	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
-	run_pass(shape.has_filter, OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
+	run_pass(shape.has_filter || shape.has_join_conditions,
+			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
 	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
 		PrunePartitionsInPlan(plan.get(), partition_pruner_);

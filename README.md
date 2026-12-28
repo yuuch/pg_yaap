@@ -156,7 +156,7 @@ Both engines completed all 22 queries in both conditions. They used the same dat
 
 | Benchmark | pg_yaap | pg_duckdb | Speedup |
 |---|---:|---:|---:|
-| TPC-H SF10 | **8.80 s** | 58.47 s | **6.65×** |
+| TPC-H SF10 | **7.39 s** | 58.47 s | **7.91×** |
 | TPC-DS SF10 | **191.51 s** | 304.62 s | **1.59×** |
 | TPC-DS SF100 | **1535.66 s** | 2384.36 s | **1.55×** |
 
