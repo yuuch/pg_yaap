@@ -295,6 +295,27 @@ ReThrowTopMemoryErrorData(ErrorData *top_edata)
 }
 
 /*
+ * Thread-local depth counter active while CurrentMemoryContext points at a
+ * short-lived scratch context (e.g. per-row output encoding or per-call
+ * PgScalarFunction evaluation). In USE_ASSERT_CHECKING builds, default
+ * context captures in PgChunkAllocatorOps and PgMemoryContextAllocator assert
+ * depth == 0 so long-lived containers cannot silently drift into transient
+ * scratch contexts.
+ */
+inline int &
+TransientScratchContextDepth() noexcept
+{
+	thread_local int depth = 0;
+	return depth;
+}
+
+inline bool
+InTransientScratchContext() noexcept
+{
+	return TransientScratchContextDepth() > 0;
+}
+
+/*
  * Executes a PostgreSQL C API call inside an isolated PG_TRY() frame that has
  * zero non-trivial C++ objects on stack.
  */
@@ -307,6 +328,7 @@ InvokePgKernelCall(Fn &&fn)
 				  "InvokePgKernelCall return type must be void or trivially destructible");
 
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	int volatile saved_scratch_depth = TransientScratchContextDepth();
 	ErrorData *volatile captured_edata = nullptr;
 	bool volatile caught_pg_error = false;
 	int volatile fallback_sqlstate = ERRCODE_OUT_OF_MEMORY;
@@ -322,6 +344,8 @@ InvokePgKernelCall(Fn &&fn)
 			}
 			catch (...)
 			{
+				MemoryContextSwitchTo(saved_mcxt);
+				TransientScratchContextDepth() = saved_scratch_depth;
 				cpp_exc = std::current_exception();
 			}
 		}
@@ -332,6 +356,7 @@ InvokePgKernelCall(Fn &&fn)
 			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
+			TransientScratchContextDepth() = saved_scratch_depth;
 		}
 		PG_END_TRY();
 
@@ -357,6 +382,8 @@ InvokePgKernelCall(Fn &&fn)
 			}
 			catch (...)
 			{
+				MemoryContextSwitchTo(saved_mcxt);
+				TransientScratchContextDepth() = saved_scratch_depth;
 				cpp_exc = std::current_exception();
 			}
 		}
@@ -367,6 +394,7 @@ InvokePgKernelCall(Fn &&fn)
 			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
+			TransientScratchContextDepth() = saved_scratch_depth;
 		}
 		PG_END_TRY();
 
@@ -393,6 +421,7 @@ inline void
 InvokePgCleanupNoThrow(Fn &&fn) noexcept
 {
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	int volatile saved_scratch_depth = TransientScratchContextDepth();
 	PG_TRY();
 	{
 		try
@@ -401,12 +430,15 @@ InvokePgCleanupNoThrow(Fn &&fn) noexcept
 		}
 		catch (...)
 		{
+			MemoryContextSwitchTo(saved_mcxt);
+			TransientScratchContextDepth() = saved_scratch_depth;
 		}
 	}
 	PG_CATCH();
 	{
 		FlushErrorState();
 		MemoryContextSwitchTo(saved_mcxt);
+		TransientScratchContextDepth() = saved_scratch_depth;
 	}
 	PG_END_TRY();
 }
@@ -649,6 +681,125 @@ public:
 private:
 	T *ptr_ = nullptr;
 	const T *unowned_alias_ = nullptr;
+};
+
+/*
+ * RAII owner for a child PostgreSQL MemoryContext.
+ *
+ * Declare this member BEFORE any PgVector / CoreHostVector / DataChunk members
+ * allocated inside the same context so C++ reverse-order destruction tears
+ * down all containers before Reset() invokes MemoryContextDelete().
+ */
+class ScopedMemoryContext {
+public:
+	ScopedMemoryContext() noexcept = default;
+	explicit ScopedMemoryContext(MemoryContext mcxt) noexcept : mcxt_(mcxt) {}
+
+	ScopedMemoryContext(const ScopedMemoryContext &) = delete;
+	ScopedMemoryContext &operator=(const ScopedMemoryContext &) = delete;
+
+	ScopedMemoryContext(ScopedMemoryContext &&other) noexcept : mcxt_(other.mcxt_)
+	{
+		other.mcxt_ = nullptr;
+	}
+
+	ScopedMemoryContext &operator=(ScopedMemoryContext &&other) noexcept
+	{
+		if (this != &other)
+		{
+			Reset();
+			mcxt_ = other.mcxt_;
+			other.mcxt_ = nullptr;
+		}
+		return *this;
+	}
+
+	~ScopedMemoryContext() noexcept { Reset(); }
+
+	template <std::size_t N>
+	static ScopedMemoryContext Create(MemoryContext parent,
+	                                  const char (&name)[N],
+	                                  Size min_context_size,
+	                                  Size init_block_size,
+	                                  Size max_block_size)
+	{
+		MemoryContext p = (parent != nullptr) ? parent : CurrentMemoryContext;
+		MemoryContext created = InvokePgKernelCall([&]() {
+			return AllocSetContextCreateInternal(
+				p, name, min_context_size, init_block_size, max_block_size);
+		});
+		return ScopedMemoryContext(created);
+	}
+
+	MemoryContext get() const noexcept { return mcxt_; }
+	explicit operator bool() const noexcept { return mcxt_ != nullptr; }
+
+	MemoryContext Release() noexcept
+	{
+		MemoryContext mc = mcxt_;
+		mcxt_ = nullptr;
+		return mc;
+	}
+
+	void Reset(MemoryContext fallback_if_current = nullptr) noexcept
+	{
+		if (mcxt_ == nullptr)
+			return;
+		MemoryContext mc = mcxt_;
+		mcxt_ = nullptr;
+		if (CurrentMemoryContext == mc)
+		{
+			MemoryContext target = (fallback_if_current != nullptr)
+				? fallback_if_current
+				: (mc->parent != nullptr ? mc->parent : TopMemoryContext);
+			MemoryContextSwitchTo(target);
+		}
+		InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
+	}
+
+private:
+	MemoryContext mcxt_ = nullptr;
+};
+
+/*
+ * RAII guard for temporarily switching CurrentMemoryContext inside C++ frames.
+ *
+ * When `is_transient_scratch` is true, increments TransientScratchContextDepth()
+ * for the duration of the scope so debug builds catch accidental implicit
+ * default-context allocations into short-lived scratch contexts.
+ */
+class ScopedMemoryContextSwitch {
+public:
+	explicit ScopedMemoryContextSwitch(MemoryContext target,
+	                                   bool is_transient_scratch = false) noexcept
+		: prev_(MemoryContextSwitchTo(target)),
+		  transient_(is_transient_scratch)
+	{
+		if (transient_)
+			++TransientScratchContextDepth();
+	}
+
+	ScopedMemoryContextSwitch(const ScopedMemoryContextSwitch &) = delete;
+	ScopedMemoryContextSwitch &operator=(const ScopedMemoryContextSwitch &) = delete;
+
+	~ScopedMemoryContextSwitch() noexcept { Restore(); }
+
+	void Restore() noexcept
+	{
+		if (!active_)
+			return;
+		active_ = false;
+		if (transient_)
+			--TransientScratchContextDepth();
+		MemoryContextSwitchTo(prev_);
+	}
+
+	MemoryContext prev() const noexcept { return prev_; }
+
+private:
+	MemoryContext prev_;
+	bool transient_ = false;
+	bool active_ = true;
 };
 
 }  // namespace yaap::postgres

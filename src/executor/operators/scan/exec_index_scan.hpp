@@ -129,7 +129,7 @@ public:
 	{
 	}
 
-	MemoryContext           key_mcxt = nullptr;
+	yaap::postgres::ScopedMemoryContext key_mcxt;
 	Relation                heap_rel = nullptr;
 	Relation                index_rel = nullptr;
 	IndexScanDesc           iscan = nullptr;

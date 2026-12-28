@@ -141,19 +141,15 @@ public:
 class HashAggLocalSourceState final : public LocalSourceState {
 public:
 	~HashAggLocalSourceState() override {
-		if (reload_mcxt != nullptr) {
-			MemoryContext mcxt = reload_mcxt;
-			reload_mcxt = nullptr;
-			reloaded_tdc = nullptr;
-			yaap::postgres::InvokePgCleanupNoThrow([mcxt]() { MemoryContextDelete(mcxt); });
-		}
+		reloaded_tdc = nullptr;
+		reload_mcxt.Reset();
 	}
 
+	yaap::postgres::ScopedMemoryContext reload_mcxt;
 	bool initialized = false;
 	uint32_t source_partition = UINT32_MAX;
 	uint32_t source_cursor = 0;
 	dsa_pointer source_segment_desc_dp = InvalidDsaPointer;
-	MemoryContext reload_mcxt = nullptr;
 	TupleDataCollection *reloaded_tdc = nullptr;
 };
 

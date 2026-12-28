@@ -149,6 +149,14 @@ public:
 			InitializeFlat(ptype, false);
 	}
 
+	ColumnVector(const ChunkAllocatorOps *ops,
+				 void *ctx,
+				 uint16_t capacity = kDefaultChunkCapacity) noexcept
+		: capacity_(capacity == 0 ? kDefaultChunkCapacity : capacity),
+		  string_bufs_(ops, ctx)
+	{
+	}
+
 	ColumnVector(const ColumnVector &other)
 		: pool_(other.pool_),
 		  ptype_(other.ptype_),
@@ -170,7 +178,12 @@ public:
 	ColumnVector &operator=(ColumnVector &&other) noexcept = default;
 	~ColumnVector() noexcept = default;
 
-	inline void BindPool(VectorBufferPool *pool) noexcept { pool_ = pool; }
+	inline void BindPool(VectorBufferPool *pool) noexcept
+	{
+		pool_ = pool;
+		if (pool != nullptr)
+			string_bufs_.RebindAllocator(pool->resource().ops, pool->resource().context);
+	}
 	inline VectorBufferPool *pool() const noexcept { return pool_; }
 
 	inline PhysicalType ptype() const noexcept { return ptype_; }

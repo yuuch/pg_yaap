@@ -121,12 +121,7 @@ IndexScanLocalState::ResetPartitionState() noexcept
 		yaap::postgres::InvokePgCleanupNoThrow([hr]() { relation_close(hr, AccessShareLock); });
 	}
 	scan_keys.clear();
-	if (key_mcxt != nullptr)
-	{
-		MemoryContext mc = key_mcxt;
-		key_mcxt = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
-	}
+	key_mcxt.Reset();
 	heap_tupdesc = nullptr;
 	index_tupdesc = nullptr;
 }
@@ -406,13 +401,10 @@ ExecIndexScan::OpenScanRelationPair(IndexScanLocalState &local,
                                     uint16_t attno_map_len) const
 {
 	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	local.key_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+		parent_mcxt, "pg_yaap index scan keys", ALLOCSET_DEFAULT_SIZES);
 	Snapshot snap = nullptr;
 	yaap::postgres::InvokePgKernelCall([&]() {
-		local.key_mcxt = AllocSetContextCreate(
-			parent_mcxt,
-			"pg_yaap index scan keys",
-			ALLOCSET_DEFAULT_SIZES);
-
 		snap = GetActiveSnapshot();
 		local.heap_rel = relation_open(heap_oid, AccessShareLock);
 		local.index_rel = index_open(idx_oid, AccessShareLock);
@@ -430,7 +422,7 @@ ExecIndexScan::OpenScanRelationPair(IndexScanLocalState &local,
 		index_keys_,
 		n_index_keys_,
 		ctx,
-		local.key_mcxt,
+		local.key_mcxt.get(),
 		local.scan_keys);
 
 	const int nkeys = static_cast<int>(local.scan_keys.size());

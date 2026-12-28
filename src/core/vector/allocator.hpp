@@ -130,12 +130,47 @@ public:
 		return ops->alloc_aligned(ops->capture_context(), size, align, false);
 	}
 
+	static void *operator new(std::size_t size, const ChunkAllocatorOps *ops, void *context)
+	{
+		const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+		void *ctx = (context != nullptr) ? context : use_ops->capture_context();
+		return use_ops->alloc_aligned(ctx, size, kDefaultNewAlign, false);
+	}
+
+	static void *operator new(std::size_t size, std::align_val_t al,
+	                          const ChunkAllocatorOps *ops, void *context)
+	{
+		const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+		void *ctx = (context != nullptr) ? context : use_ops->capture_context();
+		const size_t align = std::max<size_t>(static_cast<size_t>(al), kDefaultNewAlign);
+		return use_ops->alloc_aligned(ctx, size, align, false);
+	}
+
 	static void *operator new(std::size_t, void *ptr) noexcept
 	{
 		return ptr;
 	}
 
 	static void operator delete(void *, void *) noexcept {}
+
+	static void operator delete(void *ptr, const ChunkAllocatorOps *ops, void *context) noexcept
+	{
+		if (ptr != nullptr)
+		{
+			const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+			use_ops->free_ptr(context, ptr);
+		}
+	}
+
+	static void operator delete(void *ptr, std::align_val_t,
+	                            const ChunkAllocatorOps *ops, void *context) noexcept
+	{
+		if (ptr != nullptr)
+		{
+			const ChunkAllocatorOps *use_ops = (ops != nullptr) ? ops : GetDefaultChunkAllocatorOps();
+			use_ops->free_ptr(context, ptr);
+		}
+	}
 
 	static void operator delete(void *ptr) noexcept
 	{

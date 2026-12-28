@@ -163,8 +163,10 @@ CopyDecodedOutRow(EvalBatchArena &arena,
 static inline void
 CleanupEvalMemoryContext(MemoryContext old_mcxt,
 						 MemoryContext eval_mcxt,
-						 bool owns_temp_mcxt) noexcept
+						 bool owns_temp_mcxt,
+						 int saved_scratch_depth) noexcept
 {
+	TransientScratchContextDepth() = saved_scratch_depth;
 	MemoryContextSwitchTo(old_mcxt);
 	if (owns_temp_mcxt)
 		MemoryContextDelete(eval_mcxt);
@@ -189,6 +191,8 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 
 	MemoryContext volatile eval_mcxt = eval_mcxt_raw;
 	const volatile bool owns_temp_mcxt = owns_temp_mcxt_raw;
+	const volatile int saved_scratch_depth = TransientScratchContextDepth();
+	++TransientScratchContextDepth();
 	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(eval_mcxt);
 	ErrorData *volatile captured_edata = nullptr;
 	std::exception_ptr cpp_exc;
@@ -198,11 +202,11 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 		try
 		{
 			body(eval_mcxt);
-			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
+			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt, saved_scratch_depth);
 		}
 		catch (...)
 		{
-			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
+			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt, saved_scratch_depth);
 			cpp_exc = std::current_exception();
 		}
 	}
@@ -210,6 +214,7 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 	{
 		captured_edata = CaptureErrorDataInOwnContext();
 		FlushErrorState();
+		TransientScratchContextDepth() = saved_scratch_depth;
 		MemoryContextSwitchTo(old_mcxt);
 		if (owns_temp_mcxt)
 			MemoryContextDelete(eval_mcxt);
@@ -903,11 +908,7 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 	MemoryContext target_mcxt = bind_memory_ctx != nullptr
 		? static_cast<MemoryContext>(bind_memory_ctx)
 		: CurrentMemoryContext;
-	MemoryContext saved_mcxt = MemoryContextSwitchTo(target_mcxt);
-	struct RestoreMcxtGuard {
-		MemoryContext old_ctx;
-		~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(old_ctx); }
-	} restore_guard{saved_mcxt};
+	ScopedMemoryContextSwitch restore_guard(target_mcxt);
 
 	if (IsPgArrayConstructPayload(host_payload, host_payload_len))
 	{

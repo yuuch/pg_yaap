@@ -32,14 +32,12 @@ class DelimScanLocalSourceState final : public LocalSourceState {
 public:
 	~DelimScanLocalSourceState() override { ResetReload(); }
 
-	void ResetReload() {
-		if (reload_mcxt != nullptr) {
-			MemoryContextDelete(reload_mcxt);
-			reload_mcxt = nullptr;
-			reloaded_tdc = nullptr;
-		}
+	void ResetReload() noexcept {
+		reloaded_tdc = nullptr;
+		reload_mcxt.Reset();
 	}
 
+	yaap::postgres::ScopedMemoryContext reload_mcxt;
 	uint32_t            source_partition = UINT32_MAX;
 	uint32_t            source_cursor = 0;
 	uint32_t            row_count = 0;
@@ -47,7 +45,6 @@ public:
 	dsa_pointer         segment_desc_dp = InvalidDsaPointer;
 	uint32_t            segment_row_cursor = 0;
 	bool                segment_backed = false;
-	MemoryContext       reload_mcxt = nullptr;
 	TupleDataCollection *reloaded_tdc = nullptr;
 };
 

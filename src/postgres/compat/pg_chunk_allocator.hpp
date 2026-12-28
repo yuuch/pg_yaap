@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/vector/data_chunk.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 #include <new>
 
@@ -14,7 +15,10 @@ inline const ::yaap::core::ChunkAllocatorOps &
 PgChunkAllocatorOps() noexcept
 {
 	static const ::yaap::core::ChunkAllocatorOps kOps{
-		[]() noexcept -> void * { return CurrentMemoryContext; },
+		[]() noexcept -> void * {
+			Assert(!InTransientScratchContext());
+			return CurrentMemoryContext;
+		},
 		[](void *ctx, size_t bytes, size_t alignment, bool zero) -> void * {
 			MemoryContext mcxt = (ctx != nullptr)
 				? static_cast<MemoryContext>(ctx)

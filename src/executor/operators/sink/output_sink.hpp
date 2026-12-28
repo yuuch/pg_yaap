@@ -91,7 +91,7 @@ private:
 	uint16_t                           emit_natts_ = 0;
 	TupleTableSlot                    *slot_ = nullptr;
 	MemoryContext                      receiver_mcxt_ = nullptr;
-	MemoryContext                      row_context_ = nullptr;
+	yaap::postgres::ScopedMemoryContext row_context_;
 	enum class Phase : uint8_t {
 		UNINITIALIZED = 0,
 		INITIALIZED   = 1,

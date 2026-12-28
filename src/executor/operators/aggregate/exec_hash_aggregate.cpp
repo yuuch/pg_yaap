@@ -1139,23 +1139,14 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 				dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
 			if (extent != nullptr)
 			{
-				if (local.reload_mcxt != nullptr)
-				{
-					yaap::postgres::InvokePgKernelCall([&]() {
-						MemoryContextDelete(local.reload_mcxt);
-					});
-					local.reload_mcxt = nullptr;
-					local.reloaded_tdc = nullptr;
-				}
-				local.reload_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-					return AllocSetContextCreate(ctx.mcxt,
-						"HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
-				});
-				buffer::YaapSpillStore spill(local.reload_mcxt);
+				local.reloaded_tdc = nullptr;
+				local.reload_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+					ctx.mcxt, "HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+				buffer::YaapSpillStore spill(local.reload_mcxt.get());
 				spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 				local.reloaded_tdc = yaap::postgres::InvokePgKernelCall([&]() {
 					return buffer::YaapSegmentedTdcReload(
-						*extent, &spill, local.reload_mcxt, layout_dp_);
+						*extent, &spill, local.reload_mcxt.get(), layout_dp_);
 				});
 				yaap::postgres::InvokePgKernelCall([&]() {
 					spill.DeleteSharedFile(extent->file_name);
@@ -1197,12 +1188,8 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		if (local.source_cursor >= row_count)
 		{
 			FreeAggListBlocksForTdc(ctx.dsa, global.layout, tdc, ResolveBufferState(ctx));
-			if (local.reload_mcxt != nullptr)
-			{
-				MemoryContextDelete(local.reload_mcxt);
-				local.reload_mcxt = nullptr;
-				local.reloaded_tdc = nullptr;
-			}
+			local.reloaded_tdc = nullptr;
+			local.reload_mcxt.Reset();
 			CleanupPartitionSpillState(ctx, part);
 			if (DsaPointerIsValid(part.aht_dp))
 			{

@@ -110,10 +110,27 @@ struct MaskFramePool {
 	CoreHostVector<std::unique_ptr<MaskFrame>> frames;
 	size_t depth = 0;
 
+	MaskFramePool() = default;
+	MaskFramePool(const ChunkAllocatorOps *ops, void *ctx) noexcept
+		: frames(CoreHostAllocator<std::unique_ptr<MaskFrame>>(ops, ctx))
+	{
+	}
+
+	void RebindAllocator(const ChunkAllocatorOps *ops, void *ctx) noexcept
+	{
+		assert(frames.empty());
+		frames = CoreHostVector<std::unique_ptr<MaskFrame>>(
+			CoreHostAllocator<std::unique_ptr<MaskFrame>>(ops, ctx));
+	}
+
 	MaskFrame *Push()
 	{
 		if (depth >= frames.size())
-			frames.emplace_back(std::make_unique<MaskFrame>());
+		{
+			const auto alloc = frames.get_allocator();
+			frames.emplace_back(std::unique_ptr<MaskFrame>(
+				new (alloc.ops(), alloc.context()) MaskFrame()));
+		}
 		return frames[depth++].get();
 	}
 
@@ -154,6 +171,13 @@ struct ExprScratchBank : public CoreHostObject {
 	bool owns_buffers = true;
 
 	ExprScratchBank() = default;
+	ExprScratchBank(const ChunkAllocatorOps *ops, void *context) noexcept
+		: mask_frame_pool(ops, context),
+		  alloc_ops(ops),
+		  alloc_context(context),
+		  cols_(CoreHostAllocator<ColumnVector>(ops, context))
+	{
+	}
 	ExprScratchBank(const ExprScratchBank &) = delete;
 	ExprScratchBank &operator=(const ExprScratchBank &) = delete;
 	~ExprScratchBank() { Destroy(); }
@@ -167,6 +191,8 @@ struct ExprScratchBank : public CoreHostObject {
 		alloc_ops = ops;
 		alloc_context = context;
 		owns_buffers = own_buffers;
+		mask_frame_pool.RebindAllocator(ops, context);
+		cols_ = CoreHostVector<ColumnVector>(CoreHostAllocator<ColumnVector>(ops, context));
 		if (initial_slots > 0)
 			ReserveSlots(initial_slots);
 	}
@@ -176,13 +202,17 @@ struct ExprScratchBank : public CoreHostObject {
 		assert(slot_count <= kMaxScratchSlots);
 		if (slot_count <= cols_.size())
 			return;
-		const size_t old_sz = cols_.size();
-		cols_.resize(slot_count);
-		if (bound_pool_)
+		cols_.reserve(slot_count);
+		VectorBufferPool *pool = bound_pool_.get();
+		if (pool != nullptr)
 		{
-			VectorBufferPool *pool = bound_pool_.get();
-			for (size_t i = old_sz; i < slot_count; ++i)
-				cols_[i].BindPool(pool);
+			while (cols_.size() < slot_count)
+				cols_.emplace_back(pool);
+		}
+		else
+		{
+			while (cols_.size() < slot_count)
+				cols_.emplace_back(alloc_ops, alloc_context);
 		}
 	}
 
@@ -220,11 +250,10 @@ struct ExprScratchBank : public CoreHostObject {
 		assert(idx < kMaxScratchSlots);
 		if (__builtin_expect(idx >= cols_.size(), 0))
 		{
-			const size_t old_sz = cols_.size();
-			cols_.resize(static_cast<size_t>(idx) + 1u);
 			VectorBufferPool *pool = EnsurePool();
-			for (size_t i = old_sz; i <= idx; ++i)
-				cols_[i].BindPool(pool);
+			cols_.reserve(static_cast<size_t>(idx) + 1u);
+			while (cols_.size() <= idx)
+				cols_.emplace_back(pool);
 		}
 		return cols_[idx];
 	}
@@ -240,10 +269,17 @@ struct ExprScratchBank : public CoreHostObject {
 	{
 		for (ColumnVector &c : cols_)
 			c.ReleaseAll();
-		cols_.clear();
+		{
+			CoreHostVector<ColumnVector> empty_cols(cols_.get_allocator());
+			cols_.swap(empty_cols);
+		}
 		bound_pool_.Reset();
 		mask_frame_pool.depth = 0;
-		mask_frame_pool.frames.clear();
+		{
+			CoreHostVector<std::unique_ptr<MaskFrame>> empty_frames(
+				mask_frame_pool.frames.get_allocator());
+			mask_frame_pool.frames.swap(empty_frames);
+		}
 		alloc_ops = nullptr;
 		alloc_context = nullptr;
 		owns_buffers = true;
@@ -294,7 +330,9 @@ public:
 		{
 			if (!fallback_scratch_)
 			{
-				fallback_scratch_ = std::make_unique<ExprScratchBank>();
+				const ChunkMemoryResource &res = chunk_->buffer_pool().resource();
+				fallback_scratch_.reset(
+					new (res.ops, res.context) ExprScratchBank(res.ops, res.context));
 				fallback_scratch_->BindChunkPool(chunk_->buffer_pool_ptr());
 			}
 			scratch_ = fallback_scratch_.get();
