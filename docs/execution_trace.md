@@ -1,131 +1,58 @@
 # pg_yaap Execution Trace & Cross-Platform Profiling
 
-`pg_yaap` includes a lightweight, pure user-space **Execution Trace & Profiling** subsystem that works identically on **Linux and macOS** without OS-level profiling privileges (`perf`, `ftrace`, `eBPF`, or `xctrace`/Instruments) and exports directly to [Perfetto UI](https://ui.perfetto.dev/) Chrome Trace JSON (`format_version = 2`).
+Pure user-space execution tracing for **Linux and macOS** (no `perf`, `ftrace`, `eBPF`, or `xctrace` required), exported as [Perfetto UI](https://ui.perfetto.dev/) Chrome Trace JSON (`format_version = 2`).
 
----
+## Design
 
-## Architecture
+- **Three-level GUC (`pg_yaap.trace_mode = off | basic | detail`):**
+  - `off` (default): zero allocation, zero clock reads, zero I/O.
+  - `basic` (`1 MB`/process): pipeline/task/leader/worker timeline with Wall Time (`CLOCK_MONOTONIC`), Thread CPU Time (`CLOCK_THREAD_CPUTIME_ID` → `tts`/`tdur`, `cpu_time_ns`, `off_cpu_time_ns`, `on_cpu_pct`), and per-process `getrusage(RUSAGE_SELF)`.
+  - `detail` (`4 MB`/process): adds coarse-grained wait spans (`spill_write`, `spill_read`, `spill_prefetch`, `memory_evict`, `segment_reload`, `memory_reservation_backoff`, `lwlock_contended`, `output_ring_backpressure`, `epoch_barrier`) and offline exclusive-time attribution.
+  - Gated by two process-local pointers (`g_yaap_trace_local`, `g_yaap_trace_detail_local`) so disabled modes pay a single null check.
+- **Lock-free per-process DSA buffers:** One cache-line-aligned `YaapTraceBufferHeader` + fixed-capacity 64-byte POD `YaapTraceEvent[]` array per process (`PipelineSharedControl::trace_root`), allocated with `DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM` and capped at `min(64 MB, 50% of dsa_limit_bytes)`. Hot path uses zero locks, CAS, heap allocations, formatting, or I/O.
+- **Asymmetric clocks & `siglongjmp`-safe offline attribution:** Instant events (`ph: "i"`) read only `CLOCK_MONOTONIC`; duration/wait events (`ph: "X"`) also read `CLOCK_THREAD_CPUTIME_ID`. `YaapLWLockAcquireTraced` fast-paths uncontended locks via `LWLockConditionalAcquire`. Wait probes use plain stack POD structs (safe across `ereport(ERROR)` / `siglongjmp`); nested waits are resolved offline during 64 KiB streaming JSON export, preserving:
+  `compute_cpu_ns + wait_cpu_ns + sum(wait_off_cpu_by_kind_ns) + unattributed_off_cpu_ns == task_wall_ns`.
+- **Layer isolation:** Probes live in `src/executor/common/trace_probe.hpp` with zero dependencies on `runtime/`, `operators/`, or `compiler/`.
 
-```text
-Leader                Worker 0          Worker 1          ...
-  |                      |                 |
-  v                      v                 v
-Trace Buffer          Trace Buffer      Trace Buffer   (DSA, cache-line isolated)
-  |                      |                 |
-  +----------------------+-----------------+
-                         |  (collected after all workers reach BGWH_STOPPED)
-                         v
-              Offline Attribution & Collector
-              (64 KiB streaming writer, O(1) memory)
-                         |
-                         v
-                Chrome Trace JSON v2
-                         |
-                         v
-                    Perfetto UI
-```
+## Configuration & Usage
 
-### Key Design Decisions
-
-1. **Three-Level GUC (`pg_yaap.trace_mode = off | basic | detail`)**:
-   - `off` (default): Zero buffer allocation, zero clock reads, zero events, zero file I/O.
-   - `basic`: Pipeline/Task/Leader/Worker timeline with **Wall Time** (`CLOCK_MONOTONIC`), **Thread CPU Time** (`CLOCK_THREAD_CPUTIME_ID`, exported as Perfetto `tts`/`tdur` + `cpu_time_ns`/`off_cpu_time_ns`/`on_cpu_pct`), and per-process **`getrusage(RUSAGE_SELF)`** resource counters (user/sys CPU, voluntary/involuntary context switches, minor/major page faults).
-   - `detail`: Everything in `basic`, plus explicit coarse-grained **Wait Events** (`spill_write`, `spill_read`, `spill_prefetch`, `memory_evict`, `segment_reload`, `memory_reservation_backoff`, `lwlock_contended`, `output_ring_backpressure`, `epoch_barrier`) and offline per-pipeline exclusive time attribution.
-   - Controlled via two process-local pointers (`g_yaap_trace_local` and `g_yaap_trace_detail_local`) so `off` and `basic` skip `detail` probes with a single null-pointer check.
-
-2. **Per-Process, Single-Writer, Lock-Free Append-Only Buffers**:
-   - The leader allocates one cache-line-aligned `YaapTraceBufferHeader` and one fixed-capacity `YaapTraceEvent[]` array (64-byte cache-line-aligned POD records) per participating process inside the query's DSA area (`PipelineSharedControl::trace_root`).
-   - Allocation uses `DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM` with a 64 MB / 50%-of-`dsa_limit_bytes` safety cap, degrading gracefully on OOM without failing SQL execution.
-   - Hot-path writes perform zero locks, zero CAS, zero heap allocations, zero string formatting, and zero file I/O.
-
-3. **Asymmetric Clock Sampling & `siglongjmp`-Safe Offline Attribution**:
-   - Instant events (`ph: "i"`) read only `CLOCK_MONOTONIC`. Duration and Wait events (`ph: "X"`) read `CLOCK_MONOTONIC` + `CLOCK_THREAD_CPUTIME_ID`.
-   - `YaapLWLockAcquireTraced` uses a conditional-acquire fast path (`LWLockConditionalAcquire`) so uncontended locks incur zero clock reads and emit zero trace events.
-   - Wait probes use plain stack POD structs with no mutable runtime nesting stack, ensuring full safety across PostgreSQL `ereport(ERROR)` / `siglongjmp`. Nested waits (such as `MEMORY_EVICT` calling `SPILL_WRITE`, or `SEGMENT_RELOAD` calling `SPILL_READ`) are attributed exclusively offline during JSON export, preserving the exact per-pipeline invariant:
-     `compute_cpu_ns + wait_cpu_ns + sum(wait_off_cpu_by_kind_ns) + unattributed_off_cpu_ns == task_wall_ns`.
-
-4. **Layer Boundary Isolation**:
-   - Low-level probe primitives live in `src/executor/common/trace_probe.hpp` (zero dependency on `runtime/`, `operators/`, or `compiler/`), enabling `buffer_manager/` and `operators/` instrumentation while keeping `scripts/check_layer_deps.sh` clean.
-
----
-
-## GUC Configuration
-
-| GUC | Type | Default | Context | Description |
-|---|---|---|---|---|
-| `pg_yaap.trace_mode` | `enum` (`off` \| `basic` \| `detail`) | `off` | `PGC_USERSET` | Execution Trace & Profiling mode for the session (`basic` allocates 1 MB per process; `detail` allocates 4 MB per process, bounded at 64 MB total and <= 50% of `dsa_limit_bytes`). |
-| `pg_yaap.trace_output_dir` | `string` | `""` | `PGC_SUSET` | Absolute server-side directory where trace JSON files are written. Must not contain `..`. Export also checks `superuser()` or `pg_write_server_files` membership at runtime. |
-
----
-
-## Usage
-
-### 1. Enable Tracing in a PostgreSQL Session
+Full GUC constraints (`pg_yaap.trace_mode`, `pg_yaap.trace_output_dir`) are documented in [configuration.md](configuration.md). `trace_output_dir` must be an absolute path without `..` and requires `superuser()` or `pg_write_server_files`.
 
 ```sql
--- Superuser configures the server output directory (or set in postgresql.conf)
 SET pg_yaap.trace_output_dir = '/tmp/yaap_traces';
-
--- Enable basic (timeline + CPU + rusage) or detail (+ spill/eviction/lock waits)
 SET pg_yaap.trace_mode = 'detail';
-
--- Run any OLAP query
-SELECT l_returnflag, l_linestatus, sum(l_extendedprice * (1 - l_discount)), count(*)
-FROM lineitem
-WHERE l_shipdate <= date '1998-09-02'
-GROUP BY l_returnflag, l_linestatus
-ORDER BY l_returnflag, l_linestatus;
+SELECT l_returnflag, sum(l_extendedprice * (1 - l_discount)), count(*)
+FROM lineitem GROUP BY l_returnflag;
 ```
 
-After the query completes, `pg_yaap` prints a `NOTICE` with the generated file path, mode, and wall/CPU/export timings:
+Upon completion, a `NOTICE` reports the uniquely created (`O_CREAT | O_EXCL`, mode `0600`) file `yaap_trace_<leader_pid>_<execution_id>_<origin_ns>.json`:
 
 ```text
 NOTICE:  pg_yaap[trace] file=/tmp/yaap_traces/yaap_trace_41384_177742926577665_51465639397000.json mode=detail status=complete events=173 dropped=0 query_ms=51.556 cpu_ms=148.210 export_ms=0.142
 ```
 
-Files are created exclusively (`O_CREAT | O_EXCL`, mode `0600`) with unique names (`yaap_trace_<leader_pid>_<execution_id>_<origin_ns>.json`) so concurrent sessions never collide.
+Open the JSON in [https://ui.perfetto.dev/](https://ui.perfetto.dev/) to inspect tracks:
+- **YAAP Pipeline Scheduler:** `Pipeline N: <SOURCE> -> <SINK>` lifecycle markers.
+- **YAAP Leader (pid ...):** `Leader Query` (`tid=100`: `Query Execute`, `Output Emit`, waits) and `Leader Wait` (`tid=101`: worker startup & Event DAG waits).
+- **YAAP Worker 0..N-1 (pid ...):** `Execution` (`tid=0`: `Worker Start`, task spans, nested `Wait:` spans, `Worker Exit`), `Idle` (`tid=1`: `WaitLatch`), and `Scheduler` (`tid=2`: enqueue/dequeue markers).
+- Top-level `yaap_trace.processes` and `yaap_trace.pipelines` hold summarized counters.
 
-### 2. Import into Perfetto UI
-
-1. Open [https://ui.perfetto.dev/](https://ui.perfetto.dev/) in your browser.
-2. Click **"Open trace file"** in the left sidebar (or drag-and-drop the `.json` file onto the page).
-3. Inspect the tracks in deterministic order:
-   - **YAAP Pipeline Scheduler**: One track per pipeline (`Pipeline N: <SOURCE> -> <SINK>`) showing `Pipeline Ready`, `Pipeline Schedule`, `Event Schedule`, `Event Finish`, and `Pipeline Finish` markers.
-   - **YAAP Leader (pid ...)** (or **YAAP Leader + Worker X (pid ...)** when executing in leader-only / single-process mode):
-     - `Leader Query` (`tid=100`): `Query Execute`, `Output Emit`, and leader-side wait intervals.
-     - `Leader Wait` (`tid=101`): `Leader Wait Workers Ready` and `Leader Wait Event DAG` intervals.
-   - **YAAP Worker 0..N-1 (pid ...)**:
-     - `Execution` (`tid=0`): `Worker Start`, `Pipeline P / RUN|OPERATOR_WORK|COMBINE|FINALIZE / Task T`, nested `Wait: ...` spans (in `detail` mode), and `Worker Exit`.
-     - `Idle` (`tid=1`): `Worker Idle` intervals spent waiting for ready tasks.
-     - `Scheduler` (`tid=2`): `Enqueue` and `Dequeue` instant markers.
-4. Click any duration slice to inspect **Wall duration**, **Thread duration (`tdur`)**, `cpu_time_ns`, `off_cpu_time_ns`, and `on_cpu_pct`, or inspect the top-level `yaap_trace.processes` and `yaap_trace.pipelines` JSON summaries.
-
----
-
-## Recorded Event Types
+## Recorded Events
 
 | Event | Mode | Phase | Track | Description |
 |---|---|---|---|---|
-| `QUERY_EXECUTE` | `basic`+ | `X` | Leader / Leader Query | Overall query execution (excludes JSON export). |
-| `OUTPUT_EMIT` | `basic`+ | `X` | Leader / Leader Query | Final `OutputSink` tuple emission to client. |
-| `LEADER_WAIT` | `basic`+ | `X` | Leader / Leader Wait | Leader waiting for worker startup or Event DAG completion. |
-| `WORKER_START` | `basic`+ | `i` | Worker / Execution | Worker attached and initialized. |
-| `WORKER_EXIT` | `basic`+ | `i` | Worker / Execution | Worker exiting loop (`abnormal: true/false`). |
-| `WORKER_IDLE` | `basic`+ | `X` | Worker / Idle | Worker blocked in `WaitLatch` waiting for tasks. |
-| `PIPELINE_READY` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline dependencies satisfied. |
-| `PIPELINE_SCHEDULE` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline `RUN` task cohort scheduled. |
-| `PIPELINE_FINISH` | `basic`+ | `i` | Scheduler / Pipeline N | Pipeline `FINALIZE` completed. |
-| `EVENT_SCHEDULE` | `basic`+ | `i` | Scheduler / Pipeline N | Event DAG node (`RUN`/`OPERATOR_WORK`/`COMBINE`/`FINALIZE`/`BARRIER`) activated. |
-| `EVENT_FINISH` | `basic`+ | `i` | Scheduler / Pipeline N | Event DAG node finished. |
-| `TASK_ENQUEUE` | `basic`+ | `i` | Worker / Scheduler | `TaskDescriptor` pushed to `DsmTaskQueue`. |
-| `TASK_DEQUEUE` | `basic`+ | `i` | Worker / Scheduler | `TaskDescriptor` popped from `DsmTaskQueue`. |
-| `TASK_EXECUTE` | `basic`+ | `X` | Worker / Execution | Actual execution interval of one task (`RUN`/`OPERATOR_WORK`/`COMBINE`/`FINALIZE`). |
-| `WAIT_EVENT` | `detail` | `X` | Worker / Execution (or Leader Query) | Coarse-grained wait interval (`spill_write`, `spill_read`, `spill_prefetch`, `memory_evict`, `segment_reload`, `memory_reservation_backoff`, `lwlock_contended`, `output_ring_backpressure`, `epoch_barrier`). |
-
----
+| `QUERY_EXECUTE` / `OUTPUT_EMIT` | `basic`+ | `X` | Leader Query | Query wall time (excl. export) and `OutputSink` emission |
+| `LEADER_WAIT` | `basic`+ | `X` | Leader Wait | Leader waiting for worker startup or Event DAG completion |
+| `WORKER_START` / `WORKER_EXIT` | `basic`+ | `i` | Worker Execution | Worker attach and exit (`abnormal: true/false`) |
+| `WORKER_IDLE` | `basic`+ | `X` | Worker Idle | Blocked in `WaitLatch` waiting for tasks |
+| `PIPELINE_READY` / `SCHEDULE` / `FINISH` | `basic`+ | `i` | Pipeline N | Pipeline dependency, `RUN` scheduling, and `FINALIZE` markers |
+| `EVENT_SCHEDULE` / `EVENT_FINISH` | `basic`+ | `i` | Pipeline N | Event DAG node activation and completion |
+| `TASK_ENQUEUE` / `TASK_DEQUEUE` | `basic`+ | `i` | Worker Scheduler | `TaskDescriptor` queue push/pop |
+| `TASK_EXECUTE` | `basic`+ | `X` | Worker Execution | Task execution (`RUN`/`OPERATOR_WORK`/`COMBINE`/`FINALIZE`) |
+| `WAIT_EVENT` | `detail` | `X` | Execution / Leader Query | Coarse-grained spill, eviction, lock, backpressure, or barrier wait |
 
 ## Error & Abnormal Exit Semantics
 
-- **Query cancellation / SQL error**: Leader shuts down workers, collects whatever events were published before the abort, exports a trace marked `"complete": false`, and re-throws the original PostgreSQL error untouched.
-- **Abrupt worker termination (`SIGKILL` / `pg_terminate_backend`)**: Because workers publish events with a write barrier before advancing `event_count`, all events recorded prior to termination remain intact. The leader detects the non-`FINALIZED` buffer state, increments `abnormal_processes`, and marks `"complete": false`.
-- **Trace export failure**: Caught internally and downgraded to a `WARNING`; never fails a completed SQL query or masks a query error.
+- **Cancel / SQL error:** Workers shut down, published events are exported with `"complete": false`, and the original PG error is re-thrown untouched.
+- **Abrupt worker death (`SIGKILL` / `pg_terminate_backend`):** Write barrier precedes `event_count` updates so prior events stay intact; non-`FINALIZED` buffers increment `abnormal_processes` and set `"complete": false`.
+- **Export failure:** Downgraded to `WARNING`; never fails a completed SQL query or masks a query error.
