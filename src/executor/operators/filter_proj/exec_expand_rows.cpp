@@ -10,8 +10,7 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 ExecExpandRows::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	auto st = std::make_unique<ExpandRowsOperatorState>();
+	auto st = MakePgUnique<ExpandRowsOperatorState>(ctx.mcxt);
 	st->schema = schema_;
 	return st;
 }

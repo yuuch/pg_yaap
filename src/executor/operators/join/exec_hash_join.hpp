@@ -45,6 +45,12 @@ public:
 
 class HashJoinLocalSinkState final : public LocalSinkState {
 public:
+	explicit HashJoinLocalSinkState(MemoryContext mcxt)
+		: partition_key_segmented(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
+		  partition_row_segmented(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt))
+	{
+	}
+
 	struct LocalRuntimeFilterState {
 		int64_t  min_val = INT64_MAX;
 		int64_t  max_val = INT64_MIN;

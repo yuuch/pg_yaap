@@ -383,7 +383,7 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 std::unique_ptr<GlobalSourceState>
 ExecIndexScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<IndexScanGlobalState>();
+	auto state = MakePgUnique<IndexScanGlobalState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
@@ -526,7 +526,7 @@ std::unique_ptr<LocalSourceState>
 ExecIndexScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<IndexScanGlobalState &>(gstate);
-	auto local = std::make_unique<IndexScanLocalState>();
+	auto local = MakePgUnique<IndexScanLocalState>(ctx.mcxt, ctx.mcxt);
 
 	/* Fast-path short-circuit before opening relations/indexes if an upstream
 	 * HashJoin Runtime Filter proved its build side is empty. */
@@ -621,8 +621,8 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 			{
 				local.proj_cols_data.assign(out_schema->n_columns, nullptr);
 				local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
-				local.heap_proj_deformer = std::make_unique<DataChunkDeformer>(
-					local.heap_tupdesc, &local.heap_proj_program);
+				local.heap_proj_deformer = MakePgUnique<DataChunkDeformer>(
+					parent_mcxt, parent_mcxt, local.heap_tupdesc, &local.heap_proj_program);
 				scan_detail::TryAttachScanJitDeformer(
 					ctx,
 					estimated_heap_pages_,
@@ -639,7 +639,7 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 			{
 				if (local.filter_chunk == nullptr)
 				{
-					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+					local.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent_mcxt);
 				}
 			}
 
@@ -657,8 +657,8 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 							local.attno_map_len,
 							local.heap_residual_program))
 						YAAP_ERROR("pg_yaap: failed to build IndexScan residual deformer");
-					local.heap_residual_deformer = std::make_unique<DataChunkDeformer>(
-						local.heap_tupdesc, &local.heap_residual_program);
+					local.heap_residual_deformer = MakePgUnique<DataChunkDeformer>(
+						parent_mcxt, parent_mcxt, local.heap_tupdesc, &local.heap_residual_program);
 					scan_detail::TryAttachScanJitDeformer(
 						ctx,
 						estimated_heap_pages_,
@@ -686,8 +686,8 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 							local.attno_map_len,
 							local.heap_recheck_program))
 						YAAP_ERROR("pg_yaap: failed to build IndexScan recheck deformer");
-					local.heap_recheck_deformer = std::make_unique<DataChunkDeformer>(
-						local.heap_tupdesc, &local.heap_recheck_program);
+					local.heap_recheck_deformer = MakePgUnique<DataChunkDeformer>(
+						parent_mcxt, parent_mcxt, local.heap_tupdesc, &local.heap_recheck_program);
 				}
 			}
 
@@ -954,14 +954,14 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 					YAAP_ERROR("pg_yaap: failed to build IndexOnlyScan projection deformer");
 				local.proj_cols_data.assign(out_schema->n_columns, nullptr);
 				local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
-				local.idx_proj_deformer = std::make_unique<DataChunkDeformer>(
-					local.index_tupdesc, &local.idx_proj_program);
+				local.idx_proj_deformer = MakePgUnique<DataChunkDeformer>(
+					parent_mcxt, parent_mcxt, local.index_tupdesc, &local.idx_proj_program);
 				if (ctx.control != nullptr)
 					pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
 			}
 
 			if ((has_residual_tape || has_recheck_tape) && local.filter_chunk == nullptr)
-				local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+				local.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent_mcxt);
 
 			if (has_residual_tape)
 			{
@@ -979,8 +979,8 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 							n_index_only_cols_,
 							local.idx_residual_program))
 						YAAP_ERROR("pg_yaap: failed to build IndexOnlyScan residual deformer");
-					local.idx_residual_deformer = std::make_unique<DataChunkDeformer>(
-						local.index_tupdesc, &local.idx_residual_program);
+					local.idx_residual_deformer = MakePgUnique<DataChunkDeformer>(
+						parent_mcxt, parent_mcxt, local.index_tupdesc, &local.idx_residual_program);
 					if (ctx.control != nullptr)
 						pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
 				}
@@ -1002,8 +1002,8 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 							n_index_only_cols_,
 							local.idx_recheck_program))
 					{
-						local.idx_recheck_deformer = std::make_unique<DataChunkDeformer>(
-							local.index_tupdesc, &local.idx_recheck_program);
+						local.idx_recheck_deformer = MakePgUnique<DataChunkDeformer>(
+							parent_mcxt, parent_mcxt, local.index_tupdesc, &local.idx_recheck_program);
 					}
 				}
 			}

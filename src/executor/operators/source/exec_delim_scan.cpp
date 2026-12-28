@@ -177,7 +177,7 @@ ExecDelimScan::MaxThreads(ExecCtx &ctx) const
 std::unique_ptr<GlobalSourceState>
 ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<DelimScanGlobalSourceState>();
+	auto state = MakePgUnique<DelimScanGlobalSourceState>(ctx.mcxt);
 	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
@@ -225,9 +225,8 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecDelimScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<DelimScanLocalSourceState>();
+	return MakePgUnique<DelimScanLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType

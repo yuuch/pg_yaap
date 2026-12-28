@@ -30,6 +30,11 @@ public:
 
 class PerfectHashAggLocalSinkState final : public LocalSinkState {
 public:
+	explicit PerfectHashAggLocalSinkState(MemoryContext mcxt)
+		: perfect_row_indices(PgMemoryContextAllocator<uint32_t>(mcxt))
+	{
+	}
+
 	dsa_pointer              local_tdc_dp = InvalidDsaPointer;
 	uint64_t                 local_charged_bytes = 0;
 	TupleDataCollection     *local_tdc = nullptr;

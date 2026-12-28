@@ -212,7 +212,7 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = MakePgUnique<HashAggGlobalSinkState>(ctx.mcxt);
+	auto state = MakePgUnique<HashAggGlobalSinkState>(ctx.mcxt, ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->layout_dp = layout_dp_;
 	state->layout = layout_;

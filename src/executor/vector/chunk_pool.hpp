@@ -58,7 +58,7 @@ public:
 		if (free_slots_.empty())
 		{
 			slot = static_cast<uint32_t>(chunks_.size());
-			chunks_.push_back(std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(BufferPool()));
+			chunks_.push_back(MakePgDataChunkWithPool<PIPELINE_DEFAULT_CHUNK_SIZE>(mcxt_, BufferPool()));
 			generations_.push_back(1);
 			leased_.push_back(0);
 		}

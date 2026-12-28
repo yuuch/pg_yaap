@@ -25,6 +25,14 @@ struct OpDescriptor;
 
 class HashAggGlobalSinkState final : public GlobalSinkState {
 public:
+	explicit HashAggGlobalSinkState(MemoryContext mcxt)
+		: distinct_agg_indices(PgMemoryContextAllocator<uint16_t>(mcxt)),
+		  distinct_partitions_list(PgMemoryContextAllocator<HashAggPartition *>(mcxt)),
+		  distinct_layouts(PgMemoryContextAllocator<const TupleDataLayout *>(mcxt)),
+		  distinct_layout_dps(PgMemoryContextAllocator<dsa_pointer>(mcxt))
+	{
+	}
+
 	dsa_area              *dsa = nullptr;
 	dsa_pointer            layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;

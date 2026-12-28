@@ -491,7 +491,7 @@ ExecSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 std::unique_ptr<GlobalSourceState>
 ExecSeqScan::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<SeqScanGlobalState>();
+	auto state = MakePgUnique<SeqScanGlobalState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 
 	/* Activation publishes the shared block cursor before any RUN task
@@ -510,7 +510,7 @@ std::unique_ptr<LocalSourceState>
 ExecSeqScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<SeqScanGlobalState &>(gstate);
-	std::unique_ptr<SeqScanLocalState> local = std::make_unique<SeqScanLocalState>();
+	std::unique_ptr<SeqScanLocalState> local = MakePgUnique<SeqScanLocalState>(ctx.mcxt, ctx.mcxt);
 
 	if (is_partitioned_)
 	{

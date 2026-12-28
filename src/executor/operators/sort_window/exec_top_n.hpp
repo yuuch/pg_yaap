@@ -34,6 +34,10 @@ static_assert(sizeof(TopNHeapEntry) == 16);
 
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
+	explicit TopNGlobalState(MemoryContext mcxt)
+		: chunk_slots(PgMemoryContextAllocator<uint16_t>(mcxt))
+	{
+	}
 	dsa_area                *dsa = nullptr;
 	dsa_pointer              layout_dp = InvalidDsaPointer;
 	dsa_pointer              shared_payload_dp = InvalidDsaPointer;
@@ -52,6 +56,11 @@ public:
 
 class TopNLocalSinkState final : public LocalSinkState {
 public:
+	explicit TopNLocalSinkState(MemoryContext mcxt)
+		: heap(PgMemoryContextAllocator<TopNHeapEntry>(mcxt))
+	{
+	}
+
 	~TopNLocalSinkState() override;
 
 	TupleDataCollection    *local_tdc = nullptr;

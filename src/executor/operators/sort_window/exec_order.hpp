@@ -109,6 +109,12 @@ public:
 
 class OrderLocalSinkState final : public LocalSinkState {
 public:
+	explicit OrderLocalSinkState(MemoryContext mcxt)
+		: row_bytes(PgMemoryContextAllocator<uint8_t>(mcxt)),
+		  str_heap(PgMemoryContextAllocator<char>(mcxt))
+	{
+	}
+
 	PgVector<uint8_t> row_bytes;
 	PgVector<char>    str_heap;
 	uint32_t          row_count = 0;

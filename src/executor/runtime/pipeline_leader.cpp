@@ -411,7 +411,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	volatile bool jit_exec_active = true;
 	pg_yaap_jit_enter_execution();
 	std::unique_ptr<AbstractLeaderOutputSession> const leader_session_owner =
-		CreateLeaderOutputSession();
+		CreateLeaderOutputSession(leader_mcxt);
 	AbstractLeaderOutputSession &leader_session = *leader_session_owner;
 
 	bool success = false;

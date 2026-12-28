@@ -144,10 +144,13 @@ HeapFetchOperatorState::~HeapFetchOperatorState()
 std::unique_ptr<OperatorState>
 ExecHeapFetch::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	auto st = std::make_unique<HeapFetchOperatorState>();
+	auto st = MakePgUnique<HeapFetchOperatorState>(ctx.mcxt, ctx.mcxt);
 	if (is_partitioned_ && n_partitions_ > 0)
-		st->part_caches.resize(n_partitions_);
+	{
+		st->part_caches.reserve(n_partitions_);
+		for (uint32_t i = 0; i < n_partitions_; ++i)
+			st->part_caches.emplace_back(ctx.mcxt);
+	}
 	if (fetch_schema_ != nullptr && fetch_schema_->n_columns > 0)
 	{
 		st->cols_data.assign(fetch_schema_->n_columns, nullptr);
@@ -158,7 +161,8 @@ ExecHeapFetch::GetOperatorState(ExecCtx &ctx)
 
 HeapFetchOperatorState::PartFetchCache &
 ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
-                                       uint16_t part_idx) const
+                                       uint16_t part_idx,
+                                       MemoryContext mcxt) const
 {
 	if (!is_partitioned_)
 	{
@@ -171,7 +175,7 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 			pc.tupdesc = RelationGetDescr(pc.rel);
 			if (!BuildFetchDeformProgram(fetch_schema_, nullptr, 0, pc.deform_program))
 				YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build projection deform program");
-			pc.deformer = std::make_unique<DataChunkDeformer>(pc.tupdesc, &pc.deform_program);
+			pc.deformer = MakePgUnique<DataChunkDeformer>(mcxt, mcxt, pc.tupdesc, &pc.deform_program);
 			pc.initialized = true;
 		}
 		return pc;
@@ -195,7 +199,7 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 		pc.tupdesc = RelationGetDescr(pc.rel);
 		if (!BuildFetchDeformProgram(fetch_schema_, attno_map, pdesc.n_attno_map, pc.deform_program))
 			YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build partition projection deform program");
-		pc.deformer = std::make_unique<DataChunkDeformer>(pc.tupdesc, &pc.deform_program);
+		pc.deformer = MakePgUnique<DataChunkDeformer>(mcxt, mcxt, pc.tupdesc, &pc.deform_program);
 		pc.initialized = true;
 	}
 	return pc;
@@ -295,7 +299,7 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 			++run_end;
 		}
 
-		auto &pc = GetOrOpenPartitionCache(op_state, part_idx);
+		auto &pc = GetOrOpenPartitionCache(op_state, part_idx, ctx.mcxt);
 		const Oid rel_oid = RelationGetRelid(pc.rel);
 		const bool check_serializable = (snapshot != nullptr) &&
 			CheckForSerializableConflictOutNeeded(pc.rel, snapshot);

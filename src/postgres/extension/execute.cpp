@@ -199,7 +199,8 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 						   detail_cstr);
 			}
 
-			auto holder = std::make_unique<pg_yaap::QueryCompiledPlanHolder>(std::move(compiled_plan));
+			auto holder = pg_yaap::MakePgUnique<pg_yaap::QueryCompiledPlanHolder>(
+				state->context, std::move(compiled_plan));
 			state->plan_mode = PG_YAAP_PLAN_PIPELINE;
 			state->parallel_plan = static_cast<void *>(holder.release());
 			return true;

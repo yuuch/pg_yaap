@@ -859,7 +859,7 @@ RepartitionAndPushSubItems(ExecCtx &ctx,
 	/* 2. Repartition probe segments into matching kRepartitionFanout sub-chains. */
 	buffer::YaapSegmentedTdc probe_writers[kRepartitionFanout]{};
 	uint64_t sub_probe_rows[kRepartitionFanout]{};
-	auto scratch_chunk = std::make_unique<PipelineChunk>();
+	auto scratch_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
 
 	auto split_probe_chain = [&](dsa_pointer probe_first_dp) {
 		StreamingChainReader pr;

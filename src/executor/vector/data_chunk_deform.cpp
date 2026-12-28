@@ -21,9 +21,17 @@ extern "C" {
 namespace pg_yaap
 {
 
-DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *program)
-	: desc_(desc), program_(*program)
+DataChunkDeformer::DataChunkDeformer(MemoryContext mcxt, TupleDesc desc, const DeformProgram *program)
+	: desc_(desc),
+	  program_(mcxt),
+	  target_cacheoff_(PgMemoryContextAllocator<int32_t>(mcxt)),
+	  target_num_prec_(PgMemoryContextAllocator<int32_t>(mcxt)),
+	  target_num_scale_(PgMemoryContextAllocator<int32_t>(mcxt))
 {
+	if (program != nullptr)
+		program_.targets.assign(program->targets.begin(), program->targets.end());
+	program_.ntargets = program != nullptr ? program->ntargets : 0;
+	program_.last_att_index = program != nullptr ? program->last_att_index : -1;
 	if (desc_ == nullptr || program_.ntargets <= 0 ||
 		program_.last_att_index < 0 || program_.last_att_index >= desc_->natts)
 		return;

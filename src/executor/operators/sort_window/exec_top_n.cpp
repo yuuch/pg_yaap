@@ -695,7 +695,7 @@ ExecTopN::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecTopN::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<TopNGlobalState>();
+	auto state = MakePgUnique<TopNGlobalState>(ctx.mcxt, ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->layout_dp = layout_dp_;
 	state->n_sort_keys = n_sort_keys_;
@@ -733,9 +733,8 @@ ExecTopN::GetGlobalSinkState(ExecCtx &ctx)
 std::unique_ptr<LocalSinkState>
 ExecTopN::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<TopNLocalSinkState>();
+	return MakePgUnique<TopNLocalSinkState>(ctx.mcxt, ctx.mcxt);
 }
 
 SinkResultType
@@ -1057,9 +1056,8 @@ ExecTopN::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecTopN::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
-	return std::make_unique<TopNLocalSourceState>();
+	return MakePgUnique<TopNLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
