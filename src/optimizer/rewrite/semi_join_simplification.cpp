@@ -560,14 +560,45 @@ BoundSemiAntiMarkUnusedBranchesOnNode(std::unique_ptr<LogicalOperator> &plan,
 	BoundUnusedDuplicateInsensitiveBranches(plan->children[1], cond_req, outer_tables, changed);
 }
 
+namespace {
+
 void
-BoundAllSemiAntiMarkUnusedBranches(std::unique_ptr<LogicalOperator> &plan, bool &changed)
+BoundAllSemiAntiMarkUnusedBranchesImpl(std::unique_ptr<LogicalOperator> &plan,
+									   const std::set<size_t> &extra_outer_tables,
+									   bool &changed)
 {
 	if (!plan)
 		return;
-	for (auto &ch : plan->children)
-		BoundAllSemiAntiMarkUnusedBranches(ch, changed);
-	BoundSemiAntiMarkUnusedBranchesOnNode(plan, {}, changed);
+	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+		 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
+		plan->children.size() == 2 && plan->children[0] && plan->children[1])
+	{
+		const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
+		BoundAllSemiAntiMarkUnusedBranchesImpl(plan->children[0], extra_outer_tables, changed);
+		std::set<size_t> right_outer = extra_outer_tables;
+		if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+			plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+			j->dependent)
+		{
+			CollectExposedOutputTables(plan->children[0].get(), right_outer);
+		}
+		BoundAllSemiAntiMarkUnusedBranchesImpl(plan->children[1], right_outer, changed);
+	}
+	else
+	{
+		for (auto &ch : plan->children)
+			BoundAllSemiAntiMarkUnusedBranchesImpl(ch, extra_outer_tables, changed);
+	}
+	BoundSemiAntiMarkUnusedBranchesOnNode(plan, extra_outer_tables, changed);
+}
+
+}  // namespace
+
+void
+BoundAllSemiAntiMarkUnusedBranches(std::unique_ptr<LogicalOperator> &plan, bool &changed)
+{
+	BoundAllSemiAntiMarkUnusedBranchesImpl(plan, {}, changed);
 }
 
 }  // namespace yaap

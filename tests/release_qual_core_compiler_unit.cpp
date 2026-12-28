@@ -33,6 +33,8 @@
 #include <vector>
 
 #include "eval/eval_batch.hpp"
+#include "optimizer/planner/lowering/dependent_join_preparation.hpp"
+#include "optimizer/rewrite/semi_join_simplification.hpp"
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/expression.hpp"
@@ -8506,6 +8508,224 @@ TestTpcdsQ14AndQ23OptimizerFixes()
 	}
 }
 
+void
+TestSqlsmithRun52136697312Remediation()
+{
+	using yaap::core::LogicalType;
+
+	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 3) {
+		auto g = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{tid}, static_cast<unsigned int>(9600u + tid), name);
+		g->estimated_cardinality = 100;
+		for (size_t i = 0; i < ncols; ++i) {
+			g->output_names.push_back("c" + std::to_string(i));
+			g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(yaap::ProjectionIndex{i});
+		}
+		return g;
+	};
+
+	/* #246: PrepareDependentJoinsForDecorrelation records lifted_replacements;
+	 * BoundAllSemiAntiMarkUnusedBranches must run after RemapPlanColumnBindings
+	 * has resolved them so a RIGHT JOIN nullable side (sample_0) referenced
+	 * only via the lifted lateral binding (subq_1.c2 -> sample_0.val) is not
+	 * treated as unused and dropped. */
+	{
+		auto outer = make_int_get(0, "subq_0", 1);
+		auto sample_0 = make_int_get(2, "sample_0", 3);
+		auto ref_3 = make_int_get(3, "ref_3", 1);
+
+		auto rj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_RIGHT);
+		rj->estimated_cardinality = 100;
+		rj->conditions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(
+				yaap::core::Value::Null(LogicalType::Boolean())));
+		rj->children.push_back(std::move(sample_0));
+		rj->children.push_back(std::move(ref_3));
+
+		auto dummy = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{4});
+		auto lat_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{5});
+		lat_proj->output_names = {"c1", "c2"};
+		lat_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}},
+			"subq_0", "c0", LogicalType::Integer()));
+		lat_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{2}},
+			"sample_0", "c2", LogicalType::Integer()));
+		lat_proj->children.push_back(std::move(dummy));
+
+		auto inner_dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+		inner_dep->dependent = true;
+		inner_dep->correlated_columns.push_back(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{2}});
+		inner_dep->children.push_back(std::move(rj));
+		inner_dep->children.push_back(std::move(lat_proj));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(yaap::MakeBoundComparison(
+			"<=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+				"ref_3", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{5}, yaap::ProjectionIndex{1}},
+				"subq_1", "c2", LogicalType::Integer())));
+		flt->children.push_back(std::move(inner_dep));
+
+		auto mark = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_MARK);
+		mark->dependent = true;
+		mark->mark_index = yaap::TableIndex{6};
+		mark->correlated_columns.push_back(
+			yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}});
+		mark->children.push_back(std::move(outer));
+		mark->children.push_back(std::move(flt));
+
+		std::unique_ptr<yaap::LogicalOperator> plan = std::move(mark);
+		std::map<yaap::BindingKey, yaap::ColumnBinding> replacements;
+		bool changed = false;
+		yaap::PrepareDependentJoinsForDecorrelation(plan, {}, replacements, changed);
+		if (!replacements.empty()) {
+			yaap::RemapPlanColumnBindings(plan.get(), replacements);
+		}
+		yaap::BoundAllSemiAntiMarkUnusedBranches(plan, changed);
+		assert(plan != nullptr);
+		std::set<size_t> right_exposed;
+		yaap::CollectExposedOutputTables(plan->children[1].get(), right_exposed);
+		assert(right_exposed.count(2) == 1);
+	}
+
+	/* #247: Same pending-replacement ordering hazard for INNER JOIN -> JOIN_SEMI
+	 * downgrade when an enclosing projection references a lifted lateral binding
+	 * (subq_1.c0 -> sample_2.p_partkey). */
+	{
+		auto outer = make_int_get(0, "subq_0", 1);
+		auto sample_1 = make_int_get(2, "sample_1", 2);
+		auto sample_2 = make_int_get(3, "sample_2", 1);
+
+		auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		ij->estimated_cardinality = 100;
+		ij->children.push_back(std::move(sample_1));
+		ij->children.push_back(std::move(sample_2));
+
+		auto lat_get = make_int_get(4, "ref_0", 1);
+		auto lat_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{9});
+		lat_proj->output_names = {"c0"};
+		lat_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+			"sample_2", "c0", LogicalType::Integer()));
+		lat_proj->children.push_back(std::move(lat_get));
+
+		auto inner_dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+		inner_dep->dependent = true;
+		inner_dep->correlated_columns.push_back(
+			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}});
+		inner_dep->children.push_back(std::move(ij));
+		inner_dep->children.push_back(std::move(lat_proj));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{12});
+		top_proj->guards.preserve_throwing_expressions = true;
+		top_proj->output_names = {"c2"};
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{9}, yaap::ProjectionIndex{0}},
+			"subq_1", "c0", LogicalType::Integer()));
+		top_proj->children.push_back(std::move(inner_dep));
+
+		auto mark = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_MARK);
+		mark->dependent = true;
+		mark->mark_index = yaap::TableIndex{13};
+		mark->children.push_back(std::move(outer));
+		mark->children.push_back(std::move(top_proj));
+
+		std::unique_ptr<yaap::LogicalOperator> plan = std::move(mark);
+		std::map<yaap::BindingKey, yaap::ColumnBinding> replacements;
+		bool changed = false;
+		yaap::PrepareDependentJoinsForDecorrelation(plan, {}, replacements, changed);
+		if (!replacements.empty()) {
+			yaap::RemapPlanColumnBindings(plan.get(), replacements);
+		}
+		yaap::BoundAllSemiAntiMarkUnusedBranches(plan, changed);
+		assert(plan != nullptr);
+		assert(plan->children[1]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		const auto *p12 = static_cast<const yaap::LogicalProjection *>(plan->children[1].get());
+		std::set<size_t> child_exposed;
+		yaap::CollectExposedOutputTables(p12->children[0].get(), child_exposed);
+		assert(child_exposed.count(3) == 1);
+	}
+
+	/* #248/#249: FilterPushdown rewrites delim-equal right columns to outer left
+	 * columns on a flattened INNER LOGICAL_DELIM_JOIN (null_keys_match = true)
+	 * so expensive outer predicates push down to the left side instead of running
+	 * per expanded delim/cross-product row. */
+	{
+		auto make_txt_get = [](size_t tid, const char *name) {
+			auto g = std::make_unique<yaap::LogicalGet>(
+				yaap::TableIndex{tid}, static_cast<unsigned int>(9700u + tid), name);
+			g->estimated_cardinality = 240;
+			g->output_names = {"big_txt"};
+			g->output_types = {yaap::ColumnTypeInfo{LogicalType::Varchar()}};
+			g->projected_columns = {yaap::ProjectionIndex{0}};
+			return g;
+		};
+		auto outer = make_txt_get(20, "ref_0");
+		auto delim = std::make_unique<yaap::LogicalDelimGet>(yaap::TableIndex{21});
+		delim->output_names = {"big_txt"};
+		delim->output_types = {LogicalType::Varchar()};
+		delim->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}}};
+		delim->outer_bindings = {
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}}};
+
+		auto inner_lim = std::make_unique<yaap::LogicalLimit>();
+		inner_lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
+			yaap::core::Value::Bigint(92));
+		inner_lim->children.push_back(make_txt_get(22, "sample_0"));
+
+		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+		cp->children.push_back(std::move(delim));
+		cp->children.push_back(std::move(inner_lim));
+
+		auto dj = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+		dj->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		dj->dependent = false;
+		dj->null_keys_match = true;
+		dj->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}}};
+		dj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+				"ref_0", "big_txt", LogicalType::Varchar()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"delim", "big_txt", LogicalType::Varchar())));
+		dj->children.push_back(std::move(outer));
+		dj->children.push_back(std::move(cp));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(yaap::MakeBoundComparison(
+			"<>",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"delim", "big_txt", LogicalType::Varchar()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				yaap::core::Value::Varchar("abc"))));
+		flt->children.push_back(std::move(dj));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(flt));
+		assert(out != nullptr);
+		assert(out->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		const auto *pushed_flt = static_cast<const yaap::LogicalFilter *>(out->children[0].get());
+		assert(pushed_flt->children.size() == 1 &&
+			   pushed_flt->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(pushed_flt->expressions.size() == 1);
+		std::set<yaap::BindingKey> frefs;
+		yaap::CollectExpressionBindings(pushed_flt->expressions[0].get(), frefs);
+		assert(frefs.size() == 1 && frefs.begin()->first == 20 && frefs.begin()->second == 0);
+	}
+}
+
 }  // namespace
 
 int
@@ -8538,6 +8758,7 @@ main()
 	TestStandaloneExecutorCompilerWithoutPgHeaders();
 	TestAggregateHavingPushdownAndSingleJoinPlacement();
 	TestTpcdsQ14AndQ23OptimizerFixes();
+	TestSqlsmithRun52136697312Remediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

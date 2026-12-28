@@ -951,8 +951,6 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		}
 	}
 
-	BoundSemiAntiMarkUnusedBranchesOnNode(plan, hoistable_outer_tables, changed);
-
 	if (!dependent_join->has_branch_guard &&
 		join->join_type != JOIN_MARK &&
 		!SubtreeReferencesAnyTable(plan->children[1].get(), exposed_left_tables)) {
