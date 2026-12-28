@@ -1058,8 +1058,9 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 					dsa_get_address(ctx.dsa, local.source_segment_desc_dp));
 				if (segment == nullptr)
 					YAAP_ERROR("pg_yaap: hash aggregate source segment missing");
-				EnsureHashAggGlobalSegmentResident(ctx, part.segment_arena_dp, segment,
-					global.partitions, global.partition_count, local.source_partition, nullptr);
+				if (!EnsureHashAggGlobalSegmentResident(ctx, part.segment_arena_dp, segment,
+					global.partitions, global.partition_count, local.source_partition, nullptr))
+					return SourceResultType::FINISHED;
 				auto *segment_tdc = static_cast<TupleDataCollection *>(
 					dsa_get_address(ctx.dsa, segment->payload_dp));
 				const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);

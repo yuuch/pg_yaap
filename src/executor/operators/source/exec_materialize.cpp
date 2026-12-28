@@ -125,6 +125,8 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 		lease,
 		[&]() {
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: materialize segment reload canceled");
 			ctx.PollLeaderWork();
 			pg_usleep(100L);
 		},

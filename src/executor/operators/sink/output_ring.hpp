@@ -36,7 +36,7 @@ struct OutputSharedPayload {
 	uint32_t         ready_head;
 	uint32_t         ready_tail;
 	uint32_t         ready_count;
-	uint32_t         waiting_workers;
+	pg_atomic_uint32 waiting_workers;
 	uint8_t          ring_needed;
 	uint8_t          ring_initialized;
 	uint8_t          _pad0[2];
@@ -58,6 +58,9 @@ public:
 
 class OutputLocalState final : public LocalSinkState {
 public:
+	~OutputLocalState() noexcept override;
+
+	OutputSharedPayload *shared_payload = nullptr;
 	uint32_t             leased_slot = UINT32_MAX;
 	TupleDataCollection *leased_tdc = nullptr;
 	bool                 leased_oversized = false;
@@ -92,6 +95,8 @@ bool AcquireOutputRingFreeSlot(ExecCtx &ctx,
 bool PublishOutputRingLeasedSlot(ExecCtx &ctx,
                                  OutputSharedPayload *payload,
                                  OutputLocalState &local);
+
+void DiscardOutputRingLeasedSlot(OutputLocalState &local) noexcept;
 
 void ReleaseOutputRingSlots(ExecCtx &ctx,
                             OutputSharedPayload *payload);

@@ -643,6 +643,8 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		return nullptr;
 	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
+		if (PipelineCancelRequested(ctx))
+			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: hash join segment reload canceled");
 		const uint32_t state = pg_atomic_read_u32(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{

@@ -108,12 +108,12 @@ ResolveBufferState(const ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
 }
 
-static void
+static bool
 ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 {
 	if (payload == nullptr || !payload->segment_backed ||
 		DsaPointerIsValid(payload->global_tdc_dp))
-		return;
+		return true;
 	const buffer::YaapSegmentHandle handle{payload->segment_arena_id,
 		payload->segment_id, payload->segment_generation};
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, payload->segment_arena_dp, handle);
@@ -123,7 +123,7 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
 		if (PipelineCancelRequested(ctx))
-			return;
+			return false;
 		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -177,6 +177,7 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 		!DsaPointerIsValid(segment->payload_dp))
 		YAAP_ERROR("pg_yaap: perfect hash segment is not readable after reload");
 	payload->global_tdc_dp = segment->payload_dp;
+	return true;
 }
 
 static constexpr uint32_t kPerfectHashRadix = 257u;    /* 0..255 + NULL code */
@@ -1051,14 +1052,14 @@ ExecPerfectHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 	state->payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash source payload not initialized");
-	ReloadPerfectHashSegment(ctx, state->payload);
-	state->global_tdc = ResolveTdc(ctx.dsa, state->payload->global_tdc_dp);
-	if (state->global_tdc == nullptr)
+	const bool resident = ReloadPerfectHashSegment(ctx, state->payload);
+	state->global_tdc = resident ? ResolveTdc(ctx.dsa, state->payload->global_tdc_dp) : nullptr;
+	if (state->global_tdc == nullptr && !PipelineCancelRequested(ctx))
 		YAAP_ERROR("pg_yaap: perfect hash source TDC missing");
 	state->layout = layout();
 	if (state->layout == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash source layout missing");
-	state->finalized = state->payload->finalized;
+	state->finalized = resident && state->payload->finalized;
 	return state;
 }
 

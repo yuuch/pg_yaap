@@ -66,7 +66,7 @@ ResolveBufferState(const ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
 }
 
-static void
+static bool
 EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 							   buffer::YaapSharedSegmentDesc *segment)
 {
@@ -78,7 +78,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
 		if (PipelineCancelRequested(ctx))
-			return;
+			return false;
 		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -133,6 +133,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 		!DsaPointerIsValid(segment->payload_dp))
 		YAAP_ERROR("pg_yaap: delim segment is not readable");
+	return true;
 }
 
 static void
@@ -195,7 +196,8 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 		{
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, state->partitions[0].segment_first_desc_dp));
-			EnsureDelimSegmentResident(ctx, state->partitions[0].segment_arena_dp, segment);
+			if (!EnsureDelimSegmentResident(ctx, state->partitions[0].segment_arena_dp, segment))
+				return state;
 			TupleDataCollection *seg_tdc = segment != nullptr && DsaPointerIsValid(segment->payload_dp)
 				? ResolveTdc(ctx.dsa, segment->payload_dp)
 				: nullptr;
@@ -215,7 +217,7 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 			}
 		}
 	}
-	if (state->layout == nullptr)
+	if (state->layout == nullptr && !PipelineCancelRequested(ctx))
 		YAAP_ERROR("pg_yaap: delim scan source layout missing");
 	return state;
 }
@@ -244,7 +246,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 
 	/* Like DuckDB's delim scan, the producer side must be fully finalized
 	 * before consumer workers start claiming partitions. */
-	if (!global.payload->finalized)
+	if (!global.payload->finalized || global.layout == nullptr || PipelineCancelRequested(ctx))
 		return SourceResultType::FINISHED;
 
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
@@ -310,7 +312,8 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 			HashAggPartition &part = global.partitions[local.source_partition];
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, local.segment_desc_dp));
-			EnsureDelimSegmentResident(ctx, part.segment_arena_dp, segment);
+			if (!EnsureDelimSegmentResident(ctx, part.segment_arena_dp, segment))
+				break;
 			auto *segment_tdc = static_cast<TupleDataCollection *>(
 				dsa_get_address(ctx.dsa, segment->payload_dp));
 			const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);

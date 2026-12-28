@@ -154,6 +154,8 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 		lease,
 		[&]() {
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: cross product segment reload canceled");
 			ctx.PollLeaderWork();
 			pg_usleep(100L);
 		},

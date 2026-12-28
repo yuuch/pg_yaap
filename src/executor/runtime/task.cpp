@@ -204,6 +204,11 @@ public:
 			pg_atomic_uint32 *locks = all_locks + meta.slot_locks_offset;
 			for (;;)
 			{
+				if (PipelineCancelRequested(ctx_))
+				{
+					acquired_ = false;
+					break;
+				}
 				bool acquired = false;
 				for (uint32_t s = 0; s < cap; ++s)
 				{
@@ -221,13 +226,17 @@ public:
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				pg_spin_delay();
 			}
-			uint32_t cur_used = pg_atomic_read_u32(&meta.used_slot_count);
-			while (slot_ + 1u > cur_used &&
-			       !pg_atomic_compare_exchange_u32(&meta.used_slot_count, &cur_used, slot_ + 1u))
+			if (acquired_)
 			{
+				uint32_t cur_used = pg_atomic_read_u32(&meta.used_slot_count);
+				while (slot_ + 1u > cur_used &&
+				       !pg_atomic_compare_exchange_u32(&meta.used_slot_count, &cur_used, slot_ + 1u))
+				{
+				}
 			}
 		}
-		ctx_.partial_slot_index = slot_;
+		if (acquired_)
+			ctx_.partial_slot_index = slot_;
 	}
 
 	~MetaSlotLeaseGuard() noexcept
@@ -245,6 +254,7 @@ public:
 		ctx_.partial_slot_index = previous_partial_slot_;
 	}
 
+	bool acquired() const noexcept { return acquired_; }
 	uint32_t slot() const noexcept { return slot_; }
 
 	MetaSlotLeaseGuard(const MetaSlotLeaseGuard &) = delete;
@@ -255,6 +265,7 @@ private:
 	uint32_t previous_partial_slot_;
 	uint32_t slot_;
 	pg_atomic_uint32 *lock_ = nullptr;
+	bool acquired_ = true;
 };
 
 inline void
@@ -623,6 +634,8 @@ PipelineRunTask::Execute()
 
 	TaskIndexGuard task_guard(ctx, task_index_);
 	MetaSlotLeaseGuard slot_guard(ctx, rt.control, pipeline_->meta_pipeline_id, task_index_);
+	if (!slot_guard.acquired())
+		return TaskExecutionResult::TASK_FINISHED;
 	ProcessPipelineSharedState shared;
 	RunTaskExecState run;
 	struct RunChunksReleaseGuard {

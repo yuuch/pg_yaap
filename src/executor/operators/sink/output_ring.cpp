@@ -110,7 +110,7 @@ InitializeOutputRingLocked(ExecCtx &ctx,
 	payload->ready_head = 0;
 	payload->ready_tail = 0;
 	payload->ready_count = 0;
-	payload->waiting_workers = 0;
+	pg_atomic_init_u32(&payload->waiting_workers, 0);
 	pg_atomic_write_u32(&payload->ready_slots_approx, 0);
 
 	for (uint32_t i = 0; i < slot_count; ++i)
@@ -152,6 +152,7 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 			const dsa_pointer tdc_dp = payload->slot_tdcs[slot_idx];
 			LWLockRelease(&payload->mutex);
 
+			local.shared_payload = payload;
 			local.leased_slot = slot_idx;
 			local.leased_tdc = ResolveOutputRingTdc(ctx.dsa, tdc_dp);
 			local.leased_oversized =
@@ -162,7 +163,7 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 		/* Reset MyLatch before registering wait so any concurrent Leader
 		 * WakeRegisteredWorkers() arriving after unlock cannot be missed. */
 		ResetLatch(MyLatch);
-		payload->waiting_workers++;
+		pg_atomic_fetch_add_u32(&payload->waiting_workers, 1);
 		LWLockRelease(&payload->mutex);
 
 		WakeLeaderProcess(ctx);
@@ -179,8 +180,8 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 		ResetLatch(MyLatch);
 
 		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
-		if (payload->waiting_workers > 0)
-			payload->waiting_workers--;
+		if (pg_atomic_read_u32(&payload->waiting_workers) > 0)
+			pg_atomic_fetch_sub_u32(&payload->waiting_workers, 1);
 		LWLockRelease(&payload->mutex);
 
 		if (rc & WL_POSTMASTER_DEATH)
@@ -230,6 +231,7 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
 	}
 	LWLockRelease(&payload->mutex);
 
+	local.shared_payload = nullptr;
 	local.leased_slot = UINT32_MAX;
 	local.leased_tdc = nullptr;
 	local.leased_oversized = false;
@@ -237,6 +239,36 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
 	if (wake_leader)
 		WakeLeaderProcess(ctx);
 	return keep_running;
+}
+
+void
+DiscardOutputRingLeasedSlot(OutputLocalState &local) noexcept
+{
+	if (local.leased_slot == UINT32_MAX)
+		return;
+	OutputSharedPayload *payload = local.shared_payload;
+	const uint32_t slot_idx = local.leased_slot;
+	TupleDataCollection *tdc = local.leased_tdc;
+	local.shared_payload = nullptr;
+	local.leased_slot = UINT32_MAX;
+	local.leased_tdc = nullptr;
+	local.leased_oversized = false;
+	if (payload == nullptr)
+		return;
+
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
+		if (tdc != nullptr)
+			ResetOutputRingSlotTdc(tdc);
+		if (payload->free_count < payload->slot_count)
+			payload->free_stack[payload->free_count++] = slot_idx;
+		LWLockRelease(&payload->mutex);
+	});
+}
+
+OutputLocalState::~OutputLocalState() noexcept
+{
+	DiscardOutputRingLeasedSlot(*this);
 }
 
 void

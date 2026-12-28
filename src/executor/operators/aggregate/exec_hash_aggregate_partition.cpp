@@ -972,7 +972,7 @@ CleanupPartitionSpillState(ExecCtx &ctx, HashAggPartition &part)
 }
 
 
-void
+bool
 EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 								   dsa_pointer arena_dp,
 								   buffer::YaapSharedSegmentDesc *segment,
@@ -989,7 +989,7 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
 		if (PipelineCancelRequested(ctx))
-			return;
+			return false;
 		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -1082,6 +1082,7 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 			(unsigned long long) (buffer_state != nullptr ? buffer_state->hard_limit : 0ULL),
 			dsa_get_total_size(ctx.dsa),
 			(unsigned long long) (ctx.control != nullptr ? ctx.control->dsa_limit_bytes : 0ULL));
+	return true;
 }
 
 void
@@ -1736,9 +1737,10 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: local hash aggregate segment chain missing");
 		const dsa_pointer next = segment->chain_next_dp;
-		EnsureHashAggGlobalSegmentResident(ctx, local_part.segment_arena_dp, segment,
+		if (!EnsureHashAggGlobalSegmentResident(ctx, local_part.segment_arena_dp, segment,
 			global.partitions, global.partition_count,
-			partition_id & global.payload->partition_mask, &global);
+			partition_id & global.payload->partition_mask, &global))
+			break;
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
 		buffer::YaapSharedSegmentReadLease lease;
