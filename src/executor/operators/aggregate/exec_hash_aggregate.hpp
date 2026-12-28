@@ -55,6 +55,15 @@ public:
 
 class HashAggLocalSinkState final : public LocalSinkState {
 public:
+	explicit HashAggLocalSinkState(MemoryContext mcxt)
+		: segmented_writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
+		  distinct_agg_indices(PgMemoryContextAllocator<uint16_t>(mcxt)),
+		  topn_distinct_heap(PgMemoryContextAllocator<uint64_t>(mcxt)),
+		  topn_seen_w0(PgMemoryContextAllocator<uint64_t>(mcxt)),
+		  direct_code_to_slot(PgMemoryContextAllocator<uint8_t>(mcxt))
+	{
+	}
+
 	/* Per-worker local sink state is partition-major; the runtime still owns a
 	 * single LocalSinkState object, but HashAgg routes each row to one local
 	 * radix partition before dedupe/update. */

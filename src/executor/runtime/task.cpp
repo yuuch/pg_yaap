@@ -636,8 +636,8 @@ PipelineRunTask::Execute()
 	MetaSlotLeaseGuard slot_guard(ctx, rt.control, pipeline_->meta_pipeline_id, task_index_);
 	if (!slot_guard.acquired())
 		return TaskExecutionResult::TASK_FINISHED;
-	ProcessPipelineSharedState shared;
-	RunTaskExecState run;
+	ProcessPipelineSharedState shared{ctx.mcxt};
+	RunTaskExecState run{ctx.mcxt};
 	struct RunChunksReleaseGuard {
 		WorkerTaskRuntime &rt_ref;
 		RunTaskExecState &run_ref;

@@ -779,9 +779,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				if (leader_participates)
 				{
-					WorkerTaskRuntime leader_rt;
-					leader_rt.exec_ctx = attach_ctx;
-					leader_rt.control = control;
+					WorkerTaskRuntime leader_rt{attach_ctx, control};
 					leader_rt.poll_leader_arg = &leader_session;
 					leader_rt.poll_leader_hook = [](void *arg) {
 						(void) static_cast<AbstractLeaderOutputSession *>(arg)->DrainReadyRingSlots();

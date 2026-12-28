@@ -538,7 +538,7 @@ CreateRecursiveMaterializeSpoolOps()
 	                              dsa_pointer layout_dp,
 	                              dsa_pointer spool_dp,
 	                              CallableRef<void(PipelineChunk &)> on_chunk) {
-		LocalChunkPool chunk_pool;
+		LocalChunkPool chunk_pool{ctx.mcxt};
 		const dsa_pointer src_scan_dp = yaap::postgres::InvokePgKernelCall([&]() {
 			return CreateMaterializeScan(dsa);
 		});

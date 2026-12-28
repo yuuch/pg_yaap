@@ -268,7 +268,7 @@ std::unique_ptr<LocalSinkState>
 ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(gstate);
-	auto state = std::make_unique<HashAggLocalSinkState>();
+	auto state = std::make_unique<HashAggLocalSinkState>(ctx.mcxt);
 	state->layout = global.layout;
 	state->layout_dp = global.layout_dp;
 	state->can_single_state_filtered_fast_path =

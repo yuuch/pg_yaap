@@ -230,10 +230,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				epoch_mcxt = mcxt;
 				MemoryContextSwitchTo(mcxt);
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
-				WorkerTaskRuntime rt;
-				rt.exec_ctx = ExecCtx{mcxt, dsa, worker_index, ctl};
-				BindRuntimeParamsToExecCtx(rt.exec_ctx, dsa, ctl);
-				rt.control = ctl;
+				ExecCtx worker_exec_ctx{mcxt, dsa, worker_index, ctl};
+				BindRuntimeParamsToExecCtx(worker_exec_ctx, dsa, ctl);
+				WorkerTaskRuntime rt{worker_exec_ctx, ctl};
 
 				PipelineDsmLookup<Pipeline> lookup(mcxt);
 				PgVector<std::unique_ptr<Pipeline>> owned_pipelines{

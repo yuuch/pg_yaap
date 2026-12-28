@@ -505,7 +505,7 @@ ExecWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSourceState &>(gstate);
 	return std::make_unique<WindowLocalSourceState>(
-		ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
+		ctx.mcxt, ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
 }
 
 SourceResultType
@@ -792,7 +792,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				static_cast<uint64_t>(nrows) * per_row_working_bytes;
 			RuntimeAcquireExternalBytes(ctx, actual_working_bytes, "window partition working buffers");
 			local.charged_working_bytes_ = actual_working_bytes;
-			local.func_outputs.resize(global.n_window_funcs);
+			while (local.func_outputs.size() > global.n_window_funcs)
+				local.func_outputs.pop_back();
+			local.func_outputs.reserve(global.n_window_funcs);
+			while (local.func_outputs.size() < global.n_window_funcs)
+				local.func_outputs.emplace_back(ctx.mcxt);
 			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
 			{
 				auto &fo = local.func_outputs[w];

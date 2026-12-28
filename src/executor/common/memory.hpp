@@ -174,9 +174,9 @@ using PgUnorderedSet = std::unordered_set<
     PgMemoryContextAllocator<Key>>;
 
 template <typename T, typename... Args>
-inline std::shared_ptr<T> AllocatePgShared(Args &&...args)
+inline std::shared_ptr<T> AllocatePgShared(MemoryContext mcxt, Args &&...args)
 {
-	return std::allocate_shared<T>(PgMemoryContextAllocator<T>(),
+	return std::allocate_shared<T>(PgMemoryContextAllocator<T>(mcxt),
 	                               std::forward<Args>(args)...);
 }
 

@@ -1427,6 +1427,28 @@ TestLargeToastStringAndCoreHostAllocator()
 		prog.AppendConstBytes("host_arena_backed_const", 23);
 	}
 	assert(g_mock_aligned_alloc_calls > before_calls);
+
+	/* 3. CoreHostAllocator copy-construction must preserve bound ops/context,
+	 *    and swap must propagate the allocator (matching PgMemoryContextAllocator). */
+	static_assert(std::allocator_traits<yaap::core::CoreHostAllocator<int>>::propagate_on_container_swap::value,
+		"CoreHostAllocator must propagate on container swap");
+	{
+		void *const ctx_a = reinterpret_cast<void *>(0x1000);
+		void *const ctx_b = reinterpret_cast<void *>(0x2000);
+		const auto *ops = yaap::core::GetDefaultChunkAllocatorOps();
+		yaap::core::CoreHostAllocator<int> alloc_a(ops, ctx_a);
+		yaap::core::CoreHostAllocator<int> alloc_b(ops, ctx_b);
+		yaap::core::CoreHostVector<int> va(alloc_a);
+		va.push_back(7);
+		yaap::core::CoreHostVector<int> vec_a_copy(va);
+		assert(vec_a_copy.get_allocator().ops() == ops);
+		assert(vec_a_copy.get_allocator().context() == ctx_a);
+		yaap::core::CoreHostVector<int> vb(alloc_b);
+		vb.push_back(9);
+		va.swap(vb);
+		assert(va.get_allocator().context() == ctx_b);
+		assert(vb.get_allocator().context() == ctx_a);
+	}
 }
 
 static void

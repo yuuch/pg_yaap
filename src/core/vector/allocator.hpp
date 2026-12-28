@@ -167,6 +167,7 @@ class CoreHostAllocator {
 public:
 	using value_type = T;
 	using propagate_on_container_move_assignment = std::true_type;
+	using propagate_on_container_swap = std::true_type;
 
 	CoreHostAllocator() noexcept
 		: ops_(GetDefaultChunkAllocatorOps()),
@@ -189,7 +190,7 @@ public:
 
 	CoreHostAllocator select_on_container_copy_construction() const noexcept
 	{
-		return CoreHostAllocator();
+		return CoreHostAllocator(ops_, context_);
 	}
 
 	T *allocate(std::size_t n)
