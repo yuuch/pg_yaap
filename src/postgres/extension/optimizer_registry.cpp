@@ -58,23 +58,36 @@ OptimizerPlans()
 	return plans;
 }
 
+static MemoryContext g_optimizer_plan_cache_mcxt = nullptr;
+
 static MemoryContext
 GetOptimizerPlanCacheMemoryContext()
 {
-	static MemoryContext s_plan_cache_mcxt = nullptr;
-	if (s_plan_cache_mcxt == nullptr)
+	if (g_optimizer_plan_cache_mcxt == nullptr)
 	{
 		MemoryContext parent = (CacheMemoryContext != nullptr)
 			? CacheMemoryContext
 			: TopMemoryContext;
-		s_plan_cache_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+		g_optimizer_plan_cache_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
 			return AllocSetContextCreate(
 				parent,
 				"pg_yaap plan cache",
 				ALLOCSET_DEFAULT_SIZES);
 		});
 	}
-	return s_plan_cache_mcxt;
+	return g_optimizer_plan_cache_mcxt;
+}
+
+static void
+MaybeResetOptimizerPlanCacheMemoryContext() noexcept
+{
+	if (g_optimizer_plan_cache_mcxt != nullptr && OptimizerPlans().empty())
+	{
+		MemoryContext mcxt = g_optimizer_plan_cache_mcxt;
+		yaap::postgres::InvokePgCleanupNoThrow([mcxt]() {
+			MemoryContextReset(mcxt);
+		});
+	}
 }
 
 static uint64_t g_next_plan_id = 1;
@@ -130,6 +143,7 @@ OnPlanTagMemoryContextReset(void *arg) noexcept
 			return;
 		}
 		plans.erase(it);
+		MaybeResetOptimizerPlanCacheMemoryContext();
 	}
 	catch (...)
 	{
@@ -610,6 +624,7 @@ pg_yaap_release_optimizer_plan_id(uint64 plan_id)
 			return;
 		}
 		plans.erase(it);
+		pg_yaap::MaybeResetOptimizerPlanCacheMemoryContext();
 	}
 	catch (...)
 	{
