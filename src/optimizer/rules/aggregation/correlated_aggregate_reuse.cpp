@@ -1,6 +1,7 @@
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
 
 #include "optimizer/analysis/expression_identity.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
@@ -26,18 +27,25 @@ ExtractSimpleEquality(const Expression *expr,
 	if (!expr || expr->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-	if (fn->function_name != "=" || fn->children.size() != 2)
-		return false;
-	const Expression *left_u = core::UnwrapTransparentCastExpr(fn->children[0].get());
-	const Expression *right_u = core::UnwrapTransparentCastExpr(fn->children[1].get());
-	if (!left_u || !right_u ||
-		left_u->type != ExpressionType::BOUND_COLUMN_REF ||
-		right_u->type != ExpressionType::BOUND_COLUMN_REF)
+	if (!CanPropagateNativeEquality(fn) ||
+		fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+		fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
 	{
 		return false;
 	}
-	lhs = static_cast<const BoundColumnRefExpression *>(left_u);
-	rhs = static_cast<const BoundColumnRefExpression *>(right_u);
+	const auto *lref = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+	const auto *rref = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+	if (!lref->return_type.IsValid() ||
+		!lref->return_type.ExactEquals(rref->return_type) ||
+		!lref->return_type.SupportsByteHashEq() ||
+		lref->return_type.TrimsTrailingSpaces() ||
+		lref->return_type.IsFloatingPoint() ||
+		lref->return_type.id == core::LogicalTypeId::VARNUMERIC)
+	{
+		return false;
+	}
+	lhs = lref;
+	rhs = rref;
 	return true;
 }
 

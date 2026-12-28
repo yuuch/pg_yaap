@@ -715,11 +715,12 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		{
 			local_ctes.push_back(BindRecursiveCte(cte));
 		}
-		else if (parent_ == nullptr &&
-				 cte->ctematerialized == CTEMaterializeAlways &&
+		else if (cte->ctematerialized == CTEMaterializeAlways &&
 				 cte->ctequery != nullptr &&
 				 IsA(cte->ctequery, Query))
 		{
+			if (parent_ != nullptr)
+				throw yaap::UnsupportedQueryException("Unsupported query shape: nested MATERIALIZED CTE");
 			QueryBinder cte_binder = MakeUncorrelatedSubBinder();
 			auto cte_body = cte_binder.BindQuery(reinterpret_cast<::Query *>(cte->ctequery));
 			if (!cte_body)

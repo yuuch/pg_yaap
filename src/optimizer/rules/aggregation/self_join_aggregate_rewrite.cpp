@@ -2,6 +2,7 @@
 
 #include "functions/aggregate_function.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
@@ -26,18 +27,45 @@ ExtractSimpleEquality(const Expression *expr,
 	if (!expr || expr->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-	if (fn->function_name != "=" || fn->children.size() != 2)
-		return false;
-	const Expression *left_u = core::UnwrapTransparentCastExpr(fn->children[0].get());
-	const Expression *right_u = core::UnwrapTransparentCastExpr(fn->children[1].get());
-	if (!left_u || !right_u ||
-		left_u->type != ExpressionType::BOUND_COLUMN_REF ||
-		right_u->type != ExpressionType::BOUND_COLUMN_REF)
+	if (!CanPropagateNativeEquality(fn) ||
+		fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+		fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
 	{
 		return false;
 	}
-	lhs = static_cast<const BoundColumnRefExpression *>(left_u);
-	rhs = static_cast<const BoundColumnRefExpression *>(right_u);
+	const auto *lref = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+	const auto *rref = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+	if (!lref->return_type.IsValid() ||
+		!lref->return_type.ExactEquals(rref->return_type) ||
+		!lref->return_type.SupportsByteHashEq() ||
+		lref->return_type.TrimsTrailingSpaces() ||
+		lref->return_type.IsFloatingPoint() ||
+		lref->return_type.id == core::LogicalTypeId::VARNUMERIC)
+	{
+		return false;
+	}
+	lhs = lref;
+	rhs = rref;
+	return true;
+}
+
+bool
+ResolveExactThroughProjection(const LogicalProjection *proj,
+							  ColumnBinding &binding,
+							  const core::LogicalType &expected_type) noexcept
+{
+	if (proj == nullptr || binding.table_index.index != proj->table_index.index)
+		return true;
+	if (binding.column_index.index >= proj->expressions.size())
+		return false;
+	const auto &pe = proj->expressions[binding.column_index.index];
+	if (!pe || !pe->return_type.IsValid() || !pe->return_type.ExactEquals(expected_type))
+		return false;
+	const Expression *u = core::UnwrapTransparentCastExpr(pe.get());
+	if (u == nullptr || u->type != ExpressionType::BOUND_COLUMN_REF ||
+		!u->return_type.IsValid() || !u->return_type.ExactEquals(expected_type))
+		return false;
+	binding = static_cast<const BoundColumnRefExpression *>(u)->binding;
 	return true;
 }
 
@@ -66,8 +94,11 @@ CollectTransitiveEqualities(const LogicalOperator *op,
 		const auto *proj = static_cast<const LogicalProjection *>(op);
 		for (size_t i = 0; i < proj->expressions.size(); ++i)
 		{
-			const Expression *u = core::UnwrapTransparentCastExpr(proj->expressions[i].get());
-			if (u && u->type == ExpressionType::BOUND_COLUMN_REF)
+			const auto &pe = proj->expressions[i];
+			const Expression *u = core::UnwrapTransparentCastExpr(pe.get());
+			if (u && u->type == ExpressionType::BOUND_COLUMN_REF &&
+				pe->return_type.IsValid() &&
+				pe->return_type.ExactEquals(u->return_type))
 			{
 				const auto *cr = static_cast<const BoundColumnRefExpression *>(u);
 				eqs.push_back({{proj->table_index.index, i}, ToBindingKey(cr->binding)});
@@ -109,11 +140,13 @@ struct SemiAggMatch {
 	LogicalAggregate *inner_agg = nullptr;
 	LogicalGet *inner_get = nullptr;
 	std::vector<size_t> matched_inner_agg_indices;
+	std::vector<size_t> extra_inner_agg_indices;
 };
 
 bool
 FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 							const std::set<BindingKey> &a_key_class,
+							const core::LogicalType &b_key_type,
 							const LogicalGet &outer_get,
 							size_t outer_key_col,
 							const std::vector<std::pair<std::string, size_t>> &needed_aggs,
@@ -151,21 +184,25 @@ FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 				}
 
 				if (x_ref != nullptr && y_ref != nullptr &&
+					x_ref->return_type.ExactEquals(b_key_type) &&
+					y_ref->return_type.ExactEquals(b_key_type) &&
 					a_key_class.count(ToBindingKey(x_ref->binding)) > 0 &&
 					!SubtreeContainsDelimGet(join->children[1].get()))
 				{
 					std::unique_ptr<LogicalOperator> *cursor = &join->children[1];
 					ColumnBinding y_binding = y_ref->binding;
+					std::vector<const LogicalOperator *> unwrapped_ops;
 					bool unwrap_ok = true;
 					while (*cursor &&
 						   ((*cursor)->type == LogicalOperatorType::LOGICAL_PROJECTION ||
 							(*cursor)->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
 						   (*cursor)->children.size() == 1)
 					{
+						unwrapped_ops.push_back(cursor->get());
 						if ((*cursor)->type == LogicalOperatorType::LOGICAL_PROJECTION)
 						{
 							auto *proj = static_cast<LogicalProjection *>(cursor->get());
-							if (!ResolveThroughProjection(proj, y_binding, y_binding))
+							if (!ResolveExactThroughProjection(proj, y_binding, b_key_type))
 							{
 								unwrap_ok = false;
 								break;
@@ -206,15 +243,19 @@ FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 									auto *inner_get = static_cast<LogicalGet *>(get_cand);
 									if (SameLogicalGetFilters(outer_get, *inner_get))
 									{
+										const Expression *grp_expr = inner_agg->groups[0].get();
 										const Expression *grp_u =
-											core::UnwrapTransparentCastExpr(inner_agg->groups[0].get());
+											core::UnwrapTransparentCastExpr(grp_expr);
 										ColumnBinding grp_b{};
-										if (grp_u &&
+										if (grp_expr &&
+											grp_expr->return_type.ExactEquals(b_key_type) &&
+											grp_u &&
 											grp_u->type == ExpressionType::BOUND_COLUMN_REF &&
-											ResolveThroughProjection(
-												inner_proj,
-												static_cast<const BoundColumnRefExpression *>(grp_u)->binding,
-												grp_b) &&
+											grp_u->return_type.ExactEquals(b_key_type) &&
+											[&]() {
+												grp_b = static_cast<const BoundColumnRefExpression *>(grp_u)->binding;
+												return ResolveExactThroughProjection(inner_proj, grp_b, b_key_type);
+											}() &&
 											grp_b.table_index.index == inner_get->table_index.index &&
 											grp_b.column_index.index == outer_key_col)
 										{
@@ -272,12 +313,54 @@ FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 											}
 											if (all_aggs_found)
 											{
-												out.producer_slot = producer_slot;
-												out.inner_agg = inner_agg;
-												out.inner_get = inner_get;
-												out.matched_inner_agg_indices =
-													std::move(matched_indices);
-												return true;
+												std::vector<size_t> extra_agg_indices;
+												bool unwrapped_refs_ok = true;
+												for (const LogicalOperator *uop : unwrapped_ops)
+												{
+													std::set<BindingKey> urefs;
+													if (uop->type == LogicalOperatorType::LOGICAL_PROJECTION)
+													{
+														const auto *up = static_cast<const LogicalProjection *>(uop);
+														for (const auto &e : up->expressions)
+															CollectExpressionBindings(e.get(), urefs);
+													}
+													else if (uop->type == LogicalOperatorType::LOGICAL_DISTINCT)
+													{
+														const auto *ud = static_cast<const LogicalDistinct *>(uop);
+														for (const auto &e : ud->expressions)
+															CollectExpressionBindings(e.get(), urefs);
+													}
+													for (const auto &r : urefs)
+													{
+														if (r.first == inner_agg->group_index.index && r.second != 0)
+														{
+															unwrapped_refs_ok = false;
+															break;
+														}
+														if (r.first == inner_agg->aggregate_index.index)
+														{
+															if (r.second >= inner_agg->expressions.size())
+															{
+																unwrapped_refs_ok = false;
+																break;
+															}
+															extra_agg_indices.push_back(r.second);
+														}
+													}
+													if (!unwrapped_refs_ok)
+														break;
+												}
+												if (unwrapped_refs_ok)
+												{
+													out.producer_slot = producer_slot;
+													out.inner_agg = inner_agg;
+													out.inner_get = inner_get;
+													out.matched_inner_agg_indices =
+														std::move(matched_indices);
+													out.extra_inner_agg_indices =
+														std::move(extra_agg_indices);
+													return true;
+												}
 											}
 										}
 									}
@@ -292,7 +375,7 @@ FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 	for (auto &child : node->children)
 	{
 		if (FindMatchingSemiFilteredAgg(
-				child, a_key_class, outer_get, outer_key_col, needed_aggs, out))
+				child, a_key_class, b_key_type, outer_get, outer_key_col, needed_aggs, out))
 		{
 			return true;
 		}
@@ -357,17 +440,20 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 
 		ColumnBinding a_key{};
 		ColumnBinding b_key{};
+		core::LogicalType b_key_type = core::LogicalType::Invalid();
 		if (a_tables.count(jlhs->binding.table_index.index) > 0 &&
 			jrhs->binding.table_index.index == outer_get->table_index.index)
 		{
 			a_key = jlhs->binding;
 			b_key = jrhs->binding;
+			b_key_type = jrhs->return_type;
 		}
 		else if (a_tables.count(jrhs->binding.table_index.index) > 0 &&
 				 jlhs->binding.table_index.index == outer_get->table_index.index)
 		{
 			a_key = jrhs->binding;
 			b_key = jlhs->binding;
+			b_key_type = jlhs->return_type;
 		}
 		else
 		{
@@ -471,6 +557,7 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 		SemiAggMatch match;
 		if (!FindMatchingSemiFilteredAgg(outer_join->children[a_side],
 										 a_key_class,
+										 b_key_type,
 										 *outer_get,
 										 b_key.column_index.index,
 										 needed_aggs,
@@ -525,8 +612,7 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 			!match.inner_agg->group_names.empty() ? match.inner_agg->group_names[0] : "grp0");
 
 		std::map<size_t, size_t> inner_agg_to_cte_pos;
-		for (size_t idx : match.matched_inner_agg_indices)
-		{
+		auto export_inner_agg = [&](size_t idx) {
 			if (inner_agg_to_cte_pos.count(idx) == 0)
 			{
 				const size_t pos = cte_output_bindings.size();
@@ -538,7 +624,11 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 						? match.inner_agg->aggregate_names[idx]
 						: "agg" + std::to_string(idx));
 			}
-		}
+		};
+		for (size_t idx : match.matched_inner_agg_indices)
+			export_inner_agg(idx);
+		for (size_t idx : match.extra_inner_agg_indices)
+			export_inner_agg(idx);
 
 		const size_t producer_card = (*match.producer_slot)->estimated_cardinality;
 

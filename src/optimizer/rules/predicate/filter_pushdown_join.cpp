@@ -235,6 +235,8 @@ PushFilterIntoComparisonJoin(FilterPushdownJoinContext &ctx,
 			if (!a || !b ||
 				!a->return_type.IsValid() ||
 				!a->return_type.ExactEquals(b->return_type) ||
+				!a->return_type.SupportsByteHashEq() ||
+				a->return_type.TrimsTrailingSpaces() ||
 				a->return_type.IsFloatingPoint() ||
 				a->return_type.id == core::LogicalTypeId::VARNUMERIC)
 			{
@@ -254,8 +256,7 @@ PushFilterIntoComparisonJoin(FilterPushdownJoinContext &ctx,
 			if (!cond || cond->type != ExpressionType::BOUND_FUNCTION)
 				continue;
 			const auto *fn = static_cast<const BoundFunctionExpression *>(cond.get());
-			if (fn->function_name != "=" || fn->children.size() != 2 ||
-				!fn->children[0] || !fn->children[1] ||
+			if (!CanPropagateNativeEquality(fn) ||
 				fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
 				fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
 			{
@@ -269,7 +270,7 @@ PushFilterIntoComparisonJoin(FilterPushdownJoinContext &ctx,
 		{
 			for (auto &expr : filter->expressions)
 			{
-				if (!expr)
+				if (!expr || ExprMayThrow(expr.get()))
 					continue;
 				std::set<BindingKey> refs;
 				CollectExpressionBindings(expr.get(), refs);

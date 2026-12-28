@@ -7,6 +7,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include "common/dsa_allocation.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
@@ -34,7 +35,7 @@ ExecLimit::InitializeSharedOperatorState(ExecCtx &ctx)
 		sp_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(sp_dp))
 	{
-		sp_dp = dsa_allocate0(ctx.dsa, sizeof(LimitSharedPayload));
+		sp_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(LimitSharedPayload));
 		StoreSharedPayloadOnDescriptor(this, sp_dp);
 		auto *payload = static_cast<LimitSharedPayload *>(dsa_get_address(ctx.dsa, sp_dp));
 		if (payload != nullptr)
@@ -206,7 +207,9 @@ ExecLimit::ReleaseAtQueryEnd(ExecCtx &ctx)
 	shared_payload_dp_ = InvalidDsaPointer;
 	if (DsaPointerIsValid(sp_dp))
 	{
-		dsa_free(ctx.dsa, sp_dp);
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
+			dsa_free(ctx.dsa, sp_dp);
+		});
 		ClearSharedPayloadOnDescriptor(this);
 	}
 }

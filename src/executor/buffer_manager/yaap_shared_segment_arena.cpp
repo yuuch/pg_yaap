@@ -318,7 +318,7 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			YaapBufferReleaseExternalBytes(buffer_state, segment->capacity);
 			if (!has_shared_backing)
 				YaapBufferRecordSpillBytes(buffer_state, extent->bytes);
-			pg_atomic_write_u32(&segment->state,
+			pg_atomic_write_membarrier_u32(&segment->state,
 							static_cast<uint32_t>(YaapSharedSegmentState::SPILLED));
 		
 			},
@@ -464,7 +464,7 @@ YaapSharedSegmentGetSpillExtent(dsa_area *dsa, const YaapSegmentHandle &handle,
 	if (extent == nullptr)
 		return false;
 	auto *segment = YaapSharedSegmentResolve(dsa, arena_dp, handle);
-	if (segment == nullptr || pg_atomic_read_u32(&segment->state) !=
+	if (segment == nullptr || pg_atomic_read_membarrier_u32(&segment->state) !=
 		static_cast<uint32_t>(YaapSharedSegmentState::SPILLED))
 		return false;
 	*extent = segment->spill_extent;

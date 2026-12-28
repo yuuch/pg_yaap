@@ -113,7 +113,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		return false;
 	}
 
-	dsm_segment *seg = dsm_create(segsize, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+	dsm_segment *seg = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsm_create(segsize, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+	});
 	if (seg == nullptr)
 	{
 		if (error_out != nullptr)
@@ -180,18 +182,21 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 
 	void *dsa_place = shm_toc_allocate(toc, runtime_dsa_size);
 	int tranche_id = pg_yaap::GetExecRuntimeConfig().runtime_dsa_tranche_id;
-	dsa_area *area = dsa_create_in_place(dsa_place,
-										 runtime_dsa_size,
-										 tranche_id,
-										 seg);
-	dsa_pin_mapping(area);
-	/* Publish ownership and register detach callback immediately after
-	 * dsa_pin_mapping() detaches `area` from CurrentResourceOwner so any
-	 * subsequent PG error or C++ exception during init still detaches `area`
-	 * and releases its TopMemoryContext control block. */
-	state->runtime_dsm = seg;
-	state->runtime_dsa = area;
-	on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
+	dsa_area *area = nullptr;
+	yaap::postgres::InvokePgKernelCall([&]() {
+		area = dsa_create_in_place(dsa_place,
+								   runtime_dsa_size,
+								   tranche_id,
+								   seg);
+		dsa_pin_mapping(area);
+		/* Publish ownership and register detach callback immediately after
+		 * dsa_pin_mapping() detaches `area` from CurrentResourceOwner so any
+		 * subsequent PG error or C++ exception during init still detaches `area`
+		 * and releases its TopMemoryContext control block. */
+		state->runtime_dsm = seg;
+		state->runtime_dsa = area;
+		on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
+	});
 
 	control->dsa_limit_bytes = dsa_limit;
 	dsa_set_size_limit(area, static_cast<size_t>(dsa_limit));
@@ -203,7 +208,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	if (global_hard_limit > 0)
 		buffer::YaapBufferPreattachGlobalBudget();
 
-	dsa_pointer buffer_state_dp = dsa_allocate0(area, sizeof(buffer::YaapBufferSharedState));
+	dsa_pointer buffer_state_dp = YaapDsaAllocateZero(area, sizeof(buffer::YaapBufferSharedState));
 	auto *buffer_state = static_cast<buffer::YaapBufferSharedState *>(
 		dsa_get_address(area, buffer_state_dp));
 	const uint64_t hard_payload_limit = runtime_dsa_limit > control_bytes
@@ -221,7 +226,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	buffer::YaapBufferRegisterArenas(buffer_state,
 									 control->shared_segment_arena_root,
 									 control->large_shared_segment_arena_root);
-	SharedFileSetInit(&control->spill_fileset, seg);
+	yaap::postgres::InvokePgKernelCall([&]() {
+		SharedFileSetInit(&control->spill_fileset, seg);
+	});
 	control->spill_fileset_initialized = 1;
 
 	void *queue_mem = shm_toc_allocate(toc,

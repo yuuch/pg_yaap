@@ -8,6 +8,7 @@ extern "C" {
 
 #include <algorithm>
 
+#include "common/dsa_allocation.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
 #include "types/decimal.hpp"
@@ -205,7 +206,7 @@ ExecDummyScan::InitializeSharedSourceState(ExecCtx &ctx)
 		: LoadSharedPayloadFromDescriptor(this);
 	if (DsaPointerIsValid(existing))
 		return;
-	const dsa_pointer fresh_dp = dsa_allocate0(ctx.dsa, sizeof(DummyScanSharedPayload));
+	const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
 	auto *payload = ResolveDummyPayload(ctx.dsa, fresh_dp);
 	pg_atomic_init_u32(&payload->emitted, 0);
 	shared_payload_dp_ = fresh_dp;
@@ -223,7 +224,7 @@ ExecDummyScan::GetGlobalSourceState(ExecCtx &ctx)
 	state->payload = ResolveDummyPayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
 	{
-		const dsa_pointer fresh_dp = dsa_allocate0(ctx.dsa, sizeof(DummyScanSharedPayload));
+		const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
 		state->payload = ResolveDummyPayload(ctx.dsa, fresh_dp);
 		pg_atomic_init_u32(&state->payload->emitted, 0);
 		shared_payload_dp_ = fresh_dp;
@@ -283,7 +284,7 @@ ExecValuesScan::InitializeSharedSourceState(ExecCtx &ctx)
 		: LoadSharedPayloadFromDescriptor(this);
 	if (DsaPointerIsValid(existing))
 		return;
-	const dsa_pointer fresh_dp = dsa_allocate0(ctx.dsa, sizeof(ValuesScanSharedPayload));
+	const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(ValuesScanSharedPayload));
 	auto *payload = ResolveValuesPayload(ctx.dsa, fresh_dp);
 	pg_atomic_init_u32(&payload->next_row, 0);
 	payload->total_rows = static_cast<uint32_t>(row_programs_.size());
@@ -335,8 +336,10 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 	if (local.eval_mcxt == nullptr)
 	{
 		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-		local.eval_mcxt = AllocSetContextCreate(
-			parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
+		local.eval_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+			return AllocSetContextCreate(
+				parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
+		});
 	}
 	if (local.cell_chunk == nullptr)
 		local.cell_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();

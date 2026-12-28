@@ -101,6 +101,7 @@ yaap_segment_selftest = shared_module(
    yaap_test_buffer_manager_srcs,
    yaap_test_row_store_tdc_srcs],
   include_directories: pg_yaap_inc,
+  dependencies: pg_icu_dep,
   link_with: yaap_core,
   cpp_args: common_cpp_args + ['-UNDEBUG'],
   link_args: pg_yaap_link_args,

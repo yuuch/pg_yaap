@@ -165,7 +165,9 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 		auto &pc = op_state.single_cache;
 		if (!pc.initialized)
 		{
-			pc.rel = relation_open(relid_, AccessShareLock);
+			pc.rel = yaap::postgres::InvokePgKernelCall([&]() {
+				return relation_open(relid_, AccessShareLock);
+			});
 			pc.tupdesc = RelationGetDescr(pc.rel);
 			if (!BuildFetchDeformProgram(fetch_schema_, nullptr, 0, pc.deform_program))
 				YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build projection deform program");
@@ -187,7 +189,9 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 			? reinterpret_cast<const int16_t *>(
 				reinterpret_cast<const uint8_t *>(&pdesc) + pdesc.attno_map_byte_delta)
 			: nullptr;
-		pc.rel = relation_open(pdesc.relid, AccessShareLock);
+		pc.rel = yaap::postgres::InvokePgKernelCall([&]() {
+			return relation_open(pdesc.relid, AccessShareLock);
+		});
 		pc.tupdesc = RelationGetDescr(pc.rel);
 		if (!BuildFetchDeformProgram(fetch_schema_, attno_map, pdesc.n_attno_map, pc.deform_program))
 			YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build partition projection deform program");

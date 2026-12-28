@@ -11,6 +11,7 @@ extern "C" {
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "common/dsa_allocation.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
@@ -176,7 +177,7 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 dsa_pointer
 CreateMaterializeShared(dsa_area *dsa)
 {
-	const dsa_pointer dp = dsa_allocate0(dsa, sizeof(MaterializeShared));
+	const dsa_pointer dp = YaapDsaAllocateZero(dsa, sizeof(MaterializeShared));
 	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(dsa, dp));
 	pg_atomic_init_u64(&shared->chains_head, InvalidDsaPointer);
 	pg_atomic_init_u32(&shared->remaining_consumers, 0);
@@ -189,7 +190,7 @@ CreateMaterializeShared(dsa_area *dsa)
 dsa_pointer
 CreateMaterializeScan(dsa_area *dsa)
 {
-	const dsa_pointer dp = dsa_allocate0(dsa, sizeof(MaterializeScanShared));
+	const dsa_pointer dp = YaapDsaAllocateZero(dsa, sizeof(MaterializeScanShared));
 	auto *scan = static_cast<MaterializeScanShared *>(dsa_get_address(dsa, dp));
 	pg_atomic_init_u32(&scan->next_chain, 0);
 	return dp;
@@ -251,7 +252,7 @@ FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp)
 	{
 		auto *node = static_cast<const MaterializeChain *>(dsa_get_address(dsa, node_dp));
 		const dsa_pointer next_node = node != nullptr ? node->next : InvalidDsaPointer;
-		dsa_free(dsa, node_dp);
+		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(dsa, node_dp); });
 		node_dp = next_node;
 	}
 }
@@ -274,7 +275,7 @@ AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_point
 		auto *src_node = static_cast<const MaterializeChain *>(dsa_get_address(dsa, node_dp));
 		const dsa_pointer next_dp = src_node->next;
 		const dsa_pointer data_desc = src_node->data_desc;
-		const dsa_pointer new_dp = dsa_allocate0(dsa, sizeof(MaterializeChain));
+		const dsa_pointer new_dp = YaapDsaAllocateZero(dsa, sizeof(MaterializeChain));
 		auto *new_node = static_cast<MaterializeChain *>(dsa_get_address(dsa, new_dp));
 		new_node->data_desc = data_desc;
 		uint64_t head = pg_atomic_read_u64(&dst->chains_head);

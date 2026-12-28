@@ -104,16 +104,26 @@ YaapSegmentRowRefTableDestroy(dsa_area *dsa, dsa_pointer table_dp)
 	uint64_t released_bytes = 0;
 	if (DsaPointerIsValid(table->refs_dp))
 	{
-		auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
+		const dsa_pointer refs_dp = table->refs_dp;
+		auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, refs_dp));
 		for (uint32_t i = 0; i < table->page_count; ++i)
 			if (DsaPointerIsValid(directory[i]))
 			{
-				dsa_free(dsa, directory[i]);
+				const dsa_pointer page_dp = directory[i];
+				directory[i] = InvalidDsaPointer;
+				yaap::postgres::InvokePgCleanupNoThrow([dsa, page_dp]() {
+					dsa_free(dsa, page_dp);
+				});
 				released_bytes += kRowRefPageBytes;
 			}
-		dsa_free(dsa, table->refs_dp);
+		table->refs_dp = InvalidDsaPointer;
+		yaap::postgres::InvokePgCleanupNoThrow([dsa, refs_dp]() {
+			dsa_free(dsa, refs_dp);
+		});
 	}
-	dsa_free(dsa, table_dp);
+	yaap::postgres::InvokePgCleanupNoThrow([dsa, table_dp]() {
+		dsa_free(dsa, table_dp);
+	});
 	if (budget != nullptr && released_bytes > 0)
 		YaapBufferReleaseExternalBytes(budget, released_bytes);
 }

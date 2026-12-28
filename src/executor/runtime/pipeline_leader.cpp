@@ -201,7 +201,9 @@ FailEarly(const char **failure_reason,
 	{
 		/* A worker's diagnostic may live in the DSM we are about to unmap.
 		 * Return a copy that also outlives the leader's local context. */
-		*failure_reason = MemoryContextStrdup(state->context, reason);
+		*failure_reason = yaap::postgres::InvokePgKernelCall([&]() {
+			return MemoryContextStrdup(state->context, reason);
+		});
 	}
 	if (state != nullptr)
 	{
@@ -419,7 +421,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		/* Return from the lambda, then restore PG exception stacks at END_TRY. */
 		success = yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
 		if (wait_event_id == 0)
-			wait_event_id = WaitEventExtensionNew("pg_yaap leader");
+			wait_event_id = yaap::postgres::InvokePgKernelCall([]() {
+				return WaitEventExtensionNew("pg_yaap leader");
+			});
 		cleanup.wait_event_id = wait_event_id;
 
 		const int bgworker_count = pg_yaap::GetExecRuntimeConfig().parallel_max_workers;
@@ -633,7 +637,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						 static_cast<uint32>(registered_pids.size()));
 		queue->EnableSleepTracking();
 
-		PushActiveSnapshot(leader_snapshot);
+		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(leader_snapshot); });
 		leader_snapshot_pushed = true;
 
 		if (leader_participates)
@@ -923,38 +927,40 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				if (!is_final_output_epoch)
 				{
-					if (DsaPointerIsValid(control->event_states_root))
-					{
-						dsa_free(dsa_val, control->event_states_root);
-						control->event_states_root = InvalidDsaPointer;
-					}
-					if (DsaPointerIsValid(control->event_successors_root))
-					{
-						dsa_free(dsa_val, control->event_successors_root);
-						control->event_successors_root = InvalidDsaPointer;
-					}
-					if (DsaPointerIsValid(control->event_drain_order_root))
-					{
-						dsa_free(dsa_val, control->event_drain_order_root);
-						control->event_drain_order_root = InvalidDsaPointer;
-					}
-					if (DsaPointerIsValid(control->meta_pipeline_states_root))
-					{
-						dsa_free(dsa_val, control->meta_pipeline_states_root);
-						control->meta_pipeline_states_root = InvalidDsaPointer;
-					}
-					if (DsaPointerIsValid(control->meta_slot_locks_root))
-					{
-						dsa_free(dsa_val, control->meta_slot_locks_root);
-						control->meta_slot_locks_root = InvalidDsaPointer;
-					}
-					control->event_count = 0;
-					control->meta_pipeline_count = 0;
-					FreePublishedPlanImage(dsa_val, control);
 					epoch_plan = yaap::core::FrozenCompiledPlan{};
-					MemoryContextSwitchTo(leader_mcxt_val);
-					MemoryContextDelete(bundle_mcxt);
-					dsa_trim(dsa_val);
+					yaap::postgres::InvokePgKernelCall([&]() {
+						if (DsaPointerIsValid(control->event_states_root))
+						{
+							dsa_free(dsa_val, control->event_states_root);
+							control->event_states_root = InvalidDsaPointer;
+						}
+						if (DsaPointerIsValid(control->event_successors_root))
+						{
+							dsa_free(dsa_val, control->event_successors_root);
+							control->event_successors_root = InvalidDsaPointer;
+						}
+						if (DsaPointerIsValid(control->event_drain_order_root))
+						{
+							dsa_free(dsa_val, control->event_drain_order_root);
+							control->event_drain_order_root = InvalidDsaPointer;
+						}
+						if (DsaPointerIsValid(control->meta_pipeline_states_root))
+						{
+							dsa_free(dsa_val, control->meta_pipeline_states_root);
+							control->meta_pipeline_states_root = InvalidDsaPointer;
+						}
+						if (DsaPointerIsValid(control->meta_slot_locks_root))
+						{
+							dsa_free(dsa_val, control->meta_slot_locks_root);
+							control->meta_slot_locks_root = InvalidDsaPointer;
+						}
+						control->event_count = 0;
+						control->meta_pipeline_count = 0;
+						FreePublishedPlanImage(dsa_val, control);
+						MemoryContextSwitchTo(leader_mcxt_val);
+						MemoryContextDelete(bundle_mcxt);
+						dsa_trim(dsa_val);
+					});
 					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				}
 				return true;
@@ -1005,7 +1011,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		if (leader_snapshot_pushed)
 		{
-			PopActiveSnapshot();
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 			leader_snapshot_pushed = false;
 		}
 		if (!run_ok)
@@ -1087,7 +1093,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			                         runner.epoch_counter > 1,
 			                         runner.epoch_counter,
 			                         out);
-			state->explain_analyze_stats = MemoryContextStrdup(state->context, out.c_str());
+			state->explain_analyze_stats = yaap::postgres::InvokePgKernelCall([&]() {
+				return MemoryContextStrdup(state->context, out.c_str());
+			});
 		}
 
 		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
