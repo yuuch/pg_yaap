@@ -1,6 +1,6 @@
 # Docker & Benchmark Quick Start
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) Ubuntu 24.04 images are published to GHCR by [`.github/workflows/docker-ghcr.yml`](../.github/workflows/docker-ghcr.yml) in two variants:
+Multi-architecture (`linux/amd64`, `linux/arm64`) Ubuntu 24.04 images are published to GHCR (and mirrored for `amd64` to CNB when `CNB_TOKEN` is configured) by [`.github/workflows/release.yml`](../.github/workflows/release.yml) in two variants:
 
 - **Full (`:latest`, `:main`, `:vX.Y.Z`):** PostgreSQL 18 (`io_method=worker`), release `pg_yaap` (with optional LLVM JIT), `tpcgen-cli`, TPC-H (`22` queries) & TPC-DS (`99` queries / `103` statements) runners, and `pg_duckdb` (`latest`) for 3-way comparison.
 - **Slim (`:slim`, `:main-slim`, `:vX.Y.Z-slim`):** Pure PostgreSQL 18 + `pg_yaap` (no benchmark tools or `pg_duckdb`).

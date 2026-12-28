@@ -1,6 +1,9 @@
-name: Release pg_yaap (Ubuntu 24.04)
+name: Release pg_yaap
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -8,20 +11,81 @@ on:
         required: false
         default: ''
       publish_release:
-        description: 'Also create/update a GitHub Release (keep false for dry-run)'
+        description: 'Publish GitHub Release, GHCR images, and CNB mirror (uncheck for dry-run)'
         type: boolean
         required: false
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   PG_MAJOR: '18'
+  CNB_IMAGE: docker.cnb.cool/yuuchlab/pg_yaap
 
 jobs:
-  build:
-    name: Build Ubuntu 24.04 PG18 (${{ matrix.arch }})
+  meta:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      tag: ${{ steps.info.outputs.tag }}
+      short_sha: ${{ steps.info.outputs.short_sha }}
+      major_minor: ${{ steps.info.outputs.major_minor }}
+      is_stable: ${{ steps.info.outputs.is_stable }}
+      should_publish: ${{ steps.info.outputs.should_publish }}
+      docker_image: ${{ steps.info.outputs.docker_image }}
+    steps:
+      - name: Compute version, tags, and publish mode
+        id: info
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            VERSION="${RAW_TAG#v}"
+            SHOULD_PUBLISH="true"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION="0.0.0-dev.${SHORT_SHA}"
+            fi
+            RAW_TAG="v${VERSION}"
+            SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+
+          if [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            MAJOR_MINOR="${BASH_REMATCH[1]}"
+            IS_STABLE="true"
+          else
+            MAJOR_MINOR=""
+            IS_STABLE="false"
+          fi
+
+          DOCKER_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "version=${VERSION}"
+            echo "tag=${RAW_TAG}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "major_minor=${MAJOR_MINOR}"
+            echo "is_stable=${IS_STABLE}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+            echo "docker_image=${DOCKER_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "event=${GITHUB_EVENT_NAME} version=${VERSION} tag=${RAW_TAG} stable=${IS_STABLE} publish=${SHOULD_PUBLISH} image=${DOCKER_IMAGE}"
+
+  build-packages:
+    name: Build packages (${{ matrix.arch }})
+    needs: meta
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -33,28 +97,8 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
             march: armv8-a
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine release version
-        id: meta
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            RAW_TAG="${GITHUB_REF_NAME}"
-            VERSION="${RAW_TAG#v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
-            VERSION="${VERSION#v}"
-            RAW_TAG="v${VERSION}"
-          else
-            VERSION="0.0.0-dev.${GITHUB_SHA:0:7}"
-            RAW_TAG="v${VERSION}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Building version=${VERSION} (tag=${RAW_TAG}) on $(uname -m)"
 
       - name: Install PGDG PostgreSQL 18 and build dependencies
         run: |
@@ -88,7 +132,6 @@ jobs:
             "postgresql-${PG_MAJOR}" \
             "postgresql-server-dev-${PG_MAJOR}"
 
-          # Stop default service so smoke tests can run an isolated cluster cleanly.
           sudo systemctl stop postgresql || true
 
       - name: Detect PostgreSQL and matching LLVM toolchain
@@ -113,11 +156,8 @@ jobs:
 
           echo "pg_config=${PG_CONFIG}" >> "$GITHUB_OUTPUT"
           echo "llvm_config=${LLVM_CONFIG}" >> "$GITHUB_OUTPUT"
-          echo "Using PG_CONFIG=${PG_CONFIG}"
-          echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
-          if [[ -n "$LLVM_CONFIG" ]]; then
-            "$LLVM_CONFIG" --version
-          fi
+          echo "Using PG_CONFIG=${PG_CONFIG} LLVM_CONFIG=${LLVM_CONFIG}"
+          [[ -z "$LLVM_CONFIG" ]] || "$LLVM_CONFIG" --version
           gcc --version | head -n1
           g++ --version | head -n1
 
@@ -139,14 +179,13 @@ jobs:
           meson compile -C build
 
       - name: Run C++ unit tests
-        run: |
-          meson test -C build --print-errorlogs
+        run: meson test -C build --print-errorlogs
 
       - name: Package .deb and .tar.gz artifacts
         run: |
           chmod +x scripts/package_ubuntu_release.sh
           ./scripts/package_ubuntu_release.sh \
-            --version "${{ steps.meta.outputs.version }}" \
+            --version "${{ needs.meta.outputs.version }}" \
             --pg-major "${PG_MAJOR}" \
             --arch "${{ matrix.arch }}" \
             --pg-config "${{ steps.toolchain.outputs.pg_config }}" \
@@ -160,21 +199,14 @@ jobs:
           JIT_DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap-jit_*.deb)
           TAR_FILE=$(ls dist/pg_yaap-*.tar.gz)
 
-          echo "=== Core .deb metadata ==="
           dpkg-deb --info "$DEB_FILE"
           dpkg-deb --contents "$DEB_FILE"
-
-          echo "=== JIT .deb metadata ==="
           dpkg-deb --info "$JIT_DEB_FILE"
           dpkg-deb --contents "$JIT_DEB_FILE"
-
-          echo "=== .tar.gz contents ==="
           tar -tzf "$TAR_FILE"
 
-          echo "=== Phase 1: Installing core .deb without JIT ==="
+          echo "=== Phase 1: Core .deb without JIT ==="
           sudo apt-get install -y "./${DEB_FILE}"
-
-          echo "=== Checking core shared library dependencies (must be LLVM-free) ==="
           ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
           if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then
             echo "Found unresolved shared libraries in pg_yaap.so!" >&2
@@ -215,7 +247,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_yaap;"
           python3 tests/jit_provider.py --expect-unavailable
 
-          echo "=== Phase 2: Installing optional -jit .deb and postgresql-${PG_MAJOR}-jit ==="
+          echo "=== Phase 2: Optional -jit .deb and postgresql-${PG_MAJOR}-jit ==="
           sudo apt-get install -y "./${JIT_DEB_FILE}" "postgresql-${PG_MAJOR}-jit"
           ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"
           if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then
@@ -239,36 +271,319 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Release Qualification Gate is temporarily disabled here; run
-  # .github/workflows/release-qualification.yml manually via workflow_dispatch when needed.
-  release:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-24.04
+  build-docker:
+    name: Build Docker images (${{ matrix.arch }})
+    needs: meta
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
     steps:
-      - name: Determine release metadata
-        id: meta
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: needs.meta.outputs.should_publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push full image by digest
+        id: build_push
+        if: needs.meta.outputs.should_publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          build-args: |
+            WITH_TPCH=1
+            WITH_TPCDS=1
+            WITH_PG_DUCKDB=1
+          outputs: type=image,name=${{ needs.meta.outputs.docker_image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Build local full image (dry-run)
+        if: needs.meta.outputs.should_publish != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: pg_yaap:ci-${{ matrix.arch }}
+          build-args: |
+            WITH_TPCH=1
+            WITH_TPCDS=1
+            WITH_PG_DUCKDB=1
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Smoke test full image
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            RAW_TAG="${GITHUB_REF_NAME}"
-            VERSION="${RAW_TAG#v}"
-            SHOULD_PUBLISH="true"
+          if [[ "${{ needs.meta.outputs.should_publish }}" == "true" ]]; then
+            IMAGE_REF="${{ needs.meta.outputs.docker_image }}@${{ steps.build_push.outputs.digest }}"
+            docker pull "$IMAGE_REF"
           else
-            if [[ -n "${{ inputs.version }}" ]]; then
-              VERSION="${{ inputs.version }}"
-              VERSION="${VERSION#v}"
-            else
-              VERSION="0.0.0-dev.${GITHUB_SHA:0:7}"
-            fi
-            RAW_TAG="v${VERSION}"
-            SHOULD_PUBLISH="${{ inputs.publish_release }}"
+            IMAGE_REF="pg_yaap:ci-${{ matrix.arch }}"
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
-          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "docker_image=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
+          docker run --rm --shm-size=1g "$IMAGE_REF" \
+            tpch --sf 0.01 --workers 2 --compare
+          docker run --rm --shm-size=1g "$IMAGE_REF" \
+            tpch --sf 0.01 --workers 2 --queries 1 --yaap-only
+          docker run --rm --shm-size=1g "$IMAGE_REF" \
+            tpcds --sf 0.01 --workers 2 --queries 1,3,7,14,42 --compare
+          docker run --rm --shm-size=1g "$IMAGE_REF" \
+            tpcds --sf 0.01 --workers 2 --queries 1 --yaap-only
+
+      - name: Build and push slim runtime image by digest
+        id: build_push_slim
+        if: needs.meta.outputs.should_publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          outputs: type=image,name=${{ needs.meta.outputs.docker_image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Build local slim runtime image (dry-run)
+        if: needs.meta.outputs.should_publish != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: pg_yaap:ci-slim-${{ matrix.arch }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Smoke test slim runtime image
+        run: |
+          set -euo pipefail
+          if [[ "${{ needs.meta.outputs.should_publish }}" == "true" ]]; then
+            SLIM_REF="${{ needs.meta.outputs.docker_image }}@${{ steps.build_push_slim.outputs.digest }}"
+            docker pull "$SLIM_REF"
+          else
+            SLIM_REF="pg_yaap:ci-slim-${{ matrix.arch }}"
+          fi
+
+          docker run --rm "$SLIM_REF" bash -euo pipefail -c '
+            ! command -v tpcgen-cli
+            ! test -e /usr/share/postgresql/18/extension/pg_duckdb.control
+            ! test -e /opt/pg_yaap/tpch
+            ! test -e /opt/pg_yaap/tpcds
+          '
+
+          set +e
+          hint_out=$(docker run --rm "$SLIM_REF" tpch --sf 0.01 2>&1)
+          hint_rc=$?
+          set -e
+          if [[ "$hint_rc" -eq 0 ]] || ! echo "$hint_out" | grep -q "WITH_TPCH=1"; then
+            echo "Expected clean failure with WITH_TPCH=1 hint, got rc=$hint_rc: $hint_out" >&2
+            exit 1
+          fi
+
+          CID="pg_yaap_slim_smoke_${{ matrix.arch }}"
+          cleanup_slim() {
+            local rc=$?
+            if [[ "$rc" -ne 0 ]]; then
+              docker logs "$CID" >&2 || true
+            fi
+            docker rm -f "$CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup_slim EXIT
+          docker rm -f "$CID" >/dev/null 2>&1 || true
+          docker run -d --name "$CID" --shm-size=512m "$SLIM_REF" >/dev/null
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if docker exec "$CID" gosu postgres pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "[slim-smoke] PostgreSQL failed to become ready within 30s" >&2
+            exit 1
+          fi
+
+          res=$(docker exec -i "$CID" gosu postgres psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -qAt <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS pg_yaap;
+          CREATE TABLE smoke_t AS SELECT i FROM generate_series(1, 100) AS i;
+          SET pg_yaap.enabled = on;
+          SELECT sum(i) FROM smoke_t;
+          SQL
+          )
+          res=$(printf '%s\n' "$res" | tail -n1 | tr -d '[:space:]')
+          echo "[slim-smoke] Query result: '${res}'"
+          [[ "$res" == "5050" ]]
+
+      - name: Save and upload image digests
+        if: needs.meta.outputs.should_publish == 'true'
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build_push.outputs.digest }}" > "/tmp/digests/digest-${{ matrix.arch }}"
+          echo "${{ steps.build_push_slim.outputs.digest }}" > "/tmp/digests/digest-slim-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        if: needs.meta.outputs.should_publish == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/digest-*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-docker:
+    name: Publish GHCR manifests & mirror to CNB
+    needs: [meta, build-docker]
+    if: needs.meta.outputs.should_publish == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download architecture digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Compute Docker tag lists
+        id: tags
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+          MAJOR_MINOR: ${{ needs.meta.outputs.major_minor }}
+          IS_STABLE: ${{ needs.meta.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          FULL_TAGS=("${VERSION}" "sha-${SHORT_SHA}")
+          SLIM_TAGS=("${VERSION}-slim" "sha-${SHORT_SHA}-slim")
+          if [[ "${IS_STABLE}" == "true" ]]; then
+            FULL_TAGS+=("${MAJOR_MINOR}" "latest")
+            SLIM_TAGS+=("${MAJOR_MINOR}-slim" "slim")
+          fi
+          echo "full_tags=${FULL_TAGS[*]}" >> "$GITHUB_OUTPUT"
+          echo "slim_tags=${SLIM_TAGS[*]}" >> "$GITHUB_OUTPUT"
+          echo "Full tags: ${FULL_TAGS[*]}"
+          echo "Slim tags: ${SLIM_TAGS[*]}"
+
+      - name: Create and push multi-arch manifests to GHCR
+        env:
+          IMAGE: ${{ needs.meta.outputs.docker_image }}
+          FULL_TAGS: ${{ steps.tags.outputs.full_tags }}
+          SLIM_TAGS: ${{ steps.tags.outputs.slim_tags }}
+        run: |
+          set -euo pipefail
+          DIGEST_AMD64=$(tr -d '[:space:]' < /tmp/digests/digest-amd64)
+          DIGEST_ARM64=$(tr -d '[:space:]' < /tmp/digests/digest-arm64)
+          SLIM_AMD64=$(tr -d '[:space:]' < /tmp/digests/digest-slim-amd64)
+          SLIM_ARM64=$(tr -d '[:space:]' < /tmp/digests/digest-slim-arm64)
+
+          read -r -a full_arr <<< "$FULL_TAGS"
+          FULL_ARGS=()
+          for t in "${full_arr[@]}"; do FULL_ARGS+=(-t "${IMAGE}:${t}"); done
+          docker buildx imagetools create "${FULL_ARGS[@]}" "${IMAGE}@${DIGEST_AMD64}" "${IMAGE}@${DIGEST_ARM64}"
+          docker buildx imagetools inspect "${IMAGE}:${full_arr[0]}"
+
+          read -r -a slim_arr <<< "$SLIM_TAGS"
+          SLIM_ARGS=()
+          for t in "${slim_arr[@]}"; do SLIM_ARGS+=(-t "${IMAGE}:${t}"); done
+          docker buildx imagetools create "${SLIM_ARGS[@]}" "${IMAGE}@${SLIM_AMD64}" "${IMAGE}@${SLIM_ARM64}"
+          docker buildx imagetools inspect "${IMAGE}:${slim_arr[0]}"
+
+      - name: Mirror amd64 images to CNB registry
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          IMAGE: ${{ needs.meta.outputs.docker_image }}
+          FULL_TAGS: ${{ steps.tags.outputs.full_tags }}
+          SLIM_TAGS: ${{ steps.tags.outputs.slim_tags }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CNB_TOKEN}" ]]; then
+            echo "::notice::CNB_TOKEN secret not set; skipping CNB mirror sync."
+            exit 0
+          fi
+
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+          DIGEST_AMD64=$(tr -d '[:space:]' < /tmp/digests/digest-amd64)
+          SLIM_AMD64=$(tr -d '[:space:]' < /tmp/digests/digest-slim-amd64)
+
+          read -r -a full_arr <<< "$FULL_TAGS"
+          for t in "${full_arr[@]}"; do
+            echo "Mirroring ${IMAGE}@${DIGEST_AMD64} -> ${CNB_IMAGE}:${t}"
+            skopeo copy --override-os linux --override-arch amd64 \
+              --src-creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+              --dest-creds "cnb:${CNB_TOKEN}" \
+              "docker://${IMAGE}@${DIGEST_AMD64}" \
+              "docker://${CNB_IMAGE}:${t}"
+          done
+
+          read -r -a slim_arr <<< "$SLIM_TAGS"
+          for t in "${slim_arr[@]}"; do
+            echo "Mirroring ${IMAGE}@${SLIM_AMD64} -> ${CNB_IMAGE}:${t}"
+            skopeo copy --override-os linux --override-arch amd64 \
+              --src-creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+              --dest-creds "cnb:${CNB_TOKEN}" \
+              "docker://${IMAGE}@${SLIM_AMD64}" \
+              "docker://${CNB_IMAGE}:${t}"
+          done
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [meta, build-packages, publish-docker]
+    if: |
+      always() &&
+      needs.meta.result == 'success' &&
+      needs.build-packages.result == 'success' &&
+      (needs.meta.outputs.should_publish != 'true' || needs.publish-docker.result == 'success')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -286,16 +601,16 @@ jobs:
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pg_yaap-${{ steps.meta.outputs.version }}-ubuntu24.04-pg${{ env.PG_MAJOR }}
+          name: pg_yaap-${{ needs.meta.outputs.version }}-ubuntu24.04-pg${{ env.PG_MAJOR }}
           path: release-assets/*
           if-no-files-found: error
 
       - name: Create GitHub Release
-        if: steps.meta.outputs.should_publish == 'true'
+        if: needs.meta.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: pg_yaap ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: pg_yaap ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           files: release-assets/*
           body: |
@@ -307,23 +622,22 @@ jobs:
             ### Install via `.deb` (Recommended)
 
             ```bash
-            # Ensure PGDG postgresql-${{ env.PG_MAJOR }} repository is configured, then:
             sudo apt-get update
             ARCH=$(dpkg --print-architecture)
-            # Install core engine + optional LLVM deform JIT provider:
+            # Core engine + optional LLVM deform JIT provider:
             sudo apt-get install -y \
-              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb \
-              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap-jit_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
+              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb \
+              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap-jit_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
 
-            # Or install the LLVM-free core package only (runs via Generic deformer):
-            # sudo apt-get install -y ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
+            # Or install the LLVM-free core package only:
+            # sudo apt-get install -y ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
             ```
 
             ### Install via `.tar.gz`
 
             ```bash
-            tar -xzf pg_yaap-${{ steps.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture).tar.gz
-            cd pg_yaap-${{ steps.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture)
+            tar -xzf pg_yaap-${{ needs.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture).tar.gz
+            cd pg_yaap-${{ needs.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture)
             ./install.sh --pg-config /usr/lib/postgresql/${{ env.PG_MAJOR }}/bin/pg_config
             ```
 
@@ -338,11 +652,15 @@ jobs:
 
             To enable automatically for all sessions, add `shared_preload_libraries = 'pg_yaap'` to `postgresql.conf` and restart PostgreSQL.
 
-            ### Docker Image (GHCR, Ubuntu 24.04 + PG ${{ env.PG_MAJOR }} + DuckDB TPC-H)
-
-            Multi-arch (`x86_64` and `aarch64`) container image published alongside this release:
+            ### Docker Images (GHCR, Multi-Arch `amd64` / `arm64`)
 
             ```bash
-            docker pull ${{ steps.meta.outputs.docker_image }}:${{ steps.meta.outputs.version }}
-            docker run --rm --shm-size=2g ${{ steps.meta.outputs.docker_image }}:${{ steps.meta.outputs.version }} tpch --sf 1 --compare-pg
+            # Full image (PostgreSQL ${{ env.PG_MAJOR }} + pg_yaap + pg_duckdb + TPC-H / TPC-DS)
+            docker pull ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }}
+            docker run --rm --shm-size=2g ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }} tpch --sf 1
+
+            # Slim runtime image (PostgreSQL ${{ env.PG_MAJOR }} + pg_yaap only)
+            docker pull ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }}-slim
             ```
+
+            Mirrored (`amd64`) to `${{ env.CNB_IMAGE }}:${{ needs.meta.outputs.version }}` when `CNB_TOKEN` is configured.

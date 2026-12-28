@@ -88,8 +88,8 @@ if [[ ! -x /opt/pg_yaap/bin/entrypoint.sh ]]; then
 [cnb] ERROR: /opt/pg_yaap/bin/entrypoint.sh not found.
 You appear to be running in a fallback/generic container rather than the pg_yaap image.
 Recommended options:
-  1. Run GitHub Action "Sync GHCR Image to CNB" (sync-cnb-image.yml) to mirror
-     docker.cnb.cool/yuuchlab/pg_yaap:latest, then rebuild this CNB workspace.
+  1. Run GitHub Action "Release pg_yaap" (release.yml) with publish_release=true (or push a v* tag)
+     to publish and mirror docker.cnb.cool/yuuchlab/pg_yaap:latest, then rebuild this CNB workspace.
   2. Or launch via Docker-in-Docker (`services: docker` is enabled in .cnb.yml):
      docker run --rm --shm-size=16g \
        -v /workspace/pgdata_sf100:/var/lib/postgresql/data \
