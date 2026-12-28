@@ -1881,7 +1881,8 @@ ApplyPreAggDelta(const TdcAggregateDesc &agg,
 			break;
 		default:
 			Assert(false);
-			break;
+			YAAP_ERROR("pg_yaap: unsupported aggregate kind %u in ApplyPreAggDelta",
+			           static_cast<unsigned>(agg.kind));
 	}
 }
 

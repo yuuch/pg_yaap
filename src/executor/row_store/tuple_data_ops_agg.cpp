@@ -1649,7 +1649,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							break;
 						default:
 							Assert(false);
-							break;
+							YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+							           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 					}
 					break;
 				}
@@ -1685,7 +1686,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}
@@ -1753,7 +1755,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							break;
 						default:
 							Assert(false);
-							break;
+							YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+							           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 					}
 					break;
 				}
@@ -1876,7 +1879,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}
@@ -1985,7 +1989,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}
@@ -2016,7 +2021,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}
@@ -2047,7 +2053,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}
@@ -2078,7 +2085,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						break;
 					default:
 						Assert(false);
-						break;
+						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
 			}

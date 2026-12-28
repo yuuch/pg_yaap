@@ -14,6 +14,8 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
+
 #include <cstdint>
 
 namespace pg_yaap::pipeline {
@@ -220,29 +222,34 @@ IsFinalSkewBatch(const HashJoinBatch *batch) noexcept
 }
 
 inline void
-ValidateHashJoinBatch(const HashJoinBatch *batch) noexcept
+ValidateHashJoinBatch(const HashJoinBatch *batch)
 {
-	Assert(batch != nullptr);
+	if (batch == nullptr) [[unlikely]]
+		YAAP_ERROR("pg_yaap: ValidateHashJoinBatch called with null batch");
 	switch (batch->batch_kind)
 	{
 		case HashJoinBatchKind::NORMAL:
-			Assert(!DsaPointerIsValid(batch->sub_build_key_first_dp));
-			Assert(!DsaPointerIsValid(batch->sub_build_row_first_dp));
-			Assert(!DsaPointerIsValid(batch->skew_probe_state_dp));
-			Assert(batch->skew_probe_state_words == 0);
+			if (DsaPointerIsValid(batch->sub_build_key_first_dp) ||
+			    DsaPointerIsValid(batch->sub_build_row_first_dp) ||
+			    DsaPointerIsValid(batch->skew_probe_state_dp) ||
+			    batch->skew_probe_state_words != 0) [[unlikely]]
+				YAAP_ERROR("pg_yaap: invalid NORMAL hash join batch pointers");
 			break;
 		case HashJoinBatchKind::SUB_PARTITION:
-			Assert(!DsaPointerIsValid(batch->skew_probe_state_dp));
-			Assert(batch->skew_probe_state_words == 0);
+			if (DsaPointerIsValid(batch->skew_probe_state_dp) ||
+			    batch->skew_probe_state_words != 0) [[unlikely]]
+				YAAP_ERROR("pg_yaap: invalid SUB_PARTITION hash join batch skew state");
 			break;
 		case HashJoinBatchKind::SKEW_INTERMEDIATE:
 		case HashJoinBatchKind::SKEW_FINAL:
-			Assert(DsaPointerIsValid(batch->skew_probe_state_dp) ==
-			       (batch->skew_probe_state_words > 0));
+			if (DsaPointerIsValid(batch->skew_probe_state_dp) !=
+			    (batch->skew_probe_state_words > 0)) [[unlikely]]
+				YAAP_ERROR("pg_yaap: invalid SKEW hash join batch probe state");
 			break;
 		default:
 			Assert(false);
-			break;
+			YAAP_ERROR("pg_yaap: invalid hash join batch_kind=%u",
+			           static_cast<unsigned>(batch->batch_kind));
 	}
 }
 

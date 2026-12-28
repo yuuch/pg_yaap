@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1389,10 +1388,13 @@ class PrefixLoserTree {
 	static_assert(MaxK >= 2 && (MaxK & (MaxK - 1)) == 0,
 	              "PrefixLoserTree MaxK must be a power of 2 >= 2");
 public:
-	void Init(uint32_t num_runs, bool is_fully_normalized_8b) noexcept
+	void Init(uint32_t num_runs, bool is_fully_normalized_8b)
 	{
-		assert(num_runs <= MaxK);
-		num_runs_ = std::min<uint32_t>(num_runs, MaxK);
+		if (num_runs > MaxK) [[unlikely]]
+			yaap::core::ThrowCoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"pg_yaap: PrefixLoserTree run count exceeds MaxK");
+		num_runs_ = num_runs;
 		is_fully_normalized_8b_ = is_fully_normalized_8b;
 		uint32_t p = 1;
 		while (p < num_runs && p < MaxK)
@@ -1532,8 +1534,10 @@ ComputeKWayRankSplit(uint32_t k,
                      uint64_t *out_cuts,
                      RowCmp &&cmp)
 {
-	assert(k <= MaxK);
-	k = std::min<uint32_t>(k, MaxK);
+	if (k > MaxK) [[unlikely]]
+		yaap::core::ThrowCoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: ComputeKWayRankSplit run count exceeds MaxK");
 	uint64_t total = 0;
 	for (uint32_t r = 0; r < k; ++r)
 		total += lengths[r];

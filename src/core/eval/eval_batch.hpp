@@ -514,7 +514,9 @@ public:
 			return;
 		ColumnVector &dst = Col(dst_slot);
 		const ColumnVector *src = TryCol(src_slot);
-		assert(src != nullptr && src->is_constant());
+		if (src == nullptr || !src->is_constant()) [[unlikely]]
+			ThrowCoreEvalError(CoreErrorCode::INTERNAL,
+			                   "ExprScratchBank::CopyConstantSlot requires constant source slot");
 		dst.Reference(*src);
 	}
 

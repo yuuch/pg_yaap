@@ -137,7 +137,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
 	SharedFileSetAttach(&ctl->spill_fileset, seg);
 
-	Assert(worker_index >= 0);
+	if (worker_index < 0) [[unlikely]]
+		YAAP_ERROR("pg_yaap worker received negative worker index %d", worker_index);
 
 	/*
 	 * ParallelWorkerMain runs pg_yaap_parallel_worker_main strictly inside the
@@ -174,7 +175,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		/* A ready worker has a PGPROC and can run epochs as published. */
 		auto *ready_array = static_cast<pg_atomic_uint32 *>(
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
-		Assert(worker_index < ctl->num_workers);
+		if (worker_index >= ctl->num_workers) [[unlikely]]
+			YAAP_ERROR("pg_yaap worker index %d out of range (num_workers=%d)",
+			           worker_index, ctl->num_workers);
 		pg_atomic_write_membarrier_u32(&ready_array[worker_index], 1);
 		SetLatch(&leader_proc->procLatch);
 

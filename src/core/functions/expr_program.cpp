@@ -2,7 +2,6 @@
 #include "functions/function_registry.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -13,8 +12,7 @@ namespace yaap::core {
 static inline void
 EnsureExprProgramWritable(const ExprProgram &program, const char *what)
 {
-	assert(!program.has_external_view);
-	if (program.has_external_view)
+	if (program.has_external_view) [[unlikely]]
 		throw std::logic_error(std::string("ExprProgram::") + what +
 		                       " called on read-only external view");
 }

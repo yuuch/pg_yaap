@@ -609,7 +609,8 @@ public:
 			return;
 		ColumnVector &dst = col(dst_slot);
 		const ColumnVector *src = try_col(src_slot);
-		assert(src != nullptr && src->is_constant());
+		if (src == nullptr || !src->is_constant()) [[unlikely]]
+			throw std::logic_error("DataChunk::copy_constant_slot requires constant source slot");
 		dst.Reference(*src);
 	}
 

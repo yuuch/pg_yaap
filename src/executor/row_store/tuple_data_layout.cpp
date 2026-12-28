@@ -8,7 +8,6 @@
 #include "row_store/tuple_data_layout.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <cstring>
 #include <string>
 
@@ -21,6 +20,15 @@ constexpr uint32_t
 AlignUp8U32(uint32_t v) noexcept
 {
 	return (v + 7u) & ~7u;
+}
+
+inline void
+RequireLayoutSpec(const TupleDataLayoutSpec *spec, const char *fn)
+{
+	if (spec == nullptr) [[unlikely]]
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			std::string("pg_yaap: ") + fn + ": null TupleDataLayoutSpec");
 }
 
 void
@@ -106,7 +114,7 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 void
 TupleDataLayoutInit(TupleDataLayoutSpec *spec)
 {
-	assert(spec != nullptr);
+	RequireLayoutSpec(spec, "TupleDataLayoutInit");
 	spec->row_width = 0;
 	spec->validity_width = 0;
 	spec->columns.clear();
@@ -122,7 +130,7 @@ TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
                             int16_t numeric_scale,
                             uint8_t flags)
 {
-	assert(spec != nullptr);
+	RequireLayoutSpec(spec, "TupleDataLayoutAppendColumn");
 	if (spec->columns.size() >= UINT16_MAX)
 		throw yaap::core::CoreEvalError(
 			yaap::core::CoreErrorCode::INTERNAL,
@@ -156,7 +164,7 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
                                uint64_t agg_hash,
                                uint32_t collation_oid)
 {
-	assert(spec != nullptr);
+	RequireLayoutSpec(spec, "TupleDataLayoutAppendAggregate");
 	if (spec->aggregates.size() >= UINT16_MAX)
 		throw yaap::core::CoreEvalError(
 			yaap::core::CoreErrorCode::INTERNAL,
@@ -209,14 +217,14 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
 void
 TupleDataLayoutSeal(TupleDataLayoutSpec *spec)
 {
-	assert(spec != nullptr);
+	RequireLayoutSpec(spec, "TupleDataLayoutSeal");
 	spec->row_width = AlignUp8U32(spec->row_width);
 }
 
 void
 TupleDataLayoutEnableValidity(TupleDataLayoutSpec *spec)
 {
-	assert(spec != nullptr);
+	RequireLayoutSpec(spec, "TupleDataLayoutEnableValidity");
 	if (spec->columns.empty() || spec->validity_width != 0)
 		return;
 	TupleDataLayoutSeal(spec);
@@ -236,15 +244,17 @@ TupleDataLayoutSerializedBytes(const TupleDataLayoutSpec &spec) noexcept
 }
 
 void
-TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes) noexcept
+TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes)
 {
-	(void) dst_bytes;
 	uint32_t aggs_off = 0;
 	uint32_t order_off = 0;
 	uint32_t distinct_off = 0;
 	uint32_t total_bytes = 0;
 	ComputeSectionOffsets(spec, aggs_off, order_off, distinct_off, total_bytes);
-	assert(dst != nullptr && dst_bytes >= total_bytes);
+	if (dst == nullptr || dst_bytes < total_bytes) [[unlikely]]
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: TupleDataLayoutSerializeTo: destination buffer too small");
 
 	std::memset(dst, 0, total_bytes);
 	auto *out = static_cast<TupleDataLayout *>(dst);

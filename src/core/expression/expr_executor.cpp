@@ -1308,7 +1308,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_THEN without MASK_CASE_BEGIN");
 				MaskFrame &frame = *fp;
-				assert(frame.kind == MaskFrameKind::CASE_OR_COALESCE);
+				if (frame.kind != MaskFrameKind::CASE_OR_COALESCE) [[unlikely]]
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_THEN frame kind mismatch");
 				const StepOperand &cond_op = program.GetArg(step, 0);
 				frame.taken_count = 0;
 
@@ -1370,7 +1371,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_COMMIT_BRANCH without MASK_CASE_BEGIN");
 				MaskFrame &frame = *fp;
-				assert(frame.kind == MaskFrameKind::CASE_OR_COALESCE);
+				if (frame.kind != MaskFrameKind::CASE_OR_COALESCE) [[unlikely]]
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_COMMIT_BRANCH frame kind mismatch");
 				if (step.n_args >= 1 && ctx.active_count_override > 0)
 				{
 					const StepOperand &val_op = program.GetArg(step, 0);
@@ -1392,7 +1394,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_COALESCE_COMMIT without MASK_CASE_BEGIN");
 				MaskFrame &frame = *fp;
-				assert(frame.kind == MaskFrameKind::CASE_OR_COALESCE);
+				if (frame.kind != MaskFrameKind::CASE_OR_COALESCE) [[unlikely]]
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_COALESCE_COMMIT frame kind mismatch");
 				const StepOperand &cand_op = program.GetArg(step, 0);
 				EvalValidityMask *dst_v = arena.EnsureValiditySlot(step.out.slot);
 
@@ -1499,9 +1502,11 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP without MASK_BOOL_BEGIN");
 				MaskFrame &frame = *fp;
-				assert(frame.kind == MaskFrameKind::BOOL_AND || frame.kind == MaskFrameKind::BOOL_OR);
+				if (frame.kind != MaskFrameKind::BOOL_AND && frame.kind != MaskFrameKind::BOOL_OR) [[unlikely]]
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP frame kind mismatch");
 				const bool is_or = (frame.kind == MaskFrameKind::BOOL_OR);
-				assert(is_or == (step.out.flags != 0));
+				if (is_or != (step.out.flags != 0)) [[unlikely]]
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP mode flag mismatch");
 				const StepOperand &cand_op = program.GetArg(step, 0);
 				uint8_t *dst = arena.EnsureUInt8Slot(step.out.slot);
 				EvalValidityMask *dst_v = arena.EnsureValiditySlot(step.out.slot);
