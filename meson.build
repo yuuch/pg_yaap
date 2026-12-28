@@ -78,6 +78,18 @@ if pg_has_icu
         break
       endif
     endforeach
+    if pg_icu_inc_args.length() == 0
+      brew = find_program('brew', required: false)
+      if brew.found()
+        icu_prefix_res = run_command(brew, '--prefix', 'icu4c', check: false)
+        if icu_prefix_res.returncode() == 0
+          brew_icu_inc = join_paths(icu_prefix_res.stdout().strip(), 'include')
+          if fs.is_file(join_paths(brew_icu_inc, 'unicode', 'ucol.h'))
+            pg_icu_inc_args = ['-isystem', brew_icu_inc]
+          endif
+        endif
+      endif
+    endif
   endif
 endif
 

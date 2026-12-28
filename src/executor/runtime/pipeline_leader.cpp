@@ -421,7 +421,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		/* Return from the lambda, then restore PG exception stacks at END_TRY. */
 		success = yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
 		if (wait_event_id == 0)
-			wait_event_id = WaitEventExtensionNew("pg_yaap leader");
+			wait_event_id = yaap::postgres::InvokePgKernelCall([]() {
+				return WaitEventExtensionNew("pg_yaap leader");
+			});
 		cleanup.wait_event_id = wait_event_id;
 
 		const int bgworker_count = pg_yaap::GetExecRuntimeConfig().parallel_max_workers;
