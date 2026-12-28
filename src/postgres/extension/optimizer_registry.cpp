@@ -5,6 +5,7 @@ extern "C" {
 #include "nodes/makefuncs.h"
 #include "nodes/pg_list.h"
 #include "optimizer/optimizer.h"
+#include "storage/ipc.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
@@ -90,6 +91,37 @@ MaybeResetOptimizerPlanCacheMemoryContext() noexcept
 	}
 }
 
+static bool g_optimizer_registry_exit_hook_registered = false;
+
+static void
+ReleaseOptimizerPlansOnExit(int /*code*/, Datum /*arg*/)
+{
+	/* Release plan objects and any pfree() calls into g_optimizer_plan_cache_mcxt
+	 * while CacheMemoryContext is still alive so static destructors at
+	 * __cxa_finalize become no-ops. */
+	try
+	{
+		BundleMap drained;
+		drained.swap(OptimizerPlans());
+		drained.clear();
+		MaybeResetOptimizerPlanCacheMemoryContext();
+	}
+	catch (...)
+	{
+	}
+}
+
+static void
+EnsureOptimizerRegistryExitHook()
+{
+	if (g_optimizer_registry_exit_hook_registered)
+		return;
+	yaap::postgres::InvokePgKernelCall([]() {
+		before_shmem_exit(ReleaseOptimizerPlansOnExit, (Datum) 0);
+	});
+	g_optimizer_registry_exit_hook_registered = true;
+}
+
 static uint64_t g_next_plan_id = 1;
 
 static RegisteredOptimizerPlan *
@@ -157,6 +189,7 @@ RegisterOwnedOptimizerPlan(std::unique_ptr<RegisteredOptimizerPlan> owned_plan,
 	if (!owned_plan)
 		return 0;
 	const uint64_t plan_id = g_next_plan_id;
+	EnsureOptimizerRegistryExitHook();
 	if (owner_mcxt == nullptr)
 	{
 		auto &plans = OptimizerPlans();
