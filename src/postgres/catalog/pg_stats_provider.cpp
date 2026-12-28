@@ -131,8 +131,8 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 	ErrorData *volatile fatal_edata = nullptr;
 	bool volatile fatal_err = false;
 	int volatile fatal_sqlstate = ERRCODE_OUT_OF_MEMORY;
-	Datum parsed = 0;
-	bool ok = false;
+	Datum volatile parsed = 0;
+	bool volatile ok = false;
 	PG_TRY();
 	{
 		Oid input_func = InvalidOid;
@@ -203,8 +203,8 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 		case FLOAT8OID:    out = DatumGetFloat8(value); return std::isfinite(out);
 		case NUMERICOID:
 		{
-			double converted = 0.0;
-			bool ok = false;
+			double volatile converted = 0.0;
+			bool volatile ok = false;
 			MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 			ErrorData *volatile fatal_edata = nullptr;
 			bool volatile fatal_err = false;

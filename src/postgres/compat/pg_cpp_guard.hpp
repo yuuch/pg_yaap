@@ -42,7 +42,7 @@ namespace yaap::postgres {
  * of CopyErrorData()'s allocations and reparenting it to ErrorContext before
  * ReThrowError() avoids fragile field-by-field ErrorData cloning.
  */
-inline ErrorData *
+__attribute__((noinline)) inline ErrorData *
 CaptureErrorDataInOwnContext() noexcept
 {
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
