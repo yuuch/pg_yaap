@@ -1,6 +1,6 @@
 # TPC-H SF10 (`tpch`, ~13 GB)
 
-> Back to [Benchmark Index](README.md) · Historical tuning logs (`9dc8889`): [`pg_yaap` Tuning](pg_yaap_tpch_sf10_tuning.md) · [`pg_duckdb` Tuning](pg_duckdb_tpch_sf10_tuning.md)
+> Back to [Benchmark Results](README.md)
 
 ## Methodology & Configurations
 
@@ -9,10 +9,10 @@ Dataset: `tpch` SF10 native PostgreSQL UTF8 heap (`lineitem` ~60M rows, 8 tables
 **Independently tuned comparison:** `pg_yaap` (updated at `8dc2be5`, PR #261, `-Dbuildtype=release`, `-O3`, `yaap_llvmjit` enabled) and previously measured `pg_duckdb v1.2.2` (DuckDB `v2.0.1`) report warm-cache totals under each engine's **independently tuned configuration** — PostgreSQL server and engine parameters are **not identical** across the two engines:
 
 - **`pg_yaap` (`7.39 s` prewarmed `w=12`, PR #261; earlier post-fix run: `7.36 s`; historical `9dc8889`: `8.80 s` `warm2` / `8.41 s` `best2`):**
-  `shared_buffers=16GB` (all 8 tables / `1,677,706` blocks explicitly prewarmed via `pg_prewarm(oid, 'buffer')`), `max_parallel_workers=16`, `max_parallel_workers_per_gather=16`, `max_worker_processes=64`, `io_method=worker`, `io_workers=3`, `io_combine_limit=1MB`, `effective_io_concurrency=128`, `pg_yaap.parallel_max_workers=12`, `pg_yaap.memory_limit='8GB'`, `pg_yaap.numeric_mode='bounded'`, `warmup + 2 runs` via `docker/tpch/run_tpch.sh --yaap-only`.
+  `shared_buffers=16GB` (all 8 tables / `1,677,706` blocks explicitly prewarmed via `pg_prewarm(oid, 'buffer')`), `max_parallel_workers=16`, `max_parallel_workers_per_gather=16`, `max_worker_processes=64`, `io_method=worker`, `io_workers=3`, `io_combine_limit=1MB`, `effective_io_concurrency=128`, `pg_yaap.parallel_max_workers=12`, `pg_yaap.memory_limit='8GB'`, `pg_yaap.numeric_mode='bounded'`.
   - Fixing `LogicalOptimizer::Optimize` to run `FILTER_PUSHDOWN` when `shape.has_join_conditions` is true (without requiring a top-level `WHERE` / `LOGICAL_FILTER`) reduced Q13 from `845.02 ms` (`w=12` pre-fix) to `465.44 ms` (`458.66 ms` in the earlier post-fix run), unlocking vectorized `SeqScan` filtering for `o_comment NOT LIKE '%special%requests%'` and `EAGER_AGGREGATION` on `orders` (exact match with native PostgreSQL).
 - **`pg_duckdb v1.2.2` (`58.47 s` `warm2` / `57.80 s` `best2`, previously measured on the same host):**
-  `shared_buffers=512MB`, `max_parallel_workers=32`, `max_worker_processes=96`, `io_method=sync`, `duckdb.max_memory=12288`, `duckdb.threads=10`, `duckdb.max_workers_per_postgres_scan=14`, `duckdb.threads_for_postgres_scan=2`, `preserve_insertion_order=false`, `scheduler_process_partial=true` ([pg_duckdb_tpch_sf10_tuning.md](pg_duckdb_tpch_sf10_tuning.md)).
+  `shared_buffers=512MB`, `max_parallel_workers=32`, `max_worker_processes=96`, `io_method=sync`, `duckdb.max_memory=12288`, `duckdb.threads=10`, `duckdb.max_workers_per_postgres_scan=14`, `duckdb.threads_for_postgres_scan=2`, `preserve_insertion_order=false`, `scheduler_process_partial=true`.
 - *Controlled same-server historical baseline (`9dc8889`, `4GB shared_buffers`, `12` workers, `io_workers=32`):* `pg_yaap 13.12 s` vs `pg_duckdb 62.16 s` (`4.74×`). `PostgreSQL 18.3` below uses that same `4GB SB / 12w` controlled server baseline with a **`30 s` `statement_timeout`** (`3 × 30 s` timeouts on `Q02, Q17, Q20`).
 
 ---
@@ -57,10 +57,3 @@ Dataset: `tpch` SF10 native PostgreSQL UTF8 heap (`lineitem` ~60M rows, 8 tables
 | **Comparison vs `pg_duckdb` / PG (`30 s` cap)** | **`7.91×`** vs `pg_duckdb` (`warm2`) | `57797.09` (`57.80 s` `best2`) | `145995.72+` (`146.00 s+`, `3 × 30 s` TO) | `8412.05` (`8.41 s` `best2`, `6.65×` `warm2`) |
 
 > Note: On the updated `tpch-heap-sf10` dataset, `Q11` returns `0` rows due to the dataset's `0.0001` threshold; `Q13` was re-verified for exact row-for-row match against native PostgreSQL.
-
-## Worker Parallelism Sweep (`tpch-heap-sf10`, pre-fix `2e43295`, `ms`)
-
-| Config | `w=7` | `w=8` | `w=10` | `w=12` | `w=14` | `w=12` (post-fix `8dc2be5`) |
-|---|---:|---:|---:|---:|---:|---:|
-| Total (`22/22`) | 10,167.67 | 9,447.38 | 8,247.26 | 7,748.99 | 7,850.89 | **7,360.86 / 7,394.62** |
-| Q13 | 1,045.49 | 1,076.72 | 869.00 | 845.02 | 780.94 | **458.66 / 465.44** |

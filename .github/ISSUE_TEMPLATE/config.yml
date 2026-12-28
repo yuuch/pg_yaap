@@ -6,6 +6,6 @@ contact_links:
   - name: Configuration & GUC Reference
     url: https://github.com/yuuch/pg_yaap/blob/main/docs/configuration.md
     about: Complete reference for pg_yaap.* GUCs (routing_mode, numeric_mode, memory limits, tracing)
-  - name: Benchmarks & Reproduction Guide
+  - name: Benchmark Results
     url: https://github.com/yuuch/pg_yaap/blob/main/docs/benchmarks/README.md
-    about: TPC-H / TPC-DS benchmark methodology and reproduction scripts
+    about: TPC-H and TPC-DS benchmark results on native PostgreSQL heap tables

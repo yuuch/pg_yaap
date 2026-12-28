@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check [`docs/quick-start.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/quick-start.md), [`docs/docker.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/docker.md), and [`docs/offline-linux-build.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/offline-linux-build.md) before filing.
+        Check [`docs/quick-start.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/quick-start.md) and [`docs/docker.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/docker.md) before filing.
 
   - type: dropdown
     id: install_method
@@ -16,7 +16,6 @@ body:
         - Meson source build (with LLVM JIT)
         - Meson source build (-Djit=disabled)
         - Docker image
-        - Offline Linux build
         - Other
       default: 0
     validations:

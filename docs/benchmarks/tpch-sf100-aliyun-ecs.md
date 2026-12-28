@@ -1,6 +1,6 @@
 # TPC-H SF100 on Aliyun ECS: Native PostgreSQL Heap Benchmark
 
-[中文报告](tpch-sf100-aliyun-ecs.zh.md) · [Benchmark index](README.md) · [Four-pass script](../../scripts/bench_sf100_4pass.sh)
+[中文报告](tpch-sf100-aliyun-ecs.zh.md) · [Benchmark results](README.md)
 
 Project-run comparison of `pg_yaap` and `pg_duckdb` on the same unindexed native PostgreSQL UTF8 heap dataset (not an audited TPC result). All four runs completed 22/22 queries within a `300s` per-statement timeout; completion does not verify result-set equivalence.
 
@@ -30,28 +30,6 @@ Each of the four passes starts PostgreSQL in a fresh disposable container over t
 | Concurrency | `parallel_max_workers=56` (`leader_participation=on` in `v0.0.4`, later removed) | `threads=64`, `max_workers_per_postgres_scan=16`, `threads_for_postgres_scan=16` |
 | Memory limit | `pg_yaap.memory_limit='64GB'` (shared payload budget) | `duckdb.max_memory=49152` (48 GiB; different semantics) |
 | Mode | `pg_yaap.enabled=on`, `pg_yaap.jit=auto` | `duckdb.force_execution=true` |
-
-### `pg_duckdb` Q01 Parameter Sweep (`shared_buffers=136GB`, `io_method=sync`, `max_memory=49152`)
-
-The initial `180s` timeout was too short for cold Q01 (`243.09 s` on YAAP). At `60/16/16` (`46.57 s`), Q01 reported 16 parallel PG scan workers and cumulative thread times of `707.19 s` Table Scan, `24.21 s` Hash Group By, and `11.48 s` Projections (not wall-clock). The sweep selected `64/16/16` (not proven workload-optimal):
-
-| Rank | `threads` | `scan_workers` | `scan_threads` | Q01 time |
-|---:|---:|---:|---:|---:|
-| **#1 (selected)** | **64** | **16** | **16** | **`45.82 s`** *(repeat: `40.91 s`)* |
-| #2 | 64 | 48 | 16 | `47.85 s` |
-| #3 | 64 | 8 | 16 | `48.11 s` |
-| #4 | 64 | 32 | 16 | `49.05 s` |
-| #5 | 32 | 16 | 16 | `49.48 s` |
-| #6 | 64 | 64 | 16 | `50.76 s` |
-| #7 | 64 | 16 | 8 | `51.19 s` |
-| #8 | 32 | 32 | 32 | `51.67 s` |
-| #9 | 64 | 64 | 32 | `52.92 s` |
-| #10 | 64 | 64 | 48 | `55.28 s` |
-| #11 | 64 | 64 | 64 | `55.29 s` |
-| #12 | 64 | 16 | 4 | `65.63 s` |
-| Timeout | 64 | 0 | 16 | `> 180 s` |
-
-Other initial points: `48/16/12` → `49.15 s`; `60/16` with `scan_threads=12/16/24/32` → `50.22 / 48.51 / 49.13 / 51.54 s`.
 
 ## Complete Query Results (`ms`)
 
@@ -94,14 +72,4 @@ Other initial points: `48/16/12` → `49.15 s`; `60/16` with `scan_threads=12/16
 
 - Cold Q01 took ~`243 s` on both engines (storage I/O bound); Q01–Q03 represent `85.9%` of YAAP's cold total (`356.40 s`), while Q04–Q22 took `58.51 s` on YAAP vs `686.70 s` on `pg_duckdb` (`11.74×`).
 - Q01's `pg_duckdb` profile shows high cumulative scan time, though isolating scan integration, tuple conversion, synchronization, plan differences, and parallelism requires further profiling; Q17's ratio alone does not establish cause.
-- The original four raw JSON logs are not checked into the repo. The runner does not verify result sets, check every query's engine, or guard against unchecked exit status / missing timing lines parsed as zero; see [testing](../testing.md) for differential correctness suites.
-
-## Reproduction
-
-> **Warning:** Dedicated test host and isolated `PGDATA` only. The script restarts PG, runs `DROP EXTENSION ... CASCADE`, may drop host caches, initializes/imports data, clears its temp dir, and uses `seccomp=unconfined` for some containers (warns below `280 GiB` free).
-
-All recorded settings are defaults in [`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh) (append `SKIP_LOAD=1` to reuse existing data; `main` is mutable and not the historical binary):
-
-```bash
-IMAGE=ghcr.io/yuuch/pg_yaap:main BASE_DIR="$PWD/yaap_sf100_bench" ./scripts/bench_sf100_4pass.sh
-```
+- The original four raw JSON logs are not checked into the repo. The timing run did not verify result-set equivalence; see [Testing](../testing.md) for differential correctness suites.

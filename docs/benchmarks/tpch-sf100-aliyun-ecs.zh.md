@@ -1,6 +1,6 @@
 # TPC-H SF100 阿里云 ECS 四趟对比测试报告
 
-> [English report](tpch-sf100-aliyun-ecs.md) · 返回 [Benchmark Index](README.md) · 复现脚本：[`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh)
+> [English report](tpch-sf100-aliyun-ecs.md) · 返回 [Benchmark results](README.md)
 
 项目自测报告（非 TPC 审计结果），在同一份无二级索引的 PostgreSQL 原生 UTF-8 堆表上对比 `pg_yaap` 与 `pg_duckdb`。四趟均在 `300s` 超时内完成 `22/22`；脚本 PASS 仅表示无报错/超时，不验证结果集正确性。
 
@@ -30,28 +30,6 @@
 | 并发参数 | `parallel_max_workers=56`（`v0.0.4` 含已移除的 `leader_participation=on`） | `threads=64`、`max_workers_per_postgres_scan=16`、`threads_for_postgres_scan=16` |
 | 内存限制 | `pg_yaap.memory_limit='64GB'`（共享算子载荷预算） | `duckdb.max_memory=49152`（48 GiB，语义不同） |
 | 模式开关 | `pg_yaap.enabled=on`、`pg_yaap.jit=auto` | `duckdb.force_execution=true` |
-
-### `pg_duckdb` Q01 扫档（`shared_buffers=136GB`, `io_method=sync`, `max_memory=49152`）
-
-初始 `180s` 超时低于冷盘 Q01 耗时（`243.09 s`），遂统一调至 `300s`。`60/16/16` 下 Q01（`46.57 s`）开启 16 个 PG 并行扫描 worker，累计线程时间为 `Table Scan 707.19s`、`Hash Group By 24.21s`、`Projection 11.48s`（非墙钟耗时）。扫档选出 `64/16/16`（仅基于 Q01，不保证全局最优）：
-
-| 排名 | `threads` | `scan_workers` | `scan_threads` | Q01 耗时 |
-|---:|---:|---:|---:|---:|
-| **#1（选定）** | **64** | **16** | **16** | **`45.82 s`** *(复测 `40.91 s`)* |
-| #2 | 64 | 48 | 16 | `47.85 s` |
-| #3 | 64 | 8 | 16 | `48.11 s` |
-| #4 | 64 | 32 | 16 | `49.05 s` |
-| #5 | 32 | 16 | 16 | `49.48 s` |
-| #6 | 64 | 64 | 16 | `50.76 s` |
-| #7 | 64 | 16 | 8 | `51.19 s` |
-| #8 | 32 | 32 | 32 | `51.67 s` |
-| #9 | 64 | 64 | 32 | `52.92 s` |
-| #10 | 64 | 64 | 48 | `55.28 s` |
-| #11 | 64 | 64 | 64 | `55.29 s` |
-| #12 | 64 | 16 | 4 | `65.63 s` |
-| 超时 | 64 | 0 | 16 | `> 180 s` |
-
-首轮补充点：`48/16/12` → `49.15 s`；`60/16` 搭配 `scan_threads=12/16/24/32` → `50.22 / 48.51 / 49.13 / 51.54 s`。
 
 ## 全量 22 条查询成绩（`ms`）
 
@@ -94,14 +72,4 @@
 
 - **全预热（Warm）：** `pg_yaap` `50.80 s` vs `pg_duckdb` `806.50 s`（**`15.88×`**，几何均值 `11.40×`），突出查询包括 Q17（`113.43×`）、Q08（`33.07×`）、Q21（`27.68×`）、Q01（`27.13×`）、Q05（`24.28×`）。
 - **冷启动（Cold）：** Q01 两者均约 `243 s`（共享磁盘 I/O 瓶颈）；Q01–Q03 占 `pg_yaap` 冷启动总耗时的 `85.9%`（`356.40 s`），Q04–Q22 则为 `58.51 s` vs `686.70 s`（`11.74×`）。
-- **剖析局限：** Q01 profile 中扫描路径累计算子时间高，但扫描集成、元组转换、同步、执行计划与并行效率各自占比需进一步剖析，不能仅据此推断 Q17 差异原因；仓库未保留四份原始 JSON 日志，脚本亦未做结果集正确性校验（差分测试见[测试指南](../testing.md)）。
-
-## 复现方式
-
-> **警告：** 仅在专用测试机和隔离 `PGDATA` 上运行。脚本会重启 PG、执行 `DROP EXTENSION ... CASCADE`、清理宿主机页缓存、初始化/导数并清空临时目录；部分容器使用 `seccomp=unconfined`（可用空间低于 `280 GiB` 会警告）。
-
-上述参数均为 [`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh) 默认值（复用已有数据时追加 `SKIP_LOAD=1`；`main` 为可变开发镜像，不保证复现历史 `v0.0.4` 二进制）：
-
-```bash
-IMAGE=ghcr.io/yuuch/pg_yaap:main BASE_DIR="$PWD/yaap_sf100_bench" ./scripts/bench_sf100_4pass.sh
-```
+- **剖析局限：** Q01 profile 中扫描路径累计算子时间高，但扫描集成、元组转换、同步、执行计划与并行效率各自占比需进一步剖析，不能仅据此推断 Q17 差异原因；仓库未保留四份原始 JSON 日志，计时运行亦未做结果集正确性校验（差分测试见[测试指南](../testing.md)）。
