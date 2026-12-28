@@ -147,6 +147,8 @@ struct PipelineSharedControl
 	pg_atomic_uint32 next_partition_probe_arena_id;
 	/* Logical reservations for simultaneously resident hybrid initial batches. */
 	pg_atomic_uint64 hybrid_resident_bytes;
+	/* Set to 1 once spill_fileset has been initialized via SharedFileSetInit(). */
+	uint8            spill_fileset_initialized;
 	/* Query-scoped spill namespace; initialized by the leader in DSM. */
 	SharedFileSet    spill_fileset;
 };
