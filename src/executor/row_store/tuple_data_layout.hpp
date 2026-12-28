@@ -357,7 +357,7 @@ void     TupleDataLayoutSeal(TupleDataLayoutSpec *spec);
 void     TupleDataLayoutEnableValidity(TupleDataLayoutSpec *spec);
 
 uint32_t TupleDataLayoutSerializedBytes(const TupleDataLayoutSpec &spec) noexcept;
-void     TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes) noexcept;
+void     TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes);
 
 static inline uint32_t
 TupleDataLayoutValidityStorageWidth(const TupleDataLayout *layout) noexcept

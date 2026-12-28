@@ -10,10 +10,10 @@
  */
 
 #include <algorithm>
-#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -48,6 +48,20 @@ public:
 		: arena_(yaap::core::kMaxCompiledPlanBytes, res)
 	{
 		(void) arena_.ReserveHeader<pipeline::CompiledPlanHeader>();
+	}
+
+	inline void RequirePipelineId(uint32_t pid, const char *fn) const
+	{
+		if (pid >= pipelines_.size()) [[unlikely]]
+			throw std::logic_error(std::string("PipelineGraphBuilder::") + fn +
+			                       ": pipeline id out of range");
+	}
+
+	inline void RequireMetaPipelineId(uint32_t meta_id, const char *fn) const
+	{
+		if (meta_id >= meta_pipelines_.size()) [[unlikely]]
+			throw std::logic_error(std::string("PipelineGraphBuilder::") + fn +
+			                       ": meta pipeline id out of range");
 	}
 
 	yaap::core::CompiledPlanArenaBuilder &arena() noexcept { return arena_; }
@@ -114,9 +128,9 @@ public:
 	uint32_t CreateChildSourcePipeline(uint32_t base_pid,
 	                                   const pipeline::OpDescriptor &source_desc)
 	{
-		assert(base_pid < pipelines_.size());
+		RequirePipelineId(base_pid, "CreateChildSourcePipeline");
 		const uint32_t meta_id = pipelines_[base_pid].draft_meta_id;
-		assert(meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(meta_id, "CreateChildSourcePipeline");
 		auto &meta = meta_pipelines_[meta_id];
 
 		const uint32_t child_pid = static_cast<uint32_t>(pipelines_.size());
@@ -163,14 +177,14 @@ public:
 	{
 		if (branch_pids.size() < 2)
 			return;
-		assert(branch_pids[0] < pipelines_.size());
+		RequirePipelineId(branch_pids[0], "MergeMetaPipelinesIntoFirst");
 		const uint32_t dst_meta_id = pipelines_[branch_pids[0]].draft_meta_id;
-		assert(dst_meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(dst_meta_id, "MergeMetaPipelinesIntoFirst");
 		auto &dst_meta = meta_pipelines_[dst_meta_id];
 
 		for (size_t i = 1; i < branch_pids.size(); ++i)
 		{
-			assert(branch_pids[i] < pipelines_.size());
+			RequirePipelineId(branch_pids[i], "MergeMetaPipelinesIntoFirst");
 			const uint32_t src_meta_id = pipelines_[branch_pids[i]].draft_meta_id;
 			if (src_meta_id == dst_meta_id || src_meta_id >= meta_pipelines_.size())
 				continue;
@@ -186,9 +200,9 @@ public:
 
 	const std::vector<uint32_t> &MetaPipelineMembers(uint32_t pid) const
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "MetaPipelineMembers");
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		assert(meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(meta_id, "MetaPipelineMembers");
 		return meta_pipelines_[meta_id].pipelines;
 	}
 
@@ -241,13 +255,13 @@ public:
 
 	DraftPipeline &Pipeline(uint32_t pid)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "Pipeline");
 		return pipelines_[pid];
 	}
 
 	const DraftPipeline &Pipeline(uint32_t pid) const
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "Pipeline");
 		return pipelines_[pid];
 	}
 
@@ -260,7 +274,8 @@ public:
 	 * `MergeMetaPipelinesIntoFirst` retain each branch's original dependencies. */
 	void AddDependency(uint32_t consumer_pid, uint32_t producer_pid)
 	{
-		assert(consumer_pid < pipelines_.size() && producer_pid < pipelines_.size());
+		RequirePipelineId(consumer_pid, "AddDependency");
+		RequirePipelineId(producer_pid, "AddDependency");
 		const uint32_t consumer_meta = pipelines_[consumer_pid].draft_meta_id;
 		const uint32_t producer_meta = pipelines_[producer_pid].draft_meta_id;
 		if (consumer_meta == producer_meta)
@@ -274,7 +289,7 @@ public:
 
 	void AddGateChannel(uint32_t pid, pipeline::SharedChannelId cid)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "AddGateChannel");
 		if (cid == pipeline::kInvalidRuntimeId)
 			return;
 		auto &gc = pipelines_[pid].gate_channels;
@@ -291,9 +306,9 @@ public:
 	                                   uint32_t max_workers,
 	                                   uint8_t flags)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "SetMetaPipelineConcurrencyCap");
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		assert(meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(meta_id, "SetMetaPipelineConcurrencyCap");
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
 			DraftPipeline &mp = pipelines_[member_pid];
@@ -334,7 +349,7 @@ public:
 		bool needs_channel = false,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "AppendMidOp");
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = needs_channel
 			? AllocChannel(desc.operator_id, payload_kind)
@@ -345,12 +360,14 @@ public:
 
 	void AppendMidOpPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "AppendMidOpPrebuilt");
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		assert(meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(meta_id, "AppendMidOpPrebuilt");
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
-			assert(!pipelines_[member_pid].has_sink);
+			if (pipelines_[member_pid].has_sink) [[unlikely]]
+				throw std::logic_error(
+					"PipelineGraphBuilder::AppendMidOpPrebuilt: pipeline already has sink");
 			pipelines_[member_pid].ops.push_back(desc);
 		}
 	}
@@ -360,7 +377,7 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "SetSink");
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
@@ -369,12 +386,14 @@ public:
 
 	void SetSinkPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		assert(pid < pipelines_.size());
+		RequirePipelineId(pid, "SetSinkPrebuilt");
 		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
-		assert(meta_id < meta_pipelines_.size());
+		RequireMetaPipelineId(meta_id, "SetSinkPrebuilt");
 		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
 		{
-			assert(!pipelines_[member_pid].has_sink);
+			if (pipelines_[member_pid].has_sink) [[unlikely]]
+				throw std::logic_error(
+					"PipelineGraphBuilder::SetSinkPrebuilt: pipeline already has sink");
 			pipelines_[member_pid].sink = desc;
 			pipelines_[member_pid].has_sink = true;
 		}
@@ -385,7 +404,7 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		assert(producer_pid < pipelines_.size());
+		RequirePipelineId(producer_pid, "EmitPipelineBreaker");
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;

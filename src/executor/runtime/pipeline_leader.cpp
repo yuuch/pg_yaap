@@ -442,15 +442,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		dsa = state->runtime_dsa;
 		queue = DsmTaskQueue::AttachInPlace(queue_buf);
 
+		if (control == nullptr || dsa == nullptr || queue == nullptr ||
+		    control->magic != PIPELINE_DSM_MAGIC || control->leader_pid != MyProcPid) [[unlikely]]
+			return FailEarly(failure_reason, "pg_yaap: invalid runtime DSM control state", cleanup, state);
+
 		cleanup.control = control;
 		yaap::core::decimal_special::ScopedAttach decimal_special_scope(
 			pipeline::DecimalSpecialSharedFlag(control));
-
-		Assert(control != nullptr);
-		Assert(dsa != nullptr);
-		Assert(queue != nullptr);
-		Assert(control->magic == PIPELINE_DSM_MAGIC);
-		Assert(control->leader_pid == MyProcPid);
 
 		const bool dest_needs_pre_parallel_startup =
 			(queryDesc->dest != nullptr &&
