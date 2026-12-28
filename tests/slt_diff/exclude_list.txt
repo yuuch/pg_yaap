@@ -19,6 +19,7 @@ duckdb/test/sql/join/mark/simplifier_results.test
 duckdb/test/sql/transactions/test_index_large_aborted_append.test
 duckdb/test/sql/transactions/test_index_rollback_flushed_data.test
 duckdb/test/sql/catalog/nested_schema/drop_nested_schema.test
+duckdb/test/sql/catalog/nested_schema/nested_constraints.test
 duckdb/test/sql/storage/attach/attach_autocheckpoint_propagation.test
 duckdb/test/sql/index/art/create_drop/test_art_create_concurrently.test
 
