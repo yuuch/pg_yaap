@@ -3,10 +3,12 @@
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -213,6 +215,83 @@ PushFilterIntoComparisonJoin(FilterPushdownJoinContext &ctx,
 	CollectOutputTables(join->children[1].get(), right_tables);
 
 	const auto push_policy = GetJoinConditionPushPolicy(*join_plan);
+
+	/*
+	 * For a flattened INNER LOGICAL_DELIM_JOIN (null_keys_match = true), every
+	 * equality condition `left_col = right_col` represents IS NOT DISTINCT FROM,
+	 * so any outer WHERE predicate that only references left tables and those
+	 * matched delim columns can rewrite `right_col -> left_col` and push down
+	 * to the left side (evaluating expensive predicates once per outer row
+	 * instead of once per expanded delim/cross-product row).
+	 */
+	if (join_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+		join->join_type == JOIN_INNER &&
+		join->null_keys_match &&
+		!join->dependent)
+	{
+		std::map<BindingKey, ColumnBinding> delim_to_left;
+		auto try_record_eq = [&](const BoundColumnRefExpression *a,
+								 const BoundColumnRefExpression *b) {
+			if (!a || !b ||
+				!a->return_type.IsValid() ||
+				!a->return_type.ExactEquals(b->return_type) ||
+				a->return_type.IsFloatingPoint() ||
+				a->return_type.id == core::LogicalTypeId::VARNUMERIC)
+			{
+				return;
+			}
+			const bool a_left = left_tables.count(a->binding.table_index.index) > 0;
+			const bool b_right = right_tables.count(b->binding.table_index.index) > 0;
+			const bool b_left = left_tables.count(b->binding.table_index.index) > 0;
+			const bool a_right = right_tables.count(a->binding.table_index.index) > 0;
+			if (a_left && b_right)
+				delim_to_left.emplace(ToBindingKey(b->binding), a->binding);
+			else if (b_left && a_right)
+				delim_to_left.emplace(ToBindingKey(a->binding), b->binding);
+		};
+		for (const auto &cond : join->conditions)
+		{
+			if (!cond || cond->type != ExpressionType::BOUND_FUNCTION)
+				continue;
+			const auto *fn = static_cast<const BoundFunctionExpression *>(cond.get());
+			if (fn->function_name != "=" || fn->children.size() != 2 ||
+				!fn->children[0] || !fn->children[1] ||
+				fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+				fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
+			{
+				continue;
+			}
+			try_record_eq(
+				static_cast<const BoundColumnRefExpression *>(fn->children[0].get()),
+				static_cast<const BoundColumnRefExpression *>(fn->children[1].get()));
+		}
+		if (!delim_to_left.empty())
+		{
+			for (auto &expr : filter->expressions)
+			{
+				if (!expr)
+					continue;
+				std::set<BindingKey> refs;
+				CollectExpressionBindings(expr.get(), refs);
+				bool uses_delim = false;
+				bool all_left_or_delim = true;
+				for (const auto &rk : refs)
+				{
+					if (left_tables.count(rk.first) > 0)
+						continue;
+					if (delim_to_left.count(rk) > 0)
+					{
+						uses_delim = true;
+						continue;
+					}
+					all_left_or_delim = false;
+					break;
+				}
+				if (uses_delim && all_left_or_delim)
+					RemapExpressionBindings(expr.get(), delim_to_left);
+			}
+		}
+	}
 
 	std::vector<std::unique_ptr<Expression>> keep_filters;
 	std::vector<std::unique_ptr<Expression>> left_filters;
