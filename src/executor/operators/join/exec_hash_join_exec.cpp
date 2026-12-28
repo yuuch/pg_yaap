@@ -85,7 +85,17 @@ ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
 		{
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			if (PipelineCancelRequested(ctx))
+			{
+				const uint32_t arena_id = segment->arena_id;
+				const uint32_t segment_id = segment->segment_id;
+				yaap::postgres::InvokePgCleanupNoThrow([arena_id, segment_id]() {
+					elog(WARNING,
+					     "pg_yaap: hash join chain retire canceled with segment %u.%u still pinned",
+					     arena_id,
+					     segment_id);
+				});
 				break;
+			}
 			if (!discard_resident || ++attempts >= 100000)
 				YAAP_ERROR("pg_yaap: hash join segmented chain retire failed");
 			ctx.PollLeaderWork();
