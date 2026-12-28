@@ -603,6 +603,69 @@ TestOptimizerRewriteInvariants()
 		assert(!found_get->filters.empty());
 	}
 
+	/* 1b. Regression: JOIN ON single-table predicate pushdown with NO WHERE clause (shape.has_filter == false).
+	 *     TPC-H Q13 shape: customer LEFT JOIN orders ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%'.
+	 *     LogicalOptimizer must still run FilterPushdown when shape.has_join_conditions is true so the RHS predicate
+	 *     pushes into LogicalGet::filters instead of staying as a row-by-row residual join condition. */
+	{
+		auto left = make_get(1, "customer", 1);
+		auto right = make_get(2, "orders", 2);
+		right->output_names[1] = "o_comment";
+		right->output_types[1] = yaap::ColumnTypeInfo{LogicalType::Varchar()};
+
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT);
+		join->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"customer", "customer_c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"orders", "orders_c0", LogicalType::Integer())));
+		auto not_like = std::make_unique<yaap::BoundFunctionExpression>("not_like");
+		not_like->return_type = LogicalType::Boolean();
+		not_like->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+			"orders", "o_comment", LogicalType::Varchar()));
+		not_like->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("%special%requests%")));
+		join->conditions.push_back(std::move(not_like));
+		join->children.push_back(std::move(left));
+		join->children.push_back(std::move(right));
+
+		MockStats stats;
+		yaap::LogicalOptimizer opt(&stats);
+		auto out = opt.Optimize(std::move(join));
+		assert(out != nullptr);
+
+		const yaap::LogicalGet *orders_get = nullptr;
+		const yaap::LogicalComparisonJoin *left_join = nullptr;
+		std::vector<const yaap::LogicalOperator *> stack{out.get()};
+		while (!stack.empty())
+		{
+			const auto *cur = stack.back();
+			stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_GET)
+			{
+				const auto *lg = static_cast<const yaap::LogicalGet *>(cur);
+				if (lg->table_name == "orders")
+					orders_get = lg;
+			}
+			else if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+			{
+				const auto *cj = static_cast<const yaap::LogicalComparisonJoin *>(cur);
+				if (cj->join_type == yaap::JOIN_LEFT)
+					left_join = cj;
+			}
+			for (const auto &ch : cur->children)
+				stack.push_back(ch.get());
+		}
+		assert(orders_get != nullptr);
+		assert(left_join != nullptr);
+		assert(left_join->conditions.size() == 1);
+		assert(orders_get->filters.size() == 1);
+	}
+
 	/* 2. Inner Join + PredicatePropagation:
 	 *    big_fact INNER JOIN small_dim ON big_fact.c0 = small_dim.c0 WHERE small_dim.c0 = 7
 	 *    Verify optimizer preserves both tables and produces valid join plan with cardinality stats. */
