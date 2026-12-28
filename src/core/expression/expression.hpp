@@ -703,7 +703,7 @@ TryParseLimitConstantUInt64(const yaap::Expression *expr, uint64_t &out) noexcep
 		if (c.val.HasInt128())
 			raw = c.val.GetInt128();
 		else if (c.val.HasInt64())
-			raw = WideIntFromInt64(c.val.GetInt64());
+			raw = DecimalWiden(c.val.GetInt64());
 		else
 			return TryParseLimitUInt64Text(c.Text(), out);
 

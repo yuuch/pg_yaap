@@ -188,8 +188,13 @@ YaapSegmentedTdcSpill(const TupleDataCollection *tdc, YaapSpillStore *store,
 		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
 	const size_t row_bytes = static_cast<size_t>(row_count) * tdc->row_width;
 	const size_t payload_bytes = row_bytes + heap_used;
-	unsigned char *payload = static_cast<unsigned char *>(
-		MemoryContextAlloc(CurrentMemoryContext, payload_bytes > 0 ? payload_bytes : 1));
+	const size_t alloc_bytes = payload_bytes > 0 ? payload_bytes : 1;
+	unsigned char *payload = yaap::postgres::InvokePgKernelCall([&]() {
+		const int flags = (alloc_bytes > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
+		return static_cast<unsigned char *>(
+			MemoryContextAllocExtended(CurrentMemoryContext, alloc_bytes, flags));
+	});
+	yaap::postgres::ScopedPallocPtr<unsigned char> payload_guard(payload);
 	if (row_bytes > 0)
 		std::memcpy(payload, tdc->rows, row_bytes);
 	if (heap_used > 0)
@@ -199,7 +204,6 @@ YaapSegmentedTdcSpill(const TupleDataCollection *tdc, YaapSpillStore *store,
 		tdc->heap_capacity, row_count, heap_used,
 		TdcChecksum(payload, payload_bytes)};
 	store->WriteBlock(&header, sizeof(header), payload, payload_bytes, extent);
-	pfree(payload);
 	return true;
 }
 
@@ -210,21 +214,33 @@ YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
 	if (store == nullptr || context == nullptr || extent.bytes < sizeof(YaapTdcSpillImageHeader))
 		return nullptr;
 	MemoryContext old_context = MemoryContextSwitchTo(context);
+	struct RestoreMcxtGuard {
+		MemoryContext old;
+		~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(old); }
+	} restore_guard{old_context};
 	YaapTdcSpillImageHeader header{};
 	const size_t payload_bytes = extent.bytes - sizeof(header);
-	void *payload = MemoryContextAlloc(context, payload_bytes > 0 ? payload_bytes : 1);
+	const size_t payload_alloc = payload_bytes > 0 ? payload_bytes : 1;
+	void *payload = yaap::postgres::InvokePgKernelCall([&]() {
+		const int flags = (payload_alloc > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
+		return MemoryContextAllocExtended(context, payload_alloc, flags);
+	});
+	yaap::postgres::ScopedPallocPtr<void> payload_guard(payload);
 	store->ReadBlock(extent, &header, sizeof(header), payload, payload_bytes);
 	if (header.magic != kTdcSpillMagic || header.version != 1 ||
 		header.row_count > header.row_capacity || header.heap_used > header.heap_capacity ||
 		payload_bytes != static_cast<size_t>(header.row_count) * header.row_width + header.heap_used ||
 		header.checksum != TdcChecksum(payload, payload_bytes))
 	{
-		MemoryContextSwitchTo(old_context);
 		YAAP_ERROR("pg_yaap: invalid TDC spill image");
 	}
 	const size_t alloc_size = TupleDataCollectionAllocSize(header.row_capacity,
 		header.row_width, header.heap_capacity);
-	auto *tdc = static_cast<TupleDataCollection *>(MemoryContextAllocZero(context, alloc_size));
+	auto *tdc = yaap::postgres::InvokePgKernelCall([&]() {
+		const int flags = MCXT_ALLOC_ZERO | ((alloc_size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		return static_cast<TupleDataCollection *>(
+			MemoryContextAllocExtended(context, alloc_size, flags));
+	});
 	TupleDataCollectionInit(tdc, header.row_capacity, header.row_width, layout_dp,
 		header.heap_capacity);
 	const size_t row_bytes = static_cast<size_t>(header.row_count) * header.row_width;
@@ -235,8 +251,6 @@ YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
 			header.heap_used);
 	pg_atomic_write_u32(&tdc->row_count, header.row_count);
 	pg_atomic_write_u32(&tdc->heap_used, header.heap_used);
-	pfree(payload);
-	MemoryContextSwitchTo(old_context);
 	return tdc;
 }
 

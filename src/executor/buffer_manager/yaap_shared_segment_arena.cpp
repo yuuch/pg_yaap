@@ -269,22 +269,26 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 		return false;
 	if (pg_atomic_read_u32(&segment->readers) != 0)
 		return false;
-	const void *payload = dsa_get_address(dsa, segment->payload_dp);
-	if (payload == nullptr)
-		return false;
-	YaapSegmentSpillImageHeader header{
-		kSegmentSpillMagic, 1, 0, handle.arena_id, handle.segment_id,
-		handle.generation, segment->used, SegmentChecksum(payload, segment->used)};
 	uint32_t expected = static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED);
 	if (!pg_atomic_compare_exchange_u32(&segment->state, &expected,
 										 static_cast<uint32_t>(YaapSharedSegmentState::SPILLING)))
 		return false;
 	if (pg_atomic_read_u32(&segment->readers) != 0)
 	{
-		pg_atomic_write_u32(&segment->state,
+		pg_atomic_write_membarrier_u32(&segment->state,
 			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 		return false;
 	}
+	const void *payload = dsa_get_address(dsa, segment->payload_dp);
+	if (payload == nullptr)
+	{
+		pg_atomic_write_membarrier_u32(&segment->state,
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
+		return false;
+	}
+	YaapSegmentSpillImageHeader header{
+		kSegmentSpillMagic, 1, 0, handle.arena_id, handle.segment_id,
+		handle.generation, segment->used, SegmentChecksum(payload, segment->used)};
 	const YaapSpillExtent previous_extent = segment->spill_extent;
 	const bool has_shared_backing = previous_extent.file_name[0] != '\0';
 	if (!has_shared_backing && store == nullptr)
@@ -433,7 +437,7 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			/* Publish only after the payload is fully read and checksum-validated.
 			 * Readers that lose the reload CAS must never observe WRITABLE_LOCAL as
 			 * permission to seal a segment whose image is still being restored. */
-			pg_atomic_write_u32(&segment->state,
+			pg_atomic_write_membarrier_u32(&segment->state,
 				static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 		}
 		
@@ -648,7 +652,7 @@ YaapSegmentPublicationPublish(dsa_area *dsa, dsa_pointer directory_dp,
 	slot->row_count = row_count;
 	slot->handle = handle;
 	/* Metadata is written before the release-store publication. */
-	pg_atomic_write_u32(&slot->state,
+	pg_atomic_write_membarrier_u32(&slot->state,
 						static_cast<uint32_t>(YaapSegmentPublicationState::PUBLISHED));
 	return true;
 }
@@ -678,7 +682,7 @@ YaapSegmentPublicationGet(dsa_area *dsa, dsa_pointer directory_dp,
 {
 	auto *directory = YaapSegmentPublicationDirectoryResolve(dsa, directory_dp);
 	auto *slot = PublicationSlot(dsa, directory, producer_id, partition_id);
-	return slot != nullptr && pg_atomic_read_u32(&slot->state) ==
+	return slot != nullptr && pg_atomic_read_membarrier_u32(&slot->state) ==
 		static_cast<uint32_t>(YaapSegmentPublicationState::PUBLISHED) ? slot : nullptr;
 }
 
@@ -902,7 +906,7 @@ YaapSharedSegmentPublish(YaapSharedSegmentDesc *segment)
 	if (segment == nullptr || pg_atomic_read_u32(&segment->state) !=
 		static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
 		YAAP_ERROR("pg_yaap: shared segment publish requires sealed state");
-	pg_atomic_write_u32(&segment->state,
+	pg_atomic_write_membarrier_u32(&segment->state,
 						static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 }
 
@@ -915,18 +919,19 @@ YaapSharedSegmentAcquireRead(dsa_area *dsa, dsa_pointer arena_dp,
 		return false;
 	*lease = YaapSharedSegmentReadLease{};
 	auto *segment = YaapSharedSegmentResolve(dsa, arena_dp, handle);
-	if (segment == nullptr || segment->generation != handle.generation ||
-		pg_atomic_read_u32(&segment->state) !=
-			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
+	if (segment == nullptr ||
+		pg_atomic_read_membarrier_u32(&segment->state) !=
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED) ||
+		segment->generation != handle.generation)
 		return false;
 	/* Readers only contend on this atomic refcount, not on an arena-wide
 	 * exclusive lock. A spiller/retirer first changes the state, then checks
 	 * readers; the second validation below closes the race where that transition
 	 * wins just before our increment. */
 	pg_atomic_add_fetch_u32(&segment->readers, 1);
-	if (segment->generation != handle.generation ||
-		pg_atomic_read_u32(&segment->state) !=
-			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
+	if (pg_atomic_read_membarrier_u32(&segment->state) !=
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED) ||
+		segment->generation != handle.generation)
 	{
 		pg_atomic_sub_fetch_u32(&segment->readers, 1);
 		return false;
@@ -978,6 +983,16 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 	if (!pg_atomic_compare_exchange_u32(&segment->state, &expected,
 			static_cast<uint32_t>(YaapSharedSegmentState::RETIRED)))
 	{
+		SpinLockRelease(&arena->mutex);
+		return false;
+	}
+	/* Dekker post-CAS re-check: lock-free readers increment readers before
+	 * validating state == PUBLISHED, so verify readers == 0 AFTER publishing
+	 * state = RETIRED (via full-barrier CAS). */
+	if (!spilled && pg_atomic_read_u32(&segment->readers) != 0)
+	{
+		pg_atomic_write_membarrier_u32(&segment->state,
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 		SpinLockRelease(&arena->mutex);
 		return false;
 	}

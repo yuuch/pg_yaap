@@ -453,8 +453,8 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 		     !SameOrderKeyAsSaved(layout_, order_keys_, n_partition_keys_, chunk, r, st.prev_partition_keys)))
 		{
 			st.row_num = 0;
-			st.peer_start_row = 0;
-			st.dense_rank = 0;
+			st.peer_start_row = 1;
+			st.dense_rank = (eff_n_order_keys == 0 ? 1 : 0);
 			st.has_prev_order_key = false;
 			for (uint16_t w = 0; w < n_window_funcs_; ++w)
 			{

@@ -178,7 +178,9 @@ MatchSqlLikePattern(const char *str,
 		if (star_pi != UINT32_MAX)
 		{
 			pi = star_pi;
-			++star_si;
+			star_si = std::min<uint32_t>(
+				str_len,
+				star_si + Utf8CharLen(static_cast<unsigned char>(str[star_si])));
 			si = star_si;
 			continue;
 		}

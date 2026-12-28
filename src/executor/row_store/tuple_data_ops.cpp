@@ -287,12 +287,19 @@ Scatter(const TupleDataLayout *layout,
 		}
 		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
 		{
-			const VecStringRef src = chunk.get_string_ref(agg_chunk_base + a, row_idx);
-			const char *ptr = chunk.get_string_ptr(agg_chunk_base + a, row_idx);
 			TdcStringRef dst{};
-			if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
-				!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-				YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF scatter failed");
+			if (is_null)
+			{
+				dst = TdcStringRef::MakeUninitializedAgg();
+			}
+			else
+			{
+				const VecStringRef src = chunk.get_string_ref(agg_chunk_base + a, row_idx);
+				const char *ptr = chunk.get_string_ptr(agg_chunk_base + a, row_idx);
+				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
+					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
+					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF scatter failed");
+			}
 			std::memcpy(row_ptr + agg.offset, &dst, sizeof(dst));
 		}
 		else if (agg.kind == TdcAggKind::GENERIC_CALLBACK)

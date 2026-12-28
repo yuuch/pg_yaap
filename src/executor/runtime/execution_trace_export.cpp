@@ -1265,9 +1265,27 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 			}
 			else
 			{
+				struct ScopedTransientFd {
+					int fd = -1;
+					const char *unlink_path = nullptr;
+					~ScopedTransientFd() noexcept
+					{
+						if (fd >= 0)
+						{
+							int f = fd;
+							fd = -1;
+							yaap::postgres::InvokePgCleanupNoThrow([f]() {
+								(void) CloseTransientFile(f);
+							});
+							if (unlink_path != nullptr)
+								(void) ::unlink(unlink_path);
+						}
+					}
+				} fd_guard{fd, path};
 				const bool write_ok = YaapTraceWriteChromeJsonToFd(
 					control, dsa, query_succeeded, fd, &summary);
 				int saved_errno = errno;
+				fd_guard.fd = -1;
 				int close_rc = CloseTransientFile(fd);
 				if (!write_ok || close_rc != 0)
 				{

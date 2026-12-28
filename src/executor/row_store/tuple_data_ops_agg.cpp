@@ -16,7 +16,7 @@ static constexpr uint16_t AGG_DELTA_EMPTY_SLOT = UINT16_MAX;
 
 
 static inline void
-AddInt64At(uint8_t *row_ptr, uint16_t offset, int64_t add) noexcept
+AddInt64At(uint8_t *row_ptr, uint32_t offset, int64_t add) noexcept
 {
 	yaap::core::agg_kernels::CountStateOps::Add(row_ptr + offset, add);
 }
@@ -133,7 +133,7 @@ CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen
 static inline void
 UpdateStringMinMaxAgg(TupleDataCollection *tdc,
                       uint8_t *row_ptr,
-                      uint16_t agg_offset,
+                      uint32_t agg_offset,
                       const char *cand_ptr,
                       uint32_t cand_len,
                       bool is_max,
@@ -360,7 +360,7 @@ UpdateAggregatesBatchGroupedGeneric(const TupleDataLayout *layout,
                                     const uint16_t *row_indices,
                                     uint16_t count)
 {
-	AggDelta deltas[PIPELINE_DEFAULT_CHUNK_SIZE];
+	PgVector<AggDelta> deltas(static_cast<size_t>(count));
 	uint16_t delta_slots[AGG_DELTA_HASH_SLOTS];
 	uint16_t delta_count = 0;
 	std::fill_n(delta_slots, AGG_DELTA_HASH_SLOTS, AGG_DELTA_EMPTY_SLOT);
@@ -428,7 +428,7 @@ UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
                                      uint16_t count,
                                      uint8_t *const *group_row_ptrs = nullptr)
 {
-	AggDelta deltas[PIPELINE_DEFAULT_CHUNK_SIZE];
+	PgVector<AggDelta> deltas(static_cast<size_t>(count));
 	uint32_t delta_row_indices[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint16_t delta_slots[AGG_DELTA_HASH_SLOTS];
 	uint16_t delta_count = 0;
@@ -985,7 +985,7 @@ static inline void
 DenseSmallSumInt(uint8_t *tdc_base,
                  uint32_t row_width,
                  uint8_t *const *group_row_ptrs,
-                 uint16_t agg_off,
+                 uint32_t agg_off,
                  const uint32_t *canonical_row_indices,
                  const uint16_t *row_indices,
                  uint16_t count,
@@ -1065,7 +1065,7 @@ static inline void
 DenseSmallSumWide(uint8_t *tdc_base,
                   uint32_t row_width,
                   uint8_t *const *group_row_ptrs,
-                  uint16_t agg_off,
+                  uint32_t agg_off,
                   const uint32_t *canonical_row_indices,
                   const uint16_t *row_indices,
                   uint16_t count,
@@ -1165,7 +1165,7 @@ static inline void
 DenseSmallMinMaxInt(uint8_t *tdc_base,
                     uint32_t row_width,
                     uint8_t *const *group_row_ptrs,
-                    uint16_t agg_off,
+                    uint32_t agg_off,
                     const uint32_t *canonical_row_indices,
                     const uint16_t *row_indices,
                     uint16_t count,
@@ -1219,7 +1219,7 @@ static inline void
 DenseSmallMinMaxIntHasVal(uint8_t *tdc_base,
                           uint32_t row_width,
                           uint8_t *const *group_row_ptrs,
-                          uint16_t agg_off,
+                          uint32_t agg_off,
                           const uint32_t *canonical_row_indices,
                           const uint16_t *row_indices,
                           uint16_t count,
@@ -1327,7 +1327,7 @@ static inline void
 DenseSmallSumIntDict(uint8_t *tdc_base,
                      uint32_t row_width,
                      uint8_t *const *group_row_ptrs,
-                     uint16_t agg_off,
+                     uint32_t agg_off,
                      const uint32_t *canonical_row_indices,
                      const uint16_t *row_indices,
                      uint16_t count,
@@ -1407,7 +1407,7 @@ static inline void
 DenseSmallSumWideDict(uint8_t *tdc_base,
                       uint32_t row_width,
                       uint8_t *const *group_row_ptrs,
-                      uint16_t agg_off,
+                      uint32_t agg_off,
                       const uint32_t *canonical_row_indices,
                       const uint16_t *row_indices,
                       uint16_t count,

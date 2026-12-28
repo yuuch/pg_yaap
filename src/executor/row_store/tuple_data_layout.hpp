@@ -140,10 +140,9 @@ static_assert(sizeof(AggListState) == 40 && alignof(AggListState) == 8);
 
 struct AggListBlock {
 	uint64_t next_dp;
+	uint64_t capacity;
 	uint32_t used;
-	uint32_t capacity;
 	uint32_t entry_cnt;
-	uint32_t _pad;
 };
 static_assert(sizeof(AggListBlock) == 24 && alignof(AggListBlock) == 8);
 

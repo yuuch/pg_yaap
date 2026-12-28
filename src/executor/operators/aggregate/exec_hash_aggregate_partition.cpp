@@ -986,8 +986,10 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
 	auto *buffer_state = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 256; ++attempt)
+	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
+		if (PipelineCancelRequested(ctx))
+			return;
 		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -1055,7 +1057,8 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 			}
 			continue;
 		}
-		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING))
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING))
 		{
 			ctx.PollLeaderWork();
 			pg_usleep(100L);

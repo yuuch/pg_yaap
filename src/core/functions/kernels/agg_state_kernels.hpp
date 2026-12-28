@@ -777,6 +777,12 @@ struct WelfordStddevStateOps {
 		const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
 		const double stddev = std::sqrt(var);
 		const double scaled_val = stddev * static_cast<double>(scale_factor);
+		if (!std::isfinite(scaled_val) || scaled_val >= 1e38)
+		{
+			out_is_special = true;
+			out_val = std::isnan(scaled_val) ? kDecimalNaN : kDecimalInfinity;
+			return;
+		}
 		out_val = static_cast<NumericWideInt>(scaled_val + 0.5);
 	}
 };

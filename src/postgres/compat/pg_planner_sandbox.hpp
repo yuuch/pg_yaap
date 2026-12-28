@@ -72,7 +72,7 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 				}
 				else
 				{
-					FreeErrorData(ed);
+					FreeCapturedErrorData(ed);
 				}
 			}
 			ok = false;
@@ -102,8 +102,7 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
 			errcode_val == ERRCODE_OUT_OF_MEMORY)
 		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
+			rethrow_edata = CaptureErrorDataInOwnContext();
 		}
 		CurrentResourceOwner = saved_resowner;
 		MemoryContextSwitchTo(saved_mcxt);
@@ -130,7 +129,7 @@ RunInPgPlannerSandbox(const char *sandbox_name,
 	if (rethrow_edata != nullptr && out_rethrow_edata != nullptr)
 		*out_rethrow_edata = rethrow_edata;
 	else if (rethrow_edata != nullptr)
-		FreeErrorData(rethrow_edata);
+		FreeCapturedErrorData(rethrow_edata);
 	return ok;
 }
 

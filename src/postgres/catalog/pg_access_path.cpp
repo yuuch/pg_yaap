@@ -70,7 +70,7 @@ public:
 			Relation r = rel_;
 			LOCKMODE lm = lockmode_;
 			rel_ = nullptr;
-			index_close(r, lm);
+			InvokePgCleanupNoThrow([r, lm]() { index_close(r, lm); });
 		}
 	}
 
@@ -110,8 +110,10 @@ ExtractSingleIndexCandidate(Relation idx_rel,
 		return false;
 
 	const bool has_pred_or_expr = InvokePgKernelCall([&]() {
-		return RelationGetIndexPredicate(idx_rel) != NIL ||
-			   RelationGetIndexExpressions(idx_rel) != NIL;
+		if (idx_rel->rd_indextuple == nullptr)
+			return true;
+		return !heap_attisnull(idx_rel->rd_indextuple, Anum_pg_index_indpred, nullptr) ||
+			   !heap_attisnull(idx_rel->rd_indextuple, Anum_pg_index_indexprs, nullptr);
 	});
 	if (has_pred_or_expr)
 		return false;
@@ -524,9 +526,9 @@ PgAccessPathProvider::SelectTableAccessPath(
 			snapshot.total_heap_tuples = std::max(1.0, tuples);
 			weighted_vis_pages = snapshot.total_heap_pages * std::clamp(allvis, 0.0, 1.0);
 
-			::List *idx_oids = InvokePgKernelCall([&]() { return RelationGetIndexList(rel); });
+			ScopedPgList idx_oids(InvokePgKernelCall([&]() { return RelationGetIndexList(rel); }));
 			ListCell *lc = nullptr;
-			foreach(lc, idx_oids)
+			foreach(lc, idx_oids.get())
 			{
 				const Oid idx_oid = lfirst_oid(lc);
 				ScopedIndexRelation idx_rel(idx_oid, AccessShareLock);
@@ -534,7 +536,6 @@ PgAccessPathProvider::SelectTableAccessPath(
 				if (idx_rel && ExtractSingleIndexCandidate(idx_rel.get(), nullptr, num_cols, entry))
 					entries.push_back(std::move(entry));
 			}
-			InvokePgKernelCall([&]() { list_free(idx_oids); });
 		}
 		else
 		{
@@ -581,12 +582,12 @@ PgAccessPathProvider::SelectTableAccessPath(
 					}
 				}
 
-				::List *leaf_idxs = InvokePgKernelCall([&]() {
+				ScopedPgList leaf_idxs(InvokePgKernelCall([&]() {
 					return RelationGetIndexList(leaf_guard.get());
-				});
+				}));
 				std::vector<PgIndexCatalogEntry> leaf_entries;
 				ListCell *lc = nullptr;
-				foreach(lc, leaf_idxs)
+				foreach(lc, leaf_idxs.get())
 				{
 					ScopedIndexRelation idx_rel(lfirst_oid(lc), AccessShareLock);
 					if (!idx_rel)
@@ -612,7 +613,6 @@ PgAccessPathProvider::SelectTableAccessPath(
 					if (ExtractSingleIndexCandidate(idx_rel.get(), &leaf_to_parent, num_cols, entry))
 						leaf_entries.push_back(std::move(entry));
 				}
-				InvokePgKernelCall([&]() { list_free(leaf_idxs); });
 
 				if (p == 0)
 				{

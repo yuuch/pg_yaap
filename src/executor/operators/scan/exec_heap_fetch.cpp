@@ -342,7 +342,11 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 						           static_cast<unsigned>(offnum));
 					}
 					if (unlikely(check_serializable))
-						HeapCheckForSerializableConflictOut(true, pc.rel, &tup, buf, snapshot);
+					{
+						yaap::postgres::InvokePgKernelCall([&]() {
+							HeapCheckForSerializableConflictOut(true, pc.rel, &tup, buf, snapshot);
+						});
+					}
 
 					page_hdrs[page_n] = tup.t_data;
 					page_rows[page_n] = reqs[k].out_row;
@@ -392,8 +396,7 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 						}
 					}
 				}
-				for (uint16_t m = 0; m < page_n; ++m)
-					pc.deformer->deform_tuple_header(page_hdrs[m], page_rows[m], bindings);
+				pc.deformer->deform_tuple_headers_indexed(page_hdrs, page_rows, page_n, bindings);
 			
 
 			ReleaseBuffer(buf);

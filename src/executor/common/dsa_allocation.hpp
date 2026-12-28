@@ -24,10 +24,16 @@ inline constexpr size_t kYaapMaxSafeDsaSingleAllocBytes = 512ull * 1024ull * 102
 
 constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 {
-	if (bytes <= 8192u || bytes > kYaapMaxSafeDsaSingleAllocBytes)
+	if (bytes <= 8192u)
 		return bytes;
 	const size_t ptr_size = sizeof(dsa_pointer);
 	const size_t pages_per_pagemap_page = kYaapPgFpmPageSize / ptr_size;
+	if (bytes > kYaapMaxSafeDsaSingleAllocBytes)
+	{
+		const size_t unit = pages_per_pagemap_page * kYaapPgFpmPageSize;
+		const size_t rem = bytes % unit;
+		return (rem == 0) ? bytes : (bytes + (unit - rem));
+	}
 	size_t npages = (bytes + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
 	const size_t rem = (npages * ptr_size) % kYaapPgFpmPageSize;
 	const size_t max_metadata_pages =

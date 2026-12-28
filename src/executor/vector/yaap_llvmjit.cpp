@@ -1563,15 +1563,14 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 
 						LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
 						LLVMValueRef v_has_1b_tag = LLVMBuildICmp(b, LLVMIntEQ,
-																  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
-																  LLVMConstInt(type_i8, 0x01, 0), "is_1b_hdr");
-						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
+																  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x80, 0), ""),
+																  LLVMConstInt(type_i8, 0x80, 0), "is_1b_hdr");
+						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x80, 0), "not_1b_e");
 						LLVMValueRef v_is_short = LLVMBuildAnd(b, v_has_1b_tag, v_not_1b_e, "is_short_1b");
 						LLVMBuildCondBr(b, v_is_short, bb_short, bb_long);
 
 						LLVMPositionBuilderAtEnd(b, bb_short);
-						LLVMValueRef v_short_len = LLVMBuildAnd(b,
-							LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
+						LLVMValueRef v_short_len = LLVMBuildAnd(b, v_byte0,
 							LLVMConstInt(type_i8, 0x7F, 0), "short_len");
 						LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
 						LLVMBuildBr(b, bb_merge);

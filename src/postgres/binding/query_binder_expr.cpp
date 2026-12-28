@@ -1495,8 +1495,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						prm->isnull);
 				}
 			}
+			int32_t eff_param_typmod = param->paramtypmod;
+			const Oid base_param_type = InvokePgKernelCall([&]() {
+				return getBaseTypeAndTypmod(param->paramtype, &eff_param_typmod);
+			});
 			if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
-				param->paramtype == NUMERICOID && param->paramtypmod < VARHDRSZ)
+				base_param_type == NUMERICOID && eff_param_typmod < VARHDRSZ)
 				throw yaap::UnsupportedQueryException(
 					"Unsupported query shape: unconstrained NUMERIC generic Param");
 			const LogicalType plt = TypeBinder::BindType(

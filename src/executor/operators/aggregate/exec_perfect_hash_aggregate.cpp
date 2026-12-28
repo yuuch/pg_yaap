@@ -12,6 +12,7 @@ extern "C" {
 #include <cstring>
 
 #include "vector/pipeline_chunk.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -113,25 +114,57 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 	if (payload == nullptr || !payload->segment_backed ||
 		DsaPointerIsValid(payload->global_tdc_dp))
 		return;
-	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, payload->segment_arena_dp,
-		buffer::YaapSegmentHandle{1, payload->segment_id, payload->segment_generation});
+	const buffer::YaapSegmentHandle handle{payload->segment_arena_id,
+		payload->segment_id, payload->segment_generation};
+	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, payload->segment_arena_dp, handle);
 	if (segment == nullptr || ctx.control == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash spilled segment missing");
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
-	const buffer::YaapSegmentHandle handle{1, payload->segment_id, payload->segment_generation};
-	if (!buffer::YaapSharedSegmentReload(ctx.dsa, ResolveBufferState(ctx), handle,
-		payload->segment_arena_dp, &spill, segment->spill_extent))
+	auto *buffer_state = ResolveBufferState(ctx);
+	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
 	{
-		for (uint32_t retry = 0; retry < 1000; ++retry)
+		if (PipelineCancelRequested(ctx))
+			return;
+		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
-			const uint32_t state = pg_atomic_read_u32(&segment->state);
-			if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
+			if (buffer::YaapSharedSegmentReload(ctx.dsa, buffer_state, handle,
+				payload->segment_arena_dp, &spill, segment->spill_extent))
 				break;
-			if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-				YAAP_ERROR("pg_yaap: perfect hash segment reload entered invalid state");
-			pg_usleep(100L);
+			if (buffer_state != nullptr)
+			{
+				bool freed = false;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+						ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+						ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (freed)
+					continue;
+			}
 		}
+		const uint32_t after_state = pg_atomic_read_u32(&segment->state);
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+		{
+			ctx.PollLeaderWork();
+			pg_usleep(100L);
+			continue;
+		}
+		YAAP_ERROR("pg_yaap: perfect hash segment reload entered invalid state (%u)", after_state);
 	}
 	if (pg_atomic_read_u32(&segment->state) ==
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -139,6 +172,10 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 		buffer::YaapSharedSegmentSeal(segment);
 		buffer::YaapSharedSegmentPublish(segment);
 	}
+	if (pg_atomic_read_u32(&segment->state) !=
+		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+		!DsaPointerIsValid(segment->payload_dp))
+		YAAP_ERROR("pg_yaap: perfect hash segment is not readable after reload");
 	payload->global_tdc_dp = segment->payload_dp;
 }
 
@@ -765,6 +802,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		payload->global_tdc_charged_bytes = 0;
 		payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
 		payload->segment_desc_dp = segment->self_dp;
+		payload->segment_arena_id = handle.arena_id;
 		payload->segment_id = handle.segment_id;
 		payload->segment_generation = handle.generation;
 		payload->segment_backed = true;
@@ -972,10 +1010,10 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.global_tdc->finalized = true;
 	if (global.payload != nullptr && global.payload->segment_backed)
 	{
+		const buffer::YaapSegmentHandle handle{global.payload->segment_arena_id,
+			global.payload->segment_id, global.payload->segment_generation};
 		auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
-			global.payload->segment_arena_dp,
-			buffer::YaapSegmentHandle{1, global.payload->segment_id,
-				global.payload->segment_generation});
+			global.payload->segment_arena_dp, handle);
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash segment missing during finalize");
 		const uint64_t used = offsetof(TupleDataCollection, rows) +
@@ -992,8 +1030,7 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state,
-				buffer::YaapSegmentHandle{1, global.payload->segment_id,
-					global.payload->segment_generation}, global.payload->segment_arena_dp,
+				handle, global.payload->segment_arena_dp,
 				&spill, &segment->spill_extent))
 				YAAP_ERROR("pg_yaap: perfect hash segment spill failed");
 			global.payload->global_tdc_dp = InvalidDsaPointer;
@@ -1047,7 +1084,8 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 		return SourceResultType::FINISHED;
 
 	const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
-	while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		const uint8_t *row = TupleDataCollectionGetRowConst(global.global_tdc, global.source_cursor++);
 		GatherDense(global.layout, global.global_tdc, row, out, out.count, ctx.dsa, &ctx.runtime_params);
@@ -1057,8 +1095,8 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 	if (out.count == 0 && global.payload->segment_backed && !global.payload->segment_retired)
 	{
 		auto *state = ResolveBufferState(ctx);
-		const buffer::YaapSegmentHandle handle{1, global.payload->segment_id,
-			global.payload->segment_generation};
+		const buffer::YaapSegmentHandle handle{global.payload->segment_arena_id,
+			global.payload->segment_id, global.payload->segment_generation};
 		if (state == nullptr || !buffer::YaapSharedSegmentRetire(ctx.dsa, state,
 			global.payload->segment_arena_dp, handle))
 			YAAP_ERROR("pg_yaap: perfect hash segment retire failed");
@@ -1084,8 +1122,8 @@ ExecPerfectHashAggregate::ReleaseAtQueryEnd(ExecCtx &ctx)
 			auto *state = ResolveBufferState(ctx);
 			if (state != nullptr && DsaPointerIsValid(payload->segment_arena_dp))
 			{
-				const buffer::YaapSegmentHandle handle{1, payload->segment_id,
-					payload->segment_generation};
+				const buffer::YaapSegmentHandle handle{payload->segment_arena_id,
+					payload->segment_id, payload->segment_generation};
 				(void) buffer::YaapSharedSegmentRetire(ctx.dsa, state,
 					payload->segment_arena_dp, handle);
 			}

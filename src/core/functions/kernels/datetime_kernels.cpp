@@ -519,7 +519,10 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		else if (out_scale > 0 && out_bank == PhysicalType::INT64)
 		{
 			const NumericWideInt w = scaled_val(in_v);
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
+			const bool fits = (step.out.type.id == LogicalTypeId::DECIMAL)
+				? DecimalFitsBank64(w)
+				: WideIntFitsInt64(w);
+			if (YAAP_UNLIKELY(!fits))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "extract decimal out of int64 range");
 			arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(WideIntLow64(w)), false);
 		}
@@ -668,7 +671,10 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		else
 		{
 			const NumericWideInt wval = scaled_val(in_v_scalar);
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(wval)))
+			const bool fits = (step.out.type.id == LogicalTypeId::DECIMAL)
+				? DecimalFitsBank64(wval)
+				: WideIntFitsInt64(wval);
+			if (YAAP_UNLIKELY(!fits))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "extract decimal out of int64 range");
 			op64[row] = static_cast<int64_t>(WideIntLow64(wval));
 		}

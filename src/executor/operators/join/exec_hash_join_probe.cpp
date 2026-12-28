@@ -222,7 +222,9 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 		(batch != nullptr && batch->batch_kind == HashJoinBatchKind::SKEW_INTERMEDIATE);
 	const uint64_t chunk_start_ord = local.skew_slot_base_ord + local.skew_slot_rows_read;
 	local.chunk->reset();
-	while (local.chunk->count < PIPELINE_DEFAULT_CHUNK_SIZE && local.slot < local.slot_end) {
+	while (local.chunk->count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (local.chunk->count == 0 || !local.chunk->string_budget_reached()) &&
+	       local.slot < local.slot_end) {
 		auto &chain = chains[local.slot * p->partitions + local.partition];
 		if (!DsaPointerIsValid(local.segment)) {
 			local.segment = chain.first;

@@ -433,7 +433,6 @@ ComputeSurvivingChildIndices(Relation rel,
 	{
 		const int col0 = key_root_col[0];
 		const Oid typid0 = key->parttypid[0];
-		const int32 typmod0 = key->parttypmod[0];
 		const Oid coll0 = key->partcollation[0];
 
 		std::vector<bool> offset_ok(static_cast<size_t>(boundinfo->ndatums), true);
@@ -477,7 +476,7 @@ ComputeSurvivingChildIndices(Relation rel,
 				{
 					Datum d = (Datum) 0;
 					bool isnull = false;
-					if (!PgEdgeCodec::ValueToDatum(v, typid0, typmod0, reg, d, isnull) || isnull)
+					if (!PgEdgeCodec::ValueToDatum(v, typid0, -1, reg, d, isnull) || isnull)
 					{
 						converted_all = false;
 						break;
@@ -504,7 +503,7 @@ ComputeSurvivingChildIndices(Relation rel,
 			/* CMP */
 			Datum d = (Datum) 0;
 			bool isnull = false;
-			if (!PgEdgeCodec::ValueToDatum(c.value, typid0, typmod0, reg, d, isnull) || isnull)
+			if (!PgEdgeCodec::ValueToDatum(c.value, typid0, -1, reg, d, isnull) || isnull)
 				continue;
 
 			std::vector<bool> step_off(static_cast<size_t>(boundinfo->ndatums), false);
@@ -576,7 +575,6 @@ ComputeSurvivingChildIndices(Relation rel,
 	{
 		const int col0 = key_root_col[0];
 		const Oid typid0 = key->parttypid[0];
-		const int32 typmod0 = key->parttypmod[0];
 		const Oid coll0 = key->partcollation[0];
 		const int partnatts = key->partnatts;
 
@@ -606,7 +604,7 @@ ComputeSurvivingChildIndices(Relation rel,
 				ok_out = false;
 				Datum d = (Datum) 0;
 				bool isnull = false;
-				if (!PgEdgeCodec::ValueToDatum(val, typid0, typmod0, reg, d, isnull) || isnull)
+				if (!PgEdgeCodec::ValueToDatum(val, typid0, -1, reg, d, isnull) || isnull)
 					return;
 				step_off.assign(n_offsets, false);
 
@@ -818,7 +816,6 @@ ComputeSurvivingChildIndices(Relation rel,
 		{
 			const int col0 = key_root_col[0];
 			const Oid typid0 = key->parttypid[0];
-			const int32 typmod0 = key->parttypmod[0];
 			const Oid coll0 = key->partcollation[0];
 			std::vector<bool> child_keep(static_cast<size_t>(partdesc->nparts), true);
 			const int greatest_modulus = boundinfo->nindexes;
@@ -846,7 +843,7 @@ ComputeSurvivingChildIndices(Relation rel,
 				{
 					Datum d = (Datum) 0;
 					bool isnull = false;
-					if (!PgEdgeCodec::ValueToDatum(c.value, typid0, typmod0, reg, d, isnull) || isnull)
+					if (!PgEdgeCodec::ValueToDatum(c.value, typid0, -1, reg, d, isnull) || isnull)
 						continue;
 					const uint64 h = InvokePgKernelCall([&]() {
 						return compute_partition_hash_value(
@@ -876,7 +873,7 @@ ComputeSurvivingChildIndices(Relation rel,
 					{
 						Datum d = (Datum) 0;
 						bool isnull = false;
-						if (!PgEdgeCodec::ValueToDatum(v, typid0, typmod0, reg, d, isnull) || isnull)
+						if (!PgEdgeCodec::ValueToDatum(v, typid0, -1, reg, d, isnull) || isnull)
 						{
 							converted_all = false;
 							break;
@@ -927,7 +924,7 @@ ComputeSurvivingChildIndices(Relation rel,
 					{
 						bool d_null = false;
 						if (PgEdgeCodec::ValueToDatum(
-								c.value, key->parttypid[k], key->parttypmod[k], reg, values[k], d_null) &&
+								c.value, key->parttypid[k], -1, reg, values[k], d_null) &&
 							!d_null)
 						{
 							isnull[k] = 0;

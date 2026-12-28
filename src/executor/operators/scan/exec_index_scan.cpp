@@ -80,12 +80,14 @@ IndexScanLocalState::ResetPartitionState() noexcept
 	heap_recheck_deformer.reset();
 	idx_proj_deformer.reset();
 	idx_residual_deformer.reset();
+	idx_recheck_deformer.reset();
 
 	heap_proj_program.reset();
 	heap_residual_program.reset();
 	heap_recheck_program.reset();
 	idx_proj_program.reset();
 	idx_residual_program.reset();
+	idx_recheck_program.reset();
 
 	proj_cols_data.clear();
 	proj_cols_validity.clear();
@@ -858,6 +860,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 		if (!local.deform_programs_built)
 		{
 			const bool has_residual_tape = !residual_filter_program_.Empty();
+			const bool has_recheck_tape = !recheck_filter_program_.Empty();
 
 			if (out_schema->n_columns > 0)
 			{
@@ -872,12 +875,11 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 					pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
 			}
 
+			if ((has_residual_tape || has_recheck_tape) && local.filter_chunk == nullptr)
+				local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+
 			if (has_residual_tape)
 			{
-				if (local.filter_chunk == nullptr)
-				{
-					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
-				}
 				if (!local.residual_eval.initialized)
 					local.residual_eval.Init(parent_mcxt, residual_filter_program_);
 				if (n_residual_filter_inputs_ > 0)
@@ -899,6 +901,28 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 				}
 			}
 
+			if (has_recheck_tape)
+			{
+				if (!local.recheck_eval.initialized)
+					local.recheck_eval.Init(parent_mcxt, recheck_filter_program_);
+				if (n_recheck_filter_inputs_ > 0)
+				{
+					if (scan_detail::BuildIndexOnlyFilterDeformProgram(
+							recheck_filter_inputs_,
+							n_recheck_filter_inputs_,
+							local.heap_tupdesc,
+							local.attno_map,
+							local.attno_map_len,
+							index_only_cols_,
+							n_index_only_cols_,
+							local.idx_recheck_program))
+					{
+						local.idx_recheck_deformer = std::make_unique<DataChunkDeformer>(
+							local.index_tupdesc, &local.idx_recheck_program);
+					}
+				}
+			}
+
 			local.deform_programs_built = true;
 		}
 
@@ -910,6 +934,11 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			local.residual_eval.initialized &&
 			local.filter_chunk != nullptr &&
 			(n_residual_filter_inputs_ == 0 || local.idx_residual_deformer != nullptr);
+		const bool has_recheck =
+			!recheck_filter_program_.Empty() &&
+			local.recheck_eval.initialized &&
+			local.filter_chunk != nullptr &&
+			(n_recheck_filter_inputs_ == 0 || local.idx_recheck_deformer != nullptr);
 
 		DeformBindings proj_bindings;
 		scan_detail::BindProjDeformChunk(
@@ -919,30 +948,47 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			(out_schema->n_columns == 0 || local.idx_proj_deformer == nullptr);
 
 		static constexpr size_t kStagingArenaBytes = 64u * 1024u;
-		if (has_residual && local.itup_staging_buf.size() < kStagingArenaBytes)
+		if ((has_residual || has_recheck) && local.itup_staging_buf.size() < kStagingArenaBytes)
 			local.itup_staging_buf.resize(kStagingArenaBytes);
 
 		const IndexTupleData *staged_itups[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint16_t staged_n = 0;
 		size_t staged_bytes_used = 0;
+		bool staged_recheck = false;
 
 		auto flush_staged_itups = [&]() {
 			if (staged_n == 0)
 				return;
+			const bool use_recheck = staged_recheck && has_recheck;
+			const DeformProgram &fprog = use_recheck
+				? local.idx_recheck_program
+				: local.idx_residual_program;
+			DataChunkDeformer *fdeformer = use_recheck
+				? local.idx_recheck_deformer.get()
+				: local.idx_residual_deformer.get();
+			const uint16_t n_finputs = use_recheck
+				? n_recheck_filter_inputs_
+				: n_residual_filter_inputs_;
+			const FilterInputDesc *finputs = use_recheck
+				? recheck_filter_inputs_
+				: residual_filter_inputs_;
+			auto &fcols_data = use_recheck ? local.recheck_cols_data : local.residual_cols_data;
+			auto &fcols_val = use_recheck ? local.recheck_cols_validity : local.residual_cols_validity;
+			ExprEvalScratchState &feval = use_recheck ? local.recheck_eval : local.residual_eval;
+
 			local.filter_chunk->reset_lightweight();
-			ResetDeformDecimalSpecial(
-				*local.filter_chunk, local.idx_residual_program, local.idx_residual_program);
-			if (n_residual_filter_inputs_ > 0 && local.idx_residual_deformer != nullptr)
+			ResetDeformDecimalSpecial(*local.filter_chunk, fprog, fprog);
+			if (n_finputs > 0 && fdeformer != nullptr)
 			{
 				DeformBindings live_fbindings;
 				scan_detail::BindFilterDeformChunk(
-					residual_filter_inputs_,
-					n_residual_filter_inputs_,
-					local.residual_cols_data,
-					local.residual_cols_validity,
+					finputs,
+					n_finputs,
+					fcols_data,
+					fcols_val,
 					*local.filter_chunk,
 					live_fbindings);
-				local.idx_residual_deformer->deform_index_tuples_batch(
+				fdeformer->deform_index_tuples_batch(
 					staged_itups, staged_n, 0, live_fbindings);
 			}
 			else
@@ -953,7 +999,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 
 			uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
 			const uint16_t surviving_n = EvalExprProgramSelect(
-				ctx, *local.filter_chunk, local.residual_eval, surviving_ids);
+				ctx, *local.filter_chunk, feval, surviving_ids);
 			if (surviving_n > 0)
 			{
 				if (zero_col_output)
@@ -1030,19 +1076,30 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			if (itup == nullptr)
 				YAAP_ERROR("pg_yaap: index-only scan returned null xs_itup");
 
-			if (!has_residual)
+			const bool tup_recheck = local.iscan->xs_recheck;
+			if (tup_recheck && !has_recheck)
+				YAAP_ERROR("pg_yaap: index-only scan requested xs_recheck without a recheck filter");
+
+			if (!has_residual && !tup_recheck)
 			{
+				if (staged_n > 0)
+					flush_staged_itups();
 				if (!zero_col_output)
 					local.idx_proj_deformer->deform_index_tuple(itup, out.count, proj_bindings);
 				++out.count;
 			}
 			else
 			{
+				if (staged_n > 0 && staged_recheck != tup_recheck)
+					flush_staged_itups();
+				if (staged_n == 0)
+					staged_recheck = tup_recheck;
 				const size_t tsize = IndexTupleSize(itup);
 				const size_t aligned_off = (staged_bytes_used + 7u) & ~static_cast<size_t>(7u);
 				if (aligned_off + tsize > local.itup_staging_buf.size())
 				{
 					flush_staged_itups();
+					staged_recheck = tup_recheck;
 					if (tsize > local.itup_staging_buf.size())
 						local.itup_staging_buf.resize(std::max(tsize + 8u, kStagingArenaBytes));
 				}

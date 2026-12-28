@@ -154,7 +154,8 @@ ExtractPhysicalHashJoinEquiKeys(const PhysicalHashJoin &join,
 			return;
 		}
 		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-		if (fn->function_name != "=" || fn->children.size() != 2) {
+		if (fn->function_name != "=" || fn->children.size() != 2 ||
+			(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative())) {
 			return;
 		}
 		const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[0].get());
@@ -475,17 +476,27 @@ ChoosePhysicalWindowExecMode(const PhysicalWindow &window) noexcept
 				break;
 			}
 			case WindowFunctionKind::MIN:
-			case WindowFunctionKind::MAX:
+			case WindowFunctionKind::MAX: {
 				if (we.args.size() != 1 || we.args[0] == nullptr ||
 				    we.frame_start != WindowFrameBound::UNBOUNDED_PRECEDING ||
 				    we.frame_end != WindowFrameBound::CURRENT_ROW) {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
+				core::LogicalType eff_arg_lt = we.args[0]->return_type;
+				if (const auto *cr = dynamic_cast<const BoundColumnRefExpression *>(we.args[0])) {
+					core::LogicalType col_lt = core::LogicalType::Invalid();
+					if (ResolveBindingLogicalType(cr->binding, child_outputs, window.pre_projections, col_lt)) {
+						eff_arg_lt = col_lt;
+					}
+				}
 				if (we.frame_mode != WindowFrameMode::ROWS &&
-				    !(we.frame_mode == WindowFrameMode::RANGE && arg_matches_order_key(we.args[0]))) {
+				    !(we.frame_mode == WindowFrameMode::RANGE &&
+				      !eff_arg_lt.IsFloatingPoint() &&
+				      arg_matches_order_key(we.args[0]))) {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
 				break;
+			}
 			case WindowFunctionKind::SUM:
 			case WindowFunctionKind::AVG: {
 				if (we.args.size() != 1 || we.args[0] == nullptr) {

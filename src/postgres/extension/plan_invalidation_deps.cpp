@@ -148,6 +148,10 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, PlanDepCollector 
 {
 	if (op == nullptr)
 		return;
+	for (const auto &oc : op->outputs)
+		CollectLogicalTypeDeps(oc.logical_type, ctx);
+	for (const auto &owned_expr : op->expression_storage)
+		CollectExprPlanDeps(owned_expr.get(), ctx);
 	switch (op->type)
 	{
 		case yaap::PhysicalOperatorType::TABLE_SCAN:
@@ -158,8 +162,6 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, PlanDepCollector 
 				AppendUniquePlanOid(ctx.host_meta.relation_oids, static_cast<uint32_t>(leaf.relid));
 			for (const auto &ct : scan.column_types)
 				CollectLogicalTypeDeps(ct.logical_type, ctx);
-			for (const yaap::Expression *e : scan.filters)
-				CollectExprPlanDeps(e, ctx);
 			if (scan.access_path.IsIndexOrBitmap())
 			{
 				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
@@ -172,8 +174,6 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, PlanDepCollector 
 						AppendUniquePlanOid(ctx.host_meta.inval_type_oids, hkb->subtype_oid);
 						AppendUniquePlanOid(ctx.host_meta.inval_collation_oids, hkb->collation_oid);
 					}
-					for (const yaap::Expression *arg : kb.args)
-						CollectExprPlanDeps(arg, ctx);
 				};
 				AppendUniquePlanOid(ctx.host_meta.relation_oids, scan.access_path.index_id);
 				for (uint32_t pid : scan.access_path.partition_index_ids)
@@ -201,102 +201,18 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, PlanDepCollector 
 				CollectLogicalTypeDeps(ct.logical_type, ctx);
 			break;
 		}
-		case yaap::PhysicalOperatorType::DUMMY_SCAN:
-			break;
 		case yaap::PhysicalOperatorType::VALUES_SCAN:
 		{
 			const auto &values = static_cast<const yaap::PhysicalValuesScan &>(*op);
-			for (const auto &row : values.rows)
-			{
-				for (const yaap::Expression *e : row)
-					CollectExprPlanDeps(e, ctx);
-			}
+			for (const auto &ct : values.column_types)
+				CollectLogicalTypeDeps(ct.logical_type, ctx);
 			break;
 		}
-		case yaap::PhysicalOperatorType::PROJECTION:
+		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
 		{
-			const auto &proj = static_cast<const yaap::PhysicalProjection &>(*op);
-			for (const yaap::Expression *e : proj.select_list)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::FILTER:
-		{
-			const auto &filter = static_cast<const yaap::PhysicalFilter &>(*op);
-			for (const yaap::Expression *e : filter.expressions)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::DISTINCT:
-		{
-			const auto &distinct = static_cast<const yaap::PhysicalDistinct &>(*op);
-			for (const yaap::Expression *e : distinct.expressions)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::LIMIT:
-		{
-			const auto &limit = static_cast<const yaap::PhysicalLimit &>(*op);
-			CollectExprPlanDeps(limit.limit_count, ctx);
-			CollectExprPlanDeps(limit.limit_offset, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::TOP_N:
-		{
-			const auto &topn = static_cast<const yaap::PhysicalTopN &>(*op);
-			for (const auto &pp : topn.pre_projections)
-			{
-				CollectLogicalTypeDeps(pp.logical_type, ctx);
-				CollectExprPlanDeps(pp.expr, ctx);
-			}
-			for (const yaap::Expression *e : topn.orders)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::EXPAND_ROWS:
-		{
-			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(*op);
-			CollectExprPlanDeps(expand.repeat_count, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::WINDOW:
-		{
-			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);
-			for (const auto &pp : win.pre_projections)
-			{
-				CollectLogicalTypeDeps(pp.logical_type, ctx);
-				CollectExprPlanDeps(pp.expr, ctx);
-			}
-			for (const auto &we : win.window_exprs)
-			{
-				for (const yaap::Expression *e : we.args)
-					CollectExprPlanDeps(e, ctx);
-				if (we.filter_expr != nullptr)
-					CollectExprPlanDeps(we.filter_expr, ctx);
-			}
-			for (const yaap::Expression *e : win.partitions)
-				CollectExprPlanDeps(e, ctx);
-			for (const yaap::Expression *e : win.orders)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-			break;
-		case yaap::PhysicalOperatorType::HASH_JOIN:
-		{
-			const auto &join = static_cast<const yaap::PhysicalHashJoin &>(*op);
-			for (const auto &kp : join.left_key_projections)
-			{
-				CollectLogicalTypeDeps(kp.logical_type, ctx);
-				CollectExprPlanDeps(kp.expr, ctx);
-			}
-			for (const auto &kp : join.right_key_projections)
-			{
-				CollectLogicalTypeDeps(kp.logical_type, ctx);
-				CollectExprPlanDeps(kp.expr, ctx);
-			}
-			for (const yaap::Expression *e : join.conditions)
-				CollectExprPlanDeps(e, ctx);
+			const auto &rec = static_cast<const yaap::PhysicalRecursiveCTE &>(*op);
+			for (const auto &lt : rec.output_types)
+				CollectLogicalTypeDeps(lt, ctx);
 			break;
 		}
 		case yaap::PhysicalOperatorType::RANGE_JOIN:
@@ -306,34 +222,7 @@ CollectOptimizerPlanDepsImpl(const yaap::PhysicalOperator *op, PlanDepCollector 
 			{
 				if (rp.collation_tag != 0)
 					AppendUniquePlanOid(ctx.host_meta.inval_collation_oids, rp.collation_tag);
-				CollectExprPlanDeps(rp.probe_expr, ctx);
-				CollectExprPlanDeps(rp.build_expr, ctx);
 			}
-			for (const yaap::Expression *e : rj.residual_filters)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
-		{
-			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
-			for (const auto &pp : agg.pre_projections)
-			{
-				CollectLogicalTypeDeps(pp.logical_type, ctx);
-				CollectExprPlanDeps(pp.expr, ctx);
-			}
-			for (const yaap::Expression *e : agg.groups)
-				CollectExprPlanDeps(e, ctx);
-			for (const yaap::Expression *e : agg.expressions)
-				CollectExprPlanDeps(e, ctx);
-			break;
-		}
-		case yaap::PhysicalOperatorType::ORDER_BY:
-		{
-			const auto &ord = static_cast<const yaap::PhysicalOrderBy &>(*op);
-			for (const yaap::Expression *e : ord.orders)
-				CollectExprPlanDeps(e, ctx);
-			CollectExprPlanDeps(ord.limit_count, ctx);
-			CollectExprPlanDeps(ord.limit_offset, ctx);
 			break;
 		}
 		default:

@@ -2,7 +2,10 @@ extern "C" {
 #include "postgres.h"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
+#include "storage/lwlock.h"
 #include "utils/elog.h"
+#include "utils/memutils.h"
+#include "utils/resowner.h"
 }
 
 #include "common/pg_interrupts.hpp"
@@ -26,6 +29,7 @@ struct YaapGlobalMemoryBudgetSeg
 };
 
 static YaapGlobalMemoryBudgetSeg *g_global_budget_seg = nullptr;
+static bool g_global_budget_attach_failed = false;
 
 static void
 InitGlobalBudgetSeg(void *ptr)
@@ -100,8 +104,12 @@ SubtractGlobalBytesSaturating(uint64_t bytes)
 void
 YaapBufferPreattachGlobalBudget(void)
 {
-	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
+	if (g_global_budget_seg != nullptr || g_global_budget_attach_failed || !IsUnderPostmaster)
 		return;
+	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
+		return;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	ResourceOwner volatile saved_owner = CurrentResourceOwner;
 	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
@@ -116,13 +124,18 @@ YaapBufferPreattachGlobalBudget(void)
 			if (seg->magic == kYaapGlobalBudgetMagic)
 				g_global_budget_seg = seg;
 		}
+		pg_yaap::ResumeInterrupts();
 	}
 	PG_CATCH();
 	{
+		LWLockReleaseAll();
+		InterruptHoldoffCount = 0;
+		CurrentResourceOwner = saved_owner;
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
+		g_global_budget_attach_failed = true;
 	}
 	PG_END_TRY();
-	pg_yaap::ResumeInterrupts();
 }
 
 uint64_t

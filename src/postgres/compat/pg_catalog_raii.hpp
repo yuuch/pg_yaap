@@ -87,18 +87,20 @@ public:
 		const LOCKMODE lm = lockmode_;
 		const CloseKind ck = close_kind_;
 		rel_ = nullptr;
-		switch (ck)
-		{
-			case CloseKind::kTable:
-				table_close(r, lm);
-				break;
-			case CloseKind::kRelation:
-				relation_close(r, lm);
-				break;
-			case CloseKind::kRelcache:
-				RelationClose(r);
-				break;
-		}
+		InvokePgCleanupNoThrow([r, lm, ck]() {
+			switch (ck)
+			{
+				case CloseKind::kTable:
+					table_close(r, lm);
+					break;
+				case CloseKind::kRelation:
+					relation_close(r, lm);
+					break;
+				case CloseKind::kRelcache:
+					RelationClose(r);
+					break;
+			}
+		});
 	}
 
 private:
@@ -173,7 +175,7 @@ public:
 		{
 			HeapTuple t = tup_;
 			tup_ = nullptr;
-			ReleaseSysCache(t);
+			InvokePgCleanupNoThrow([t]() { ReleaseSysCache(t); });
 		}
 	}
 
@@ -216,7 +218,7 @@ public:
 		{
 			List *l = list_;
 			list_ = NIL;
-			list_free(l);
+			InvokePgCleanupNoThrow([l]() { list_free(l); });
 		}
 	}
 
@@ -240,7 +242,7 @@ public:
 		{
 			List *l = *list_ref_;
 			*list_ref_ = NIL;
-			list_free(l);
+			InvokePgCleanupNoThrow([l]() { list_free(l); });
 		}
 	}
 

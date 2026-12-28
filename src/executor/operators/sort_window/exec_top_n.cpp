@@ -1010,7 +1010,7 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			global.payload->tdc_dp = merged_dp;
 			global.global_tdc = merged;
 			if (DsaPointerIsValid(old_dp))
-				dsa_free(ctx.dsa, old_dp);
+				FreeChargedTdc(ctx, old_dp);
 		}
 		FreeChargedTdc(ctx, global.payload->tie_tdc_dp);
 		global.payload->tie_tdc_dp = InvalidDsaPointer;
@@ -1080,7 +1080,8 @@ ExecTopN::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 		local.source_cursor = std::min(indices_obj->count, global.payload->offset_rows);
 		local.initialized = true;
 	}
-	while (local.source_cursor < indices_obj->count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (local.source_cursor < indices_obj->count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		const uint32_t row_idx = indices_obj->indices[local.source_cursor++];
 		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(global.global_tdc, row_idx);
@@ -1115,14 +1116,18 @@ ExecTopN::ReleaseAtQueryEnd(ExecCtx &ctx)
 	}
 	if (DsaPointerIsValid(sp->sort_indices_dp))
 	{
-		dsa_free(ctx.dsa, sp->sort_indices_dp);
+		const dsa_pointer sidp = sp->sort_indices_dp;
 		sp->sort_indices_dp = InvalidDsaPointer;
+		yaap::postgres::InvokePgCleanupNoThrow([&]() { dsa_free(ctx.dsa, sidp); });
 		if (sp->sort_indices_charged_bytes > 0)
 		{
 			RuntimeReleaseExternalBytes(ctx, sp->sort_indices_charged_bytes);
 			sp->sort_indices_charged_bytes = 0;
 		}
 	}
+	ClearSharedPayloadOnDescriptor(this);
+	shared_payload_dp_ = InvalidDsaPointer;
+	yaap::postgres::InvokePgCleanupNoThrow([&]() { dsa_free(ctx.dsa, payload_dp); });
 }
 
 }  /* namespace pipeline */

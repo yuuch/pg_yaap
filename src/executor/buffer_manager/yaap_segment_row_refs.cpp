@@ -135,19 +135,24 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 		{
 			uint32_t new_page_count = std::max(needed_pages,
 				table->page_count > UINT32_MAX / 2 ? UINT32_MAX : table->page_count * 2);
-			dsa_pointer new_directory_dp = dsa_allocate0(dsa,
-				static_cast<size_t>(new_page_count) * sizeof(dsa_pointer));
+			dsa_pointer new_directory_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return dsa_allocate0(dsa,
+					static_cast<size_t>(new_page_count) * sizeof(dsa_pointer));
+			});
 			auto *new_directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, new_directory_dp));
 			auto *old_directory = static_cast<const dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
 			if (new_directory == nullptr || old_directory == nullptr)
 				YAAP_ERROR("pg_yaap: segment row reference directory growth failed");
 			std::memcpy(new_directory, old_directory,
 				static_cast<size_t>(table->page_count) * sizeof(dsa_pointer));
-			dsa_free(dsa, table->refs_dp);
+			const dsa_pointer old_dir_dp = table->refs_dp;
 			table->refs_dp = new_directory_dp;
 			table->page_count = new_page_count;
 			table->capacity = new_page_count > UINT32_MAX / kRowsPerPage
 				? UINT32_MAX : new_page_count * kRowsPerPage;
+			yaap::postgres::InvokePgCleanupNoThrow([dsa, old_dir_dp]() {
+				dsa_free(dsa, old_dir_dp);
+			});
 		}
 	}
 	auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
@@ -187,7 +192,7 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 	if (refs == nullptr)
 		YAAP_ERROR("pg_yaap: segment row reference page is missing");
 	refs[id & kRowsPerPageMask] = ref;
-	pg_atomic_write_u32(&table->count, id + 1);
+	pg_atomic_write_membarrier_u32(&table->count, id + 1);
 	return id;
 }
 
@@ -208,7 +213,7 @@ YaapSegmentRowRefAppendCached(dsa_area *dsa,
 			   cache.cached_append_ptr != nullptr))
 	{
 		cache.cached_append_ptr[id & kRowsPerPageMask] = ref;
-		pg_atomic_write_u32(&table->count, id + 1u);
+		pg_atomic_write_membarrier_u32(&table->count, id + 1u);
 		return id;
 	}
 	const YaapSegmentRowRefId out_id = YaapSegmentRowRefAppend(dsa, table, ref);
@@ -245,7 +250,7 @@ YaapSegmentRowRefGet(dsa_area *dsa, const YaapSegmentRowRefTable *table,
 						 YaapSegmentRowRefId ref_id)
 {
 	if (dsa == nullptr || table == nullptr || ref_id == YAAP_INVALID_SEGMENT_ROW_REF ||
-		ref_id >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
+		ref_id >= pg_atomic_read_membarrier_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
 		ref_id >= table->capacity)
 		return nullptr;
 	const auto *page = ResolvePage(dsa, table, ref_id >> kRowsPerPageShift);
@@ -259,7 +264,7 @@ YaapSegmentRowRefGetCached(dsa_area *dsa,
 						   YaapSegmentRowRefCache &cache)
 {
 	if (unlikely(dsa == nullptr || table == nullptr || ref_id == YAAP_INVALID_SEGMENT_ROW_REF ||
-				 ref_id >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
+				 ref_id >= pg_atomic_read_membarrier_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
 				 ref_id >= table->capacity))
 		return nullptr;
 	const uint32_t page = ref_id >> kRowsPerPageShift;

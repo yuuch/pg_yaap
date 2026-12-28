@@ -525,7 +525,8 @@ ReadConstantValue(const EvalBatchArena &arena, const StepOperand &op) noexcept
 	{
 		if (bank == PhysicalType::INT128)
 			return arena.ConstantInt128(op.slot);
-		return WideIntFromInt64(ReadIntFromOperandRow(arena, op, 0));
+		const int64_t v = ReadIntFromOperandRow(arena, op, 0);
+		return (op.type.id == LogicalTypeId::DECIMAL) ? DecimalWiden(v) : WideIntFromInt64(v);
 	}
 	else
 	{

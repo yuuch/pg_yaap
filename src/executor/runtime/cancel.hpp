@@ -6,6 +6,7 @@ extern "C" {
 #include "storage/procarray.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "common/pipeline_types.hpp"
 
@@ -27,7 +28,8 @@ PipelineCancelRequested(ExecCtx &ctx)
 		(++s_leader_liveness_tick & 1023u) == 0 &&
 		BackendPidGetProc(ctx.control->leader_pid) == nullptr)
 		return true;
-	CHECK_FOR_INTERRUPTS();
+	if (unlikely(InterruptPending))
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 	return false;
 }
 

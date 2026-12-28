@@ -243,6 +243,8 @@ bool ComputeJoinKeyTypeAlignment(
 		left_target.flags &= ~core::kFlagBpcharSingleByte;
 		if (left_target.id == LogicalTypeId::CHAR1) {
 			left_target = LogicalType::Varchar();
+			left_target.collation_tag = rs.collation_tag;
+			left_target.capabilities = rs.capabilities;
 		} else {
 			left_target.physical_type = PhysicalType::STRING;
 		}
@@ -255,6 +257,8 @@ bool ComputeJoinKeyTypeAlignment(
 		right_target.flags &= ~core::kFlagBpcharSingleByte;
 		if (right_target.id == LogicalTypeId::CHAR1) {
 			right_target = LogicalType::Varchar();
+			right_target.collation_tag = ls.collation_tag;
+			right_target.capabilities = ls.capabilities;
 		} else {
 			right_target.physical_type = PhysicalType::STRING;
 		}
@@ -462,8 +466,7 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 		for (const auto& existing : projs) {
 			if (existing.expr != nullptr &&
 				existing.expr->Equals(*key_expr) &&
-				existing.logical_type == key_lt &&
-				existing.logical_type.flags == key_lt.flags) {
+				existing.logical_type.ExactEquals(key_lt)) {
 				return existing.binding;
 			}
 		}
@@ -539,7 +542,8 @@ void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_
 		}
 		auto* fn = static_cast<BoundFunctionExpression*>(expr);
 		if (fn->function_name != "=" || fn->children.size() != 2 ||
-			fn->children[0] == nullptr || fn->children[1] == nullptr) {
+			fn->children[0] == nullptr || fn->children[1] == nullptr ||
+			(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative())) {
 			continue;
 		}
 		auto maybe_lower_null_safe_residual = [&]() {
@@ -723,8 +727,7 @@ ColumnBinding InternPhysicalPreProjection(
 	for (const auto& existing : projs) {
 		if (existing.expr != nullptr &&
 		    existing.expr->Equals(*candidate) &&
-		    existing.logical_type == lt &&
-		    existing.logical_type.flags == lt.flags) {
+		    existing.logical_type.ExactEquals(lt)) {
 			return existing.binding;
 		}
 	}

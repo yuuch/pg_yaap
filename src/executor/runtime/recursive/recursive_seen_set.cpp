@@ -19,16 +19,35 @@ RecursiveSeenSet::RecursiveSeenSet(MemoryContext mcxt,
 	  blocks_(PgMemoryContextAllocator<TupleDataCollection *>(mcxt)),
 	  table_(PgMemoryContextAllocator<Entry>(mcxt))
 {
-	ResizeTable(1024);
+	try
+	{
+		ResizeTable(1024);
+	}
+	catch (...)
+	{
+		if (budget_ctx_ != nullptr && charged_bytes_ > 0)
+		{
+			const uint64_t bytes = charged_bytes_;
+			charged_bytes_ = 0;
+			table_charged_bytes_ = 0;
+			yaap::postgres::InvokePgCleanupNoThrow([this, bytes]() {
+				RuntimeReleaseExternalBytes(*budget_ctx_, bytes);
+			});
+		}
+		throw;
+	}
 }
 
 RecursiveSeenSet::~RecursiveSeenSet()
 {
 	if (budget_ctx_ != nullptr && charged_bytes_ > 0)
 	{
-		RuntimeReleaseExternalBytes(*budget_ctx_, charged_bytes_);
+		const uint64_t bytes = charged_bytes_;
 		charged_bytes_ = 0;
 		table_charged_bytes_ = 0;
+		yaap::postgres::InvokePgCleanupNoThrow([this, bytes]() {
+			RuntimeReleaseExternalBytes(*budget_ctx_, bytes);
+		});
 	}
 }
 

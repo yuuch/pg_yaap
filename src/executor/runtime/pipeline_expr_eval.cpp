@@ -95,13 +95,15 @@ ExprEvalScratchState::Destroy() noexcept
 	bank.Destroy();
 	if (buf_mcxt != nullptr)
 	{
-		MemoryContextDelete(buf_mcxt);
+		MemoryContext mc = buf_mcxt;
 		buf_mcxt = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
 	}
 	if (scratch_mcxt != nullptr)
 	{
-		MemoryContextDelete(scratch_mcxt);
+		MemoryContext mc = scratch_mcxt;
 		scratch_mcxt = nullptr;
+		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
 	}
 	initialized = false;
 }
@@ -112,10 +114,14 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 	Destroy();
 	if (parent_mcxt != nullptr)
 	{
-		scratch_mcxt = AllocSetContextCreate(
-			parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
-		buf_mcxt = AllocSetContextCreate(
-			parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
+		scratch_mcxt = yaap::postgres::InvokePgKernelCall([parent_mcxt]() {
+			return AllocSetContextCreate(
+				parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
+		});
+		buf_mcxt = yaap::postgres::InvokePgKernelCall([parent_mcxt]() {
+			return AllocSetContextCreate(
+				parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
+		});
 	}
 	if (program.has_external_view)
 		local_program.BindExternalView(program.external_view, program.max_scratch_slots);

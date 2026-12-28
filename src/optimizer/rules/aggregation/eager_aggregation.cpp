@@ -3,6 +3,7 @@
 #include "functions/aggregate_function.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
@@ -55,7 +56,7 @@ TrySplitSimpleEquiCondition(Expression *cond,
 	if (!cond || cond->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	auto *fn = static_cast<BoundFunctionExpression *>(cond);
-	if (fn->function_name != "=" || fn->children.size() != 2)
+	if (fn->function_name != "=" || fn->children.size() != 2 || !CanPropagateNativeEquality(fn))
 		return false;
 	if (!fn->children[0] || !fn->children[1] ||
 		fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
@@ -99,11 +100,13 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 			return false;
 		auto *agg_expr = static_cast<BoundAggregateExpression *>(expr.get());
 		if (agg_expr->is_distinct ||
+			agg_expr->bound_agg.is_generic_callback ||
 			agg_expr->filter_expr != nullptr ||
 			!agg_expr->order_by.empty() ||
 			agg_expr->is_ordered_set ||
 			!agg_expr->direct_args.empty() ||
-			!IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name)))
+			!IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name)) ||
+			!IsGuaranteedNonThrowingOptimizerExpr(agg_expr))
 		{
 			return false;
 		}
@@ -187,6 +190,8 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 		}
 
 		BoundColumnRefExpression *agg_join_col = (agg_side_idx == 0) ? left_col : right_col;
+		if (!agg_join_col || !agg_join_col->return_type.SupportsHashEq())
+			return false;
 
 		RelationStats agg_stats = stats_helper.Extract(*agg_sub);
 		if (agg_stats.cardinality < 65536)

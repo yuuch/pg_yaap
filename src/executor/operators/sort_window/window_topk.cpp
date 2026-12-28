@@ -331,8 +331,8 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 			std::memcpy(&ref, dst + layout->columns[c].offset, sizeof(ref));
 			if (!TdcStringRefIsInline(ref))
 			{
-				const char *p = heap_base + ref.tail.heap.offset;
-				ref.tail.heap.offset = static_cast<uint32_t>(new_heap.size());
+				const char *p = heap_base + ref.heap_offset();
+				ref.set_heap_offset(static_cast<uint32_t>(new_heap.size()));
 				new_heap.insert(new_heap.end(), p, p + ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &ref, sizeof(ref));
 			}

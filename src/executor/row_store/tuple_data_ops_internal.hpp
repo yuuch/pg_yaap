@@ -25,7 +25,7 @@ namespace tuple_ops_detail {
 inline constexpr int64_t kAvgNumericScaleFactor = 1000000000000LL;
 
 inline int64_t
-ReadInt64At(const uint8_t *row_ptr, uint16_t offset)
+ReadInt64At(const uint8_t *row_ptr, uint32_t offset)
 {
 	int64_t value;
 	std::memcpy(&value, row_ptr + offset, sizeof(value));
@@ -34,7 +34,7 @@ ReadInt64At(const uint8_t *row_ptr, uint16_t offset)
 
 
 inline NumericWideInt
-ReadWide128At(const uint8_t *row_ptr, uint16_t offset)
+ReadWide128At(const uint8_t *row_ptr, uint32_t offset)
 {
 	NumericWideInt value;
 	std::memcpy(&value, row_ptr + offset, sizeof(value));

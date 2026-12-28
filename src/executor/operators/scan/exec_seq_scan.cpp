@@ -124,12 +124,24 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 																	 scan->rs_cblock,
 																	 lines);
 			else
-				scan->rs_ntuples = PgYaapCollectPageTuples<true, true>(scan,
-																	snapshot,
-																	page,
-																	buffer,
-																	scan->rs_cblock,
-																	lines);
+			{
+				try
+				{
+					scan->rs_ntuples = yaap::postgres::InvokePgKernelCall([&]() {
+						return PgYaapCollectPageTuples<true, true>(scan,
+																   snapshot,
+																   page,
+																   buffer,
+																   scan->rs_cblock,
+																   lines);
+					});
+				}
+				catch (...)
+				{
+					LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+					throw;
+				}
+			}
 		}
 		else
 		{
@@ -141,12 +153,24 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 																  scan->rs_cblock,
 																  lines);
 			else
-				scan->rs_ntuples = PgYaapCollectPageTuples<false, true>(scan,
-																 snapshot,
-																 page,
-																 buffer,
-																 scan->rs_cblock,
-																 lines);
+			{
+				try
+				{
+					scan->rs_ntuples = yaap::postgres::InvokePgKernelCall([&]() {
+						return PgYaapCollectPageTuples<false, true>(scan,
+																	snapshot,
+																	page,
+																	buffer,
+																	scan->rs_cblock,
+																	lines);
+					});
+				}
+				catch (...)
+				{
+					LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+					throw;
+				}
+			}
 		}
 		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 		if (local.bernoulli_sample_active && scan->rs_ntuples > 0)

@@ -25,7 +25,36 @@ PromoteIntTypes(core::LogicalType a, core::LogicalType b) noexcept
 		a.IsSignedIntegral() && b.IsSignedIntegral())
 		return core::LogicalType::Smallint();
 	if (a.id == core::LogicalTypeId::DECIMAL || b.id == core::LogicalTypeId::DECIMAL)
-		return a.id == core::LogicalTypeId::DECIMAL ? a : b;
+	{
+		const core::LogicalType dec = (a.id == core::LogicalTypeId::DECIMAL) ? a : b;
+		const core::LogicalType other = (a.id == core::LogicalTypeId::DECIMAL) ? b : a;
+		if (other.IsIntegral())
+		{
+			int int_digits = 19;
+			switch (other.id)
+			{
+				case core::LogicalTypeId::BOOLEAN:
+				case core::LogicalTypeId::TINYINT:
+					int_digits = 3;
+					break;
+				case core::LogicalTypeId::SMALLINT:
+					int_digits = 5;
+					break;
+				case core::LogicalTypeId::INTEGER:
+				case core::LogicalTypeId::UINTEGER:
+					int_digits = 10;
+					break;
+				default:
+					int_digits = 19;
+					break;
+			}
+			const int scale = std::max<int>(0, dec.scale);
+			const int needed_prec = std::min<int>(38, std::max<int>(dec.precision, int_digits + scale));
+			if (needed_prec > dec.precision)
+				return core::LogicalType::Decimal(needed_prec, scale);
+		}
+		return dec;
+	}
 	if (a.id == core::LogicalTypeId::DOUBLE || b.id == core::LogicalTypeId::DOUBLE)
 		return core::LogicalType::Double();
 	if (a.id == core::LogicalTypeId::REAL || b.id == core::LogicalTypeId::REAL)
@@ -830,7 +859,7 @@ TryResolveBinaryArithBinding(const std::string &op_symbol,
 				case core::LogicalTypeId::UINTEGER:
 					return core::LogicalType::Decimal(10, 0);
 				default:
-					return core::LogicalType::Decimal(18, 0);
+					return core::LogicalType::Decimal(19, 0);
 			}
 		};
 		core::LogicalType eff_lhs = lhs_type;

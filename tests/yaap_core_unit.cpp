@@ -1542,7 +1542,7 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 		const EvalStringRef valid_ref = arena.StoreColumnStringBytes(7, long_s, static_cast<uint32_t>(std::strlen(long_s)));
 		EvalStringRef poisoned_ref{};
 		poisoned_ref.len = 9999;
-		poisoned_ref.tail.ptr = nullptr;
+		poisoned_ref.set_external_ptr(nullptr);
 		for (uint16_t i = 0; i < N; ++i)
 			sa[i] = poisoned_ref; /* invalid ptr/len on inactive rows */
 		sa[1] = valid_ref; sav->set_valid(1);
@@ -6592,6 +6592,80 @@ TestArchReviewTransparentCastAndChar1Split()
 	}
 }
 
+void
+TestMainBranchReviewFixes()
+{
+	/* 1. UTF-8 '%' backtracking must advance by codepoint, never mid-codepoint bytes */
+	{
+		const char *utf8_s = "\xc3\xa9x"; /* "éx" (2-byte UTF-8 + 'x') */
+		const char *mid_pat = "%\xa9%";   /* continuation byte only */
+		const char *full_pat = "%\xc3\xa9%";
+		assert(!kernels::MatchSqlLikePattern(
+			utf8_s, static_cast<uint32_t>(std::strlen(utf8_s)),
+			mid_pat, static_cast<uint32_t>(std::strlen(mid_pat)), false));
+		assert(kernels::MatchSqlLikePattern(
+			utf8_s, static_cast<uint32_t>(std::strlen(utf8_s)),
+			full_pat, static_cast<uint32_t>(std::strlen(full_pat)), false));
+
+		const char *cjk = "\xe4\xb8\xad\xe6\x96\x87"; /* "中文" */
+		const char *bad_cjk = "%\xb8%";
+		const char *ok_cjk = "%\xe6\x96\x87";
+		assert(!kernels::MatchSqlLikePattern(
+			cjk, static_cast<uint32_t>(std::strlen(cjk)),
+			bad_cjk, static_cast<uint32_t>(std::strlen(bad_cjk)), false));
+		assert(kernels::MatchSqlLikePattern(
+			cjk, static_cast<uint32_t>(std::strlen(cjk)),
+			ok_cjk, static_cast<uint32_t>(std::strlen(ok_cjk)), false));
+	}
+
+	/* 2. YaapStringView & TdcStringRef 5..12B inline layout without subobject UB */
+	{
+		const char *s12 = "0123456789ab";
+		YaapStringView v12 = YaapStringView::MakeInline(s12, 12);
+		assert(v12.is_inline());
+		assert(v12.sv() == "0123456789ab");
+		YaapStringView v5 = YaapStringView::MakeInline("hello", 5);
+		assert(v5.is_inline());
+		assert(v5.sv() == "hello");
+		assert(v12.CompareBytewise(v5) < 0);
+
+		TdcStringRef t12 = TdcStringRef::MakeInline(s12, 12);
+		assert(t12.is_inline());
+		assert(std::memcmp(TdcStringRefDataPtr(t12, nullptr), s12, 12) == 0);
+		TdcStringRef uninit = TdcStringRef::MakeUninitializedAgg();
+		assert(IsUninitializedTdcStringAgg(uninit));
+		assert(!IsUninitializedTdcStringAgg(TdcStringRef::MakeEmpty()));
+	}
+
+	/* 3. WelfordStddevStateOps overflow/Inf guard */
+	{
+		uint8_t state[agg_kernels::WelfordStddevStateOps::kStateSize];
+		agg_kernels::WelfordStddevStateOps::Init(state);
+		agg_kernels::WelfordStddevStateOps::UpdateFinite(state, 1e200);
+		agg_kernels::WelfordStddevStateOps::UpdateFinite(state, -1e200);
+		bool has_val = false;
+		bool is_special = false;
+		NumericWideInt out = 0;
+		agg_kernels::WelfordStddevStateOps::FinalizeScaledSampleStddev(
+			state, 1000000, has_val, is_special, out);
+		assert(has_val && is_special && out == kDecimalInfinity);
+	}
+
+	/* 4. 64-bit DECIMAL special constants must NOT decode as finite LIMIT values */
+	{
+		yaap::BoundConstantExpression nan_const(
+			Value::Decimal(kDecimal64NaN, 10, 2));
+		uint64_t v = 0;
+		assert(!yaap::core::TryParseLimitConstantUInt64(&nan_const, v));
+		yaap::BoundConstantExpression inf_const(
+			Value::Decimal(kDecimal64Infinity, 10, 2));
+		assert(!yaap::core::TryParseLimitConstantUInt64(&inf_const, v));
+		yaap::BoundConstantExpression finite_const(
+			Value::Decimal(500, 10, 2));
+		assert(yaap::core::TryParseLimitConstantUInt64(&finite_const, v) && v == 5);
+	}
+}
+
 }  // namespace
 
 int
@@ -6630,6 +6704,7 @@ main()
 	TestSlicedPerRowScratchReuseAndSelect();
 	TestArchAuditRemediationInvariants();
 	TestArchReviewTransparentCastAndChar1Split();
+	TestMainBranchReviewFixes();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

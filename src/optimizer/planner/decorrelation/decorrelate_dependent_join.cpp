@@ -467,6 +467,24 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 			break;
 		}
 	}
+	if (!all_outer_column_refs) {
+		for (const auto &agg_expr : aggregate->expressions) {
+			if (agg_expr && !IsGuaranteedNonThrowingOptimizerExpr(agg_expr.get())) {
+				RestoreLiftedFiltersToChild(
+					aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+				return false;
+			}
+		}
+		for (auto *proj : proj_chain) {
+			for (const auto &pe : proj->expressions) {
+				if (pe && !IsGuaranteedNonThrowingOptimizerExpr(pe.get())) {
+					RestoreLiftedFiltersToChild(
+						aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+					return false;
+				}
+			}
+		}
+	}
 
 	std::vector<ColumnBinding> delim_bindings;
 	std::vector<std::unique_ptr<Expression>> unique_outer_exprs;

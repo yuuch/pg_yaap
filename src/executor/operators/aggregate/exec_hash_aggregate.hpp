@@ -125,9 +125,10 @@ class HashAggLocalSourceState final : public LocalSourceState {
 public:
 	~HashAggLocalSourceState() override {
 		if (reload_mcxt != nullptr) {
-			MemoryContextDelete(reload_mcxt);
+			MemoryContext mcxt = reload_mcxt;
 			reload_mcxt = nullptr;
 			reloaded_tdc = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([mcxt]() { MemoryContextDelete(mcxt); });
 		}
 	}
 

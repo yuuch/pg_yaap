@@ -157,7 +157,7 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		{
 			if (prefix_inline && p.is_const)
 			{
-				match = std::memcmp(sr.prefix, pr.prefix, pr.len) == 0;
+				match = std::memcmp(sr.prefix_bytes(), pr.prefix_bytes(), pr.len) == 0;
 			}
 			else
 			{
@@ -1105,7 +1105,7 @@ PrefixLikeSelectFn(EvalCtx &ctx,
 		{
 			if (prefix_inline && p.is_const)
 			{
-				match = std::memcmp(sr.prefix, pr.prefix, pr.len) == 0;
+				match = std::memcmp(sr.prefix_bytes(), pr.prefix_bytes(), pr.len) == 0;
 			}
 			else
 			{

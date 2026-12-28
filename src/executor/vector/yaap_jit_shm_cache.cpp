@@ -8,6 +8,8 @@ extern "C" {
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "utils/memutils.h"
+#include "utils/resowner.h"
 #include "postgres/compat/pg_compat.h"
 }
 
@@ -151,6 +153,8 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 
 	bool found = false;
 	void *raw = nullptr;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	ResourceOwner volatile saved_owner = CurrentResourceOwner;
 	pg_yaap::HoldInterrupts();
 	PG_TRY();
 	{
@@ -169,6 +173,8 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 		/* Safe because InterruptHoldoffCount == 0 at entry proved 0 caller LWLocks. */
 		LWLockReleaseAll();
 		InterruptHoldoffCount = 0;
+		CurrentResourceOwner = saved_owner;
+		MemoryContextSwitchTo(saved_mcxt);
 		g_shm_attach_failed = true;
 		FlushErrorState();
 		raw = nullptr;
@@ -301,6 +307,7 @@ abort_single_claim_in_shm(uint64_t key_hash, uint64_t key_fp2, uint32_t kind_tag
 	if (seg == nullptr || MyProc == nullptr)
 		return;
 
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 		const uint32_t base = base_slot_index(key_hash, kind_tag);
@@ -323,6 +330,7 @@ abort_single_claim_in_shm(uint64_t key_hash, uint64_t key_fp2, uint32_t kind_tag
 	PG_CATCH();
 	{
 		release_seg_lock_if_held(seg);
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 	}
 	PG_END_TRY();
@@ -691,6 +699,7 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 		return false;
 
 	volatile bool hit = false;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 		hit = shm_cache_lookup_impl(key_hash,
@@ -704,6 +713,7 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 	PG_CATCH();
 	{
 		release_seg_lock_if_held(g_shm_seg);
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		if (*out_lease != nullptr)
 			std::free(*out_lease);
@@ -744,6 +754,7 @@ shm_cache_store_cb(void * /*user_ctx*/,
 	if (seg == nullptr || MyProc == nullptr)
 		return;
 
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 		const auto *key_bytes = static_cast<const uint8_t *>(key_data);
@@ -835,6 +846,7 @@ shm_cache_store_cb(void * /*user_ctx*/,
 	PG_CATCH();
 	{
 		release_seg_lock_if_held(seg);
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 	}
 	PG_END_TRY();
@@ -892,6 +904,7 @@ pg_yaap_jit_shm_cache_abort_owned_claims() noexcept
 	YaapJitShmSegment *seg = g_shm_seg;
 	if (seg != nullptr && MyProc != nullptr)
 	{
+		MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 		PG_TRY();
 		{
 			LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
@@ -920,6 +933,7 @@ pg_yaap_jit_shm_cache_abort_owned_claims() noexcept
 		PG_CATCH();
 		{
 			release_seg_lock_if_held(seg);
+			MemoryContextSwitchTo(saved_mcxt);
 			FlushErrorState();
 			for (auto &c : g_owned_claims)
 				c.active = false;
@@ -943,6 +957,7 @@ pg_yaap_jit_shm_cache_get_stats(YaapJitShmCacheStats *out_stats) noexcept
 		return false;
 
 	volatile bool ok = false;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 		LWLockAcquire(&seg->lock, LW_SHARED);
@@ -957,6 +972,7 @@ pg_yaap_jit_shm_cache_get_stats(YaapJitShmCacheStats *out_stats) noexcept
 	PG_CATCH();
 	{
 		release_seg_lock_if_held(seg);
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		ok = false;
 	}

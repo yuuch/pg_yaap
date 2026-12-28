@@ -844,6 +844,12 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
+	const uint16_t probe_logical_count = in.logical_count();
+	if (probe_logical_count == 0)
+	{
+		out.reset();
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
 
 	dsa_pointer payload_dp = shared_payload_dp();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
@@ -871,7 +877,6 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		nullptr,
 		HashJoinMatchMode::INNER,
 		false);
-	const uint16_t probe_logical_count = in.logical_count();
 	const uint16_t *probe_sel = in.has_selection ? in.sel_rows() : nullptr;
 	struct SegmentReadLeaseGuard {
 		dsa_area *dsa = nullptr;
@@ -957,7 +962,8 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 									 : OperatorResultType::NEED_MORE_INPUT;
 			}
 		}
-		while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+		while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 		{
 			if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
 				break;
@@ -966,7 +972,8 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			const uint16_t phys_probe_row =
 				(probe_sel != nullptr) ? probe_sel[op_state.probe_row_idx] : op_state.probe_row_idx;
 			while (DsaPointerIsValid(op_state.segment_desc_dp) &&
-				   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+				   out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+				   (out.count == 0 || !out.string_budget_reached()))
 			{
 				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 					dsa_get_address(ctx.dsa, op_state.segment_desc_dp));
@@ -1030,7 +1037,8 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 
 	out.reset();
 	const uint32_t build_row_count = pg_atomic_read_u32(&build_rows->row_count);
-	while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
 		if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
 			break;

@@ -44,8 +44,9 @@ public:
 		cell_chunk.reset();
 		if (eval_mcxt != nullptr)
 		{
-			MemoryContextDelete(eval_mcxt);
+			MemoryContext mcxt = eval_mcxt;
 			eval_mcxt = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([mcxt]() { MemoryContextDelete(mcxt); });
 		}
 	}
 };

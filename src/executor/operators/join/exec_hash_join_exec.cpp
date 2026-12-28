@@ -1955,7 +1955,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			uint16_t batch_count = 0;
 			if (PipelineCancelRequestedEvery(ctx, op_state.cursor.probe_row_idx))
 				break;
-			if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+			if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+			    (out.count > 0 && out.string_budget_reached()))
 				break;
 			if (!op_state.cursor.have_build_cursor)
 			{
@@ -2332,7 +2333,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					break;
 				continue;
 			}
-			if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+			if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+			    (out.count > 0 && out.string_budget_reached()))
 				break;
 		}
 	};

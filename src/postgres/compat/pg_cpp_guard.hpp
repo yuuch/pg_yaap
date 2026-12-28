@@ -35,9 +35,42 @@ extern "C" {
 namespace yaap::postgres {
 
 /*
- * Wraps a PostgreSQL ErrorData captured from PG_CATCH() in TopMemoryContext so
- * C++ stack frames (std::unique_ptr, PgVector, RAII handles, etc.) unwind
- * cleanly before re-throwing to PostgreSQL.
+ * Captures the current PG error into a tiny dedicated child MemoryContext of
+ * TopMemoryContext. Unlike CopyErrorData() directly into TopMemoryContext
+ * (where FreeErrorData() intentionally leaves filename/funcname/domain/
+ * context_domain/message_id unfreed), deleting this child context frees 100%
+ * of CopyErrorData()'s allocations and reparenting it to ErrorContext before
+ * ReThrowError() avoids fragile field-by-field ErrorData cloning.
+ */
+inline ErrorData *
+CaptureErrorDataInOwnContext() noexcept
+{
+	MemoryContext edata_mcxt = AllocSetContextCreate(
+		TopMemoryContext,
+		"pg_yaap captured ErrorData",
+		ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(edata_mcxt);
+	ErrorData *ed = CopyErrorData();
+	ed->assoc_context = edata_mcxt;
+	return ed;
+}
+
+inline void
+FreeCapturedErrorData(ErrorData *ed) noexcept
+{
+	if (ed == nullptr)
+		return;
+	MemoryContext mcxt = GetMemoryChunkContext(ed);
+	if (mcxt != nullptr && mcxt != TopMemoryContext && mcxt != ErrorContext)
+		MemoryContextDelete(mcxt);
+	else
+		FreeErrorData(ed);
+}
+
+/*
+ * Wraps a PostgreSQL ErrorData captured from PG_CATCH() in a dedicated child
+ * context of TopMemoryContext so C++ stack frames unwind cleanly before
+ * re-throwing to PostgreSQL.
  */
 class PgKernelErrorException : public std::exception {
 public:
@@ -82,7 +115,7 @@ private:
 				MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 				PG_TRY();
 				{
-					FreeErrorData(ed);
+					FreeCapturedErrorData(ed);
 				}
 				PG_CATCH();
 				{
@@ -196,9 +229,9 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
 }
 
 /*
- * Transfers an ErrorData owned in TopMemoryContext into ErrorContext (freed
- * automatically on the outer FlushErrorState()), frees the TopMemoryContext
- * copy BEFORE siglongjmp, and calls ReThrowError().
+ * Reparents the dedicated ErrorData child MemoryContext under ErrorContext
+ * (automatically deleted when FlushErrorState() calls MemoryContextReset on
+ * ErrorContext) and invokes ReThrowError().
  *
  * Must only be called after all C++ stack frames and catch blocks have unwound.
  */
@@ -212,35 +245,10 @@ ReThrowTopMemoryErrorData(ErrorData *top_edata)
 				 errmsg("pg_yaap: missing captured PostgreSQL ErrorData")));
 	}
 
-	MemoryContext old_mcxt = MemoryContextSwitchTo(ErrorContext);
-
-	auto *staged = static_cast<ErrorData *>(palloc(sizeof(ErrorData)));
-	std::memcpy(staged, top_edata, sizeof(ErrorData));
-	auto dup_if = [](const char *s) -> char * {
-		return s != nullptr ? pstrdup(s) : nullptr;
-	};
-	staged->filename = dup_if(top_edata->filename);
-	staged->funcname = dup_if(top_edata->funcname);
-	staged->domain = dup_if(top_edata->domain);
-	staged->context_domain = dup_if(top_edata->context_domain);
-	staged->message = dup_if(top_edata->message);
-	staged->detail = dup_if(top_edata->detail);
-	staged->detail_log = dup_if(top_edata->detail_log);
-	staged->hint = dup_if(top_edata->hint);
-	staged->context = dup_if(top_edata->context);
-	staged->backtrace = dup_if(top_edata->backtrace);
-	staged->message_id = dup_if(top_edata->message_id);
-	staged->schema_name = dup_if(top_edata->schema_name);
-	staged->table_name = dup_if(top_edata->table_name);
-	staged->column_name = dup_if(top_edata->column_name);
-	staged->datatype_name = dup_if(top_edata->datatype_name);
-	staged->constraint_name = dup_if(top_edata->constraint_name);
-	staged->internalquery = dup_if(top_edata->internalquery);
-	staged->assoc_context = ErrorContext;
-
-	MemoryContextSwitchTo(old_mcxt);
-	FreeErrorData(top_edata);
-	ReThrowError(staged);
+	MemoryContext mcxt = GetMemoryChunkContext(top_edata);
+	if (mcxt != nullptr && mcxt != TopMemoryContext && mcxt != ErrorContext)
+		MemoryContextSetParent(mcxt, ErrorContext);
+	ReThrowError(top_edata);
 	pg_unreachable();
 }
 
@@ -275,8 +283,7 @@ InvokePgKernelCall(Fn &&fn)
 		}
 		PG_CATCH();
 		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			captured_edata = CopyErrorData();
+			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
 		}
@@ -305,8 +312,7 @@ InvokePgKernelCall(Fn &&fn)
 		}
 		PG_CATCH();
 		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			captured_edata = CopyErrorData();
+			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
 		}

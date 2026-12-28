@@ -1,5 +1,6 @@
 #include "optimizer/rules/aggregation/self_join_aggregate_rewrite.hpp"
 
+#include "functions/aggregate_function.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
@@ -429,6 +430,7 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 				break;
 			}
 			if (ae->is_distinct ||
+				ae->bound_agg.is_generic_callback ||
 				ae->filter_expr != nullptr ||
 				!ae->order_by.empty() ||
 				ae->is_ordered_set ||
@@ -476,6 +478,39 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 		{
 			continue;
 		}
+
+		/* Validate re-resolved outer aggregate bindings before mutating the plan. */
+		std::vector<core::LogicalType> inner_agg_types(needed_aggs.size(), core::LogicalType::Invalid());
+		std::vector<core::BoundAggregateFunction> resolved_outer_aggs(needed_aggs.size());
+		bool types_ok = true;
+		for (size_t i = 0; i < needed_aggs.size(); ++i)
+		{
+			const size_t inner_idx = match.matched_inner_agg_indices[i];
+			if (inner_idx >= match.inner_agg->expressions.size() || !match.inner_agg->expressions[inner_idx])
+			{
+				types_ok = false;
+				break;
+			}
+			const core::LogicalType inner_lt = match.inner_agg->expressions[inner_idx]->return_type;
+			const auto *outer_ae = static_cast<const BoundAggregateExpression *>(outer_agg->expressions[i].get());
+			const core::LogicalType outer_ret = outer_ae->return_type.IsValid() ? outer_ae->return_type : inner_lt;
+			if (!inner_lt.IsValid() || !outer_ret.IsValid())
+			{
+				types_ok = false;
+				break;
+			}
+			const core::BoundAggregateFunction re_agg =
+				core::AggregateRegistry::Instance().Resolve(outer_ae->function_name, {inner_lt}, false, outer_ret);
+			if (!re_agg.IsValid())
+			{
+				types_ok = false;
+				break;
+			}
+			inner_agg_types[i] = inner_lt;
+			resolved_outer_aggs[i] = re_agg;
+		}
+		if (!types_ok)
+			continue;
 
 		const TableIndex cte_idx{++next_table_index};
 		const TableIndex scan1_idx{++next_table_index};
@@ -530,27 +565,105 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 		}
 		RemapPlanColumnBindings(outer_join->children[a_side].get(), scan1_map);
 
-		std::map<BindingKey, ColumnBinding> scan2_map;
-		scan2_map[ToBindingKey(b_key)] = ColumnBinding{scan2_idx, ProjectionIndex{0}};
-		for (size_t i = 0; i < needed_aggs.size(); ++i)
-		{
-			const size_t cte_pos = inner_agg_to_cte_pos[match.matched_inner_agg_indices[i]];
-			scan2_map[{outer_get->table_index.index, needed_aggs[i].second}] =
-				ColumnBinding{scan2_idx, ProjectionIndex{cte_pos}};
-		}
+		std::map<BindingKey, ColumnBinding> key_only_map;
+		key_only_map[ToBindingKey(b_key)] = ColumnBinding{scan2_idx, ProjectionIndex{0}};
 
 		outer_join->children[b_side] = std::move(scan2);
 		for (auto &cond : outer_join->conditions)
-			RemapExpressionBindings(cond.get(), scan2_map);
+			RemapExpressionBindings(cond.get(), key_only_map);
+		for (auto &g : outer_agg->groups)
+			RemapExpressionBindings(g.get(), key_only_map);
 		if (mid_proj != nullptr)
 		{
-			for (auto &expr : mid_proj->expressions)
-				RemapExpressionBindings(expr.get(), scan2_map);
+			/* Remap join-key references, then drop any stale mid_proj entries
+			 * that still reference the replaced outer_get (old aggregate args)
+			 * so no dangling bindings remain even before column pruning runs. */
+			const bool sync_names = (mid_proj->output_names.size() == mid_proj->expressions.size());
+			std::vector<std::unique_ptr<Expression>> kept_exprs;
+			std::vector<std::string> kept_names;
+			std::map<BindingKey, ColumnBinding> mid_remap;
+			kept_exprs.reserve(mid_proj->expressions.size());
+			if (sync_names)
+				kept_names.reserve(mid_proj->output_names.size());
+			bool dropped_any = false;
+			for (size_t j = 0; j < mid_proj->expressions.size(); ++j)
+			{
+				auto &expr = mid_proj->expressions[j];
+				RemapExpressionBindings(expr.get(), key_only_map);
+				std::set<BindingKey> refs;
+				CollectExpressionBindings(expr.get(), refs);
+				bool refs_old_outer = false;
+				for (const auto &r : refs)
+				{
+					if (r.first == outer_get->table_index.index)
+					{
+						refs_old_outer = true;
+						break;
+					}
+				}
+				if (refs_old_outer)
+				{
+					dropped_any = true;
+					continue;
+				}
+				const size_t new_idx = kept_exprs.size();
+				if (new_idx != j)
+				{
+					mid_remap[{mid_proj->table_index.index, j}] =
+						ColumnBinding{mid_proj->table_index, ProjectionIndex{new_idx}};
+				}
+				kept_exprs.push_back(std::move(expr));
+				if (sync_names)
+					kept_names.push_back(std::move(mid_proj->output_names[j]));
+			}
+			if (dropped_any)
+			{
+				mid_proj->expressions = std::move(kept_exprs);
+				if (sync_names)
+					mid_proj->output_names = std::move(kept_names);
+				mid_proj->output_semantic_keys.clear();
+				if (!mid_remap.empty())
+				{
+					for (auto &g : outer_agg->groups)
+						RemapExpressionBindings(g.get(), mid_remap);
+				}
+			}
 		}
-		for (auto &g : outer_agg->groups)
-			RemapExpressionBindings(g.get(), scan2_map);
-		for (auto &e : outer_agg->expressions)
-			RemapExpressionBindings(e.get(), scan2_map);
+
+		std::map<size_t, ColumnBinding> cte_pos_to_mid_binding;
+		for (size_t i = 0; i < needed_aggs.size(); ++i)
+		{
+			const size_t cte_pos = inner_agg_to_cte_pos[match.matched_inner_agg_indices[i]];
+			const core::LogicalType &inner_lt = inner_agg_types[i];
+			const std::string &col_name = cte_output_names[cte_pos];
+			ColumnBinding agg_arg_binding{scan2_idx, ProjectionIndex{cte_pos}};
+			if (mid_proj != nullptr)
+			{
+				auto it = cte_pos_to_mid_binding.find(cte_pos);
+				if (it != cte_pos_to_mid_binding.end())
+				{
+					agg_arg_binding = it->second;
+				}
+				else
+				{
+					const size_t mid_idx = mid_proj->expressions.size();
+					mid_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+						agg_arg_binding, cte_name, col_name, inner_lt));
+					mid_proj->output_names.push_back(col_name);
+					if (!mid_proj->output_semantic_keys.empty())
+						mid_proj->output_semantic_keys.clear();
+					agg_arg_binding = ColumnBinding{mid_proj->table_index, ProjectionIndex{mid_idx}};
+					cte_pos_to_mid_binding[cte_pos] = agg_arg_binding;
+				}
+			}
+			auto *outer_ae = static_cast<BoundAggregateExpression *>(outer_agg->expressions[i].get());
+			outer_ae->bound_agg = resolved_outer_aggs[i];
+			outer_ae->children[0] = std::make_unique<BoundColumnRefExpression>(
+				agg_arg_binding,
+				mid_proj != nullptr ? "proj" : cte_name,
+				col_name,
+				inner_lt);
+		}
 
 		const size_t new_card = std::min(outer_join->estimated_cardinality,
 										 std::max<size_t>(1, producer_card));

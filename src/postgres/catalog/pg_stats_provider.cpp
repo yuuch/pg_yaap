@@ -146,8 +146,7 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 			err == ERRCODE_ADMIN_SHUTDOWN ||
 			err == ERRCODE_OUT_OF_MEMORY)
 		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			fatal_edata = CopyErrorData();
+			fatal_edata = CaptureErrorDataInOwnContext();
 		}
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
@@ -280,12 +279,26 @@ EstimateHistogramCdf(const PgColumnCatalogStats &pg, Datum target, double &out_c
 }
 
 bool
+DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
+{
+	if (OidIsValid(pg.equality_op))
+		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
+	if (pg.type_oid == BPCHAROID)
+	{
+		return InvokePgKernelCall([&]() {
+			return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
+		});
+	}
+	return DatumEquals(left, right, pg.type_by_val, pg.type_len);
+}
+
+bool
 DatumSatisfiesComparison(Datum value,
 						 Datum constant,
 						 const std::string &op_name,
 						 const PgColumnCatalogStats &pg)
 {
-	const bool equal = DatumEquals(value, constant, pg.type_by_val, pg.type_len);
+	const bool equal = DatumEqualsForColumn(pg, value, constant);
 	if (op_name == "=")
 		return equal;
 	if (!OidIsValid(pg.sort_op))
@@ -352,20 +365,6 @@ LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, Extracted
 			out.numbers.push_back(slot.numbers[i]);
 	}
 	return true;
-}
-
-bool
-DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
-{
-	if (OidIsValid(pg.equality_op))
-		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
-	if (pg.type_oid == BPCHAROID)
-	{
-		return InvokePgKernelCall([&]() {
-			return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
-		});
-	}
-	return DatumEquals(left, right, pg.type_by_val, pg.type_len);
 }
 
 double
@@ -687,7 +686,7 @@ PgStatsProvider::EstimateCombinedSelectivity(
 		if (!ConvertConstantToDatum(constraint.constant, pg->type_oid, value))
 			return -1.0;
 		if (equality_constant != nullptr &&
-			!DatumEquals(value, equality_value, pg->type_by_val, pg->type_len))
+			!DatumEqualsForColumn(*pg, value, equality_value))
 			return 0.0;
 		equality_constant = constraint.constant;
 		equality_value = value;
@@ -703,7 +702,8 @@ PgStatsProvider::EstimateCombinedSelectivity(
 			if (constraint.op_name != "=")
 			{
 				Datum value = 0;
-				ConvertConstantToDatum(constraint.constant, pg->type_oid, value);
+				if (!ConvertConstantToDatum(constraint.constant, pg->type_oid, value))
+					return -1.0;
 				if (!DatumSatisfiesComparison(equality_value, value, constraint.op_name, *pg))
 					return 0.0;
 			}
@@ -743,7 +743,7 @@ PgStatsProvider::EstimateCombinedSelectivity(
 			const bool inc = (op == ">=");
 			if (!has_low ||
 				CompareDatums(low_datum, d, pg->sort_op, pg->collation_oid) ||
-				(DatumEquals(low_datum, d, pg->type_by_val, pg->type_len) && low_inclusive && !inc))
+				(DatumEqualsForColumn(*pg, low_datum, d) && low_inclusive && !inc))
 			{
 				has_low = true;
 				low_inclusive = inc;
@@ -756,7 +756,7 @@ PgStatsProvider::EstimateCombinedSelectivity(
 			const bool inc = (op == "<=");
 			if (!has_high ||
 				CompareDatums(d, high_datum, pg->sort_op, pg->collation_oid) ||
-				(DatumEquals(d, high_datum, pg->type_by_val, pg->type_len) && high_inclusive && !inc))
+				(DatumEqualsForColumn(*pg, d, high_datum) && high_inclusive && !inc))
 			{
 				has_high = true;
 				high_inclusive = inc;
@@ -772,7 +772,7 @@ PgStatsProvider::EstimateCombinedSelectivity(
 	if (has_low && has_high)
 	{
 		const bool inverted = CompareDatums(high_datum, low_datum, pg->sort_op, pg->collation_oid);
-		const bool equal = DatumEquals(low_datum, high_datum, pg->type_by_val, pg->type_len);
+		const bool equal = DatumEqualsForColumn(*pg, low_datum, high_datum);
 		if (inverted)
 			return 0.0;
 		if (equal)

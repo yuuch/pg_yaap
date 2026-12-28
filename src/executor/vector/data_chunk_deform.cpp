@@ -305,10 +305,17 @@ DecodeDeformTarget(TupleDesc desc,
 
 		case PgDeformKind::kBpchar1:
 		{
-			const struct varlena *vl = (const struct varlena *) attptr;
-			const int len = VARSIZE_ANY_EXHDR(vl);
+			const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
+			struct varlena *detoasted = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
+				? yaap::postgres::InvokePgKernelCall([&]() {
+					  return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+				  })
+				: const_cast<struct varlena *>(raw_vl);
+			yaap::postgres::ScopedPallocPtr<struct varlena> guard(
+				detoasted, const_cast<struct varlena *>(raw_vl));
+			const int len = VARSIZE_ANY_EXHDR(detoasted);
 			((uint8_t *) bindings.columns_data[t.dst_col])[row_idx] =
-				(len > 0) ? static_cast<uint8_t>(*VARDATA_ANY(vl)) : 0;
+				(len > 0) ? static_cast<uint8_t>(*VARDATA_ANY(detoasted)) : 0;
 			break;
 		}
 
@@ -408,10 +415,12 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 
 	if (jit_func_ != nullptr)
 	{
-		jit_func_(tuphdr,
-				  const_cast<void **>(bindings.columns_data),
-				  const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
-				  row_idx, bindings.owner_chunk);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			jit_func_(tuphdr,
+					  const_cast<void **>(bindings.columns_data),
+					  const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
+					  row_idx, bindings.owner_chunk);
+		});
 		return;
 	}
 
@@ -489,7 +498,24 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		bool isnull = true;
 		Datum missing = (Datum) 0;
 		if (att->atthasmissing)
-			missing = getmissingattr(desc_, t.att_index + 1, &isnull);
+		{
+			if (desc_->constr != nullptr && desc_->constr->missing != nullptr)
+			{
+				const AttrMissing &am = desc_->constr->missing[t.att_index];
+				if (am.am_present)
+				{
+					missing = am.am_value;
+					isnull = false;
+				}
+			}
+			else
+			{
+				/* getmissingattr() returns a TopMemoryContext-cached datum; never pfree it. */
+				missing = yaap::postgres::InvokePgKernelCall([&]() {
+					return getmissingattr(desc_, t.att_index + 1, &isnull);
+				});
+			}
+		}
 		if (isnull)
 		{
 			bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
@@ -537,12 +563,14 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 
 	if (jit_batch_func_ != nullptr)
 	{
-		jit_batch_func_(tuphdrs,
-						n,
-						const_cast<void **>(bindings.columns_data),
-						const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
-						base_row_idx,
-						bindings.owner_chunk);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			jit_batch_func_(tuphdrs,
+							n,
+							const_cast<void **>(bindings.columns_data),
+							const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
+							base_row_idx,
+							bindings.owner_chunk);
+		});
 		return;
 	}
 
@@ -550,13 +578,40 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 	{
 		void **data_ptrs = const_cast<void **>(bindings.columns_data);
 		void **validity_ptrs = const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity));
-		for (uint32 i = 0; i < n; ++i)
-			jit_func_(tuphdrs[i], data_ptrs, validity_ptrs, base_row_idx + i, bindings.owner_chunk);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			for (uint32 i = 0; i < n; ++i)
+				jit_func_(tuphdrs[i], data_ptrs, validity_ptrs, base_row_idx + i, bindings.owner_chunk);
+		});
 		return;
 	}
 
 	for (uint32 i = 0; i < n; ++i)
 		deform_tuple_header(tuphdrs[i], base_row_idx + i, bindings);
+}
+
+void
+DataChunkDeformer::deform_tuple_headers_indexed(const HeapTupleHeader *tuphdrs,
+												const uint16_t *out_rows,
+												uint32 n,
+												const DeformBindings &bindings)
+{
+	if (program_.ntargets == 0 || tuphdrs == nullptr || out_rows == nullptr ||
+		n == 0 || desc_ == nullptr)
+		return;
+
+	if (jit_func_ != nullptr)
+	{
+		void **data_ptrs = const_cast<void **>(bindings.columns_data);
+		void **validity_ptrs = const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity));
+		yaap::postgres::InvokePgKernelCall([&]() {
+			for (uint32 i = 0; i < n; ++i)
+				jit_func_(tuphdrs[i], data_ptrs, validity_ptrs, out_rows[i], bindings.owner_chunk);
+		});
+		return;
+	}
+
+	for (uint32 i = 0; i < n; ++i)
+		deform_tuple_header(tuphdrs[i], out_rows[i], bindings);
 }
 
 void

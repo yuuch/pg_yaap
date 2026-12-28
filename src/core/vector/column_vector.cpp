@@ -649,7 +649,18 @@ ColumnVector::DeepCopyFrom(const ColumnVector &other, uint16_t row_count)
 
 	if (other.encoding_ == VecEncodingKind::DICTIONARY)
 	{
-		const uint16_t dsize = std::min<uint16_t>(other.dict_size_, capacity_);
+		uint16_t dsize = std::min<uint16_t>(other.dict_size_, capacity_);
+		if (dsize == 0 && n > 0 && other.sel_buf_)
+		{
+			const uint16_t *sel = other.sel_buf_.as<uint16_t>();
+			uint16_t max_idx = 0;
+			for (uint16_t r = 0; r < n; ++r)
+			{
+				if (sel[r] > max_idx)
+					max_idx = sel[r];
+			}
+			dsize = std::min<uint16_t>(static_cast<uint16_t>(max_idx + 1u), capacity_);
+		}
 		InitializeFlat(other.ptype_, false);
 		string_bufs_.Clear();
 		string_bytes_ = 0;

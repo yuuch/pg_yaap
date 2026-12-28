@@ -362,11 +362,28 @@ bool
 SameLogicalGetFilters(const LogicalGet &a, const LogicalGet &b)
 {
 	if (a.relid != b.relid ||
+		a.is_partitioned != b.is_partitioned ||
+		a.partitions.size() != b.partitions.size() ||
 		a.filters.size() != b.filters.size() ||
 		a.tablesample.method != TableSampleMethod::NONE ||
 		b.tablesample.method != TableSampleMethod::NONE)
 	{
 		return false;
+	}
+	if (a.is_partitioned)
+	{
+		std::vector<uint32_t> pa;
+		std::vector<uint32_t> pb;
+		pa.reserve(a.partitions.size());
+		pb.reserve(b.partitions.size());
+		for (const auto &p : a.partitions)
+			pa.push_back(p.relid);
+		for (const auto &p : b.partitions)
+			pb.push_back(p.relid);
+		std::sort(pa.begin(), pa.end());
+		std::sort(pb.begin(), pb.end());
+		if (pa != pb)
+			return false;
 	}
 	std::vector<std::string> fa;
 	std::vector<std::string> fb;

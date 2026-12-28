@@ -246,14 +246,25 @@ LeaderOutputSession::SignalReceiverDone()
 }
 
 bool
-LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
+LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in,
+											 uint16_t start_row,
+											 uint16_t *out_next_row,
+											 bool *out_interrupted)
 {
 	MemoryContext caller_mcxt = CurrentMemoryContext;
 	const uint16_t logical = in.logical_count();
+	*out_interrupted = false;
 
-	for (uint16_t r = 0; r < logical; ++r)
+	for (uint16_t r = start_row; r < logical; ++r)
 	{
-		CHECK_FOR_INTERRUPTS();
+		if (unlikely(InterruptPending))
+		{
+			/* Exit InvokePgKernelCall cleanly; caller calls CHECK_FOR_INTERRUPTS()
+			 * inside its own InvokePgKernelCall so no C++ exception crosses PG_TRY. */
+			*out_next_row = r;
+			*out_interrupted = true;
+			return true;
+		}
 		const uint16_t phys_r = in.physical_row(r);
 		MemoryContextSwitchTo(row_context_);
 		ExecClearTuple(slot_);
@@ -266,6 +277,11 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 				? (Datum) 0
 				: EncodeOutputColumnFromChunk(col, out_specs_[c], out_scales_[c], in, phys_r);
 		}
+		for (int c = emit_natts_; c < tupdesc_->natts; ++c)
+		{
+			slot_->tts_isnull[c] = true;
+			slot_->tts_values[c] = (Datum) 0;
+		}
 		ExecStoreVirtualTuple(slot_);
 		MemoryContextSwitchTo(receiver_mcxt_);
 		const bool cont = dest_->receiveSlot(slot_, dest_);
@@ -276,10 +292,12 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 
 		if (!cont)
 		{
+			*out_next_row = static_cast<uint16_t>(r + 1);
 			SignalReceiverDone();
 			return false;
 		}
 	}
+	*out_next_row = logical;
 	return true;
 }
 
@@ -288,8 +306,28 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 {
 	if (phase_ != Phase::STARTED || receiver_done_ || dest_ == nullptr)
 		return false;
-	if (in.logical_count() == 0)
+	const uint16_t logical = in.logical_count();
+	if (logical == 0)
 		return true;
+
+	auto run_loop = [&]() -> bool {
+		uint16_t next_row = 0;
+		while (next_row < logical)
+		{
+			bool interrupted = false;
+			const bool cont = yaap::postgres::InvokePgKernelCall([&]() {
+				return EmitChunkDirectInternal(in, next_row, &next_row, &interrupted);
+			});
+			if (unlikely(interrupted))
+			{
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				continue;
+			}
+			if (!cont)
+				return false;
+		}
+		return true;
+	};
 
 	YaapTraceScoped emit_scope(YaapTraceEventType::OUTPUT_EMIT, YaapTraceCategory::EXECUTION);
 	if (snapshot_ != nullptr &&
@@ -300,9 +338,7 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 		bool result = true;
 		try
 		{
-			result = yaap::postgres::InvokePgKernelCall([&]() {
-				return EmitChunkDirectInternal(in);
-			});
+			result = run_loop();
 		}
 		catch (...)
 		{
@@ -314,21 +350,28 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
-	return yaap::postgres::InvokePgKernelCall([&]() {
-		return EmitChunkDirectInternal(in);
-	});
+	return run_loop();
 }
 
 bool
-LeaderOutputSession::DrainOneSlot(TupleDataCollection *store)
+LeaderOutputSession::DrainOneSlot(TupleDataCollection *store,
+								  uint32_t start_row,
+								  uint32_t *out_next_row,
+								  bool *out_interrupted)
 {
 	const uint32_t count = pg_atomic_read_u32(
 		const_cast<pg_atomic_uint32 *>(&store->row_count));
 	MemoryContext caller_mcxt = CurrentMemoryContext;
+	*out_interrupted = false;
 
-	for (uint32_t r = 0; r < count; ++r)
+	for (uint32_t r = start_row; r < count; ++r)
 	{
-		CHECK_FOR_INTERRUPTS();
+		if (unlikely(InterruptPending))
+		{
+			*out_next_row = r;
+			*out_interrupted = true;
+			return true;
+		}
 		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(store, r);
 
 		MemoryContextSwitchTo(row_context_);
@@ -342,6 +385,11 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store)
 				? (Datum) 0
 				: EncodeOutputColumnFromRow(col, out_specs_[c], layout_, store, row_ptr);
 		}
+		for (int c = emit_natts_; c < tupdesc_->natts; ++c)
+		{
+			slot_->tts_isnull[c] = true;
+			slot_->tts_values[c] = (Datum) 0;
+		}
 		ExecStoreVirtualTuple(slot_);
 		MemoryContextSwitchTo(receiver_mcxt_);
 		const bool cont = dest_->receiveSlot(slot_, dest_);
@@ -351,8 +399,12 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store)
 		MemoryContextReset(row_context_);
 
 		if (!cont)
+		{
+			*out_next_row = r + 1;
 			return false;
+		}
 	}
+	*out_next_row = count;
 	return true;
 }
 
@@ -396,9 +448,26 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		bool cont = true;
 		try
 		{
-			cont = store != nullptr
-				? yaap::postgres::InvokePgKernelCall([&]() { return DrainOneSlot(store); })
-				: true;
+			if (store != nullptr)
+			{
+				const uint32_t row_count = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				uint32_t next_row = 0;
+				while (next_row < row_count)
+				{
+					bool interrupted = false;
+					cont = yaap::postgres::InvokePgKernelCall([&]() {
+						return DrainOneSlot(store, next_row, &next_row, &interrupted);
+					});
+					if (unlikely(interrupted))
+					{
+						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+						continue;
+					}
+					if (!cont)
+						break;
+				}
+			}
 		}
 		catch (...)
 		{

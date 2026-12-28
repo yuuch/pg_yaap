@@ -67,8 +67,8 @@ public:
 private:
 	void SignalReceiverDoneLocked();
 	void SignalReceiverDone();
-	bool EmitChunkDirectInternal(PipelineChunk &in);
-	bool DrainOneSlot(TupleDataCollection *store);
+	bool EmitChunkDirectInternal(PipelineChunk &in, uint16_t start_row, uint16_t *out_next_row, bool *out_interrupted);
+	bool DrainOneSlot(TupleDataCollection *store, uint32_t start_row, uint32_t *out_next_row, bool *out_interrupted);
 	bool DrainReadyRingSlotsInternal();
 	void ReleaseSlotAndRowContext();
 

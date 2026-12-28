@@ -186,7 +186,8 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 		if (rc & WL_POSTMASTER_DEATH)
 			proc_exit(1);
 
-		CHECK_FOR_INTERRUPTS();
+		if (unlikely(InterruptPending))
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (ctx.control != nullptr && ctx.control->leader_pid != 0 &&
 		    ctx.control->leader_pid != MyProcPid &&
 		    BackendPidGetProc(ctx.control->leader_pid) == nullptr)

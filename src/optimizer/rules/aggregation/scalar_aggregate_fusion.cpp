@@ -312,6 +312,7 @@ TryExtractFuseableScalarAggBranch(LogicalOperator *branch_root,
 struct FusedRelationKey {
 	unsigned int relid = 0;
 	bool is_partitioned = false;
+	bool empty_partitions = false;
 	size_t num_cols = 0;
 
 	bool operator<(const FusedRelationKey &o) const
@@ -320,6 +321,8 @@ struct FusedRelationKey {
 			return relid < o.relid;
 		if (is_partitioned != o.is_partitioned)
 			return is_partitioned < o.is_partitioned;
+		if (empty_partitions != o.empty_partitions)
+			return empty_partitions < o.empty_partitions;
 		return num_cols < o.num_cols;
 	}
 };
@@ -330,6 +333,10 @@ MakeFusedRelationKey(const LogicalGet &get)
 	FusedRelationKey k;
 	k.relid = get.relid;
 	k.is_partitioned = get.is_partitioned;
+	/* Never fuse `ONLY pt` (empty leaf set) with `pt` (non-empty leaf set);
+	 * non-empty surviving leaf sets from pruned branches still union safely
+	 * because each branch retains its own FILTER (WHERE ...) predicate. */
+	k.empty_partitions = (get.is_partitioned && get.partitions.empty());
 	k.num_cols = get.output_types.size();
 	return k;
 }

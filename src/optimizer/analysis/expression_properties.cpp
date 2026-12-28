@@ -1,4 +1,5 @@
 #include "optimizer/analysis/expression_properties.hpp"
+#include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
@@ -45,19 +46,6 @@ IsKnownStringType(core::LogicalType type) noexcept
 		   type.id == core::LogicalTypeId::CHAR1 ||
 		   (type.id == core::LogicalTypeId::EXTERNAL &&
 			type.physical_type == core::PhysicalType::FIXED_BYTES);
-}
-
-bool
-HasNonNumericChar(const std::string &s) noexcept
-{
-	if (s.empty())
-		return true;
-	for (unsigned char ch : s)
-	{
-		if (!std::isdigit(ch) && ch != '.' && ch != '+' && ch != '-' && ch != 'e' && ch != 'E')
-			return true;
-	}
-	return false;
 }
 
 std::string
@@ -453,8 +441,41 @@ IsExpressionStaticallyFalse(const Expression *expr)
 			return v0 != v1;
 		const bool both_string_types =
 			IsKnownStringType(c0->return_type) && IsKnownStringType(c1->return_type);
-		if (both_string_types || HasNonNumericChar(c0->Text()) || HasNonNumericChar(c1->Text()))
+		if (both_string_types)
 			return s0 != s1;
+		if (c0->return_type.id == core::LogicalTypeId::INTERVAL &&
+			c1->return_type.id == core::LogicalTypeId::INTERVAL &&
+			c0->val.HasRawBytes() && c1->val.HasRawBytes())
+		{
+			const auto &b0 = c0->val.GetRawBytes();
+			const auto &b1 = c1->val.GetRawBytes();
+			if (b0.size() == 16 && b1.size() == 16)
+				return core::CompareIntervalBytes(b0.data(), 16, b1.data(), 16) != 0;
+		}
+		if (c0->return_type.id == core::LogicalTypeId::TIMETZ &&
+			c1->return_type.id == core::LogicalTypeId::TIMETZ &&
+			c0->val.HasRawBytes() && c1->val.HasRawBytes())
+		{
+			const auto &b0 = c0->val.GetRawBytes();
+			const auto &b1 = c1->val.GetRawBytes();
+			if (b0.size() >= 12 && b1.size() >= 12)
+				return core::CompareTimetzBytes(b0.data(), static_cast<uint32_t>(b0.size()),
+												b1.data(), static_cast<uint32_t>(b1.size())) != 0;
+		}
+		if (c0->return_type.id == c1->return_type.id)
+		{
+			if ((c0->return_type.id == core::LogicalTypeId::DATE ||
+				 c0->return_type.id == core::LogicalTypeId::TIME ||
+				 c0->return_type.id == core::LogicalTypeId::TIMESTAMP ||
+				 c0->return_type.id == core::LogicalTypeId::TIMESTAMPTZ ||
+				 c0->return_type.id == core::LogicalTypeId::BOOLEAN) &&
+				c0->val.HasInt64() && c1->val.HasInt64())
+			{
+				return c0->val.GetInt64() != c1->val.GetInt64();
+			}
+			if (c0->return_type.id == core::LogicalTypeId::UUID)
+				return s0 != s1;
+		}
 		return false;
 	}
 	if (fn->function_name == "<>" || fn->function_name == "!=")
