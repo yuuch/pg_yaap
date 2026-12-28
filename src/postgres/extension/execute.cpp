@@ -233,6 +233,13 @@ pg_yaap_delete_plan(PgYaapQueryState *state)
 			}
 			catch (...)
 			{
+				/*
+				 * Runs inside MemoryContextResetCallback / abort cleanup where
+				 * throwing or allocating is forbidden. Destructors of
+				 * QueryCompiledPlanHolder and its owned plan tree must never
+				 * throw or ereport().
+				 */
+				Assert(false);
 			}
 		}
 	}

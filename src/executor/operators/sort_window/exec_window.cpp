@@ -196,7 +196,7 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<WindowGlobalSinkState>();
+	auto state = MakePgUnique<WindowGlobalSinkState>(ctx.mcxt);
 	state->layout_dp = layout_dp_;
 	state->layout = layout_;
 	state->n_partition_keys = n_partition_keys_;
@@ -231,7 +231,7 @@ std::unique_ptr<LocalSinkState>
 ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSinkState &>(gstate);
-	auto local = std::make_unique<WindowLocalSinkState>();
+	auto local = MakePgUnique<WindowLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	local->dsa = ctx.dsa;
 	local->budget = ResolveWindowBufferState(ctx);
 	const uint32_t nparts = global.payload->partition_count;
@@ -476,7 +476,7 @@ ExecWindow::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 std::unique_ptr<GlobalSourceState>
 ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<WindowGlobalSourceState>();
+	auto state = MakePgUnique<WindowGlobalSourceState>(ctx.mcxt);
 	state->layout = layout_;
 	state->layout_dp = layout_dp_;
 	state->n_partition_keys = n_partition_keys_;
@@ -504,8 +504,8 @@ std::unique_ptr<LocalSourceState>
 ExecWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	auto &global = static_cast<WindowGlobalSourceState &>(gstate);
-	return std::make_unique<WindowLocalSourceState>(
-		ctx.mcxt, ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
+	return MakePgUnique<WindowLocalSourceState>(
+		ctx.mcxt, ctx.mcxt, ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
 }
 
 SourceResultType
@@ -835,7 +835,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				}
 			}
 			WindowRunPeerInfo peer_info;
-			WindowAccelScratch accel_scratch;
+			WindowAccelScratch accel_scratch{ctx.mcxt};
 			size_t run_start = 0;
 			while (run_start < nrows)
 			{

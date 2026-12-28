@@ -69,6 +69,14 @@ struct WindowLocalTopKBuffer {
 
 class WindowLocalSinkState final : public LocalSinkState {
 public:
+	explicit WindowLocalSinkState(MemoryContext mcxt)
+		: writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
+		  initialized(PgMemoryContextAllocator<uint8_t>(mcxt)),
+		  last_used(PgMemoryContextAllocator<uint64_t>(mcxt)),
+		  topk_bufs(PgMemoryContextAllocator<WindowLocalTopKBuffer>(mcxt))
+	{
+	}
+
 	~WindowLocalSinkState() override;
 
 	dsa_area *dsa = nullptr;

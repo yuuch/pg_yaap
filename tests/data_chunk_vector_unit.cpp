@@ -26,6 +26,7 @@ MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
 static size_t g_mock_aligned_alloc_calls = 0;
+static MemoryContext g_last_mock_alloc_mcxt = nullptr;
 
 extern "C" {
 
@@ -42,8 +43,9 @@ MemoryContextAllocZero(MemoryContext, Size size)
 }
 
 void *
-MemoryContextAllocExtended(MemoryContext, Size size, int flags)
+MemoryContextAllocExtended(MemoryContext mcxt, Size size, int flags)
 {
+	g_last_mock_alloc_mcxt = mcxt;
 	if (flags & MCXT_ALLOC_ZERO)
 		return std::calloc(1, size ? size : 1);
 	return std::malloc(size ? size : 1);
@@ -75,9 +77,10 @@ void pg_re_throw(void) { std::abort(); }
 bool errstart(int elevel, const char *) { return elevel >= ERROR; }
 
 void *
-MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
+MemoryContextAllocAligned(MemoryContext mcxt, Size size, Size alignto, int flags)
 {
 	++g_mock_aligned_alloc_calls;
+	g_last_mock_alloc_mcxt = mcxt;
 	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
 	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
 	void *ptr = nullptr;
@@ -1448,6 +1451,28 @@ TestLargeToastStringAndCoreHostAllocator()
 		va.swap(vb);
 		assert(va.get_allocator().context() == ctx_b);
 		assert(vb.get_allocator().context() == ctx_a);
+	}
+
+	/* 4. MakePgUnique must allocate object body in explicit target mcxt,
+	 *    not CurrentMemoryContext, matching its member containers. */
+	{
+		struct ExplicitMcxtProbe final : pg_yaap::PgMemoryContextObject {
+			explicit ExplicitMcxtProbe(MemoryContext mcxt)
+				: items(pg_yaap::PgMemoryContextAllocator<int>(mcxt)) {}
+			pg_yaap::PgVector<int> items;
+		};
+		const MemoryContext saved_current = CurrentMemoryContext;
+		auto dummy_current = reinterpret_cast<MemoryContext>(0x3000);
+		auto target_mcxt = reinterpret_cast<MemoryContext>(0x4000);
+		CurrentMemoryContext = dummy_current;
+		g_last_mock_alloc_mcxt = nullptr;
+		auto obj = pg_yaap::MakePgUnique<ExplicitMcxtProbe>(target_mcxt, target_mcxt);
+		assert(g_last_mock_alloc_mcxt == target_mcxt);
+		assert(obj->items.get_allocator().context() == target_mcxt);
+		g_last_mock_alloc_mcxt = nullptr;
+		obj->items.push_back(123);
+		assert(g_last_mock_alloc_mcxt == target_mcxt);
+		CurrentMemoryContext = saved_current;
 	}
 }
 

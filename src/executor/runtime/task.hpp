@@ -94,7 +94,7 @@ struct WorkerTaskRuntime {
 		if (per_pipeline.size() <= idx)
 			per_pipeline.resize(idx + 1);
 		if (!per_pipeline[idx])
-			per_pipeline[idx] = std::make_unique<ProcessPipelineSharedState>(exec_ctx.mcxt);
+			per_pipeline[idx] = MakePgUnique<ProcessPipelineSharedState>(exec_ctx.mcxt, exec_ctx.mcxt);
 		return *per_pipeline[idx];
 	}
 };

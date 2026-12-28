@@ -212,7 +212,7 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 std::unique_ptr<GlobalSinkState>
 ExecHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<HashAggGlobalSinkState>();
+	auto state = MakePgUnique<HashAggGlobalSinkState>(ctx.mcxt);
 	state->dsa = ctx.dsa;
 	state->layout_dp = layout_dp_;
 	state->layout = layout_;
@@ -268,7 +268,7 @@ std::unique_ptr<LocalSinkState>
 ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(gstate);
-	auto state = std::make_unique<HashAggLocalSinkState>(ctx.mcxt);
+	auto state = MakePgUnique<HashAggLocalSinkState>(ctx.mcxt, ctx.mcxt);
 	state->layout = global.layout;
 	state->layout_dp = global.layout_dp;
 	state->can_single_state_filtered_fast_path =
@@ -997,7 +997,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 std::unique_ptr<GlobalSourceState>
 ExecHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 {
-	auto state = std::make_unique<HashAggGlobalSourceState>();
+	auto state = MakePgUnique<HashAggGlobalSourceState>(ctx.mcxt);
 	dsa_pointer payload_dp = ResolveSharedPayloadDp();
 	state->payload = ResolvePayload(ctx.dsa, payload_dp);
 	state->partitions = ResolvePartitions(ctx.dsa, state->payload);
@@ -1016,7 +1016,7 @@ ExecHashAggregate::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
 	(void) ctx;
 	(void) gstate;
-	return std::make_unique<HashAggLocalSourceState>();
+	return MakePgUnique<HashAggLocalSourceState>(ctx.mcxt);
 }
 
 SourceResultType
@@ -1228,7 +1228,7 @@ std::unique_ptr<OperatorState>
 ExecHashAggregate::GetOperatorState(ExecCtx &ctx)
 {
 	(void) ctx;
-	return std::make_unique<HashAggOperatorState>();
+	return MakePgUnique<HashAggOperatorState>(ctx.mcxt);
 }
 
 OperatorResultType

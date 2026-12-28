@@ -36,25 +36,26 @@ public:
 
 	static void *operator new(std::size_t size)
 	{
-		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
-		void *ptr = nullptr;
-		if constexpr (kDefaultNewAlign > MAXIMUM_ALIGNOF)
-			ptr = MemoryContextAllocAligned(CurrentMemoryContext, size, kDefaultNewAlign, flags);
-		else
-			ptr = MemoryContextAllocExtended(CurrentMemoryContext, size, flags);
-		if (ptr == nullptr)
-			throw std::bad_alloc();
-		return ptr;
+		return AllocInContext(CurrentMemoryContext, size, kDefaultNewAlign);
 	}
 
 	static void *operator new(std::size_t size, std::align_val_t al)
 	{
 		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), kDefaultNewAlign);
-		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
-		void *ptr = MemoryContextAllocAligned(CurrentMemoryContext, size, align, flags);
-		if (ptr == nullptr)
-			throw std::bad_alloc();
-		return ptr;
+		return AllocInContext(CurrentMemoryContext, size, align);
+	}
+
+	static void *operator new(std::size_t size, MemoryContext mcxt)
+	{
+		MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
+		return AllocInContext(target, size, kDefaultNewAlign);
+	}
+
+	static void *operator new(std::size_t size, std::align_val_t al, MemoryContext mcxt)
+	{
+		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), kDefaultNewAlign);
+		MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
+		return AllocInContext(target, size, align);
 	}
 
 	static void operator delete(void *ptr) noexcept
@@ -79,6 +80,32 @@ public:
 	{
 		if (ptr != nullptr)
 			pfree(ptr);
+	}
+
+	static void operator delete(void *ptr, MemoryContext) noexcept
+	{
+		if (ptr != nullptr)
+			pfree(ptr);
+	}
+
+	static void operator delete(void *ptr, std::align_val_t, MemoryContext) noexcept
+	{
+		if (ptr != nullptr)
+			pfree(ptr);
+	}
+
+private:
+	static void *AllocInContext(MemoryContext mcxt, std::size_t size, std::size_t align)
+	{
+		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		void *ptr = nullptr;
+		if (align > MAXIMUM_ALIGNOF)
+			ptr = MemoryContextAllocAligned(mcxt, size, align, flags);
+		else
+			ptr = MemoryContextAllocExtended(mcxt, size, flags);
+		if (ptr == nullptr)
+			throw std::bad_alloc();
+		return ptr;
 	}
 };
 
@@ -174,8 +201,19 @@ using PgUnorderedSet = std::unordered_set<
     PgMemoryContextAllocator<Key>>;
 
 template <typename T, typename... Args>
+inline std::unique_ptr<T> MakePgUnique(MemoryContext mcxt, Args &&...args)
+{
+	static_assert(std::is_base_of_v<PgMemoryContextObject, T>,
+	              "MakePgUnique requires a PgMemoryContextObject-derived type");
+	Assert(mcxt != nullptr);
+	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
+	return std::unique_ptr<T>(new (target) T(std::forward<Args>(args)...));
+}
+
+template <typename T, typename... Args>
 inline std::shared_ptr<T> AllocatePgShared(MemoryContext mcxt, Args &&...args)
 {
+	Assert(mcxt != nullptr);
 	return std::allocate_shared<T>(PgMemoryContextAllocator<T>(mcxt),
 	                               std::forward<Args>(args)...);
 }

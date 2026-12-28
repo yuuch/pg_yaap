@@ -732,7 +732,7 @@ AttachOperatorKernels(const void *plan_image_base,
 		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
 			YAAP_ERROR("pg_yaap: invalid PipelineSpec stage bounds");
 
-		auto pipeline = std::make_unique<Pipeline>();
+		auto pipeline = MakePgUnique<Pipeline>(exec_ctx.mcxt, exec_ctx.mcxt);
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
 		pipeline->meta_pipeline_id = ps.meta_pipeline_id;
 		pipeline->max_workers = ps.max_workers;
