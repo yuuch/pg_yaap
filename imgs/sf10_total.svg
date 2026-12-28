@@ -85,5 +85,5 @@
     <text x="145.0" y="16.8" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" font-style="italic" fill="#111111">8.8 s warm2 (best2: 8.4 s · 6.65×)</text>
   </g>
 
-  <text x="36" y="347" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">SF10: independently tuned per engine (non-identical PG/engine params); PG 18.3 at 4GB SB, 12w, 30s cap. See docs/benchmarks/pg_yaap_tpch_sf10_tuning.md.</text>
+  <text x="36" y="347" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">SF10: independently tuned per engine (non-identical PG/engine params); PG 18.3 at 4GB SB, 12w, 30s cap.</text>
 </svg>
