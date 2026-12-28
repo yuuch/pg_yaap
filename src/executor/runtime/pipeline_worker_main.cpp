@@ -82,7 +82,7 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 	if (ctl == nullptr)
 		return;
 
-	pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
+	pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
 	WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 }
 
@@ -260,7 +260,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					bool IsCancelled() const { return WorkerShutdownRequested(ctl); }
 					void OnTaskCompleted() const {}
 					void OnTaskException() const {
-						pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
+						pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
 						/* The control block goes away with this query: stop writing to it. */
 						yaap::core::decimal_special::Detach();
 						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
@@ -273,17 +273,30 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				rt.per_pipeline.clear();
 				owned_pipelines.clear();
 				});
+				/* Delete epoch_mcxt inside PG_TRY (after all C++ containers allocated
+				 * in mcxt have destructed) so any MemoryContext callback error still
+				 * unwinds through PG_CATCH below and decrements workers_in_epoch. */
+				MemoryContextSwitchTo(worker_mcxt);
+				if (epoch_mcxt != nullptr)
+				{
+					MemoryContext to_delete = epoch_mcxt;
+					epoch_mcxt = nullptr;
+					MemoryContextDelete(to_delete);
+				}
 			}
 			PG_CATCH();
 			{
 				pg_yaap::HoldInterrupts();
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+				/* Publish shutdown_requested BEFORE decrementing workers_in_epoch so a
+				 * leader waiting at the epoch-drain barrier observes the failure before
+				 * seeing workers_in_epoch == 0. */
+				pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
 				if (in_epoch)
 				{
 					in_epoch = false;
 					LeaveWorkerEpoch(ctl);
 				}
-				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 				yaap::core::decimal_special::Detach();
 				YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
 				                   YaapTraceCategory::EXECUTION,
@@ -298,9 +311,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			PG_END_TRY();
 
 			in_epoch = false;
-			MemoryContextSwitchTo(worker_mcxt);
-			if (epoch_mcxt != nullptr)
-				MemoryContextDelete(epoch_mcxt);
 			LeaveWorkerEpoch(ctl);
 		}
 

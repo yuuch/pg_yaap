@@ -602,6 +602,141 @@ def test_output_ring_tight_memory_and_error_release() -> None:
         sess.close()
 
 
+def test_multi_epoch_recursive_error_and_cancel() -> None:
+    """R1/R2/R5: Multi-epoch WITH RECURSIVE error ordering, epoch-drain barrier, and cancel."""
+    sess = PersistentPsqlSession()
+    try:
+        _, setup_err = sess.send_and_sync(
+            "\\set VERBOSITY verbose\n"
+            + lib_sql()
+            + "SET client_min_messages = warning;\n"
+            + "SET pg_yaap.enabled = on;\n"
+            + "SET pg_yaap.parallel_max_workers = 4;\n"
+            + "SET pg_yaap.memory_limit = '64MB';"
+        )
+        if "ERROR:" in setup_err:
+            raise AssertionError(f"Setup failed in multi-epoch test:\n{setup_err}")
+
+        rec_err_q = (
+            "WITH RECURSIVE r AS ("
+            "  SELECT id, k, v, 1 AS depth FROM err_t1 WHERE id <= 200 "
+            "  UNION ALL "
+            "  SELECT e.id, e.k, (r.v + 1000000 / (r.depth - 8))::bigint, r.depth + 1 "
+            "  FROM r JOIN err_t2 e ON e.id = r.id WHERE r.depth < 12"
+            ") SELECT count(*), sum(v) FROM r;"
+        )
+        plan, plan_err = sess.send_and_sync("EXPLAIN (COSTS OFF) " + rec_err_q)
+        if "YAAP optimizer" not in plan or "ERROR:" in plan_err:
+            raise AssertionError(f"Recursive multi-epoch query did not plan with YAAP:\n{plan}\n{plan_err}")
+
+        rss_warmup = 0
+        for i in range(25):
+            _, err = sess.send_and_sync(rec_err_q)
+            if "22012:" not in err:
+                raise AssertionError(f"Expected 22012 on multi-epoch iter {i}, got:\n{err}")
+            if _has_unexpected_warning(err) or "XX000:" in err:
+                raise AssertionError(f"Unexpected warning/internal error on multi-epoch iter {i}:\n{err}")
+            if i == 5:
+                rss_warmup = sess.rss_kb()
+
+        # Interrupt multi-epoch execution across epoch transitions via statement_timeout.
+        rec_heavy_q = (
+            "WITH RECURSIVE r AS ("
+            "  SELECT id, k, v, 1 AS depth FROM err_t1 WHERE id <= 1500 "
+            "  UNION ALL "
+            "  SELECT e.id, e.k, r.v + e.v, r.depth + 1 "
+            "  FROM r JOIN err_t2 e ON e.k = r.k WHERE e.id <= 120 AND r.depth < 15"
+            ") SELECT count(*), sum(v) FROM r;"
+        )
+        for i in range(10):
+            _, err = sess.send_and_sync(
+                f"SET statement_timeout = '3ms'; {rec_heavy_q}\nSET statement_timeout = '60s';"
+            )
+            if _has_unexpected_warning(err) or "XX000:" in err or "FATAL:" in err or "PANIC:" in err:
+                raise AssertionError(f"Multi-epoch cancel crash/warning on iter {i}:\n{err}")
+            if "ERROR:" in err and "57014:" not in err:
+                raise AssertionError(f"Unexpected error on multi-epoch cancel iter {i}:\n{err}")
+
+        rss_drift = sess.rss_kb() - rss_warmup
+        if rss_drift > 16 * 1024:
+            raise AssertionError(f"Excessive RSS drift ({rss_drift} KB) across multi-epoch errors/cancels")
+
+        rec_ok_q = (
+            "WITH RECURSIVE r AS ("
+            "  SELECT id, v, 1 AS depth FROM err_t1 WHERE id <= 50 "
+            "  UNION ALL "
+            "  SELECT e.id, r.v + e.v, r.depth + 1 "
+            "  FROM r JOIN err_t2 e ON e.id = r.id WHERE r.depth < 6"
+            ") SELECT count(*), sum(v) FROM r;"
+        )
+        yaap_res = sess.query_scalar(rec_ok_q)
+        sess.send_and_sync("SET pg_yaap.enabled = off;")
+        pg_res = sess.query_scalar(rec_ok_q)
+        if yaap_res != pg_res:
+            raise AssertionError(f"Post-error multi-epoch result mismatch: yaap={yaap_res} vs pg={pg_res}")
+        print(
+            f"PASS [R1/R2/R5 Multi-Epoch]: 25 mid-epoch worker errors + 10 epoch-transition cancels "
+            f"recovered cleanly (RSS drift={rss_drift} KB)",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
+def test_materialize_multi_consumer_zero_row_gate() -> None:
+    """R7: Multi-consumer MATERIALIZED CTE under tight memory where one consumer short-circuits."""
+    setup_on = (
+        lib_sql()
+        + "SET client_min_messages = warning; "
+        + "SET pg_yaap.enabled = on; "
+        + "SET pg_yaap.parallel_max_workers = 4; "
+        + "SET pg_yaap.memory_limit = '24MB'; "
+    )
+    setup_off = f"SET search_path TO {SCHEMA}, public; SET pg_yaap.enabled = off; "
+
+    cte_q = (
+        "WITH mat AS MATERIALIZED ("
+        "  SELECT id, k, k_small, v, payload FROM spill_t WHERE id <= 16000"
+        ") "
+        "SELECT tag, cnt, total FROM ("
+        "  SELECT 1 AS tag, count(*) AS cnt, COALESCE(sum(mat.v), 0)::bigint AS total "
+        "  FROM mat JOIN (SELECT k FROM err_t2 WHERE id < 0) empty_build ON mat.k = empty_build.k "
+        "  UNION ALL "
+        "  SELECT 2 AS tag, count(*) AS cnt, COALESCE(sum(v), 0)::bigint AS total "
+        "  FROM mat "
+        "  UNION ALL "
+        "  SELECT 3 AS tag, count(*) AS cnt, COALESCE(sum(length(payload)), 0)::bigint AS total "
+        "  FROM mat WHERE k_small < 8"
+        ") u ORDER BY tag;"
+    )
+
+    plan = checked(setup_on + "EXPLAIN (COSTS OFF) " + cte_q)
+    if "YAAP optimizer" not in plan:
+        raise AssertionError(f"Multi-consumer MATERIALIZED CTE query did not plan with YAAP:\n{plan}")
+    expected = checked(setup_off + cte_q)
+
+    sess = PersistentPsqlSession()
+    try:
+        sess.send_and_sync("\\set VERBOSITY verbose\n" + setup_on)
+        for i in range(6):
+            out, err = sess.send_and_sync(cte_q)
+            if "ERROR:" in err or _has_unexpected_warning(err):
+                raise AssertionError(
+                    f"Multi-consumer Materialize zero-row-gate failed/warned on iter {i}:\n{err}"
+                )
+            if out.strip() != expected.strip():
+                raise AssertionError(
+                    f"Multi-consumer Materialize mismatch on iter {i}!\nExpected:\n{expected}\nActual:\n{out}"
+                )
+        print(
+            "PASS [R7 Materialize Short-Circuit]: 3-consumer spilled CTE with zero-row-gated "
+            "branch retired cleanly with exact parity",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
 def main() -> None:
     if not LIBRARY.exists():
         raise SystemExit(f"Missing library: {LIBRARY}")
@@ -672,6 +807,8 @@ def main() -> None:
         test_spilled_segment_reload_cancel_safety()
         test_scan_operator_pg_error_unwinding()
         test_output_ring_tight_memory_and_error_release()
+        test_multi_epoch_recursive_error_and_cancel()
+        test_materialize_multi_consumer_zero_row_gate()
         print("ALL C++/PG MEMORY & EXCEPTION-SAFETY REGRESSION TESTS PASSED!", flush=True)
     finally:
         run_psql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;", on_error_stop=False)
