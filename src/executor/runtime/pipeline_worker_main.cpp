@@ -140,7 +140,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	Assert(worker_index >= 0);
 
 	MemoryContext prev_mcxt = CurrentMemoryContext;
-	MemoryContext worker_mcxt = AllocSetContextCreate(TopMemoryContext,
+	MemoryContext worker_mcxt = AllocSetContextCreate(prev_mcxt,
 	                                                 "pg_yaap worker",
 	                                                 ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(worker_mcxt);
