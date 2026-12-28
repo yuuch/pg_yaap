@@ -1359,4 +1359,70 @@ PYEOF
 
 check_no_default_pg_container_swap
 
+check_no_bare_mcxt_delete_or_switch_in_operators() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+def strip_comments_and_literals(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+        repl, src, flags=re.S)
+
+delete_pat = re.compile(r'\bMemoryContextDelete\s*\(')
+switch_pat = re.compile(r'\bMemoryContextSwitchTo\s*\(')
+# EmitChunkDirectInternal and DrainOneSlot execute inside InvokePgKernelCall (PG_TRY),
+# where non-trivial C++ RAII locals are forbidden (AGENTS.md §7(a)).
+output_sink_allowed_funcs = ("EmitChunkDirectInternal", "DrainOneSlot")
+
+delete_violations = []
+switch_violations = []
+
+for root in ("src/executor/operators", "src/executor/row_store"):
+    for dp, dirnames, fns in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(fns):
+            if not fn.endswith((".h", ".hpp", ".cpp")):
+                continue
+            rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+            raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+            cleaned = strip_comments_and_literals(raw)
+            raw_lines = raw.splitlines()
+            current_fn = ""
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if rel == "src/executor/operators/sink/output_sink.cpp":
+                    m_fn = re.match(r'^LeaderOutputSession::(\w+)\s*\(', line)
+                    if m_fn:
+                        current_fn = m_fn.group(1)
+                if root == "src/executor/operators" and delete_pat.search(line):
+                    delete_violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+                if switch_pat.search(line):
+                    if (rel == "src/executor/operators/sink/output_sink.cpp" and
+                        current_fn in output_sink_allowed_funcs):
+                        continue
+                    switch_violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+
+if delete_violations:
+    sys.stderr.write(
+        "FAIL: Bare MemoryContextDelete() is forbidden in src/executor/operators/ "
+        "(own child contexts with yaap::postgres::ScopedMemoryContext declared before child containers)\n"
+    )
+    for v in delete_violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+
+if switch_violations:
+    sys.stderr.write(
+        "FAIL: Bare MemoryContextSwitchTo() is forbidden in src/executor/{operators,row_store}/ "
+        "(use yaap::postgres::ScopedMemoryContextSwitch so CurrentMemoryContext cannot drift on exceptions)\n"
+    )
+    for v in switch_violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_bare_mcxt_delete_or_switch_in_operators
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

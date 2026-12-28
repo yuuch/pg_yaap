@@ -95,21 +95,13 @@ LeaderOutputSession::ReleaseSlotAndRowContext()
 		return;
 	phase_ = Phase::CLEANED_UP;
 
-	MemoryContext prev = CurrentMemoryContext;
 	if (slot_ != nullptr)
 	{
 		TupleTableSlot *s = slot_;
 		slot_ = nullptr;
 		yaap::postgres::InvokePgCleanupNoThrow([s]() { ExecDropSingleTupleTableSlot(s); });
 	}
-	if (row_context_ != nullptr)
-	{
-		MemoryContext rc = row_context_;
-		row_context_ = nullptr;
-		if (prev == rc)
-			MemoryContextSwitchTo(receiver_mcxt_ != nullptr ? receiver_mcxt_ : TopMemoryContext);
-		yaap::postgres::InvokePgCleanupNoThrow([rc]() { MemoryContextDelete(rc); });
-	}
+	row_context_.Reset(receiver_mcxt_ != nullptr ? receiver_mcxt_ : TopMemoryContext);
 	if (out_specs_ != nullptr)
 	{
 		auto *p = out_specs_;
@@ -141,11 +133,7 @@ LeaderOutputSession::Startup()
 	const uint16_t natts = schema_->n_columns;
 	emit_natts_ = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
 
-	MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
-	struct CallerMcxtRestoreGuard {
-		MemoryContext saved;
-		~CallerMcxtRestoreGuard() noexcept { MemoryContextSwitchTo(saved); }
-	} mcxt_guard{caller_mcxt};
+	yaap::postgres::ScopedMemoryContextSwitch mcxt_guard(receiver_mcxt_);
 
 	yaap::postgres::InvokePgKernelCall([&]() {
 		if (emit_natts_ > 0)
@@ -171,9 +159,9 @@ LeaderOutputSession::Startup()
 		}
 
 		slot_ = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
-		row_context_ = AllocSetContextCreate(receiver_mcxt_,
-			"YAAP output row", ALLOCSET_SMALL_SIZES);
 	});
+	row_context_ = yaap::postgres::ScopedMemoryContext::Create(
+		receiver_mcxt_, "YAAP output row", ALLOCSET_SMALL_SIZES);
 
 	bool pushed_snapshot = false;
 	if (snapshot_ != nullptr &&
@@ -266,7 +254,8 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in,
 			return true;
 		}
 		const uint16_t phys_r = in.physical_row(r);
-		MemoryContextSwitchTo(row_context_);
+		++yaap::postgres::TransientScratchContextDepth();
+		MemoryContextSwitchTo(row_context_.get());
 		ExecClearTuple(slot_);
 		for (uint16_t c = 0; c < emit_natts_; ++c)
 		{
@@ -283,12 +272,15 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in,
 			slot_->tts_values[c] = (Datum) 0;
 		}
 		ExecStoreVirtualTuple(slot_);
+		--yaap::postgres::TransientScratchContextDepth();
 		MemoryContextSwitchTo(receiver_mcxt_);
 		const bool cont = dest_->receiveSlot(slot_, dest_);
-		MemoryContextSwitchTo(row_context_);
+		++yaap::postgres::TransientScratchContextDepth();
+		MemoryContextSwitchTo(row_context_.get());
 		ExecClearTuple(slot_);
+		--yaap::postgres::TransientScratchContextDepth();
 		MemoryContextSwitchTo(caller_mcxt);
-		MemoryContextReset(row_context_);
+		MemoryContextReset(row_context_.get());
 
 		if (!cont)
 		{
@@ -333,7 +325,7 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 	if (snapshot_ != nullptr &&
 	    !yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 	{
-		MemoryContext caller_mcxt = CurrentMemoryContext;
+		yaap::postgres::ScopedMemoryContextSwitch caller_guard(CurrentMemoryContext);
 		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
 		bool result = true;
 		try
@@ -343,11 +335,9 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 		catch (...)
 		{
 			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-			MemoryContextSwitchTo(caller_mcxt);
 			throw;
 		}
 		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
 	return run_loop();
@@ -374,7 +364,8 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store,
 		}
 		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(store, r);
 
-		MemoryContextSwitchTo(row_context_);
+		++yaap::postgres::TransientScratchContextDepth();
+		MemoryContextSwitchTo(row_context_.get());
 		ExecClearTuple(slot_);
 		for (uint16_t c = 0; c < emit_natts_; ++c)
 		{
@@ -391,12 +382,15 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store,
 			slot_->tts_values[c] = (Datum) 0;
 		}
 		ExecStoreVirtualTuple(slot_);
+		--yaap::postgres::TransientScratchContextDepth();
 		MemoryContextSwitchTo(receiver_mcxt_);
 		const bool cont = dest_->receiveSlot(slot_, dest_);
-		MemoryContextSwitchTo(row_context_);
+		++yaap::postgres::TransientScratchContextDepth();
+		MemoryContextSwitchTo(row_context_.get());
 		ExecClearTuple(slot_);
+		--yaap::postgres::TransientScratchContextDepth();
 		MemoryContextSwitchTo(caller_mcxt);
-		MemoryContextReset(row_context_);
+		MemoryContextReset(row_context_.get());
 
 		if (!cont)
 		{
@@ -565,7 +559,7 @@ LeaderOutputSession::DrainReadyRingSlots()
 	if (snapshot_ != nullptr &&
 	    !yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 	{
-		MemoryContext caller_mcxt = CurrentMemoryContext;
+		yaap::postgres::ScopedMemoryContextSwitch caller_guard(CurrentMemoryContext);
 		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
 		bool result = true;
 		try
@@ -575,11 +569,9 @@ LeaderOutputSession::DrainReadyRingSlots()
 		catch (...)
 		{
 			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-			MemoryContextSwitchTo(caller_mcxt);
 			throw;
 		}
 		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
 	return DrainReadyRingSlotsInternal();
@@ -595,7 +587,7 @@ LeaderOutputSession::Shutdown()
 
 	if (was_started && dest_ != nullptr)
 	{
-		MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
+		yaap::postgres::ScopedMemoryContextSwitch mcxt_guard(receiver_mcxt_);
 		bool pushed_snapshot = false;
 		if (snapshot_ != nullptr &&
 		    !yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
@@ -613,12 +605,10 @@ LeaderOutputSession::Shutdown()
 		{
 			if (pushed_snapshot)
 				yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-			MemoryContextSwitchTo(caller_mcxt);
 			throw;
 		}
 		if (pushed_snapshot)
 			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-		MemoryContextSwitchTo(caller_mcxt);
 	}
 
 	ReleaseSlotAndRowContext();

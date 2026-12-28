@@ -214,11 +214,7 @@ YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
 {
 	if (store == nullptr || context == nullptr || extent.bytes < sizeof(YaapTdcSpillImageHeader))
 		return nullptr;
-	MemoryContext old_context = MemoryContextSwitchTo(context);
-	struct RestoreMcxtGuard {
-		MemoryContext old;
-		~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(old); }
-	} restore_guard{old_context};
+	yaap::postgres::ScopedMemoryContextSwitch restore_guard(context);
 	YaapTdcSpillImageHeader header{};
 	const size_t payload_bytes = extent.bytes - sizeof(header);
 	const size_t payload_alloc = payload_bytes > 0 ? payload_bytes : 1;

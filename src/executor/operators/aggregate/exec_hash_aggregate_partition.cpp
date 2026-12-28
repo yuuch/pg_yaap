@@ -1773,16 +1773,15 @@ CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
 {
 	if (ctx.control == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate combine missing spill control");
-	MemoryContext batch_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-		return AllocSetContextCreate(ctx.mcxt,
-			"HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
-	});
-	buffer::YaapSpillStore spill(batch_mcxt);
+	yaap::postgres::ScopedMemoryContext batch_mcxt =
+		yaap::postgres::ScopedMemoryContext::Create(
+			ctx.mcxt, "HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
+	buffer::YaapSpillStore spill(batch_mcxt.get());
 	yaap::postgres::InvokePgTryWithCleanup(
 		[&]() {
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 			TupleDataCollection *reloaded = buffer::YaapSegmentedTdcReload(
-				extent, &spill, batch_mcxt,
+				extent, &spill, batch_mcxt.get(),
 				batch_distinct ? global.distinct_layout_dp : global.layout_dp);
 			spill.DeleteSharedFile(extent.file_name);
 			if (reloaded != nullptr)
@@ -1792,14 +1791,11 @@ CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
 				else
 					CombineTdcIntoGlobal(ctx, global, global_part, reloaded, partition_id, rows_unique);
 			}
-		
-			},
+		},
 		[&]() {
-		spill.Close();
-		MemoryContextDelete(batch_mcxt);
-			});
+			spill.Close();
+		});
 	spill.Close();
-	MemoryContextDelete(batch_mcxt);
 }
 
 }  /* namespace */

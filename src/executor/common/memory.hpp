@@ -7,6 +7,8 @@ extern "C" {
 #include "utils/palloc.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <limits>
@@ -36,11 +38,13 @@ public:
 
 	static void *operator new(std::size_t size)
 	{
+		Assert(!yaap::postgres::InTransientScratchContext());
 		return AllocInContext(CurrentMemoryContext, size, kDefaultNewAlign);
 	}
 
 	static void *operator new(std::size_t size, std::align_val_t al)
 	{
+		Assert(!yaap::postgres::InTransientScratchContext());
 		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), kDefaultNewAlign);
 		return AllocInContext(CurrentMemoryContext, size, align);
 	}
@@ -117,7 +121,10 @@ public:
 	using propagate_on_container_move_assignment = std::true_type;
 	using propagate_on_container_swap = std::true_type;
 
-	PgMemoryContextAllocator() noexcept : context_(CurrentMemoryContext) {}
+	PgMemoryContextAllocator() noexcept : context_(CurrentMemoryContext)
+	{
+		Assert(!yaap::postgres::InTransientScratchContext());
+	}
 	explicit PgMemoryContextAllocator(MemoryContext context) noexcept
 		: context_(context != nullptr ? context : CurrentMemoryContext) {}
 

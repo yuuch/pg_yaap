@@ -3,6 +3,7 @@
 #include "vector/pipeline_chunk.hpp"
 #include "eval/eval_batch.hpp"
 #include "expression/expr_executor.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/exec_operator.hpp"
 
 #include <cstdint>
@@ -15,8 +16,10 @@ struct ExprEvalScratchState {
 	static constexpr uint16_t kMaxScratchSlots = ::yaap::core::kExprMaxScratchSlots;
 
 	bool initialized = false;
-	MemoryContext scratch_mcxt = nullptr;
-	MemoryContext buf_mcxt = nullptr;
+	/* Declared before local_program and bank so reverse-order destruction
+	 * tears down all containers/bindings before deleting either MemoryContext. */
+	yaap::postgres::ScopedMemoryContext scratch_mcxt;
+	yaap::postgres::ScopedMemoryContext buf_mcxt;
 	yaap::core::ExprProgram local_program;
 	yaap::core::ExprScratchBank bank;
 

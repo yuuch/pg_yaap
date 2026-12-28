@@ -35,7 +35,7 @@ public:
 
 class ValuesScanLocalSourceState final : public LocalSourceState {
 public:
-	MemoryContext                                     eval_mcxt = nullptr;
+	yaap::postgres::ScopedMemoryContext               eval_mcxt;
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> cell_chunk;
 	ExprEvalScratchState                              scratch{};
 
@@ -43,12 +43,7 @@ public:
 	{
 		scratch.Destroy();
 		cell_chunk.reset();
-		if (eval_mcxt != nullptr)
-		{
-			MemoryContext mcxt = eval_mcxt;
-			eval_mcxt = nullptr;
-			yaap::postgres::InvokePgCleanupNoThrow([mcxt]() { MemoryContextDelete(mcxt); });
-		}
+		eval_mcxt.Reset();
 	}
 };
 
@@ -331,13 +326,11 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 	if (start >= total)
 		return SourceResultType::FINISHED;
 
-	if (local.eval_mcxt == nullptr)
+	if (!local.eval_mcxt)
 	{
 		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-		local.eval_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-			return AllocSetContextCreate(
-				parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
-		});
+		local.eval_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+			parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
 	}
 	if (local.cell_chunk == nullptr)
 		local.cell_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
@@ -357,8 +350,8 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 
 		local.cell_chunk->reset_lightweight();
 		local.cell_chunk->count = 1;
-		MemoryContextReset(local.eval_mcxt);
-		local.scratch.Init(local.eval_mcxt, row_prog);
+		MemoryContextReset(local.eval_mcxt.get());
+		local.scratch.Init(local.eval_mcxt.get(), row_prog);
 		EvalExprProgramExecute(ctx, *local.cell_chunk, local.scratch);
 		local.scratch.Destroy();
 

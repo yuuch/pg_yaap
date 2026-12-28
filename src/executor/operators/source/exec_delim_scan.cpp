@@ -284,14 +284,12 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 						dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
 					if (extent != nullptr)
 					{
-						local.reload_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-							return AllocSetContextCreate(ctx.mcxt,
-								"DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
-						});
-						buffer::YaapSpillStore spill(local.reload_mcxt);
+						local.reload_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+							ctx.mcxt, "DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+						buffer::YaapSpillStore spill(local.reload_mcxt.get());
 						spill.AttachSharedFileSet(&ctx.control->spill_fileset);
 						local.reloaded_tdc = buffer::YaapSegmentedTdcReload(
-							*extent, &spill, local.reload_mcxt, global.layout_dp);
+							*extent, &spill, local.reload_mcxt.get(), global.layout_dp);
 						spill.DeleteSharedFile(extent->file_name);
 						if (local.reloaded_tdc != nullptr)
 							local.reloaded_tdc->finalized = true;

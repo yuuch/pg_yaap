@@ -566,11 +566,7 @@ MaterializeIndexScanKeys(const void *plan_image_base,
 		return;
 
 	MemoryContext target_mcxt = alloc_mcxt != nullptr ? alloc_mcxt : CurrentMemoryContext;
-	MemoryContext old_mcxt = MemoryContextSwitchTo(target_mcxt);
-	struct RestoreMcxtGuard {
-		MemoryContext prev;
-		~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(prev); }
-	} guard{old_mcxt};
+	yaap::postgres::ScopedMemoryContextSwitch switch_guard(target_mcxt);
 
 	out_keys.resize(n_keys);
 	for (uint32_t i = 0; i < n_keys; ++i)

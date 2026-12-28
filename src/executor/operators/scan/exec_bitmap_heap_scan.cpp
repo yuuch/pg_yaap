@@ -833,25 +833,13 @@ ExecBitmapHeapScan::ExecuteOperatorWorkTask(ExecCtx &ctx,
 	}
 
 	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-	MemoryContext build_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-		return AllocSetContextCreate(
-			parent_mcxt,
-			"pg_yaap bitmap build",
-			ALLOCSET_DEFAULT_SIZES);
-	});
-	MemoryContext old_mcxt = MemoryContextSwitchTo(build_mcxt);
-	struct BuildMcxtGuard {
-		MemoryContext prev;
-		MemoryContext temp;
-		~BuildMcxtGuard() noexcept
-		{
-			MemoryContextSwitchTo(prev);
-			yaap::postgres::InvokePgCleanupNoThrow([mc = temp]() { MemoryContextDelete(mc); });
-		}
-	} guard{old_mcxt, build_mcxt};
+	yaap::postgres::ScopedMemoryContext build_mcxt =
+		yaap::postgres::ScopedMemoryContext::Create(
+			parent_mcxt, "pg_yaap bitmap build", ALLOCSET_DEFAULT_SIZES);
+	yaap::postgres::ScopedMemoryContextSwitch switch_guard(build_mcxt.get());
 
 	TIDBitmap *tbm = BuildBitmapSubtree(
-		bitmap_root_, part_idx, ctx.dsa, nullptr, build_mcxt, ctx);
+		bitmap_root_, part_idx, ctx.dsa, nullptr, build_mcxt.get(), ctx);
 	if (tbm == nullptr)
 		return;
 

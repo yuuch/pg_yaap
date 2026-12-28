@@ -44,7 +44,7 @@ static EvalCtx
 MakeEvalCtx(ExecCtx &ctx, const PipelineChunk &chunk, ExprEvalScratchState &scratch) noexcept
 {
 	EvalCtx eval_ctx;
-	eval_ctx.host_scratch_context = scratch.scratch_mcxt;
+	eval_ctx.host_scratch_context = scratch.scratch_mcxt.get();
 	eval_ctx.host_exec_state = ctx.control;
 	eval_ctx.mask_frame_pool = &scratch.bank.mask_frame_pool;
 	eval_ctx.active_rows_override = nullptr;
@@ -90,21 +90,10 @@ void
 ExprEvalScratchState::Destroy() noexcept
 {
 	local_program.ClearResolvedBindings();
-	/* When buf_mcxt is active, bank does not own buffers (owns_buffers = false),
-	 * so resetting bank metadata first and deleting buf_mcxt frees all slabs cleanly. */
+	/* Release all container backing buffers in bank BEFORE deleting buf_mcxt. */
 	bank.Destroy();
-	if (buf_mcxt != nullptr)
-	{
-		MemoryContext mc = buf_mcxt;
-		buf_mcxt = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
-	}
-	if (scratch_mcxt != nullptr)
-	{
-		MemoryContext mc = scratch_mcxt;
-		scratch_mcxt = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([mc]() { MemoryContextDelete(mc); });
-	}
+	buf_mcxt.Reset();
+	scratch_mcxt.Reset();
 	initialized = false;
 }
 
@@ -114,14 +103,10 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 	Destroy();
 	if (parent_mcxt != nullptr)
 	{
-		scratch_mcxt = yaap::postgres::InvokePgKernelCall([parent_mcxt]() {
-			return AllocSetContextCreate(
-				parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
-		});
-		buf_mcxt = yaap::postgres::InvokePgKernelCall([parent_mcxt]() {
-			return AllocSetContextCreate(
-				parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
-		});
+		scratch_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+			parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
+		buf_mcxt = yaap::postgres::ScopedMemoryContext::Create(
+			parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
 	}
 	if (program.has_external_view)
 		local_program.BindExternalView(program.external_view, program.max_scratch_slots);
@@ -131,7 +116,10 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		? local_program.max_scratch_slots
 		: local_program.ComputeMaxScratchSlots();
 	local_program.max_scratch_slots = needed_scratch;
-	bank.Init(&yaap::postgres::PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr), needed_scratch);
+	bank.Init(&yaap::postgres::PgChunkAllocatorOps(),
+			  buf_mcxt.get(),
+			  /*own_buffers=*/(!buf_mcxt),
+			  needed_scratch);
 
 	bool ok = true;
 	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
@@ -140,7 +128,7 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 	err_buf[0] = '\0';
 	try
 	{
-		local_program.ResolveBindings(nullptr, buf_mcxt);
+		local_program.ResolveBindings(nullptr, buf_mcxt.get());
 		initialized = true;
 	}
 	catch (yaap::postgres::PgKernelErrorException &)

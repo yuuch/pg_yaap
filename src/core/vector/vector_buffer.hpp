@@ -350,6 +350,12 @@ public:
 	{
 	}
 
+	void RebindAllocator(const ChunkAllocatorOps *ops, void *ctx) noexcept
+	{
+		if (extra_.empty() && extra_.capacity() == 0)
+			extra_ = CoreHostVector<BufferPtr>(CoreHostAllocator<BufferPtr>(ops, ctx));
+	}
+
 	bool Empty() const noexcept
 	{
 		return !primary_ && extra_.empty();

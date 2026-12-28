@@ -244,16 +244,26 @@ public:
 		return slot < columns_.size() ? &columns_[slot] : nullptr;
 	}
 
+	inline void EnsureColumnSlots(size_t n_cols)
+	{
+		if (n_cols < columns_.size())
+		{
+			columns_.resize(n_cols);
+			return;
+		}
+		if (n_cols > columns_.size())
+		{
+			columns_.reserve(n_cols);
+			while (columns_.size() < n_cols)
+				columns_.emplace_back(pool_.get());
+		}
+	}
+
 	inline ColumnVector &col(uint16_t slot)
 	{
 		assert(slot < kDataChunkMaxSlots);
 		if (__builtin_expect(slot >= columns_.size(), 0))
-		{
-			const size_t old_sz = columns_.size();
-			columns_.resize(static_cast<size_t>(slot) + 1u);
-			for (size_t i = old_sz; i <= slot; ++i)
-				columns_[i].BindPool(pool_.get());
-		}
+			EnsureColumnSlots(static_cast<size_t>(slot) + 1u);
 		return columns_[slot];
 	}
 
@@ -264,7 +274,7 @@ public:
 		reset_pool_lease();
 		if (n_cols == 0 || types == nullptr)
 			return;
-		columns_.resize(n_cols);
+		EnsureColumnSlots(n_cols);
 		for (uint16_t i = 0; i < n_cols; ++i)
 		{
 			columns_[i].BindPool(pool_.get());
@@ -379,7 +389,7 @@ public:
 		reset_pool_lease();
 		count = other.count;
 		const bool attach_shared_strings = !other.shared_string_bufs_.Empty();
-		columns_.resize(other.columns_.size());
+		EnsureColumnSlots(other.columns_.size());
 		for (size_t i = 0; i < other.columns_.size(); ++i)
 		{
 			columns_[i].BindPool(pool_.get());
@@ -445,7 +455,7 @@ public:
 		{
 			reset_pool_lease();
 			const bool attach_shared_strings = !other.shared_string_bufs_.Empty();
-			columns_.resize(other.columns_.size());
+			EnsureColumnSlots(other.columns_.size());
 			for (size_t i = 0; i < other.columns_.size(); ++i)
 			{
 				columns_[i].BindPool(pool_.get());
@@ -476,7 +486,7 @@ public:
 			return;
 		reset_pool_lease();
 		count = other.count;
-		columns_.resize(other.columns_.size());
+		EnsureColumnSlots(other.columns_.size());
 		for (size_t i = 0; i < other.columns_.size(); ++i)
 		{
 			columns_[i].BindPool(pool_.get());
