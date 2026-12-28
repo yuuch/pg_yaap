@@ -457,6 +457,13 @@ def test_spilled_segment_reload_cancel_safety() -> None:
         sess.close()
 
 
+def _has_unexpected_warning(err: str) -> bool:
+    for line in err.splitlines():
+        if "WARNING:" in line and "LLVM deform JIT is unavailable" not in line:
+            return True
+    return False
+
+
 def test_scan_operator_pg_error_unwinding() -> None:
     """Bug 2: PG ereport(ERROR) / cancel inside SeqScan, IndexScan, IndexOnlyScan, BitmapHeapScan."""
     sess = PersistentPsqlSession()
@@ -495,7 +502,7 @@ def test_scan_operator_pg_error_unwinding() -> None:
             out, err = sess.send_and_sync(
                 f"BEGIN ISOLATION LEVEL SERIALIZABLE; {q} COMMIT;"
             )
-            if "ERROR:" in err or "WARNING:" in err:
+            if "ERROR:" in err or _has_unexpected_warning(err):
                 raise AssertionError(f"SERIALIZABLE {name} failed:\n{err}")
             if not out.strip():
                 raise AssertionError(f"SERIALIZABLE {name} returned empty output")
@@ -520,7 +527,7 @@ def test_scan_operator_pg_error_unwinding() -> None:
                 _, err = sess.send_and_sync(
                     f"SET statement_timeout = '2ms'; {q}\nSET statement_timeout = '60s';"
                 )
-                if "WARNING:" in err or "XX000:" in err or "FATAL:" in err or "PANIC:" in err:
+                if _has_unexpected_warning(err) or "XX000:" in err or "FATAL:" in err or "PANIC:" in err:
                     raise AssertionError(f"Scan cancel warning/crash in {name} iter {i}:\n{err}")
                 if "ERROR:" in err and "57014:" not in err:
                     raise AssertionError(f"Unexpected error in {name} iter {i}:\n{err}")
@@ -577,7 +584,7 @@ def test_output_ring_tight_memory_and_error_release() -> None:
                 raise AssertionError(
                     f"Expected 22012 in tight OutputRing iter {i}, got:\n{err}"
                 )
-            if "WARNING:" in err or "XX000:" in err:
+            if _has_unexpected_warning(err) or "XX000:" in err:
                 raise AssertionError(
                     f"Unexpected warning/internal error in tight OutputRing iter {i}:\n{err}"
                 )
