@@ -1321,6 +1321,117 @@ PYEOF
 
 check_no_unguarded_pg_api_in_executor
 
+check_no_unguarded_pg_api_in_binding() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+def strip_comments_and_literals(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+        repl, src, flags=re.S)
+
+api_pat = re.compile(
+    r'\b(exprType|exprTypmod|exprCollation|relation_open|index_open|table_open|SearchSysCache\d*)\s*\('
+)
+guard_names = (
+    "InvokePgKernelCall",
+    "InvokePgTryWithCleanup",
+    "InvokePgCleanupNoThrow",
+    "InvokeWithCppToPgBridge",
+    "RunInPgPlannerSandbox",
+    "RunPgProsupportInSandbox",
+)
+guard_open = re.compile(r'\b(' + '|'.join(guard_names) + r')\s*\(')
+
+# Static helpers in pg_const_fold_probe.cpp that execute exclusively inside
+# RunInPgPlannerSandbox (via FoldConstNodeNativeInSandbox).
+sandbox_only_helpers = {
+    ("src/postgres/binding/pg_const_fold_probe.cpp", "EvalShallowConstOrStableNode"),
+}
+
+violations = []
+for dp, dirnames, fns in os.walk("src/postgres/binding"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+        cleaned = strip_comments_and_literals(raw)
+        raw_lines = raw.splitlines()
+        paren_depth = 0
+        brace_depth = 0
+        guard_depths = []
+        pg_try_depths = []
+        current_fn = ""
+        current_fn_brace_depth = -1
+        pending_fn = ""
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            m_fn = re.match(r'^(?:static\s+)?([A-Za-z_]\w*)\s*\(', line)
+            if m_fn and m_fn.group(1) not in ("if", "for", "while", "switch", "namespace"):
+                pending_fn = m_fn.group(1)
+            in_guard = bool(guard_depths or pg_try_depths or guard_open.search(line))
+            in_sandbox_helper = (rel, current_fn) in sandbox_only_helpers
+            if not in_guard and not in_sandbox_helper:
+                m = api_pat.search(line)
+                if m is not None:
+                    violations.append(f"{rel}:{lineno}: [{m.group(1)}] {raw_lines[lineno - 1]}")
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if ch == '(':
+                    paren_depth += 1
+                elif ch == ')':
+                    paren_depth -= 1
+                    while guard_depths and paren_depth < guard_depths[-1]:
+                        guard_depths.pop()
+                elif ch == '{':
+                    if current_fn == "" and pending_fn and paren_depth == 0:
+                        current_fn = pending_fn
+                        current_fn_brace_depth = brace_depth
+                        pending_fn = ""
+                    brace_depth += 1
+                elif ch == '}':
+                    brace_depth -= 1
+                    if current_fn and brace_depth == current_fn_brace_depth:
+                        current_fn = ""
+                        current_fn_brace_depth = -1
+                elif ch.isalpha() or ch == '_':
+                    j = i
+                    while j < n and (line[j].isalnum() or line[j] == '_'):
+                        j += 1
+                    tok = line[i:j]
+                    if tok in guard_names:
+                        k = j
+                        while k < n and line[k].isspace():
+                            k += 1
+                        if k < n and line[k] == '(':
+                            guard_depths.append(paren_depth + 1)
+                    elif tok == "PG_TRY":
+                        pg_try_depths.append(brace_depth)
+                    elif tok == "PG_END_TRY" and pg_try_depths:
+                        pg_try_depths.pop()
+                    i = j
+                    continue
+                i += 1
+
+if violations:
+    sys.stderr.write(
+        "FAIL: Unguarded ereport-capable PG API call in src/postgres/binding/ "
+        "(wrap exprType/exprTypmod/exprCollation/relation_open/index_open/table_open/SearchSysCache* "
+        "in InvokePgKernelCall, SafeExpr*, or a planner/prosupport sandbox)\n"
+    )
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_unguarded_pg_api_in_binding
+
 check_no_default_pg_container_swap() {
   python3 - <<'PYEOF'
 import os, re, sys

@@ -309,7 +309,8 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 			if (st == 3u)
 				YAAP_ERROR("pg_yaap: hash join combine prepare failed on peer worker");
 			if (PipelineCancelRequested(ctx))
-				return;
+				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED,
+					"pg_yaap: hash join combine wait canceled");
 			ctx.PollLeaderWork();
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			pg_usleep(1000L);

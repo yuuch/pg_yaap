@@ -696,6 +696,10 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 
 			const uint64_t pin_cap = (budget != nullptr && budget->soft_limit > 0)
 				? (budget->soft_limit / 2u) : UINT64_MAX;
+			/* Dead peers trigger PipelineCancelRequested within <=1s; cap sleeps
+			 * at 5 min as a backstop so a live slow partition is not aborted early. */
+			static constexpr uint32_t kMaxWindowPinnerWaitAttempts = 600000u;
+			uint32_t pinner_wait_attempts = 0;
 			for (;;)
 			{
 				const uint32_t cur_pinners = pg_atomic_read_u32(&global.payload->active_pinners);
@@ -730,6 +734,8 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (PipelineCancelRequested(ctx))
 					return SourceResultType::FINISHED;
+				if (++pinner_wait_attempts >= kMaxWindowPinnerWaitAttempts)
+					YAAP_ERROR("pg_yaap: timed out waiting for window pinner admission");
 				ctx.PollLeaderWork();
 				pg_usleep(500L);
 			}

@@ -202,6 +202,7 @@ public:
 			MetaPipelineShmState &meta = metas[meta_pipeline_id];
 			const uint32_t cap = std::max<uint32_t>(1u, meta.slot_capacity);
 			pg_atomic_uint32 *locks = all_locks + meta.slot_locks_offset;
+			uint32_t spin_iters = 0;
 			for (;;)
 			{
 				if (PipelineCancelRequested(ctx_))
@@ -224,7 +225,13 @@ public:
 				if (acquired)
 					break;
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-				pg_spin_delay();
+				++spin_iters;
+				if (spin_iters < 64u)
+					pg_spin_delay();
+				else if (spin_iters < 256u)
+					pg_usleep(100L);
+				else
+					pg_usleep(1000L);
 			}
 			if (acquired_)
 			{

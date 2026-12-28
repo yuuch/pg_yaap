@@ -23,6 +23,12 @@
 
 namespace {
 
+/*
+ * Lifetime contract: this DSO is dlclose()d from before_shmem_exit (when
+ * PostgreSQL's FatalError flag may already be set and DSM teardown is
+ * imminent). Never add static/global/thread_local objects whose destructors
+ * call PostgreSQL APIs or access DSM / PG host-context allocations.
+ */
 static constexpr int64_t kNumericNBase = 10000;
 static std::atomic<uint64_t> g_jit_symbol_serial{0};
 
