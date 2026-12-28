@@ -9,6 +9,7 @@ extern "C" {
 #include <cstring>
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
+#include "common/dsa_allocation.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -881,7 +882,7 @@ YaapSegmentedTdcPublishDesc(dsa_area *dsa, const YaapSegmentedTdc &tdc)
 	auto *first = Resolve(dsa, tdc.arena_dp, tdc.first);
 	if (first == nullptr)
 		return InvalidDsaPointer;
-	dsa_pointer desc_dp = dsa_allocate0(dsa, sizeof(YaapSegmentedTdcSharedDesc));
+	dsa_pointer desc_dp = YaapDsaAllocateZero(dsa, sizeof(YaapSegmentedTdcSharedDesc));
 	auto *desc = static_cast<YaapSegmentedTdcSharedDesc *>(dsa_get_address(dsa, desc_dp));
 	desc->arena_dp = tdc.arena_dp;
 	desc->first_desc_dp = first->self_dp;

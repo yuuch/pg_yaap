@@ -10,6 +10,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
+#include "common/dsa_allocation.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/cancel.hpp"
@@ -175,7 +176,7 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 				parts >>= 1;
 		}
 	}
-	payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
+	payload_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(WindowSharedPayload));
 	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	payload->partition_count = parts;
 	payload->partition_mask = parts - 1u;
@@ -183,7 +184,7 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u32(&payload->next_partition, 0);
 	pg_atomic_init_u32(&payload->active_pinners, 0);
 	pg_atomic_init_u64(&payload->pinned_bytes, 0);
-	payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
+	payload->partitions_dp = YaapDsaAllocateZero(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
 	payload->arena_dp = SelectWindowSegmentArena(ctx, parts);
 	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
 	for (uint32_t p = 0; p < parts; ++p)

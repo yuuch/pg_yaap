@@ -85,6 +85,7 @@ void MemoryContextDelete(MemoryContext) {}
 void FreeErrorData(ErrorData *edata) { std::free(edata); }
 void ReThrowError(ErrorData *) { std::abort(); }
 ErrorData *CopyErrorData(void) { return nullptr; }
+int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
 int errcode(int) { return 0; }
 
 struct FakeDsaHeader {

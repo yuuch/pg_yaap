@@ -6,6 +6,8 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
+
 namespace pg_yaap {
 
 /* PostgreSQL's dsa.c::make_new_segment() odd-sized segment branch allocates
@@ -48,13 +50,17 @@ constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 
 /* PG's ordinary DSA API rejects requests above MaxAllocSize before checking
  * area capacity. Large executor arrays are valid huge allocations; enabling
- * that flag does not bypass the DSA area's total size limit or layout bounds. */
+ * that flag does not bypass the DSA area's total size limit or layout bounds.
+ * Wrap in InvokePgKernelCall so any PG ereport(ERROR) (e.g. DSA OOM) converts
+ * cleanly into a C++ exception instead of siglongjmp-ing across C++ frames. */
 inline dsa_pointer YaapDsaAllocate(dsa_area *area, size_t bytes, int flags = 0)
 {
 	const size_t alloc_bytes = YaapDsaSafeAllocBytes(bytes);
 	if (!AllocSizeIsValid(alloc_bytes))
 		flags |= DSA_ALLOC_HUGE;
-	return dsa_allocate_extended(area, alloc_bytes, flags);
+	return yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate_extended(area, alloc_bytes, flags);
+	});
 }
 
 inline dsa_pointer YaapDsaAllocateZero(dsa_area *area, size_t bytes)

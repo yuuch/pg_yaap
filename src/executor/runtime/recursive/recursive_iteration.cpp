@@ -62,7 +62,7 @@ RecursiveSpoolTracker::RetireSpoolNow(dsa_pointer dp)
 		ops_.retire_spool_segments(runner_.leader_ctx(), dp);
 	else
 		ops_.free_chain_nodes_only(dsa, dp);
-	dsa_free(dsa, dp);
+	yaap::postgres::InvokePgKernelCall([&]() { dsa_free(dsa, dp); });
 }
 
 void
@@ -124,6 +124,24 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 	if (!callbacks.run_anchor_epoch(round0_dp))
 		return false;
 
+	struct UnbindWorkingGuard {
+		const RecursiveFixpointCallbacks &cb;
+		bool active = true;
+		~UnbindWorkingGuard() noexcept
+		{
+			if (active)
+				cb.unbind_working_spool();
+		}
+		void Release() noexcept
+		{
+			if (active)
+			{
+				active = false;
+				cb.unbind_working_spool();
+			}
+		}
+	};
+
 	auto accum_writer = ops.create_lazy_writer(
 		leader_ctx, *spec.scan_layout, spec.scan_layout_dp, accum_dp);
 	LocalChunkPool chunk_pool;
@@ -162,13 +180,14 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 			}
 
 			callbacks.bind_working_spool(working_dp);
+			UnbindWorkingGuard unbind_guard{callbacks};
 
 			if (recursive_plan.empty())
 			{
 				recursive_plan = callbacks.compile_recursive_step();
 				if (recursive_plan.empty())
 				{
-					callbacks.unbind_working_spool();
+					unbind_guard.Release();
 					tracker.RetireSpoolNow(working_dp);
 					return false;
 				}
@@ -176,13 +195,10 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 
 			const dsa_pointer next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
 			if (!DsaPointerIsValid(next_raw_dp))
-			{
-				callbacks.unbind_working_spool();
 				return false;
-			}
 
 			const bool ok = callbacks.run_recursive_epoch(recursive_plan, next_raw_dp);
-			callbacks.unbind_working_spool();
+			unbind_guard.Release();
 			tracker.RetireSpoolNow(working_dp);
 
 			if (!ok)
@@ -278,13 +294,14 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 				}
 
 				callbacks.bind_working_spool(next_working_dp);
+				UnbindWorkingGuard unbind_guard{callbacks};
 
 				if (recursive_plan.empty())
 				{
 					recursive_plan = callbacks.compile_recursive_step();
 					if (recursive_plan.empty())
 					{
-						callbacks.unbind_working_spool();
+						unbind_guard.Release();
 						tracker.RetireSpoolNow(next_working_dp);
 						loop_ok = false;
 						break;
@@ -294,13 +311,12 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 				const dsa_pointer next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
 				if (!DsaPointerIsValid(next_raw_dp))
 				{
-					callbacks.unbind_working_spool();
 					loop_ok = false;
 					break;
 				}
 
 				const bool ok = callbacks.run_recursive_epoch(recursive_plan, next_raw_dp);
-				callbacks.unbind_working_spool();
+				unbind_guard.Release();
 				tracker.RetireSpoolNow(next_working_dp);
 
 				if (!ok)

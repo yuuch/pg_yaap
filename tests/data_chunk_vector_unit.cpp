@@ -67,6 +67,7 @@ pstrdup(const char *in)
 MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
 void MemoryContextSetParent(MemoryContext, MemoryContext) {}
 ErrorData *CopyErrorData(void) { return nullptr; }
+int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
 void FlushErrorState(void) {}
 void FreeErrorData(ErrorData *edata) { std::free(edata); }
 void ReThrowError(ErrorData *) { std::abort(); }

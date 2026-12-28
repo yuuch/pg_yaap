@@ -1,7 +1,7 @@
 project(
   'pg_yaap',
   ['c', 'cpp'],
-  version: '0.0.4',
+  version: '0.0.6',
   default_options: [
     'cpp_std=c++20',
     'warning_level=2',
@@ -64,6 +64,22 @@ if not fs.exists(pg_config_header)
 endif
 
 pg_has_llvm = run_command(grep, '-q', 'USE_LLVM 1', pg_config_header, check: false).returncode() == 0
+pg_has_icu = run_command(grep, '-q', 'USE_ICU 1', pg_config_header, check: false).returncode() == 0
+pg_icu_dep = []
+pg_icu_inc_args = []
+if pg_has_icu
+  icu_uc = dependency('icu-uc', required: false)
+  if icu_uc.found()
+    pg_icu_dep = [icu_uc.partial_dependency(compile_args: true, includes: true)]
+  elif host_machine.system() == 'darwin'
+    foreach icu_inc : ['/opt/homebrew/opt/icu4c/include', '/usr/local/opt/icu4c/include']
+      if fs.is_file(join_paths(icu_inc, 'unicode', 'ucol.h'))
+        pg_icu_inc_args = ['-isystem', icu_inc]
+        break
+      endif
+    endforeach
+  endif
+endif
 
 jit_opt = get_option('jit')
 yaap_jit_enabled = false
@@ -241,7 +257,7 @@ foreach tok : llvm_cppflags
   endif
 endforeach
 
-pg_sys_inc_args = ['-isystem', pg_includedir_server]
+pg_sys_inc_args = ['-isystem', pg_includedir_server] + pg_icu_inc_args
 visibility_args = ['-fvisibility=hidden']
 common_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + pg_sys_inc_args
 hot_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_hot_optimize_args + pg_sys_inc_args
@@ -266,6 +282,7 @@ yaap_executor_hot = static_library(
   'yaap_executor_hot',
   pg_yaap_hot_sources,
   include_directories: pg_yaap_inc,
+  dependencies: pg_icu_dep,
   cpp_args: hot_cpp_args_no_force_inc,
   cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',
   install: false,
@@ -275,6 +292,7 @@ pg_yaap = shared_module(
   'pg_yaap',
   pg_yaap_sources,
   include_directories: pg_yaap_inc,
+  dependencies: pg_icu_dep,
   link_whole: [yaap_executor_hot],
   link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler],
   c_args: common_c_args,

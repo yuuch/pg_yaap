@@ -45,13 +45,32 @@ namespace yaap::postgres {
 inline ErrorData *
 CaptureErrorDataInOwnContext() noexcept
 {
-	MemoryContext edata_mcxt = AllocSetContextCreate(
-		TopMemoryContext,
-		"pg_yaap captured ErrorData",
-		ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(edata_mcxt);
-	ErrorData *ed = CopyErrorData();
-	ed->assoc_context = edata_mcxt;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile edata_mcxt = nullptr;
+	ErrorData *volatile ed = nullptr;
+	PG_TRY();
+	{
+		edata_mcxt = AllocSetContextCreate(
+			TopMemoryContext,
+			"pg_yaap captured ErrorData",
+			ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(edata_mcxt);
+		ed = CopyErrorData();
+		ed->assoc_context = edata_mcxt;
+	}
+	PG_CATCH();
+	{
+		ed = nullptr;
+		FlushErrorState();
+		MemoryContextSwitchTo(saved_mcxt);
+		if (edata_mcxt != nullptr)
+		{
+			MemoryContext mcxt = edata_mcxt;
+			edata_mcxt = nullptr;
+			MemoryContextDelete(mcxt);
+		}
+	}
+	PG_END_TRY();
 	return ed;
 }
 
@@ -266,6 +285,8 @@ InvokePgKernelCall(Fn &&fn)
 
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	ErrorData *volatile captured_edata = nullptr;
+	bool volatile caught_pg_error = false;
+	int volatile fallback_sqlstate = ERRCODE_OUT_OF_MEMORY;
 	std::exception_ptr cpp_exc;
 
 	if constexpr (std::is_void_v<RetT>)
@@ -283,6 +304,8 @@ InvokePgKernelCall(Fn &&fn)
 		}
 		PG_CATCH();
 		{
+			caught_pg_error = true;
+			fallback_sqlstate = geterrcode();
 			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
@@ -291,6 +314,10 @@ InvokePgKernelCall(Fn &&fn)
 
 		if (captured_edata != nullptr)
 			throw PgKernelErrorException(captured_edata);
+		if (caught_pg_error)
+			throw YaapPgError(
+				fallback_sqlstate != 0 ? fallback_sqlstate : ERRCODE_OUT_OF_MEMORY,
+				"pg_yaap: out of memory while capturing PostgreSQL error");
 		if (cpp_exc)
 			std::rethrow_exception(cpp_exc);
 		return;
@@ -312,6 +339,8 @@ InvokePgKernelCall(Fn &&fn)
 		}
 		PG_CATCH();
 		{
+			caught_pg_error = true;
+			fallback_sqlstate = geterrcode();
 			captured_edata = CaptureErrorDataInOwnContext();
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
@@ -320,6 +349,10 @@ InvokePgKernelCall(Fn &&fn)
 
 		if (captured_edata != nullptr)
 			throw PgKernelErrorException(captured_edata);
+		if (caught_pg_error)
+			throw YaapPgError(
+				fallback_sqlstate != 0 ? fallback_sqlstate : ERRCODE_OUT_OF_MEMORY,
+				"pg_yaap: out of memory while capturing PostgreSQL error");
 		if (cpp_exc)
 			std::rethrow_exception(cpp_exc);
 		return result;

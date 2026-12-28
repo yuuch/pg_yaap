@@ -190,14 +190,27 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 		{
 			for (uint32_t i = 0; i < n_partitions_; ++i)
 			{
-				Relation leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
-				const BlockNumber nblocks = RelationGetNumberOfBlocks(leaf_rel);
+				Relation leaf_rel = nullptr;
+				BlockNumber nblocks = 0;
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
+						leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
+						nblocks = RelationGetNumberOfBlocks(leaf_rel);
+						relation_close(leaf_rel, NoLock);
+						leaf_rel = nullptr;
+					},
+					[&]() {
+						if (leaf_rel != nullptr)
+						{
+							relation_close(leaf_rel, NoLock);
+							leaf_rel = nullptr;
+						}
+					});
 				states[i].nblocks = nblocks;
 				states[i].pscan_dp = InvalidDsaPointer;
 				if (nblocks > 0)
 					++non_empty_parts;
 				total_blocks_u64 += static_cast<uint64_t>(nblocks);
-				relation_close(leaf_rel, NoLock);
 			}
 		}
 
@@ -1275,16 +1288,18 @@ ExecIndexScan::ReleaseAtQueryEnd(ExecCtx &ctx)
 			{
 				if (DsaPointerIsValid(states[i].pscan_dp))
 				{
-					dsa_free(ctx.dsa, states[i].pscan_dp);
+					const dsa_pointer p_dp = states[i].pscan_dp;
 					states[i].pscan_dp = InvalidDsaPointer;
+					yaap::postgres::InvokePgCleanupNoThrow([&]() { dsa_free(ctx.dsa, p_dp); });
 				}
 			}
 		}
 	}
 	else if (DsaPointerIsValid(payload->pscan_dp))
 	{
-		dsa_free(ctx.dsa, payload->pscan_dp);
+		const dsa_pointer p_dp = payload->pscan_dp;
 		payload->pscan_dp = InvalidDsaPointer;
+		yaap::postgres::InvokePgCleanupNoThrow([&]() { dsa_free(ctx.dsa, p_dp); });
 	}
 }
 

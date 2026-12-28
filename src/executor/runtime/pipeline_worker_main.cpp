@@ -219,23 +219,25 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			}
 			local_epoch = target_epoch;
 
-			MemoryContext epoch_mcxt = AllocSetContextCreate(worker_mcxt,
-			                                                 "pg_yaap worker epoch",
-			                                                 ALLOCSET_DEFAULT_SIZES);
-			MemoryContextSwitchTo(epoch_mcxt);
+			MemoryContext volatile epoch_mcxt = nullptr;
 			volatile bool in_epoch = true;
 
 			PG_TRY();
 			{
+				MemoryContext mcxt = AllocSetContextCreate(worker_mcxt,
+				                                           "pg_yaap worker epoch",
+				                                           ALLOCSET_DEFAULT_SIZES);
+				epoch_mcxt = mcxt;
+				MemoryContextSwitchTo(mcxt);
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
 				WorkerTaskRuntime rt;
-				rt.exec_ctx = ExecCtx{epoch_mcxt, dsa, worker_index, ctl};
+				rt.exec_ctx = ExecCtx{mcxt, dsa, worker_index, ctl};
 				BindRuntimeParamsToExecCtx(rt.exec_ctx, dsa, ctl);
 				rt.control = ctl;
 
-				PipelineDsmLookup<Pipeline> lookup(epoch_mcxt);
+				PipelineDsmLookup<Pipeline> lookup(mcxt);
 				PgVector<std::unique_ptr<Pipeline>> owned_pipelines{
-					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(epoch_mcxt)};
+					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(mcxt)};
 				const void *plan_image_base = ResolvePlanImageBase(dsa, ctl);
 				AttachOperatorKernels(plan_image_base, ctl->plan_image_bytes,
 				                      ctl, rt.exec_ctx, owned_pipelines);
@@ -298,7 +300,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 			in_epoch = false;
 			MemoryContextSwitchTo(worker_mcxt);
-			MemoryContextDelete(epoch_mcxt);
+			if (epoch_mcxt != nullptr)
+				MemoryContextDelete(epoch_mcxt);
 			LeaveWorkerEpoch(ctl);
 		}
 

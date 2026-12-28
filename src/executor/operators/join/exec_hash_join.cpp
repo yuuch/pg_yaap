@@ -868,7 +868,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.build_key_layout = build_key_layout;
 	init_state.build_layout = build_layout;
 
-	payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashJoinSharedPayload));
+	payload_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(HashJoinSharedPayload));
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	init_state.shared_payload_dp = payload_dp;
 	init_state.payload = payload;
@@ -928,7 +928,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		? HashJoinBuildMode::FLAT_PARTITIONED
 		: HashJoinBuildMode::FLAT_SINGLE;
 	payload->owner_tag = static_cast<uint64_t>(payload_dp);
-	payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
+	payload->local_build_registry_dp = YaapDsaAllocateZero(ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(HashJoinLocalBuildRegistryEntry));
 	const uint32_t initial_rows = HashJoinInitialRows(max_rows_);
 	const uint64_t per_worker_rows =
@@ -965,7 +965,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	{
 		const uint32_t partition_capacity = std::max<uint32_t>(1024u,
 			global_row_capacity / payload->build_partition_count);
-		payload->partitions_dp = dsa_allocate0(ctx.dsa,
+		payload->partitions_dp = YaapDsaAllocateZero(ctx.dsa,
 			static_cast<size_t>(payload->build_partition_count) * sizeof(HashJoinPartition));
 		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, payload);
 		if (partitions == nullptr)
@@ -1107,7 +1107,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			state->segmented_writer_initialized = true;
 			return state;
 		}
-		state->partition_state_dp = dsa_allocate0(ctx.dsa,
+		state->partition_state_dp = YaapDsaAllocateZero(ctx.dsa,
 			static_cast<size_t>(partition_count) * sizeof(HashJoinLocalPartitionState));
 		auto *partition_state = static_cast<HashJoinLocalPartitionState *>(
 			dsa_get_address(ctx.dsa, state->partition_state_dp));

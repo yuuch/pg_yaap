@@ -99,11 +99,11 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 		return;
 	const uint16_t distinct_count = static_cast<uint16_t>(distinct_indices.size());
 	payload->distinct_agg_count = distinct_count;
-	payload->distinct_agg_indices_dp = dsa_allocate0(ctx.dsa,
+	payload->distinct_agg_indices_dp = YaapDsaAllocateZero(ctx.dsa,
 		static_cast<size_t>(distinct_count) * sizeof(uint16_t));
-	payload->distinct_layout_dps_dp = dsa_allocate0(ctx.dsa,
+	payload->distinct_layout_dps_dp = YaapDsaAllocateZero(ctx.dsa,
 		static_cast<size_t>(distinct_count) * sizeof(dsa_pointer));
-	payload->distinct_partitions_dps_dp = dsa_allocate0(ctx.dsa,
+	payload->distinct_partitions_dps_dp = YaapDsaAllocateZero(ctx.dsa,
 		static_cast<size_t>(distinct_count) * sizeof(dsa_pointer));
 	auto *agg_indices = static_cast<uint16_t *>(
 		dsa_get_address(ctx.dsa, payload->distinct_agg_indices_dp));
@@ -127,7 +127,7 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 		const TupleDataLayout *distinct_layout = ResolveLayout(ctx.dsa, dlayout_dp);
 		if (distinct_layout == nullptr)
 			YAAP_ERROR("pg_yaap: failed to publish global distinct aggregate layout");
-		const dsa_pointer dparts_dp = dsa_allocate0(ctx.dsa,
+		const dsa_pointer dparts_dp = YaapDsaAllocateZero(ctx.dsa,
 			static_cast<size_t>(payload->partition_count) * sizeof(HashAggPartition));
 		auto *parts = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa, dparts_dp));
 		const uint32_t initial_rows = (layout->column_count == 0)
