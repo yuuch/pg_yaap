@@ -171,7 +171,8 @@ SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
 	if (state == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
 		YaapSharedSegmentSeal(segment);
-		YaapSharedSegmentPublish(segment);
+		if (tdc->publish_on_rotate)
+			YaapSharedSegmentPublish(segment);
 	}
 }
 
@@ -468,6 +469,7 @@ YaapSegmentedTdcSealAndSpillActive(dsa_area *dsa,
 		auto *prev_seg = Resolve(dsa, tdc->arena_dp, prev_active);
 		if (prev_seg != nullptr)
 		{
+			YaapSegmentSealPublishIfWritable(prev_seg);
 			const bool spilled = YaapSegmentSpillSingleIfPublished(
 				dsa, buffer_state, tdc->arena_dp, prev_seg,
 				spill_fileset, mcxt, file_prefix_tag, shared_spill);
@@ -810,6 +812,15 @@ YaapSegmentedTdcSealPublish(dsa_area *dsa, YaapSegmentedTdc *tdc)
 	if (tdc == nullptr || !tdc->active.IsValid())
 		return;
 	SealActive(dsa, tdc);
+	for (auto *segment = tdc->first.IsValid() ? Resolve(dsa, tdc->arena_dp, tdc->first) : nullptr;
+		 segment != nullptr;)
+	{
+		const dsa_pointer next_dp = segment->chain_next_dp;
+		YaapSegmentSealPublishIfWritable(segment);
+		segment = DsaPointerIsValid(next_dp)
+			? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp))
+			: nullptr;
+	}
 }
 
 void
@@ -826,12 +837,7 @@ YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 		const dsa_pointer next_dp = segment->chain_next_dp;
 		const YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
-		{
-			YaapSharedSegmentSeal(segment);
-			YaapSharedSegmentPublish(segment);
-		}
+		YaapSegmentSealPublishIfWritable(segment);
 		if (!YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle))
 			YAAP_ERROR("pg_yaap: segmented TDC destroy failed");
 		segment = DsaPointerIsValid(next_dp)
@@ -855,12 +861,7 @@ YaapSegmentedTdcDestroyNoThrow(dsa_area *dsa, YaapBufferSharedState *state,
 			const dsa_pointer next_dp = segment->chain_next_dp;
 			const YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 				segment->generation};
-			if (pg_atomic_read_u32(&segment->state) ==
-				static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
-			{
-				YaapSharedSegmentSeal(segment);
-				YaapSharedSegmentPublish(segment);
-			}
+			YaapSegmentSealPublishIfWritable(segment);
 			(void) YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle,
 										   /*discard_payload=*/true);
 			segment = DsaPointerIsValid(next_dp)

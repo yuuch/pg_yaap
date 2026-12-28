@@ -136,6 +136,45 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 	return true;
 }
 
+static bool
+AcquireDelimSegmentLease(ExecCtx &ctx,
+                         dsa_pointer arena_dp,
+                         buffer::YaapSharedSegmentDesc *segment,
+                         const buffer::YaapSegmentHandle &handle,
+                         buffer::YaapSharedSegmentReadLease *lease)
+{
+	if (segment == nullptr || lease == nullptr)
+		YAAP_ERROR("pg_yaap: delim segment descriptor missing");
+	if (PipelineCancelRequested(ctx))
+		return false;
+	const dsa_pointer large_arena_dp = ctx.control != nullptr
+		? ctx.control->large_shared_segment_arena_root : InvalidDsaPointer;
+	const dsa_pointer std_arena_dp = ctx.control != nullptr
+		? ctx.control->shared_segment_arena_root : arena_dp;
+	SharedFileSet *fileset = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	struct CancelSignal {};
+	try
+	{
+		buffer::YaapSegmentAcquireReadOrReload(
+			ctx.dsa, ResolveBufferState(ctx),
+			arena_dp, large_arena_dp, std_arena_dp,
+			fileset, ctx.mcxt, segment, handle, lease,
+			[&]() {
+				if (PipelineCancelRequested(ctx))
+					throw CancelSignal{};
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				ctx.PollLeaderWork();
+				pg_usleep(100L);
+			},
+			"delim scan segment");
+		return true;
+	}
+	catch (const CancelSignal &)
+	{
+		return false;
+	}
+}
+
 static void
 RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 {
@@ -144,18 +183,30 @@ RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 	auto *state = ResolveBufferState(ctx);
 	if (state == nullptr)
 		YAAP_ERROR("pg_yaap: delim segment retire state missing");
+	const dsa_pointer first_dp = part.segment_first_desc_dp;
+	/* Clear segment & TDC pointers before changing segment_backed=false so
+	 * ReleasePartitionBacking never mistakes a retired segment payload_dp
+	 * for a flat charged TDC (double-free + buffer accounting underflow). */
+	part.tdc_dp = InvalidDsaPointer;
+	part.segment_first_desc_dp = InvalidDsaPointer;
+	part.segment_desc_dp = InvalidDsaPointer;
+	part.segment_backed = false;
 	const uint32_t unretired = buffer::YaapSegmentRetireChain(
 		ctx.dsa,
 		state,
 		part.segment_arena_dp,
-		part.segment_first_desc_dp,
-		/*discard_payload=*/false,
-		[]() { YAAP_ERROR("pg_yaap: delim segment retire failed"); },
-		/*max_attempts_per_segment=*/2,
+		first_dp,
+		/*discard_payload=*/buffer::YaapBufferOverSoftLimit(state),
+		[&]() {
+			if (!PipelineCancelRequested(ctx))
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			ctx.PollLeaderWork();
+			pg_usleep(100L);
+		},
+		/*max_attempts_per_segment=*/10000,
 		"delim segment chain");
 	Assert(unretired == 0);
 	(void) unretired;
-	part.segment_backed = false;
 }
 
 }  // namespace
@@ -312,17 +363,16 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 			HashAggPartition &part = global.partitions[local.source_partition];
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, local.segment_desc_dp));
-			if (!EnsureDelimSegmentResident(ctx, part.segment_arena_dp, segment))
-				break;
-			auto *segment_tdc = static_cast<TupleDataCollection *>(
-				dsa_get_address(ctx.dsa, segment->payload_dp));
-			const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
-			buffer::YaapSharedSegmentReadLease lease;
+			if (segment == nullptr)
+				YAAP_ERROR("pg_yaap: delim segment descriptor missing");
 			const buffer::YaapSegmentHandle handle{segment->arena_id,
 				segment->segment_id, segment->generation};
-			if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa, part.segment_arena_dp,
-				handle, &lease))
-				YAAP_ERROR("pg_yaap: delim segment read lease failed");
+			buffer::YaapSharedSegmentReadLease lease;
+			if (!AcquireDelimSegmentLease(ctx, part.segment_arena_dp, segment, handle, &lease))
+				break;
+			auto *segment_tdc = const_cast<TupleDataCollection *>(
+				static_cast<const TupleDataCollection *>(lease.data));
+			const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
 			yaap::postgres::InvokePgTryWithCleanup(
 				[&]() {
 					while (local.segment_row_cursor < segment_rows &&
@@ -333,15 +383,15 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 							local.segment_row_cursor++);
 						Gather(global.layout, segment_tdc, row, out, out.count++);
 					}
-				
-							},
+				},
 				[&]() {
-				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
-							});
+					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
+				});
+			const dsa_pointer next_seg_dp = segment->chain_next_dp;
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
 			if (local.segment_row_cursor >= segment_rows)
 			{
-				local.segment_desc_dp = segment->chain_next_dp;
+				local.segment_desc_dp = next_seg_dp;
 				local.segment_row_cursor = 0;
 			}
 			continue;

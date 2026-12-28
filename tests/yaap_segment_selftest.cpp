@@ -12,6 +12,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
 #include "operators/sort_window/window_unordered_key_counter.hpp"
@@ -350,6 +351,63 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 	if (reload_string == nullptr || std::memcmp(reload_string, string_value,
 		sizeof(string_value) - 1) != 0)
 		return fail("pg_yaap segment self-test shared string heap was truncated");
+
+	/* Regression: publish_on_rotate=false must keep rotated non-tail pages in
+	 * SEALED_LOCAL so arena eviction cannot spill pages referenced by a live
+	 * Segmented AHT; SealPublish must then publish the entire chain. */
+	{
+		pg_yaap::buffer::YaapSegmentedTdc pinned_aht_tdc;
+		pg_yaap::buffer::YaapSegmentedTdcInit(&pinned_aht_tdc, arena_dp,
+			InvalidDsaPointer, 0, sizeof(int64_t), 2, 0);
+		pinned_aht_tdc.publish_on_rotate = false;
+		for (int64_t v = 0; v < 5; ++v)
+		{
+			pg_yaap::buffer::YaapSegmentedRowHandle rh{};
+			pg_yaap::pipeline::TupleDataCollection *rs = nullptr;
+			uint8_t *rp = nullptr;
+			if (!pg_yaap::buffer::YaapSegmentedTdcAppend(dsa, buffer_state,
+				&pinned_aht_tdc, &rh, &rs, &rp))
+				return fail("pg_yaap segment self-test SEALED_LOCAL append failed");
+			std::memcpy(rp, &v, sizeof(v));
+		}
+		if (pinned_aht_tdc.segment_count != 3)
+			return fail("pg_yaap segment self-test expected 3 pages after rotation");
+		auto *first_unpub = pg_yaap::buffer::YaapSharedSegmentResolve(
+			dsa, arena_dp, pinned_aht_tdc.first);
+		if (first_unpub == nullptr ||
+			pg_atomic_read_u32(&first_unpub->state) !=
+				static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::SEALED_LOCAL))
+			return fail("pg_yaap segment self-test rotated page did not stay SEALED_LOCAL");
+		pg_yaap::buffer::YaapSpillExtent unpub_extent{};
+		if (pg_yaap::buffer::YaapSharedSegmentSpill(dsa, buffer_state,
+			pinned_aht_tdc.first, arena_dp, &spill, &unpub_extent))
+			return fail("pg_yaap segment self-test SEALED_LOCAL page was illegally spilled");
+
+		pg_yaap::buffer::YaapSegmentedTdcSealPublish(dsa, &pinned_aht_tdc);
+		for (dsa_pointer dp = pg_yaap::buffer::YaapSegmentedTdcFirstDescDp(dsa, pinned_aht_tdc);
+			 DsaPointerIsValid(dp);)
+		{
+			auto *seg = static_cast<pg_yaap::buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(dsa, dp));
+			if (seg == nullptr ||
+				pg_atomic_read_u32(&seg->state) !=
+					static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::PUBLISHED))
+				return fail("pg_yaap segment self-test SealPublish left non-PUBLISHED page");
+			dp = seg->chain_next_dp;
+		}
+		if (!pg_yaap::buffer::YaapSharedSegmentSpill(dsa, buffer_state,
+			pinned_aht_tdc.first, arena_dp, &spill, &unpub_extent))
+			return fail("pg_yaap segment self-test PUBLISHED page failed to spill");
+		pg_yaap::buffer::YaapSharedSegmentReadLease reload_lease;
+		pg_yaap::buffer::YaapSegmentAcquireReadOrReload(
+			dsa, buffer_state, arena_dp, InvalidDsaPointer, arena_dp,
+			nullptr, context, first_unpub, pinned_aht_tdc.first, &reload_lease,
+			[]() {}, "selftest acquire_or_reload", 16u, nullptr, &spill);
+		if (!reload_lease.IsValid())
+			return fail("pg_yaap segment self-test AcquireReadOrReload lease invalid");
+		pg_yaap::buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, &reload_lease);
+		pg_yaap::buffer::YaapSegmentedTdcDestroy(dsa, buffer_state, &pinned_aht_tdc);
+	}
 
 	pg_yaap::buffer::YaapSegmentedTdcDestroy(dsa, buffer_state, &string_tdc);
 	pg_yaap::buffer::YaapSegmentedTdcDestroy(dsa, buffer_state, &tdc);

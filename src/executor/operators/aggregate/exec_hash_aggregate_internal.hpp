@@ -252,6 +252,23 @@ bool EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
     uint32_t partition_count = 0,
     uint32_t current_part_id = UINT32_MAX,
     HashAggGlobalSinkState *global = nullptr);
+bool AcquireHashAggSegmentReadOrReload(ExecCtx &ctx,
+    dsa_pointer arena_dp,
+    buffer::YaapSharedSegmentDesc *segment,
+    const buffer::YaapSegmentHandle &handle,
+    buffer::YaapSharedSegmentReadLease *lease,
+    const char *err_ctx,
+    HashAggPartition *partitions = nullptr,
+    uint32_t partition_count = 0,
+    uint32_t current_part_id = UINT32_MAX,
+    HashAggGlobalSinkState *global = nullptr);
+void RetireHashAggSegmentWithRetry(ExecCtx &ctx,
+    buffer::YaapBufferSharedState *buffer_state,
+    dsa_pointer arena_dp,
+    buffer::YaapSharedSegmentDesc *segment,
+    const buffer::YaapSegmentHandle &handle,
+    bool discard_resident,
+    const char *err_ctx);
 void RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part);
 void AllocAhtForTdc(ExecCtx &ctx, dsa_pointer tdc_dp, uint32_t max_groups,
     dsa_pointer *out_aht_dp, AggregateHashTable **out_aht);
@@ -291,6 +308,11 @@ void FlushLocalPartitionToGlobal(ExecCtx &ctx,
     HashAggLocalSinkState &local,
     uint32_t part_idx,
     uint64_t budget_bytes);
+void FlushSegmentedLocalPartitionToSpill(ExecCtx &ctx,
+    HashAggGlobalSinkState &global,
+    HashAggLocalSinkState &local,
+    uint32_t part_idx,
+    uint64_t target_resident);
 void FlushBypassPartitionToSpill(ExecCtx &ctx,
     HashAggGlobalSinkState &global,
     HashAggLocalSinkState &local,

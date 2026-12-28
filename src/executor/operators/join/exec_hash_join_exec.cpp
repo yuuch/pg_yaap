@@ -2251,7 +2251,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 						out.count++;
 						if (join_mode == HashJoinMatchMode::SEMI)
 							op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
-						if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+						    (out.count > 0 && out.string_budget_reached()))
 							break;
 						continue;
 					}

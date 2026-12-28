@@ -70,7 +70,7 @@ struct HashAggPartition
 	bool             combine_done;
 	bool             all_spilled;
 	HashAggLocalMode local_mode;
-	uint8_t          _mode_pad;
+	bool             source_claimed;
 	dsa_pointer      local_spill_head_dp;
 	dsa_pointer      flat_spill_extent_dp;
 	dsa_pointer      bypass_head_dp;
