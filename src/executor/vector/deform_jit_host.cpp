@@ -334,7 +334,6 @@ static ProviderState g_provider;
 static uint64_t g_deform_jit_cache_tick = 0;
 static uint32_t g_active_jit_exec_depth = 0;
 static bool g_pending_provider_invalidate = false;
-static bool g_exit_hook_registered = false;
 static char g_last_compile_error[512] = {0};
 
 static PgVector<DeformJitCacheEntry> &
@@ -435,21 +434,6 @@ unload_provider()
 	g_provider.unavailable_reason[0] = '\0';
 }
 
-static void
-pg_yaap_release_jit_on_exit(int /*code*/, Datum /*arg*/)
-{
-	unload_provider();
-}
-
-static void
-ensure_exit_hook_registered()
-{
-	if (g_exit_hook_registered)
-		return;
-	before_shmem_exit(pg_yaap_release_jit_on_exit, (Datum) 0);
-	g_exit_hook_registered = true;
-}
-
 static const char *
 current_provider_name() noexcept
 {
@@ -535,7 +519,6 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 		unload_provider();
 	}
 
-	ensure_exit_hook_registered();
 	g_provider.probed = true;
 	strlcpy(g_provider.configured_provider, wanted, sizeof(g_provider.configured_provider));
 
@@ -967,16 +950,13 @@ pg_yaap_jit_leave_execution(void)
 extern "C" void
 pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
 {
-	pg_yaap::pg_yaap_jit_shm_cache_abort_owned_claims();
-	if (pg_yaap::g_active_jit_exec_depth > 0)
-		return;
-	if (pg_yaap::g_pending_provider_invalidate)
-	{
-		pg_yaap::g_pending_provider_invalidate = false;
-		pg_yaap::unload_provider();
-		return;
-	}
-	pg_yaap::clear_all_jit_contexts();
+	/* Unconditionally unload during before_shmem_exit (including exits raised
+	 * mid-execution when g_active_jit_exec_depth > 0). Registered once in
+	 * _PG_init so teardown no longer depends on LIFO ordering between two
+	 * overlapping exit hooks. */
+	pg_yaap::g_active_jit_exec_depth = 0;
+	pg_yaap::g_pending_provider_invalidate = false;
+	pg_yaap::unload_provider();
 }
 
 extern "C" bool
