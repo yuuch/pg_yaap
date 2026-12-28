@@ -1,30 +1,131 @@
 # TPC-DS SF10 (`tpcds`, ~20 GB, 103 SQL Statements)
 
-> Back to [Benchmark Index](README.md) · See also [TPC-DS SF100](tpcds-sf100.md)
+> Back to [Benchmark Results](README.md)
 
-## Controlled Configuration & Methodology
+All **99 official TPC-DS queries (103 SQL statements)** (with `q14a/b`, `q23a/b`, `q24a/b`, and `q39a/b` executed as separate statements) ran on **Apple M4 Pro (14 cores, 24 GB unified memory)** over native unindexed PostgreSQL `18.3` UTF-8 heap tables.
 
-All **99 official TPC-DS queries (103 SQL statements)** (with `q14a/b`, `q23a/b`, `q24a/b`, and `q39a/b` executed as separate statements) ran on the same **Apple M4 Pro (14 cores, 24 GB RAM)** and **PostgreSQL `18.3` instance** (`UTF8` native heap, `~20 GB`, zero secondary indexes, `ANALYZE`d):
+## Configurations
 
-- **Shared PG server:** `shared_buffers=4GB`, `max_parallel_workers=12`, `io_method=worker`, `io_workers=16`, `effective_io_concurrency=64`.
-- **`pg_yaap` (`-Dbuildtype=release`, `-O3`):** `12` workers, `pg_yaap.memory_limit = '4GB'`, `statement_timeout = 120s`.
-- **`pg_duckdb v1.2.2` (DuckDB `v2.0.1`):** default scan configuration (`duckdb.max_memory = 4096`, `duckdb.threads = -1`, `duckdb.max_workers_per_postgres_scan = 2`, `duckdb.threads_for_postgres_scan = 2`), `statement_timeout = 60s`.
+Configurations differ between the updated `pg_yaap` run and the previously measured `pg_duckdb v1.2.2` baseline:
 
----
+- **`pg_yaap` (`f1d4143`, `-Dbuildtype=release`, `-O3`):** `workers=12`, `shared_buffers=12GB`, `work_mem=256MB`, `io_workers=8`, `pg_yaap.memory_limit='8GB'`, `pg_yaap.numeric_mode='bounded'`, `2` passes. All `103 / 103` statements routed to `pg_yaap` and passed with zero errors or timeouts.
+- **`pg_duckdb v1.2.2` (DuckDB `v2.0.1`, historical baseline on the same host):** `shared_buffers=4GB`, `max_parallel_workers=12`, `io_method=worker`, `io_workers=16`, `effective_io_concurrency=64`, `duckdb.max_memory=4096`, `duckdb.threads=-1`, `duckdb.max_workers_per_postgres_scan=2`, `duckdb.threads_for_postgres_scan=2`, `statement_timeout=60s`.
 
 ## Summary
 
-| Engine | Completed | Timeout / Fail | Shared Completed (`100`) | All 103 Total | Notes |
+| Engine | Completed | Timeout / Fail | 100 Common | All 103 Total | Notes |
 |---|---:|---:|---:|---:|---|
-| **`pg_yaap`** | **103 / 103** | 0 | **191.51 s** | **204.46 s** | `75` exact + `27` close numeric match (`1` no ref: `q95`); **`1.59×`** total / **`2.21×`** geomean (`82/100` faster) |
+| **`pg_yaap` (`f1d4143`)** | **103 / 103** | 0 | **49.65 s** (Pass 2) | **51.02 s** (Pass 2) | Pass 1: 54.75 s / 56.62 s · Best: 48.78 s / 50.14 s · **6.14×** vs `pg_duckdb` (Pass 2; best: **6.24×**) |
 | **`pg_duckdb v1.2.2`** | 100 / 103 | 1 TO / 2 Err | 304.62 s | — | `q95` timed out (`60 s`); `q02`, `q59` failed with `Invalid Filter: __internal_tablefilter_selectivity_optional` |
 
-> **Verification notes:** Every query executed through `pg_yaap`'s optimizer + parallel pipeline path with zero crashes, OOMs, or PostgreSQL fallbacks. `close` matches reflect intentional scale-2 / 128-bit `NUMERIC` and float rounding differences versus exact PostgreSQL/DuckDB decimals (and on `q21`, `q73`, `q78`, `q83`, `pg_yaap` matched PostgreSQL integer-division semantics rather than DuckDB's floating-point division).
+> Notes: SF100 on Apple M4 Pro (24 GB unified memory) is excluded because the dataset exceeds memory and is dominated by disk I/O. Timing runs alone do not verify result-set equivalence; see [Testing](../testing.md) for differential correctness suites.
 
----
+## Per-Query Results (`pg_yaap` `f1d4143`, `ms`)
 
-## Visual Comparison
-
-![TPC-DS SF10 and SF100 total runtime comparison](../../imgs/tpcds_total.svg)
-
-![TPC-DS SF10 per-query runtime comparison](../../imgs/tpcds_sf10_comparison.svg)
+| Query | Rows | Pass 1 (`ms`) | Pass 2 (`ms`) | Best (`ms`) | Notes |
+|---|---:|---:|---:|---:|---|
+| `q01` | 100 | 250.54 | 103.13 | 103.13 |  |
+| `q02` | 2,513 | 802.93 | 295.01 | 295.01 | Excluded from 100-common |
+| `q03` | 100 | 584.59 | 130.74 | 130.74 |  |
+| `q04` | 100 | 3,156.17 | 1,919.12 | 1,919.12 |  |
+| `q05` | 100 | 856.86 | 548.46 | 548.46 |  |
+| `q06` | 51 | 488.48 | 465.62 | 465.62 |  |
+| `q07` | 100 | 197.83 | 144.73 | 144.73 |  |
+| `q08` | 8 | 252.52 | 235.58 | 235.58 |  |
+| `q09` | 1 | 296.93 | 280.91 | 280.91 |  |
+| `q10` | 100 | 229.92 | 218.27 | 218.27 |  |
+| `q11` | 100 | 1,328.06 | 1,193.40 | 1,193.40 |  |
+| `q12` | 100 | 117.16 | 89.37 | 89.37 |  |
+| `q13` | 1 | 316.54 | 205.37 | 205.37 |  |
+| `q14a` | 100 | 1,066.92 | 945.24 | 945.24 |  |
+| `q14b` | 100 | 1,235.65 | 1,239.54 | 1,235.65 |  |
+| `q15` | 100 | 232.08 | 141.48 | 141.48 |  |
+| `q16` | 1 | 186.97 | 146.33 | 146.33 |  |
+| `q17` | 3 | 383.93 | 311.54 | 311.54 |  |
+| `q18` | 100 | 343.10 | 294.73 | 294.73 |  |
+| `q19` | 100 | 143.40 | 134.79 | 134.79 |  |
+| `q20` | 100 | 140.29 | 121.76 | 121.76 |  |
+| `q21` | 100 | 974.70 | 518.90 | 518.90 |  |
+| `q22` | 100 | 1,244.36 | 1,176.88 | 1,176.88 |  |
+| `q23a` | 1 | 3,938.05 | 3,446.92 | 3,446.92 |  |
+| `q23b` | 1 | 2,711.56 | 2,775.51 | 2,711.56 |  |
+| `q24a` | 1 | 255.04 | 243.65 | 243.65 |  |
+| `q24b` | 0 | 162.93 | 171.56 | 162.93 |  |
+| `q25` | 4 | 537.94 | 477.05 | 477.05 |  |
+| `q26` | 100 | 150.81 | 117.01 | 117.01 |  |
+| `q27` | 100 | 177.65 | 166.32 | 166.32 |  |
+| `q28` | 1 | 767.14 | 781.61 | 767.14 |  |
+| `q29` | 3 | 296.73 | 307.09 | 296.73 |  |
+| `q30` | 100 | 129.18 | 121.46 | 121.46 |  |
+| `q31` | 288 | 523.72 | 538.79 | 523.72 |  |
+| `q32` | 1 | 163.38 | 143.78 | 143.78 |  |
+| `q33` | 100 | 281.55 | 245.05 | 245.05 |  |
+| `q34` | 3,550 | 138.21 | 134.71 | 134.71 |  |
+| `q35` | 100 | 324.72 | 336.28 | 324.72 |  |
+| `q36` | 100 | 300.56 | 289.64 | 289.64 |  |
+| `q37` | 3 | 601.29 | 582.09 | 582.09 |  |
+| `q38` | 1 | 691.80 | 646.84 | 646.84 |  |
+| `q39a` | 1,673 | 901.15 | 886.01 | 886.01 |  |
+| `q39b` | 42 | 721.22 | 762.80 | 721.22 |  |
+| `q40` | 100 | 267.58 | 224.29 | 224.29 |  |
+| `q41` | 42 | 43.72 | 42.16 | 42.16 |  |
+| `q42` | 11 | 271.74 | 220.07 | 220.07 |  |
+| `q43` | 17 | 313.99 | 294.44 | 294.44 |  |
+| `q44` | 0 | 306.45 | 294.99 | 294.99 |  |
+| `q45` | 36 | 117.67 | 100.64 | 100.64 |  |
+| `q46` | 100 | 245.87 | 211.25 | 211.25 |  |
+| `q47` | 100 | 1,233.19 | 1,409.88 | 1,233.19 |  |
+| `q48` | 1 | 260.87 | 241.72 | 241.72 |  |
+| `q49` | 45 | 661.10 | 518.09 | 518.09 |  |
+| `q50` | 51 | 231.14 | 221.89 | 221.89 |  |
+| `q51` | 100 | 2,475.15 | 2,427.91 | 2,427.91 |  |
+| `q52` | 100 | 123.89 | 127.89 | 123.89 |  |
+| `q53` | 100 | 134.05 | 141.35 | 134.05 |  |
+| `q54` | 0 | 1,196.82 | 1,336.55 | 1,196.82 |  |
+| `q55` | 100 | 291.77 | 338.79 | 291.77 |  |
+| `q56` | 100 | 379.03 | 310.00 | 310.00 |  |
+| `q57` | 100 | 660.10 | 641.18 | 641.18 |  |
+| `q58` | 5 | 240.59 | 248.04 | 240.59 |  |
+| `q59` | 100 | 448.99 | 449.18 | 448.99 | Excluded from 100-common |
+| `q60` | 100 | 260.53 | 265.93 | 260.53 |  |
+| `q61` | 1 | 36.31 | 38.23 | 36.31 |  |
+| `q62` | 100 | 105.94 | 90.83 | 90.83 |  |
+| `q63` | 100 | 130.96 | 136.52 | 130.96 |  |
+| `q64` | 20 | 891.84 | 849.34 | 849.34 |  |
+| `q65` | 100 | 317.58 | 347.21 | 317.58 |  |
+| `q66` | 10 | 232.79 | 164.05 | 164.05 |  |
+| `q67` | 100 | 3,692.55 | 3,502.09 | 3,502.09 |  |
+| `q68` | 100 | 529.10 | 474.10 | 474.10 |  |
+| `q69` | 100 | 635.46 | 525.74 | 525.74 |  |
+| `q70` | 8 | 149.33 | 150.72 | 149.33 |  |
+| `q71` | 10,477 | 338.48 | 283.07 | 283.07 |  |
+| `q72` | 100 | 1,030.24 | 958.68 | 958.68 |  |
+| `q73` | 36 | 124.75 | 131.60 | 124.75 |  |
+| `q74` | 100 | 1,016.09 | 922.88 | 922.88 |  |
+| `q75` | 100 | 836.78 | 707.80 | 707.80 |  |
+| `q76` | 100 | 330.99 | 317.93 | 317.93 |  |
+| `q77` | 100 | 284.53 | 239.43 | 239.43 |  |
+| `q78` | 100 | 1,277.24 | 1,390.59 | 1,277.24 |  |
+| `q79` | 100 | 255.79 | 222.28 | 222.28 |  |
+| `q80` | 100 | 575.65 | 550.94 | 550.94 |  |
+| `q81` | 100 | 105.43 | 99.98 | 99.98 |  |
+| `q82` | 10 | 634.36 | 581.99 | 581.99 |  |
+| `q83` | 100 | 81.90 | 74.30 | 74.30 |  |
+| `q84` | 100 | 80.02 | 63.20 | 63.20 |  |
+| `q85` | 12 | 168.75 | 115.07 | 115.07 |  |
+| `q86` | 100 | 165.91 | 136.04 | 136.04 |  |
+| `q87` | 1 | 776.76 | 799.26 | 776.76 |  |
+| `q88` | 1 | 676.50 | 714.91 | 676.50 |  |
+| `q89` | 100 | 196.19 | 202.31 | 196.19 |  |
+| `q90` | 1 | 143.67 | 96.32 | 96.32 |  |
+| `q91` | 13 | 62.65 | 62.60 | 62.60 |  |
+| `q92` | 1 | 108.83 | 95.83 | 95.83 |  |
+| `q93` | 100 | 179.75 | 157.48 | 157.48 |  |
+| `q94` | 1 | 146.72 | 98.63 | 98.63 |  |
+| `q95` | 1 | 619.79 | 632.54 | 619.79 | Excluded from 100-common |
+| `q96` | 1 | 115.51 | 124.57 | 115.51 |  |
+| `q97` | 1 | 460.26 | 530.90 | 460.26 |  |
+| `q98` | 15,070 | 166.97 | 173.69 | 166.97 |  |
+| `q99` | 100 | 169.94 | 159.57 | 159.57 |  |
+| **Total (100 common)** | — | **54,749.40** (54.75 s) | **49,647.80** (49.65 s) | **48,778.55** (48.78 s) | Excludes `q02`, `q59`, `q95` |
+| **Total (All 103)** | — | **56,621.11** (56.62 s) | **51,024.53** (51.02 s) | **50,142.34** (50.14 s) | `103/103` routed to `pg_yaap`, `0` errors |

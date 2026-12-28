@@ -74,10 +74,9 @@
 | 基准 | pg_yaap | pg_duckdb | 加速比 |
 |---|---:|---:|---:|
 | TPC-H SF10 | **7.39 s** | 58.47 s | **7.91×** |
-| TPC-DS SF10 | **191.51 s** | 304.62 s | **1.59×** |
-| TPC-DS SF100 | **1535.66 s** | 2384.36 s | **1.55×** |
+| TPC-DS SF10 | **49.65 s** | 304.62 s | **6.14×** |
 
-TPC-H SF10 为双方各自调优后的热缓存成绩；如果固定相同的 PostgreSQL 服务端参数，pg_yaap 为 13.12 s，pg_duckdb 为 62.16 s（4.74×）。TPC-DS 只对比双方都跑完的语句（SF10 共 100 条、SF100 共 98 条）；pg_yaap 在两个规模下 103 条全部完成。原生 PostgreSQL 基线、全量成绩和逐查询明细见[基准测试索引](docs/benchmarks/README.md)。
+两组测试均使用双方各自调优后的热缓存配置（PostgreSQL 服务端与引擎参数不同）。如果固定相同的 PostgreSQL 服务端参数，TPC-H SF10 下 pg_yaap 为 13.12 s，pg_duckdb 为 62.16 s（4.74×）。TPC-DS SF10 只对比双方都跑完的 100 条语句（pg_yaap `f1d4143` 第 2 轮耗时；全部 103 条总耗时 51.02 s，单条最优之和 50.14 s）。原生 PostgreSQL 基线和逐查询明细见[基准测试索引](docs/benchmarks/README.md)。
 
 </details>
 

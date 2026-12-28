@@ -13,15 +13,14 @@ Project-run results on unindexed, analyzed PostgreSQL UTF-8 heap tables. These a
 
 Both engines completed all 22 queries in each run on the same dataset and PostgreSQL server configuration, using independently selected engine parameters with different memory-limit semantics. All eight tables were prewarmed for warm runs; cold-start runs cleared PostgreSQL and host caches before the sequence. See the [full report](tpch-sf100-aliyun-ecs.md) for per-query results.
 
-### Apple M4 Pro — TPC-H SF10 and TPC-DS
+### Apple M4 Pro — TPC-H SF10 and TPC-DS SF10
 
 | Suite | `pg_yaap` | `pg_duckdb` | Native PostgreSQL | Speedup vs `pg_duckdb` | Details |
 |---|---:|---:|---:|---:|---|
 | TPC-H SF10 | **7.39 s** (`8dc2be5`, `w=12`, 22/22; historical `9dc8889`: 8.80 s) | 58.47 s (best2: 57.80 s) | 146.00 s+ (19/22; 3 × 30 s timeout) | **7.91×** | [Results](tpch-sf10.md) |
-| TPC-DS SF10 | **191.51 s** (100 common); 204.46 s (103 total) | 304.62 s (100 common; 1 timeout, 2 errors) | — | **1.59×** | [Results](tpcds-sf10.md) |
-| TPC-DS SF100 | **1,535.66 s** (98 common); 1,818.64 s (103 total) | 2,384.36 s (98 common; 3 timeouts, 2 errors) | — | **1.55×** | [Results](tpcds-sf100.md) |
+| TPC-DS SF10 | **49.65 s** (`f1d4143`, Pass 2, 100 common); 51.02 s (103 total; best 50.14 s) | 304.62 s (100 common; 1 timeout, 2 errors) | — | **6.14×** | [Results](tpcds-sf10.md) |
 
-TPC-H SF10 uses independently tuned engine configurations and warm-cache measurements. The PostgreSQL and engine settings differ between engines. Under identical PostgreSQL settings (`4GB` shared buffers and 12 workers), YAAP takes 13.12 s and pg_duckdb takes 62.16 s, a 4.74× speedup. TPC-DS uses the same PostgreSQL server settings for both engines; the comparisons above use only mutually completed statements. YAAP completed all 103 statements at each scale.
+Both Apple M4 Pro suites use independently tuned warm-cache configurations (PostgreSQL server and engine settings differ between `pg_yaap` and the earlier `pg_duckdb v1.2.2` runs). Under identical PostgreSQL settings (`4GB` shared buffers and 12 workers), TPC-H SF10 takes 13.12 s on `pg_yaap` and 62.16 s on `pg_duckdb` (4.74×). TPC-DS SF10 compares the 100 mutually completed statements; `pg_yaap` completed all 103 statements. SF100 results on Apple M4 Pro (24 GB unified memory) are omitted because the dataset exceeds RAM and is dominated by disk I/O.
 
 ## Test Environments
 
@@ -43,4 +42,4 @@ TPC-H SF10 uses independently tuned engine configurations and warm-cache measure
 - Suite speedup is `sum(pg_duckdb query times) / sum(pg_yaap query times)` over mutually completed statements; data loading, prewarming, and server startup are excluded.
 - Query completion in a timing run does not by itself establish result-set correctness. Differential correctness testing is documented in [Testing](../testing.md).
 - `pg_yaap.memory_limit` budgets shared operator payloads only, not whole-query RSS; see the [configuration reference](../configuration.md).
-- See also the earlier [Apple M4 Pro TPC-H SF100 report](tpch-sf100.md) and the recorded [Q18 execution trace JSON](../traces/tpch_sf10_q18_trace.json) ([execution tracing](../execution_trace.md)).
+- See also the recorded [Q18 execution trace JSON](../traces/tpch_sf10_q18_trace.json) ([execution tracing](../execution_trace.md)).

@@ -75,10 +75,9 @@ AMD EPYC 9T34, 64 guest-visible CPUs, 243 GiB RAM, PostgreSQL 18.7, and approxim
 | Benchmark | pg_yaap | pg_duckdb | Speedup |
 |---|---:|---:|---:|
 | TPC-H SF10 | **7.39 s** | 58.47 s | **7.91×** |
-| TPC-DS SF10 | **191.51 s** | 304.62 s | **1.59×** |
-| TPC-DS SF100 | **1535.66 s** | 2384.36 s | **1.55×** |
+| TPC-DS SF10 | **49.65 s** | 304.62 s | **6.14×** |
 
-TPC-H SF10 uses independently tuned configurations and warm-cache measurements. Under identical PostgreSQL server settings it takes 13.12 s on pg_yaap and 62.16 s on pg_duckdb (4.74×). TPC-DS compares mutually completed statements: 100 at SF10 and 98 at SF100; pg_yaap completed all 103 statements at both scales. The [benchmark index](docs/benchmarks/README.md) preserves native PostgreSQL baselines, full-suite timings, historical results and configurations.
+Both suites use independently tuned warm-cache configurations (PostgreSQL server and engine settings differ between engines). Under identical PostgreSQL server settings, TPC-H SF10 takes 13.12 s on pg_yaap and 62.16 s on pg_duckdb (4.74×). TPC-DS SF10 compares the 100 mutually completed statements (pg_yaap Pass 2 at `f1d4143`; all 103 statements completed in 51.02 s, best 50.14 s). The [benchmark index](docs/benchmarks/README.md) preserves native PostgreSQL baselines and per-query timings.
 
 </details>
 
