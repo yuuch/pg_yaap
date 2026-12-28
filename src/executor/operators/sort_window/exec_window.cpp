@@ -240,7 +240,9 @@ ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	local->last_used.assign(nparts, 0);
 	if (global.use_local_topk)
 	{
-		local->topk_bufs.resize(nparts);
+		local->topk_bufs.reserve(nparts);
+		for (uint32_t i = 0; i < nparts; ++i)
+			local->topk_bufs.emplace_back(ctx.mcxt);
 		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
 		const uint64_t hard = (local->budget != nullptr && local->budget->hard_limit > 0)
 			? local->budget->hard_limit
@@ -457,7 +459,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
-	PgVector<WindowLocalTopKBuffer>().swap(local.topk_bufs);
+	PgVector<WindowLocalTopKBuffer>(local.topk_bufs.get_allocator()).swap(local.topk_bufs);
 	if (local.spill_store)
 		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
@@ -834,7 +836,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					break;
 				}
 			}
-			WindowRunPeerInfo peer_info;
+			WindowRunPeerInfo peer_info{ctx.mcxt};
 			WindowAccelScratch accel_scratch{ctx.mcxt};
 			size_t run_start = 0;
 			while (run_start < nrows)

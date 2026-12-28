@@ -75,7 +75,7 @@ template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
 inline std::unique_ptr<DataChunk<Capacity>>
 MakePgDataChunk(MemoryContext mcxt)
 {
-	Assert(mcxt != nullptr);
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
 	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
 	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
 	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(ops, target));
@@ -85,7 +85,7 @@ template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
 inline std::unique_ptr<DataChunk<Capacity>>
 MakePgDataChunkWithPool(MemoryContext mcxt, VectorBufferPool *pool)
 {
-	Assert(mcxt != nullptr);
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
 	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
 	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
 	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(pool));

@@ -597,7 +597,8 @@ class HashJoinOperatorState final : public OperatorState {
 public:
 	explicit HashJoinOperatorState(MemoryContext mcxt)
 		: cached_segment_tdcs(PgMemoryContextAllocator<TupleDataCollection *>(mcxt)),
-		  cached_segment_caps(PgMemoryContextAllocator<uint32_t>(mcxt))
+		  cached_segment_caps(PgMemoryContextAllocator<uint32_t>(mcxt)),
+		  fast_probe(mcxt)
 	{
 	}
 

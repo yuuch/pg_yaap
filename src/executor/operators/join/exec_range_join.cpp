@@ -673,7 +673,8 @@ struct IeJoinProbeEntry {
 class RangeJoinOperatorState final : public OperatorState {
 public:
 	explicit RangeJoinOperatorState(MemoryContext mcxt)
-		: chunk_slots{PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt)),
+		: output_state(mcxt),
+		  chunk_slots{PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt)),
 		              PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt))},
 		  bitset_words(PgMemoryContextAllocator<uint64_t>(mcxt)),
 		  summary_words(PgMemoryContextAllocator<uint64_t>(mcxt))

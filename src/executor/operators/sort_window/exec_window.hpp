@@ -61,6 +61,12 @@ public:
 };
 
 struct WindowLocalTopKBuffer {
+	explicit WindowLocalTopKBuffer(MemoryContext mcxt)
+		: row_bytes(PgMemoryContextAllocator<uint8_t>(mcxt)),
+		  str_heap(PgMemoryContextAllocator<char>(mcxt))
+	{
+	}
+
 	PgVector<uint8_t> row_bytes;
 	PgVector<char>    str_heap;
 	uint32_t          row_count = 0;
@@ -73,7 +79,8 @@ public:
 		: writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
 		  initialized(PgMemoryContextAllocator<uint8_t>(mcxt)),
 		  last_used(PgMemoryContextAllocator<uint64_t>(mcxt)),
-		  topk_bufs(PgMemoryContextAllocator<WindowLocalTopKBuffer>(mcxt))
+		  topk_bufs(PgMemoryContextAllocator<WindowLocalTopKBuffer>(mcxt)),
+		  unordered_key_counts(mcxt)
 	{
 	}
 

@@ -31,7 +31,10 @@ public:
 		uint64_t count = 0;
 	};
 
-	WindowUnorderedKeyCounter() = default;
+	explicit WindowUnorderedKeyCounter(MemoryContext mcxt)
+		: slots_(PgMemoryContextAllocator<Slot>(mcxt))
+	{
+	}
 	~WindowUnorderedKeyCounter() { Release(); }
 
 	WindowUnorderedKeyCounter(const WindowUnorderedKeyCounter &) = delete;
@@ -78,7 +81,7 @@ public:
 
 	void Release() noexcept
 	{
-		PgVector<Slot>().swap(slots_);
+		PgVector<Slot>(slots_.get_allocator()).swap(slots_);
 		mask_ = 0;
 		used_ = 0;
 		max_used_ = 0;

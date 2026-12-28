@@ -1235,4 +1235,128 @@ PYEOF
 
 check_no_bare_check_for_interrupts_in_executor
 
+check_no_unguarded_pg_api_in_executor() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+def strip_comments_and_literals(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+        repl, src, flags=re.S)
+
+rel_pat = re.compile(r'\b(relation_open|index_open|table_open)\s*\(')
+mcxt_pat = re.compile(r'\b(AllocSetContextCreate)\s*\(')
+guard_open = re.compile(r'\b(InvokePgKernelCall|InvokePgTryWithCleanup|InvokePgCleanupNoThrow|InvokeWithCppToPgBridge)\s*\(')
+
+violations = []
+for dp, dirnames, fns in os.walk("src/executor"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        check_mcxt = rel.startswith("src/executor/operators/")
+        raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+        cleaned = strip_comments_and_literals(raw)
+        raw_lines = raw.splitlines()
+        paren_depth = 0
+        brace_depth = 0
+        guard_depths = []
+        pg_try_depths = []
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            in_guard = bool(guard_depths or pg_try_depths or guard_open.search(line))
+            if not in_guard:
+                m = rel_pat.search(line)
+                if m is None and check_mcxt:
+                    m = mcxt_pat.search(line)
+                if m is not None:
+                    violations.append(f"{rel}:{lineno}: [{m.group(1)}] {raw_lines[lineno - 1]}")
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if ch == '(':
+                    paren_depth += 1
+                elif ch == ')':
+                    paren_depth -= 1
+                    while guard_depths and paren_depth < guard_depths[-1]:
+                        guard_depths.pop()
+                elif ch == '{':
+                    brace_depth += 1
+                elif ch == '}':
+                    brace_depth -= 1
+                elif ch.isalpha() or ch == '_':
+                    j = i
+                    while j < n and (line[j].isalnum() or line[j] == '_'):
+                        j += 1
+                    tok = line[i:j]
+                    if tok in ("InvokePgKernelCall", "InvokePgTryWithCleanup",
+                               "InvokePgCleanupNoThrow", "InvokeWithCppToPgBridge"):
+                        k = j
+                        while k < n and line[k].isspace():
+                            k += 1
+                        if k < n and line[k] == '(':
+                            guard_depths.append(paren_depth + 1)
+                    elif tok == "PG_TRY":
+                        pg_try_depths.append(brace_depth)
+                    elif tok == "PG_END_TRY" and pg_try_depths:
+                        pg_try_depths.pop()
+                    i = j
+                    continue
+                i += 1
+
+if violations:
+    sys.stderr.write(
+        "FAIL: Unguarded ereport-capable PG API call in src/executor/ "
+        "(wrap relation_open/index_open/table_open and operator AllocSetContextCreate "
+        "in InvokePgKernelCall / InvokePgTryWithCleanup)\n"
+    )
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_unguarded_pg_api_in_executor
+
+check_no_default_pg_container_swap() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+def strip_comments(src: str) -> str:
+    def repl(m):
+        return re.sub(r'[^\n]', ' ', m.group(0))
+    return re.sub(r'//[^\n]*|/\*.*?\*/', repl, src, flags=re.S)
+
+pat = re.compile(r'\b(?:PgVector|PgString|PgUnorderedMap|PgUnorderedSet)\s*(?:<[^;]*>)?\s*\(\s*\)\s*\.swap\s*\(')
+
+violations = []
+for dp, dirnames, fns in os.walk("src"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        raw = open(rel, "r", encoding="utf-8", errors="replace").read()
+        cleaned = strip_comments(raw)
+        raw_lines = raw.splitlines()
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if pat.search(line):
+                violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
+
+if violations:
+    sys.stderr.write(
+        "FAIL: Default-constructed Pg* container swap overwrites the allocator context via POCS "
+        "(pass target.get_allocator() to the temporary container instead)\n"
+    )
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_default_pg_container_swap
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

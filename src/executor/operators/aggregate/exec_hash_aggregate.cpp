@@ -1014,7 +1014,6 @@ ExecHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 ExecHashAggregate::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) ctx;
 	(void) gstate;
 	return MakePgUnique<HashAggLocalSourceState>(ctx.mcxt);
 }
@@ -1227,7 +1226,6 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 std::unique_ptr<OperatorState>
 ExecHashAggregate::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
 	return MakePgUnique<HashAggOperatorState>(ctx.mcxt);
 }
 

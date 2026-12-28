@@ -20,6 +20,12 @@ struct WindowPeerGroup {
 };
 
 struct WindowRunPeerInfo {
+	explicit WindowRunPeerInfo(MemoryContext mcxt)
+		: groups(PgMemoryContextAllocator<WindowPeerGroup>(mcxt)),
+		  row_to_group(PgMemoryContextAllocator<uint32_t>(mcxt))
+	{
+	}
+
 	PgVector<WindowPeerGroup> groups;
 	PgVector<uint32_t>        row_to_group;
 };

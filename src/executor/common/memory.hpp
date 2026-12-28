@@ -205,7 +205,7 @@ inline std::unique_ptr<T> MakePgUnique(MemoryContext mcxt, Args &&...args)
 {
 	static_assert(std::is_base_of_v<PgMemoryContextObject, T>,
 	              "MakePgUnique requires a PgMemoryContextObject-derived type");
-	Assert(mcxt != nullptr);
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
 	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
 	return std::unique_ptr<T>(new (target) T(std::forward<Args>(args)...));
 }
@@ -213,7 +213,7 @@ inline std::unique_ptr<T> MakePgUnique(MemoryContext mcxt, Args &&...args)
 template <typename T, typename... Args>
 inline std::shared_ptr<T> AllocatePgShared(MemoryContext mcxt, Args &&...args)
 {
-	Assert(mcxt != nullptr);
+	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
 	return std::allocate_shared<T>(PgMemoryContextAllocator<T>(mcxt),
 	                               std::forward<Args>(args)...);
 }

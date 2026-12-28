@@ -339,6 +339,11 @@ GrowTdcCopyRows(ExecCtx &ctx,
 
 class CrossProductOperatorState final : public OperatorState {
 public:
+	explicit CrossProductOperatorState(MemoryContext mcxt)
+		: output_state(mcxt)
+	{
+	}
+
 	bool initialized = false;
 	bool current_input_drained = false;
 	uint16_t probe_row_idx = 0;
@@ -752,7 +757,7 @@ ExecCrossProduct::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 std::unique_ptr<OperatorState>
 ExecCrossProduct::GetOperatorState(ExecCtx &ctx)
 {
-	return MakePgUnique<CrossProductOperatorState>(ctx.mcxt);
+	return MakePgUnique<CrossProductOperatorState>(ctx.mcxt, ctx.mcxt);
 }
 
 void

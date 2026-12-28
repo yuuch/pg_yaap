@@ -364,7 +364,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		pg_yaap::buffer::YaapBufferSharedState kc_budget{};
 		/* soft_limit = 512 KiB -> max_budget_bytes = 512 KiB / 16 = 32 KiB (2048 slots) */
 		pg_yaap::buffer::YaapBufferSharedStateInit(&kc_budget, 512u * 1024u, 512u * 1024u);
-		pg_yaap::pipeline::WindowUnorderedKeyCounter counter;
+		pg_yaap::pipeline::WindowUnorderedKeyCounter counter{CurrentMemoryContext};
 
 		if (!counter.TryAdmit(42u, 2u, &kc_budget) ||
 		    !counter.TryAdmit(42u, 2u, &kc_budget) ||

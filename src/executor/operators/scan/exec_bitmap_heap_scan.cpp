@@ -833,10 +833,12 @@ ExecBitmapHeapScan::ExecuteOperatorWorkTask(ExecCtx &ctx,
 	}
 
 	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-	MemoryContext build_mcxt = AllocSetContextCreate(
-		parent_mcxt,
-		"pg_yaap bitmap build",
-		ALLOCSET_DEFAULT_SIZES);
+	MemoryContext build_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+		return AllocSetContextCreate(
+			parent_mcxt,
+			"pg_yaap bitmap build",
+			ALLOCSET_DEFAULT_SIZES);
+	});
 	MemoryContext old_mcxt = MemoryContextSwitchTo(build_mcxt);
 	struct BuildMcxtGuard {
 		MemoryContext prev;

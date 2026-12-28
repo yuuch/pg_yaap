@@ -1773,8 +1773,10 @@ CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
 {
 	if (ctx.control == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate combine missing spill control");
-	MemoryContext batch_mcxt = AllocSetContextCreate(ctx.mcxt,
-		"HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext batch_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+		return AllocSetContextCreate(ctx.mcxt,
+			"HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
+	});
 	buffer::YaapSpillStore spill(batch_mcxt);
 	yaap::postgres::InvokePgTryWithCleanup(
 		[&]() {

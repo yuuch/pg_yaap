@@ -1472,6 +1472,15 @@ TestLargeToastStringAndCoreHostAllocator()
 		g_last_mock_alloc_mcxt = nullptr;
 		obj->items.push_back(123);
 		assert(g_last_mock_alloc_mcxt == target_mcxt);
+
+		/* 5. MakePgDataChunk must route chunk body & buffer pool to target_mcxt. */
+		g_last_mock_alloc_mcxt = nullptr;
+		auto chunk_owned = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(target_mcxt);
+		assert(g_last_mock_alloc_mcxt == target_mcxt);
+		assert(chunk_owned->buffer_pool().resource().context == target_mcxt);
+		g_last_mock_alloc_mcxt = nullptr;
+		chunk_owned->int64_col(0)[0] = 42;
+		assert(g_last_mock_alloc_mcxt == target_mcxt);
 		CurrentMemoryContext = saved_current;
 	}
 }
