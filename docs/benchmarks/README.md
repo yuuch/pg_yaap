@@ -17,7 +17,7 @@ Both engines completed all 22 queries in each run. The engines share the dataset
 
 | Suite | `pg_yaap` | `pg_duckdb` | Native PostgreSQL | Speedup vs `pg_duckdb` | Details |
 |---|---:|---:|---:|---:|---|
-| TPC-H SF10 | **8.80 s** (22/22; best2: 8.41 s) | 58.47 s (best2: 57.80 s) | 146.00 s+ (19/22; 3 × 30 s timeout) | **6.65×** | [Results](tpch-sf10.md); tuning: [`pg_yaap`](pg_yaap_tpch_sf10_tuning.md), [`pg_duckdb`](pg_duckdb_tpch_sf10_tuning.md) |
+| TPC-H SF10 | **7.39 s** (`8dc2be5`, `w=12`, 22/22; historical `9dc8889`: 8.80 s) | 58.47 s (best2: 57.80 s) | 146.00 s+ (19/22; 3 × 30 s timeout) | **7.91×** | [Results](tpch-sf10.md); historical tuning: [`pg_yaap`](pg_yaap_tpch_sf10_tuning.md), [`pg_duckdb`](pg_duckdb_tpch_sf10_tuning.md) |
 | TPC-DS SF10 | **191.51 s** (100 common); 204.46 s (103 total) | 304.62 s (100 common; 1 timeout, 2 errors) | — | **1.59×** | [Results](tpcds-sf10.md) |
 | TPC-DS SF100 | **1,535.66 s** (98 common); 1,818.64 s (103 total) | 2,384.36 s (98 common; 3 timeouts, 2 errors) | — | **1.55×** | [Results](tpcds-sf100.md) |
 
@@ -68,7 +68,7 @@ A successful benchmark query indicates that it completed without a reported SQL 
 
 ## Methodology and Configuration
 
-1. **TPC-H SF10:** Independently tuned engine configurations on the same host and dataset, with different PostgreSQL and engine settings. YAAP uses `12GB shared_buffers` and `io_workers=3`; pg_duckdb uses `512MB shared_buffers`, `io_method=sync`, and 14 scan workers. The PostgreSQL baseline uses the controlled `4GB` / 12-worker server configuration and a 30-second timeout. See [TPC-H SF10](tpch-sf10.md).
+1. **TPC-H SF10:** Independently tuned engine configurations on the same host and dataset, with different PostgreSQL and engine settings. Updated `pg_yaap` (`8dc2be5`, PR #261) uses `16GB shared_buffers` (all 8 tables prewarmed via `pg_prewarm`), `io_workers=3`, and 12 workers; previously measured `pg_duckdb` uses `512MB shared_buffers`, `io_method=sync`, and 14 scan workers. The PostgreSQL baseline uses the controlled `4GB` / 12-worker server configuration and a 30-second timeout. See [TPC-H SF10](tpch-sf10.md).
 2. **TPC-H SF100:** PostgreSQL 18.7 with `136GB shared_buffers`, `io_method=sync`, single-engine hook isolation and a 300-second timeout. YAAP uses 56 workers and a 64GB shared payload budget; pg_duckdb uses `threads=64`, `scan_workers=16`, `scan_threads=16` and a 48 GiB memory setting. See the [ECS report](tpch-sf100-aliyun-ecs.md).
 3. **TPC-DS SF10 / SF100:** A shared PostgreSQL 18.3 configuration with `shared_buffers=4GB`, `max_parallel_workers=12`, `max_worker_processes=64`, `io_method=worker`, `effective_io_concurrency=64` and `io_combine_limit=128kB`.
 
