@@ -133,11 +133,13 @@ ComputeSubtreeSignatures(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			if (op->children.size() != 1 || !op->children[0])
 				break;
+			auto *proj = static_cast<LogicalProjection *>(op);
+			if (proj->guards.is_onetime_gate)
+				break;
 			const auto &csig = sigs[op->children[0].get()];
 			if (!csig.eligible)
 				break;
 			AppendChildCanonTables(sig, csig);
-			auto *proj = static_cast<LogicalProjection *>(op);
 			std::vector<std::string> ekeys;
 			bool ok = true;
 			for (const auto &e : proj->expressions)
@@ -150,7 +152,8 @@ ComputeSubtreeSignatures(LogicalOperator *op,
 				break;
 			add_table(proj->table_index.index);
 			std::stringstream ss;
-			ss << "PROJ(" << csig.key << ";";
+			ss << "PROJ(" << csig.key << ";preserve="
+			   << (proj->guards.preserve_throwing_expressions ? 1 : 0) << ";";
 			for (size_t i = 0; i < ekeys.size(); ++i)
 			{
 				if (i > 0)

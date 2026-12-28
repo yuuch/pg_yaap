@@ -15,10 +15,12 @@ public:
 						const JoinOrderNeighborInfo *info,
 						JoinOrderRelationSet &left_set,
 						JoinOrderRelationSet &right_set,
-						double cost);
+						double cost,
+						std::vector<const JoinOrderNeighborInfo *> connections = {});
 
 	JoinOrderRelationSet &set;
 	const JoinOrderNeighborInfo *info;
+	std::vector<const JoinOrderNeighborInfo *> connections;
 	bool is_leaf;
 	JoinOrderRelationSet &left_set;
 	JoinOrderRelationSet &right_set;

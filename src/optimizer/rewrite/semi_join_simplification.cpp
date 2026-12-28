@@ -419,30 +419,43 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 					}
 					if (!right_needed_above || !left_needed_above)
 					{
-						if (!left_needed_above && right_needed_above)
+						const bool left_has_outer_corr =
+							SubtreeReferencesAnyTable(node->children[0].get(), correlated_outer_tables);
+						const bool right_has_outer_corr =
+							SubtreeReferencesAnyTable(node->children[1].get(), right_corr_outer);
+						bool can_convert_to_semi = false;
+						if (!right_needed_above && !right_has_outer_corr)
+						{
+							can_convert_to_semi = true;
+						}
+						else if (!left_needed_above && !left_has_outer_corr)
 						{
 							std::swap(node->children[0], node->children[1]);
 							left_tables = std::move(right_tables);
+							can_convert_to_semi = true;
 						}
-						j->join_type = JOIN_SEMI;
-						changed = true;
-						std::set<size_t> left_needed;
-						for (size_t t : left_tables)
+						if (can_convert_to_semi)
 						{
-							if (needed.count(t) > 0)
-								left_needed.insert(t);
+							j->join_type = JOIN_SEMI;
+							changed = true;
+							std::set<size_t> left_needed;
+							for (size_t t : left_tables)
+							{
+								if (needed.count(t) > 0)
+									left_needed.insert(t);
+							}
+							std::set<size_t> post_right_tables;
+							CollectExposedOutputTables(node->children[1].get(), post_right_tables);
+							std::set<size_t> right_needed;
+							for (size_t t : post_right_tables)
+							{
+								if (needed.count(t) > 0)
+									right_needed.insert(t);
+							}
+							bound_or_recurse_side(node->children[0], left_needed, correlated_outer_tables);
+							bound_or_recurse_side(node->children[1], right_needed, right_corr_outer);
+							return;
 						}
-						std::set<size_t> post_right_tables;
-						CollectExposedOutputTables(node->children[1].get(), post_right_tables);
-						std::set<size_t> right_needed;
-						for (size_t t : post_right_tables)
-						{
-							if (needed.count(t) > 0)
-								right_needed.insert(t);
-						}
-						bound_or_recurse_side(node->children[0], left_needed, correlated_outer_tables);
-						bound_or_recurse_side(node->children[1], right_needed, right_corr_outer);
-						return;
 					}
 				}
 			}

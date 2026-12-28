@@ -11,6 +11,7 @@
 #include "optimizer/rewrite/mark_join_normalization.hpp"
 #include "optimizer/rewrite/semi_join_simplification.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
+#include "optimizer/trace_logger.hpp"
 
 #include <cstddef>
 #include <map>
@@ -23,6 +24,27 @@ namespace {
 
 constexpr size_t MAX_PLANNER_NORMALIZATION_ROUNDS = 8;
 constexpr size_t MAX_SUBQUERY_CLEANUP_ITERATIONS = 8;
+
+bool
+SubtreeHasUnresolvedDependentJoin(const LogicalOperator *op) noexcept
+{
+	if (op == nullptr) {
+		return false;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		if (static_cast<const LogicalComparisonJoin *>(op)->dependent) {
+			return true;
+		}
+	}
+	for (const auto &ch : op->children) {
+		if (SubtreeHasUnresolvedDependentJoin(ch.get())) {
+			return true;
+		}
+	}
+	return false;
+}
 
 }  // namespace
 
@@ -63,6 +85,10 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 		}
 		changed = true;
 	}
+	if (OptimizerTraceEnabled()) {
+		OptimizerTraceLog("yaap: logical-planner subquery cleanup reached iteration cap (" +
+						  std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + ")");
+	}
 }
 
 std::unique_ptr<LogicalOperator>
@@ -79,6 +105,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/true);
 
 	CardinalityEstimator cardinality_estimator(stats_provider_);
+	bool converged = false;
 	for (size_t iteration = 0; iteration < MAX_PLANNER_NORMALIZATION_ROUNDS; ++iteration) {
 		bool iteration_changed = false;
 		(void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);
@@ -112,10 +139,19 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
 		RunSubqueryCleanupLoop(plan, iteration_changed);
 		if (!iteration_changed) {
+			converged = true;
 			break;
 		}
 	}
+	if (!converged && OptimizerTraceEnabled()) {
+		OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
+						  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
+	}
 	plan = PruneUnusedColumnsInPlan(std::move(plan));
+	if (SubtreeHasUnresolvedDependentJoin(plan.get())) {
+		throw UnsupportedQueryException(
+			"Unsupported query shape: un-decorrelated dependent join after logical normalization");
+	}
 	return plan;
 }
 

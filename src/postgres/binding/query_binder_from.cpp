@@ -475,23 +475,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					}
 				}
 			}
-			if (!cte)
-			{
-				for (size_t s = cte_scopes_.size(); s-- > 0;)
-				{
-					for (auto *entry : cte_scopes_[s])
-					{
-						if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0)
-						{
-							cte = entry;
-							found_scope_idx = s;
-							break;
-						}
-					}
-					if (cte)
-						break;
-				}
-			}
 			if (cte != nullptr)
 			{
 				for (size_t i = active_recursive_ctes_.size(); i-- > 0;)
@@ -1234,6 +1217,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	QueryBinder nr_binder = MakeUncorrelatedSubBinder();
 	nr_binder.rtable_ = cte_q->rtable;
 	nr_binder.rteperminfos_ = cte_q->rteperminfos;
+	nr_binder.cte_scopes_.emplace_back();
 	auto non_rec = nr_binder.BindSetOperation(cte_q, sos->larg);
 	next_table_index_ = nr_binder.next_table_index_;
 	if (!non_rec)
@@ -1312,7 +1296,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 			const LogicalType &nt = nr_outputs[idx].logical_type;
 			if (nt.id == yaap::core::LogicalTypeId::DECIMAL && nt.precision > 18)
 				common_types[idx] = LogicalType::Decimal(
-					38, std::max<uint8_t>(nt.scale, common_types[idx].scale));
+					38, std::max<int8_t>(nt.scale, common_types[idx].scale));
 			else if (nt.id == yaap::core::LogicalTypeId::DECIMAL &&
 					 nt.scale > common_types[idx].scale)
 				common_types[idx] = LogicalType::Decimal(18, nt.scale);
@@ -1321,8 +1305,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		}
 	}
 
-	auto coerce_outputs = [&](QueryBinder &term_binder,
-							  std::unique_ptr<yaap::LogicalOperator> &branch,
+	auto coerce_outputs = [&](std::unique_ptr<yaap::LogicalOperator> &branch,
 							  std::vector<ProducedOutput> &branch_outs) {
 		if (branch_outs.size() != col_count)
 			throw yaap::UnsupportedQueryException("Recursive CTE branch column count mismatch");
@@ -1337,7 +1320,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		}
 		if (!needs_proj)
 			return;
-		auto proj = std::make_unique<yaap::LogicalProjection>(term_binder.GenerateTableIndex());
+		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		proj->output_names = output_names;
 		proj->expressions.reserve(col_count);
 		for (size_t idx = 0; idx < col_count; ++idx)
@@ -1367,6 +1350,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	QueryBinder rec_binder = MakeUncorrelatedSubBinder();
 	rec_binder.rtable_ = cte_q->rtable;
 	rec_binder.rteperminfos_ = cte_q->rteperminfos;
+	rec_binder.cte_scopes_.emplace_back();
 	rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
 		cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});
 	auto rec_plan = rec_binder.BindSetOperation(cte_q, sos->rarg);
@@ -1376,10 +1360,8 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 
 	auto rec_outputs = CollectProducedOutputs(rec_plan.get());
 
-	coerce_outputs(nr_binder, non_rec, nr_outputs);
-	next_table_index_ = std::max(next_table_index_, nr_binder.next_table_index_);
-	coerce_outputs(rec_binder, rec_plan, rec_outputs);
-	next_table_index_ = std::max(next_table_index_, rec_binder.next_table_index_);
+	coerce_outputs(non_rec, nr_outputs);
+	coerce_outputs(rec_plan, rec_outputs);
 
 	if (!sos->all)
 	{

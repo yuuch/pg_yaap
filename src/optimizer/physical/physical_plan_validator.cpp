@@ -600,13 +600,98 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 			VerifyExpressionBindings(order.limit_offset, avail, "PhysicalOrderBy.limit_offset");
 			return;
 		}
-		case PhysicalOperatorType::SET_OPERATION:
-		case PhysicalOperatorType::DELIM_SCAN:
-		case PhysicalOperatorType::MATERIALIZED_CTE:
-		case PhysicalOperatorType::RECURSIVE_CTE:
-		case PhysicalOperatorType::CTE_SCAN:
-		case PhysicalOperatorType::CROSS_PRODUCT:
+		case PhysicalOperatorType::SET_OPERATION: {
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalSetOperation expects two non-null children");
+			}
+			if (op.children[0]->outputs.size() != op.outputs.size() ||
+				op.children[1]->outputs.size() != op.outputs.size()) {
+				throw InternalPlanInvariantException(
+					"PhysicalSetOperation child output width mismatch");
+			}
 			return;
+		}
+		case PhysicalOperatorType::DELIM_SCAN: {
+			const auto &ds = static_cast<const PhysicalDelimScan &>(op);
+			if (ds.delim_outer_child != nullptr) {
+				BindingSet outer_avail = CollectOutputBindings(*ds.delim_outer_child);
+				for (const auto &b : ds.delim_outer_bindings) {
+					if (outer_avail.count(ToBindingKey(b)) == 0) {
+						throw InternalPlanInvariantException(
+							"unresolved delim_outer_binding in PhysicalDelimScan");
+					}
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::MATERIALIZED_CTE: {
+			const auto &cte = static_cast<const PhysicalMaterializedCTE &>(op);
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalMaterializedCTE expects two non-null children");
+			}
+			BindingSet prod_avail = CollectOutputBindings(*op.children[0]);
+			for (const auto &b : cte.output_bindings) {
+				if (prod_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved output_binding in PhysicalMaterializedCTE");
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			if (op.children.size() != 3 || op.children[0] == nullptr ||
+				op.children[1] == nullptr || op.children[2] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalRecursiveCTE expects three non-null children");
+			}
+			if (rec.output_bindings.size() != rec.recursive_output_bindings.size()) {
+				throw InternalPlanInvariantException(
+					"PhysicalRecursiveCTE branch output binding count mismatch");
+			}
+			BindingSet nr_avail = CollectOutputBindings(*op.children[0]);
+			for (const auto &b : rec.output_bindings) {
+				if (nr_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved non-recursive output_binding in PhysicalRecursiveCTE");
+				}
+			}
+			BindingSet rec_avail = CollectOutputBindings(*op.children[1]);
+			for (const auto &b : rec.recursive_output_bindings) {
+				if (rec_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved recursive_output_binding in PhysicalRecursiveCTE");
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::CTE_SCAN: {
+			for (const auto &col : op.outputs) {
+				if (!col.logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"unresolved output column type in PhysicalCTEScan");
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::CROSS_PRODUCT: {
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalCrossProduct expects two non-null children");
+			}
+			BindingSet avail = CollectOutputBindings(*op.children[0]);
+			BindingSet right_avail = CollectOutputBindings(*op.children[1]);
+			avail.insert(right_avail.begin(), right_avail.end());
+			for (const auto &col : op.outputs) {
+				if (avail.count(ToBindingKey(col.binding)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved output binding in PhysicalCrossProduct");
+				}
+			}
+			return;
+		}
 	}
 }
 

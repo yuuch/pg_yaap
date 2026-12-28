@@ -26,7 +26,8 @@ private:
 	std::unique_ptr<LogicalOperator> Rewrite(std::unique_ptr<LogicalOperator> plan,
 											 bool *changed,
 											 bool ancestor_has_throwing = false);
-	bool DecorrelateScalarAggregateJoin(std::unique_ptr<LogicalOperator> &plan);
+	bool DecorrelateScalarAggregateJoin(std::unique_ptr<LogicalOperator> &plan,
+										bool outer_or_anc_throwing = false);
 	bool ContainsBlockingOperator(LogicalOperator *op) const;
 	bool PushDownCorrelatedNode(std::unique_ptr<LogicalOperator> &plan,
 								const std::set<size_t> &allowed_tables,

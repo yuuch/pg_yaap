@@ -70,6 +70,108 @@ FindLCASlot(std::unique_ptr<LogicalOperator> &cur,
 }
 
 bool
+PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
+									 const LogicalOperator *target)
+{
+	if (!cur)
+		return false;
+	if (cur == target)
+		return true;
+
+	auto is_gate_sibling = [](const LogicalOperator *op) noexcept {
+		return op != nullptr &&
+			   (IsOnetimeGateOperator(op) ||
+				IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) ||
+				op->estimated_cardinality == 0);
+	};
+
+	switch (cur->type)
+	{
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			if (static_cast<const LogicalProjection *>(cur)->guards.is_onetime_gate)
+				return false;
+			return cur->children.size() == 1 &&
+				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_ORDER:
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			return cur->children.size() == 1 &&
+				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto *setop = static_cast<const LogicalSetOperation *>(cur);
+			if (setop->setop_type != SetOperationType::UNION || !setop->all)
+				return false;
+			for (const auto &ch : cur->children)
+			{
+				if (IsAncestorOf(ch.get(), target))
+					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target);
+			}
+			return false;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			if (cur->children.size() != 2)
+				return false;
+			if (IsAncestorOf(cur->children[0].get(), target))
+			{
+				return !is_gate_sibling(cur->children[1].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+			}
+			if (IsAncestorOf(cur->children[1].get(), target))
+			{
+				return !is_gate_sibling(cur->children[0].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
+			}
+			return false;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto *join = static_cast<const LogicalComparisonJoin *>(cur);
+			if (join->dependent || cur->children.size() != 2)
+				return false;
+			if (join->join_type == JOIN_INNER)
+			{
+				if (IsAncestorOf(cur->children[0].get(), target))
+				{
+					return !is_gate_sibling(cur->children[1].get()) &&
+						   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+				}
+				if (IsAncestorOf(cur->children[1].get(), target))
+				{
+					return !is_gate_sibling(cur->children[0].get()) &&
+						   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
+				}
+				return false;
+			}
+			if (join->join_type == JOIN_LEFT ||
+				join->join_type == JOIN_SEMI ||
+				join->join_type == JOIN_ANTI ||
+				join->join_type == JOIN_MARK ||
+				join->join_type == JOIN_SINGLE)
+			{
+				return IsAncestorOf(cur->children[0].get(), target) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+			}
+			if (join->join_type == JOIN_RIGHT)
+			{
+				return IsAncestorOf(cur->children[1].get(), target) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
+			}
+			return false;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			if (cur->children.size() != 2)
+				return false;
+			for (const auto &ch : cur->children)
+			{
+				if (IsAncestorOf(ch.get(), target))
+					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target);
+			}
+			return false;
+		default:
+			return false;
+	}
+}
+
+bool
 RunOneCseRound(std::unique_ptr<LogicalOperator> &root, size_t &next_table_index)
 {
 	std::map<LogicalOperator *, SubtreeSignature> sigs;
@@ -178,6 +280,23 @@ RunOneCseRound(std::unique_ptr<LogicalOperator> &root, size_t &next_table_index)
 	for (auto *n : best_nodes)
 	{
 		if (n == lca_slot->get())
+			return false;
+	}
+	if (!IsSubplanGuaranteedNonThrowing(
+			best_nodes[0],
+			/*allow_single_join_if_at_most_one=*/true,
+			/*allow_setop_and_cte=*/true))
+	{
+		bool any_unconditional = false;
+		for (auto *n : best_nodes)
+		{
+			if (PathFromLcaIsUnconditionallyExecuted(lca_slot->get(), n))
+			{
+				any_unconditional = true;
+				break;
+			}
+		}
+		if (!any_unconditional)
 			return false;
 	}
 

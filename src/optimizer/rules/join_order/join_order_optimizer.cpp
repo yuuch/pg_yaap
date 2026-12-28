@@ -1,6 +1,7 @@
 #include "optimizer/rules/join_order/join_order_optimizer.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
@@ -1079,6 +1080,10 @@ PushInnerJoinsBelowLeftJoins(
 		bool refs_a = false;
 		bool refs_c = false;
 		for (const auto &cond : inner->conditions) {
+			if (!cond || !IsGuaranteedNonThrowingOptimizerExpr(cond.get())) {
+				conds_valid = false;
+				break;
+			}
 			std::set<size_t> refs;
 			CollectReferencedTables(cond.get(), refs);
 			if (refs.empty() || !IsSubset(refs, ac_tables)) {
@@ -1091,6 +1096,10 @@ PushInnerJoinsBelowLeftJoins(
 			}
 		}
 		if (!conds_valid || !refs_a || !refs_c) {
+			continue;
+		}
+		if (!IsSubplanGuaranteedNonThrowing(inner->children[other_side].get(), true) &&
+			(wrap_filter != nullptr || !IsSubplanGuaranteedNonThrowing(left_join, true))) {
 			continue;
 		}
 

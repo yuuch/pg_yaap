@@ -379,6 +379,19 @@ WrapFilterWithGuardCase(const yaap::Expression &guard_expr,
 	return c;
 }
 
+static std::unique_ptr<yaap::Expression>
+WrapValueExprWithGuardCase(const yaap::Expression &guard_expr,
+						   std::unique_ptr<yaap::Expression> expr)
+{
+	if (!expr || IsGuaranteedNonThrowingExpr(expr.get()) || !expr->return_type.IsValid())
+		return expr;
+	const LogicalType ret_lt = expr->return_type;
+	auto c = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
+	c->case_checks.push_back(yaap::CaseCheck{guard_expr.Copy(), std::move(expr)});
+	c->else_expr = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+	return c;
+}
+
 static void
 InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 						  const yaap::Expression &guard_expr)
@@ -387,6 +400,18 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 		return;
 	switch (op->type)
 	{
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+		{
+			auto *proj = static_cast<yaap::LogicalProjection *>(op.get());
+			if (!proj->guards.is_onetime_gate && CollectColumnBindings(&guard_expr, {}).empty())
+			{
+				for (auto &e : proj->expressions)
+					e = WrapValueExprWithGuardCase(guard_expr, std::move(e));
+			}
+			for (auto &ch : op->children)
+				InjectSubqueryBranchGuard(ch, guard_expr);
+			return;
+		}
 		case yaap::LogicalOperatorType::LOGICAL_GET:
 		{
 			auto *get = static_cast<yaap::LogicalGet *>(op.get());

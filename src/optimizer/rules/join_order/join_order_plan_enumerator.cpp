@@ -237,7 +237,9 @@ JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right)
 			} else {
 				const size_t candidate_filter_count = ConnectionFilterCount(candidate_connections);
 				const size_t existing_filter_count =
-					existing->second->info ? existing->second->info->filters.size() : 0;
+					!existing->second->connections.empty()
+						? ConnectionFilterCount(existing->second->connections)
+						: (existing->second->info ? existing->second->info->filters.size() : 0);
 				if (candidate_filter_count != existing_filter_count) {
 					replace = candidate_filter_count > existing_filter_count;
 				} else {
@@ -270,7 +272,12 @@ JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right)
 		auto &candidate_right_set = query_graph_manager_.GetSetManager().GetJoinRelation(candidate_right);
 		auto &union_set = query_graph_manager_.GetSetManager().Union(candidate_left_set, candidate_right_set);
 		auto node = std::make_unique<JoinOrderDPJoinNode>(
-			union_set, candidate_connections.front(), candidate_left_set, candidate_right_set, cost);
+			union_set,
+			candidate_connections.front(),
+			candidate_left_set,
+			candidate_right_set,
+			cost,
+			candidate_connections);
 		node->cardinality = cardinality;
 		plans_[union_mask] = std::move(node);
 		optimizer_.dp_stats_[union_mask] =
