@@ -245,7 +245,7 @@ void SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
     const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr);
 void GrowSegmentedLocalAht(ExecCtx &ctx, HashAggPartition &part,
     uint32_t row_count, const TupleDataLayout *layout);
-void EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
+bool EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
     dsa_pointer arena_dp,
     buffer::YaapSharedSegmentDesc *segment,
     HashAggPartition *partitions = nullptr,

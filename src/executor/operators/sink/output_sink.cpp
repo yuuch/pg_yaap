@@ -238,7 +238,7 @@ LeaderOutputSession::SignalReceiverDone()
 	}
 	YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 	SignalReceiverDoneLocked();
-	const bool wake = (shared_payload_->waiting_workers > 0);
+	const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
 	LWLockRelease(&shared_payload_->mutex);
 
 	if (wake && queue_ != nullptr)
@@ -440,7 +440,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 			shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
 			SignalReceiverDoneLocked();
-			const bool wake = (shared_payload_->waiting_workers > 0);
+			const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
 			LWLockRelease(&shared_payload_->mutex);
 			if (wake && queue_ != nullptr)
 				queue_->WakeRegisteredWorkers();
@@ -541,7 +541,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		if (DsaPointerIsValid(shrink_old_dp) && DsaPointerIsValid(shrink_new_dp))
 			shared_payload_->slot_tdcs[slot_idx] = shrink_new_dp;
 		shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
-		const bool wake = (shared_payload_->waiting_workers > 0);
+		const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
 		LWLockRelease(&shared_payload_->mutex);
 
 		if (DsaPointerIsValid(shrink_old_dp))
@@ -807,7 +807,9 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 	if (local.leased_tdc != nullptr &&
 	    (local.leased_oversized ||
-	     pg_atomic_read_u32(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity))
+	     pg_atomic_read_u32(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity ||
+	     payload->slot_count <= ExecutionWorkerCount(ctx) ||
+	     pg_atomic_read_u32(&payload->waiting_workers) > 0))
 	{
 		if (!PublishOutputRingLeasedSlot(ctx, payload, local))
 			return SinkResultType::FINISHED;

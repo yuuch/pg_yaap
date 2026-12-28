@@ -358,6 +358,243 @@ def test_planner_pg_error_raii_unwinding() -> None:
         victim.close()
 
 
+def test_spilled_segment_reload_cancel_safety() -> None:
+    """Bugs 1 & 3: Cancel / LIMIT during spilled segment reload must not SIGSEGV or raise XX000."""
+    sess = PersistentPsqlSession()
+    try:
+        _, setup_err = sess.send_and_sync(
+            "\\set VERBOSITY verbose\n"
+            + lib_sql()
+            + "SET client_min_messages = warning;\n"
+            + "SET pg_yaap.enabled = on;\n"
+            + "SET pg_yaap.parallel_max_workers = 4;\n"
+            + "SET pg_yaap.memory_limit = '24MB';"
+        )
+        if "ERROR:" in setup_err:
+            raise AssertionError(f"Setup failed in spill cancel test:\n{setup_err}")
+
+        # 1. Early LIMIT shutdown under tight memory (triggers shutdown_requested).
+        limit_queries = {
+            "spilled_hash_agg_limit": (
+                "SELECT k, count(*), sum(v), min(payload) "
+                "FROM spill_t GROUP BY k LIMIT 5;"
+            ),
+            "spilled_perfect_hash_agg_limit": (
+                "SELECT k_small, count(*), sum(v) "
+                "FROM spill_t GROUP BY k_small LIMIT 5;"
+            ),
+            "spilled_delim_cte_limit": (
+                "WITH c AS MATERIALIZED (SELECT id, k, payload FROM spill_t WHERE id <= 6000) "
+                "SELECT a.id, length(b.payload) "
+                "FROM c a JOIN c b ON a.id = b.id LIMIT 5;"
+            ),
+            "spilled_hash_join_limit": (
+                "SELECT a.id, length(b.payload) "
+                "FROM spill_t a JOIN spill_t b ON a.id = b.id LIMIT 5;"
+            ),
+        }
+        for name, q in limit_queries.items():
+            out, err = sess.send_and_sync(q)
+            if "ERROR:" in err or "FATAL:" in err or "PANIC:" in err:
+                raise AssertionError(f"Unexpected error on {name}:\n{err}")
+            rows = [line for line in out.splitlines() if line]
+            if len(rows) != 5:
+                raise AssertionError(f"{name} expected 5 rows, got {len(rows)}:\n{out}")
+
+        # 2. Repeated statement_timeout cancellations during spilled reload/retire loops.
+        cancel_queries = [
+            (
+                "spilled_hash_agg_cancel",
+                "SELECT k, count(*), sum(v), min(payload) FROM spill_t GROUP BY k ORDER BY k;",
+            ),
+            (
+                "spilled_perfect_hash_agg_cancel",
+                "SELECT k_small, count(*), sum(v), min(payload) FROM spill_t GROUP BY k_small;",
+            ),
+            (
+                "spilled_delim_cancel",
+                "WITH c AS MATERIALIZED (SELECT id, k, payload FROM spill_t WHERE id <= 8000) "
+                "SELECT count(*) FROM c a JOIN c b ON a.k = b.k;",
+            ),
+            (
+                "spilled_hash_join_cancel",
+                "SELECT count(*), sum(a.v + b.v) "
+                "FROM spill_t a JOIN spill_t b ON a.k = b.k WHERE a.id <= 4000 AND b.id <= 4000;",
+            ),
+            (
+                "spilled_cross_product_cancel",
+                "SELECT count(*) FROM (SELECT id, payload FROM spill_t WHERE id <= 800) a "
+                "CROSS JOIN (SELECT id, payload FROM spill_t WHERE id <= 800) b;",
+            ),
+        ]
+
+        timeouts_seen = 0
+        for name, q in cancel_queries:
+            for i in range(6):
+                _, err = sess.send_and_sync(
+                    f"SET statement_timeout = '3ms'; {q}\nSET statement_timeout = '60s';"
+                )
+                if "XX000:" in err or "FATAL:" in err or "PANIC:" in err:
+                    raise AssertionError(
+                        f"Internal error/crash during {name} cancel iter {i}:\n{err}"
+                    )
+                if "57014:" in err:
+                    timeouts_seen += 1
+                elif "ERROR:" in err:
+                    raise AssertionError(f"Unexpected error during {name} iter {i}:\n{err}")
+                if "reference leak" in err:
+                    raise AssertionError(f"Reference leak during {name} iter {i}:\n{err}")
+
+        ok_val = sess.query_scalar("SELECT count(*) FROM spill_t;")
+        if ok_val != "24000":
+            raise AssertionError(f"Post-spill-cancel recovery failed: {ok_val}")
+        print(
+            f"PASS [Bugs 1,3 Spill Cancel]: LIMIT + {timeouts_seen} spilled cancellations "
+            f"unwound cleanly with zero XX000/SIGSEGV",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
+def test_scan_operator_pg_error_unwinding() -> None:
+    """Bug 2: PG ereport(ERROR) / cancel inside SeqScan, IndexScan, IndexOnlyScan, BitmapHeapScan."""
+    sess = PersistentPsqlSession()
+    try:
+        sess.send_and_sync(
+            "\\set VERBOSITY verbose\n"
+            + lib_sql()
+            + "SET client_min_messages = warning;\n"
+            + "SET pg_yaap.enabled = on;\n"
+            + "SET pg_yaap.parallel_max_workers = 4;\n"
+            + "SET pg_yaap.memory_limit = '64MB';"
+        )
+
+        # Exercise SERIALIZABLE visibility + predicate locking paths across scan types.
+        scan_queries = [
+            (
+                "seq_scan",
+                "SELECT count(*), sum(v) FROM scan_err_t WHERE grp >= 0;",
+            ),
+            (
+                "index_scan",
+                "SELECT count(*), sum(v) FROM scan_err_t WHERE id BETWEEN 1 AND 8000 AND length(payload) > 0;",
+            ),
+            (
+                "index_only_scan",
+                "SELECT count(*), sum(grp) FROM scan_err_t WHERE id BETWEEN 1 AND 8000;",
+            ),
+            (
+                "bitmap_heap_scan",
+                "SELECT count(*), sum(v) FROM scan_err_t WHERE grp IN (1, 3, 5, 7, 9) AND length(payload) > 0;",
+            ),
+        ]
+
+        # 1. Verify SERIALIZABLE scans succeed cleanly with no buffer/pin leaks.
+        for name, q in scan_queries:
+            out, err = sess.send_and_sync(
+                f"BEGIN ISOLATION LEVEL SERIALIZABLE; {q} COMMIT;"
+            )
+            if "ERROR:" in err or "WARNING:" in err:
+                raise AssertionError(f"SERIALIZABLE {name} failed:\n{err}")
+            if not out.strip():
+                raise AssertionError(f"SERIALIZABLE {name} returned empty output")
+
+        # 2. Repeated statement_timeout interrupts during scan execution.
+        heavy_scans = [
+            (
+                "seq_scan_cancel",
+                "SELECT count(*) FROM scan_err_t a JOIN scan_err_t b ON a.grp = b.grp;",
+            ),
+            (
+                "index_scan_cancel",
+                "SELECT sum(length(payload)) FROM scan_err_t WHERE id BETWEEN 1 AND 12000;",
+            ),
+            (
+                "bitmap_scan_cancel",
+                "SELECT sum(v) FROM scan_err_t WHERE grp IN (0, 2, 4, 6, 8, 10, 12, 14) AND length(payload) > 0;",
+            ),
+        ]
+        for name, q in heavy_scans:
+            for i in range(6):
+                _, err = sess.send_and_sync(
+                    f"SET statement_timeout = '2ms'; {q}\nSET statement_timeout = '60s';"
+                )
+                if "WARNING:" in err or "XX000:" in err or "FATAL:" in err or "PANIC:" in err:
+                    raise AssertionError(f"Scan cancel warning/crash in {name} iter {i}:\n{err}")
+                if "ERROR:" in err and "57014:" not in err:
+                    raise AssertionError(f"Unexpected error in {name} iter {i}:\n{err}")
+
+        ok_val = sess.query_scalar("SELECT count(*) FROM scan_err_t;")
+        if ok_val != "12000":
+            raise AssertionError(f"Post-scan-cancel recovery failed: {ok_val}")
+        print(
+            "PASS [Bug 2 Scan Unwinding]: SeqScan/IndexScan/IndexOnlyScan/BitmapHeapScan "
+            "clean under SERIALIZABLE & cancel",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
+def test_output_ring_tight_memory_and_error_release() -> None:
+    """Bug 4: OutputRing tight-memory (slot_count <= workers) parity & slot release on worker error."""
+    setup_on = (
+        lib_sql()
+        + "SET pg_yaap.enabled = on; "
+        + "SET pg_yaap.parallel_max_workers = 6; "
+        + "SET pg_yaap.memory_limit = '16MB'; "
+    )
+    setup_off = f"SET search_path TO {SCHEMA}, public; SET pg_yaap.enabled = off; "
+
+    # 1. Exact parity under tight memory with 6 parallel workers emitting wide rows.
+    wide_q = (
+        "SELECT id, k, length(payload) "
+        "FROM spill_t WHERE id <= 4000 ORDER BY id;"
+    )
+    expected = checked(setup_off + wide_q, timeout=60)
+    actual = checked(setup_on + wide_q, timeout=60)
+    if actual != expected:
+        raise AssertionError("Tight-memory parallel OutputRing query result mismatch!")
+
+    # 2. Repeated mid-stream worker exceptions & timeouts under tight OutputRing.
+    sess = PersistentPsqlSession()
+    try:
+        _, setup_err = sess.send_and_sync(
+            "\\set VERBOSITY verbose\n"
+            + lib_sql()
+            + "SET client_min_messages = warning;\n"
+            + "SET pg_yaap.enabled = on;\n"
+            + "SET pg_yaap.parallel_max_workers = 6;\n"
+            + "SET pg_yaap.memory_limit = '16MB';"
+        )
+        if "ERROR:" in setup_err:
+            raise AssertionError(f"Setup failed in OutputRing test:\n{setup_err}")
+        err_q = "SELECT id, 1000000 / (id - 3500), payload FROM spill_t WHERE id <= 6000;"
+        for i in range(15):
+            _, err = sess.send_and_sync(err_q)
+            if "22012:" not in err:
+                raise AssertionError(
+                    f"Expected 22012 in tight OutputRing iter {i}, got:\n{err}"
+                )
+            if "WARNING:" in err or "XX000:" in err:
+                raise AssertionError(
+                    f"Unexpected warning/internal error in tight OutputRing iter {i}:\n{err}"
+                )
+
+        # Immediately verify normal wide output completes with no leaked/starved ring slots.
+        cnt = sess.query_scalar("SELECT count(*) FROM (SELECT id, payload FROM spill_t WHERE id <= 3000) s;")
+        if cnt != "3000":
+            raise AssertionError(f"Post-OutputRing-error recovery failed: {cnt}")
+        print(
+            "PASS [Bug 4 OutputRing]: tight-memory parallel parity & 15 mid-stream worker "
+            "exceptions released leased slots cleanly",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
 def main() -> None:
     if not LIBRARY.exists():
         raise SystemExit(f"Missing library: {LIBRARY}")
@@ -399,6 +636,25 @@ def main() -> None:
         FROM generate_series(1, 5000) g(i);
         ANALYZE {SCHEMA}.err_t1;
         ANALYZE {SCHEMA}.err_t2;
+
+        CREATE TABLE {SCHEMA}.spill_t AS
+        SELECT i::int AS id,
+               (i % 6000)::int AS k,
+               (i % 16)::int AS k_small,
+               (i * 7)::bigint AS v,
+               repeat(chr(97 + (i % 26)), 256) AS payload
+        FROM generate_series(1, 24000) g(i);
+        ANALYZE {SCHEMA}.spill_t;
+
+        CREATE TABLE {SCHEMA}.scan_err_t AS
+        SELECT i::int AS id,
+               (i % 32)::int AS grp,
+               (i * 5)::bigint AS v,
+               repeat(chr(65 + (i % 26)), 128) AS payload
+        FROM generate_series(1, 12000) g(i);
+        CREATE INDEX scan_err_t_id_grp_idx ON {SCHEMA}.scan_err_t (id, grp);
+        CREATE INDEX scan_err_t_grp_idx ON {SCHEMA}.scan_err_t (grp);
+        VACUUM ANALYZE {SCHEMA}.scan_err_t;
         """
     )
     try:
@@ -406,6 +662,9 @@ def main() -> None:
         test_runtime_exception_bridge_and_memory()
         test_statement_cancel_unwinding()
         test_planner_pg_error_raii_unwinding()
+        test_spilled_segment_reload_cancel_safety()
+        test_scan_operator_pg_error_unwinding()
+        test_output_ring_tight_memory_and_error_release()
         print("ALL C++/PG MEMORY & EXCEPTION-SAFETY REGRESSION TESTS PASSED!", flush=True)
     finally:
         run_psql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;", on_error_stop=False)

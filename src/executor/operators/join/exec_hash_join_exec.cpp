@@ -84,6 +84,8 @@ ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
 		while (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, arena_dp, handle, discard_resident))
 		{
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				break;
 			if (!discard_resident || ++attempts >= 100000)
 				YAAP_ERROR("pg_yaap: hash join segmented chain retire failed");
 			ctx.PollLeaderWork();

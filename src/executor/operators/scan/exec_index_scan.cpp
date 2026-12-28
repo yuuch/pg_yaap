@@ -223,39 +223,56 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 			{
 				if (states[i].nblocks == 0)
 					continue;
-				Relation leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
-				Relation leaf_idx = index_open(partitions_[i].index_oid, AccessShareLock);
-				if (leaf_idx->rd_indam != nullptr && leaf_idx->rd_indam->amcanparallel)
-				{
-					const Size pscan_len = index_parallelscan_estimate(
-						leaf_idx,
-						static_cast<int>(n_index_keys_),
-						0,
-						snap,
-						/*instrument=*/false,
-						/*parallel_aware=*/true,
-						static_cast<int>(payload->max_workers));
-					const dsa_pointer p_dp = yaap::postgres::InvokePgKernelCall([&]() {
-						return dsa_allocate0(ctx.dsa, pscan_len);
+				Relation leaf_rel = nullptr;
+				Relation leaf_idx = nullptr;
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
+						leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
+						leaf_idx = index_open(partitions_[i].index_oid, AccessShareLock);
+						if (leaf_idx->rd_indam != nullptr && leaf_idx->rd_indam->amcanparallel)
+						{
+							const Size pscan_len = index_parallelscan_estimate(
+								leaf_idx,
+								static_cast<int>(n_index_keys_),
+								0,
+								snap,
+								/*instrument=*/false,
+								/*parallel_aware=*/true,
+								static_cast<int>(payload->max_workers));
+							const dsa_pointer p_dp = dsa_allocate0(ctx.dsa, pscan_len);
+							auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, p_dp));
+							index_parallelscan_initialize(
+								leaf_rel,
+								leaf_idx,
+								snap,
+								/*instrument=*/false,
+								/*parallel_aware=*/true,
+								static_cast<int>(payload->max_workers),
+								nullptr,
+								pscan);
+							states[i].pscan_dp = p_dp;
+						}
+						else
+						{
+							payload->max_workers = 1;
+						}
+						index_close(leaf_idx, NoLock);
+						leaf_idx = nullptr;
+						relation_close(leaf_rel, NoLock);
+						leaf_rel = nullptr;
+					},
+					[&]() {
+						if (leaf_idx != nullptr)
+						{
+							index_close(leaf_idx, NoLock);
+							leaf_idx = nullptr;
+						}
+						if (leaf_rel != nullptr)
+						{
+							relation_close(leaf_rel, NoLock);
+							leaf_rel = nullptr;
+						}
 					});
-					auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, p_dp));
-					index_parallelscan_initialize(
-						leaf_rel,
-						leaf_idx,
-						snap,
-						/*instrument=*/false,
-						/*parallel_aware=*/true,
-						static_cast<int>(payload->max_workers),
-						nullptr,
-						pscan);
-					states[i].pscan_dp = p_dp;
-				}
-				else
-				{
-					payload->max_workers = 1;
-				}
-				index_close(leaf_idx, NoLock);
-				relation_close(leaf_rel, NoLock);
 				if (payload->max_workers == 1)
 					break;
 			}
@@ -265,52 +282,76 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 		return;
 	}
 
-	Relation heap_rel = relation_open(relid_, AccessShareLock);
-	if (heap_rel->rd_rel != nullptr && heap_rel->rd_rel->relkind == RELKIND_MATVIEW &&
-	    !RelationIsPopulated(heap_rel))
+	Relation heap_rel = nullptr;
+	Relation idx_rel = nullptr;
+	BlockNumber total_blocks = 0;
+	uint32_t max_workers = 1;
+	dsa_pointer pscan_dp = InvalidDsaPointer;
+	char *unpopulated_relname = nullptr;
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			heap_rel = relation_open(relid_, AccessShareLock);
+			if (heap_rel->rd_rel != nullptr && heap_rel->rd_rel->relkind == RELKIND_MATVIEW &&
+			    !RelationIsPopulated(heap_rel))
+			{
+				unpopulated_relname = pstrdup(RelationGetRelationName(heap_rel));
+				relation_close(heap_rel, AccessShareLock);
+				heap_rel = nullptr;
+				return;
+			}
+			total_blocks = RelationGetNumberOfBlocks(heap_rel);
+			idx_rel = index_open(index_oid_, AccessShareLock);
+
+			max_workers = ComputeDesiredWorkers(ctx, total_blocks);
+			if (max_workers > 1 && (idx_rel->rd_indam == nullptr || !idx_rel->rd_indam->amcanparallel))
+				max_workers = 1;
+
+			if (max_workers > 1 && total_blocks > 0)
+			{
+				const Size pscan_len = index_parallelscan_estimate(
+					idx_rel,
+					static_cast<int>(n_index_keys_),
+					0,
+					snap,
+					/*instrument=*/false,
+					/*parallel_aware=*/true,
+					static_cast<int>(max_workers));
+				pscan_dp = dsa_allocate0(ctx.dsa, pscan_len);
+				auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, pscan_dp));
+				index_parallelscan_initialize(
+					heap_rel,
+					idx_rel,
+					snap,
+					/*instrument=*/false,
+					/*parallel_aware=*/true,
+					static_cast<int>(max_workers),
+					nullptr,
+					pscan);
+			}
+
+			index_close(idx_rel, AccessShareLock);
+			idx_rel = nullptr;
+			relation_close(heap_rel, AccessShareLock);
+			heap_rel = nullptr;
+		},
+		[&]() {
+			if (idx_rel != nullptr)
+			{
+				index_close(idx_rel, AccessShareLock);
+				idx_rel = nullptr;
+			}
+			if (heap_rel != nullptr)
+			{
+				relation_close(heap_rel, AccessShareLock);
+				heap_rel = nullptr;
+			}
+		});
+	if (unpopulated_relname != nullptr)
 	{
-		char *relname = pstrdup(RelationGetRelationName(heap_rel));
-		relation_close(heap_rel, AccessShareLock);
 		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
 		                     "Use the REFRESH MATERIALIZED VIEW command.",
-		                     "materialized view \"%s\" has not been populated", relname);
+		                     "materialized view \"%s\" has not been populated", unpopulated_relname);
 	}
-	const BlockNumber total_blocks = RelationGetNumberOfBlocks(heap_rel);
-	Relation idx_rel = index_open(index_oid_, AccessShareLock);
-
-	uint32_t max_workers = ComputeDesiredWorkers(ctx, total_blocks);
-	if (max_workers > 1 && (idx_rel->rd_indam == nullptr || !idx_rel->rd_indam->amcanparallel))
-		max_workers = 1;
-
-	dsa_pointer pscan_dp = InvalidDsaPointer;
-	if (max_workers > 1 && total_blocks > 0)
-	{
-		const Size pscan_len = index_parallelscan_estimate(
-			idx_rel,
-			static_cast<int>(n_index_keys_),
-			0,
-			snap,
-			/*instrument=*/false,
-			/*parallel_aware=*/true,
-			static_cast<int>(max_workers));
-		pscan_dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return dsa_allocate0(ctx.dsa, pscan_len);
-		});
-		auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, pscan_dp));
-		index_parallelscan_initialize(
-			heap_rel,
-			idx_rel,
-			snap,
-			/*instrument=*/false,
-			/*parallel_aware=*/true,
-			static_cast<int>(max_workers),
-			nullptr,
-			pscan);
-	}
-
-	index_close(idx_rel, AccessShareLock);
-	relation_close(heap_rel, AccessShareLock);
-
 	shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
 		return dsa_allocate0(ctx.dsa, sizeof(IndexScanSharedPayload));
 	});
@@ -352,20 +393,23 @@ ExecIndexScan::OpenScanRelationPair(IndexScanLocalState &local,
                                     uint16_t attno_map_len) const
 {
 	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-	local.key_mcxt = AllocSetContextCreate(
-		parent_mcxt,
-		"pg_yaap index scan keys",
-		ALLOCSET_DEFAULT_SIZES);
+	Snapshot snap = nullptr;
+	yaap::postgres::InvokePgKernelCall([&]() {
+		local.key_mcxt = AllocSetContextCreate(
+			parent_mcxt,
+			"pg_yaap index scan keys",
+			ALLOCSET_DEFAULT_SIZES);
 
-	Snapshot snap = GetActiveSnapshot();
-	local.heap_rel = relation_open(heap_oid, AccessShareLock);
-	local.index_rel = index_open(idx_oid, AccessShareLock);
-	local.heap_tupdesc = RelationGetDescr(local.heap_rel);
-	local.index_tupdesc = RelationGetDescr(local.index_rel);
-	local.attno_map = attno_map;
-	local.attno_map_len = attno_map_len;
-	local.check_serializable =
-		CheckForSerializableConflictOutNeeded(local.heap_rel, snap);
+		snap = GetActiveSnapshot();
+		local.heap_rel = relation_open(heap_oid, AccessShareLock);
+		local.index_rel = index_open(idx_oid, AccessShareLock);
+		local.heap_tupdesc = RelationGetDescr(local.heap_rel);
+		local.index_tupdesc = RelationGetDescr(local.index_rel);
+		local.attno_map = attno_map;
+		local.attno_map_len = attno_map_len;
+		local.check_serializable =
+			CheckForSerializableConflictOutNeeded(local.heap_rel, snap);
+	});
 
 	scan_detail::MaterializeIndexScanKeys(
 		plan_image_base_,
@@ -377,37 +421,39 @@ ExecIndexScan::OpenScanRelationPair(IndexScanLocalState &local,
 		local.scan_keys);
 
 	const int nkeys = static_cast<int>(local.scan_keys.size());
-	if (DsaPointerIsValid(pscan_dp) && global.dsa != nullptr)
-	{
-		auto *pscan = static_cast<ParallelIndexScanDesc>(
-			dsa_get_address(global.dsa, pscan_dp));
-		local.iscan = index_beginscan_parallel(
-			local.heap_rel,
-			local.index_rel,
-			nullptr,
-			nkeys,
-			0,
-			pscan);
-	}
-	else
-	{
-		local.iscan = index_beginscan(
-			local.heap_rel,
-			local.index_rel,
-			snap,
-			nullptr,
-			nkeys,
-			0);
-	}
+	yaap::postgres::InvokePgKernelCall([&]() {
+		if (DsaPointerIsValid(pscan_dp) && global.dsa != nullptr)
+		{
+			auto *pscan = static_cast<ParallelIndexScanDesc>(
+				dsa_get_address(global.dsa, pscan_dp));
+			local.iscan = index_beginscan_parallel(
+				local.heap_rel,
+				local.index_rel,
+				nullptr,
+				nkeys,
+				0,
+				pscan);
+		}
+		else
+		{
+			local.iscan = index_beginscan(
+				local.heap_rel,
+				local.index_rel,
+				snap,
+				nullptr,
+				nkeys,
+				0);
+		}
 
-	if (is_index_only_)
-		local.iscan->xs_want_itup = true;
+		if (is_index_only_)
+			local.iscan->xs_want_itup = true;
 
-	index_rescan(local.iscan,
-	             nkeys > 0 ? local.scan_keys.data() : nullptr,
-	             nkeys,
-	             nullptr,
-	             0);
+		index_rescan(local.iscan,
+		             nkeys > 0 ? local.scan_keys.data() : nullptr,
+		             nkeys,
+		             nullptr,
+		             0);
+	});
 
 	local.deform_programs_built = false;
 	local.exhausted = false;
@@ -765,7 +811,9 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 			if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 31u))
 				break;
 
-			ItemPointer tid = index_getnext_tid(local.iscan, scan_dir);
+			ItemPointer tid = yaap::postgres::InvokePgKernelCall([&]() {
+				return index_getnext_tid(local.iscan, scan_dir);
+			});
 			if (tid == nullptr)
 			{
 				flush_candidates();
@@ -781,20 +829,36 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 			if (cand_n > 0 && (blkno != local.cached_heap_blk || tup_recheck != cand_recheck))
 				flush_candidates();
 
-			if (!BufferIsValid(local.cached_heap_buf) || local.cached_heap_blk != blkno)
-			{
-				local.cached_heap_buf = ReleaseAndReadBuffer(
-					local.cached_heap_buf, local.heap_rel, blkno);
-				local.cached_heap_blk = blkno;
-			}
-
 			ItemPointerData hot_tid = *tid;
 			HeapTupleData heap_tuple;
 			bool all_dead = false;
-			LockBuffer(local.cached_heap_buf, BUFFER_LOCK_SHARE);
-			const bool found = heap_hot_search_buffer(
-				&hot_tid, local.heap_rel, local.cached_heap_buf, snap, &heap_tuple, &all_dead, true);
-			LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+			bool found = false;
+			volatile bool content_locked = false;
+			yaap::postgres::InvokePgTryWithCleanup(
+				[&]() {
+					if (!BufferIsValid(local.cached_heap_buf) || local.cached_heap_blk != blkno)
+					{
+						Buffer old_buf = local.cached_heap_buf;
+						local.cached_heap_buf = InvalidBuffer;
+						local.cached_heap_blk = InvalidBlockNumber;
+						local.cached_heap_buf = ReleaseAndReadBuffer(
+							old_buf, local.heap_rel, blkno);
+						local.cached_heap_blk = blkno;
+					}
+					LockBuffer(local.cached_heap_buf, BUFFER_LOCK_SHARE);
+					content_locked = true;
+					found = heap_hot_search_buffer(
+						&hot_tid, local.heap_rel, local.cached_heap_buf, snap, &heap_tuple, &all_dead, true);
+					LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+					content_locked = false;
+				},
+				[&]() {
+					if (content_locked && BufferIsValid(local.cached_heap_buf))
+					{
+						LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+						content_locked = false;
+					}
+				});
 
 			if (!found)
 			{
@@ -1039,7 +1103,9 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 31u))
 				break;
 
-			ItemPointer tid = index_getnext_tid(local.iscan, scan_dir);
+			ItemPointer tid = yaap::postgres::InvokePgKernelCall([&]() {
+				return index_getnext_tid(local.iscan, scan_dir);
+			});
 			if (tid == nullptr)
 			{
 				flush_staged_itups();
@@ -1052,22 +1118,42 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 
 			const BlockNumber blkno = ItemPointerGetBlockNumber(tid);
 			bool tuple_from_heap = false;
-			if (!VM_ALL_VISIBLE(local.heap_rel, blkno, &local.vmbuf))
+			const bool vm_visible = yaap::postgres::InvokePgKernelCall([&]() {
+				return VM_ALL_VISIBLE(local.heap_rel, blkno, &local.vmbuf);
+			});
+			if (!vm_visible)
 			{
 				++local_heap_fetches;
-				if (!BufferIsValid(local.cached_heap_buf) || local.cached_heap_blk != blkno)
-				{
-					local.cached_heap_buf = ReleaseAndReadBuffer(
-						local.cached_heap_buf, local.heap_rel, blkno);
-					local.cached_heap_blk = blkno;
-				}
 				ItemPointerData hot_tid = *tid;
 				HeapTupleData heap_tuple;
 				bool all_dead = false;
-				LockBuffer(local.cached_heap_buf, BUFFER_LOCK_SHARE);
-				const bool found = heap_hot_search_buffer(
-					&hot_tid, local.heap_rel, local.cached_heap_buf, snap, &heap_tuple, &all_dead, true);
-				LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+				bool found = false;
+				volatile bool content_locked = false;
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
+						if (!BufferIsValid(local.cached_heap_buf) || local.cached_heap_blk != blkno)
+						{
+							Buffer old_buf = local.cached_heap_buf;
+							local.cached_heap_buf = InvalidBuffer;
+							local.cached_heap_blk = InvalidBlockNumber;
+							local.cached_heap_buf = ReleaseAndReadBuffer(
+								old_buf, local.heap_rel, blkno);
+							local.cached_heap_blk = blkno;
+						}
+						LockBuffer(local.cached_heap_buf, BUFFER_LOCK_SHARE);
+						content_locked = true;
+						found = heap_hot_search_buffer(
+							&hot_tid, local.heap_rel, local.cached_heap_buf, snap, &heap_tuple, &all_dead, true);
+						LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+						content_locked = false;
+					},
+					[&]() {
+						if (content_locked && BufferIsValid(local.cached_heap_buf))
+						{
+							LockBuffer(local.cached_heap_buf, BUFFER_LOCK_UNLOCK);
+							content_locked = false;
+						}
+					});
 				if (!found)
 				{
 					if (all_dead)
@@ -1078,7 +1164,11 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			}
 
 			if (!tuple_from_heap && local.check_serializable)
-				PredicateLockPage(local.heap_rel, blkno, snap);
+			{
+				yaap::postgres::InvokePgKernelCall([&]() {
+					PredicateLockPage(local.heap_rel, blkno, snap);
+				});
+			}
 
 			const IndexTupleData *itup = local.iscan->xs_itup;
 			if (itup == nullptr)

@@ -76,8 +76,10 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
 		return false;
 
 	void *per_buffer_data = nullptr;
-	local.scan_desc->rs_cbuf = read_stream_next_buffer(
-		local.scan_desc->rs_read_stream, &per_buffer_data);
+	local.scan_desc->rs_cbuf = yaap::postgres::InvokePgKernelCall([&]() {
+		return read_stream_next_buffer(
+			local.scan_desc->rs_read_stream, &per_buffer_data);
+	});
 	if (!BufferIsValid(local.scan_desc->rs_cbuf))
 		return false;
 
@@ -102,70 +104,71 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
 	const Snapshot snapshot = local.scan_desc->rs_base.rs_snapshot;
 	uint32 ntup = 0;
 
-	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	volatile bool content_locked = false;
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			LockBuffer(buffer, BUFFER_LOCK_SHARE);
+			content_locked = true;
 
-	if (!tbmres->lossy)
-	{
-		for (int cur = 0; cur < noffsets; ++cur)
-		{
-			ItemPointerData tid;
-			HeapTupleData heap_tuple;
-			ItemPointerSet(&tid, block, offsets[cur]);
-			if (heap_hot_search_buffer(&tid, local.rel, buffer, snapshot,
-			                           &heap_tuple, nullptr, true))
+			if (!tbmres->lossy)
 			{
-				local.scan_desc->rs_vistuples[ntup++] = ItemPointerGetOffsetNumber(&tid);
-			}
-		}
-	}
-	else
-	{
-		Page page = BufferGetPage(buffer);
-		const OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
-		const Oid rel_oid = RelationGetRelid(local.rel);
-		try
-		{
-			for (OffsetNumber offnum = FirstOffsetNumber;
-			     offnum <= maxoff;
-			     offnum = OffsetNumberNext(offnum))
-			{
-				ItemId lp = PageGetItemId(page, offnum);
-				if (!ItemIdIsNormal(lp))
-					continue;
-				HeapTupleData loctup;
-				loctup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lp));
-				loctup.t_len = ItemIdGetLength(lp);
-				loctup.t_tableOid = rel_oid;
-				ItemPointerSet(&loctup.t_self, block, offnum);
-				const bool valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
-				if (valid)
+				for (int cur = 0; cur < noffsets; ++cur)
 				{
-					local.scan_desc->rs_vistuples[ntup++] = offnum;
-					if (local.check_serializable)
+					ItemPointerData tid;
+					HeapTupleData heap_tuple;
+					ItemPointerSet(&tid, block, offsets[cur]);
+					if (heap_hot_search_buffer(&tid, local.rel, buffer, snapshot,
+					                           &heap_tuple, nullptr, true))
 					{
-						yaap::postgres::InvokePgKernelCall([&]() {
-							PredicateLockTID(local.rel, &loctup.t_self, snapshot,
-							                 HeapTupleHeaderGetXmin(loctup.t_data));
-						});
+						local.scan_desc->rs_vistuples[ntup++] = ItemPointerGetOffsetNumber(&tid);
 					}
 				}
-				if (local.check_serializable)
+			}
+			else
+			{
+				Page page = BufferGetPage(buffer);
+				const OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+				const Oid rel_oid = RelationGetRelid(local.rel);
+				for (OffsetNumber offnum = FirstOffsetNumber;
+				     offnum <= maxoff;
+				     offnum = OffsetNumberNext(offnum))
 				{
-					yaap::postgres::InvokePgKernelCall([&]() {
+					ItemId lp = PageGetItemId(page, offnum);
+					if (!ItemIdIsNormal(lp))
+						continue;
+					HeapTupleData loctup;
+					loctup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lp));
+					loctup.t_len = ItemIdGetLength(lp);
+					loctup.t_tableOid = rel_oid;
+					ItemPointerSet(&loctup.t_self, block, offnum);
+					const bool valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
+					if (valid)
+					{
+						local.scan_desc->rs_vistuples[ntup++] = offnum;
+						if (local.check_serializable)
+						{
+							PredicateLockTID(local.rel, &loctup.t_self, snapshot,
+							                 HeapTupleHeaderGetXmin(loctup.t_data));
+						}
+					}
+					if (local.check_serializable)
+					{
 						HeapCheckForSerializableConflictOut(
 							valid, local.rel, &loctup, buffer, snapshot);
-					});
+					}
 				}
 			}
-		}
-		catch (...)
-		{
-			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-			throw;
-		}
-	}
 
-	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			content_locked = false;
+		},
+		[&]() {
+			if (content_locked)
+			{
+				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+				content_locked = false;
+			}
+		});
 
 	Assert(ntup <= MaxHeapTuplesPerPage);
 	local.scan_desc->rs_ntuples = ntup;
@@ -285,21 +288,23 @@ ExecBitmapHeapScan::OpenNextPartition(BitmapHeapScanLocalState &local,
 		    !DsaPointerIsValid(states[idx].shared_tbm_dp))
 			continue;
 
-		Snapshot snap = GetActiveSnapshot();
-		local.rel = relation_open(partitions_[idx].relid, AccessShareLock);
-		local.scan_tupdesc = RelationGetDescr(local.rel);
-		local.attno_map_len = partitions_[idx].n_attno_map;
-		local.attno_map = (partitions_[idx].n_attno_map > 0 && partitions_[idx].attno_map_byte_delta > 0)
-			? reinterpret_cast<const int16_t *>(
-				reinterpret_cast<const uint8_t *>(&partitions_[idx]) +
-				partitions_[idx].attno_map_byte_delta)
-			: nullptr;
-		local.scan_desc = reinterpret_cast<HeapScanDesc>(
-			table_beginscan_bm(local.rel, snap, 0, nullptr));
-		local.scan_desc->rs_base.st.rs_tbmiterator =
-			tbm_begin_iterate(nullptr, global.dsa, states[idx].shared_tbm_dp);
-		local.check_serializable =
-			CheckForSerializableConflictOutNeeded(local.rel, snap);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			Snapshot snap = GetActiveSnapshot();
+			local.rel = relation_open(partitions_[idx].relid, AccessShareLock);
+			local.scan_tupdesc = RelationGetDescr(local.rel);
+			local.attno_map_len = partitions_[idx].n_attno_map;
+			local.attno_map = (partitions_[idx].n_attno_map > 0 && partitions_[idx].attno_map_byte_delta > 0)
+				? reinterpret_cast<const int16_t *>(
+					reinterpret_cast<const uint8_t *>(&partitions_[idx]) +
+					partitions_[idx].attno_map_byte_delta)
+				: nullptr;
+			local.scan_desc = reinterpret_cast<HeapScanDesc>(
+				table_beginscan_bm(local.rel, snap, 0, nullptr));
+			local.scan_desc->rs_base.st.rs_tbmiterator =
+				tbm_begin_iterate(nullptr, global.dsa, states[idx].shared_tbm_dp);
+			local.check_serializable =
+				CheckForSerializableConflictOutNeeded(local.rel, snap);
+		});
 		local.page_visible_index = 0;
 		local.page_requires_recheck = false;
 		local.deform_programs_built = false;
@@ -327,7 +332,9 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 			? sizeof(BitmapScanSharedPayload)
 			: BitmapScanPartitionStatesOffset() +
 			  static_cast<size_t>(n_partitions_) * sizeof(BitmapScanPartitionRuntimeState);
-		shared_payload_dp = dsa_allocate0(ctx.dsa, alloc_size);
+		shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, alloc_size);
+		});
 		auto *payload = static_cast<BitmapScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->shared_tbm_dp = InvalidDsaPointer;
@@ -346,13 +353,26 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 			BitmapScanPartitionRuntimeState *states = BitmapScanPartitionStates(payload);
 			for (uint32_t i = 0; i < n_partitions_; ++i)
 			{
-				Relation leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
-				const BlockNumber nblocks = RelationGetNumberOfBlocks(leaf_rel);
+				Relation leaf_rel = nullptr;
+				BlockNumber nblocks = 0;
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
+						leaf_rel = relation_open(partitions_[i].relid, AccessShareLock);
+						nblocks = RelationGetNumberOfBlocks(leaf_rel);
+						relation_close(leaf_rel, NoLock);
+						leaf_rel = nullptr;
+					},
+					[&]() {
+						if (leaf_rel != nullptr)
+						{
+							relation_close(leaf_rel, NoLock);
+							leaf_rel = nullptr;
+						}
+					});
 				states[i].shared_tbm_dp = InvalidDsaPointer;
 				states[i].nblocks = nblocks;
 				states[i].tbm_empty = 1;
 				total_blocks_u64 += static_cast<uint64_t>(nblocks);
-				relation_close(leaf_rel, NoLock);
 			}
 		}
 		payload->total_blocks = total_blocks_u64 > static_cast<uint64_t>(UINT32_MAX)
@@ -362,20 +382,41 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 		return;
 	}
 
-	Relation rel = relation_open(relid_, AccessShareLock);
-	if (rel->rd_rel != nullptr && rel->rd_rel->relkind == RELKIND_MATVIEW &&
-	    !RelationIsPopulated(rel))
+	Relation rel = nullptr;
+	BlockNumber total = 0;
+	char *unpopulated_relname = nullptr;
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			rel = relation_open(relid_, AccessShareLock);
+			if (rel->rd_rel != nullptr && rel->rd_rel->relkind == RELKIND_MATVIEW &&
+			    !RelationIsPopulated(rel))
+			{
+				unpopulated_relname = pstrdup(RelationGetRelationName(rel));
+				relation_close(rel, AccessShareLock);
+				rel = nullptr;
+				return;
+			}
+			total = RelationGetNumberOfBlocks(rel);
+			relation_close(rel, AccessShareLock);
+			rel = nullptr;
+		},
+		[&]() {
+			if (rel != nullptr)
+			{
+				relation_close(rel, AccessShareLock);
+				rel = nullptr;
+			}
+		});
+	if (unpopulated_relname != nullptr)
 	{
-		char *relname = pstrdup(RelationGetRelationName(rel));
-		relation_close(rel, AccessShareLock);
 		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
 		                     "Use the REFRESH MATERIALIZED VIEW command.",
-		                     "materialized view \"%s\" has not been populated", relname);
+		                     "materialized view \"%s\" has not been populated", unpopulated_relname);
 	}
-	const BlockNumber total = RelationGetNumberOfBlocks(rel);
-	relation_close(rel, AccessShareLock);
 
-	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(BitmapScanSharedPayload));
+	shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, sizeof(BitmapScanSharedPayload));
+	});
 	auto *payload = static_cast<BitmapScanSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	payload->shared_tbm_dp = InvalidDsaPointer;
@@ -871,15 +912,17 @@ ExecBitmapHeapScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 		return std::unique_ptr<LocalSourceState>(std::move(local));
 	}
 
-	Snapshot snap = GetActiveSnapshot();
-	local->rel = relation_open(relid_, AccessShareLock);
-	local->scan_tupdesc = RelationGetDescr(local->rel);
-	local->scan_desc = reinterpret_cast<HeapScanDesc>(
-		table_beginscan_bm(local->rel, snap, 0, nullptr));
-	local->scan_desc->rs_base.st.rs_tbmiterator =
-		tbm_begin_iterate(nullptr, global.dsa, global.shared->shared_tbm_dp);
-	local->check_serializable =
-		CheckForSerializableConflictOutNeeded(local->rel, snap);
+	yaap::postgres::InvokePgKernelCall([&]() {
+		Snapshot snap = GetActiveSnapshot();
+		local->rel = relation_open(relid_, AccessShareLock);
+		local->scan_tupdesc = RelationGetDescr(local->rel);
+		local->scan_desc = reinterpret_cast<HeapScanDesc>(
+			table_beginscan_bm(local->rel, snap, 0, nullptr));
+		local->scan_desc->rs_base.st.rs_tbmiterator =
+			tbm_begin_iterate(nullptr, global.dsa, global.shared->shared_tbm_dp);
+		local->check_serializable =
+			CheckForSerializableConflictOutNeeded(local->rel, snap);
+	});
 	local->exhausted = false;
 	return std::unique_ptr<LocalSourceState>(std::move(local));
 }

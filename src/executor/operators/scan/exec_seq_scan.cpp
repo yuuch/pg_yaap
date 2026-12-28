@@ -81,7 +81,9 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 		return false;
 	local.scan_desc->rs_dir = ForwardScanDirection;
 
-	local.scan_desc->rs_cbuf = read_stream_next_buffer(local.read_stream, NULL);
+	local.scan_desc->rs_cbuf = yaap::postgres::InvokePgKernelCall([&]() {
+		return read_stream_next_buffer(local.read_stream, NULL);
+	});
 
 	if (!BufferIsValid(local.scan_desc->rs_cbuf))
 	{
@@ -97,9 +99,6 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 		HeapScanDesc scan = local.scan_desc;
 		Buffer buffer = scan->rs_cbuf;
 		Snapshot snapshot = scan->rs_base.rs_snapshot;
-		Page page;
-		int lines;
-		bool all_visible;
 		const bool check_serializable = local.check_serializable;
 
 		/*
@@ -110,69 +109,59 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 		 * visible-tuple contract and skip the prune step.
 		 */
 		Assert(scan->rs_base.rs_flags & SO_ALLOW_PAGEMODE);
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buffer);
-		lines = PageGetMaxOffsetNumber(page);
-		all_visible = PageIsAllVisible(page) && !snapshot->takenDuringRecovery;
-		if (likely(all_visible))
-		{
-			if (likely(!check_serializable))
-				scan->rs_ntuples = PgYaapCollectPageTuples<true, false>(scan,
-																	 snapshot,
-																	 page,
-																	 buffer,
-																	 scan->rs_cblock,
-																	 lines);
-			else
-			{
-				try
+		volatile bool content_locked = false;
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
+				LockBuffer(buffer, BUFFER_LOCK_SHARE);
+				content_locked = true;
+				Page page = BufferGetPage(buffer);
+				const int lines = PageGetMaxOffsetNumber(page);
+				const bool all_visible =
+					PageIsAllVisible(page) && !snapshot->takenDuringRecovery;
+				if (likely(all_visible))
 				{
-					scan->rs_ntuples = yaap::postgres::InvokePgKernelCall([&]() {
-						return PgYaapCollectPageTuples<true, true>(scan,
-																   snapshot,
-																   page,
-																   buffer,
-																   scan->rs_cblock,
-																   lines);
-					});
+					if (likely(!check_serializable))
+						scan->rs_ntuples = PgYaapCollectPageTuples<true, false>(scan,
+																			 snapshot,
+																			 page,
+																			 buffer,
+																			 scan->rs_cblock,
+																			 lines);
+					else
+						scan->rs_ntuples = PgYaapCollectPageTuples<true, true>(scan,
+																			snapshot,
+																			page,
+																			buffer,
+																			scan->rs_cblock,
+																			lines);
 				}
-				catch (...)
+				else
 				{
-					LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-					throw;
+					if (likely(!check_serializable))
+						scan->rs_ntuples = PgYaapCollectPageTuples<false, false>(scan,
+																		  snapshot,
+																		  page,
+																		  buffer,
+																		  scan->rs_cblock,
+																		  lines);
+					else
+						scan->rs_ntuples = PgYaapCollectPageTuples<false, true>(scan,
+																			snapshot,
+																			page,
+																			buffer,
+																			scan->rs_cblock,
+																			lines);
 				}
-			}
-		}
-		else
-		{
-			if (likely(!check_serializable))
-				scan->rs_ntuples = PgYaapCollectPageTuples<false, false>(scan,
-																  snapshot,
-																  page,
-																  buffer,
-																  scan->rs_cblock,
-																  lines);
-			else
-			{
-				try
-				{
-					scan->rs_ntuples = yaap::postgres::InvokePgKernelCall([&]() {
-						return PgYaapCollectPageTuples<false, true>(scan,
-																	snapshot,
-																	page,
-																	buffer,
-																	scan->rs_cblock,
-																	lines);
-					});
-				}
-				catch (...)
+				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+				content_locked = false;
+			},
+			[&]() {
+				if (content_locked)
 				{
 					LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-					throw;
+					content_locked = false;
 				}
-			}
-		}
-		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			});
 		if (local.bernoulli_sample_active && scan->rs_ntuples > 0)
 		{
 			if (local.sample_cutoff == 0)
@@ -354,8 +343,6 @@ ExecSeqScan::OpenNextPartition(SeqScanLocalState &local,
 			continue;
 
 		local.current_partition_idx = idx;
-		local.rel = relation_open(parts[idx].relid, AccessShareLock);
-		local.scan_tupdesc = RelationGetDescr(local.rel);
 		local.attno_map_len = parts[idx].n_attno_map;
 		local.attno_map = (parts[idx].n_attno_map > 0 && parts[idx].attno_map_byte_delta > 0)
 			? reinterpret_cast<const int16_t *>(
@@ -369,21 +356,25 @@ ExecSeqScan::OpenNextPartition(SeqScanLocalState &local,
 		local.read_stream_state.system_sample_active = (sample_mode_ == TableSampleModeDesc::SYSTEM);
 		local.read_stream_state.sample_cutoff = sample_cutoff_;
 		local.read_stream_state.sample_seed = eff_seed;
-		local.scan_desc = (HeapScanDesc) heap_beginscan(local.rel,
-			GetActiveSnapshot(),
-			0,
-			nullptr,
-			(ParallelTableScanDesc) &states[idx].pbscan,
-			SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
-		if (local.scan_desc->rs_base.rs_parallel != nullptr)
-			InstallParallelSeqScanReadStream(local.scan_desc, local.rel,
-				local.read_stream_state, ctx.worker_index,
-				ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
-		local.read_stream = local.scan_desc->rs_read_stream;
+		yaap::postgres::InvokePgKernelCall([&]() {
+			local.rel = relation_open(parts[idx].relid, AccessShareLock);
+			local.scan_tupdesc = RelationGetDescr(local.rel);
+			local.scan_desc = (HeapScanDesc) heap_beginscan(local.rel,
+				GetActiveSnapshot(),
+				0,
+				nullptr,
+				(ParallelTableScanDesc) &states[idx].pbscan,
+				SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
+			if (local.scan_desc->rs_base.rs_parallel != nullptr)
+				InstallParallelSeqScanReadStream(local.scan_desc, local.rel,
+					local.read_stream_state, ctx.worker_index,
+					ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
+			local.read_stream = local.scan_desc->rs_read_stream;
+			local.check_serializable =
+				CheckForSerializableConflictOutNeeded(local.rel, GetActiveSnapshot());
+		});
 		if (local.read_stream == nullptr)
 			YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream for partition");
-		local.check_serializable =
-			CheckForSerializableConflictOutNeeded(local.rel, GetActiveSnapshot());
 		local.page_visible_index = 0;
 		local.deform_programs_built = false;
 		local.runtime_filters_ready = false;
@@ -409,7 +400,9 @@ ExecSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 			? sizeof(SeqScanSharedPayload)
 			: SeqScanPartitionStatesOffset() +
 			  static_cast<size_t>(n_partitions_) * sizeof(SeqScanPartitionRuntimeState);
-		shared_payload_dp = dsa_allocate0(ctx.dsa, alloc_size);
+		shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, alloc_size);
+		});
 		auto *payload = static_cast<SeqScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->n_partitions = n_partitions_;
@@ -423,13 +416,26 @@ ExecSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 			SeqScanPartitionRuntimeState *states = SeqScanPartitionStates(payload);
 			for (uint32_t i = 0; i < n_partitions_; ++i)
 			{
-				Relation leaf_rel = relation_open(parts[i].relid, AccessShareLock);
-				const BlockNumber nblocks = RelationGetNumberOfBlocks(leaf_rel);
-				states[i].nblocks = nblocks;
-				table_block_parallelscan_initialize(
-					leaf_rel, (ParallelTableScanDesc) &states[i].pbscan);
+				Relation leaf_rel = nullptr;
+				BlockNumber nblocks = 0;
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
+						leaf_rel = relation_open(parts[i].relid, AccessShareLock);
+						nblocks = RelationGetNumberOfBlocks(leaf_rel);
+						states[i].nblocks = nblocks;
+						table_block_parallelscan_initialize(
+							leaf_rel, (ParallelTableScanDesc) &states[i].pbscan);
+						relation_close(leaf_rel, NoLock);
+						leaf_rel = nullptr;
+					},
+					[&]() {
+						if (leaf_rel != nullptr)
+						{
+							relation_close(leaf_rel, NoLock);
+							leaf_rel = nullptr;
+						}
+					});
 				total_blocks_u64 += static_cast<uint64_t>(nblocks);
-				relation_close(leaf_rel, NoLock);
 			}
 		}
 		payload->total_blocks = total_blocks_u64 > static_cast<uint64_t>(UINT32_MAX)
@@ -439,27 +445,46 @@ ExecSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 		return;
 	}
 
-	Relation rel = relation_open(relid_, AccessShareLock);
-	if (rel->rd_rel != nullptr && rel->rd_rel->relkind == RELKIND_MATVIEW &&
-		!RelationIsPopulated(rel))
+	Relation rel = nullptr;
+	BlockNumber total = 0;
+	char *unpopulated_relname = nullptr;
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			rel = relation_open(relid_, AccessShareLock);
+			if (rel->rd_rel != nullptr && rel->rd_rel->relkind == RELKIND_MATVIEW &&
+				!RelationIsPopulated(rel))
+			{
+				unpopulated_relname = pstrdup(RelationGetRelationName(rel));
+				relation_close(rel, AccessShareLock);
+				rel = nullptr;
+				return;
+			}
+			total = RelationGetNumberOfBlocks(rel);
+
+			shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(SeqScanSharedPayload));
+			auto *payload = static_cast<SeqScanSharedPayload *>(
+				dsa_get_address(ctx.dsa, shared_payload_dp));
+			table_block_parallelscan_initialize(rel, (ParallelTableScanDesc) &payload->pbscan);
+			payload->total_blocks = total;
+			payload->sample_seed = sample_has_seed_
+				? sample_seed_
+				: pg_prng_uint32(&pg_global_prng_state);
+			relation_close(rel, AccessShareLock);
+			rel = nullptr;
+		},
+		[&]() {
+			if (rel != nullptr)
+			{
+				relation_close(rel, AccessShareLock);
+				rel = nullptr;
+			}
+		});
+	if (unpopulated_relname != nullptr)
 	{
-		char *relname = pstrdup(RelationGetRelationName(rel));
-		relation_close(rel, AccessShareLock);
 		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
 		                     "Use the REFRESH MATERIALIZED VIEW command.",
-		                     "materialized view \"%s\" has not been populated", relname);
+		                     "materialized view \"%s\" has not been populated", unpopulated_relname);
 	}
-	BlockNumber total = RelationGetNumberOfBlocks(rel);
-
-	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(SeqScanSharedPayload));
-	auto *payload = static_cast<SeqScanSharedPayload *>(
-		dsa_get_address(ctx.dsa, shared_payload_dp));
-	table_block_parallelscan_initialize(rel, (ParallelTableScanDesc) &payload->pbscan);
-	payload->total_blocks = total;
-	payload->sample_seed = sample_has_seed_
-		? sample_seed_
-		: pg_prng_uint32(&pg_global_prng_state);
-	relation_close(rel, AccessShareLock);
 	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
 }
 
@@ -509,23 +534,25 @@ ExecSeqScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 	local->read_stream_state.sample_cutoff = sample_cutoff_;
 	local->read_stream_state.sample_seed = eff_seed;
 
-	local->rel = relation_open(relid_, AccessShareLock);
-	local->scan_tupdesc = RelationGetDescr(local->rel);
-	local->scan_desc = (HeapScanDesc) heap_beginscan(local->rel,
-		GetActiveSnapshot(),
-		0,
-		nullptr,
-		global.shared != nullptr ? (ParallelTableScanDesc) &global.shared->pbscan : nullptr,
-		SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
-	if (local->scan_desc->rs_base.rs_parallel != nullptr)
-		InstallParallelSeqScanReadStream(local->scan_desc, local->rel,
-			local->read_stream_state, ctx.worker_index,
-			ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
-	local->read_stream = local->scan_desc->rs_read_stream;
+	yaap::postgres::InvokePgKernelCall([&]() {
+		local->rel = relation_open(relid_, AccessShareLock);
+		local->scan_tupdesc = RelationGetDescr(local->rel);
+		local->scan_desc = (HeapScanDesc) heap_beginscan(local->rel,
+			GetActiveSnapshot(),
+			0,
+			nullptr,
+			global.shared != nullptr ? (ParallelTableScanDesc) &global.shared->pbscan : nullptr,
+			SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
+		if (local->scan_desc->rs_base.rs_parallel != nullptr)
+			InstallParallelSeqScanReadStream(local->scan_desc, local->rel,
+				local->read_stream_state, ctx.worker_index,
+				ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
+		local->read_stream = local->scan_desc->rs_read_stream;
+		local->check_serializable =
+			CheckForSerializableConflictOutNeeded(local->rel, GetActiveSnapshot());
+	});
 	if (local->read_stream == nullptr)
 		YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream");
-	local->check_serializable =
-		CheckForSerializableConflictOutNeeded(local->rel, GetActiveSnapshot());
 	local->exhausted = (global.shared == nullptr || global.shared->total_blocks == 0);
 
 	return std::unique_ptr<LocalSourceState>(std::move(local));
