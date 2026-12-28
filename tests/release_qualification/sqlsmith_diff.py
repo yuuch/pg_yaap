@@ -513,6 +513,39 @@ class SqlProperties:
     has_join: bool = False
     has_or: bool = False
     has_case_or_coalesce: bool = False
+    has_nullif_self_eq: bool = False
+    has_regex_op: bool = False
+
+
+def _has_nullif_self_arg(tokens: list[tuple[str, str]]) -> bool:
+    """Return True if SQL contains a syntactic NULLIF(expr, expr) with identical args."""
+    ntok = len(tokens)
+    for i in range(ntok - 4):
+        if tokens[i] != ("WORD", "nullif") or tokens[i + 1] != ("PUNCT", "("):
+            continue
+        depth = 0
+        comma_idx = -1
+        close_idx = -1
+        for j in range(i + 2, ntok):
+            tok = tokens[j]
+            if tok == ("PUNCT", "("):
+                depth += 1
+            elif tok == ("PUNCT", ")"):
+                if depth == 0:
+                    close_idx = j
+                    break
+                depth -= 1
+            elif tok == ("PUNCT", ",") and depth == 0:
+                if comma_idx != -1:
+                    comma_idx = -1
+                    break
+                comma_idx = j
+        if comma_idx != -1 and close_idx != -1:
+            lhs = tokens[i + 2 : comma_idx]
+            rhs = tokens[comma_idx + 1 : close_idx]
+            if lhs and lhs == rhs:
+                return True
+    return False
 
 
 @dataclass
@@ -538,6 +571,8 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
             break
     if first_word in ("select", "with", "insert", "update", "delete", "merge"):
         props.stmt_kind = first_word
+    props.has_nullif_self_eq = _has_nullif_self_arg(tokens)
+    props.has_regex_op = any(kind == "OP" and val == "~" for kind, val in tokens)
 
     scopes: list[_ScopeState] = [_ScopeState()]
     idx = 0
@@ -2351,18 +2386,49 @@ class SqlsmithHarness:
                     )
 
             # Empty-input / unused-window short-circuiting across subquery/CTE/window
-            # blocks: YAAP may prune an unused non-throwing window or short-circuit
-            # on a 0-row subquery without evaluating a throwing outer expression or
-            # pulled-up constant that PostgreSQL evaluates before detecting emptiness.
-            # Never excuses PG 42501 ACL errors, non-empty YAAP outputs, or the
-            # reverse direction (PG ok vs YAAP error, e.g. broken CASE short-circuit).
+            # blocks, plus row-driven catalog/name lookup errors (42602/42P01/42704,
+            # e.g. has_column_privilege in an AND conjunction) on JOINs where YAAP
+            # folds a constant-NULL/FALSE conjunct before calling the lookup.
+            # Never excuses PG 42501 ACL errors, non-empty YAAP outputs, general 22*
+            # errors on plain JOINs, or the reverse direction (PG ok vs YAAP error).
             if (
                 actual_path == "yaap"
                 and (not pg_res.ok)
                 and yaap_res.ok
                 and len(yaap_res.rows) == 0
-                and props.has_subquery_or_window
-                and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                and (
+                    (
+                        props.has_subquery_or_window
+                        and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                    )
+                    or (
+                        props.has_join
+                        and pg_res.sqlstate in {"42602", "42P01", "42704"}
+                        and not _has_yaap_engine_error_marker(pg_res.error_msg)
+                    )
+                )
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # PostgreSQL selectivity estimation (regexicsel/icregexeqsel) eagerly
+            # compiles a constant invalid RHS regex (e.g. pg_user.passwd='********')
+            # at plan time with 2201B when eval_const_expressions does not fold a
+            # provably-NULL NULLIF(x, x) LHS, while YAAP evaluates NULL ~* pattern
+            # cleanly to NULL (0 rows). Never excuses non-self NULLIF(a, b) or real
+            # runtime regex failures.
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and pg_res.sqlstate == "2201B"
+                and not _has_yaap_engine_error_marker(pg_res.error_msg)
+                and yaap_res.ok
+                and len(yaap_res.rows) == 0
+                and props.stmt_kind in ("select", "with")
+                and props.has_nullif_self_eq
+                and props.has_regex_op
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,

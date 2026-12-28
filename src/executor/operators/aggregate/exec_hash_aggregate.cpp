@@ -291,8 +291,16 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		(budget == nullptr || budget->hard_limit == 0 ||
 		 static_cast<uint64_t>(partition_count) * large_seg_bytes <= budget->hard_limit / 4u);
 
-	const uint32_t global_seg_init_rows = (per_partition_groups >= 256u)
-		? std::max<uint32_t>(initial_global_partition_rows, 256u)
+	const bool global_seg_budget_ok =
+		budget == nullptr || budget->hard_limit == 0 ||
+		static_cast<uint64_t>(partition_count) * small_seg_bytes <= budget->hard_limit / 6u;
+	/* partition_count is already capped to small_seg_bytes * partition_count <= hard_limit / 6u
+	 * above. InitialPartitionRows() scales by hard_limit / 8 / ((workers + 1) * partition_count)
+	 * (~98-131 KiB for flat TDC sizing), which drops wide string layouts below TryInitSegmentBackedTdc's
+	 * 256-row floor and silently disables segmented global spilling at every memory_limit. */
+	const uint32_t global_seg_init_rows = global_seg_budget_ok
+		? std::max<uint32_t>(initial_global_partition_rows,
+			std::min<uint32_t>(per_partition_groups, 256u))
 		: initial_global_partition_rows;
 	for (uint32_t part_idx = 0; part_idx < partition_count; ++part_idx)
 	{
