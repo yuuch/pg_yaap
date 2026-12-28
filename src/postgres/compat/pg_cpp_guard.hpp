@@ -344,6 +344,8 @@ InvokePgKernelCall(Fn &&fn)
 			}
 			catch (...)
 			{
+				MemoryContextSwitchTo(saved_mcxt);
+				TransientScratchContextDepth() = saved_scratch_depth;
 				cpp_exc = std::current_exception();
 			}
 		}
@@ -380,6 +382,8 @@ InvokePgKernelCall(Fn &&fn)
 			}
 			catch (...)
 			{
+				MemoryContextSwitchTo(saved_mcxt);
+				TransientScratchContextDepth() = saved_scratch_depth;
 				cpp_exc = std::current_exception();
 			}
 		}
@@ -426,6 +430,8 @@ InvokePgCleanupNoThrow(Fn &&fn) noexcept
 		}
 		catch (...)
 		{
+			MemoryContextSwitchTo(saved_mcxt);
+			TransientScratchContextDepth() = saved_scratch_depth;
 		}
 	}
 	PG_CATCH();

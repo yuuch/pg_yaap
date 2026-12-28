@@ -1556,6 +1556,41 @@ TestLargeToastStringAndCoreHostAllocator()
 			assert(g_last_mock_alloc_mcxt == &parent_ctx);
 			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &parent_ctx);
 		}
+
+		/* 8. InvokePgKernelCall must restore CurrentMemoryContext and
+		 *    TransientScratchContextDepth() when the inner lambda throws a C++ exception. */
+		{
+			bool caught_inner = false;
+			try
+			{
+				yaap::postgres::InvokePgKernelCall([&]() {
+					++yaap::postgres::TransientScratchContextDepth();
+					MemoryContextSwitchTo(&child_ctx);
+					throw std::runtime_error("cpp exc inside InvokePgKernelCall");
+				});
+			}
+			catch (const std::runtime_error &)
+			{
+				caught_inner = true;
+			}
+			assert(caught_inner);
+			assert(CurrentMemoryContext == &parent_ctx);
+			assert(!yaap::postgres::InTransientScratchContext());
+		}
+
+		/* 9. StringBufferList::RebindAllocator must release and rebind extra_ when
+		 *    empty even if extra_.capacity() > 0 across VectorBufferPool switches. */
+		{
+			MemoryContextData ctx_other{};
+			auto chunk_b = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(&ctx_other);
+			const uint16_t s0 = yaap::core::kExprScratchSlotBase | 2u;
+			assert(arena.Col(s0).string_bufs().extra().capacity() > 0);
+			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &parent_ctx);
+			arena.Col(s0).ReleaseAll();
+			arena.Col(s0).BindPool(chunk_b->buffer_pool_ptr());
+			assert(arena.Col(s0).string_bufs().extra().capacity() == 0);
+			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &ctx_other);
+		}
 		CurrentMemoryContext = saved_current;
 	}
 }

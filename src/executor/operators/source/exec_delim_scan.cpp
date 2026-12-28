@@ -284,6 +284,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 						dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
 					if (extent != nullptr)
 					{
+						local.reloaded_tdc = nullptr;
 						local.reload_mcxt = yaap::postgres::ScopedMemoryContext::Create(
 							ctx.mcxt, "DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
 						buffer::YaapSpillStore spill(local.reload_mcxt.get());

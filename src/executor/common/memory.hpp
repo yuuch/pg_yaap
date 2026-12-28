@@ -126,7 +126,10 @@ public:
 		Assert(!yaap::postgres::InTransientScratchContext());
 	}
 	explicit PgMemoryContextAllocator(MemoryContext context) noexcept
-		: context_(context != nullptr ? context : CurrentMemoryContext) {}
+		: context_(context != nullptr ? context : CurrentMemoryContext)
+	{
+		Assert(context != nullptr || !yaap::postgres::InTransientScratchContext());
+	}
 
 	template <typename U>
 	PgMemoryContextAllocator(const PgMemoryContextAllocator<U> &other) noexcept

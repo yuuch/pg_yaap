@@ -1395,6 +1395,8 @@ for root in ("src/executor/operators", "src/executor/row_store"):
                     m_fn = re.match(r'^LeaderOutputSession::(\w+)\s*\(', line)
                     if m_fn:
                         current_fn = m_fn.group(1)
+                    elif line.startswith("}"):
+                        current_fn = ""
                 if root == "src/executor/operators" and delete_pat.search(line):
                     delete_violations.append(f"{rel}:{lineno}:{raw_lines[lineno - 1]}")
                 if switch_pat.search(line):
