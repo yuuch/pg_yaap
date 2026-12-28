@@ -172,7 +172,9 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 			? sizeof(IndexScanSharedPayload)
 			: IndexScanPartitionStatesOffset() +
 			  static_cast<size_t>(n_partitions_) * sizeof(IndexScanPartitionRuntimeState);
-		shared_payload_dp = dsa_allocate0(ctx.dsa, alloc_size);
+		shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, alloc_size);
+		});
 		auto *payload = static_cast<IndexScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->pscan_dp = InvalidDsaPointer;
@@ -233,7 +235,9 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 						/*instrument=*/false,
 						/*parallel_aware=*/true,
 						static_cast<int>(payload->max_workers));
-					const dsa_pointer p_dp = dsa_allocate0(ctx.dsa, pscan_len);
+					const dsa_pointer p_dp = yaap::postgres::InvokePgKernelCall([&]() {
+						return dsa_allocate0(ctx.dsa, pscan_len);
+					});
 					auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, p_dp));
 					index_parallelscan_initialize(
 						leaf_rel,
@@ -289,7 +293,9 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 			/*instrument=*/false,
 			/*parallel_aware=*/true,
 			static_cast<int>(max_workers));
-		pscan_dp = dsa_allocate0(ctx.dsa, pscan_len);
+		pscan_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, pscan_len);
+		});
 		auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, pscan_dp));
 		index_parallelscan_initialize(
 			heap_rel,
@@ -305,7 +311,9 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 	index_close(idx_rel, AccessShareLock);
 	relation_close(heap_rel, AccessShareLock);
 
-	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(IndexScanSharedPayload));
+	shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, sizeof(IndexScanSharedPayload));
+	});
 	auto *payload = static_cast<IndexScanSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	payload->pscan_dp = pscan_dp;
