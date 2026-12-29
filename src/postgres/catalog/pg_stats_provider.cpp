@@ -41,6 +41,7 @@ namespace {
 
 struct PgColumnCatalogStats {
 	Oid type_oid = InvalidOid;
+	Oid base_type_oid = InvalidOid;
 	Oid collation_oid = InvalidOid;
 	Oid equality_op = InvalidOid;
 	Oid sort_op = InvalidOid;
@@ -246,21 +247,37 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 }
 
 bool
+DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
+{
+	if (OidIsValid(pg.equality_op))
+		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
+	const Oid eff_type_oid = OidIsValid(pg.base_type_oid) ? pg.base_type_oid : pg.type_oid;
+	if (eff_type_oid == BPCHAROID)
+	{
+		return InvokePgKernelCall([&]() {
+			return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
+		});
+	}
+	return DatumEquals(left, right, pg.type_by_val, pg.type_len);
+}
+
+bool
 EstimateHistogramCdf(const PgColumnCatalogStats &pg, Datum target, double &out_cdf)
 {
 	const size_t n = pg.histogram_bounds.size();
 	if (n < 2 || !OidIsValid(pg.sort_op))
 		return false;
+	const Oid eff_type_oid = OidIsValid(pg.base_type_oid) ? pg.base_type_oid : pg.type_oid;
 	double dummy = 0.0;
-	if (!DatumToScalarDouble(target, pg.type_oid, dummy))
+	if (!DatumToScalarDouble(target, eff_type_oid, dummy))
 		return false;
-	if (DatumEquals(target, pg.histogram_bounds.front(), pg.type_by_val, pg.type_len) ||
+	if (DatumEqualsForColumn(pg, target, pg.histogram_bounds.front()) ||
 		CompareDatums(target, pg.histogram_bounds.front(), pg.sort_op, pg.collation_oid))
 	{
 		out_cdf = 0.0;
 		return true;
 	}
-	if (DatumEquals(target, pg.histogram_bounds.back(), pg.type_by_val, pg.type_len) ||
+	if (DatumEqualsForColumn(pg, target, pg.histogram_bounds.back()) ||
 		CompareDatums(pg.histogram_bounds.back(), target, pg.sort_op, pg.collation_oid))
 	{
 		out_cdf = 1.0;
@@ -281,9 +298,9 @@ EstimateHistogramCdf(const PgColumnCatalogStats &pg, Datum target, double &out_c
 	double lo_val = 0.0;
 	double hi_val = 0.0;
 	double target_val = 0.0;
-	if (!DatumToScalarDouble(pg.histogram_bounds[lo], pg.type_oid, lo_val) ||
-		!DatumToScalarDouble(pg.histogram_bounds[lo + 1], pg.type_oid, hi_val) ||
-		!DatumToScalarDouble(target, pg.type_oid, target_val))
+	if (!DatumToScalarDouble(pg.histogram_bounds[lo], eff_type_oid, lo_val) ||
+		!DatumToScalarDouble(pg.histogram_bounds[lo + 1], eff_type_oid, hi_val) ||
+		!DatumToScalarDouble(target, eff_type_oid, target_val))
 		return false;
 
 	const double frac = (hi_val > lo_val)
@@ -291,20 +308,6 @@ EstimateHistogramCdf(const PgColumnCatalogStats &pg, Datum target, double &out_c
 		: 0.5;
 	out_cdf = std::clamp((static_cast<double>(lo) + frac) / static_cast<double>(n - 1), 0.0, 1.0);
 	return true;
-}
-
-bool
-DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
-{
-	if (OidIsValid(pg.equality_op))
-		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
-	if (pg.type_oid == BPCHAROID)
-	{
-		return InvokePgKernelCall([&]() {
-			return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
-		});
-	}
-	return DatumEquals(left, right, pg.type_by_val, pg.type_len);
 }
 
 bool
@@ -434,7 +437,7 @@ EstimateRangeSel(const yaap::ColumnStats &column,
 	{
 		for (Datum bound : pg.histogram_bounds)
 		{
-			const bool equal = DatumEquals(bound, const_datum, pg.type_by_val, pg.type_len);
+			const bool equal = DatumEqualsForColumn(pg, bound, const_datum);
 			const bool bound_lt_const = CompareDatums(bound, const_datum, pg.sort_op, pg.collation_oid);
 			const bool const_lt_bound = CompareDatums(const_datum, bound, pg.sort_op, pg.collation_oid);
 			bool satisfies = false;
@@ -454,7 +457,7 @@ EstimateRangeSel(const yaap::ColumnStats &column,
 	for (size_t i = 0; i < pg.mcv_values.size() && i < pg.mcv_frequencies.size(); ++i)
 	{
 		Datum mcv = pg.mcv_values[i];
-		const bool equal = DatumEquals(mcv, const_datum, pg.type_by_val, pg.type_len);
+		const bool equal = DatumEqualsForColumn(pg, mcv, const_datum);
 		const bool mcv_lt_const = CompareDatums(mcv, const_datum, pg.sort_op, pg.collation_oid);
 		const bool const_lt_mcv = CompareDatums(const_datum, mcv, pg.sort_op, pg.collation_oid);
 		bool satisfies = false;
@@ -509,12 +512,17 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelatio
 		int16 typLen = 0;
 		bool typByVal = false;
 		char typAlign = 0;
+		Oid base_atttype = InvalidOid;
 		InvokePgKernelCall([&]() {
 			get_typlenbyvalalign(atttype, &typLen, &typByVal, &typAlign);
+			base_atttype = getBaseType(atttype);
 		});
+		if (!OidIsValid(base_atttype))
+			base_atttype = atttype;
 
 		auto pg = std::make_shared<PgColumnCatalogStats>();
 		pg->type_oid = atttype;
+		pg->base_type_oid = base_atttype;
 		pg->collation_oid = attcollation;
 		pg->type_len = typLen;
 		pg->type_by_val = typByVal;
@@ -562,7 +570,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelatio
 			double max_bound = 0.0;
 			auto record_bound = [&](Datum d) {
 				double v = 0.0;
-				if (!DatumToScalarDouble(d, atttype, v))
+				if (!DatumToScalarDouble(d, base_atttype, v))
 					return;
 				if (!have_bounds)
 				{

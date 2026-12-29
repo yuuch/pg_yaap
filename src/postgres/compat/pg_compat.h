@@ -15,6 +15,7 @@ extern "C" {
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/typcache.h"
+#include "postgres/compat/pg_dsm_compat.h"
 
 #if PG_VERSION_NUM < 180000
 #error "pg_yaap requires PostgreSQL 18 or newer"
@@ -65,11 +66,17 @@ pg_yaap_compat_runtime_dsa_tranche_id(void)
 	if (cached_tranche_id > 0)
 		return cached_tranche_id;
 
+#if PG_VERSION_NUM >= 190000
+	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_runtime_dsa_tranche_id",
+											sizeof(int),
+											pg_yaap_compat_init_runtime_dsa_tranche,
+											&found,
+											NULL);
+#else
 	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_runtime_dsa_tranche_id",
 											sizeof(int),
 											pg_yaap_compat_init_runtime_dsa_tranche,
 											&found);
-#if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(*tranche_id, "pg_yaap_runtime_dsa");
 #endif
 	cached_tranche_id = *tranche_id;
@@ -105,45 +112,21 @@ pg_yaap_compat_jit_shm_cache_tranche_id(void)
 	if (cached_tranche_id > 0)
 		return cached_tranche_id;
 
+#if PG_VERSION_NUM >= 190000
+	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_jit_obj_cache_tranche_id",
+											sizeof(int),
+											pg_yaap_compat_init_jit_shm_cache_tranche,
+											&found,
+											NULL);
+#else
 	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_jit_obj_cache_tranche_id",
 											sizeof(int),
 											pg_yaap_compat_init_jit_shm_cache_tranche,
 											&found);
-#if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(*tranche_id, "pg_yaap_jit_obj_cache");
 #endif
 	cached_tranche_id = *tranche_id;
 	return cached_tranche_id;
-}
-
-typedef void (*PgYaapNamedDsmInitFn)(void *ptr);
-
-#if PG_VERSION_NUM >= 190000
-static inline void
-pg_yaap_compat_named_dsm_trampoline(void *ptr, void *arg)
-{
-	PgYaapNamedDsmInitFn fn = (PgYaapNamedDsmInitFn) arg;
-
-	if (fn != NULL)
-		fn(ptr);
-}
-#endif
-
-static inline void *
-pg_yaap_compat_get_named_dsm_segment(const char *name,
-									 size_t size,
-									 PgYaapNamedDsmInitFn init_callback,
-									 bool *found)
-{
-#if PG_VERSION_NUM >= 190000
-	return GetNamedDSMSegment(name,
-							  size,
-							  pg_yaap_compat_named_dsm_trampoline,
-							  found,
-							  (void *) init_callback);
-#else
-	return GetNamedDSMSegment(name, size, init_callback, found);
-#endif
 }
 
 static inline void

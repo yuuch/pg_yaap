@@ -1,11 +1,11 @@
 extern "C" {
 #include "postgres.h"
 #include "miscadmin.h"
-#include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "postgres/compat/pg_dsm_compat.h"
 }
 
 #include "common/pg_interrupts.hpp"
@@ -114,10 +114,10 @@ YaapBufferPreattachGlobalBudget(void)
 	PG_TRY();
 	{
 		bool found = false;
-		void *ptr = GetNamedDSMSegment(kYaapGlobalBudgetSegName,
-									   sizeof(YaapGlobalMemoryBudgetSeg),
-									   InitGlobalBudgetSeg,
-									   &found);
+		void *ptr = pg_yaap_compat_get_named_dsm_segment(kYaapGlobalBudgetSegName,
+														 sizeof(YaapGlobalMemoryBudgetSeg),
+														 InitGlobalBudgetSeg,
+														 &found);
 		if (ptr != nullptr)
 		{
 			auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);

@@ -323,7 +323,7 @@ DecodeDeformTarget(TupleDesc desc,
 				detoasted, const_cast<struct varlena *>(raw_vl));
 			const int len = VARSIZE_ANY_EXHDR(detoasted);
 			((uint8_t *) bindings.columns_data[t.dst_col])[row_idx] =
-				(len > 0) ? static_cast<uint8_t>(*VARDATA_ANY(detoasted)) : 0;
+				(len > 0) ? static_cast<uint8_t>(*VARDATA_ANY(detoasted)) : static_cast<uint8_t>(' ');
 			break;
 		}
 
