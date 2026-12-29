@@ -21,17 +21,20 @@ import report_sqlsmith_issues as rsi  # noqa: E402
 from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     BUG_CRASH,
     BUG_ERROR_MISMATCH,
+    BUG_HANG_TIMEOUT,
     BUG_INTERNAL_ERROR,
     BUG_WRONG_RESULT,
     FLOAT8OID,
     NUMERICOID,
     NUMMULTIRANGEOID,
     NUMRANGEOID,
+    PsycopgSession,
     STATUS_PASS,
     STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
     STATUS_SKIP_NON_DETERMINISTIC,
     STATUS_SKIP_STRICT_ACL,
     STATUS_SKIP_UNORDERED_LIMIT,
+    STATUS_TIMEOUT_ORACLE,
     SessionResult,
     SqlsmithHarness,
     _canonical_sort_key,
@@ -1358,6 +1361,148 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         )
         out_or_42883 = h_or_42883.evaluate_statement(sql_or_acl, analyze_sql_determinism(sql_or_acl), recover_on_crash=False)
         self.assertEqual(out_or_42883.category, BUG_ERROR_MISMATCH)
+
+
+class TestClientSideHangWatchdog(unittest.TestCase):
+    def test_hard_hung_classification_and_recovery(self) -> None:
+        import threading
+
+        sql = "SELECT max(id) OVER () FROM rq.chunk_4097"
+        props = analyze_sql_determinism(sql)
+        exp_ok = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+
+        def _make_harness(pg_res: SessionResult, yaap_res: SessionResult, exp_res: SessionResult):
+            recovered = {"count": 0}
+
+            class FakeCluster:
+                @staticmethod
+                def is_alive() -> bool:
+                    return True
+
+                @staticmethod
+                def read_log_tail(_n: int = 80) -> str:
+                    return "LOG: backend killed"
+
+            class FakeSession:
+                def __init__(self, exec_res: SessionResult, exp: Optional[SessionResult] = None) -> None:
+                    self.exec_res = exec_res
+                    self.exp = exp
+                    self.exec_calls = 0
+
+                def execute(self, _sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+                    if explain and self.exp is not None:
+                        return self.exp
+                    self.exec_calls += 1
+                    return self.exec_res
+
+            h = SqlsmithHarness.__new__(SqlsmithHarness)
+            h.cluster = FakeCluster()
+            h.pg_session = FakeSession(pg_res)
+            h.yaap_session = FakeSession(yaap_res, exp_res)
+            h.timeout_ms = 5000
+            h.numeric_mode = "strict"
+            h._recover_from_crash = lambda: (recovered.__setitem__("count", recovered["count"] + 1) or ("", "recovered log"))
+            return h, recovered
+
+        # 1. YAAP hard hang -> BUG_HANG_TIMEOUT immediately (no recheck), preserves backtrace, triggers recovery.
+        h_yaap, rec_yaap = _make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)], elapsed_ms=12.0),
+            yaap_res=SessionResult(
+                ok=False,
+                timed_out=True,
+                hard_hung=True,
+                error_msg="client-side hang watchdog killed stuck backend pid=1234",
+                backtrace="=== pid 1234 (backend) ===\n#0 WaitForParallelWorkersToFinish ()",
+            ),
+            exp_res=exp_ok,
+        )
+        out_yaap = h_yaap.evaluate_statement(sql, props, recover_on_crash=True)
+        self.assertEqual(out_yaap.category, BUG_HANG_TIMEOUT)
+        self.assertEqual(out_yaap.bug_status, BUG_HANG_TIMEOUT)
+        self.assertEqual(out_yaap.actual_path, "yaap")
+        self.assertIn("WaitForParallelWorkersToFinish", out_yaap.backtrace)
+        self.assertEqual(rec_yaap["count"], 1)
+        self.assertEqual(h_yaap.yaap_session.exec_calls, 1)
+
+        # 2. EXPLAIN hard hang -> BUG_HANG_TIMEOUT with actual_path="explain" + stack-based fingerprint.
+        h_exp, rec_exp = _make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)]),
+            yaap_res=SessionResult(ok=True, rows=[("1",)]),
+            exp_res=SessionResult(
+                ok=False,
+                timed_out=True,
+                hard_hung=True,
+                error_msg="client-side hang watchdog killed stuck backend pid=5678",
+                backtrace="=== pid 5678 (backend) ===\n#0 0x1 in LogicalOptimizer::Optimize ()",
+            ),
+        )
+        out_exp = h_exp.evaluate_statement(sql, props, recover_on_crash=True)
+        self.assertEqual(out_exp.category, BUG_HANG_TIMEOUT)
+        self.assertEqual(out_exp.actual_path, "explain")
+        self.assertEqual(rec_exp["count"], 1)
+        _, summary = compute_bug_fingerprint(
+            status=out_exp.bug_status or "",
+            actual_path=out_exp.actual_path,
+            explain_text=out_exp.explain_text,
+            backtrace=out_exp.backtrace,
+        )
+        self.assertIn("LogicalOptimizer::Optimize", summary)
+
+        # 3. Native PG oracle hard hang -> STATUS_TIMEOUT_ORACLE (not a YAAP bug), recovers cluster.
+        h_pg, rec_pg = _make_harness(
+            pg_res=SessionResult(ok=False, timed_out=True, hard_hung=True),
+            yaap_res=SessionResult(ok=True, rows=[("1",)]),
+            exp_res=exp_ok,
+        )
+        out_pg = h_pg.evaluate_statement(sql, props, recover_on_crash=True)
+        self.assertEqual(out_pg.category, STATUS_TIMEOUT_ORACLE)
+        self.assertIsNone(out_pg.bug_status)
+        self.assertEqual(rec_pg["count"], 1)
+
+        # 4. PsycopgSession watchdog timer fires cancel -> kill -> unblocks stuck execute().
+        unblock = threading.Event()
+        events: list[str] = []
+
+        class FakeConn:
+            closed = False
+
+            def get_backend_pid(self) -> int:
+                return 424242
+
+            def cancel(self) -> None:
+                events.append("cancel")
+
+            def close(self) -> None:
+                self.closed = True
+                events.append("close")
+
+        sess = PsycopgSession.__new__(PsycopgSession)
+        sess.conn = FakeConn()
+        sess.cluster = None
+        sess.watchdog_cancel_grace_sec = 0.05
+        sess.watchdog_kill_grace_sec = 0.12
+
+        def _fake_core(_stmt: str, _timeout_ms: int, _t0: float) -> SessionResult:
+            unblock.wait(timeout=5.0)
+            raise RuntimeError("server closed connection after SIGKILL")
+
+        def _fake_kill(pid: Optional[int]) -> str:
+            events.append(f"kill:{pid}")
+            unblock.set()
+            return "=== pid 424242 (backend) ===\n#0 DeadlockSpin ()"
+
+        sess._execute_core = _fake_core  # type: ignore[method-assign]
+        sess._watchdog_kill_backend = _fake_kill  # type: ignore[method-assign]
+
+        res = sess.execute("SELECT 1", timeout_ms=10)
+        self.assertFalse(res.ok)
+        self.assertTrue(res.timed_out)
+        self.assertTrue(res.hard_hung)
+        self.assertIn("DeadlockSpin", res.backtrace)
+        self.assertIn("cancel", events)
+        self.assertIn("kill:424242", events)
+        self.assertIn("close", events)
+        self.assertIsNone(sess.conn)
 
 
 if __name__ == "__main__":

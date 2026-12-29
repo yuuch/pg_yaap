@@ -32,6 +32,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -973,6 +974,8 @@ class SessionResult:
     error_msg: str = ""
     timed_out: bool = False
     crashed: bool = False
+    hard_hung: bool = False
+    backtrace: str = ""
     elapsed_ms: float = 0.0
 
 
@@ -1046,12 +1049,99 @@ def _classify_psycopg_error(
     return crashed, timed_out, admin_terminated
 
 
+def _capture_live_hang_backtrace(
+    cluster: Optional[DisposablePGCluster],
+    backend_pid: Optional[int],
+    max_pids: int = 4,
+) -> str:
+    """Capture live gdb backtraces for a hung backend and its parallel workers."""
+    pids: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    if backend_pid and backend_pid > 0:
+        pids.append((backend_pid, "backend"))
+        seen.add(backend_pid)
+
+    if cluster is not None and getattr(cluster, "data_dir", None):
+        pm_pid_file = Path(cluster.data_dir) / "postmaster.pid"
+        if pm_pid_file.is_file():
+            try:
+                pm_pid = int(pm_pid_file.read_text(encoding="utf-8").splitlines()[0].strip())
+                pgrep = subprocess.run(
+                    ["pgrep", "-P", str(pm_pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                child_pids = [
+                    int(tok)
+                    for tok in (pgrep.stdout or "").split()
+                    if tok.isdigit() and int(tok) not in seen
+                ]
+                if child_pids:
+                    ps_res = subprocess.run(
+                        ["ps", "-o", "pid=,args=", "-p", ",".join(str(p) for p in child_pids)],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    for line in (ps_res.stdout or "").splitlines():
+                        parts = line.strip().split(None, 1)
+                        if len(parts) < 2 or not parts[0].isdigit():
+                            continue
+                        cpid = int(parts[0])
+                        args = parts[1]
+                        if "parallel worker" in args or "yaap" in args.lower():
+                            pids.append((cpid, args[:80]))
+                            seen.add(cpid)
+                            if len(pids) >= max_pids:
+                                break
+            except Exception:
+                pass
+
+    if not pids:
+        return ""
+
+    chunks: list[str] = []
+    for pid, role in pids[:max_pids]:
+        try:
+            gdb = subprocess.run(
+                [
+                    "gdb",
+                    "-batch",
+                    "-ex",
+                    "set pagination off",
+                    "-ex",
+                    "thread apply all bt 30",
+                    "-p",
+                    str(pid),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            out = (gdb.stdout or gdb.stderr or "").strip()
+            chunks.append(f"=== pid {pid} ({role}) ===\n{out}")
+        except Exception as exc:
+            chunks.append(f"=== pid {pid} ({role}) ===\n(gdb failed: {exc})")
+    return "\n\n".join(chunks)
+
+
 class PsycopgSession:
     """Persistent psycopg2 session returning raw PostgreSQL text + exact OIDs."""
 
-    def __init__(self, conninfo: str, session_gucs: dict[str, str]) -> None:
+    def __init__(
+        self,
+        conninfo: str,
+        session_gucs: dict[str, str],
+        cluster: Optional[DisposablePGCluster] = None,
+        watchdog_cancel_grace_sec: float = 15.0,
+        watchdog_kill_grace_sec: float = 30.0,
+    ) -> None:
         self.conninfo = conninfo
         self.session_gucs = dict(session_gucs)
+        self.cluster = cluster
+        self.watchdog_cancel_grace_sec = watchdog_cancel_grace_sec
+        self.watchdog_kill_grace_sec = watchdog_kill_grace_sec
         self.conn = None
         self.connect()
 
@@ -1131,10 +1221,7 @@ class PsycopgSession:
         self.conn.rollback()
         return res
 
-    def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
-        self._ensure_connected()
-        stmt = f"EXPLAIN (COSTS OFF) {sql}" if explain else sql
-        t0 = time.monotonic()
+    def _execute_core(self, stmt: str, timeout_ms: int, t0: float) -> SessionResult:
         try:
             with self.conn.cursor() as cur:
                 cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
@@ -1225,6 +1312,109 @@ class PsycopgSession:
                 crashed=crashed,
                 elapsed_ms=elapsed,
             )
+
+    def _watchdog_kill_backend(self, backend_pid: Optional[int]) -> str:
+        """Capture live backtrace and SIGKILL a hung backend to unblock execute()."""
+        bt = _capture_live_hang_backtrace(self.cluster, backend_pid)
+        if backend_pid and backend_pid > 0:
+            try:
+                os.kill(backend_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+        return bt
+
+    def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+        self._ensure_connected()
+        stmt = f"EXPLAIN (COSTS OFF) {sql}" if explain else sql
+        t0 = time.monotonic()
+
+        conn_ref = self.conn
+        backend_pid: Optional[int] = None
+        if conn_ref is not None and not conn_ref.closed and hasattr(conn_ref, "get_backend_pid"):
+            try:
+                backend_pid = int(conn_ref.get_backend_pid())
+            except Exception:
+                backend_pid = None
+
+        cancel_sec = max((timeout_ms / 1000.0) + self.watchdog_cancel_grace_sec, self.watchdog_cancel_grace_sec)
+        kill_sec = max((timeout_ms / 1000.0) + self.watchdog_kill_grace_sec, cancel_sec + 0.05)
+
+        wd_lock = threading.Lock()
+        kill_done = threading.Event()
+        wd_state: dict[str, object] = {"done": False, "hard_hung": False, "backtrace": ""}
+
+        def _on_cancel() -> None:
+            with wd_lock:
+                if wd_state["done"]:
+                    return
+            try:
+                if conn_ref is not None and not conn_ref.closed:
+                    conn_ref.cancel()
+            except Exception:
+                pass
+
+        def _on_hard_kill() -> None:
+            with wd_lock:
+                if wd_state["done"]:
+                    return
+                wd_state["hard_hung"] = True
+            try:
+                bt = self._watchdog_kill_backend(backend_pid)
+                wd_state["backtrace"] = bt
+            finally:
+                kill_done.set()
+
+        cancel_timer = threading.Timer(cancel_sec, _on_cancel)
+        kill_timer = threading.Timer(kill_sec, _on_hard_kill)
+        cancel_timer.daemon = True
+        kill_timer.daemon = True
+        cancel_timer.start()
+        kill_timer.start()
+
+        res: Optional[SessionResult] = None
+        try:
+            res = self._execute_core(stmt, timeout_ms, t0)
+        except Exception as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            with wd_lock:
+                was_hard_hung = bool(wd_state["hard_hung"])
+            if not was_hard_hung:
+                raise
+            res = SessionResult(
+                ok=False,
+                error_msg=str(exc).strip(),
+                timed_out=True,
+                hard_hung=True,
+                elapsed_ms=elapsed,
+            )
+        finally:
+            with wd_lock:
+                wd_state["done"] = True
+                was_hard_hung = bool(wd_state["hard_hung"])
+            cancel_timer.cancel()
+            kill_timer.cancel()
+            if was_hard_hung:
+                kill_done.wait(timeout=15.0)
+
+        if was_hard_hung:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self.close()
+            return SessionResult(
+                ok=False,
+                timed_out=True,
+                crashed=False,
+                hard_hung=True,
+                error_msg=(
+                    f"client-side hang watchdog killed stuck backend pid={backend_pid} "
+                    f"after {elapsed / 1000.0:.1f}s (statement_timeout={timeout_ms}ms ignored)"
+                ),
+                backtrace=str(wd_state["backtrace"]),
+                elapsed_ms=elapsed,
+            )
+        assert res is not None
+        return res
 
 
 class PsqlSession:
@@ -1499,6 +1689,10 @@ def compute_bug_fingerprint(
         tmpl = _normalize_error_template(yaap_error)
         key = f"{status}|{actual_path}|{pg_sqlstate}|{yaap_sqlstate}|{tmpl}"
         summary = f"pg={pg_sqlstate or 'OK'} yaap={yaap_sqlstate or 'OK'} {tmpl}"
+    elif status == BUG_HANG_TIMEOUT and (not explain_text.strip()) and backtrace:
+        sig = _extract_crash_signature(backtrace, pg_log_tail)
+        key = f"{status}|{actual_path}|{sig}"
+        summary = f"{actual_path}: {sig}"
     else:
         skel = _extract_explain_skeleton(explain_text)
         key = f"{status}|{actual_path}|{skel}"
@@ -1998,7 +2192,11 @@ class SqlsmithHarness:
 
     def _make_session(self, gucs: dict[str, str]):
         if HAS_PSYCOPG2:
-            return PsycopgSession(self.cluster.pg_conninfo(user=self.fuzz_user), gucs)
+            return PsycopgSession(
+                self.cluster.pg_conninfo(user=self.fuzz_user),
+                gucs,
+                cluster=self.cluster,
+            )
         return PsqlSession(self.cluster, gucs, user=self.fuzz_user)
 
     def close(self) -> None:
@@ -2051,6 +2249,18 @@ class SqlsmithHarness:
 
         # 1. Observe execution path via EXPLAIN (COSTS OFF) under YAAP
         exp_res = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=True)
+        if exp_res.hard_hung:
+            _, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+            return EvalOutcome(
+                category=BUG_HANG_TIMEOUT,
+                bug_status=BUG_HANG_TIMEOUT,
+                actual_path="explain",
+                detail=exp_res.error_msg[:500] or "PostgreSQL backend hung during EXPLAIN under pg_yaap",
+                yaap_sqlstate=exp_res.sqlstate,
+                yaap_error=exp_res.error_msg[:500],
+                backtrace=exp_res.backtrace,
+                pg_log_tail=log_tail,
+            )
         if exp_res.crashed or not self.cluster.is_alive():
             bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
             return EvalOutcome(
@@ -2072,6 +2282,10 @@ class SqlsmithHarness:
 
         # 2. Execute on native PostgreSQL (Oracle)
         pg_res = self.pg_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        if pg_res.hard_hung:
+            if recover_on_crash:
+                self._recover_from_crash()
+            return EvalOutcome(category=STATUS_TIMEOUT_ORACLE, actual_path=actual_path)
         if pg_res.crashed or not self.cluster.is_alive():
             bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
             return EvalOutcome(
@@ -2088,6 +2302,21 @@ class SqlsmithHarness:
 
         # 3. Execute on pg_yaap
         yaap_res = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        if yaap_res.hard_hung:
+            _, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+            return EvalOutcome(
+                category=BUG_HANG_TIMEOUT,
+                bug_status=BUG_HANG_TIMEOUT,
+                actual_path=actual_path,
+                detail=yaap_res.error_msg[:500] or "PostgreSQL backend hung during pg_yaap execution",
+                pg_sqlstate=pg_res.sqlstate,
+                yaap_sqlstate=yaap_res.sqlstate,
+                pg_error=pg_res.error_msg[:500],
+                yaap_error=yaap_res.error_msg[:500],
+                explain_text=explain_text[:2000],
+                backtrace=yaap_res.backtrace,
+                pg_log_tail=log_tail,
+            )
         if yaap_res.crashed or not self.cluster.is_alive():
             bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
             return EvalOutcome(
@@ -2188,6 +2417,17 @@ class SqlsmithHarness:
             if pg_res.ok and pg_res.elapsed_ms < 1000.0:
                 generous_ms = max(self.timeout_ms * 3, 15000)
                 yaap_recheck = self.yaap_session.execute(sql, timeout_ms=generous_ms, explain=False)
+                if yaap_recheck.hard_hung:
+                    _, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+                    return EvalOutcome(
+                        category=BUG_HANG_TIMEOUT,
+                        bug_status=BUG_HANG_TIMEOUT,
+                        actual_path=actual_path,
+                        detail=yaap_recheck.error_msg[:500] or "Backend hung during timeout re-check",
+                        explain_text=explain_text[:2000],
+                        backtrace=yaap_recheck.backtrace,
+                        pg_log_tail=log_tail,
+                    )
                 if yaap_recheck.crashed or not self.cluster.is_alive():
                     bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
                     return EvalOutcome(
@@ -2627,7 +2867,7 @@ class SqlsmithHarness:
         for bug in ordered_bugs:
             if minimized >= top_k:
                 break
-            if bug.intermittent or not self.cluster.is_alive():
+            if bug.intermittent or bug.status == BUG_HANG_TIMEOUT or not self.cluster.is_alive():
                 continue
 
             def _repro(cand_sql: str) -> bool:

@@ -205,7 +205,8 @@ public:
 		  pinned_segs(PgMemoryContextAllocator<WindowPinnedSeg>(mcxt)),
 		  pending_sub_parts(PgMemoryContextAllocator<WindowPendingSubPart>(mcxt)),
 		  rows(PgMemoryContextAllocator<WindowRowPtr>(mcxt)),
-		  func_outputs(PgMemoryContextAllocator<WindowFuncOutputCol>(mcxt)) {}
+		  func_outputs(PgMemoryContextAllocator<WindowFuncOutputCol>(mcxt)),
+		  stream_chains(PgMemoryContextAllocator<std::pair<dsa_pointer, dsa_pointer>>(mcxt)) {}
 	~WindowLocalSourceState() override;
 
 	void ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget);
@@ -223,6 +224,13 @@ public:
 	size_t emit_cursor = 0;
 	bool active = false;
 	bool finished = false;
+	/* 2-pass O(1)-memory streaming state for oversized unordered full-partition aggs */
+	bool stream_active = false;
+	PgVector<std::pair<dsa_pointer, dsa_pointer>> stream_chains;
+	size_t stream_chain_idx = 0;
+	dsa_pointer stream_seg_dp = InvalidDsaPointer;
+	WindowPinnedSeg stream_seg{};
+	uint32_t stream_row_idx = 0;
 	std::optional<buffer::YaapSpillStore> spill_store;
 };
 
