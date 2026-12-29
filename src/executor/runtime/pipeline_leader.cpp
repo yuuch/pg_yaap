@@ -386,8 +386,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		return false;
 	}
 
-	MemoryContext old_mcxt = CurrentMemoryContext;
-	MemoryContext leader_mcxt = AllocSetContextCreate(CurrentMemoryContext,
+	MemoryContext volatile old_mcxt = CurrentMemoryContext;
+	MemoryContext volatile leader_mcxt = AllocSetContextCreate(old_mcxt,
 									 "pg_yaap leader",
 									 ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(leader_mcxt);

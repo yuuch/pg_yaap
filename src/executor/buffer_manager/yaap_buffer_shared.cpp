@@ -1,9 +1,9 @@
 extern "C" {
 #include "postgres.h"
 #include "miscadmin.h"
-#include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/elog.h"
+#include "postgres/compat/pg_dsm_compat.h"
 }
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
@@ -108,10 +108,10 @@ YaapBufferPreattachGlobalBudget(void)
 		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
 	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
 		bool found = false;
-		return GetNamedDSMSegment(kYaapGlobalBudgetSegName,
-								  sizeof(YaapGlobalMemoryBudgetSeg),
-								  InitGlobalBudgetSeg,
-								  &found);
+		return pg_yaap_compat_get_named_dsm_segment(kYaapGlobalBudgetSegName,
+												   sizeof(YaapGlobalMemoryBudgetSeg),
+												   InitGlobalBudgetSeg,
+												   &found);
 	});
 	if (ptr == nullptr)
 		YAAP_ERROR("pg_yaap: GetNamedDSMSegment returned null for global memory budget");

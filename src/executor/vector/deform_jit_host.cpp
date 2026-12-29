@@ -168,7 +168,7 @@ pg_yaap_jit_store_bpchar1_uint8(const char *ptr, uint8_t *dst)
 		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
 		const char *vptr = VARDATA_ANY(detoasted);
 		const int len = VARSIZE_ANY_EXHDR(detoasted);
-		*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : 0;
+		*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : static_cast<uint8_t>(' ');
 	});
 }
 

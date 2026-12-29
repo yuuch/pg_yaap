@@ -1528,22 +1528,29 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 	int16 typlen = 0;
 	bool typbyval = false;
 	char typalign = 0;
+	int32 peeled_typmod = -1;
+	Oid eff_oid = InvalidOid;
 	InvokePgKernelCall([&]() {
 		get_typlenbyvalalign(elem_oid, &typlen, &typbyval, &typalign);
+		eff_oid = getBaseTypeAndTypmod(elem_oid, &peeled_typmod);
 	});
+	if (!OidIsValid(eff_oid))
+		eff_oid = elem_oid;
+	const int32 eff_typmod = (eff_oid != elem_oid && peeled_typmod >= 0)
+		? peeled_typmod
+		: elem_typmod;
 
 	PgColumnCodecSpec spec{};
-	spec.host_type_tag = elem_oid;
-	spec.host_type_mod = elem_typmod;
+	spec.host_type_tag = static_cast<uint32_t>(eff_oid);
+	spec.host_type_mod = eff_typmod;
 	spec.physical_type = static_cast<uint8_t>(elem_phys);
-	spec.scale = elem_scale;
-	spec.fixed_len = (typlen > 0) ? static_cast<uint16_t>(typlen) : 0;
-	spec.byval_len = (typbyval && typlen > 0)
-		? static_cast<uint8_t>(typlen)
-		: static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(elem_phys));
-	spec.kind = ClassifyPgTypeOidCodec(elem_oid, elem_phys, spec.fixed_len, spec.byval_len);
+	spec.scale = static_cast<int8_t>(elem_scale);
+	spec.fixed_len = (!typbyval && typlen > 0) ? static_cast<uint16_t>(typlen) : 0;
+	spec.byval_len = (typbyval && typlen > 0) ? static_cast<uint8_t>(typlen) : 0;
+	spec.kind = ClassifyPgTypeOidCodec(
+		static_cast<uint32_t>(eff_oid), elem_phys, spec.fixed_len, spec.byval_len);
 	const PhysicalType bank_phys = CanonicalBankType(elem_phys);
-	const bool is_decimal_flag = ((elem_flags & (1u << 2)) != 0) || (elem_oid == NUMERICOID);
+	const bool is_decimal_flag = ((elem_flags & (1u << 2)) != 0) || (eff_oid == NUMERICOID);
 
 	ScopedTempMemoryContext tmp_ctx("yaap_arr_agg");
 	struct PackedSlice {
@@ -1635,9 +1642,9 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 					case PhysicalType::STRING:
 					{
 						const char *cp = static_cast<const char *>(p);
-						if (elem_oid == INTERVALOID)
+						if (eff_oid == INTERVALOID)
 							datums[i] = EncodeTemporalDatum(cp, len, true);
-						else if (elem_oid == TIMETZOID)
+						else if (eff_oid == TIMETZOID)
 							datums[i] = EncodeTemporalDatum(cp, len, false);
 						else
 							datums[i] = EncodeStringSlotDatum(spec, cp, len);
