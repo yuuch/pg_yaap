@@ -42,9 +42,7 @@ DeriveCrossSideConstantFilters(LogicalOperator *op)
 			visit(e.get());
 	};
 
-	if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto *join = static_cast<LogicalComparisonJoin *>(op);
@@ -60,7 +58,7 @@ DeriveCrossSideConstantFilters(LogicalOperator *op)
 			 join->join_type == JOIN_ANTI);
 		const bool can_derive_left =
 			(op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
-			!join->dependent &&
+			!join->IsDependent() &&
 			(join->join_type == JOIN_INNER || join->join_type == JOIN_RIGHT);
 		if (!can_derive_right && !can_derive_left)
 			return;

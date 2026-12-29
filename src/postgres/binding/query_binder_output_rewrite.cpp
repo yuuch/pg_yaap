@@ -315,8 +315,6 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 		}
 		case yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		{
 			auto *join = dynamic_cast<yaap::LogicalComparisonJoin *>(input);
 			const bool left_only_output = (join != nullptr) &&
@@ -686,9 +684,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			eff_input = SkipTransparentOperators(eff_input->children[2].get());
 			continue;
 		}
-		if ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 			eff_input->children.size() == 2 && eff_input->children[0] != nullptr)
 		{
 			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff_input);
@@ -863,8 +859,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							local_tables.insert(static_cast<const yaap::LogicalWindow *>(op)->table_index.index);
 							break;
 						case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-						case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-						case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 						{
 							const auto *join = static_cast<const yaap::LogicalComparisonJoin *>(op);
 							if (join->mark_index.has_value())
@@ -1047,8 +1041,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							rewrite_subplan_expr(e);
 						break;
 					case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-					case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-					case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 						for (auto &c : static_cast<yaap::LogicalComparisonJoin *>(op)->conditions)
 							rewrite_subplan_expr(c);
 						break;
@@ -1281,9 +1273,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 								: nullptr;
 							continue;
 						}
-						if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-							cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-							cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+						if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 						{
 							auto *join = static_cast<yaap::LogicalComparisonJoin *>(cur);
 							if ((join->join_type == yaap::JOIN_MARK ||
@@ -1328,9 +1318,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				continue;
 			}
 
-			if ((cur_op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				 cur_op->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				 cur_op->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 				cur_op->children.size() == 2 && cur_op->children[0] != nullptr)
 			{
 				auto *join = static_cast<yaap::LogicalComparisonJoin *>(cur_op);

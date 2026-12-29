@@ -205,8 +205,8 @@ BuildDependentJoin(QueryBinder &binder,
 		join_type = yaap::JOIN_SINGLE;
 	}
 
-	auto join = std::make_unique<yaap::LogicalDependentJoin>(join_type);
-	join->dependent = true;
+	auto join = std::make_unique<yaap::LogicalComparisonJoin>(
+		join_type, yaap::CorrelationMode::DEPENDENT);
 	join->invert_result = (join_type == yaap::JOIN_MARK) ? negated : false;
 	join->null_aware_mark = false;
 	join->children.push_back(std::move(left));
@@ -284,9 +284,8 @@ BuildDependentJoin(QueryBinder &binder,
 	}
 	else
 	{
-		join->dependent = false;
+		join->correlation_mode = yaap::CorrelationMode::NONE;
 		join->any_join = false;
-		join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 		if (subquery->sublink_name == "EXISTS" &&
 			join->conditions.empty() &&
 			join->children.size() == 2 &&
@@ -461,8 +460,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 				InjectSubqueryBranchGuard(ch, guard_expr);
 			return;
 		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		{
 			auto *j = static_cast<yaap::LogicalComparisonJoin *>(op.get());
 			if (j->join_type == yaap::JOIN_INNER && IsGuaranteedNonThrowingSubplan(op.get()))
@@ -793,12 +790,12 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				{
 					for (auto &cond : join->conditions)
 						cond = WrapFilterWithGuardCase(*guard_expr, std::move(cond));
-					if (join_plan->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+					if (join->IsDependent())
 					{
 						std::set<size_t> guard_left_tables;
 						CollectOutputTables(join_plan->children[0].get(), guard_left_tables);
 						if (!CollectColumnBindings(guard_expr.get(), guard_left_tables).empty())
-							static_cast<yaap::LogicalDependentJoin *>(join_plan.get())->has_branch_guard = true;
+							join->has_branch_guard = true;
 					}
 				}
 				expression = std::make_unique<yaap::BoundColumnRefExpression>(
@@ -885,8 +882,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					zero_col_root_guard = std::move(guard_expr);
 			}
 
-			auto join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
-			join->dependent = true;
+			auto join = std::make_unique<yaap::LogicalComparisonJoin>(
+				yaap::JOIN_SINGLE, yaap::CorrelationMode::DEPENDENT);
 			join->has_branch_guard = guard_has_outer_refs;
 			join->children.push_back(std::move(plan));
 			join->children.push_back(std::move(subquery_plan));
@@ -895,10 +892,9 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
 			if (join->correlated_columns.empty())
 			{
-				join->dependent = false;
+				join->correlation_mode = yaap::CorrelationMode::NONE;
 				join->any_join = false;
 				join->has_branch_guard = false;
-				join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 				if (zero_col_root_guard != nullptr &&
 					!yaap::IsSubplanProvablyAtMostOneRow(join->children[1].get()))
 				{
@@ -1273,8 +1269,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 					return true;
 				break;
 			case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 				if (check_list(static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions))
 					return true;
 				break;

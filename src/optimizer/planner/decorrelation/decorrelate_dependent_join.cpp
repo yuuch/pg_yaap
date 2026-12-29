@@ -232,9 +232,7 @@ FindDeepestCoveringSubtree(
 				}
 			}
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			if (plan->children.size() == 2) {
 				const auto *join = static_cast<const LogicalComparisonJoin *>(plan.get());
 				switch (join->join_type) {
@@ -277,21 +275,15 @@ bool
 DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<LogicalOperator> &plan,
 														 bool outer_or_anc_throwing)
 {
-	if (!plan || (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				  plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-				  plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return false;
 	}
 
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	auto *dependent_join = (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-							plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-		? static_cast<LogicalDependentJoin *>(plan.get())
-		: nullptr;
 	const bool allow_lateral_agg =
 		(join->join_type == JOIN_INNER || join->join_type == JOIN_LEFT) &&
 		join->conditions.empty();
-	if (!join->dependent ||
+	if (!join->IsDependent() ||
 		(join->join_type != JOIN_SINGLE && !allow_lateral_agg) ||
 		plan->children.size() != 2) {
 		return false;
@@ -395,9 +387,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 			return analyze_expression_list(get->filters);
 		}
 
-		if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 			auto *nested_join = static_cast<LogicalComparisonJoin *>(op);
 			return analyze_expression_list(nested_join->conditions);
 		}
@@ -463,7 +453,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 		correlation_inner_tables = std::move(rewritten_inner_tables);
 	}
 
-	bool all_outer_column_refs = (dependent_join != nullptr);
+	bool all_outer_column_refs = join->IsCorrelated();
 	for (const auto &correlation : correlations) {
 		if (!correlation.outer || correlation.outer->type != ExpressionType::BOUND_COLUMN_REF) {
 			all_outer_column_refs = false;
@@ -529,7 +519,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 				std::max<size_t>(1, static_cast<size_t>(std::ceil(correlated_distinct))));
 		}
 
-		dependent_join->correlated_columns = unique_outer_bindings;
+		join->correlated_columns = unique_outer_bindings;
 
 		auto delim_table_index = AllocateTableIndex();
 		auto delim_get = std::make_unique<LogicalDelimGet>(delim_table_index);
@@ -557,7 +547,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 			RestoreLiftedFiltersToChild(
 				aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
 			next_table_index_--;
-			dependent_join->correlated_columns.clear();
+			join->correlated_columns.clear();
 			return false;
 		}
 		const size_t target_cardinality = *target_subtree ? (*target_subtree)->estimated_cardinality : 0;
@@ -767,7 +757,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 		join->join_type = JOIN_LEFT;
 	}
 
-	FinalizeDecorrelatedJoinState(join, dependent_join, all_outer_column_refs);
+	FinalizeDecorrelatedJoinState(join, all_outer_column_refs);
 	return true;
 }
 
@@ -788,11 +778,10 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	};
 
 	bool left_already_rewritten = false;
-	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		plan->children.size() == 2) {
 		auto *join_check = static_cast<LogicalComparisonJoin *>(plan.get());
-		if (join_check->dependent) {
+		if (join_check->IsDependent()) {
 			plan->children[0] = Rewrite(
 				std::move(plan->children[0]), changed, child_anc_throwing(0));
 			left_already_rewritten = true;
@@ -836,9 +825,7 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 			std::move(plan->children[i]), changed, child_anc_throwing(i));
 	}
 
-	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
 			WrapZeroOnNullCountBindings(plan.get());
 		}
@@ -846,18 +833,14 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	}
 
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	auto *dependent_join = (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-							plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-		? static_cast<LogicalDependentJoin *>(plan.get())
-		: nullptr;
-	if (!join->dependent || plan->children.size() != 2) {
+	if (!join->IsDependent() || plan->children.size() != 2) {
 		if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
 			WrapZeroOnNullCountBindings(plan.get());
 		}
 		return plan;
 	}
 
-	const bool force_leaf_delim = (dependent_join != nullptr && dependent_join->has_branch_guard);
+	const bool force_leaf_delim = join->has_branch_guard;
 	const bool outer_or_anc_throwing =
 		base_anc_throwing || !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
 	const size_t orig_cond_count = join->conditions.size();
@@ -877,8 +860,7 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	}
 
 	auto try_flatten = [&]() -> bool {
-		if (plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-			plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		if (!join->IsCorrelated()) {
 			return false;
 		}
 		std::set<std::pair<size_t, size_t>> pending_zeros;
@@ -961,7 +943,7 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	const bool keep_delim =
 		subtree_has_delim_get(subtree_has_delim_get, plan->children[1].get()) ||
 		(join->join_type != JOIN_INNER && join->join_type != JOIN_LEFT);
-	FinalizeDecorrelatedJoinState(join, dependent_join, keep_delim);
+	FinalizeDecorrelatedJoinState(join, keep_delim);
 
 	MarkChanged(changed);
 	return plan;

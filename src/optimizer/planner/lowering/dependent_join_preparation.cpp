@@ -61,9 +61,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 			std::vector<std::unique_ptr<Expression>> local_hoisted;
 			SplitConjunctionList(exprs);
 			if (allow_top_throwing && op->children.size() == 1 && op->children[0] &&
-				(op->children[0]->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				 op->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				 op->children[0]->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+				op->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 				const auto *mj = static_cast<const LogicalComparisonJoin *>(op->children[0].get());
 				if (mj->join_type == JOIN_MARK && mj->mark_index.has_value() && !mj->invert_result &&
 					mj->children.size() == 2 &&
@@ -185,9 +183,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 					op->children[1].get(), exposed_left_tables, hoisted, false, saw_throwing_above);
 			}
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
 			if (j->join_type == JOIN_INNER && !j->null_aware_mark && !j->null_keys_match &&
 				op->children.size() == 2) {
@@ -224,7 +220,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 				}
 				const bool single_rhs_safe =
 					j->join_type != JOIN_SINGLE ||
-					(!j->dependent &&
+					(!j->IsDependent() &&
 					 IsSubplanProvablyAtMostOneRow(op->children[1].get()) &&
 					 IsSubplanGuaranteedNonThrowing(op->children[1].get(), true));
 				if (!cond_may_throw && single_rhs_safe) {
@@ -275,8 +271,6 @@ SubtreeNonProjectionReferencesAnyTable(const LogicalOperator *op,
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			if (check_list(static_cast<const LogicalComparisonJoin *>(op)->conditions))
 				return true;
 			break;
@@ -480,9 +474,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 														allow_top_throwing && !has_rem_filter,
 														saw_throwing_above || local_has_throwing);
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (op->children.size() != 2)
 				return false;
@@ -491,7 +483,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 					return false;
 			}
 			if (j->join_type == JOIN_SINGLE &&
-				!j->dependent &&
+				!j->IsDependent() &&
 				j->conditions.empty() &&
 				IsSubplanProvablyAtMostOneRow(op->children[1].get()) &&
 				IsSubplanGuaranteedNonThrowing(op->children[1].get(), true) &&
@@ -550,7 +542,7 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 			if (node->children.size() != 2 || !node->children[0] || !node->children[1]) {
 				return;
 			}
-			if (j->join_type == JOIN_SINGLE && !j->dependent && !j->mark_index.has_value() && j->conditions.empty()) {
+			if (j->join_type == JOIN_SINGLE && !j->IsDependent() && !j->mark_index.has_value() && j->conditions.empty()) {
 				HoistUncorrelatedSingleJoinsFromSpine(node->children[0],
 													  spine_root,
 													  outer_tables,
@@ -581,7 +573,7 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 				}
 				return;
 			}
-			if (j->join_type == JOIN_INNER && !j->dependent && !j->null_aware_mark) {
+			if (j->join_type == JOIN_INNER && !j->IsDependent() && !j->null_aware_mark) {
 				HoistUncorrelatedSingleJoinsFromSpine(node->children[0],
 													  spine_root,
 													  outer_tables,
@@ -633,8 +625,6 @@ CollectThrowingPredicateBindings(const LogicalOperator *op, std::set<BindingKey>
 				scan_pred(scan_pred, e.get());
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
 				scan_pred(scan_pred, e.get());
 			break;
@@ -743,7 +733,7 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			return;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
-			if (j->dependent || op->children.size() != 2) return;
+			if (j->IsDependent() || op->children.size() != 2) return;
 			if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,
@@ -787,18 +777,14 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 	const bool base_anc_throwing =
 		ancestor_has_throwing || OperatorLocalConditionMayThrow(plan.get());
 
-	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
 		const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
 		PrepareDependentJoinsForDecorrelationImpl(
 			plan->children[0], ancestor_outer_tables, throwing_pred_bindings, replacements, changed,
 			ChildAncestorMayThrow(plan.get(), 0, base_anc_throwing));
 		std::set<size_t> child_outer_tables = ancestor_outer_tables;
-		if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-			j->dependent) {
+		if (j->IsCorrelated()) {
 			CollectExposedOutputTables(plan->children[0].get(), child_outer_tables);
 		}
 		PrepareDependentJoinsForDecorrelationImpl(
@@ -820,28 +806,28 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		}
 	}
 
-	if (plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
 		return;
 	}
 
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (!join->dependent) {
+	if (!join->IsDependent()) {
 		return;
 	}
 
 	if (SimplifySemiAntiMarkJoinNode(plan)) {
 		changed = true;
-		if (!plan || plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		if (!plan || plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 			return;
 		}
 		join = static_cast<LogicalComparisonJoin *>(plan.get());
-		if (!join->dependent) {
+		if (!join->IsDependent()) {
 			return;
 		}
 	}
 
-	auto *dependent_join = static_cast<LogicalDependentJoin *>(plan.get());
+	auto *dependent_join = join;
 	std::set<size_t> exposed_left_tables;
 	CollectExposedOutputTables(plan->children[0].get(), exposed_left_tables);
 	std::set<size_t> hoistable_outer_tables = ancestor_outer_tables;
@@ -954,7 +940,7 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 	if (!dependent_join->has_branch_guard &&
 		join->join_type != JOIN_MARK &&
 		!SubtreeReferencesAnyTable(plan->children[1].get(), exposed_left_tables)) {
-		join->dependent = false;
+		join->correlation_mode = CorrelationMode::NONE;
 		dependent_join->correlated_columns.clear();
 		if (join->join_type == JOIN_INNER && join->conditions.empty()) {
 			auto cp = std::make_unique<LogicalCrossProduct>();
@@ -964,8 +950,6 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 			cp->children.push_back(std::move(plan->children[0]));
 			cp->children.push_back(std::move(plan->children[1]));
 			plan = std::move(cp);
-		} else {
-			plan->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 		}
 		changed = true;
 	}

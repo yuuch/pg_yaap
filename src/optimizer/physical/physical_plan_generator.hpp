@@ -26,7 +26,6 @@ private:
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalExpandRows &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalWindow &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalComparisonJoin &op);
-	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDependentJoin &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDelimGet &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalMaterializedCTE &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalRecursiveCTE &op);

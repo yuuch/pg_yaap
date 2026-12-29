@@ -108,14 +108,12 @@ bool CanPushDownDelimGet(const LogicalOperator* node,
             }
             return CanPushDownDelimGet(node->children[0].get(), false, outer_tables);
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             const auto* join = static_cast<const LogicalComparisonJoin*>(node);
             if (join->children.size() != 2) {
                 return false;
             }
-            if (join->dependent) {
+            if (join->IsDependent()) {
                 if (join->join_type == JOIN_RIGHT || join->join_type == JOIN_FULL) {
                     return false;
                 }
@@ -179,14 +177,13 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
     out_zero_counts.clear();
     out_empty_fallbacks.clear();
     if (!plan ||
-        (plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-         plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+        plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
         plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
         return false;
     }
 
-    auto* dependent_join = static_cast<LogicalDependentJoin*>(plan.get());
-    if (!dependent_join->dependent) {
+    auto* dependent_join = static_cast<LogicalComparisonJoin*>(plan.get());
+    if (!dependent_join->IsDependent()) {
         return false;
     }
     if (dependent_join->join_type == JOIN_MARK && !dependent_join->conditions.empty()) {
@@ -875,15 +872,13 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     }
                     return push_down(node->children[0], false, out_delim_bindings);
                 }
-                case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-                case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-                case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+                case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
                     auto* join = static_cast<LogicalComparisonJoin*>(node.get());
                     if (join->children.size() != 2) {
                         return false;
                     }
-                    if (join->dependent) {
-                        auto* dep = static_cast<LogicalDependentJoin*>(node.get());
+                    if (join->IsDependent()) {
+                        auto* dep = join;
                         if (!push_down(dep->children[0], false, out_delim_bindings)) {
                             return false;
                         }
@@ -1161,9 +1156,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     dependent_join->correlated_columns.push_back(od.binding);
                 }
                 dependent_join->conditions.clear();
-                dependent_join->dependent = false;
+                dependent_join->correlation_mode = CorrelationMode::DELIM;
                 dependent_join->null_keys_match = false;
-                plan->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
                 return true;
             }
         }
@@ -1261,9 +1255,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
         dependent_join->conditions.push_back(
             MakeBoundComparison("=", std::move(lref), std::move(rref)));
     }
-    dependent_join->dependent = false;
+    dependent_join->correlation_mode = CorrelationMode::DELIM;
     dependent_join->null_keys_match = true;
-    plan->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
 
     if (!post_inner_filters.empty()) {
         auto outer_filter = std::make_unique<LogicalFilter>();

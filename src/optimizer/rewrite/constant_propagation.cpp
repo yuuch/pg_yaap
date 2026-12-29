@@ -225,9 +225,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 			lm.insert(rm.begin(), rm.end());
 			return lm;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			if (op->children.size() != 2)
 				return {};
 			auto *j = static_cast<LogicalComparisonJoin *>(op);

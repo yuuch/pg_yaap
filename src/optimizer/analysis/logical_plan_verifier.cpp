@@ -410,9 +410,7 @@ ComputeLogicalPositionalWidth(const LogicalOperator &op) noexcept
 				? (ComputeLogicalPositionalWidth(*op.children[0]) +
 				   ComputeLogicalPositionalWidth(*op.children[1]))
 				: 0;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
 			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
 				return 0;
@@ -843,15 +841,12 @@ VerifyNode(const LogicalOperator &op,
 				out[kv.first] = kv.second;
 			return out;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalJoin expects two non-null children");
 			const bool allow_dep = (ctx.opts.level == InvariantLevel::Always);
-			if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || join.dependent) &&
-				!allow_dep)
+			if (join.IsDependent() && !allow_dep)
 			{
 				ThrowInvariant(ctx.stage_name,
 							   "unresolved dependent join survived past logical normalization");
@@ -861,23 +856,21 @@ VerifyNode(const LogicalOperator &op,
 
 			BindingTypeMap left_avail = VerifyNode(*op.children[0], ctx, outer_avail);
 			BindingTypeMap right_avail;
-			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+			if (join.IsDependent())
 			{
-				const auto &dep_join = static_cast<const LogicalDependentJoin &>(op);
 				BindingTypeMap dep_outer = outer_avail;
 				for (const auto &kv : left_avail)
 					dep_outer[kv.first] = kv.second;
 				DelimScopeFrame frame;
 				frame.left_avail = left_avail;
-				frame.corr_width = dep_join.correlated_columns.size();
+				frame.corr_width = join.correlated_columns.size();
 				frame.is_dependent_join = true;
 				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
 				right_avail = VerifyNode(*op.children[1], ctx, dep_outer);
 			}
-			else if (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			else if (join.IsDelim())
 			{
-				const auto &delim_join = static_cast<const LogicalDependentJoin &>(op);
-				for (const auto &cb : delim_join.correlated_columns)
+				for (const auto &cb : join.correlated_columns)
 				{
 					const BindingKey bk = ToBindingKey(cb);
 					if (left_avail.count(bk) == 0 &&
@@ -890,7 +883,7 @@ VerifyNode(const LogicalOperator &op,
 				}
 				DelimScopeFrame frame;
 				frame.left_avail = left_avail;
-				frame.corr_width = delim_join.correlated_columns.size();
+				frame.corr_width = join.correlated_columns.size();
 				frame.is_dependent_join = false;
 				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
 				right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
@@ -1477,12 +1470,10 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto &j = static_cast<const LogicalComparisonJoin &>(op);
 			HashMixU64(h, static_cast<uint64_t>(j.join_type));
-			HashMixU64(h, j.dependent ? 1ULL : 0ULL);
+			HashMixU64(h, static_cast<uint64_t>(j.correlation_mode));
 			HashMixU64(h, j.convert_mark_to_semi ? 1ULL : 0ULL);
 			HashMixU64(h, j.invert_result ? 1ULL : 0ULL);
 			HashMixU64(h, j.null_keys_match ? 1ULL : 0ULL);
@@ -1491,16 +1482,11 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			HashMixU64(h, j.conditions.size());
 			for (const auto &c : j.conditions)
 				HashExpression(c.get(), h);
-			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-			{
-				const auto &dj = static_cast<const LogicalDependentJoin &>(op);
-				HashMixU64(h, dj.any_join ? 1ULL : 0ULL);
-				HashMixU64(h, dj.has_branch_guard ? 1ULL : 0ULL);
-				HashMixU64(h, dj.correlated_columns.size());
-				for (const auto &cb : dj.correlated_columns)
-					HashBinding(cb, h);
-			}
+			HashMixU64(h, j.any_join ? 1ULL : 0ULL);
+			HashMixU64(h, j.has_branch_guard ? 1ULL : 0ULL);
+			HashMixU64(h, j.correlated_columns.size());
+			for (const auto &cb : j.correlated_columns)
+				HashBinding(cb, h);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -1634,10 +1620,6 @@ LogicalOpTypeLabel(LogicalOperatorType type) noexcept
 			return "LogicalFilter";
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 			return "LogicalComparisonJoin";
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			return "LogicalDependentJoin";
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			return "LogicalDelimJoin";
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			return "LogicalDelimGet";
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
@@ -1738,21 +1720,19 @@ FormatLogicalNode(const LogicalOperator &op, size_t depth, std::string &out)
 			out += " [exprs=" + std::to_string(f.expressions.size()) + "]";
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto &j = static_cast<const LogicalComparisonJoin &>(op);
 			out += " [type=";
 			out += JoinTypeLabel(j.join_type);
+			if (j.IsDependent())
+				out += " mode=DEPENDENT";
+			else if (j.IsDelim())
+				out += " mode=DELIM";
 			out += " conds=" + std::to_string(j.conditions.size());
 			if (j.mark_index.has_value())
 				out += " mark=" + std::to_string(j.mark_index->index);
-			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-			{
-				const auto &dj = static_cast<const LogicalDependentJoin &>(op);
-				out += " corr=" + std::to_string(dj.correlated_columns.size());
-			}
+			if (!j.correlated_columns.empty())
+				out += " corr=" + std::to_string(j.correlated_columns.size());
 			out += "]";
 			break;
 		}

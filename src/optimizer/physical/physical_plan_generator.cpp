@@ -190,10 +190,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
 			return CreatePlan(static_cast<LogicalSetOperation &>(op));
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 			return CreatePlan(static_cast<LogicalComparisonJoin &>(op));
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			return CreatePlan(static_cast<LogicalDependentJoin &>(op));
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			return CreatePlan(static_cast<LogicalDependentJoin &>(op));
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			return CreatePlan(static_cast<LogicalDelimGet &>(op));
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
@@ -488,7 +484,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 		std::vector<Expression *>{},
 		op.estimated_cardinality);
 	hash_join->conditions = hash_join->OwnExpressions(op.conditions);
-	hash_join->dependent = op.dependent;
+	hash_join->dependent = op.IsDependent();
 	hash_join->mark_index = op.mark_index;
 	hash_join->mark_inverted = op.invert_result;
 	hash_join->null_keys_match = op.null_keys_match;
@@ -512,17 +508,12 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 			"mark",
 			core::LogicalType::Boolean()});
 	}
-	FinalizePhysicalHashJoinExecMode(*hash_join);
-	return hash_join;
-}
-
-std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDependentJoin &op) {
-	auto physical = CreatePlan(static_cast<LogicalComparisonJoin &>(op));
-	auto *hash_join = static_cast<PhysicalHashJoin *>(physical.get());
+	if (!op.IsCorrelated()) {
+		FinalizePhysicalHashJoinExecMode(*hash_join);
+		return hash_join;
+	}
 	hash_join->correlated_columns = op.correlated_columns;
 	hash_join->delim_join = LogicalJoinRequiresDelim(op);
-	hash_join->mark_index = op.mark_index;
-	hash_join->mark_inverted = op.invert_result;
 	FinalizePhysicalHashJoinExecMode(*hash_join);
 	if (hash_join->delim_join &&
 		hash_join->children.size() == 2 &&
@@ -536,7 +527,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 							  delim_idx,
 							  hash_join->correlated_columns);
 	}
-	return physical;
+	return hash_join;
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDelimGet &op) {

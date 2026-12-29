@@ -284,7 +284,7 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 		proj_child->children[0] && proj_child->children[1] &&
 		(proj_child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
 		 (proj_child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		  !static_cast<const LogicalComparisonJoin *>(proj_child)->dependent &&
+		  !static_cast<const LogicalComparisonJoin *>(proj_child)->IsDependent() &&
 		  static_cast<const LogicalComparisonJoin *>(proj_child)->join_type == JOIN_INNER)))
 	{
 		proj_over_inner_or_cross = true;
@@ -482,9 +482,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 	for (auto &child : plan->children)
 		child = Rewrite(std::move(child));
 
-	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		plan = PushJoinConditionFilters(join_ctx, std::move(plan));
 	}
@@ -523,9 +521,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 	if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
 		return PushIntoCrossProduct(std::move(plan));
 
-	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		child->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		child->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		return PushFilterIntoComparisonJoin(join_ctx, std::move(plan));
 	}

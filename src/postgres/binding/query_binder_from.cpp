@@ -100,8 +100,8 @@ QueryBinder::BindFromExprList(::List *fromlist)
 			auto corr = CollectCorrelatedColumnsFromPlan(child.get(), left_tables);
 			if (!corr.empty())
 			{
-				auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-				dep->dependent = true;
+				auto dep = std::make_unique<yaap::LogicalComparisonJoin>(
+					yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 				dep->correlated_columns = std::move(corr);
 				dep->children.push_back(std::move(left_child));
 				dep->children.push_back(std::move(child));
@@ -742,8 +742,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 		{
 			if (jt != yaap::JOIN_INNER && jt != yaap::JOIN_LEFT)
 				throw yaap::UnsupportedQueryException("Unsupported LATERAL join type");
-			auto join_op = std::make_unique<yaap::LogicalDependentJoin>(jt);
-			join_op->dependent = true;
+			auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(
+				jt, yaap::CorrelationMode::DEPENDENT);
 			join_op->correlated_columns = std::move(corr);
 			join_op->children.push_back(std::move(left_child));
 			join_op->children.push_back(std::move(right_child));

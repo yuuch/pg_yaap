@@ -87,9 +87,7 @@ AccumulatePlanShapeFlags(const LogicalOperator *op, PlanShapeFlags &f) noexcept
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 			f.has_join_or_cross = true;
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			f.has_join_or_cross = true;
 			const auto &j = static_cast<const LogicalComparisonJoin &>(*op);
 			if (!j.conditions.empty()) {

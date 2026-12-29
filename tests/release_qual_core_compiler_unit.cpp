@@ -1989,9 +1989,7 @@ TestKernelReviewOptimizerFixes()
 		dg->outer_bindings = {
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
 
-		auto delim_join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		delim_join->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
-		delim_join->dependent = false;
+		auto delim_join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DELIM);
 		delim_join->correlated_columns = {
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
 		delim_join->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "outer_delim", 2, 0, "dg"));
@@ -2589,8 +2587,7 @@ TestSqlsmithBugfixRegressions()
 		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(115, "115"));
 		lim->children.push_back(std::move(inner_proj));
 
-		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		dep->dependent = true;
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		dep->children.push_back(std::move(outer_g));
 		dep->children.push_back(std::move(lim));
@@ -3000,8 +2997,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		inner_lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(20, "20"));
 		inner_lim->children.push_back(std::move(inner_proj));
 
-		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		dep->dependent = true;
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}});
 		dep->children.push_back(std::move(outer_g));
@@ -3042,7 +3038,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 			{
 				const auto *cur = st.back();
 				st.pop_back();
-				if (cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					static_cast<const yaap::LogicalComparisonJoin *>(cur)->IsDependent())
 					out_dep = true;
 				if (cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_GET)
 				out_dg = true;
@@ -3168,8 +3165,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 			inner_proj->output_names = {"v"};
 			inner_proj->children.push_back(std::move(corr_flt));
 
-			auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-			dep->dependent = true;
+			auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 			dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 			dep->children.push_back(std::move(outer_g));
 			dep->children.push_back(std::move(inner_proj));
@@ -3318,9 +3314,7 @@ TestSqlsmithRun49334757102Remediation()
 		 * throwing filter referencing only left_driver + S1 + S2 pushes onto left_driver. */
 		auto left_drv = make_int_get(1, "delim_drv", 1);
 		auto lat_rhs = make_int_get(2, "lat_rhs", 1);
-		auto delim_j = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		delim_j->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
-		delim_j->dependent = false;
+		auto delim_j = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DELIM);
 		delim_j->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		delim_j->children.push_back(std::move(left_drv));
@@ -3371,7 +3365,8 @@ TestSqlsmithRun49334757102Remediation()
 
 		yaap::SingleJoinPlacement sjp;
 		auto out = sjp.Optimize(std::move(top_flt));
-		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			   static_cast<const yaap::LogicalComparisonJoin *>(out.get())->IsDelim());
 		/* S2 -> S1 + outer_pred must now sit inside DELIM_JOIN->children[0] */
 		assert(out->children[0] != nullptr &&
 			   out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
@@ -3436,8 +3431,7 @@ TestSqlsmithRun49334757102Remediation()
 			"sub_proj", "d0", LogicalType::Integer()));
 		dist->children.push_back(std::move(sub_proj));
 
-		auto dep_semi = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SEMI);
-		dep_semi->dependent = true;
+		auto dep_semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI, yaap::CorrelationMode::DEPENDENT);
 		dep_semi->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		dep_semi->children.push_back(std::move(outer_g));
@@ -3552,8 +3546,7 @@ TestSqlsmithRun49334757102Remediation()
 		lat_flt->expressions.push_back(std::move(corr_eq));
 		lat_flt->children.push_back(std::move(lat_inner));
 
-		auto nested_dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		nested_dep->dependent = true;
+		auto nested_dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		nested_dep->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}});
 		nested_dep->children.push_back(std::move(lat_drv));
@@ -4561,8 +4554,7 @@ TestOptimizerArchitectureRefactorInvariants()
 				"count", cnt_fn, false, LogicalType::Bigint()));
 			inner_agg->children.push_back(std::move(corr_flt));
 
-			auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
-			dep->dependent = true;
+			auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE, yaap::CorrelationMode::DEPENDENT);
 			dep->correlated_columns = {
 				yaap::ColumnBinding{yaap::TableIndex{310}, yaap::ProjectionIndex{0}},
 				yaap::ColumnBinding{yaap::TableIndex{311}, yaap::ProjectionIndex{0}},
@@ -4779,9 +4771,7 @@ TestOptimizerArchitectureRefactorInvariants()
 			"hidden_i", "hidden_i_0", LogicalType::Integer()));
 		inner_agg->children.push_back(std::move(hidden_inner_s));
 
-		auto delim_j = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_LEFT);
-		delim_j->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
-		delim_j->dependent = false;
+		auto delim_j = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT, yaap::CorrelationMode::DELIM);
 		/* Valid outer = exposed_right condition */
 		delim_j->conditions.push_back(yaap::MakeBoundComparison(
 			"=",
@@ -5619,8 +5609,7 @@ TestSqlsmithRun49589314924Remediation()
 		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(96, "96"));
 		lim->children.push_back(std::move(inner_proj));
 
-		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		dep->dependent = true;
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
 		dep->children.push_back(std::move(outer_g));
 		dep->children.push_back(std::move(lim));
@@ -6325,8 +6314,7 @@ TestPhysicalPlanValidatorUnsupportedVsInvariant()
 			std::make_unique<yaap::BoundColumnRefExpression>(
 				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
 				"outer_t", "x", LogicalType::Integer())));
-		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
-		dep->dependent = true;
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE, yaap::CorrelationMode::DEPENDENT);
 		dep->children.push_back(std::move(outer));
 		dep->children.push_back(std::move(inner));
 
@@ -6633,9 +6621,7 @@ TestSqlsmithRuns50778731128And50844617547Remediation()
 							assert(child_tables.count(t) != 0);
 					}
 				}
-				else if (op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-						 op->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-						 op->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+				else if (op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 				{
 					for (const auto &jc : static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions)
 					{
@@ -8730,8 +8716,7 @@ TestSqlsmithRun52136697312Remediation()
 			"sample_0", "c2", LogicalType::Integer()));
 		lat_proj->children.push_back(std::move(dummy));
 
-		auto inner_dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		inner_dep->dependent = true;
+		auto inner_dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		inner_dep->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{2}});
 		inner_dep->children.push_back(std::move(rj));
@@ -8748,8 +8733,7 @@ TestSqlsmithRun52136697312Remediation()
 				"subq_1", "c2", LogicalType::Integer())));
 		flt->children.push_back(std::move(inner_dep));
 
-		auto mark = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_MARK);
-		mark->dependent = true;
+		auto mark = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK, yaap::CorrelationMode::DEPENDENT);
 		mark->mark_index = yaap::TableIndex{6};
 		mark->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}});
@@ -8791,8 +8775,7 @@ TestSqlsmithRun52136697312Remediation()
 			"sample_2", "c0", LogicalType::Integer()));
 		lat_proj->children.push_back(std::move(lat_get));
 
-		auto inner_dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		inner_dep->dependent = true;
+		auto inner_dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DEPENDENT);
 		inner_dep->correlated_columns.push_back(
 			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}});
 		inner_dep->children.push_back(std::move(ij));
@@ -8806,8 +8789,7 @@ TestSqlsmithRun52136697312Remediation()
 			"subq_1", "c0", LogicalType::Integer()));
 		top_proj->children.push_back(std::move(inner_dep));
 
-		auto mark = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_MARK);
-		mark->dependent = true;
+		auto mark = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK, yaap::CorrelationMode::DEPENDENT);
 		mark->mark_index = yaap::TableIndex{13};
 		mark->children.push_back(std::move(outer));
 		mark->children.push_back(std::move(top_proj));
@@ -8860,9 +8842,7 @@ TestSqlsmithRun52136697312Remediation()
 		cp->children.push_back(std::move(delim));
 		cp->children.push_back(std::move(inner_lim));
 
-		auto dj = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
-		dj->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
-		dj->dependent = false;
+		auto dj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER, yaap::CorrelationMode::DELIM);
 		dj->null_keys_match = true;
 		dj->correlated_columns = {
 			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}}};
@@ -8890,7 +8870,8 @@ TestSqlsmithRun52136697312Remediation()
 		yaap::FilterPushdown fp;
 		auto out = fp.Optimize(std::move(flt));
 		assert(out != nullptr);
-		assert(out->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		assert(out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			   static_cast<const yaap::LogicalComparisonJoin *>(out.get())->IsDelim());
 		assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 		const auto *pushed_flt = static_cast<const yaap::LogicalFilter *>(out->children[0].get());
 		assert(pushed_flt->children.size() == 1 &&
@@ -9048,8 +9029,7 @@ TestOptimizerAuditReviews1And2Remediation()
 		cp->children.push_back(std::move(left_a));
 		cp->children.push_back(std::move(right_dist));
 
-		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SEMI);
-		dep->dependent = true;
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI, yaap::CorrelationMode::DEPENDENT);
 		dep->correlated_columns = {
 			yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{0}},
 			yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{1}},
@@ -9079,8 +9059,7 @@ TestOptimizerAuditReviews1And2Remediation()
 						if (refs.count(12) != 0 && refs.size() >= 2)
 							found_table_12_predicate = true;
 					}
-				} else if (op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-						   op->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+				} else if (op->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 					for (const auto &e : static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions) {
 						std::set<size_t> refs;
 						yaap::CollectReferencedTables(e.get(), refs);
@@ -9287,9 +9266,7 @@ TestOptimizerAuditReviews1And2Remediation()
 			agg->expressions.push_back(std::move(mx));
 			agg->children.push_back(std::move(inner_ij));
 
-			auto dm = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_MARK);
-			dm->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
-			dm->dependent = false;
+			auto dm = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK, yaap::CorrelationMode::DELIM);
 			dm->mark_index = yaap::TableIndex{66};
 			dm->convert_mark_to_semi = false;
 			dm->null_aware_mark = null_aware;
@@ -9316,7 +9293,8 @@ TestOptimizerAuditReviews1And2Remediation()
 		size_t next_tid = 80;
 		auto plan_na = build_delim_mark_plan(/*null_aware=*/true);
 		assert(!yaap::TryRewriteDelimScaleInvariantAgg(plan_na, plan_na, next_tid));
-		assert(plan_na->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		assert(plan_na->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			   static_cast<const yaap::LogicalComparisonJoin *>(plan_na.get())->IsDelim());
 
 		auto plan_proj_mark = build_delim_mark_plan(/*null_aware=*/false);
 		assert(yaap::TryRewriteDelimScaleInvariantAgg(plan_proj_mark, plan_proj_mark, next_tid));
@@ -9473,7 +9451,6 @@ TestOptimizerVerificationAndPassControls()
 	using yaap::LogicalComparisonJoin;
 	using yaap::LogicalCTERef;
 	using yaap::LogicalDelimGet;
-	using yaap::LogicalDependentJoin;
 	using yaap::LogicalGet;
 	using yaap::LogicalMaterializedCTE;
 	using yaap::LogicalOperator;
@@ -9588,7 +9565,7 @@ TestOptimizerVerificationAndPassControls()
 
 	/* 7. Unresolved LogicalDependentJoin rejected at Executable level, allowed at Always level */
 	{
-		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT, yaap::CorrelationMode::DEPENDENT);
 		dep->children.push_back(make_get(60, "outer_t", 1));
 		dep->children.push_back(make_get(61, "inner_t", 1));
 		expect_verify_throws(*dep);
@@ -9681,7 +9658,7 @@ TestOptimizerVerificationAndPassControls()
 	/* 10. DataFusion-inspired InvariantLevel, Root Schema Conservation, and LogicalPlanSignature */
 	{
 		/* (a) InvariantLevel::Always allows dependent joins; Executable rejects them */
-		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		auto dep = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT, yaap::CorrelationMode::DEPENDENT);
 		dep->children.push_back(make_get(80, "outer_df", 1));
 		dep->children.push_back(make_get(81, "inner_df", 1));
 
@@ -9771,9 +9748,7 @@ TestOptimizerVerificationAndPassControls()
 	{
 		/* (a) LogicalDelimJoin + LogicalDelimGet: valid outer_bindings pass, dangling outer_bindings rejected */
 		auto build_delim_plan = [&](size_t outer_ref_tid) {
-			auto dj = std::make_unique<LogicalDependentJoin>(yaap::JOIN_SEMI);
-			dj->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
-			dj->dependent = false;
+			auto dj = std::make_unique<LogicalComparisonJoin>(yaap::JOIN_SEMI, yaap::CorrelationMode::DELIM);
 			dj->correlated_columns = {ColumnBinding{TableIndex{200}, ProjectionIndex{0}}};
 			dj->children.push_back(make_get(200, "delim_lhs", 2));
 

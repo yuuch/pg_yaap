@@ -220,8 +220,6 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 			if (op.children.size() != 2)
 				return;
@@ -260,7 +258,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				auto &join = static_cast<LogicalComparisonJoin &>(op);
 				if (join.join_type == JOIN_SINGLE && !join.mark_index.has_value() && right_required.empty())
 				{
-					const bool is_delim = (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+					const bool is_delim = join.IsDelim();
 					const std::set<size_t> owned_outer =
 						is_delim ? left_tables : std::set<size_t>{};
 					if (!SubtreeHasExternalDelimGet(op.children[1].get(), owned_outer) &&
@@ -304,21 +302,16 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				}
 			}
 
-			if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 			{
 				auto &join = static_cast<LogicalComparisonJoin &>(op);
 				std::set<BindingKey> cond_bindings;
 				CollectExpressionListBindings(join.conditions, cond_bindings);
 				AddBindingsForTables(cond_bindings, left_tables, left_required);
 				AddBindingsForTables(cond_bindings, right_tables, right_required);
-				if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					 op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-					!join.dependent)
+				if (join.IsDelim())
 				{
-					auto &dependent = static_cast<LogicalDependentJoin &>(op);
-					for (const auto &binding : dependent.correlated_columns)
+					for (const auto &binding : join.correlated_columns)
 						left_required.insert(ToBindingKey(binding));
 				}
 			}
@@ -335,10 +328,10 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				std::set<BindingKey> surviving_right_refs;
 				CollectSubtreeBindings(op.children[1].get(), surviving_right_refs);
 				AddBindingsForTables(surviving_right_refs, left_tables, left_required);
-				if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-					static_cast<LogicalComparisonJoin &>(op).dependent)
+				if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					static_cast<LogicalComparisonJoin &>(op).IsDependent())
 				{
-					auto &dependent = static_cast<LogicalDependentJoin &>(op);
+					auto &dependent = static_cast<LogicalComparisonJoin &>(op);
 					dependent.correlated_columns.erase(
 						std::remove_if(dependent.correlated_columns.begin(),
 									   dependent.correlated_columns.end(),
@@ -664,9 +657,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			for (auto &ch : op->children)
 				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			const bool right_hidden =
 				(j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);

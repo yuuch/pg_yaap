@@ -50,9 +50,7 @@ CollectOutputTables(const LogicalOperator *op, std::set<size_t> &table_indexes)
 			if (op->type == LogicalOperatorType::LOGICAL_WINDOW)
 				table_indexes.insert(static_cast<const LogicalWindow *>(op)->table_index.index);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value())
 				table_indexes.insert(join->mark_index->index);
@@ -143,9 +141,7 @@ CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out)
 			for (const auto &ch : op->children)
 				CollectExposedOutputTables(ch.get(), out);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (!join->children.empty() && join->children[0])
 				CollectExposedOutputTables(join->children[0].get(), out);
@@ -545,9 +541,7 @@ FindMaxTableIndex(const LogicalOperator *op) noexcept
 			bump(ref->cte_index);
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value())
 				bump(*join->mark_index);

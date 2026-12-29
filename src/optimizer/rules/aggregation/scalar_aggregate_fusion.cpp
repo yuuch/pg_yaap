@@ -884,7 +884,7 @@ IsUnconditionalSingleJoin(const LogicalOperator *op) noexcept
 	}
 	const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 	return join->join_type == JOIN_SINGLE &&
-		   !join->dependent &&
+		   !join->IsDependent() &&
 		   !join->mark_index.has_value() &&
 		   !join->null_keys_match &&
 		   join->conditions.empty();
@@ -934,7 +934,7 @@ TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator> &root,
 				else
 				{
 					auto j = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
-					j->dependent = false;
+					j->correlation_mode = CorrelationMode::NONE;
 					j->estimated_cardinality = base_card;
 					j->children.push_back(std::move(acc));
 					j->children.push_back(std::move(br));

@@ -100,15 +100,13 @@ SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 			}
 			return plan;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			if (plan->children.size() != 2 || !plan->children[0] || !plan->children[1])
 				return plan;
 			auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
 
 			if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				!join->dependent &&
+				!join->IsDependent() &&
 				!active_filters.empty() &&
 				(join->join_type == JOIN_LEFT ||
 				 join->join_type == JOIN_RIGHT ||
@@ -144,7 +142,7 @@ SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 
 			std::vector<std::unique_ptr<Expression>> left_active;
 			std::vector<std::unique_ptr<Expression>> right_active;
-			const bool forward_conds = !join->dependent && !join->null_keys_match;
+			const bool forward_conds = !join->IsDependent() && !join->null_keys_match;
 
 			switch (join->join_type)
 			{
@@ -189,7 +187,7 @@ SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 
 			if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 				join->join_type == JOIN_INNER &&
-				!join->dependent &&
+				!join->IsDependent() &&
 				!join->null_keys_match &&
 				join->conditions.empty())
 			{

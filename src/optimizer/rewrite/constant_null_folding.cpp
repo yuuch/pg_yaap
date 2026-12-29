@@ -215,9 +215,7 @@ CollectUnsafeSingleJoinTables(const LogicalOperator *op, std::set<size_t> &out)
 {
 	if (!op)
 		return;
-	if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		op->children.size() >= 2)
 	{
 		const auto *j = static_cast<const LogicalComparisonJoin *>(op);
@@ -764,9 +762,7 @@ FoldConstantNullExpressionsInSubtree(LogicalOperator *op,
 			for (auto &e : static_cast<LogicalProjection *>(op)->expressions)
 				FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, unsafe_single_tables);
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
 			if (j->join_type == JOIN_INNER && !j->null_aware_mark && !j->null_keys_match)
 			{
@@ -962,8 +958,6 @@ ReplaceWindowColumnRefsInSubtree(
 				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			for (auto &e : static_cast<LogicalComparisonJoin *>(op)->conditions)
 				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
 			break;

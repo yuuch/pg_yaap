@@ -153,8 +153,6 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 			return statistics_helper_.ExtractLeafStats(plan, &cte_stats_);
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 			if (plan.children.size() != 2 || !plan.children[0] || !plan.children[1])
 			{
@@ -168,9 +166,8 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 				return stats;
 			}
 			RelationStats left_stats = Rewrite(*plan.children[0]);
-			if (plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-				((plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				  plan.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) &&
+			if (plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+				(static_cast<const LogicalComparisonJoin &>(plan).IsDelim() ||
 				 static_cast<const LogicalComparisonJoin &>(plan).join_type == JOIN_SINGLE))
 			{
 				stats_detail::CapDelimGetCardinality(plan.children[1].get(), left_stats.cardinality);

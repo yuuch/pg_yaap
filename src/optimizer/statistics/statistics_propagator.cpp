@@ -818,9 +818,7 @@ RelationStatisticsHelper::EstimateBinaryJoinCardinality(const LogicalOperator &o
 	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
 		return SaturatingCardinalityMul(left_stats.cardinality, right_stats.cardinality);
 
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		return op.estimated_cardinality;
 	}
@@ -831,7 +829,7 @@ RelationStatisticsHelper::EstimateBinaryJoinCardinality(const LogicalOperator &o
 	for (const auto &condition : join.conditions)
 		conditions.push_back(condition.get());
 
-	if (join.dependent || join.join_type != JOIN_INNER)
+	if (join.IsDependent() || join.join_type != JOIN_INNER)
 	{
 		size_t estimated_cardinality = left_stats.cardinality;
 		if (join.join_type == JOIN_MARK)
@@ -863,10 +861,9 @@ RelationStatisticsHelper::PropagateOuterCardinalityToDelimGets(LogicalOperator &
 {
 	if (join_op.children.size() != 2 || !join_op.children[0] || !join_op.children[1])
 		return;
-	if (join_op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN &&
-		!((join_op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		   join_op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) &&
-		  static_cast<const LogicalComparisonJoin &>(join_op).join_type == JOIN_SINGLE))
+	if (join_op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		(!static_cast<const LogicalComparisonJoin &>(join_op).IsDelim() &&
+		 static_cast<const LogicalComparisonJoin &>(join_op).join_type != JOIN_SINGLE))
 	{
 		return;
 	}
@@ -883,10 +880,9 @@ RelationStatisticsHelper::RecomputeBinaryOperatorCardinality(LogicalOperator &op
 
 	RelationStats left_stats = Extract(*op.children[0]);
 	if (cap_delim_rhs &&
-		(op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-		 ((op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		   op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) &&
-		  static_cast<const LogicalComparisonJoin &>(op).join_type == JOIN_SINGLE)))
+		op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		(static_cast<const LogicalComparisonJoin &>(op).IsDelim() ||
+		 static_cast<const LogicalComparisonJoin &>(op).join_type == JOIN_SINGLE))
 	{
 		stats_detail::CapDelimGetCardinality(op.children[1].get(), left_stats.cardinality);
 	}
@@ -957,9 +953,7 @@ RelationStatisticsHelper::PropagateJoinStats(const LogicalOperator &op,
 		: EstimateBinaryJoinCardinality(op, left_stats, right_stats);
 	RelationStats stats =
 		CombineReorderableStats(left_stats, right_stats, join_cardinality);
-	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto &join = static_cast<const LogicalComparisonJoin &>(op);
 		std::vector<Expression *> cond_ptrs;
@@ -970,7 +964,7 @@ RelationStatisticsHelper::PropagateJoinStats(const LogicalOperator &op,
 								  left_stats,
 								  right_stats,
 								  cond_ptrs,
-								  join.dependent ? -1 : join.join_type);
+								  join.IsDependent() ? -1 : join.join_type);
 	}
 	return stats;
 }
@@ -1092,8 +1086,6 @@ RelationStatisticsHelper::ExtractImpl(const LogicalOperator &op, CteStatsMap &ct
 			return stats;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
 			{

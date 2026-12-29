@@ -39,7 +39,7 @@ InlinePassThroughProjections(
 				child->type == LogicalOperatorType::LOGICAL_FILTER ||
 				child->type == LogicalOperatorType::LOGICAL_PROJECTION ||
 				(child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				 !static_cast<const LogicalComparisonJoin *>(child)->dependent);
+				 !static_cast<const LogicalComparisonJoin *>(child)->IsCorrelated());
 			if (!exposes_relational_subtree)
 				return;
 			std::set<size_t> child_tables;
@@ -83,9 +83,7 @@ InlinePassThroughProjections(
 			for (auto &ch : op->children)
 				InlinePassThroughProjections(ch, false, remapped);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op.get());
 			const bool right_hidden =
 				(j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);

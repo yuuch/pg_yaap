@@ -358,9 +358,7 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 				 cur != nullptr && cur != prev_input;
 				 cur = !cur->children.empty() ? cur->children[0].get() : nullptr)
 			{
-				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-					cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 				{
 					const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(cur);
 					const yaap::LogicalOperator *rhs =

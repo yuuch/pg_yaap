@@ -82,7 +82,7 @@ PushUnorderedLimits(std::unique_ptr<LogicalOperator> &plan)
 	while (*cursor && (*cursor)->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		auto *join = static_cast<LogicalComparisonJoin *>(cursor->get());
-		if (join->join_type != JOIN_SINGLE || join->dependent ||
+		if (join->join_type != JOIN_SINGLE || join->IsDependent() ||
 			!join->conditions.empty() ||
 			join->children.size() != 2 || !join->children[0] || !join->children[1])
 		{

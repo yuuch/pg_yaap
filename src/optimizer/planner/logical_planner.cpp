@@ -48,10 +48,8 @@ SubtreeHasUnresolvedDependentJoin(const LogicalOperator *op) noexcept
 	if (op == nullptr) {
 		return false;
 	}
-	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-		if (static_cast<const LogicalComparisonJoin *>(op)->dependent) {
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		if (static_cast<const LogicalComparisonJoin *>(op)->IsDependent()) {
 			return true;
 		}
 	}
