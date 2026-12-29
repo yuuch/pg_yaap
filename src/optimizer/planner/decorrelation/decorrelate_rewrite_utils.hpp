@@ -10,10 +10,16 @@ namespace yaap {
 
 struct TableIndex;
 class Expression;
+class LogicalOperator;
 class LogicalAggregate;
 class LogicalProjection;
 class LogicalDistinct;
 class OrderByNode;
+
+std::unique_ptr<Expression> CloneDecorrelateExpr(const Expression *expr);
+std::vector<std::unique_ptr<Expression>> CloneDecorrelateExprList(
+	const std::vector<std::unique_ptr<Expression>> &src);
+std::unique_ptr<LogicalOperator> CloneLogicalOperatorTree(const LogicalOperator *op);
 
 std::string DerivedDecorrelatedOutputName(const Expression *expression, size_t index);
 

@@ -69,6 +69,174 @@ CollectExpressionBindings(const Expression *expression, std::set<BindingKey> &ou
 	}
 }
 
+namespace {
+
+void CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defined);
+
+void
+CollectDefinedTablesInExpr(const Expression *expr, std::set<size_t> &defined)
+{
+	if (!expr)
+		return;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &ch : fn->children)
+				CollectDefinedTablesInExpr(ch.get(), defined);
+			CollectDefinedTablesInExpr(fn->filter_expr.get(), defined);
+			return;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			for (const auto &ch : agg->children)
+				CollectDefinedTablesInExpr(ch.get(), defined);
+			CollectDefinedTablesInExpr(agg->filter_expr.get(), defined);
+			for (const auto &ok : agg->order_by)
+				CollectDefinedTablesInExpr(ok.expr.get(), defined);
+			for (const auto &da : agg->direct_args)
+				CollectDefinedTablesInExpr(da.get(), defined);
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
+				CollectDefinedTablesInExpr(ch.get(), defined);
+			return;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				CollectDefinedTablesInExpr(chk.when_expr.get(), defined);
+				CollectDefinedTablesInExpr(chk.then_expr.get(), defined);
+			}
+			CollectDefinedTablesInExpr(c->else_expr.get(), defined);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+			CollectDefinedTablesInExpr(
+				static_cast<const BoundCastExpression *>(expr)->child.get(), defined);
+			return;
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subq = static_cast<const BoundSubqueryExpression *>(expr);
+			for (const auto &ch : subq->children)
+				CollectDefinedTablesInExpr(ch.get(), defined);
+			if (subq->subquery_plan)
+				CollectDefinedTablesInSubtree(subq->subquery_plan.get(), defined);
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+void
+CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defined)
+{
+	if (!op)
+		return;
+	auto walk_list = [&](const std::vector<std::unique_ptr<Expression>> &exprs) {
+		for (const auto &e : exprs)
+			CollectDefinedTablesInExpr(e.get(), defined);
+	};
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto *get = static_cast<const LogicalGet *>(op);
+			defined.insert(get->table_index.index);
+			walk_list(get->filters);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DUMMY:
+			defined.insert(static_cast<const LogicalDummyScan *>(op)->table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto *vals = static_cast<const LogicalValues *>(op);
+			defined.insert(vals->table_index.index);
+			for (const auto &row : vals->rows)
+				walk_list(row);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DELIM_GET:
+			defined.insert(static_cast<const LogicalDelimGet *>(op)->table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+			defined.insert(static_cast<const LogicalCTERef *>(op)->table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto *proj = static_cast<const LogicalProjection *>(op);
+			defined.insert(proj->table_index.index);
+			walk_list(proj->expressions);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto *agg = static_cast<const LogicalAggregate *>(op);
+			defined.insert(agg->group_index.index);
+			defined.insert(agg->aggregate_index.index);
+			walk_list(agg->groups);
+			walk_list(agg->expressions);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_SET_OPERATION:
+			defined.insert(static_cast<const LogicalSetOperation *>(op)->table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto *win = static_cast<const LogicalWindow *>(op);
+			defined.insert(win->table_index.index);
+			walk_list(win->partitions);
+			for (const auto &ord : win->orders)
+				CollectDefinedTablesInExpr(ord.expression.get(), defined);
+			for (const auto &we : win->window_exprs)
+			{
+				walk_list(we.args);
+				CollectDefinedTablesInExpr(we.filter_expr.get(), defined);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+			walk_list(static_cast<const LogicalFilter *>(op)->expressions);
+			break;
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &ord : static_cast<const LogicalOrder *>(op)->orders)
+				CollectDefinedTablesInExpr(ord.expression.get(), defined);
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			walk_list(static_cast<const LogicalDistinct *>(op)->expressions);
+			break;
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto *lim = static_cast<const LogicalLimit *>(op);
+			CollectDefinedTablesInExpr(lim->limit_count.get(), defined);
+			CollectDefinedTablesInExpr(lim->limit_offset.get(), defined);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			CollectDefinedTablesInExpr(
+				static_cast<const LogicalExpandRows *>(op)->repeat_count.get(), defined);
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
+			if (join->mark_index.has_value())
+				defined.insert(join->mark_index->index);
+			walk_list(join->conditions);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			defined.insert(static_cast<const LogicalMaterializedCTE *>(op)->table_index.index);
+			break;
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto *rec = static_cast<const LogicalRecursiveCTE *>(op);
+			defined.insert(rec->table_index.index);
+			defined.insert(rec->working_table_index.index);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			break;
+	}
+	for (const auto &ch : op->children)
+		CollectDefinedTablesInSubtree(ch.get(), defined);
+}
+
+}  // namespace
+
 void
 CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out)
 {
@@ -102,10 +270,24 @@ CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBind
 			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expression)->children)
 				CollectExpressionColumnRefs(ch.get(), out);
 			return;
-		case ExpressionType::BOUND_SUBQUERY:
-			for (const auto &ch : static_cast<const BoundSubqueryExpression *>(expression)->children)
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
+			for (const auto &ch : subquery->children)
 				CollectExpressionColumnRefs(ch.get(), out);
+			if (subquery->subquery_plan)
+			{
+				std::set<size_t> defined_tables;
+				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
+				std::set<BindingKey> sub_bindings;
+				CollectSubtreeBindings(subquery->subquery_plan.get(), sub_bindings);
+				for (const auto &bk : sub_bindings)
+				{
+					if (defined_tables.count(bk.first) == 0)
+						out.push_back(ColumnBinding{TableIndex{bk.first}, ProjectionIndex{bk.second}});
+				}
+			}
 			return;
+		}
 		case ExpressionType::BOUND_CASE: {
 			const auto *c = static_cast<const BoundCaseExpression *>(expression);
 			for (const auto &chk : c->case_checks)
@@ -166,6 +348,18 @@ CollectReferencedTables(const Expression *expression, std::set<size_t> &table_in
 			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
 			for (const auto &child : subquery->children)
 				CollectReferencedTables(child.get(), table_indexes);
+			if (subquery->subquery_plan)
+			{
+				std::set<size_t> defined_tables;
+				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
+				std::set<BindingKey> sub_bindings;
+				CollectSubtreeBindings(subquery->subquery_plan.get(), sub_bindings);
+				for (const auto &bk : sub_bindings)
+				{
+					if (defined_tables.count(bk.first) == 0)
+						table_indexes.insert(bk.first);
+				}
+			}
 			return;
 		}
 		case ExpressionType::BOUND_CASE: {

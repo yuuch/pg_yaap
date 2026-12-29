@@ -51,7 +51,8 @@ CollectColumnBindingsByMask(Expression *expression,
 	switch (expression->type) {
 		case ExpressionType::BOUND_FUNCTION: {
 			auto *function = static_cast<BoundFunctionExpression *>(expression);
-			if (function->function_name != "=" || function->children.size() != 2) {
+			if (function->function_name != "=" || function->children.size() != 2 ||
+				(function->bound_fn.IsValid() && !function->bound_fn.IsNative())) {
 				return;
 			}
 			auto *lhs = UnwrapSimpleCast(function->children[0].get());

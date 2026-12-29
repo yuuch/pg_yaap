@@ -545,13 +545,8 @@ HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &exprs)
 		}
 		if (!col || !con || IsNanConstant(con))
 			return false;
-		const bool is_cross_width_int_cmp =
-			col->return_type.IsIntegral() && con->return_type.IsIntegral() &&
-			col->return_type.id != core::LogicalTypeId::BOOLEAN &&
-			con->return_type.id != core::LogicalTypeId::BOOLEAN;
 		if (fn->bound_fn.IsValid() &&
-			fn->bound_fn.provider != core::FunctionProviderKind::NATIVE &&
-			!is_cross_width_int_cmp)
+			fn->bound_fn.provider != core::FunctionProviderKind::NATIVE)
 		{
 			return false;
 		}
@@ -774,13 +769,8 @@ CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept
 		return false;
 	const auto &t0 = fn->children[0]->return_type;
 	const auto &t1 = fn->children[1]->return_type;
-	const bool is_cross_width_int_eq =
-		t0.IsIntegral() && t1.IsIntegral() &&
-		t0.id != core::LogicalTypeId::BOOLEAN &&
-		t1.id != core::LogicalTypeId::BOOLEAN;
 	if (fn->bound_fn.IsValid() &&
-		fn->bound_fn.provider != core::FunctionProviderKind::NATIVE &&
-		!is_cross_width_int_eq)
+		fn->bound_fn.provider != core::FunctionProviderKind::NATIVE)
 	{
 		return false;
 	}

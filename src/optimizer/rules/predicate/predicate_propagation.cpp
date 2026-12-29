@@ -332,7 +332,9 @@ IsExceptionFreeEnvelopeExpr(const Expression *expr)
 				}
 				if (fn->bound_fn.IsNative())
 					return !fn->bound_fn.properties.can_throw_on_active_row;
-				return fn->children.size() == 2 && IsStandardComparisonOpName(fn->function_name);
+				return (!fn->bound_fn.properties.can_throw_on_active_row ||
+						fn->bound_fn.properties.leakproof) &&
+					   fn->children.size() == 2 && IsStandardComparisonOpName(fn->function_name);
 			}
 			return (fn->children.size() == 2 && IsStandardComparisonOpName(fn->function_name)) ||
 				   (fn->children.size() == 1 &&

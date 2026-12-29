@@ -30,6 +30,36 @@ AppendClonedConjuncts(const std::vector<std::unique_ptr<Expression>> &src,
 	SplitConjunctionList(dst);
 }
 
+bool
+FilterReferencesOnlyDistinctKeys(const Expression *expr, const LogicalDistinct &distinct)
+{
+	if (!expr)
+		return false;
+	if (distinct.expressions.empty())
+		return true;
+	std::set<BindingKey> distinct_bindings;
+	for (const auto &de : distinct.expressions)
+	{
+		if (de && de->type == ExpressionType::BOUND_COLUMN_REF)
+		{
+			const auto *cr = static_cast<const BoundColumnRefExpression *>(de.get());
+			distinct_bindings.insert(ToBindingKey(cr->binding));
+		}
+	}
+	if (distinct_bindings.empty())
+		return false;
+	std::set<BindingKey> expr_bindings;
+	CollectExpressionBindings(expr, expr_bindings);
+	if (expr_bindings.empty())
+		return false;
+	for (const auto &bk : expr_bindings)
+	{
+		if (distinct_bindings.count(bk) == 0)
+			return false;
+	}
+	return true;
+}
+
 std::unique_ptr<LogicalOperator>
 SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 						  const std::vector<std::unique_ptr<Expression>> &active_filters)
@@ -81,14 +111,63 @@ SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 			return plan;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_WINDOW:
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
 			if (plan->children.size() == 1 && plan->children[0])
 			{
 				plan->children[0] = SimplifyOuterJoinsTopDown(
 					std::move(plan->children[0]), active_filters);
+			}
+			return plan;
+		}
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			if (plan->children.size() == 1 && plan->children[0])
+			{
+				const auto *dist = static_cast<const LogicalDistinct *>(plan.get());
+				if (dist->expressions.empty())
+				{
+					plan->children[0] = SimplifyOuterJoinsTopDown(
+						std::move(plan->children[0]), active_filters);
+				}
+				else
+				{
+					std::vector<std::unique_ptr<Expression>> child_filters;
+					for (const auto &f : active_filters)
+					{
+						if (f && FilterReferencesOnlyDistinctKeys(f.get(), *dist))
+							child_filters.push_back(f->Copy());
+					}
+					plan->children[0] = SimplifyOuterJoinsTopDown(
+						std::move(plan->children[0]), child_filters);
+				}
+			}
+			return plan;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			if (plan->children.size() == 1 && plan->children[0])
+			{
+				const auto *lim = static_cast<const LogicalLimit *>(plan.get());
+				const bool no_op_limit =
+					lim->limit_count == nullptr &&
+					IsZeroOrNullOffsetExpr(lim->limit_offset.get());
+				const std::vector<std::unique_ptr<Expression>> empty_filters;
+				plan->children[0] = SimplifyOuterJoinsTopDown(
+					std::move(plan->children[0]),
+					no_op_limit ? active_filters : empty_filters);
+			}
+			return plan;
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			if (plan->children.size() == 1 && plan->children[0])
+			{
+				const auto *win = static_cast<const LogicalWindow *>(plan.get());
+				std::vector<std::unique_ptr<Expression>> child_filters;
+				for (const auto &f : active_filters)
+				{
+					if (f && CanPushFilterThroughWindow(f.get(), *win))
+						child_filters.push_back(f->Copy());
+				}
+				plan->children[0] = SimplifyOuterJoinsTopDown(
+					std::move(plan->children[0]), child_filters);
 			}
 			return plan;
 		}

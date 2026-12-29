@@ -939,48 +939,26 @@ SimplifyExistsStyleMarkJoin(std::unique_ptr<LogicalOperator> &plan)
 
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
 	std::set<size_t> left_tables;
-	std::set<size_t> right_tables;
 	CollectOutputTables(plan->children[0].get(), left_tables);
-	CollectOutputTables(plan->children[1].get(), right_tables);
 
-	if (!join->invert_result)
+	bool conds_safe = true;
+	for (const auto &condition : join->conditions)
 	{
-		bool conds_safe = true;
-		for (const auto &condition : join->conditions)
+		if (!IsGuaranteedNonThrowingOptimizerExpr(condition.get()))
 		{
-			if (!IsGuaranteedNonThrowingOptimizerExpr(condition.get()))
-			{
-				conds_safe = false;
-				break;
-			}
+			conds_safe = false;
+			break;
 		}
-		const std::set<size_t> owned_outer =
-			static_cast<const LogicalComparisonJoin *>(plan.get())->IsDelim()
-				? left_tables
-				: std::set<size_t>{};
-		if (conds_safe && plan->children[0] != nullptr &&
-			IsUnreferencedMarkSubtreeSafeToPrune(plan->children[1].get(), owned_outer))
-		{
-			plan = std::move(plan->children[0]);
-			return;
-		}
-		join->convert_mark_to_semi = false;
+	}
+	const std::set<size_t> owned_outer =
+		join->IsDelim() ? left_tables : std::set<size_t>{};
+	if (conds_safe && plan->children[0] != nullptr &&
+		IsUnreferencedMarkSubtreeSafeToPrune(plan->children[1].get(), owned_outer))
+	{
+		plan = std::move(plan->children[0]);
 		return;
 	}
-
-	for (auto &condition : join->conditions)
-	{
-		std::set<size_t> referenced_tables;
-		CollectReferencedTables(condition.get(), referenced_tables);
-		if (referenced_tables.empty() ||
-			IsSubset(referenced_tables, left_tables) ||
-			IsSubset(referenced_tables, right_tables))
-		{
-			return;
-		}
-	}
-
-	ConvertMarkJoinToSemiOrAnti(plan, !join->invert_result);
+	join->convert_mark_to_semi = false;
 }
 
 std::unique_ptr<LogicalOperator>

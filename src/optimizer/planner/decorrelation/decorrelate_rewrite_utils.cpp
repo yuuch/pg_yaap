@@ -4,7 +4,9 @@
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/logical_operator.hpp"
 
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <utility>
 
 namespace yaap {
@@ -86,7 +88,7 @@ CloneDecorrelatedOrders(const std::vector<OrderByNode> &orders)
 	result.reserve(orders.size());
 	for (const auto &order : orders) {
 		OrderByNode clone;
-		clone.expression = order.expression ? order.expression->Copy() : nullptr;
+		clone.expression = CloneDecorrelateExpr(order.expression.get());
 		clone.ascending = order.ascending;
 		clone.nulls_first = order.nulls_first;
 		result.push_back(std::move(clone));
@@ -109,15 +111,32 @@ BuildDecorrelatedLimitRowNumberFilter(Expression *limit_count,
 
 	std::unique_ptr<Expression> condition;
 	if (limit_count) {
+		bool omit_upper_bound = false;
 		std::unique_ptr<Expression> upper_bound;
 		if (limit_offset) {
-			upper_bound = MakeBoundBinaryArith(
-				"+", limit_count->Copy(), limit_offset->Copy());
+			int64_t cnt_val = 0;
+			int64_t off_val = 0;
+			if (TryExtractConstNonNegInt64(limit_count, cnt_val) &&
+				TryExtractConstNonNegInt64(limit_offset, off_val)) {
+				const uint64_t sum =
+					static_cast<uint64_t>(cnt_val) + static_cast<uint64_t>(off_val);
+				if (sum >= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+					omit_upper_bound = true;
+				} else {
+					upper_bound = std::make_unique<BoundConstantExpression>(
+						core::Value::Bigint(static_cast<int64_t>(sum)));
+				}
+			} else {
+				upper_bound = MakeBoundBinaryArith(
+					"+", limit_count->Copy(), limit_offset->Copy());
+			}
 		} else {
 			upper_bound = limit_count->Copy();
 		}
 
-		condition = MakeBoundComparison("<=", make_rownum_ref(), std::move(upper_bound));
+		if (!omit_upper_bound) {
+			condition = MakeBoundComparison("<=", make_rownum_ref(), std::move(upper_bound));
+		}
 	}
 
 	if (limit_offset) {
@@ -133,6 +152,363 @@ BuildDecorrelatedLimitRowNumberFilter(Expression *limit_count,
 	}
 
 	return condition;
+}
+
+namespace {
+
+bool
+HasLiveSubqueryPlan(const Expression *expr) noexcept
+{
+	if (!expr) {
+		return false;
+	}
+	switch (expr->type) {
+		case ExpressionType::BOUND_SUBQUERY:
+			return static_cast<const BoundSubqueryExpression *>(expr)->subquery_plan != nullptr;
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &ch : fn->children) {
+				if (HasLiveSubqueryPlan(ch.get()))
+					return true;
+			}
+			return HasLiveSubqueryPlan(fn->filter_expr.get());
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			for (const auto &ch : agg->children) {
+				if (HasLiveSubqueryPlan(ch.get()))
+					return true;
+			}
+			if (HasLiveSubqueryPlan(agg->filter_expr.get()))
+				return true;
+			for (const auto &ok : agg->order_by) {
+				if (HasLiveSubqueryPlan(ok.expr.get()))
+					return true;
+			}
+			for (const auto &da : agg->direct_args) {
+				if (HasLiveSubqueryPlan(da.get()))
+					return true;
+			}
+			return false;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children) {
+				if (HasLiveSubqueryPlan(ch.get()))
+					return true;
+			}
+			return false;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks) {
+				if (HasLiveSubqueryPlan(chk.when_expr.get()) ||
+					HasLiveSubqueryPlan(chk.then_expr.get())) {
+					return true;
+				}
+			}
+			return HasLiveSubqueryPlan(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_CAST:
+			return HasLiveSubqueryPlan(
+				static_cast<const BoundCastExpression *>(expr)->child.get());
+		default:
+			return false;
+	}
+}
+
+}  // namespace
+
+std::unique_ptr<Expression>
+CloneDecorrelateExpr(const Expression *expr)
+{
+	if (!expr) {
+		return nullptr;
+	}
+	if (!HasLiveSubqueryPlan(expr)) {
+		return expr->Copy();
+	}
+	switch (expr->type) {
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *src = static_cast<const BoundSubqueryExpression *>(expr);
+			auto dst = std::make_unique<BoundSubqueryExpression>(
+				src->sublink_type, src->sublink_name);
+			dst->return_type = src->return_type;
+			dst->subplan_semantic_key = src->subplan_semantic_key;
+			dst->children = CloneDecorrelateExprList(src->children);
+			if (src->subquery_plan) {
+				dst->subquery_plan = CloneLogicalOperatorTree(src->subquery_plan.get());
+			}
+			return dst;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *src = static_cast<const BoundFunctionExpression *>(expr);
+			auto dst = src->CloneHeader();
+			dst->children = CloneDecorrelateExprList(src->children);
+			dst->filter_expr = CloneDecorrelateExpr(src->filter_expr.get());
+			return dst;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *src = static_cast<const BoundAggregateExpression *>(expr);
+			auto dst = src->CloneHeader();
+			dst->children = CloneDecorrelateExprList(src->children);
+			dst->filter_expr = CloneDecorrelateExpr(src->filter_expr.get());
+			dst->order_by.reserve(src->order_by.size());
+			for (const auto &ok : src->order_by) {
+				AggregateOrderKey ok_copy;
+				ok_copy.expr = CloneDecorrelateExpr(ok.expr.get());
+				ok_copy.ascending = ok.ascending;
+				ok_copy.nulls_first = ok.nulls_first;
+				ok_copy.collation_tag = ok.collation_tag;
+				ok_copy.byte_orderable = ok.byte_orderable;
+				dst->order_by.push_back(std::move(ok_copy));
+			}
+			dst->direct_args = CloneDecorrelateExprList(src->direct_args);
+			return dst;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *src = static_cast<const BoundConjunctionExpression *>(expr);
+			auto dst = std::make_unique<BoundConjunctionExpression>(src->conjunction_kind);
+			dst->return_type = src->return_type;
+			dst->children = CloneDecorrelateExprList(src->children);
+			return dst;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *src = static_cast<const BoundCaseExpression *>(expr);
+			auto dst = std::make_unique<BoundCaseExpression>(src->return_type);
+			dst->case_checks.reserve(src->case_checks.size());
+			for (const auto &chk : src->case_checks) {
+				dst->case_checks.push_back(CaseCheck{
+					CloneDecorrelateExpr(chk.when_expr.get()),
+					CloneDecorrelateExpr(chk.then_expr.get())});
+			}
+			dst->else_expr = CloneDecorrelateExpr(src->else_expr.get());
+			return dst;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto *src = static_cast<const BoundCastExpression *>(expr);
+			return std::make_unique<BoundCastExpression>(
+				CloneDecorrelateExpr(src->child.get()),
+				src->return_type,
+				src->bound_fn,
+				src->try_cast);
+		}
+		default:
+			return expr->Copy();
+	}
+}
+
+std::vector<std::unique_ptr<Expression>>
+CloneDecorrelateExprList(const std::vector<std::unique_ptr<Expression>> &src)
+{
+	std::vector<std::unique_ptr<Expression>> out;
+	out.reserve(src.size());
+	for (const auto &e : src) {
+		out.push_back(CloneDecorrelateExpr(e.get()));
+	}
+	return out;
+}
+
+std::unique_ptr<LogicalOperator>
+CloneLogicalOperatorTree(const LogicalOperator *op)
+{
+	if (!op) {
+		return nullptr;
+	}
+	std::unique_ptr<LogicalOperator> out;
+	switch (op->type) {
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto *src = static_cast<const LogicalGet *>(op);
+			auto dst = std::make_unique<LogicalGet>(src->table_index, src->relid, src->table_name);
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			dst->projected_columns = src->projected_columns;
+			dst->filters = CloneDecorrelateExprList(src->filters);
+			dst->is_partitioned = src->is_partitioned;
+			dst->partitions = src->partitions;
+			dst->tablesample = src->tablesample;
+			dst->base_cardinality = src->base_cardinality;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER: {
+			const auto *src = static_cast<const LogicalFilter *>(op);
+			auto dst = std::make_unique<LogicalFilter>();
+			dst->expressions = CloneDecorrelateExprList(src->expressions);
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto *src = static_cast<const LogicalProjection *>(op);
+			auto dst = std::make_unique<LogicalProjection>(src->table_index);
+			dst->expressions = CloneDecorrelateExprList(src->expressions);
+			dst->output_names = src->output_names;
+			dst->guards = src->guards;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto *src = static_cast<const LogicalAggregate *>(op);
+			auto dst = std::make_unique<LogicalAggregate>(src->group_index, src->aggregate_index);
+			dst->groups = CloneDecorrelateExprList(src->groups);
+			dst->expressions = CloneDecorrelateExprList(src->expressions);
+			dst->group_names = src->group_names;
+			dst->aggregate_names = src->aggregate_names;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *src = static_cast<const LogicalDistinct *>(op);
+			auto dst = std::make_unique<LogicalDistinct>();
+			dst->expressions = CloneDecorrelateExprList(src->expressions);
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto *src = static_cast<const LogicalSetOperation *>(op);
+			auto dst = std::make_unique<LogicalSetOperation>(
+				src->table_index, src->setop_type, src->all);
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			out = std::make_unique<LogicalCrossProduct>();
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto *src = static_cast<const LogicalComparisonJoin *>(op);
+			auto dst = std::make_unique<LogicalComparisonJoin>(
+				src->join_type, src->correlation_mode);
+			dst->mark_index = src->mark_index;
+			dst->convert_mark_to_semi = src->convert_mark_to_semi;
+			dst->invert_result = src->invert_result;
+			dst->null_aware_mark = src->null_aware_mark;
+			dst->null_keys_match = src->null_keys_match;
+			dst->conditions = CloneDecorrelateExprList(src->conditions);
+			dst->correlated_columns = src->correlated_columns;
+			dst->any_join = src->any_join;
+			dst->has_branch_guard = src->has_branch_guard;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DELIM_GET: {
+			const auto *src = static_cast<const LogicalDelimGet *>(op);
+			auto dst = std::make_unique<LogicalDelimGet>(src->table_index);
+			dst->correlated_columns = src->correlated_columns;
+			dst->outer_bindings = src->outer_bindings;
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			const auto *src = static_cast<const LogicalMaterializedCTE *>(op);
+			auto dst = std::make_unique<LogicalMaterializedCTE>(src->table_index, src->cte_name);
+			dst->output_bindings = src->output_bindings;
+			dst->output_names = src->output_names;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto *src = static_cast<const LogicalRecursiveCTE *>(op);
+			auto dst = std::make_unique<LogicalRecursiveCTE>(
+				src->table_index, src->working_table_index, src->cte_name, src->union_all);
+			dst->output_bindings = src->output_bindings;
+			dst->recursive_output_bindings = src->recursive_output_bindings;
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			const auto *src = static_cast<const LogicalCTERef *>(op);
+			auto dst = std::make_unique<LogicalCTERef>(
+				src->table_index, src->cte_index, src->cte_name);
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER: {
+			const auto *src = static_cast<const LogicalOrder *>(op);
+			auto dst = std::make_unique<LogicalOrder>();
+			dst->orders = CloneDecorrelatedOrders(src->orders);
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto *src = static_cast<const LogicalWindow *>(op);
+			auto dst = std::make_unique<LogicalWindow>(src->table_index);
+			dst->winref = src->winref;
+			dst->function_names = src->function_names;
+			dst->output_names = src->output_names;
+			dst->partitions = CloneDecorrelateExprList(src->partitions);
+			dst->orders = CloneDecorrelatedOrders(src->orders);
+			dst->rank_limit = src->rank_limit;
+			dst->window_exprs.reserve(src->window_exprs.size());
+			for (const auto &we : src->window_exprs) {
+				WindowExprNode wc;
+				wc.function_name = we.function_name;
+				wc.kind = we.kind;
+				wc.return_type = we.return_type;
+				wc.output_name = we.output_name;
+				wc.args = CloneDecorrelateExprList(we.args);
+				wc.filter_expr = CloneDecorrelateExpr(we.filter_expr.get());
+				wc.frame_mode = we.frame_mode;
+				wc.frame_start = we.frame_start;
+				wc.frame_end = we.frame_end;
+				wc.frame_exclude = we.frame_exclude;
+				wc.start_offset = we.start_offset;
+				wc.end_offset = we.end_offset;
+				wc.start_range_offset = we.start_range_offset;
+				wc.end_range_offset = we.end_range_offset;
+				dst->window_exprs.push_back(std::move(wc));
+			}
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto *src = static_cast<const LogicalLimit *>(op);
+			auto dst = std::make_unique<LogicalLimit>();
+			dst->limit_count = CloneDecorrelateExpr(src->limit_count.get());
+			dst->limit_offset = CloneDecorrelateExpr(src->limit_offset.get());
+			dst->limit_with_ties = src->limit_with_ties;
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+			const auto *src = static_cast<const LogicalExpandRows *>(op);
+			auto dst = std::make_unique<LogicalExpandRows>();
+			dst->repeat_count = CloneDecorrelateExpr(src->repeat_count.get());
+			out = std::move(dst);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DUMMY:
+			out = std::make_unique<LogicalDummyScan>(
+				static_cast<const LogicalDummyScan *>(op)->table_index);
+			break;
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto *src = static_cast<const LogicalValues *>(op);
+			auto dst = std::make_unique<LogicalValues>(src->table_index);
+			dst->output_names = src->output_names;
+			dst->output_types = src->output_types;
+			dst->projected_columns = src->projected_columns;
+			dst->rows.reserve(src->rows.size());
+			for (const auto &row : src->rows) {
+				dst->rows.push_back(CloneDecorrelateExprList(row));
+			}
+			out = std::move(dst);
+			break;
+		}
+	}
+	if (!out) {
+		return nullptr;
+	}
+	out->estimated_cardinality = op->estimated_cardinality;
+	out->children.reserve(op->children.size());
+	for (const auto &ch : op->children) {
+		out->children.push_back(CloneLogicalOperatorTree(ch.get()));
+	}
+	return out;
 }
 
 bool

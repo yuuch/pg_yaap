@@ -421,32 +421,31 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 		return false;
 	}
 
+	const size_t saved_agg_next_ti = next_table_index_;
+	auto candidate_agg_child = CloneLogicalOperatorTree(aggregate->children[0].get());
 	std::vector<std::unique_ptr<Expression>> lifted_filters;
-	if (!PushDownCorrelatedNode(aggregate->children[0], allowed_tables, lifted_filters)) {
-		RestoreLiftedFiltersToChild(
-			aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+	if (!PushDownCorrelatedNode(candidate_agg_child, allowed_tables, lifted_filters)) {
+		next_table_index_ = saved_agg_next_ti;
 		return false;
 	}
 
 	{
 		std::set<size_t> exposed_agg_child_tables;
-		CollectExposedOutputTables(aggregate->children[0].get(), exposed_agg_child_tables);
+		CollectExposedOutputTables(candidate_agg_child.get(), exposed_agg_child_tables);
 		std::vector<Correlation> rewritten_correlations;
 		std::set<size_t> rewritten_inner_tables;
 		for (const auto &lifted : lifted_filters) {
 			std::unique_ptr<Expression> inner_expr;
 			std::unique_ptr<Expression> outer_expr;
 			if (!ExtractDecorrelatedEquality(lifted.get(), exposed_agg_child_tables, inner_expr, outer_expr)) {
-				RestoreLiftedFiltersToChild(
-					aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+				next_table_index_ = saved_agg_next_ti;
 				return false;
 			}
 			CollectReferencedTables(inner_expr.get(), rewritten_inner_tables);
 			rewritten_correlations.push_back({std::move(inner_expr), std::move(outer_expr)});
 		}
 		if (lifted_filters.empty() || rewritten_inner_tables.empty()) {
-			RestoreLiftedFiltersToChild(
-				aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+			next_table_index_ = saved_agg_next_ti;
 			return false;
 		}
 		correlations = std::move(rewritten_correlations);
@@ -463,21 +462,25 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 	if (!all_outer_column_refs || outer_or_anc_throwing) {
 		for (const auto &agg_expr : aggregate->expressions) {
 			if (agg_expr && !IsGuaranteedNonThrowingOptimizerExpr(agg_expr.get())) {
-				RestoreLiftedFiltersToChild(
-					aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+				next_table_index_ = saved_agg_next_ti;
 				return false;
 			}
 		}
 		for (auto *proj : proj_chain) {
 			for (const auto &pe : proj->expressions) {
 				if (pe && !IsGuaranteedNonThrowingOptimizerExpr(pe.get())) {
-					RestoreLiftedFiltersToChild(
-						aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
+					next_table_index_ = saved_agg_next_ti;
 					return false;
 				}
 			}
 		}
 	}
+	if (all_outer_column_refs &&
+		!FindDeepestCoveringSubtree(candidate_agg_child, correlation_inner_tables)) {
+		next_table_index_ = saved_agg_next_ti;
+		return false;
+	}
+	aggregate->children[0] = std::move(candidate_agg_child);
 
 	std::vector<ColumnBinding> delim_bindings;
 	std::vector<std::unique_ptr<Expression>> unique_outer_exprs;
@@ -910,15 +913,15 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	std::set<size_t> allowed_tables;
 	CollectOutputTables(plan->children[1].get(), allowed_tables);
 	std::vector<std::unique_ptr<Expression>> lifted_filters;
-	auto right = std::move(plan->children[1]);
-	if (!PushDownCorrelatedNode(right, allowed_tables, lifted_filters)) {
-		RestoreLiftedFiltersToChild(right, plan->estimated_cardinality, lifted_filters);
-		plan->children[1] = std::move(right);
+	const size_t saved_push_next_ti = next_table_index_;
+	auto candidate_right = CloneLogicalOperatorTree(plan->children[1].get());
+	if (!PushDownCorrelatedNode(candidate_right, allowed_tables, lifted_filters)) {
+		next_table_index_ = saved_push_next_ti;
 		try_flatten();
 		return plan;
 	}
 
-	plan->children[1] = std::move(right);
+	plan->children[1] = std::move(candidate_right);
 	if (!lifted_filters.empty()) {
 		for (auto &lifted : lifted_filters) {
 			AppendUniqueFilter(join->conditions, std::move(lifted));

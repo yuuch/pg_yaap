@@ -208,7 +208,8 @@ CanonicalizeExpr(const Expression *expr,
 				if (!ok)
 					return {};
 			}
-			if ((fn->function_name == "=" || fn->function_name == "<>" ||
+			if ((!fn->bound_fn.IsValid() || fn->bound_fn.IsNative()) &&
+				(fn->function_name == "=" || fn->function_name == "<>" ||
 				 fn->function_name == "+" || fn->function_name == "*") &&
 				args.size() == 2 && fn->children.size() == 2 &&
 				fn->children[0] && fn->children[1] &&

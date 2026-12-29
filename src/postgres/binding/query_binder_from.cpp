@@ -502,7 +502,15 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				throw yaap::UnsupportedQueryException("Unsupported recursive CTE");
 			if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query))
 				throw yaap::UnsupportedQueryException("Unsupported CTE RTE");
-			QueryBinder child(type_registry_, this);
+			QueryBinder *cte_def_parent = this;
+			for (Index lvl = 0; lvl < rte->ctelevelsup && cte_def_parent != nullptr; ++lvl)
+			{
+				cte_def_parent = cte_def_parent->parent_;
+			}
+			QueryBinder child = (cte_def_parent != nullptr)
+				? QueryBinder(type_registry_, cte_def_parent)
+				: MakeUncorrelatedSubBinder();
+			child.active_recursive_ctes_ = active_recursive_ctes_;
 			if (found_scope_idx < cte_scopes_.size())
 				child.cte_scopes_.assign(cte_scopes_.begin(), cte_scopes_.begin() + found_scope_idx + 1);
 			else

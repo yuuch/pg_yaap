@@ -334,8 +334,13 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 		}
 		else
 		{
+			const core::BoundAggregateFunction resolved_agg =
+				core::AggregateRegistry::Instance().Resolve(fn_lower, {ret_type}, false, ret_type);
 			outer_agg = std::make_unique<BoundAggregateExpression>(
-				fn_lower, orig_agg->bound_agg, false, ret_type);
+				fn_lower,
+				resolved_agg.IsValid() ? resolved_agg : orig_agg->bound_agg,
+				false,
+				ret_type);
 			outer_agg->children.push_back(std::move(ref));
 		}
 		agg.expressions[i] = std::move(outer_agg);

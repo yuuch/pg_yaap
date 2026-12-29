@@ -242,12 +242,24 @@ def main() -> int:
         )
 
         # BUG-5: Cross-type LEFT JOIN constant equivalence pushdown
+        # (TIMESTAMP = DATE intentionally uses host comparison to avoid out-of-range
+        #  DATE->TIMESTAMP overflow, so outer join falls back cleanly while INNER JOIN
+        #  and native BIGINT = INT LEFT JOIN execute in YAAP.)
         assert_diff_equal(
             cluster,
             "BUG-5_cross_type_left_join_const",
             "SELECT t1.id, t2.id FROM reg_t1 t1 "
             "LEFT JOIN reg_t2 t2 ON t1.ts = t2.dt AND t1.ts = TIMESTAMP '2026-05-01 00:00:00' "
             "ORDER BY t1.id, t2.id;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "BUG-5_cross_type_int8_int4_left_join_const",
+            "SELECT e.id, t2.id FROM reg_ext e "
+            "LEFT JOIN reg_t2 t2 ON e.i8 = t2.id AND e.i8 = 20 "
+            "ORDER BY e.id, t2.id;",
+            require_yaap=True,
         )
         assert_diff_equal(
             cluster,
@@ -992,6 +1004,266 @@ def main() -> int:
             "  SELECT 'A'::char(1), status1, qty FROM reg_r5_perf WHERE id <= 2602 "
             ") u "
             "GROUP BY flag1, status1 ORDER BY flag1 NULLS LAST, status1 NULLS LAST;",
+        )
+
+        # ------------------------------------------------------------------
+        # Sixth-pass regressions: Deep SQL Optimizer & Binder Correctness Audit
+        # (OuterJoinSimplification, CSE positional width/order, Outer CTE scope,
+        #  Window output rewrite hijack, Top-N/Join dynamic filters vs throwing
+        #  predicates, Correlated LIMIT+OFFSET INT64_MAX overflow, Custom operators)
+        # ------------------------------------------------------------------
+        r6_init = cluster.exec_sql("""
+            CREATE TABLE reg_r6_oj_l (k INT, grp INT);
+            CREATE TABLE reg_r6_oj_r (k INT, v INT);
+            INSERT INTO reg_r6_oj_l VALUES (1, 10), (2, 10), (3, 20), (4, 20);
+            INSERT INTO reg_r6_oj_r VALUES (2, 200), (4, 400);
+
+            CREATE TABLE reg_r6_cse (a INT, b INT, c TEXT);
+            INSERT INTO reg_r6_cse
+            SELECT g % 11, (g * 3) % 17, 'v' || (g % 5)::text
+            FROM generate_series(1, 1500) AS g;
+            ANALYZE reg_r6_cse;
+
+            CREATE TABLE reg_r6_topn (id INT, k INT, d INT);
+            INSERT INTO reg_r6_topn
+            SELECT
+                g,
+                CASE WHEN g <= 10 THEN g ELSE 10000 - g END,
+                CASE WHEN g = 500 THEN 0 ELSE 2 END
+            FROM generate_series(1, 4000) AS g;
+            ANALYZE reg_r6_topn;
+
+            CREATE TABLE reg_r6_dim (k INT, tag INT);
+            INSERT INTO reg_r6_dim VALUES (1, 1), (2, 1), (3, 1);
+            ANALYZE reg_r6_dim;
+
+            CREATE SCHEMA reg_r6_win_hijack;
+            CREATE FUNCTION reg_r6_win_hijack.min(x INT) RETURNS INT
+            LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS 'SELECT x + 1000';
+
+            CREATE FUNCTION reg_r6_abs_sql(x INT) RETURNS INT
+            LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS 'SELECT CASE WHEN x < 0 THEN -x ELSE x END';
+
+            CREATE SCHEMA reg_r6_custom_ops;
+            CREATE FUNCTION reg_r6_custom_ops.parity_eq(a INT, b INT) RETURNS BOOLEAN
+            LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS 'SELECT (a % 2) = (b % 2)';
+            CREATE OPERATOR reg_r6_custom_ops.= (
+                LEFTARG = INT,
+                RIGHTARG = INT,
+                FUNCTION = reg_r6_custom_ops.parity_eq
+            );
+
+            CREATE SCHEMA reg_r6_noncomm_ops;
+            CREATE FUNCTION reg_r6_noncomm_ops.asym_eq(a INT, b INT) RETURNS BOOLEAN
+            LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS 'SELECT a = b + 1';
+            CREATE OPERATOR reg_r6_noncomm_ops.= (
+                LEFTARG = INT,
+                RIGHTARG = INT,
+                FUNCTION = reg_r6_noncomm_ops.asym_eq
+            );
+
+            CREATE SCHEMA reg_r6_lt_ops;
+            CREATE FUNCTION reg_r6_lt_ops.weird_lt(a BIGINT, b BIGINT) RETURNS BOOLEAN
+            LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS 'SELECT a > b';
+            CREATE OPERATOR reg_r6_lt_ops.< (
+                LEFTARG = BIGINT,
+                RIGHTARG = BIGINT,
+                FUNCTION = reg_r6_lt_ops.weird_lt
+            );
+        """)
+        if not r6_init.ok:
+            raise RuntimeError(f"reg_r6 init failed:\n{r6_init.stderr}")
+
+        verify_guc = "SET pg_yaap.verify_optimizer = on;"
+
+        # R6-1: OuterJoinSimplification must NOT push outer NULL-rejecting filters across
+        #       LIMIT, non-partition ROW_NUMBER() window, or non-key DISTINCT ON
+        assert_diff_equal(
+            cluster,
+            "R6-1_outer_join_under_limit",
+            "SELECT k, v FROM ("
+            "  SELECT l.k, r.v FROM reg_r6_oj_l l LEFT JOIN reg_r6_oj_r r ON l.k = r.k "
+            "  ORDER BY l.k LIMIT 2"
+            ") s WHERE v IS NOT NULL ORDER BY k;",
+            extra_gucs=verify_guc,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-1_outer_join_under_window_non_partition",
+            "SELECT k, v, rn FROM ("
+            "  SELECT l.k, r.v, ROW_NUMBER() OVER (PARTITION BY l.grp ORDER BY l.k) AS rn "
+            "  FROM reg_r6_oj_l l LEFT JOIN reg_r6_oj_r r ON l.k = r.k"
+            ") w WHERE v IS NOT NULL ORDER BY k;",
+            extra_gucs=verify_guc,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-1_outer_join_under_distinct_on_non_key",
+            "SELECT k, grp, v FROM ("
+            "  SELECT DISTINCT ON (l.grp) l.k, l.grp, r.v "
+            "  FROM reg_r6_oj_l l LEFT JOIN reg_r6_oj_r r ON l.k = r.k "
+            "  ORDER BY l.grp, l.k"
+            ") d WHERE v IS NOT NULL ORDER BY grp;",
+            extra_gucs=verify_guc,
+        )
+
+        # R6-2: CommonSubplanElimination positional width & column order under UNION ALL
+        assert_diff_equal(
+            cluster,
+            "R6-2_cse_2branch_union_all_width_preservation",
+            "SELECT a FROM ("
+            "  SELECT a, COUNT(*) AS cnt FROM reg_r6_cse WHERE b > 2 GROUP BY a "
+            "  UNION ALL "
+            "  SELECT a, COUNT(*) AS cnt FROM reg_r6_cse WHERE b > 2 GROUP BY a"
+            ") u ORDER BY a;",
+            extra_gucs=verify_guc,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-2_cse_3branch_union_all_reordered_columns",
+            "WITH base AS MATERIALIZED ("
+            "  SELECT a, b, c FROM reg_r6_cse WHERE b > 1"
+            ") "
+            "SELECT x, y FROM ("
+            "  SELECT COUNT(*)::bigint AS x, a::int AS y FROM base GROUP BY a "
+            "  UNION ALL "
+            "  SELECT (COUNT(*) + 1)::bigint AS x, a::int AS y FROM base GROUP BY a "
+            "  UNION ALL "
+            "  SELECT cnt, a FROM ("
+            "    SELECT COUNT(*)::bigint AS cnt, a::int AS a FROM base GROUP BY a"
+            "  ) s"
+            ") u ORDER BY x, y;",
+            extra_gucs=verify_guc,
+        )
+
+        # R6-3: Multi-level outer NOT MATERIALIZED CTE lexical scope binding (3A SubLink + 3B FROM)
+        assert_diff_equal(
+            cluster,
+            "R6-3A_outer_2level_not_materialized_cte_sublink",
+            "WITH cte_outer AS (SELECT 111 AS val), "
+            "     cte_mid   AS (SELECT 999 AS val) "
+            "SELECT ("
+            "  WITH c AS NOT MATERIALIZED (SELECT cte_outer.val AS x) "
+            "  SELECT (SELECT x FROM c) FROM cte_mid"
+            ") FROM cte_outer;",
+            extra_gucs=verify_guc,
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-3B_outer_2level_not_materialized_cte_from_yaap",
+            "WITH cte_outer AS (SELECT 111 AS val), "
+            "     cte_mid   AS (SELECT 999 AS val) "
+            "SELECT ("
+            "  WITH c AS NOT MATERIALIZED (SELECT cte_outer.val AS x) "
+            "  SELECT sub.x FROM cte_mid, (SELECT x FROM c OFFSET 0) sub LIMIT 1"
+            ") FROM cte_outer;",
+            extra_gucs=verify_guc,
+            require_yaap=True,
+        )
+
+        # R6-4: Window output rewrite must NOT hijack same-name or general scalar SQL/host calls
+        assert_diff_equal(
+            cluster,
+            "R6-4_window_and_scalar_sql_func_no_hijack",
+            "SELECT id, reg_r6_win_hijack.min(id) AS s_min, reg_r6_abs_sql(id - 3) AS a_val, "
+            "pg_catalog.min(id) OVER () AS min_id FROM reg_t1 ORDER BY id;",
+            extra_gucs=verify_guc,
+        )
+
+        # R6-5: Top-N dynamic scan filters (SCAN_BOUND & HASH_AGG_PREFIX) + HashJoin runtime
+        #       filters must NOT bypass throwing 100 / d predicates on rows with higher sort keys
+        for bad_sql_name, bad_sql in (
+            (
+                "R6-5A_topn_scan_bound_must_still_throw_div0",
+                "SELECT id, k FROM reg_r6_topn WHERE 100 / d > 0 ORDER BY k ASC LIMIT 5;",
+            ),
+            (
+                "R6-5B_topn_hash_agg_prefix_must_still_throw_div0",
+                "SELECT k, SUM(100 / d) FROM reg_r6_topn GROUP BY k ORDER BY k ASC LIMIT 5;",
+            ),
+            (
+                "R6-5C_hash_join_runtime_filter_must_still_throw_div0",
+                "SELECT t.id FROM ("
+                "  SELECT id, k FROM reg_r6_topn WHERE 100 / d > 0 OFFSET 0"
+                ") t INNER JOIN reg_r6_dim m ON t.k = m.k WHERE m.tag = 1;",
+            ),
+        ):
+            pg_err = cluster.exec_sql(f"SET pg_yaap.enabled = off;\n{bad_sql}")
+            yaap_err = cluster.exec_sql(
+                f"SET pg_yaap.enabled = on;\nSET pg_yaap.routing_mode = 'force';\n{verify_guc}\n{bad_sql}"
+            )
+            if pg_err.ok or yaap_err.ok:
+                raise AssertionError(
+                    f"[{bad_sql_name}] expected division-by-zero in both PG and YAAP, "
+                    f"got PG ok={pg_err.ok}, YAAP ok={yaap_err.ok} ({yaap_err.stdout})"
+                )
+            if "division by zero" not in yaap_err.stderr:
+                raise AssertionError(
+                    f"[{bad_sql_name}] unexpected YAAP error:\n{yaap_err.stderr}"
+                )
+
+        # R6-6: Correlated lateral subquery with LIMIT INT64_MAX OFFSET 1 (no signed overflow)
+        assert_diff_equal(
+            cluster,
+            "R6-6_correlated_limit_int64_max_offset_1",
+            "SELECT l.k, s.v FROM reg_r6_oj_l l, LATERAL ("
+            "  SELECT r.v FROM reg_r6_oj_r r WHERE r.k >= l.k "
+            "  ORDER BY r.k LIMIT 9223372036854775807 OFFSET 1"
+            ") s ORDER BY l.k, s.v;",
+            extra_gucs=verify_guc,
+        )
+
+        # R6-7: Custom operators via search_path (contradiction safety, non-commutative '=',
+        #       YAAP residual INNER JOIN, LEFT JOIN fallback parity, window rank '<' safety)
+        assert_diff_equal(
+            cluster,
+            "R6-7A_custom_eq_no_false_contradiction",
+            "SELECT k FROM reg_r6_oj_l WHERE k = 1 AND k = 3 ORDER BY k;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_custom_ops, pg_catalog, public;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-7B_custom_eq_inner_join_routed_to_yaap",
+            "SELECT l.k, r.v FROM reg_r6_oj_l l INNER JOIN reg_r6_oj_r r ON l.k = r.k "
+            "ORDER BY l.k, r.v;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_custom_ops, pg_catalog, public;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-7C_noncommutative_custom_eq_inner_join",
+            "SELECT l.k, r.k FROM reg_r6_oj_l l INNER JOIN reg_r6_oj_r r ON r.k = l.k "
+            "ORDER BY l.k, r.k;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_noncomm_ops, pg_catalog, public;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-7D_custom_eq_left_join_clean_fallback_parity",
+            "SELECT l.k, r.v FROM reg_r6_oj_l l LEFT JOIN reg_r6_oj_r r ON l.k = r.k "
+            "ORDER BY l.k, r.v NULLS LAST;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_custom_ops, pg_catalog, public;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-7E_custom_lt_window_rank_no_false_cap",
+            "SELECT k, rn FROM ("
+            "  SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM reg_r6_oj_l"
+            ") w WHERE rn < 2::bigint ORDER BY k;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_lt_ops, pg_catalog, public;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R6-7F_custom_lt_inner_join_not_hijacked_by_range_join",
+            "SELECT l.k, r.k FROM ("
+            "  SELECT k::bigint AS k FROM reg_r6_oj_l"
+            ") l INNER JOIN ("
+            "  SELECT k::bigint AS k FROM reg_r6_oj_r"
+            ") r ON l.k < r.k ORDER BY l.k, r.k;",
+            extra_gucs=f"{verify_guc}\nSET search_path = reg_r6_lt_ops, pg_catalog, public;",
+            require_yaap=True,
         )
 
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")

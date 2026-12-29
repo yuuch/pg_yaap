@@ -106,7 +106,8 @@ ConditionSeparatesSides(const Expression *expr,
 		return false;
 	}
 	const auto &fn = static_cast<const BoundFunctionExpression &>(*expr);
-	if (fn.function_name != "=" || fn.children.size() != 2) {
+	if (fn.function_name != "=" || fn.children.size() != 2 ||
+	    (fn.bound_fn.IsValid() && !fn.bound_fn.IsNative())) {
 		return false;
 	}
 	std::set<size_t> lt;
@@ -855,7 +856,8 @@ ValidateNode(const PhysicalOperator &op,
 						    !IsHashJoinKeySupportedType(fn.children[1]->return_type)) {
 							return Reject("hash join key type does not support hash equality");
 						}
-						if (ConditionSeparatesSides(e, left_tables, right_tables)) {
+						if ((!fn.bound_fn.IsValid() || fn.bound_fn.IsNative()) &&
+						    ConditionSeparatesSides(e, left_tables, right_tables)) {
 							has_equi_key = true;
 						}
 					}

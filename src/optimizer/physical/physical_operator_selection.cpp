@@ -601,6 +601,7 @@ TryConvertHashJoinToRangeJoin(std::unique_ptr<PhysicalOperator> join_node)
 	auto &join = static_cast<PhysicalHashJoin &>(*join_node);
 	if (join.join_type != JoinType::INNER ||
 	    join.dependent ||
+	    join.null_keys_match ||
 	    join.children.size() != 2 ||
 	    join.children[0] == nullptr ||
 	    join.children[1] == nullptr ||
@@ -667,7 +668,8 @@ TryConvertHashJoinToRangeJoin(std::unique_ptr<PhysicalOperator> join_node)
 			continue;
 		}
 		const auto *fn = static_cast<const BoundFunctionExpression *>(e);
-		if (fn->function_name != "=" || fn->children.size() != 2) {
+		if (fn->function_name != "=" || fn->children.size() != 2 ||
+		    (fn->bound_fn.IsValid() && !fn->bound_fn.IsNative())) {
 			continue;
 		}
 		const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[0].get());
@@ -695,6 +697,7 @@ TryConvertHashJoinToRangeJoin(std::unique_ptr<PhysicalOperator> join_node)
 			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
 			PhysicalRangeCmpOp cmp_op = PhysicalRangeCmpOp::LT;
 			if (fn->children.size() == 2 &&
+			    (!fn->bound_fn.IsValid() || fn->bound_fn.IsStandardOrderComparison()) &&
 			    fn->children[0] != nullptr && fn->children[1] != nullptr &&
 			    fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
 			    fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
@@ -1441,6 +1444,23 @@ TraceBindingAlongProbeSpineToScan(PhysicalOperator *root,
 			    hj->exec_mode != PhysicalHashJoinExecMode::SEMI) {
 				return nullptr;
 			}
+			if (require_non_throwing_path) {
+				for (const Expression *ce : hj->conditions) {
+					if (!core::IsGuaranteedNonThrowingExpr(ce, true, false)) {
+						return nullptr;
+					}
+				}
+				for (const auto &kp : hj->left_key_projections) {
+					if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
+						return nullptr;
+					}
+				}
+				for (const auto &kp : hj->right_key_projections) {
+					if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
+						return nullptr;
+					}
+				}
+			}
 			cur = hj->BuildLeft() ? hj->children[1].get() : hj->children[0].get();
 			continue;
 		}
@@ -1567,7 +1587,7 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 	if (PhysicalTableScan *scan = TraceBindingAlongProbeSpineToScan(
 			topn.children[0].get(),
 			lead_ref->binding,
-			/*require_non_throwing_path=*/false,
+			/*require_non_throwing_path=*/true,
 			/*require_seq_scan_only=*/true,
 			scan_col_idx)) {
 		topn.dynamic_filter.kind = PhysicalTopNDynamicFilterKind::SCAN_BOUND;
@@ -1591,6 +1611,11 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 	       cur->type == PhysicalOperatorType::PROJECTION &&
 	       cur->children.size() == 1) {
 		auto *proj = static_cast<PhysicalProjection *>(cur);
+		for (const Expression *pe : proj->select_list) {
+			if (!core::IsGuaranteedNonThrowingExpr(pe, true, false)) {
+				return;
+			}
+		}
 		bool remapped = false;
 		for (size_t pi = 0; pi < proj->outputs.size() && pi < proj->select_list.size(); ++pi) {
 			if (PhysicalBindingEquals(proj->outputs[pi].binding, key_ref)) {
@@ -1617,7 +1642,20 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 	    key_ref.column_index.index >= agg->groups.size()) {
 		return;
 	}
+	for (const Expression *ge : agg->groups) {
+		if (!core::IsGuaranteedNonThrowingExpr(ge, true, false)) {
+			return;
+		}
+	}
+	for (const auto &pp : agg->pre_projections) {
+		if (!core::IsGuaranteedNonThrowingExpr(pp.expr, true, false)) {
+			return;
+		}
+	}
 	for (const Expression *ae : agg->expressions) {
+		if (!core::IsGuaranteedNonThrowingExpr(ae, true, false)) {
+			return;
+		}
 		const auto *ba = dynamic_cast<const BoundAggregateExpression *>(ae);
 		if (ba != nullptr && ba->is_distinct) {
 			return;
@@ -1637,7 +1675,7 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 		PhysicalTableScan *agg_scan = TraceBindingAlongProbeSpineToScan(
 			agg->children[0].get(),
 			grp_cr->binding,
-			/*require_non_throwing_path=*/false,
+			/*require_non_throwing_path=*/true,
 			/*require_seq_scan_only=*/true,
 			agg_scan_col_idx);
 		if (agg_scan != nullptr && !agg_scan->has_topn_dynamic_filter) {

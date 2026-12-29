@@ -1275,7 +1275,8 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							for (size_t idx = 0; idx < window->function_names.size(); ++idx)
 							{
 								const bool winref_ok =
-									(window->winref == 0 || function->winref == 0 || function->winref == window->winref);
+									function->winref != 0 &&
+									(window->winref == 0 || function->winref == window->winref);
 								if (!winref_ok || window->function_names[idx] != function->function_name)
 									continue;
 								bool args_match = false;

@@ -299,14 +299,6 @@ OrientJoinConditionExpr(Expression *expr,
 		}
 		return;
 	}
-
-	if (fn->bound_fn.IsHost() &&
-		(fn->function_name == "=" || fn->function_name == "<>" || fn->function_name == "!=") &&
-		fn->bound_fn.signature.arg_types.size() == 2 &&
-		fn->bound_fn.signature.arg_types[0].ExactEquals(fn->bound_fn.signature.arg_types[1])) {
-		std::swap(fn->children[0], fn->children[1]);
-		return;
-	}
 }
 
 }  // namespace
