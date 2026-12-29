@@ -27,6 +27,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "common/dsa_allocation.hpp"
 #include "common/pipeline_types.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/row_copy.hpp"
@@ -573,6 +574,48 @@ TestRequiredHeapBytesForRow()
 	       kLongCol.size() + kLongAgg.size());
 }
 
+static void
+TestDsaSafeAllocBounds()
+{
+	using namespace pg_yaap;
+	auto check_safe = [](size_t req) {
+		const size_t safe = YaapDsaSafeAllocBytes(req);
+		assert(safe >= req);
+		if (safe > 8192u && safe <= kYaapMaxSafeDsaOddSegmentBytes)
+		{
+			const size_t npages = (safe + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
+			const size_t rem = (npages * sizeof(dsa_pointer)) % kYaapPgFpmPageSize;
+			const size_t max_meta =
+				(kYaapPgDsaHeaderReserve + npages * sizeof(dsa_pointer) + kYaapPgFpmPageSize - 1u) /
+				kYaapPgFpmPageSize;
+			assert(kYaapPgDsaHeaderReserve + rem + max_meta * sizeof(dsa_pointer) <= kYaapPgFpmPageSize);
+		}
+	};
+	check_safe(4096u);
+	check_safe(8192u);
+	check_safe(16384u);
+	check_safe(2ull * 1024ull * 1024ull - 4096u);
+	check_safe(64ull * 1024ull * 1024ull + 12345u);
+	check_safe(512ull * 1024ull * 1024ull);
+	check_safe(512ull * 1024ull * 1024ull + 4096u);
+	check_safe(700ull * 1024ull * 1024ull);
+
+	/* Single allocation above 700 MiB returns InvalidDsaPointer with DSA_ALLOC_NO_OOM,
+	 * and throws ERRCODE_PROGRAM_LIMIT_EXCEEDED otherwise. */
+	assert(!DsaPointerIsValid(
+		YaapDsaAllocate(nullptr, kYaapMaxSafeDsaOddSegmentBytes + 4096u, DSA_ALLOC_NO_OOM)));
+	bool rejected = false;
+	try
+	{
+		(void) YaapDsaAllocate(nullptr, kYaapMaxSafeDsaOddSegmentBytes + 4096u);
+	}
+	catch (const yaap::postgres::YaapPgError &e)
+	{
+		rejected = (e.sqlstate() == ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+	}
+	assert(rejected);
+}
+
 }  // namespace
 
 int
@@ -583,6 +626,7 @@ main()
 	TestAggStateKernels();
 	TestExecutionSlotsSeparation();
 	TestPlanDescriptorInvariants();
+	TestDsaSafeAllocBounds();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

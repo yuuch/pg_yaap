@@ -64,6 +64,7 @@ public:
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
 	SourceResultType                   GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;
 	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout *layout = nullptr;
 	dsa_pointer            layout_dp;

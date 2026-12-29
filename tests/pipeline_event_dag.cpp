@@ -213,6 +213,18 @@ void errfinish(const char *, int, const char *) {
 
 } /* extern "C" */
 
+namespace pg_yaap::buffer {
+
+bool YaapBufferOverSoftLimit(const YaapBufferSharedState *state)
+{
+    if (state == nullptr || state->soft_limit == 0)
+        return false;
+    return pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->resident_bytes)) >=
+        state->soft_limit;
+}
+
+} /* namespace pg_yaap::buffer */
+
 namespace pg_yaap::pipeline {
 
 YaapTraceLocalState *g_yaap_trace_local = nullptr;

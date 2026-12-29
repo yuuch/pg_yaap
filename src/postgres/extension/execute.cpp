@@ -289,8 +289,20 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 				YAAP_ERROR("pg_yaap: recursive optimizer plan bundle not found");
 			if (state->runtime_dsa == nullptr)
 			{
+				MemoryContext prev_mcxt = MemoryContextSwitchTo(state->context);
 				const char *dsm_err = nullptr;
-				if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
+				bool created = false;
+				try
+				{
+					created = pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err);
+				}
+				catch (...)
+				{
+					MemoryContextSwitchTo(prev_mcxt);
+					throw;
+				}
+				MemoryContextSwitchTo(prev_mcxt);
+				if (!created)
 					YAAP_ERROR("pg_yaap: %s",
 							   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
 			}

@@ -121,9 +121,10 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 {
 	pg_yaap::SetExecRuntimeConfig(ctl->runtime_config);
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	buffer::YaapBufferSharedState *bstate = nullptr;
 	if (DsaPointerIsValid(ctl->buffer_state_root))
 	{
-		auto *bstate = static_cast<buffer::YaapBufferSharedState *>(
+		bstate = static_cast<buffer::YaapBufferSharedState *>(
 			dsa_get_address(dsa, ctl->buffer_state_root));
 		if (bstate != nullptr && bstate->global_hard_limit > 0)
 			buffer::YaapBufferPreattachGlobalBudget();
@@ -136,6 +137,21 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
 	SharedFileSetAttach(&ctl->spill_fileset, seg);
+	struct ScopedSpillFileSetRegistration {
+		const buffer::YaapBufferSharedState *state = nullptr;
+		explicit ScopedSpillFileSetRegistration(const buffer::YaapBufferSharedState *s,
+		                                          SharedFileSet *fs)
+			: state(s)
+		{
+			if (state != nullptr && fs != nullptr)
+				buffer::YaapBufferRegisterLocalSpillFileSet(state, fs);
+		}
+		~ScopedSpillFileSetRegistration()
+		{
+			if (state != nullptr)
+				buffer::YaapBufferUnregisterLocalSpillFileSet(state);
+		}
+	} spill_fs_guard(bstate, &ctl->spill_fileset);
 
 	if (worker_index < 0) [[unlikely]]
 		YAAP_ERROR("pg_yaap worker received negative worker index %d", worker_index);
@@ -298,6 +314,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					LeaveWorkerEpoch(ctl);
 				}
 				yaap::core::decimal_special::Detach();
+				buffer::YaapBufferUnregisterLocalSpillFileSet(bstate);
 				YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
 				                   YaapTraceCategory::EXECUTION,
 				                   YAAP_TRACE_INVALID_ID,
@@ -325,6 +342,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	MemoryContextSwitchTo(prev_mcxt);
 	MemoryContextDelete(worker_mcxt);
 
+	buffer::YaapBufferUnregisterLocalSpillFileSet(bstate);
 	dsa_detach(dsa);
 	if (dsm_detached_out != nullptr)
 		*dsm_detached_out = true;

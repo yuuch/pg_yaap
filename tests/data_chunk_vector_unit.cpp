@@ -1673,6 +1673,34 @@ TestDataChunk20Invariants()
 	assert(batch_arena.TryInt64Slot(4096)[0] == 409600);
 	assert(batch_arena.TryInt64Slot(sc0)[0] == -111);
 	assert(batch_arena.TryInt64Slot(sc130)[0] == -999);
+
+	/* 7. trim_excess_buffers() and intra-chunk ReferenceColumn preserve
+	 *    external strings allocated via store_string_bytes() (shared_string_bufs_). */
+	{
+		Chunk schunk;
+		schunk.count = 2;
+		const char *ext0 = "external_shared_string_payload_alpha_123456";
+		const char *ext1 = "external_shared_string_payload_beta__789012";
+		schunk.string_col(0)[0] = schunk.store_string_bytes(ext0, static_cast<uint32_t>(std::strlen(ext0)));
+		schunk.string_col(0)[1] = schunk.store_string_bytes(ext1, static_cast<uint32_t>(std::strlen(ext1)));
+		assert(!schunk.shared_string_bufs().Empty());
+
+		/* Intra-chunk ReferenceColumn must also retain shared_string_bufs_. */
+		schunk.ReferenceColumn(1, schunk, 0);
+		/* trim_excess_buffers() transfers shared_string_bufs_ to active STRING columns
+		 * before clearing shared_string_bufs_ so pointers remain valid. */
+		schunk.trim_excess_buffers();
+		assert(schunk.shared_string_bufs().Empty());
+		assert(std::memcmp(schunk.get_string_ptr(0, 0), ext0, std::strlen(ext0)) == 0);
+		assert(std::memcmp(schunk.get_string_ptr(0, 1), ext1, std::strlen(ext1)) == 0);
+		assert(std::memcmp(schunk.get_string_ptr(1, 0), ext0, std::strlen(ext0)) == 0);
+		assert(std::memcmp(schunk.get_string_ptr(1, 1), ext1, std::strlen(ext1)) == 0);
+
+		/* Clearing slot 0 still keeps slot 1's referenced string slab alive. */
+		schunk.col(0).ReleaseAll();
+		assert(std::memcmp(schunk.get_string_ptr(1, 0), ext0, std::strlen(ext0)) == 0);
+		assert(std::memcmp(schunk.get_string_ptr(1, 1), ext1, std::strlen(ext1)) == 0);
+	}
 }
 
 static void

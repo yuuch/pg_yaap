@@ -1,5 +1,6 @@
 #include "operators/join/exec_hash_join_internal.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 #include <bit>
 
@@ -1143,6 +1144,15 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		: 0;
 	(void) salt_bytes;
 	(void) bucket_bytes;
+	auto free_charged_tdc_if_valid = [&](dsa_pointer *dp) {
+		if (dp != nullptr && DsaPointerIsValid(*dp))
+		{
+			const dsa_pointer to_free = *dp;
+			*dp = InvalidDsaPointer;
+			FreeChargedTdc(ctx, to_free);
+		}
+	};
+
 	if (payload->build_partition_count > 1)
 	{
 		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, payload);
@@ -1174,9 +1184,11 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 				}
 				else
 				{
-					FreeDsaPointerIfValid(ctx.dsa, &part.build_keys_dp);
+					free_charged_tdc_if_valid(&part.build_keys_dp);
 					if (!payload->build_rows_use_keys)
-						FreeDsaPointerIfValid(ctx.dsa, &part.build_rows_dp);
+						free_charged_tdc_if_valid(&part.build_rows_dp);
+					else
+						part.build_rows_dp = InvalidDsaPointer;
 				}
 			}
 		}
@@ -1254,9 +1266,11 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	}
 	if (!direct_segmented_build)
 	{
-		FreeDsaPointerIfValid(ctx.dsa, &payload->build_keys_dp);
+		free_charged_tdc_if_valid(&payload->build_keys_dp);
 		if (!payload->build_rows_use_keys)
-			FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
+			free_charged_tdc_if_valid(&payload->build_rows_dp);
+		else
+			payload->build_rows_dp = InvalidDsaPointer;
 	}
 	if (registry != nullptr)
 	{
@@ -1264,9 +1278,11 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		{
 			if (!direct_segmented_build)
 			{
-				FreeDsaPointerIfValid(ctx.dsa, &registry[i].build_keys_dp);
+				free_charged_tdc_if_valid(&registry[i].build_keys_dp);
 				if (!payload->build_rows_use_keys)
-					FreeDsaPointerIfValid(ctx.dsa, &registry[i].build_rows_dp);
+					free_charged_tdc_if_valid(&registry[i].build_rows_dp);
+				else
+					registry[i].build_rows_dp = InvalidDsaPointer;
 			}
 		}
 	}

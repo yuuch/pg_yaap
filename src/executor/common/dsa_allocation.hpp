@@ -16,13 +16,17 @@ namespace pg_yaap {
  * page-rounding slack of `metadata_bytes`, the tail of pagemap[] overlaps the
  * first usable data page, corrupting pagemap entries and crashing dsa_free().
  *
- * Keeping single DSA allocations <= 512 MiB and rounding unsafe page counts up
- * to a multiple of (FPM_PAGE_SIZE / sizeof(dsa_pointer)) (2 MiB on 64-bit)
- * guarantees `H + r + metadata_pages * sizeof(dsa_pointer) <= FPM_PAGE_SIZE`
- * for all segment header + FreePageManager sizes H <= 1280 bytes. */
+ * Rounding unsafe page counts up to a multiple of (FPM_PAGE_SIZE / sizeof(dsa_pointer))
+ * (2 MiB on 64-bit) makes `rem = 0`, which guarantees
+ * `H + 0 + metadata_pages * sizeof(dsa_pointer) <= FPM_PAGE_SIZE` for all
+ * segment header + FreePageManager sizes H <= 1280 bytes up to 700 MiB
+ * (350 * 2 MiB -> 351 metadata pages -> 1280 + 351 * 8 = 4088 <= 4096).
+ * Above 700 MiB, even 2 MiB alignment overflows pagemap[] in PG's odd-segment
+ * allocator, so YaapDsaAllocate rejects such single allocations explicitly. */
 inline constexpr size_t kYaapPgFpmPageSize = 4096u;
 inline constexpr size_t kYaapPgDsaHeaderReserve = 1280u;
 inline constexpr size_t kYaapMaxSafeDsaSingleAllocBytes = 512ull * 1024ull * 1024ull;
+inline constexpr size_t kYaapMaxSafeDsaOddSegmentBytes = 700ull * 1024ull * 1024ull;
 
 constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 {
@@ -30,12 +34,6 @@ constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 		return bytes;
 	const size_t ptr_size = sizeof(dsa_pointer);
 	const size_t pages_per_pagemap_page = kYaapPgFpmPageSize / ptr_size;
-	if (bytes > kYaapMaxSafeDsaSingleAllocBytes)
-	{
-		const size_t unit = pages_per_pagemap_page * kYaapPgFpmPageSize;
-		const size_t rem = bytes % unit;
-		return (rem == 0) ? bytes : (bytes + (unit - rem));
-	}
 	size_t npages = (bytes + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
 	const size_t rem = (npages * ptr_size) % kYaapPgFpmPageSize;
 	const size_t max_metadata_pages =
@@ -56,6 +54,15 @@ constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 inline dsa_pointer YaapDsaAllocate(dsa_area *area, size_t bytes, int flags = 0)
 {
 	const size_t alloc_bytes = YaapDsaSafeAllocBytes(bytes);
+	if (alloc_bytes > kYaapMaxSafeDsaOddSegmentBytes)
+	{
+		if ((flags & DSA_ALLOC_NO_OOM) != 0)
+			return InvalidDsaPointer;
+		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+			"pg_yaap: single DSA allocation (%zu bytes) exceeds safe odd-segment pagemap limit (%zu bytes)",
+			alloc_bytes,
+			kYaapMaxSafeDsaOddSegmentBytes);
+	}
 	if (!AllocSizeIsValid(alloc_bytes))
 		flags |= DSA_ALLOC_HUGE;
 	return yaap::postgres::InvokePgKernelCall([&]() {

@@ -87,11 +87,13 @@ EvictAcrossRegisteredArenas(dsa_area *dsa,
                             dsa_pointer own_arena_dp,
                             uint64_t bytes)
 {
+	SharedFileSet *spill_fileset = YaapBufferLookupLocalSpillFileSet(state);
+	MemoryContext spill_mcxt = spill_fileset != nullptr ? CurrentMemoryContext : nullptr;
 	uint64_t freed = 0;
 	if (DsaPointerIsValid(own_arena_dp))
 	{
 		freed += YaapSharedSegmentArenaEvictPublished(
-			dsa, state, own_arena_dp, nullptr, nullptr, bytes);
+			dsa, state, own_arena_dp, spill_fileset, spill_mcxt, bytes);
 	}
 	if (freed < bytes && state != nullptr)
 	{
@@ -103,7 +105,7 @@ EvictAcrossRegisteredArenas(dsa_area *dsa,
 			if (!DsaPointerIsValid(sib_dp) || sib_dp == own_arena_dp)
 				continue;
 			freed += YaapSharedSegmentArenaEvictPublished(
-				dsa, state, sib_dp, nullptr, nullptr, bytes - freed);
+				dsa, state, sib_dp, spill_fileset, spill_mcxt, bytes - freed);
 		}
 	}
 	return freed;
@@ -273,7 +275,11 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 	if (!pg_atomic_compare_exchange_u32(&segment->state, &expected,
 										 static_cast<uint32_t>(YaapSharedSegmentState::SPILLING)))
 		return false;
-	if (pg_atomic_read_u32(&segment->readers) != 0)
+	/* Dekker post-CAS re-check with full memory barrier: on ARMv8.1 LSE,
+	 * casal does not prevent a subsequent plain load from reordering before
+	 * the CAS store. Use membarrier read so readers incremented before state
+	 * became SPILLING are always observed. */
+	if (pg_atomic_read_membarrier_u32(&segment->readers) != 0)
 	{
 		pg_atomic_write_membarrier_u32(&segment->state,
 			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
@@ -619,6 +625,12 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 				SpinLockRelease(&arena->mutex);
 							});
 		}
+		else if (zero_payload)
+		{
+			void *payload = dsa_get_address(dsa, segment->payload_dp);
+			if (payload != nullptr)
+				std::memset(payload, 0, segment->capacity);
+		}
 		return HandleFor(segment);
 	}
 	SpinLockRelease(&arena->mutex);
@@ -734,9 +746,9 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 		return false;
 	}
 	/* Dekker post-CAS re-check: lock-free readers increment readers before
-	 * validating state == PUBLISHED, so verify readers == 0 AFTER publishing
-	 * state = RETIRED (via full-barrier CAS). */
-	if (!spilled && pg_atomic_read_u32(&segment->readers) != 0)
+	 * validating state == PUBLISHED. Use a membarrier read so ARMv8.1 LSE
+	 * cannot reorder the load of readers before the casal store to state. */
+	if (!spilled && pg_atomic_read_membarrier_u32(&segment->readers) != 0)
 	{
 		pg_atomic_write_membarrier_u32(&segment->state,
 			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));

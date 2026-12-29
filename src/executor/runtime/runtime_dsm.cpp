@@ -53,6 +53,7 @@ RuntimeDsmOnDetach(dsm_segment *seg, Datum arg)
 			{
 				auto *buffer_state = static_cast<buffer::YaapBufferSharedState *>(
 					dsa_get_address(state->runtime_dsa, control->buffer_state_root));
+				buffer::YaapBufferUnregisterLocalSpillFileSet(buffer_state);
 				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
 			}
 		}
@@ -230,6 +231,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		SharedFileSetInit(&control->spill_fileset, seg);
 	});
 	control->spill_fileset_initialized = 1;
+	buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, &control->spill_fileset);
 
 	void *queue_mem = shm_toc_allocate(toc,
 									   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
@@ -245,11 +247,10 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	if (state == nullptr)
 		return;
 	pg_yaap::HoldInterrupts();
-	PG_TRY();
+	if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 	{
-		if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
+		PG_TRY();
 		{
-			cancel_on_dsm_detach(state->runtime_dsm, RuntimeDsmOnDetach, PointerGetDatum(state));
 			shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
 				dsm_segment_address(state->runtime_dsm));
 			auto *control = static_cast<PipelineSharedControl *>(
@@ -260,6 +261,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 					? static_cast<buffer::YaapBufferSharedState *>(
 						dsa_get_address(state->runtime_dsa, control->buffer_state_root))
 					: nullptr;
+				buffer::YaapBufferUnregisterLocalSpillFileSet(buffer_state);
 				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
 				if (buffer_state != nullptr && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 				{
@@ -291,23 +293,45 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 					SharedFileSetDeleteAll(&control->spill_fileset);
 			}
 		}
-		if (state->runtime_dsa != nullptr)
+		PG_CATCH();
 		{
-			dsa_detach(state->runtime_dsa);
-			state->runtime_dsa = nullptr;
+			/* DestroyRuntimeDsm may run inside a MemoryContextCallback during
+			 * abort/reset where throwing is forbidden. Swallow cleanup errors
+			 * so dsa_detach and dsm_detach always execute. */
+			FlushErrorState();
 		}
-		if (state->runtime_dsm != nullptr)
-		{
-			dsm_detach(state->runtime_dsm);
-			state->runtime_dsm = nullptr;
-		}
+		PG_END_TRY();
 	}
-	PG_CATCH();
+	if (state->runtime_dsm != nullptr)
+		cancel_on_dsm_detach(state->runtime_dsm, RuntimeDsmOnDetach, PointerGetDatum(state));
+	if (state->runtime_dsa != nullptr)
 	{
-		pg_yaap::ResumeInterrupts();
-		PG_RE_THROW();
+		dsa_area *dsa = state->runtime_dsa;
+		state->runtime_dsa = nullptr;
+		PG_TRY();
+		{
+			dsa_detach(dsa);
+		}
+		PG_CATCH();
+		{
+			FlushErrorState();
+		}
+		PG_END_TRY();
 	}
-	PG_END_TRY();
+	if (state->runtime_dsm != nullptr)
+	{
+		dsm_segment *seg = state->runtime_dsm;
+		state->runtime_dsm = nullptr;
+		PG_TRY();
+		{
+			dsm_detach(seg);
+		}
+		PG_CATCH();
+		{
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
 	pg_yaap::ResumeInterrupts();
 }
 
