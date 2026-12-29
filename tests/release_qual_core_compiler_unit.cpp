@@ -2718,7 +2718,8 @@ TestSqlsmithBugfixRegressions()
 		assert(phys_inner->select_list.size() == 2);
 		assert(phys_inner->guards.IsPinned(1));
 
-		/* P3b: COALESCE(NULL::DECIMAL(18, 2), col::DECIMAL(10, 2)) -> col with return_type DECIMAL(18, 2). */
+		/* P3b: COALESCE(NULL::DECIMAL(18, 2), col::DECIMAL(10, 2)) folds away COALESCE while
+		 * preserving both outer return_type DECIMAL(18, 2) and inner producer binding DECIMAL(10, 2). */
 		auto dec_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{10}, 8010u, "dec_t");
 		dec_get->output_names = {"dcol"};
 		dec_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Decimal(10, 2)}};
@@ -2739,9 +2740,16 @@ TestSqlsmithBugfixRegressions()
 
 		yaap::ConstantSimplification cs;
 		auto dec_out = cs.Optimize(std::move(dec_proj));
+		yaap::VerifyLogicalPlan(*dec_out, "p3b_dec_coalesce");
 		const auto *dec_p = static_cast<const yaap::LogicalProjection *>(dec_out.get());
-		assert(dec_p->expressions[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		assert(dec_p->expressions[0]->type == yaap::ExpressionType::BOUND_CAST);
 		assert(dec_p->expressions[0]->return_type == LogicalType::Decimal(18, 2));
+		const auto *dec_cast = static_cast<const yaap::BoundCastExpression *>(dec_p->expressions[0].get());
+		assert(dec_cast->bound_fn.IsNative() &&
+			   dec_cast->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret);
+		assert(dec_cast->child != nullptr &&
+			   dec_cast->child->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+			   dec_cast->child->return_type == LogicalType::Decimal(10, 2));
 	}
 
 	/* 6. Regression: unfolded BOUND_CASE and COALESCE must preserve all moved children. */
@@ -11366,6 +11374,270 @@ TestPr274To276ReviewFixRegressions()
 	}
 }
 
+void
+TestSqlsmithRun52499328693Remediation()
+{
+	using namespace yaap;
+	using namespace yaap::core;
+
+	auto make_dec_get = [](size_t tid, const char *name, LogicalType col_lt) {
+		auto get = std::make_unique<LogicalGet>(TableIndex{tid}, static_cast<uint32_t>(9900 + tid), name);
+		get->output_names = {"d"};
+		get->output_types = {ColumnTypeInfo{col_lt}};
+		get->base_cardinality = 50;
+		get->estimated_cardinality = 50;
+		return get;
+	};
+
+	auto make_int_get = [](size_t tid, const char *name) {
+		auto get = std::make_unique<LogicalGet>(TableIndex{tid}, static_cast<uint32_t>(9900 + tid), name);
+		get->output_names = {"k"};
+		get->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		get->base_cardinality = 50;
+		get->estimated_cardinality = 50;
+		return get;
+	};
+
+	auto make_native_eq = [](size_t l_tid, size_t l_col, size_t r_tid, size_t r_col) {
+		const auto eq_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ));
+		auto eq = std::make_unique<BoundFunctionExpression>("=", eq_bf, LogicalType::Boolean());
+		eq->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{l_tid}, ProjectionIndex{l_col}}, "l", "k", LogicalType::Integer()));
+		eq->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{r_tid}, ProjectionIndex{r_col}}, "r", "k", LogicalType::Integer()));
+		return eq;
+	};
+
+	/* 1. Constant-NULL folding (CASE and COALESCE) must NOT mutate a BoundColumnRefExpression's
+	 *    return_type when adopting a wider same-scale same-bank DECIMAL precision. It must wrap
+	 *    the column ref in a kCastReinterpret BoundCastExpression so both the producer binding
+	 *    type and the root/downstream schema pass VerifyLogicalPlan. */
+	{
+		const LogicalType dec_12_2 = LogicalType::Decimal(12, 2);
+		const LogicalType dec_18_2 = LogicalType::Decimal(18, 2);
+		const LogicalType dec_15_2 = LogicalType::Decimal(15, 2);
+
+		auto get = make_dec_get(1, "wide_dec", dec_12_2);
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj->output_names = {"from_case", "from_coalesce", "nested_case"};
+
+		/* CASE WHEN FALSE THEN NULL::dec(18,2) ELSE col::dec(12,2) END :: dec(18,2) */
+		auto case_expr = std::make_unique<BoundCaseExpression>(dec_18_2);
+		case_expr->case_checks.push_back(CaseCheck{
+			std::make_unique<BoundConstantExpression>(Value::Boolean(false)),
+			std::make_unique<BoundConstantExpression>(Value::Null(dec_18_2))});
+		case_expr->else_expr = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "wide_dec", "d", dec_12_2);
+		proj->expressions.push_back(std::move(case_expr));
+
+		/* COALESCE(NULL::dec(18,2), col::dec(12,2)) :: dec(18,2) */
+		auto coal_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCoalesce, "coalesce", {dec_18_2, dec_12_2}, dec_18_2);
+		auto coal_expr = std::make_unique<BoundFunctionExpression>("coalesce", coal_bf, dec_18_2);
+		coal_expr->children.push_back(std::make_unique<BoundConstantExpression>(Value::Null(dec_18_2)));
+		coal_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "wide_dec", "d", dec_12_2));
+		proj->expressions.push_back(std::move(coal_expr));
+
+		/* Nested CASE folding dec(12,2) -> dec(15,2) -> dec(18,2) should coalesce reinterpret casts */
+		auto inner_case = std::make_unique<BoundCaseExpression>(dec_15_2);
+		inner_case->case_checks.push_back(CaseCheck{
+			std::make_unique<BoundConstantExpression>(Value::Boolean(false)),
+			std::make_unique<BoundConstantExpression>(Value::Null(dec_15_2))});
+		inner_case->else_expr = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "wide_dec", "d", dec_12_2);
+		auto outer_case = std::make_unique<BoundCaseExpression>(dec_18_2);
+		outer_case->case_checks.push_back(CaseCheck{
+			std::make_unique<BoundConstantExpression>(Value::Boolean(false)),
+			std::make_unique<BoundConstantExpression>(Value::Null(dec_18_2))});
+		outer_case->else_expr = std::move(inner_case);
+		proj->expressions.push_back(std::move(outer_case));
+
+		proj->children.push_back(std::move(get));
+
+		const LogicalRootSchema before_schema = CaptureLogicalRootSchema(*proj);
+		FoldConstantNullExpressionsInPlan(proj.get());
+
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Executable;
+		opts.check_types = true;
+		VerifyLogicalPlan(*proj, "sqlsmith_52499328693_case_dec_fold", opts);
+		const LogicalRootSchema after_schema = CaptureLogicalRootSchema(*proj);
+		AssertLogicalRootSchemaCompatible(before_schema, after_schema, "sqlsmith_52499328693_case_dec_fold");
+
+		for (size_t i = 0; i < 3; ++i)
+		{
+			assert(proj->expressions[i] != nullptr);
+			assert(proj->expressions[i]->type == ExpressionType::BOUND_CAST);
+			assert(proj->expressions[i]->return_type.ExactEquals(dec_18_2));
+			const auto *cast = static_cast<const BoundCastExpression *>(proj->expressions[i].get());
+			assert(cast->bound_fn.IsNative() &&
+				   cast->bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret);
+			assert(cast->child != nullptr && cast->child->type == ExpressionType::BOUND_COLUMN_REF);
+			assert(cast->child->return_type.ExactEquals(dec_12_2));
+		}
+	}
+
+	/* 2. SemiJoinSimplification (BoundUnusedDuplicateInsensitiveBranches) must sanitize
+	 *    dangling bindings in unused LogicalProjection nodes when simplifying child joins
+	 *    (both LEFT JOIN elimination and INNER -> SEMI conversion, with and without
+	 *    preserve_throwing_expressions). */
+	for (int variant = 0; variant < 3; ++variant)
+	{
+		auto outer = make_int_get(10, "outer_t");
+		auto a = make_int_get(11, "a_t");
+		auto b = make_int_get(12, "b_t");
+
+		auto child_join = std::make_unique<LogicalComparisonJoin>(
+			variant == 2 ? JOIN_INNER : JOIN_LEFT);
+		child_join->conditions.push_back(make_native_eq(11, 0, 12, 0));
+		child_join->children.push_back(std::move(a));
+		child_join->children.push_back(std::move(b));
+
+		auto inner_proj = std::make_unique<LogicalProjection>(TableIndex{13});
+		inner_proj->output_names = {"b_col"};
+		inner_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{12}, ProjectionIndex{0}}, "b_t", "k", LogicalType::Integer()));
+		if (variant == 1)
+		{
+			/* Mixed projection: expr[0] dead ref to dropped nullable side b_t,
+			 * expr[1] throwing 1 / a_t.k that must be preserved. */
+			inner_proj->guards.preserve_throwing_expressions = true;
+			inner_proj->output_names.push_back("throw_a");
+			auto div_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kDivI32Checked, "/", {LogicalType::Integer(), LogicalType::Integer()},
+				LogicalType::Integer());
+			auto div_expr = std::make_unique<BoundFunctionExpression>("/", div_bf, LogicalType::Integer());
+			div_expr->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+			div_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{11}, ProjectionIndex{0}}, "a_t", "k", LogicalType::Integer()));
+			inner_proj->expressions.push_back(std::move(div_expr));
+		}
+		inner_proj->children.push_back(std::move(child_join));
+
+		auto semi = std::make_unique<LogicalComparisonJoin>(JOIN_SEMI);
+		semi->children.push_back(std::move(outer));
+		semi->children.push_back(std::move(inner_proj));
+
+		SemiJoinSimplification sjs;
+		bool changed = false;
+		auto out = sjs.Optimize(std::move(semi), changed);
+		assert(out != nullptr);
+		assert(changed);
+
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Executable;
+		opts.check_types = true;
+		VerifyLogicalPlan(*out, "sqlsmith_52499328693_semi_unused_proj", opts);
+
+		/* In variant 0 & 2, the completely dead unreferenced LogicalProjection is elided outright;
+		 * in variant 1, the preserved throwing expression on a_t stays while the dead b_t
+		 * reference is replaced by a typed NULL constant. */
+		if (variant == 1)
+		{
+			assert(out->children[1]->type == LogicalOperatorType::LOGICAL_PROJECTION);
+			const auto *p = static_cast<const LogicalProjection *>(out->children[1].get());
+			assert(p->expressions.size() == 2);
+			assert(p->expressions[0]->type == ExpressionType::BOUND_CONSTANT);
+			assert(p->expressions[1]->type == ExpressionType::BOUND_FUNCTION);
+		}
+		else
+		{
+			assert(out->children[1]->type != LogicalOperatorType::LOGICAL_PROJECTION);
+		}
+	}
+
+	/* 3. Narrowing DECIMAL(18, 2) -> DECIMAL(10, 2) must NOT be adopted via kCastReinterpret. */
+	{
+		const LogicalType dec_18_2 = LogicalType::Decimal(18, 2);
+		const LogicalType dec_10_2 = LogicalType::Decimal(10, 2);
+		auto get = make_dec_get(20, "wide_18", dec_18_2);
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{21});
+		proj->output_names = {"narrow_case"};
+		auto case_expr = std::make_unique<BoundCaseExpression>(dec_10_2);
+		case_expr->case_checks.push_back(CaseCheck{
+			std::make_unique<BoundConstantExpression>(Value::Boolean(false)),
+			std::make_unique<BoundConstantExpression>(Value::Null(dec_10_2))});
+		case_expr->else_expr = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{20}, ProjectionIndex{0}}, "wide_18", "d", dec_18_2);
+		proj->expressions.push_back(std::move(case_expr));
+		proj->children.push_back(std::move(get));
+
+		FoldConstantNullExpressionsInPlan(proj.get());
+		assert(proj->expressions[0]->type == ExpressionType::BOUND_CASE);
+	}
+
+	/* 4. PhysicalCapabilityValidator rejects WINDOW SUM/AVG on unsupported argument types
+	 *    (e.g., INTERVAL) directly instead of relying on PipelineCompiler fallback. */
+	{
+		PhysicalPlan plan;
+		auto scan = std::make_unique<PhysicalTableScan>(
+			TableIndex{30}, 9930u, "iv_t",
+			std::vector<ColumnTypeInfo>{ColumnTypeInfo{LogicalType::Interval()}},
+			std::vector<ProjectionIndex>{ProjectionIndex{0}},
+			std::vector<Expression *>{}, 10);
+		scan->outputs = {PhysicalOperator::OutputColumn{
+			ColumnBinding{TableIndex{30}, ProjectionIndex{0}}, "iv_t", "iv", LogicalType::Interval()}};
+
+		auto arg_expr = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{30}, ProjectionIndex{0}}, "iv_t", "iv", LogicalType::Interval());
+		PhysicalWindowExpr we{};
+		we.function_name = "avg";
+		we.kind = WindowFunctionKind::AVG;
+		we.output_name = "w0";
+		we.return_type = LogicalType::Interval();
+		we.args.push_back(arg_expr.get());
+		auto win = std::make_unique<PhysicalWindow>(
+			TableIndex{31},
+			std::vector<std::string>{"avg"},
+			std::vector<std::string>{"w0"},
+			std::vector<PhysicalWindowExpr>{std::move(we)},
+			std::vector<Expression *>{},
+			std::vector<Expression *>{},
+			std::vector<bool>{},
+			std::vector<bool>{},
+			10);
+		win->outputs = {PhysicalOperator::OutputColumn{
+			ColumnBinding{TableIndex{31}, ProjectionIndex{0}}, "win", "w0", LogicalType::Interval()}};
+		win->children.push_back(std::move(scan));
+
+		plan.root = std::move(win);
+
+		const auto res = PhysicalCapabilityValidator::Validate(plan);
+		assert(!res.supported);
+	}
+
+	/* 5. Same-bank kCastReinterpret compiles to zero ExprProgram steps (compile-time alias). */
+	{
+		const LogicalType dec_12_2 = LogicalType::Decimal(12, 2);
+		const LogicalType dec_18_2 = LogicalType::Decimal(18, 2);
+		auto col = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{40}, ProjectionIndex{0}}, "t", "d", dec_12_2);
+		BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCastReinterpret, "cast", {dec_12_2}, dec_18_2, KernelBindData::None());
+		auto cast = std::make_unique<BoundCastExpression>(std::move(col), dec_18_2, std::move(bf), false);
+
+		std::vector<ExprInputColumn> inputs;
+		ExprInputColumn in{};
+		in.primary_binding = ColumnBinding{TableIndex{40}, ProjectionIndex{0}};
+		in.has_primary = true;
+		in.chunk_slot = 0;
+		in.storage_phys = PhysicalType::INT64;
+		in.type = dec_12_2;
+		inputs.push_back(in);
+
+		ExprProgram prog;
+		ExprCompileResult cres{};
+		uint16_t next_out = 1;
+		assert(CompileExpr(cast.get(), prog, next_out, inputs, nullptr, cres, false));
+		assert(prog.steps.empty());
+		assert(cres.slot == 0);
+		assert(cres.type.ExactEquals(dec_18_2));
+	}
+}
+
 }  // namespace
 
 int
@@ -11407,6 +11679,7 @@ main()
 	TestOptimizerAuditReviewFixes();
 	TestOptimizerCorrectnessAuditFixes();
 	TestPr274To276ReviewFixRegressions();
+	TestSqlsmithRun52499328693Remediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

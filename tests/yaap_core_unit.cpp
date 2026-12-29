@@ -6956,6 +6956,84 @@ TestExprTypeSystemAuditFixes()
 	}
 }
 
+void
+TestCastReinterpretDecimalSpecialPropagation()
+{
+	auto &freg = FunctionRegistry::Instance();
+
+	/* Verify CastReinterpretFn propagates DecimalMayHaveSpecial across both
+	 * INT64 and INT128 DECIMAL banks even when output slot previously had
+	 * dec_may_have_special == false (e.g., reused scratch slot across batches). */
+	auto run_bank_check = [&](const LogicalType &src_t, const LogicalType &dst_t, bool wide) {
+		uint32_t special_flag = 1;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		if (wide)
+		{
+			NumericWideInt *src = arena.EnsureInt128Slot(0);
+			src[0] = WideIntFromInt64(125);
+			src[1] = kDecimalInfinity;
+			src[2] = kDecimalNaN;
+			/* Pre-seed output slot with dec_may_have_special = false. */
+			(void) arena.EnsureInt128Slot(1);
+			arena.SetDecimalMayHaveSpecial(1, false);
+		}
+		else
+		{
+			int64_t *src = arena.EnsureInt64Slot(0);
+			src[0] = 125;
+			src[1] = kDecimal64Infinity;
+			src[2] = kDecimal64NaN;
+			(void) arena.EnsureInt64Slot(1);
+			arena.SetDecimalMayHaveSpecial(1, false);
+		}
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		arena.SetDecimalMayHaveSpecial(0, true);
+
+		ExprProgram p;
+		const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastReinterpret, "cast", {src_t}, dst_t, KernelBindData::None()));
+		SerializedExprStep s{};
+		s.kind = StepKind::CALL_SCALAR;
+		s.func_binding_idx = fid;
+		s.out = MakeStepOperand(1, dst_t);
+		std::vector<StepOperand> args{MakeStepOperand(0, src_t)};
+		p.AppendStep(s, &args);
+		p.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		p.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, p);
+		assert(arena.DecimalMayHaveSpecial(1));
+		if (wide)
+		{
+			const NumericWideInt *out = arena.TryInt128Slot(1);
+			assert(out[0] == WideIntFromInt64(125));
+			assert(out[1] == kDecimalInfinity);
+			assert(out[2] == kDecimalNaN);
+		}
+		else
+		{
+			const int64_t *out = arena.TryInt64Slot(1);
+			assert(out[0] == 125);
+			assert(out[1] == kDecimal64Infinity);
+			assert(out[2] == kDecimal64NaN);
+		}
+
+		/* Now run a finite batch and verify the bit clears back to false. */
+		arena.SetDecimalMayHaveSpecial(0, false);
+		ExprExecutor::Execute(ctx, batch, p);
+		assert(!arena.DecimalMayHaveSpecial(1));
+		decimal_special::Detach();
+	};
+
+	run_bank_check(LogicalType::Decimal(12, 2), LogicalType::Decimal(18, 2), false);
+	run_bank_check(LogicalType::Decimal(24, 2), LogicalType::Decimal(38, 2), true);
+}
+
 }  // namespace
 
 int
@@ -6996,6 +7074,7 @@ main()
 	TestArchReviewTransparentCastAndChar1Split();
 	TestMainBranchReviewFixes();
 	TestExprTypeSystemAuditFixes();
+	TestCastReinterpretDecimalSpecialPropagation();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

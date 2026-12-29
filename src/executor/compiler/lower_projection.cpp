@@ -18,6 +18,7 @@ LookupProjectionInputColumn(const BoundColumnRefExpression *expr,
 
 static bool
 TryBuildPureProjection(const PhysicalProjection &projection,
+					   const yaap::core::TypeRegistry &reg,
 					   CompiledStream &child,
 					   CompiledStream &out)
 {
@@ -34,6 +35,23 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 	for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
 	{
 		Expression *expr = projection.select_list[idx];
+		const yaap::core::LogicalType *reinterpret_target = nullptr;
+		while (expr != nullptr && expr->type == ExpressionType::BOUND_CAST)
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			if (!cast->bound_fn.IsNative() ||
+				cast->bound_fn.native_kernel_id != yaap::core::NativeKernelId::kCastReinterpret ||
+				cast->child == nullptr ||
+				!cast->return_type.IsValid() ||
+				!cast->child->return_type.IsValid() ||
+				cast->return_type.StoragePhysicalType() != cast->child->return_type.StoragePhysicalType())
+			{
+				break;
+			}
+			if (reinterpret_target == nullptr)
+				reinterpret_target = &cast->return_type;
+			expr = cast->child.get();
+		}
 		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
 		if (col_expr == nullptr)
 			return false;
@@ -45,9 +63,18 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			return false;
 		if (!col_expr->return_type.ExactEquals(col->logical_type))
 			return false;
+		ColumnSchema out_col = *col;
+		if (reinterpret_target != nullptr)
+		{
+			if (reinterpret_target->StoragePhysicalType() != col->storage_phys)
+				return false;
+			if (!MapProjectedExprSchema(*reinterpret_target, reg, col->chunk_slot, out_col) ||
+				out_col.storage_phys != col->storage_phys)
+				return false;
+		}
 		seen_slot[col->chunk_slot] = 1;
 		output_cols.push_back(projection.outputs[idx].binding);
-		new_schema.push_back(*col);
+		new_schema.push_back(out_col);
 	}
 	out.pipeline_id = child.pipeline_id;
 	out.cols = std::move(output_cols);
@@ -67,7 +94,7 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 	if (lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
 		return false;
 
-	if (TryBuildPureProjection(projection, child, out))
+	if (TryBuildPureProjection(projection, lctx.type_registry, child, out))
 		return true;
 
 	yaap::core::ExprProgram program;

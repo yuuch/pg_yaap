@@ -2684,6 +2684,18 @@ private:
 		if (cast->bound_fn.IsValid())
 		{
 			if (cast->bound_fn.IsNative() &&
+			    cast->bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret)
+			{
+				if (ret_lt.id == LogicalTypeId::BPCHAR && ret_lt.IsSingleByteChar() &&
+					child_op.BankType() == PhysicalType::STRING)
+					ret_lt.flags &= ~kFlagBpcharSingleByte;
+				if (child_op.BankType() == ret_lt.StoragePhysicalType())
+				{
+					out = MakeStepOperand(child_op.slot, ret_lt);
+					return true;
+				}
+			}
+			if (cast->bound_fn.IsNative() &&
 			    cast->bound_fn.native_kernel_id == NativeKernelId::kCopySlot)
 			{
 				const uint16_t s = AllocScratchSlot();

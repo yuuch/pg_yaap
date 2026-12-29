@@ -1024,6 +1024,12 @@ ValidateNode(const PhysicalOperator &op,
 				}
 			}
 			for (const auto &we : w.window_exprs) {
+				if ((we.kind == WindowFunctionKind::SUM ||
+				     we.kind == WindowFunctionKind::AVG) &&
+				    (we.args.size() != 1 || we.args[0] == nullptr ||
+				     !IsWindowSumAvgSupportedArgType(we.args[0]->return_type))) {
+					return Reject("WINDOW SUM/AVG argument type is not supported in engine");
+				}
 				if ((we.kind == WindowFunctionKind::MIN ||
 				     we.kind == WindowFunctionKind::MAX) &&
 				    !we.args.empty() && we.args[0] != nullptr &&

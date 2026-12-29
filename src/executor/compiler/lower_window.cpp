@@ -509,12 +509,7 @@ CompileWindowNode(const PhysicalWindow &window,
 					kind == pg_yaap::pipeline::WindowFuncKind::AVG)
 				{
 					if (we.args.size() != 1 || we.args[0] == nullptr ||
-						((!we.args[0]->return_type.IsIntegral() ||
-						  we.args[0]->return_type.id == yaap::core::LogicalTypeId::BOOLEAN ||
-						  we.args[0]->return_type.id == yaap::core::LogicalTypeId::TINYINT) &&
-						 we.args[0]->return_type.id != yaap::core::LogicalTypeId::UINTEGER &&
-						 we.args[0]->return_type.id != yaap::core::LogicalTypeId::DECIMAL &&
-						 !we.args[0]->return_type.IsFloatingPoint()))
+						!yaap::IsWindowSumAvgSupportedArgType(we.args[0]->return_type))
 						return false;
 				}
 				if (!we.args.empty())

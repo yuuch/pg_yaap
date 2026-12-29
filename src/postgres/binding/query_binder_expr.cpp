@@ -120,7 +120,26 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 		expr->return_type.scale == target.scale &&
 		expr->return_type.StoragePhysicalType() == target.StoragePhysicalType() &&
 		expr->return_type.TrimsTrailingSpaces() == target.TrimsTrailingSpaces())
+	{
+		if (target.id == LogicalTypeId::DECIMAL &&
+			expr->return_type.precision != target.precision)
+		{
+			if (target.precision < expr->return_type.precision)
+				return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
+			if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+			{
+				expr->return_type = target;
+				static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
+				return expr;
+			}
+			const LogicalType src = expr->return_type;
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCastReinterpret, "cast", {src}, target, core::KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(
+				std::move(expr), target, std::move(bf), false);
+		}
 		return expr;
+	}
 	return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
 }
 
@@ -1185,6 +1204,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			children.push_back(std::move(ch));
 		}
 		CoerceLagLeadArgs(kind, children, type_registry_);
+		if ((kind == yaap::WindowFunctionKind::SUM ||
+			 kind == yaap::WindowFunctionKind::AVG) &&
+			(children.size() != 1 || !children[0] ||
+			 !yaap::IsWindowSumAvgSupportedArgType(children[0]->return_type)))
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported window function argument type for: " + fname);
+		}
 
 		const LogicalType ret_lt = ComputeWindowReturnType(kind, base_ret_lt, children);
 
