@@ -63,7 +63,7 @@ SubtreeHasReorderableCrossProduct(const LogicalOperator *sub) noexcept
 	if (sub->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto *cj = static_cast<const LogicalComparisonJoin *>(sub);
-		if (!cj->dependent && cj->join_type == JOIN_INNER && sub->children.size() == 2)
+		if (!cj->IsCorrelated() && cj->join_type == JOIN_INNER && sub->children.size() == 2)
 		{
 			return SubtreeHasReorderableCrossProduct(sub->children[0].get()) ||
 				   SubtreeHasReorderableCrossProduct(sub->children[1].get());
@@ -214,10 +214,9 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 				}
 			}
 			if (!chain_refs_proj &&
-				(s_op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				 s_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN))
+				s_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 			{
-				const auto *dj = static_cast<const LogicalDependentJoin *>(s_op);
+				const auto *dj = static_cast<const LogicalComparisonJoin *>(s_op);
 				for (const auto &cc : dj->correlated_columns)
 				{
 					if (cc.table_index.index == proj->table_index.index)
@@ -347,10 +346,9 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 					}
 				}
 				if (!chain_refs_agg &&
-					(s_op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					 s_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN))
+					s_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 				{
-					const auto *dj = static_cast<const LogicalDependentJoin *>(s_op);
+					const auto *dj = static_cast<const LogicalComparisonJoin *>(s_op);
 					for (const auto &cc : dj->correlated_columns)
 					{
 						if (agg_out_tables.count(cc.table_index.index) != 0)
@@ -537,13 +535,14 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	const bool inner_is_cross =
 		(inner_op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 	const bool inner_is_join =
-		(inner_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		 inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		(inner_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		 !static_cast<const LogicalComparisonJoin *>(inner_op)->IsDependent());
 	const bool inner_is_delim_join =
-		(inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+		(inner_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		 static_cast<const LogicalComparisonJoin *>(inner_op)->IsDelim());
 	const bool inner_is_unguarded_delim_join =
 		inner_is_delim_join &&
-		!static_cast<const LogicalDependentJoin *>(inner_op)->has_branch_guard;
+		!static_cast<const LogicalComparisonJoin *>(inner_op)->has_branch_guard;
 	const bool inner_is_nongated_cross =
 		inner_is_cross &&
 		inner_op->children.size() == 2 &&
@@ -566,7 +565,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		else if (inner_is_join)
 		{
 			const auto *ij = static_cast<const LogicalComparisonJoin *>(inner_op);
-			if (!ij->dependent)
+			if (!ij->IsDependent())
 			{
 				if (ij->join_type == JOIN_INNER)
 				{
@@ -600,7 +599,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		CollectOutputTables(inner_op->children[1].get(), inner_right_tables);
 		const bool inner_is_plain_inner_join =
 			inner_is_join &&
-			!static_cast<const LogicalComparisonJoin *>(inner_op)->dependent &&
+			!static_cast<const LogicalComparisonJoin *>(inner_op)->IsDependent() &&
 			!static_cast<const LogicalComparisonJoin *>(inner_op)->null_keys_match &&
 			static_cast<const LogicalComparisonJoin *>(inner_op)->join_type == JOIN_INNER;
 		if (inner_is_plain_inner_join)
@@ -693,25 +692,17 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			std::set<size_t> target_anc = ancestor_tables;
 			for (const auto &rf : remaining_filters)
 				if (rf) CollectReferencedTables(rf.get(), target_anc);
-			if (inner_plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				inner_plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				inner_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			if (inner_plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 			{
-				for (const auto &jc :
-					 static_cast<const LogicalComparisonJoin *>(inner_plan.get())->conditions)
+				const auto *ij = static_cast<const LogicalComparisonJoin *>(inner_plan.get());
+				for (const auto &jc : ij->conditions)
 				{
 					if (jc)
 						CollectReferencedTables(jc.get(), target_anc);
 				}
-				if (inner_plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					inner_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+				for (const auto &cc : ij->correlated_columns)
 				{
-					for (const auto &cc :
-						 static_cast<const LogicalDependentJoin *>(inner_plan.get())
-							 ->correlated_columns)
-					{
-						target_anc.insert(cc.table_index.index);
-					}
+					target_anc.insert(cc.table_index.index);
 				}
 			}
 			inner_plan->children[target_side] = Rewrite(

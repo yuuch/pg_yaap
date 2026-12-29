@@ -164,8 +164,6 @@ void VisitOperatorDirectExpressions(LogicalOperator* op,
             }
             break;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN:
             for (auto& e : static_cast<LogicalComparisonJoin*>(op)->conditions) {
                 visit_expr(e.get());
             }
@@ -186,9 +184,8 @@ void VisitSubtreeColumnRefsAndBindings(
         VisitColumnRefsInExpression(expr, ref_fn);
     });
     if (extra_binding_fn) {
-        if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-            op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-            for (auto& b : static_cast<LogicalDependentJoin*>(op)->correlated_columns) {
+        if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+            for (auto& b : static_cast<LogicalComparisonJoin*>(op)->correlated_columns) {
                 extra_binding_fn(b);
             }
         } else if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) {
@@ -300,7 +297,7 @@ bool CanExtractPureOuterPredicatesFromSubtree(const LogicalOperator* op,
                        op->children[1].get(), outer_tables, ancestor_has_throwing_inner);
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             const auto* join = static_cast<const LogicalComparisonJoin*>(op);
-            if (join->dependent || join->children.size() != 2) {
+            if (join->IsCorrelated() || join->children.size() != 2) {
                 return false;
             }
             if (join->join_type == JOIN_SINGLE) {
@@ -379,6 +376,9 @@ void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator>& op,
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            if (join->IsCorrelated()) {
+                return;
+            }
             if (join->join_type == JOIN_SINGLE) {
                 if (!join->children.empty()) {
                     ExtractPureOuterPredicatesFromSubtree(join->children[0], outer_tables, extracted);
@@ -515,7 +515,7 @@ bool CanUnwrapGuardedOuterPredicates(const LogicalOperator* op,
                        op->children[1].get(), outer_tables, saw_guarded_case, saw_outer_guard);
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             const auto* join = static_cast<const LogicalComparisonJoin*>(op);
-            if (join->dependent || join->join_type != JOIN_INNER || join->children.size() != 2) {
+            if (join->IsCorrelated() || join->join_type != JOIN_INNER || join->children.size() != 2) {
                 return false;
             }
             return check_list(join->conditions) &&
@@ -582,6 +582,9 @@ void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator>& op,
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            if (join->IsCorrelated()) {
+                return;
+            }
             rewrite_list(join->conditions);
             for (auto& ch : join->children) {
                 UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);
@@ -665,10 +668,8 @@ bool HasNestedDependentJoinWithExternalCorrelation(const LogicalOperator* op,
     if (!op || outer_tables.empty()) {
         return false;
     }
-    if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-         op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-         op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-        static_cast<const LogicalComparisonJoin*>(op)->dependent) {
+    if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+        static_cast<const LogicalComparisonJoin*>(op)->IsDependent()) {
         if (SubtreeReferencesAnyTable(op, outer_tables)) {
             return true;
         }

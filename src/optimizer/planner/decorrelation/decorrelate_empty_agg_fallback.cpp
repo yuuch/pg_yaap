@@ -290,18 +290,11 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(
             if (expand->repeat_count) WrapZeroOnNullCountExpr(expand->repeat_count, table_filter);
             break;
         }
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
-            auto* dj = static_cast<LogicalDependentJoin*>(op);
-            if (!j->dependent && !dj->correlated_columns.empty()) {
+            if (j->IsDelim() && !j->correlated_columns.empty()) {
                 break;
             }
-            for (auto& e : j->conditions) WrapZeroOnNullCountExpr(e, table_filter);
-            break;
-        }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN: {
-            auto* j = static_cast<LogicalComparisonJoin*>(op);
             for (auto& e : j->conditions) WrapZeroOnNullCountExpr(e, table_filter);
             break;
         }

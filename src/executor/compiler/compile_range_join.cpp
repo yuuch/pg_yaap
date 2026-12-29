@@ -50,8 +50,8 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 		}
 		left_end_pid = lctx.builder->NumPipelines();
 
-		const bool need_delim_spool = join.delim_join &&
-			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		const bool need_delim_spool = join.delim_join && join.delim_index.has_value() &&
+			HasDelimScanForDelimIndex(join.children[1].get(), *join.delim_index);
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};
 		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
@@ -85,10 +85,9 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 			left_child.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
 			lctx.builder->AddDependency(left_child.pipeline_id, delim_producer_pid);
 		}
-		has_delim_correlation = need_delim_spool || join.delim_join ||
-			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		has_delim_correlation = need_delim_spool || join.delim_join;
 		ScopedDelimScope delim_scope(
-			lctx, need_delim_spool ? join.children[0].get() : nullptr,
+			lctx, need_delim_spool ? join.delim_index : std::nullopt,
 			&left_child, delim_producer_pid, delim_layout_off, delim_channel_id);
 		right_first_pid = lctx.builder->NumPipelines();
 		{

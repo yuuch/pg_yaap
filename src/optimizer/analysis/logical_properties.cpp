@@ -206,9 +206,7 @@ OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
 		const auto *exp = static_cast<const LogicalExpandRows *>(op);
 		return exp->repeat_count && !IsGuaranteedNonThrowingOptimizerExpr(exp->repeat_count.get());
 	}
-	if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		for (const auto &c : static_cast<const LogicalComparisonJoin *>(op)->conditions)
 		{
@@ -229,15 +227,13 @@ ChildAncestorMayThrow(const LogicalOperator *op,
 		return true;
 	if (!op || op->children.size() != 2 || !op->children[0] || !op->children[1])
 		return false;
-	if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 		if (child_idx == 0)
 		{
 			return (j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
-				   !j->dependent &&
+				   !j->IsCorrelated() &&
 				   !IsSubplanGuaranteedNonThrowing(op->children[1].get(), true);
 		}
 		if (child_idx == 1)
@@ -262,7 +258,7 @@ IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 	}
 	const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
 	return sj->join_type == JOIN_SINGLE &&
-		   !sj->dependent &&
+		   !sj->IsCorrelated() &&
 		   !sj->mark_index.has_value() &&
 		   sj->conditions.empty() &&
 		   !SubtreeContainsDelimGet(sj->children[1].get());
@@ -371,9 +367,7 @@ IsSubtreeStaticallyEmpty(const LogicalOperator *op, bool check_contradictory_con
 			return op->children.size() == 2 &&
 				   (IsSubtreeStaticallyEmpty(op->children[0].get(), check_contradictory_conjuncts) ||
 					IsSubtreeStaticallyEmpty(op->children[1].get(), check_contradictory_conjuncts));
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (j->children.size() != 2)
 				return false;
@@ -489,9 +483,7 @@ IsDummyRootedGateSubtree(const LogicalOperator *op, bool include_row_gates_and_j
 					return false;
 				return IsDummyRootedGateSubtree(cur->children[0].get(), true) ||
 					   IsDummyRootedGateSubtree(cur->children[1].get(), true);
-			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 				const auto *j = static_cast<const LogicalComparisonJoin *>(cur);
 				if (cur->children.size() != 2)
 					return false;
@@ -625,9 +617,7 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 					return false;
 			}
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (!all_safe(j->conditions))
 				return false;
@@ -784,8 +774,6 @@ SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
 				if (ExprUsesHostAdapterFunction(e.get()))
 					return true;
@@ -908,9 +896,7 @@ CollectKnownOutputConstants(
 			}
 			return;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (j->children.size() == 2)
 			{
@@ -1138,11 +1124,9 @@ DeriveCardinalityBounds(const LogicalOperator *op)
 			}
 			return bounds;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
-			if (j->dependent || op->children.size() != 2 ||
+			if (j->IsCorrelated() || op->children.size() != 2 ||
 				op->children[0] == nullptr || op->children[1] == nullptr)
 			{
 				return bounds;

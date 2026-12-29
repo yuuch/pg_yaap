@@ -31,89 +31,7 @@ inline bool OutputBindingVisible(const ColumnBinding &binding,
 	return PhysicalOutputBindingVisible(binding, visible_outputs);
 }
 
-void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
-	auto bump = [&](TableIndex ti) {
-		if (ti.index != static_cast<size_t>(-1) && ti.index > max_idx) {
-			max_idx = ti.index;
-		}
-	};
-	for (const auto& oc : op.outputs) {
-		bump(oc.binding.table_index);
-	}
-	switch (op.type) {
-		case PhysicalOperatorType::TABLE_SCAN: {
-			const auto& scan = static_cast<const PhysicalTableScan&>(op);
-			bump(scan.table_index);
-			if (scan.emit_rowref) {
-				bump(scan.rowref_binding.table_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::HEAP_FETCH: {
-			const auto& hf = static_cast<const PhysicalHeapFetch&>(op);
-			bump(hf.table_index);
-			bump(hf.rowref_binding.table_index);
-			break;
-		}
-		case PhysicalOperatorType::TOP_N: {
-			const auto& tn = static_cast<const PhysicalTopN&>(op);
-			for (const auto& pp : tn.pre_projections) {
-				bump(pp.binding.table_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::DUMMY_SCAN:
-			bump(static_cast<const PhysicalDummyScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::VALUES_SCAN:
-			bump(static_cast<const PhysicalValuesScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::PROJECTION:
-			bump(static_cast<const PhysicalProjection&>(op).table_index);
-			break;
-		case PhysicalOperatorType::SET_OPERATION:
-			bump(static_cast<const PhysicalSetOperation&>(op).table_index);
-			break;
-		case PhysicalOperatorType::WINDOW:
-			bump(static_cast<const PhysicalWindow&>(op).table_index);
-			break;
-		case PhysicalOperatorType::HASH_JOIN: {
-			const auto& hj = static_cast<const PhysicalHashJoin&>(op);
-			if (hj.mark_index.has_value()) {
-				bump(*hj.mark_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::DELIM_SCAN:
-			bump(static_cast<const PhysicalDelimScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::MATERIALIZED_CTE:
-			bump(static_cast<const PhysicalMaterializedCTE&>(op).table_index);
-			break;
-		case PhysicalOperatorType::RECURSIVE_CTE: {
-			const auto& rc = static_cast<const PhysicalRecursiveCTE&>(op);
-			bump(rc.table_index);
-			bump(rc.working_table_index);
-			break;
-		}
-		case PhysicalOperatorType::CTE_SCAN:
-			bump(static_cast<const PhysicalCTEScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::HASH_GROUP_BY: {
-			const auto& agg = static_cast<const PhysicalHashAggregate&>(op);
-			bump(agg.group_index);
-			bump(agg.aggregate_index);
-			break;
-		}
-		default:
-			break;
-	}
-	for (const auto& ch : op.children) {
-		if (ch != nullptr) {
-			CollectMaxTableIndex(*ch, max_idx);
-		}
-	}
-}
+
 
 inline void CollectExprColumnBindings(const Expression *expr, std::vector<ColumnBinding> &out) {
 	CollectUniqueExpressionColumnRefs(expr, out);
@@ -912,14 +830,14 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 }
 
 void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
-                                        const PhysicalOperator* outer_target,
+                                        TableIndex delim_index,
                                         std::vector<ColumnBinding>& out) {
-	if (sub == nullptr || outer_target == nullptr) {
+	if (sub == nullptr) {
 		return;
 	}
 	if (sub->type == PhysicalOperatorType::DELIM_SCAN) {
 		const auto* ds = static_cast<const PhysicalDelimScan*>(sub);
-		if (ds->delim_outer_child == outer_target) {
+		if (ds->delim_index.has_value() && *ds->delim_index == delim_index) {
 			const auto& bindings = (ds->delim_outer_bindings.size() == ds->correlated_columns.size())
 			    ? ds->delim_outer_bindings
 			    : ds->correlated_columns;
@@ -929,7 +847,7 @@ void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
 		}
 	}
 	for (const auto& ch : sub->children) {
-		CollectDelimOuterBindingsForTarget(ch.get(), outer_target, out);
+		CollectDelimOuterBindingsForTarget(ch.get(), delim_index, out);
 	}
 }
 
@@ -1175,18 +1093,29 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			for (const Expression* e : rj.residual_filters) {
 				CollectExprColumnBindings(e, cond_req);
 			}
-			std::vector<ColumnBinding> eff_req = cond_req;
+			std::vector<ColumnBinding> left_req = cond_req;
+			std::vector<ColumnBinding> right_req = cond_req;
 			if (required_from_parent != nullptr && !required_from_parent->empty()) {
 				for (const auto& r : *required_from_parent) {
-					AppendUniqueBinding(r, eff_req);
+					AppendUniqueBinding(r, left_req);
+					AppendUniqueBinding(r, right_req);
 				}
 			} else {
 				for (const auto& oc : rj.outputs) {
-					AppendUniqueBinding(oc.binding, eff_req);
+					AppendUniqueBinding(oc.binding, left_req);
+					AppendUniqueBinding(oc.binding, right_req);
 				}
 			}
-			PrunePhysicalPlanColumns(*rj.children[0], eff_req.empty() ? nullptr : &eff_req);
-			PrunePhysicalPlanColumns(*rj.children[1], eff_req.empty() ? nullptr : &eff_req);
+			if (rj.delim_join) {
+				for (const auto& corr : rj.correlated_columns) {
+					AppendUniqueBinding(corr, left_req);
+				}
+				if (rj.delim_index.has_value()) {
+					CollectDelimOuterBindingsForTarget(rj.children[1].get(), *rj.delim_index, left_req);
+				}
+			}
+			PrunePhysicalPlanColumns(*rj.children[0], left_req.empty() ? nullptr : &left_req);
+			PrunePhysicalPlanColumns(*rj.children[1], right_req.empty() ? nullptr : &right_req);
 			std::vector<OutputColumn> avail = rj.children[0]->outputs;
 			avail.insert(avail.end(), rj.children[1]->outputs.begin(), rj.children[1]->outputs.end());
 			if (required_from_parent == nullptr) {
@@ -1461,7 +1390,9 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 				for (const auto& corr : join.correlated_columns) {
 					AppendUniqueBinding(corr, left_req);
 				}
-				CollectDelimOuterBindingsForTarget(join.children[1].get(), join.children[0].get(), left_req);
+				if (join.delim_index.has_value()) {
+					CollectDelimOuterBindingsForTarget(join.children[1].get(), *join.delim_index, left_req);
+				}
 			}
 			if (!semi_or_anti && !mark_join && required_from_parent == nullptr) {
 				for (const auto& oc : join.children[0]->outputs) {
@@ -1523,13 +1454,113 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 
 }  // namespace
 
-void NormalizePhysicalPlan(PhysicalOperator &root) {
+void CollectMaxPhysicalTableIndex(const PhysicalOperator &op, size_t &max_idx) {
+	auto bump = [&](TableIndex ti) {
+		if (ti.index != static_cast<size_t>(-1) && ti.index > max_idx) {
+			max_idx = ti.index;
+		}
+	};
+	for (const auto &oc : op.outputs) {
+		bump(oc.binding.table_index);
+	}
+	switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN: {
+			const auto &scan = static_cast<const PhysicalTableScan &>(op);
+			bump(scan.table_index);
+			if (scan.emit_rowref) {
+				bump(scan.rowref_binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::HEAP_FETCH: {
+			const auto &hf = static_cast<const PhysicalHeapFetch &>(op);
+			bump(hf.table_index);
+			bump(hf.rowref_binding.table_index);
+			break;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			const auto &tn = static_cast<const PhysicalTopN &>(op);
+			for (const auto &pp : tn.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+			bump(static_cast<const PhysicalDummyScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::VALUES_SCAN:
+			bump(static_cast<const PhysicalValuesScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::PROJECTION:
+			bump(static_cast<const PhysicalProjection &>(op).table_index);
+			break;
+		case PhysicalOperatorType::SET_OPERATION:
+			bump(static_cast<const PhysicalSetOperation &>(op).table_index);
+			break;
+		case PhysicalOperatorType::WINDOW: {
+			const auto &win = static_cast<const PhysicalWindow &>(op);
+			bump(win.table_index);
+			for (const auto &pp : win.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto &hj = static_cast<const PhysicalHashJoin &>(op);
+			if (hj.mark_index.has_value()) {
+				bump(*hj.mark_index);
+			}
+			for (const auto &kp : hj.left_key_projections) {
+				bump(kp.binding.table_index);
+			}
+			for (const auto &kp : hj.right_key_projections) {
+				bump(kp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::DELIM_SCAN:
+			bump(static_cast<const PhysicalDelimScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+			bump(static_cast<const PhysicalMaterializedCTE &>(op).table_index);
+			break;
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			const auto &rc = static_cast<const PhysicalRecursiveCTE &>(op);
+			bump(rc.table_index);
+			bump(rc.working_table_index);
+			break;
+		}
+		case PhysicalOperatorType::CTE_SCAN:
+			bump(static_cast<const PhysicalCTEScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			const auto &agg = static_cast<const PhysicalHashAggregate &>(op);
+			bump(agg.group_index);
+			bump(agg.aggregate_index);
+			for (const auto &pp : agg.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &ch : op.children) {
+		if (ch != nullptr) {
+			CollectMaxPhysicalTableIndex(*ch, max_idx);
+		}
+	}
+}
+
+void NormalizePhysicalPlan(PhysicalOperator &root, bool prune_columns) {
 	size_t max_ti = 0;
-	CollectMaxTableIndex(root, max_ti);
+	CollectMaxPhysicalTableIndex(root, max_ti);
 	size_t next_synth_ti = max_ti + 1;
 	NormalizePhysicalHashJoinKeysTree(root, next_synth_ti);
 	NormalizePhysicalPreProjectionsTree(root, next_synth_ti);
-	PrunePhysicalPlanColumns(root, nullptr);
+	if (prune_columns) {
+		PrunePhysicalPlanColumns(root, nullptr);
+	}
 }
 
 void PrunePhysicalColumns(PhysicalOperator &root) {

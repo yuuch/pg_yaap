@@ -55,6 +55,7 @@ from .common import (
     write_json_report,
 )
 from .corpus.deterministic_corpus import CORPUS_SCHEMA_SQL
+from .minimize_sql import ALL_OPTIMIZER_PASSES
 
 try:
     import psycopg2
@@ -2165,6 +2166,7 @@ class BugRecord:
     gucs: dict[str, str] = field(default_factory=dict)
     intermittent: bool = False
     minimizer: str = "none"
+    culprit_optimizer_pass: str = ""
 
 
 @dataclass
@@ -2216,7 +2218,11 @@ class SqlsmithHarness:
             self.seen_cores = {p for p in core_dir.iterdir() if p.is_file()}
 
         self.pg_gucs = {"pg_yaap.enabled": "off"}
-        self.yaap_session_gucs = {"pg_yaap.enabled": "on", **self.yaap_gucs}
+        self.yaap_session_gucs = {
+            "pg_yaap.enabled": "on",
+            "pg_yaap.verify_optimizer": "on",
+            **self.yaap_gucs,
+        }
         self.pg_session = self._make_session(self.pg_gucs)
         self.yaap_session = self._make_session(self.yaap_session_gucs)
 
@@ -2971,7 +2977,49 @@ class SqlsmithHarness:
                     bug.original_sql, _repro, max_probes=bi_probes, max_seconds=15.0
                 )
                 bug.minimizer = "builtin"
+            if bug.status != BUG_CRASH and bug.actual_path in ("yaap", "error") and self.cluster.is_alive():
+                culprit = self._bisect_culprit_optimizer_pass(bug.minimized_sql, bug)
+                if culprit:
+                    bug.culprit_optimizer_pass = culprit
             minimized += 1
+
+    def _bisect_culprit_optimizer_pass(self, sql: str, bug: BugRecord) -> str:
+        """Bisect pg_yaap.disabled_optimizers to isolate the offending optimizer pass."""
+        props = analyze_sql_determinism(sql)
+
+        def _still_fails(disabled_csv: str) -> bool:
+            if not self.cluster.is_alive():
+                return False
+            probe_gucs = {
+                **self.yaap_session_gucs,
+                "pg_yaap.disabled_optimizers": disabled_csv,
+            }
+            saved_session = self.yaap_session
+            probe_session = self._make_session(probe_gucs)
+            try:
+                self.yaap_session = probe_session
+                res = self.evaluate_statement(sql, props, recover_on_crash=False)
+                return res.bug_status == bug.status
+            finally:
+                self.yaap_session = saved_session
+                probe_session.close()
+
+        if _still_fails("all"):
+            return ""
+        candidates = list(ALL_OPTIMIZER_PASSES)
+        while len(candidates) > 1:
+            mid = len(candidates) // 2
+            left = candidates[:mid]
+            if not _still_fails(",".join(left)):
+                candidates = left
+            else:
+                candidates = candidates[mid:]
+        if candidates and not _still_fails(candidates[0]):
+            return candidates[0]
+        for p in ALL_OPTIMIZER_PASSES:
+            if not _still_fails(p):
+                return p
+        return "multiple"
 
 
 def write_sqlsmith_artifacts(
@@ -2995,13 +3043,24 @@ def write_sqlsmith_artifacts(
         bdir = bugs_dir / bug.fingerprint
         bdir.mkdir(parents=True, exist_ok=True)
         write_json_report(bdir / "bug.json", asdict(bug))
-        guc_lines = "\n".join(f"SET {k} = '{v}';" for k, v in bug.gucs.items())
+        guc_lines = "\n".join(
+            f"SET {k} = '{v}';"
+            for k, v in bug.gucs.items()
+            if k not in ("pg_yaap.enabled", "pg_yaap.verify_optimizer")
+        )
+        culprit_comment = (
+            f"-- Culprit optimizer pass: {bug.culprit_optimizer_pass}\n"
+            if bug.culprit_optimizer_pass
+            else ""
+        )
         (bdir / "repro.sql").write_text(
             f"-- SQLsmith fingerprint: {bug.fingerprint}\n"
             f"-- Status: {bug.status} ({bug.actual_path})\n"
             f"-- Summary: {bug.summary}\n"
+            f"{culprit_comment}"
             f"-- Shard: {bug.shard} | Seed: {bug.seed} | QueryIndex: {bug.query_index} | Count: {bug.count}\n\n"
             f"SET pg_yaap.enabled = on;\n"
+            f"SET pg_yaap.verify_optimizer = on;\n"
             f"{guc_lines}\n"
             f"BEGIN;\n"
             f"{bug.minimized_sql.rstrip(';')};\n"

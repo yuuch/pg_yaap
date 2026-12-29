@@ -52,10 +52,7 @@ SkipTransparentOperators(LogicalOperator *input)
 bool
 IsExistsStyleMarkJoinCandidate(LogicalOperator *plan)
 {
-	if (!plan ||
-		(plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN))
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		return false;
 	}
@@ -76,12 +73,7 @@ ConvertMarkJoinToSemiOrAnti(std::unique_ptr<LogicalOperator> &plan, bool positiv
 	join->invert_result = false;
 	join->mark_index.reset();
 
-	if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-	{
-		auto *dependent_join = static_cast<LogicalDependentJoin *>(plan.get());
-		dependent_join->any_join = false;
-	}
+	join->any_join = false;
 }
 
 bool
@@ -160,14 +152,12 @@ IsUnreferencedMarkSubtreeSafeToPrune(const LogicalOperator *op,
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (j->join_type == JOIN_SINGLE || !all_safe(j->conditions))
 				return false;
 			std::set<size_t> child_owned = owned_outer_tables;
-			if (op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+			if (j->IsDelim() &&
 				!op->children.empty() && op->children[0])
 			{
 				CollectOutputTables(op->children[0].get(), child_owned);
@@ -230,21 +220,14 @@ CaptureJoinShape(LogicalOperator *plan)
 						: std::nullopt,
 					join->invert_result,
 					false};
-	if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-	{
-		shape.any_join = static_cast<LogicalDependentJoin *>(plan)->any_join;
-	}
+	shape.any_join = join->any_join;
 	return shape;
 }
 
 bool
 JoinShapeChanged(const JoinShape &before, LogicalOperator *after)
 {
-	if (!after ||
-		(after->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 after->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 after->type != LogicalOperatorType::LOGICAL_DELIM_JOIN))
+	if (!after || after->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		return true;
 	}
@@ -462,9 +445,7 @@ NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan, bool *cha
 	SplitConjunctionList(filter->expressions);
 
 	auto &child = plan->children[0];
-	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		child->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		child->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		auto join_plan = std::move(child);
 		auto before_shape = CaptureJoinShape(join_plan.get());
@@ -552,9 +533,7 @@ SimplifyExistsStyleMarkJoinsRecursively(std::unique_ptr<LogicalOperator> plan, b
 	for (auto &child : plan->children)
 		child = SimplifyExistsStyleMarkJoinsRecursively(std::move(child), changed);
 
-	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		auto before_shape = CaptureJoinShape(plan.get());
 		SimplifyExistsStyleMarkJoin(plan);
@@ -709,9 +688,7 @@ CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 					CollectExprTablesIncludingSubqueries(expr.get(), state.consumed_tables);
 			}
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(plan);
 			if (join->join_type == JOIN_MARK && join->mark_index.has_value())
 			{
@@ -722,12 +699,8 @@ CollectMarkJoinLivenessSinglePass(LogicalOperator *plan,
 			}
 			for (const auto &condition : join->conditions)
 				CollectExprTablesIncludingSubqueries(condition.get(), state.consumed_tables);
-			if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-			{
-				for (const auto &b : static_cast<const LogicalDependentJoin *>(plan)->correlated_columns)
-					state.consumed_tables.insert(b.table_index.index);
-			}
+			for (const auto &b : join->correlated_columns)
+				state.consumed_tables.insert(b.table_index.index);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_DELIM_GET: {
@@ -982,7 +955,7 @@ SimplifyExistsStyleMarkJoin(std::unique_ptr<LogicalOperator> &plan)
 			}
 		}
 		const std::set<size_t> owned_outer =
-			(plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			static_cast<const LogicalComparisonJoin *>(plan.get())->IsDelim()
 				? left_tables
 				: std::set<size_t>{};
 		if (conds_safe && plan->children[0] != nullptr &&

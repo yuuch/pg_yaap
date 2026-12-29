@@ -24,8 +24,6 @@ enum class LogicalOperatorType {
 	LOGICAL_SET_OPERATION,
 	LOGICAL_CROSS_PRODUCT,
 	LOGICAL_COMPARISON_JOIN,
-	LOGICAL_DEPENDENT_JOIN,
-	LOGICAL_DELIM_JOIN,
 	LOGICAL_DELIM_GET,
 	LOGICAL_MATERIALIZED_CTE,
 	LOGICAL_RECURSIVE_CTE,
@@ -76,7 +74,7 @@ enum class SetOperationType : int {
 
 class LogicalOperator {
 public:
-	LogicalOperatorType type;
+	const LogicalOperatorType type;
 	size_t estimated_cardinality = 0;
 	std::vector<std::unique_ptr<LogicalOperator>> children;
 	virtual ~LogicalOperator() = default;
@@ -114,7 +112,6 @@ public:
 	TableIndex table_index;
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> output_names;
-	std::vector<std::string> output_semantic_keys;
 	ProjectionGuardSpec guards;
 	explicit LogicalProjection(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
@@ -128,8 +125,6 @@ public:
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> group_names;
 	std::vector<std::string> aggregate_names;
-	std::vector<std::string> raw_group_keys;
-	std::vector<std::string> raw_aggregate_keys;
 	LogicalAggregate(TableIndex group_index, TableIndex aggregate_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY),
 		  group_index(group_index),
@@ -149,7 +144,6 @@ public:
 	bool all = false;
 	std::vector<std::string> output_names;
 	std::vector<core::LogicalType> output_types;
-	std::vector<std::string> output_semantic_keys;
 
 	LogicalSetOperation(TableIndex table_index, SetOperationType setop_type, bool all)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_SET_OPERATION),
@@ -158,56 +152,57 @@ public:
 		  all(all) {}
 };
 
+enum class CorrelationMode : uint8_t {
+	NONE = 0,
+	DEPENDENT = 1,
+	DELIM = 2,
+};
+
 class LogicalComparisonJoin : public LogicalOperator {
 public:
 	int join_type;
-	bool dependent = false;
+	CorrelationMode correlation_mode = CorrelationMode::NONE;
 	std::optional<TableIndex> mark_index;
 	bool convert_mark_to_semi = true;
 	bool invert_result = false;
 	bool null_aware_mark = false;
 	bool null_keys_match = false;
 	std::vector<std::unique_ptr<Expression>> conditions;
-	explicit LogicalComparisonJoin(int type)
-		: LogicalOperator(LogicalOperatorType::LOGICAL_COMPARISON_JOIN), join_type(type) {}
-};
-
-class LogicalDependentJoin : public LogicalComparisonJoin {
-public:
 	std::vector<ColumnBinding> correlated_columns;
 	bool any_join = false;
 	bool has_branch_guard = false;
 
-	explicit LogicalDependentJoin(int type) : LogicalComparisonJoin(type)
-	{
-		this->type = LogicalOperatorType::LOGICAL_DEPENDENT_JOIN;
-	}
+	explicit LogicalComparisonJoin(int type, CorrelationMode mode = CorrelationMode::NONE)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_COMPARISON_JOIN),
+		  join_type(type),
+		  correlation_mode(mode) {}
+
+	bool IsDependent() const noexcept { return correlation_mode == CorrelationMode::DEPENDENT; }
+	bool IsDelim() const noexcept { return correlation_mode == CorrelationMode::DELIM; }
+	bool IsCorrelated() const noexcept { return correlation_mode != CorrelationMode::NONE; }
 };
 
 /*
- * Single predicate for whether a logical dependent/delim join requires delim
+ * Single predicate for whether a logical correlated/delim join requires delim
  * lowering in the physical plan generator.
  */
 inline bool
-LogicalJoinRequiresDelim(const LogicalDependentJoin &op) noexcept
+LogicalJoinRequiresDelim(const LogicalComparisonJoin &op) noexcept
 {
-	return (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
-		   (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+	return op.IsDelim() ||
+		   (op.IsDependent() &&
 			(op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI || op.join_type == JOIN_SINGLE));
 }
 
 /*
- * Single transition helper keeping (type, dependent, correlated_columns)
+ * Single transition helper keeping (correlation_mode, correlated_columns)
  * consistent when finalizing decorrelation.
  */
 inline void
 FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
-                              LogicalDependentJoin *dependent_join,
                               bool keep_delim_join)
 {
-	join->dependent = false;
-	if (join->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		join->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+	if (!join->IsCorrelated()) {
 		return;
 	}
 	const bool must_stay_delim =
@@ -215,17 +210,13 @@ FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
 		 join->join_type == JOIN_SEMI ||
 		 join->join_type == JOIN_ANTI ||
 		 join->join_type == JOIN_SINGLE);
-	const bool has_delim =
-		dependent_join != nullptr &&
-		!dependent_join->correlated_columns.empty();
+	const bool has_delim = !join->correlated_columns.empty();
 	if (keep_delim_join && (must_stay_delim || has_delim)) {
-		join->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		join->correlation_mode = CorrelationMode::DELIM;
 		return;
 	}
-	join->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
-	if (dependent_join != nullptr) {
-		dependent_join->correlated_columns.clear();
-	}
+	join->correlation_mode = CorrelationMode::NONE;
+	join->correlated_columns.clear();
 }
 
 class OrderByNode {
@@ -271,9 +262,7 @@ struct WindowExprNode {
 	core::LogicalType return_type = core::LogicalType::Invalid();
 	std::string output_name;
 	std::vector<std::unique_ptr<Expression>> args;
-	std::vector<std::string> raw_arg_keys;
 	std::unique_ptr<Expression> filter_expr;
-	std::string raw_filter_key;
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
 	WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
@@ -473,6 +462,11 @@ public:
 
 	std::unique_ptr<Expression> Copy() const override
 	{
+		if (subquery_plan != nullptr)
+		{
+			throw InternalPlanInvariantException(
+				"BoundSubqueryExpression::Copy() cannot clone a live subquery_plan");
+		}
 		auto copy = std::make_unique<BoundSubqueryExpression>(sublink_type, sublink_name);
 		copy->return_type = return_type;
 		copy->subplan_semantic_key = subplan_semantic_key;

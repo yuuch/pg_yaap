@@ -163,7 +163,6 @@ PruneEmptyNodesRecursive(std::unique_ptr<LogicalOperator> plan)
 					auto survivor_child = std::move(setop->children[survivor]);
 					auto proj = std::make_unique<LogicalProjection>(setop->table_index);
 					proj->output_names = setop->output_names;
-					proj->output_semantic_keys = setop->output_semantic_keys;
 					proj->expressions.reserve(ncols);
 					for (size_t i = 0; i < ncols; ++i)
 					{

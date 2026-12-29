@@ -136,9 +136,7 @@ SubplanNonThrowingOutsideTargets(const LogicalOperator *op,
 				}
 			}
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			if (j->join_type == JOIN_SINGLE &&
 				(op->children.size() != 2 ||
@@ -174,7 +172,7 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		return op != nullptr &&
 			   !IsOnetimeGateOperator(op) &&
 			   !IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) &&
-			   op->estimated_cardinality != 0 &&
+			   DeriveCardinalityBounds(op).min_rows >= 1 &&
 			   SubplanNonThrowingOutsideTargets(op, skip_targets);
 	};
 
@@ -218,7 +216,7 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 			return false;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(cur);
-			if (join->dependent || cur->children.size() != 2)
+			if (join->IsCorrelated() || cur->children.size() != 2)
 				return false;
 			if (join->join_type == JOIN_INNER)
 			{

@@ -255,9 +255,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			if (node->children.size() != 2 || !node->children[0] || !node->children[1])
 				return;
 			auto bound_or_recurse_side = [&](std::unique_ptr<LogicalOperator> &side,
@@ -294,9 +292,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 					return;
 				for (const auto &c : j->conditions)
 					CollectReferencedTables(c.get(), needed);
-				if (j->dependent ||
-					node->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+				if (j->IsCorrelated())
 				{
 					right_corr_outer.insert(left_tables.begin(), left_tables.end());
 					std::set<size_t> rhs_refs;
@@ -306,15 +302,10 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 						if (left_tables.count(t) > 0)
 							needed.insert(t);
 					}
-					if (node->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-						node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+					for (const auto &cb : j->correlated_columns)
 					{
-						for (const auto &cb :
-							 static_cast<const LogicalDependentJoin *>(node.get())->correlated_columns)
-						{
-							if (left_tables.count(cb.table_index.index) > 0)
-								needed.insert(cb.table_index.index);
-						}
+						if (left_tables.count(cb.table_index.index) > 0)
+							needed.insert(cb.table_index.index);
 					}
 				}
 				if (j->join_type == JOIN_SINGLE && !j->mark_index.has_value())
@@ -357,8 +348,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 					return true;
 				};
 				if ((j->join_type == JOIN_LEFT || j->join_type == JOIN_RIGHT) &&
-					!j->dependent &&
-					node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+					!j->IsCorrelated())
 				{
 					std::set<size_t> right_tables;
 					CollectExposedOutputTables(node->children[1].get(), right_tables);
@@ -393,8 +383,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 				}
 				if (j->join_type != JOIN_INNER)
 					return;
-				if (!j->dependent &&
-					node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+				if (!j->IsCorrelated() &&
 					all_conds_safe())
 				{
 					std::set<size_t> right_tables;
@@ -489,10 +478,7 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 bool
 SimplifySemiAntiMarkJoinNode(std::unique_ptr<LogicalOperator> &plan)
 {
-	if (!plan ||
-		(plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->children.size() != 2 || !plan->children[0] || !plan->children[1])
 	{
 		return false;
@@ -548,10 +534,7 @@ BoundSemiAntiMarkUnusedBranchesOnNode(std::unique_ptr<LogicalOperator> &plan,
 									  const std::set<size_t> &extra_outer_tables,
 									  bool &changed)
 {
-	if (!plan ||
-		(plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+	if (!plan || plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->children.size() != 2 || !plan->children[0] || !plan->children[1])
 	{
 		return;
@@ -568,7 +551,7 @@ BoundSemiAntiMarkUnusedBranchesOnNode(std::unique_ptr<LogicalOperator> &plan,
 	for (const auto &c : j->conditions)
 		CollectReferencedTables(c.get(), cond_req);
 	std::set<size_t> outer_tables = extra_outer_tables;
-	if (j->dependent || plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (j->IsCorrelated())
 		CollectExposedOutputTables(plan->children[0].get(), outer_tables);
 	BoundUnusedDuplicateInsensitiveBranches(plan->children[1], cond_req, outer_tables, changed);
 }
@@ -582,17 +565,13 @@ BoundAllSemiAntiMarkUnusedBranchesImpl(std::unique_ptr<LogicalOperator> &plan,
 {
 	if (!plan)
 		return;
-	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-		 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
+	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		plan->children.size() == 2 && plan->children[0] && plan->children[1])
 	{
 		const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
 		BoundAllSemiAntiMarkUnusedBranchesImpl(plan->children[0], extra_outer_tables, changed);
 		std::set<size_t> right_outer = extra_outer_tables;
-		if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-			j->dependent)
+		if (j->IsCorrelated())
 		{
 			CollectExposedOutputTables(plan->children[0].get(), right_outer);
 		}

@@ -205,8 +205,8 @@ BuildDependentJoin(QueryBinder &binder,
 		join_type = yaap::JOIN_SINGLE;
 	}
 
-	auto join = std::make_unique<yaap::LogicalDependentJoin>(join_type);
-	join->dependent = true;
+	auto join = std::make_unique<yaap::LogicalComparisonJoin>(
+		join_type, yaap::CorrelationMode::DEPENDENT);
 	join->invert_result = (join_type == yaap::JOIN_MARK) ? negated : false;
 	join->null_aware_mark = false;
 	join->children.push_back(std::move(left));
@@ -214,7 +214,7 @@ BuildDependentJoin(QueryBinder &binder,
 
 	if (!subquery->children.empty())
 	{
-		auto outputs = CollectProducedOutputs(join->children[1].get());
+		auto outputs = CollectProducedOutputs(join->children[1].get(), &binder.SharedState());
 		if (!outputs.empty())
 		{
 			std::set<size_t> matched_outputs;
@@ -223,6 +223,8 @@ BuildDependentJoin(QueryBinder &binder,
 				std::move(subquery->children[0]), outputs, matched_outputs, had_invalid_param);
 			if (had_invalid_param)
 				throw yaap::UnsupportedQueryException("Invalid SubLink PARAM_SUBLINK column reference");
+			if (condition && ExpressionContainsSubquery(condition.get()))
+				throw yaap::UnsupportedQueryException("Unsupported nested subquery in subquery comparison condition");
 			if (condition)
 			{
 				if (subquery->sublink_name == "ALL")
@@ -284,9 +286,8 @@ BuildDependentJoin(QueryBinder &binder,
 	}
 	else
 	{
-		join->dependent = false;
+		join->correlation_mode = yaap::CorrelationMode::NONE;
 		join->any_join = false;
-		join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 		if (subquery->sublink_name == "EXISTS" &&
 			join->conditions.empty() &&
 			join->children.size() == 2 &&
@@ -461,8 +462,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 				InjectSubqueryBranchGuard(ch, guard_expr);
 			return;
 		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		{
 			auto *j = static_cast<yaap::LogicalComparisonJoin *>(op.get());
 			if (j->join_type == yaap::JOIN_INNER && IsGuaranteedNonThrowingSubplan(op.get()))
@@ -583,6 +582,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 						c, plan, binder, running_guard.get()) || promoted;
 					if (c)
 					{
+						if (ExpressionContainsSubquery(c.get()))
+							throw yaap::UnsupportedQueryException("Unsupported unlowered subquery inside COALESCE");
 						running_guard = ConjoinGuardExprs(
 							running_guard.get(),
 							MakeNullCheckExpr(/*invert=*/false, c->Copy()));
@@ -597,8 +598,12 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				promoted = PromoteScalarSubqueryExpressionImpl(
 					fn->filter_expr, plan, binder, elem_guard.get()) || promoted;
 				if (fn->filter_expr)
+				{
+					if (ExpressionContainsSubquery(fn->filter_expr.get()))
+						throw yaap::UnsupportedQueryException("Unsupported unlowered subquery inside window FILTER");
 					elem_guard = ConjoinGuardExprs(
 						elem_guard.get(), MakeIsTrueGuardExpr(fn->filter_expr->Copy()));
+				}
 				for (auto &c : fn->children)
 					promoted = PromoteScalarSubqueryExpressionImpl(
 						c, plan, binder, elem_guard.get()) || promoted;
@@ -696,8 +701,12 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				promoted = PromoteScalarSubqueryExpressionImpl(
 					agg->filter_expr, plan, binder, elem_guard.get()) || promoted;
 				if (agg->filter_expr)
+				{
+					if (ExpressionContainsSubquery(agg->filter_expr.get()))
+						throw yaap::UnsupportedQueryException("Unsupported unlowered subquery inside aggregate FILTER");
 					elem_guard = ConjoinGuardExprs(
 						elem_guard.get(), MakeIsTrueGuardExpr(agg->filter_expr->Copy()));
+				}
 			}
 			for (auto &c : agg->children)
 				promoted = PromoteScalarSubqueryExpressionImpl(c, plan, binder, elem_guard.get()) || promoted;
@@ -723,6 +732,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 						c, plan, binder, running_guard.get()) || promoted;
 					if (c)
 					{
+						if (ExpressionContainsSubquery(c.get()))
+							throw yaap::UnsupportedQueryException("Unsupported unlowered subquery inside conjunction");
 						auto step_guard = is_and
 							? std::unique_ptr<yaap::Expression>(
 								  MakeBoolIsFalseExpr(/*invert=*/true, c->Copy()))
@@ -746,6 +757,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			{
 				promoted = PromoteScalarSubqueryExpressionImpl(
 					chk.when_expr, plan, binder, running_guard.get()) || promoted;
+				if (chk.when_expr && ExpressionContainsSubquery(chk.when_expr.get()))
+					throw yaap::UnsupportedQueryException("Unsupported unlowered subquery inside CASE WHEN");
 				std::unique_ptr<yaap::Expression> then_guard = chk.when_expr
 					? ConjoinGuardExprs(running_guard.get(), MakeIsTrueGuardExpr(chk.when_expr->Copy()))
 					: (running_guard ? running_guard->Copy() : nullptr);
@@ -779,7 +792,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					(!subquery->children.empty() && !IsGuaranteedNonThrowingExpr(subquery->children[0].get()));
 				if (active_guard != nullptr && mark_may_throw)
 				{
-					guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
+					guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy(), &binder.SharedState());
 					if (!guard_expr || ContainsUnmaterializedAggOrWindow(guard_expr.get()))
 						throw yaap::UnsupportedQueryException(
 							"Unsupported conditional mark subquery guard");
@@ -793,12 +806,12 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				{
 					for (auto &cond : join->conditions)
 						cond = WrapFilterWithGuardCase(*guard_expr, std::move(cond));
-					if (join_plan->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+					if (join->IsDependent())
 					{
 						std::set<size_t> guard_left_tables;
 						CollectOutputTables(join_plan->children[0].get(), guard_left_tables);
 						if (!CollectColumnBindings(guard_expr.get(), guard_left_tables).empty())
-							static_cast<yaap::LogicalDependentJoin *>(join_plan.get())->has_branch_guard = true;
+							join->has_branch_guard = true;
 					}
 				}
 				expression = std::make_unique<yaap::BoundColumnRefExpression>(
@@ -813,7 +826,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				subquery->sublink_type != static_cast<int>(ARRAY_SUBLINK))
 				return false;
 
-			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get());
+			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get(), &binder.SharedState());
 			const bool is_rowcompare = (subquery->sublink_type == static_cast<int>(ROWCOMPARE_SUBLINK));
 			if (is_rowcompare ? (outputs.empty() || subquery->children.empty())
 							  : (outputs.size() != 1))
@@ -872,7 +885,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			std::unique_ptr<yaap::Expression> zero_col_root_guard;
 			if (need_branch_guard)
 			{
-				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
+				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy(), &binder.SharedState());
 				if (!guard_expr || ContainsUnmaterializedAggOrWindow(guard_expr.get()))
 					throw yaap::UnsupportedQueryException(
 						"Unsupported conditional scalar subquery guard");
@@ -885,8 +898,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					zero_col_root_guard = std::move(guard_expr);
 			}
 
-			auto join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
-			join->dependent = true;
+			auto join = std::make_unique<yaap::LogicalComparisonJoin>(
+				yaap::JOIN_SINGLE, yaap::CorrelationMode::DEPENDENT);
 			join->has_branch_guard = guard_has_outer_refs;
 			join->children.push_back(std::move(plan));
 			join->children.push_back(std::move(subquery_plan));
@@ -895,10 +908,9 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
 			if (join->correlated_columns.empty())
 			{
-				join->dependent = false;
+				join->correlation_mode = yaap::CorrelationMode::NONE;
 				join->any_join = false;
 				join->has_branch_guard = false;
-				join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 				if (zero_col_root_guard != nullptr &&
 					!yaap::IsSubplanProvablyAtMostOneRow(join->children[1].get()))
 				{
@@ -936,6 +948,8 @@ PromoteScalarSubqueryExpressionWithGuard(std::unique_ptr<yaap::Expression> &expr
 	return PromoteScalarSubqueryExpressionImpl(expression, plan, binder, active_guard);
 }
 
+
+
 std::unique_ptr<yaap::LogicalOperator>
 BindFilterWithSubqueries(QueryBinder &binder,
 						 std::unique_ptr<yaap::LogicalOperator> plan,
@@ -957,56 +971,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		};
 	flatten_and(std::move(filter_expr));
 
-	auto expr_has_subquery = [](auto &&self, const yaap::Expression *e) -> bool {
-		if (!e)
-			return false;
-		if (e->type == yaap::ExpressionType::BOUND_SUBQUERY)
-			return true;
-		switch (e->type)
-		{
-			case yaap::ExpressionType::BOUND_FUNCTION:
-			{
-				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-				for (const auto &ch : fn->children)
-					if (self(self, ch.get()))
-						return true;
-				return self(self, fn->filter_expr.get());
-			}
-			case yaap::ExpressionType::BOUND_AGGREGATE:
-			{
-				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(e);
-				for (const auto &ch : agg->children)
-					if (self(self, ch.get()))
-						return true;
-				if (self(self, agg->filter_expr.get()))
-					return true;
-				for (const auto &ok : agg->order_by)
-					if (self(self, ok.expr.get()))
-						return true;
-				for (const auto &da : agg->direct_args)
-					if (self(self, da.get()))
-						return true;
-				return false;
-			}
-			case yaap::ExpressionType::BOUND_CONJUNCTION:
-				for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
-					if (self(self, ch.get()))
-						return true;
-				return false;
-			case yaap::ExpressionType::BOUND_CASE:
-			{
-				const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
-				for (const auto &chk : c->case_checks)
-					if (self(self, chk.when_expr.get()) || self(self, chk.then_expr.get()))
-						return true;
-				return self(self, c->else_expr.get());
-			}
-			case yaap::ExpressionType::BOUND_CAST:
-				return self(self, static_cast<const yaap::BoundCastExpression *>(e)->child.get());
-			default:
-				return false;
-		}
-	};
+
 
 	std::set<size_t> plan_tables;
 	if (allow_onetime_gate && plan != nullptr)
@@ -1137,7 +1102,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 
 	for (auto &ce : conjuncts)
 	{
-		const bool has_subq = expr_has_subquery(expr_has_subquery, ce.get());
+		const bool has_subq = ExpressionContainsSubquery(ce.get());
 		const bool is_onetime = can_use_onetime_gate &&
 			!expr_needs_per_row_eval(expr_needs_per_row_eval, ce.get());
 		if (has_subq)
@@ -1273,8 +1238,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 					return true;
 				break;
 			case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 				if (check_list(static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions))
 					return true;
 				break;
@@ -1449,7 +1412,7 @@ WrapArraySublinkPlan(QueryBinder &binder,
 	if (!sub_plan || !empty_arr_const)
 		throw yaap::UnsupportedQueryException("Invalid ARRAY_SUBLINK plan");
 
-	auto outputs = CollectProducedOutputs(sub_plan.get());
+	auto outputs = CollectProducedOutputs(sub_plan.get(), &binder.SharedState());
 	if (outputs.size() != 1)
 		throw yaap::UnsupportedQueryException("ARRAY(SELECT ...) subquery must return 1 column");
 

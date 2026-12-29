@@ -93,9 +93,7 @@ CollectSubtreeReferencedTables(LogicalOperator *op, std::set<size_t> &out)
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
 			for (auto &expression : join->conditions) {
 				CollectReferencedTables(expression.get(), out);
@@ -495,9 +493,7 @@ DecorrelateDependentJoin::SubtreeHasCorrelatedReferences(
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
 			if (!ExpressionsReferenceOnlyAllowedTables(join->conditions, allowed_tables)) {
 				return true;
@@ -564,8 +560,6 @@ DecorrelateDependentJoin::ContainsBlockingOperator(LogicalOperator *op) const
 		case LogicalOperatorType::LOGICAL_FILTER:
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 		case LogicalOperatorType::LOGICAL_DUMMY:
@@ -1055,7 +1049,7 @@ DecorrelateDependentJoin::PushDownJoin(
 	std::vector<std::unique_ptr<Expression>> &lifted_filters)
 {
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (join->dependent || plan->children.size() != 2) {
+	if (join->IsCorrelated() || plan->children.size() != 2) {
 		return false;
 	}
 
@@ -1179,6 +1173,7 @@ DecorrelateDependentJoin::PushDownJoin(
 		lifted_filters.push_back(std::move(expression));
 	}
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		!join->IsCorrelated() &&
 		join->join_type == JOIN_INNER &&
 		join->conditions.empty()) {
 		auto cross = std::make_unique<LogicalCrossProduct>();
@@ -1256,8 +1251,6 @@ DecorrelateDependentJoin::PushDownCorrelatedNode(
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			return PushDownExpandRows(plan, allowed_tables, lifted_filters);
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			return PushDownJoin(plan, allowed_tables, lifted_filters);
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 			return PushDownCrossProduct(plan, allowed_tables, lifted_filters);

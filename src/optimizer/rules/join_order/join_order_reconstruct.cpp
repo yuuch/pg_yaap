@@ -99,11 +99,9 @@ CollectSubtreeEqualities(LogicalOperator *op, EqualitySet &equalities)
 				equalities.Union(MakeColumnBindingKey(left), MakeColumnBindingKey(right));
 			}
 		}
-	} else if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			   op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			   op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+	} else if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto *join = static_cast<LogicalComparisonJoin *>(op);
-		if (!join->dependent && join->join_type == JOIN_INNER) {
+		if (!join->IsCorrelated() && join->join_type == JOIN_INNER) {
 			for (const auto &expression : join->conditions) {
 				ColumnBinding left;
 				ColumnBinding right;

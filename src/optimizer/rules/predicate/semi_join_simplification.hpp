@@ -16,6 +16,8 @@ class SemiJoinSimplification : public OptimizerRule {
 public:
 	OptimizerPass Pass() const override;
 	std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;
+	std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan,
+											  bool &changed) override;
 };
 
 }  // namespace yaap

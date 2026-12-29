@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,40 @@ struct ActiveRecursiveCteEntry {
 	bool is_self_scope = false;
 };
 
+struct WindowSemanticKeys {
+	std::vector<std::string> raw_arg_keys;
+	std::string raw_filter_key;
+};
+
+struct BinderSharedState {
+	size_t next_table_index = 0;
+	std::vector<uint32_t> referenced_relids;
+	std::vector<uint32_t> extra_func_acls;
+	bool uses_temp_table = false;
+	bool saw_host_adapter = false;
+	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
+	std::unordered_map<size_t, std::vector<std::string>> raw_group_keys;
+	std::unordered_map<size_t, std::vector<std::string>> raw_aggregate_keys;
+	std::unordered_map<size_t, std::vector<WindowSemanticKeys>> window_semantic_keys;
+
+	void RollbackTableIndexesFrom(size_t threshold) noexcept
+	{
+		auto erase_from = [threshold](auto &m) {
+			for (auto it = m.begin(); it != m.end();)
+			{
+				if (it->first >= threshold)
+					it = m.erase(it);
+				else
+					++it;
+			}
+		};
+		erase_from(output_semantic_keys);
+		erase_from(raw_group_keys);
+		erase_from(raw_aggregate_keys);
+		erase_from(window_semantic_keys);
+	}
+};
+
 class QueryBinder {
 public:
 	explicit QueryBinder(yaap::core::TypeRegistry &type_registry,
@@ -57,11 +92,13 @@ public:
 													 bool preserve_targetlist_throwing_exprs = false);
 	yaap::TableIndex GenerateTableIndex();
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
-	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
-	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return *extra_func_acls_; }
-	bool UsesTempTable() const noexcept { return *uses_temp_table_; }
-	bool SawHostAdapterBound() const noexcept { return saw_host_adapter_ != nullptr && *saw_host_adapter_; }
-	void NoteHostAdapterBound() noexcept { if (saw_host_adapter_ != nullptr) *saw_host_adapter_ = true; }
+	const BinderSharedState &SharedState() const noexcept { return *shared_state_; }
+	BinderSharedState &SharedState() noexcept { return *shared_state_; }
+	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return shared_state_->referenced_relids; }
+	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return shared_state_->extra_func_acls; }
+	bool UsesTempTable() const noexcept { return shared_state_->uses_temp_table; }
+	bool SawHostAdapterBound() const noexcept { return shared_state_->saw_host_adapter; }
+	void NoteHostAdapterBound() noexcept { shared_state_->saw_host_adapter = true; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
 	void CollectOuterScopeTables(std::set<size_t> &out) const;
 
@@ -128,7 +165,7 @@ private:
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<ActiveRecursiveCteEntry> active_recursive_ctes_;
 	std::vector<::Node *> case_test_arg_stack_;
-	size_t next_table_index_ = 0;
+	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
 	std::map<std::pair<int, int>, ::Const *> pulled_up_rte_consts_;
@@ -136,14 +173,6 @@ private:
 	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
-	std::vector<uint32_t> owned_referenced_relids_;
-	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
-	std::vector<uint32_t> owned_extra_func_acls_;
-	std::vector<uint32_t> *extra_func_acls_ = &owned_extra_func_acls_;
-	bool owned_uses_temp_table_ = false;
-	bool *uses_temp_table_ = &owned_uses_temp_table_;
-	bool owned_saw_host_adapter_ = false;
-	bool *saw_host_adapter_ = &owned_saw_host_adapter_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
 };

@@ -50,9 +50,7 @@ CollectOutputTables(const LogicalOperator *op, std::set<size_t> &table_indexes)
 			if (op->type == LogicalOperatorType::LOGICAL_WINDOW)
 				table_indexes.insert(static_cast<const LogicalWindow *>(op)->table_index.index);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value())
 				table_indexes.insert(join->mark_index->index);
@@ -143,9 +141,7 @@ CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out)
 			for (const auto &ch : op->children)
 				CollectExposedOutputTables(ch.get(), out);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (!join->children.empty() && join->children[0])
 				CollectExposedOutputTables(join->children[0].get(), out);
@@ -169,7 +165,9 @@ CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out)
 }
 
 bool
-TryCollectLogicalOutputs(const LogicalOperator *op, std::vector<LogicalOutputColumn> &out)
+TryCollectLogicalOutputs(const LogicalOperator *op,
+						 std::vector<LogicalOutputColumn> &out,
+						 bool respect_projected_columns)
 {
 	out.clear();
 	if (op == nullptr)
@@ -186,13 +184,13 @@ TryCollectLogicalOutputs(const LogicalOperator *op, std::vector<LogicalOutputCol
 				d.binding = ColumnBinding{proj->table_index, ProjectionIndex{i}};
 				d.name = i < proj->output_names.size()
 					? proj->output_names[i]
-					: ("col" + std::to_string(i + 1));
+					: (respect_projected_columns ? std::string{} : ("col" + std::to_string(i + 1)));
 				d.type = proj->expressions[i]
 					? proj->expressions[i]->return_type
 					: core::LogicalType::Invalid();
 				out.push_back(std::move(d));
 			}
-			return !out.empty();
+			return respect_projected_columns || !out.empty();
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
@@ -240,51 +238,99 @@ TryCollectLogicalOutputs(const LogicalOperator *op, std::vector<LogicalOutputCol
 		}
 		case LogicalOperatorType::LOGICAL_GET: {
 			const auto *get = static_cast<const LogicalGet *>(op);
-			out.reserve(get->output_names.size());
-			for (size_t i = 0; i < get->output_names.size(); ++i)
+			if (respect_projected_columns && !get->projected_columns.empty())
+			{
+				out.reserve(get->projected_columns.size());
+				for (const auto &pc : get->projected_columns)
+				{
+					LogicalOutputColumn d;
+					d.binding = ColumnBinding{get->table_index, pc};
+					d.name = pc.index < get->output_names.size()
+						? get->output_names[pc.index]
+						: std::string{};
+					d.type = pc.index < get->output_types.size()
+						? get->output_types[pc.index].logical_type
+						: core::LogicalType::Invalid();
+					out.push_back(std::move(d));
+				}
+				return true;
+			}
+			const size_t ncols = respect_projected_columns
+				? std::max(get->output_names.size(), get->output_types.size())
+				: get->output_names.size();
+			out.reserve(ncols);
+			for (size_t i = 0; i < ncols; ++i)
 			{
 				LogicalOutputColumn d;
 				d.binding = ColumnBinding{get->table_index, ProjectionIndex{i}};
-				d.name = get->output_names[i];
+				d.name = i < get->output_names.size() ? get->output_names[i] : std::string{};
 				d.type = i < get->output_types.size()
 					? get->output_types[i].logical_type
 					: core::LogicalType::Invalid();
 				out.push_back(std::move(d));
 			}
-			return !out.empty();
+			return respect_projected_columns || !out.empty();
 		}
 		case LogicalOperatorType::LOGICAL_VALUES: {
 			const auto *vals = static_cast<const LogicalValues *>(op);
-			out.reserve(vals->output_types.size());
-			for (size_t i = 0; i < vals->output_types.size(); ++i)
+			if (respect_projected_columns && !vals->projected_columns.empty())
+			{
+				out.reserve(vals->projected_columns.size());
+				for (const auto &pc : vals->projected_columns)
+				{
+					LogicalOutputColumn d;
+					d.binding = ColumnBinding{vals->table_index, pc};
+					d.name = pc.index < vals->output_names.size()
+						? vals->output_names[pc.index]
+						: std::string{};
+					d.type = pc.index < vals->output_types.size()
+						? vals->output_types[pc.index].logical_type
+						: core::LogicalType::Invalid();
+					out.push_back(std::move(d));
+				}
+				return true;
+			}
+			const size_t ncols = respect_projected_columns
+				? std::max(vals->output_names.size(), vals->output_types.size())
+				: vals->output_types.size();
+			out.reserve(ncols);
+			for (size_t i = 0; i < ncols; ++i)
 			{
 				LogicalOutputColumn d;
 				d.binding = ColumnBinding{vals->table_index, ProjectionIndex{i}};
 				d.name = i < vals->output_names.size()
 					? vals->output_names[i]
-					: ("column" + std::to_string(i + 1));
-				d.type = vals->output_types[i].logical_type;
+					: (respect_projected_columns ? std::string{} : ("column" + std::to_string(i + 1)));
+				d.type = i < vals->output_types.size()
+					? vals->output_types[i].logical_type
+					: core::LogicalType::Invalid();
 				out.push_back(std::move(d));
 			}
-			return !out.empty();
+			return respect_projected_columns || !out.empty();
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			const auto *win = static_cast<const LogicalWindow *>(op);
-			if (win->children.size() != 1 || !TryCollectLogicalOutputs(win->children[0].get(), out))
+			if (win->children.size() != 1 ||
+				!TryCollectLogicalOutputs(win->children[0].get(), out, respect_projected_columns))
+			{
 				return false;
-			for (size_t i = 0; i < win->function_names.size(); ++i)
+			}
+			const size_t wcols = respect_projected_columns
+				? std::max(win->function_names.size(), win->window_exprs.size())
+				: win->function_names.size();
+			for (size_t i = 0; i < wcols; ++i)
 			{
 				LogicalOutputColumn d;
 				d.binding = ColumnBinding{win->table_index, ProjectionIndex{i}};
 				d.name = i < win->output_names.size()
 					? win->output_names[i]
-					: ("window" + std::to_string(i + 1));
+					: (respect_projected_columns ? std::string{} : ("window" + std::to_string(i + 1)));
 				d.type = i < win->window_exprs.size()
 					? win->window_exprs[i].return_type
 					: core::LogicalType::Invalid();
 				out.push_back(std::move(d));
 			}
-			return !out.empty();
+			return respect_projected_columns || !out.empty();
 		}
 		case LogicalOperatorType::LOGICAL_CTE_REF: {
 			const auto *cte = static_cast<const LogicalCTERef *>(op);
@@ -307,13 +353,13 @@ TryCollectLogicalOutputs(const LogicalOperator *op, std::vector<LogicalOutputCol
 		case LogicalOperatorType::LOGICAL_LIMIT:
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			return op->children.size() == 1 &&
-				   TryCollectLogicalOutputs(op->children[0].get(), out);
+				   TryCollectLogicalOutputs(op->children[0].get(), out, respect_projected_columns);
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 			return op->children.size() == 2 &&
-				   TryCollectLogicalOutputs(op->children[1].get(), out);
+				   TryCollectLogicalOutputs(op->children[1].get(), out, respect_projected_columns);
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
 			return op->children.size() == 3 &&
-				   TryCollectLogicalOutputs(op->children[2].get(), out);
+				   TryCollectLogicalOutputs(op->children[2].get(), out, respect_projected_columns);
 		default:
 			return false;
 	}
@@ -545,9 +591,7 @@ FindMaxTableIndex(const LogicalOperator *op) noexcept
 			bump(ref->cte_index);
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value())
 				bump(*join->mark_index);

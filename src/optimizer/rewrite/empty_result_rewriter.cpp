@@ -138,15 +138,12 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 			op->estimated_cardinality = 0;
 		}
 	}
-	else if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-			  op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			  op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	else if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 			 op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto *j = static_cast<LogicalComparisonJoin *>(op);
 		const bool is_correlated_empty_outer =
-			(op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-			 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+			j->IsCorrelated() &&
 			IsSubtreeStaticallyEmpty(j->children[0].get()) &&
 			IsSubplanGuaranteedNonThrowing(j->children[0].get(),
 										   /*allow_single_join_if_at_most_one=*/true);
@@ -156,7 +153,7 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				is_authoritative_empty_gate(j->children[0].get()) ||
 				is_correlated_empty_outer;
 			const bool c1_auth_empty =
-				!j->dependent && is_authoritative_empty_gate(j->children[1].get());
+				!j->IsCorrelated() && is_authoritative_empty_gate(j->children[1].get());
 			if (c0_auth_empty || c1_auth_empty)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get());
@@ -177,7 +174,7 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				is_correlated_empty_outer)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get());
-				if (!j->dependent || is_correlated_empty_outer)
+				if (!j->IsCorrelated() || is_correlated_empty_outer)
 					ForceSubtreeScansEmpty(j->children[1].get());
 				else
 					ForceSubtreeScansEmptyIfSafe(j->children[1].get());

@@ -602,7 +602,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 					{
 						level_group_pos[lvl][g] = static_cast<ssize_t>(agg_l->groups.size());
 						agg_l->groups.push_back(std::move(group_exprs[g]));
-						agg_l->raw_group_keys.push_back(raw_group_keys[g]);
+						shared_state_->raw_group_keys[agg_l->group_index.index].push_back(raw_group_keys[g]);
 						agg_l->group_names.push_back(group_names[g]);
 					}
 				}
@@ -622,16 +622,16 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 						cnt_expr->children.push_back(CloneExprWithBindingMap(orig->children[0].get(), empty_bmap));
 						sum_expr->children.push_back(std::move(orig->children[0]));
 						agg_l->expressions.push_back(std::move(sum_expr));
-						agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__sum");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__sum");
 						agg_l->aggregate_names.push_back(agg_names[a] + "__sum");
 						agg_l->expressions.push_back(std::move(cnt_expr));
-						agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__cnt");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__cnt");
 						agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
 					}
 					else
 					{
 						agg_l->expressions.push_back(std::move(agg_exprs[a]));
-						agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a]);
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a]);
 						agg_l->aggregate_names.push_back(agg_names[a]);
 					}
 				}
@@ -655,7 +655,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 						agg_l->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 							yaap::ColumnBinding{scan_ti, yaap::ProjectionIndex{prev_col}},
 							"rollup", group_names[g], group_types[g]));
-						agg_l->raw_group_keys.push_back(raw_group_keys[g]);
+						shared_state_->raw_group_keys[agg_l->group_index.index].push_back(raw_group_keys[g]);
 						agg_l->group_names.push_back(group_names[g]);
 					}
 				}
@@ -671,7 +671,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 						plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a],
 						plan.sum_type));
 					agg_l->expressions.push_back(std::move(comb));
-					agg_l->raw_aggregate_keys.push_back(
+					shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(
 						plan.is_avg ? (raw_agg_keys[a] + "__sum") : raw_agg_keys[a]);
 					agg_l->aggregate_names.push_back(
 						plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a]);
@@ -687,7 +687,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 							agg_names[a] + "__cnt",
 							LogicalType::Bigint()));
 						agg_l->expressions.push_back(std::move(cnt_comb));
-						agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__cnt");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__cnt");
 						agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
 					}
 				}
@@ -882,9 +882,9 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 		}
 
 		if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
-			static_cast<yaap::LogicalSetOperation *>(union_tree.get())->output_semantic_keys = unified_keys;
+			shared_state_->output_semantic_keys[static_cast<yaap::LogicalSetOperation *>(union_tree.get())->table_index.index] = unified_keys;
 		else if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
-			static_cast<yaap::LogicalProjection *>(union_tree.get())->output_semantic_keys = unified_keys;
+			shared_state_->output_semantic_keys[static_cast<yaap::LogicalProjection *>(union_tree.get())->table_index.index] = unified_keys;
 
 		std::unique_ptr<yaap::LogicalOperator> wrapped = std::move(union_tree);
 		for (size_t i = ctes.size(); i > 0; --i)
@@ -956,14 +956,14 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 			{
 				group_pos[g] = static_cast<ssize_t>(agg_s->groups.size());
 				agg_s->groups.push_back(CloneExprWithBindingMap(group_exprs[g].get(), bmap));
-				agg_s->raw_group_keys.push_back(raw_group_keys[g]);
+				shared_state_->raw_group_keys[agg_s->group_index.index].push_back(raw_group_keys[g]);
 				agg_s->group_names.push_back(group_names[g]);
 			}
 		}
 		for (size_t a = 0; a < agg_exprs.size(); ++a)
 		{
 			agg_s->expressions.push_back(CloneExprWithBindingMap(agg_exprs[a].get(), bmap));
-			agg_s->raw_aggregate_keys.push_back(raw_agg_keys[a]);
+			shared_state_->raw_aggregate_keys[agg_s->aggregate_index.index].push_back(raw_agg_keys[a]);
 			agg_s->aggregate_names.push_back(agg_names[a]);
 		}
 		agg_s->children.push_back(std::move(cte_ref));
@@ -1015,9 +1015,9 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 	}
 
 	if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
-		static_cast<yaap::LogicalSetOperation *>(union_tree.get())->output_semantic_keys = unified_keys;
+		shared_state_->output_semantic_keys[static_cast<yaap::LogicalSetOperation *>(union_tree.get())->table_index.index] = unified_keys;
 	else if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
-		static_cast<yaap::LogicalProjection *>(union_tree.get())->output_semantic_keys = unified_keys;
+		shared_state_->output_semantic_keys[static_cast<yaap::LogicalProjection *>(union_tree.get())->table_index.index] = unified_keys;
 	cte->children.push_back(std::move(union_tree));
 	return cte;
 }

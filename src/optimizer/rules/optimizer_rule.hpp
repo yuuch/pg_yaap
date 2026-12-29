@@ -33,6 +33,7 @@ enum class OptimizerPass : uint8_t {
 	LIMIT_PUSHDOWN,
 	RESIDUAL_JOIN_FILTER_FOLDING,
 	PREDICATE_ORDERING,
+	PARTITION_PRUNING,
 	COUNT
 };
 
@@ -62,6 +63,12 @@ public:
 	virtual ~OptimizerRule() = default;
 	virtual OptimizerPass Pass() const = 0;
 	virtual std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) = 0;
+	virtual std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan,
+													  bool &changed)
+	{
+		changed = true;
+		return Optimize(std::move(plan));
+	}
 };
 
 }  // namespace yaap

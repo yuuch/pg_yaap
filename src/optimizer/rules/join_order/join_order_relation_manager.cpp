@@ -61,7 +61,7 @@ IsReorderableJoinNode(LogicalOperator *op)
 		return false;
 	}
 	auto *join = static_cast<LogicalComparisonJoin *>(op);
-	return !join->dependent && !join->null_keys_match &&
+	return !join->IsCorrelated() && !join->null_keys_match &&
 		   (join->join_type == JOIN_INNER ||
 			(IsSemiOrAntiJoinType(join->join_type) && !join->conditions.empty()));
 }
@@ -117,8 +117,6 @@ JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator *op)
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			return op->children.size() == 1 && op->children[0] && IsSafeJoinOrderTree(op->children[0].get());
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 			return op->children.size() == 2 && op->children[0] && op->children[1] &&
 				   IsSafeJoinOrderTree(op->children[0].get()) &&
@@ -165,8 +163,6 @@ JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 	}
 
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
 		plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 		if (plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
 			std::set<size_t> output_tables;
@@ -180,9 +176,7 @@ JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 		}
 
 		if (IsReorderableJoinNode(plan.get())) {
-			if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+			if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 				auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
 				if (IsSemiOrAntiJoinType(join->join_type)) {
 					std::set<size_t> outer_tables;

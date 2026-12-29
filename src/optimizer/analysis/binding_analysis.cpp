@@ -244,14 +244,10 @@ CollectReferencedBindingsOutside(const LogicalOperator *op,
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			collect_vec(static_cast<const LogicalComparisonJoin *>(op)->conditions);
-			break;
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			const auto *dep = static_cast<const LogicalDependentJoin *>(op);
-			collect_vec(dep->conditions);
-			for (const auto &binding : dep->correlated_columns)
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
+			collect_vec(join->conditions);
+			for (const auto &binding : join->correlated_columns)
 				out.insert(ToBindingKey(binding));
 			break;
 		}
@@ -469,8 +465,6 @@ CollectUniqueSubtreeColumnRefs(const LogicalOperator *op,
 					append_list(row);
 				break;
 			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 				append_list(static_cast<const LogicalComparisonJoin *>(node)->conditions);
 				break;
 			default:
@@ -575,18 +569,14 @@ CollectOperatorAncestorTables(const LogicalOperator &op, std::set<size_t> &ances
 			}
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			for (const auto &e : static_cast<const LogicalComparisonJoin &>(op).conditions)
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
+			for (const auto &e : join.conditions)
 				add_expr_refs(e.get());
-			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-			{
-				for (const auto &cc : static_cast<const LogicalDependentJoin &>(op).correlated_columns)
-					ancestor_tables.insert(cc.table_index.index);
-			}
+			for (const auto &cc : join.correlated_columns)
+				ancestor_tables.insert(cc.table_index.index);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION:
 			for (const auto &ch : op.children)
 			{

@@ -231,7 +231,7 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 		if (cur->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 			break;
 		auto *join = static_cast<LogicalComparisonJoin *>(cur);
-		if (join->dependent || join->null_keys_match ||
+		if (join->IsCorrelated() || join->null_keys_match ||
 			join->children.size() != 2 || !join->children[0] || !join->children[1])
 		{
 			break;

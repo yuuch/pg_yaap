@@ -31,8 +31,13 @@ void CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out
 /*
  * Extracts the ordered list of output columns (binding, name, LogicalType)
  * produced by a single-stream or leaf logical operator.
+ * When `respect_projected_columns` is true, LogicalGet / LogicalValues honor
+ * their `projected_columns` list and missing names are left empty (used by
+ * CaptureLogicalRootSchema).
  */
-bool TryCollectLogicalOutputs(const LogicalOperator *op, std::vector<LogicalOutputColumn> &out);
+bool TryCollectLogicalOutputs(const LogicalOperator *op,
+							  std::vector<LogicalOutputColumn> &out,
+							  bool respect_projected_columns = false);
 
 /*
  * Extracts the positional branch output columns of a UNION / SetOperation branch

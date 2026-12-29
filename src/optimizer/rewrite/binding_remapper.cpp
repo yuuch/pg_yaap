@@ -112,18 +112,12 @@ RemapPlanColumnBindings(LogicalOperator *op,
 				RemapExpressionBindings(e.get(), replacements);
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
 			for (auto &e : j->conditions)
 				RemapExpressionBindings(e.get(), replacements);
-			if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
-			{
-				for (auto &cb : static_cast<LogicalDependentJoin *>(op)->correlated_columns)
-					remap_cb(cb);
-			}
+			for (auto &cb : j->correlated_columns)
+				remap_cb(cb);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER:

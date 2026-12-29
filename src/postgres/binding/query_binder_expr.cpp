@@ -403,7 +403,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							if (var->varlevelsup > 0)
 								IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
 						});
-						CollectNodeFuncAcls(gen_expr, *extra_func_acls_);
+						CollectNodeFuncAcls(gen_expr, shared_state_->extra_func_acls);
 						return BindExpression(gen_expr);
 					}
 					attr_not_null = attr->attnotnull && !nullable_by_outer_join;
@@ -1294,20 +1294,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				}
 			}
 			QueryBinder child(type_registry_, this);
-			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
 			const bool preserve_exists_tlist =
 				(sublink->subLinkType == EXISTS_SUBLINK && !simplified_exists);
 			auto plan = child.BindQuery(sub_q, preserve_exists_tlist);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
-			next_table_index_ = child.next_table_index_;
 			if (sublink->subLinkType == EXPR_SUBLINK &&
 				SafeExprTypmod(pg_expr) < VARHDRSZ &&
 				(sublink_lt.id == LogicalTypeId::DECIMAL ||
 				 sublink_lt.id == LogicalTypeId::VARNUMERIC))
 			{
-				auto sub_outputs = CollectProducedOutputs(plan.get());
+				auto sub_outputs = CollectProducedOutputs(plan.get(), shared_state_.get());
 				if (sub_outputs.size() == 1 &&
 					sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL)
 				{

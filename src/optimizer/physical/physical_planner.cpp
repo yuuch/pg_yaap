@@ -38,14 +38,26 @@ PhysicalPlanner::CreatePlan(
 		return PhysicalPlan{};
 	}
 	PhysicalPlanGenerator generator;
-	PhysicalPlan plan(generator.Plan(std::move(op)), std::move(type_registry));
+	PhysicalPlan plan(generator.PlanRaw(std::move(op)), std::move(type_registry));
 	if (plan.Empty()) {
 		return PhysicalPlan{};
 	}
+	ValidatePhysicalPlan(*plan.root);
+	const auto root_schema = CapturePhysicalRootSchema(*plan.root);
+	/*
+	 * Always run full physical normalization (including column pruning and
+	 * right-output semi-join finalization) before access path selection so
+	 * SelectTableAccessPath sees pruned projected_columns (enabling IndexOnlyScan)
+	 * and ValidatePhysicalPlanBindings sees finalized join modes.
+	 */
+	NormalizePhysicalPlan(*plan.root);
+	AssertPhysicalRootSchemaCompatible(
+		root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::NormalizePhysicalPlan");
+	ValidatePhysicalPlanBindings(*plan.root);
+
 	if (access_path_provider != nullptr) {
 		SelectAccessPaths(plan, *access_path_provider, verify_plan);
 	} else {
-		const auto root_schema = CapturePhysicalRootSchema(*plan.root);
 		SelectPhysicalOperators(plan.root);
 		if (!plan.Empty()) {
 			AssertPhysicalRootSchemaCompatible(
@@ -69,7 +81,7 @@ PhysicalPlanner::SelectAccessPaths(
 	const bool verify_each_stage = ShouldVerifyPhysicalStages(verify_plan);
 	const auto root_schema = CapturePhysicalRootSchema(*plan.root);
 
-	SelectPhysicalAccessPaths(plan, access_path_provider);
+	const bool elided_order_by = SelectPhysicalAccessPaths(plan, access_path_provider);
 	if (plan.Empty()) {
 		return;
 	}
@@ -80,12 +92,14 @@ PhysicalPlanner::SelectAccessPaths(
 			*plan.root, InvariantLevel::Executable, "PhysicalPlanner::SelectPhysicalAccessPaths");
 	}
 
-	PrunePhysicalColumns(*plan.root);
-	AssertPhysicalRootSchemaCompatible(
-		root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::PrunePhysicalColumns");
-	if (verify_each_stage) {
-		CheckPhysicalPlanInvariants(
-			*plan.root, InvariantLevel::Executable, "PhysicalPlanner::PrunePhysicalColumns");
+	if (elided_order_by) {
+		PrunePhysicalColumns(*plan.root);
+		AssertPhysicalRootSchemaCompatible(
+			root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::PrunePhysicalColumns");
+		if (verify_each_stage) {
+			CheckPhysicalPlanInvariants(
+				*plan.root, InvariantLevel::Executable, "PhysicalPlanner::PrunePhysicalColumns");
+		}
 	}
 
 	SelectPhysicalOperators(plan.root);

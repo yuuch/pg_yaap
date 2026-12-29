@@ -42,9 +42,7 @@ DeriveCrossSideConstantFilters(LogicalOperator *op)
 			visit(e.get());
 	};
 
-	if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto *join = static_cast<LogicalComparisonJoin *>(op);
@@ -60,7 +58,7 @@ DeriveCrossSideConstantFilters(LogicalOperator *op)
 			 join->join_type == JOIN_ANTI);
 		const bool can_derive_left =
 			(op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) &&
-			!join->dependent &&
+			!join->IsCorrelated() &&
 			(join->join_type == JOIN_INNER || join->join_type == JOIN_RIGHT);
 		if (!can_derive_right && !can_derive_left)
 			return;
@@ -170,6 +168,8 @@ VisitSafePredicateChildren(LogicalOperator *op, Callback &&cb)
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
+			if (join->IsCorrelated())
+				break;
 			switch (join->join_type)
 			{
 				case JOIN_INNER:
@@ -584,7 +584,7 @@ PredicatePropagation::CollectEqualities(LogicalOperator *op, std::vector<Express
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
-			if (join->join_type == JOIN_INNER && !join->null_keys_match)
+			if (!join->IsCorrelated() && join->join_type == JOIN_INNER && !join->null_keys_match)
 			{
 				for (auto &expression : join->conditions)
 				{
@@ -858,7 +858,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator *op) const
 			break;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *join = static_cast<LogicalComparisonJoin *>(op);
-			if (join->join_type == JOIN_INNER && !join->null_keys_match)
+			if (!join->IsCorrelated() && join->join_type == JOIN_INNER && !join->null_keys_match)
 			{
 				for (auto &expression : join->conditions)
 					process_expression(expression.get());
@@ -1080,7 +1080,8 @@ PredicatePropagation::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		return plan;
 	}
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		static_cast<LogicalComparisonJoin *>(plan.get())->join_type != JOIN_INNER)
+		(static_cast<LogicalComparisonJoin *>(plan.get())->IsCorrelated() ||
+		 static_cast<LogicalComparisonJoin *>(plan.get())->join_type != JOIN_INNER))
 	{
 		return plan;
 	}

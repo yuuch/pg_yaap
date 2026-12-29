@@ -220,8 +220,6 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 			if (op.children.size() != 2)
 				return;
@@ -260,7 +258,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				auto &join = static_cast<LogicalComparisonJoin &>(op);
 				if (join.join_type == JOIN_SINGLE && !join.mark_index.has_value() && right_required.empty())
 				{
-					const bool is_delim = (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+					const bool is_delim = join.IsDelim();
 					const std::set<size_t> owned_outer =
 						is_delim ? left_tables : std::set<size_t>{};
 					if (!SubtreeHasExternalDelimGet(op.children[1].get(), owned_outer) &&
@@ -304,21 +302,16 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				}
 			}
 
-			if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 			{
 				auto &join = static_cast<LogicalComparisonJoin &>(op);
 				std::set<BindingKey> cond_bindings;
 				CollectExpressionListBindings(join.conditions, cond_bindings);
 				AddBindingsForTables(cond_bindings, left_tables, left_required);
 				AddBindingsForTables(cond_bindings, right_tables, right_required);
-				if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-					 op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-					!join.dependent)
+				if (join.IsDelim())
 				{
-					auto &dependent = static_cast<LogicalDependentJoin &>(op);
-					for (const auto &binding : dependent.correlated_columns)
+					for (const auto &binding : join.correlated_columns)
 						left_required.insert(ToBindingKey(binding));
 				}
 			}
@@ -335,10 +328,10 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				std::set<BindingKey> surviving_right_refs;
 				CollectSubtreeBindings(op.children[1].get(), surviving_right_refs);
 				AddBindingsForTables(surviving_right_refs, left_tables, left_required);
-				if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-					static_cast<LogicalComparisonJoin &>(op).dependent)
+				if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					static_cast<LogicalComparisonJoin &>(op).IsDependent())
 				{
-					auto &dependent = static_cast<LogicalDependentJoin &>(op);
+					auto &dependent = static_cast<LogicalComparisonJoin &>(op);
 					dependent.correlated_columns.erase(
 						std::remove_if(dependent.correlated_columns.begin(),
 									   dependent.correlated_columns.end(),
@@ -536,7 +529,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			{
 				const size_t n = proj->expressions.size();
 				const bool sync_names = (proj->output_names.size() == n);
-				const bool sync_keys = (proj->output_semantic_keys.size() == n);
 				std::vector<size_t> kept_indices;
 				kept_indices.reserve(n);
 				/* Deduplicate identical pass-through column references within a
@@ -570,14 +562,9 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 							const size_t first_old_idx = kept_indices[it->second];
 							const auto *first_cref = static_cast<const BoundColumnRefExpression *>(
 								proj->expressions[first_old_idx].get());
-							const bool same_key =
-								!sync_keys ||
-								proj->output_semantic_keys[idx] ==
-									proj->output_semantic_keys[first_old_idx];
 							if (first_cref &&
 								first_cref->return_type.ExactEquals(cref->return_type) &&
-								first_cref->not_null == cref->not_null &&
-								same_key)
+								first_cref->not_null == cref->not_null)
 							{
 								duplicate_remaps.emplace_back(idx, it->second);
 								continue;
@@ -595,20 +582,15 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 					kept_indices.push_back(0);
 					proj->expressions[0] = std::make_unique<BoundConstantExpression>(
 						core::Value::Null(core::LogicalType::Integer()));
-					if (!proj->output_semantic_keys.empty())
-						proj->output_semantic_keys[0].clear();
 				}
 				if (kept_indices.size() < n)
 				{
 					std::vector<std::unique_ptr<Expression>> new_exprs;
 					std::vector<std::string> new_names;
-					std::vector<std::string> new_keys;
 					std::set<size_t> new_pinned;
 					new_exprs.reserve(kept_indices.size());
 					if (sync_names)
 						new_names.reserve(kept_indices.size());
-					if (sync_keys)
-						new_keys.reserve(kept_indices.size());
 
 					for (size_t new_idx = 0; new_idx < kept_indices.size(); ++new_idx)
 					{
@@ -616,8 +598,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 						new_exprs.push_back(std::move(proj->expressions[old_idx]));
 						if (sync_names)
 							new_names.push_back(std::move(proj->output_names[old_idx]));
-						if (sync_keys)
-							new_keys.push_back(std::move(proj->output_semantic_keys[old_idx]));
 						if (proj->guards.IsPinned(old_idx))
 							new_pinned.insert(new_idx);
 						if (new_idx != old_idx)
@@ -634,8 +614,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 					proj->expressions = std::move(new_exprs);
 					if (sync_names)
 						proj->output_names = std::move(new_names);
-					if (sync_keys)
-						proj->output_semantic_keys = std::move(new_keys);
 					proj->guards.pinned_expression_indices = std::move(new_pinned);
 				}
 			}
@@ -664,9 +642,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			for (auto &ch : op->children)
 				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
 			return;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			const bool right_hidden =
 				(j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);

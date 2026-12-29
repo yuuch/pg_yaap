@@ -253,19 +253,19 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 }
 
 bool
-HasDelimScanForOuter(const yaap::PhysicalOperator *op,
-					 const yaap::PhysicalOperator *outer)
+HasDelimScanForDelimIndex(const yaap::PhysicalOperator *op,
+						  yaap::TableIndex delim_index)
 {
-	if (op == nullptr || outer == nullptr)
+	if (op == nullptr)
 		return false;
 	if (op->type == yaap::PhysicalOperatorType::DELIM_SCAN)
 	{
 		const auto &scan = static_cast<const PhysicalDelimScan &>(*op);
-		return scan.delim_outer_child == outer;
+		return scan.delim_index.has_value() && *scan.delim_index == delim_index;
 	}
 	for (const auto &ch : op->children)
 	{
-		if (HasDelimScanForOuter(ch.get(), outer))
+		if (HasDelimScanForDelimIndex(ch.get(), delim_index))
 			return true;
 	}
 	return false;
@@ -343,8 +343,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				return false;
 		}
 		left_end_pid = lctx.builder->NumPipelines();
-		const bool need_delim_spool = join.delim_join &&
-			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		const bool need_delim_spool = join.delim_join && join.delim_index.has_value() &&
+			HasDelimScanForDelimIndex(join.children[1].get(), *join.delim_index);
 		/* Do not insert an unrequested full-table MATERIALIZE breaker onto an
 		 * active streaming-LIMIT probe pipeline; otherwise spool empty-outer
 		 * gates deterministically without ANALYZE row-count heuristics. */
@@ -390,9 +390,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			left_out.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
 			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
 		}
-		has_delim_correlation = need_left_spool || join.delim_join ||
-			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
-		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
+		has_delim_correlation = need_left_spool || join.delim_join;
+		ScopedDelimScope context(lctx, need_delim_spool ? join.delim_index : std::nullopt,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
 		right_first_pid = lctx.builder->NumPipelines();
 		{

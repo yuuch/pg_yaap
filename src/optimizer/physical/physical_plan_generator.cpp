@@ -42,13 +42,14 @@ bool ChooseHashJoinBuildLeft(const PhysicalOperator &left, const PhysicalOperato
 
 void BindDelimScansToOuter(PhysicalOperator *op,
 						   const PhysicalOperator *outer_child,
+						   TableIndex delim_index,
 						   const std::vector<ColumnBinding> &outer_bindings) {
 	if (op == nullptr || outer_child == nullptr) {
 		return;
 	}
 	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
 		auto *scan = static_cast<PhysicalDelimScan *>(op);
-		if (scan->delim_outer_child == nullptr) {
+		if (!scan->delim_index.has_value()) {
 			if (!scan->delim_outer_bindings.empty()) {
 				std::set<std::pair<size_t, size_t>> exposed;
 				for (const auto &oc : outer_child->outputs) {
@@ -62,13 +63,13 @@ void BindDelimScansToOuter(PhysicalOperator *op,
 					}
 				}
 				if (all_present) {
-					scan->delim_outer_child = outer_child;
+					scan->delim_index = delim_index;
 				}
 			} else {
-				scan->delim_outer_child = outer_child;
+				scan->delim_index = delim_index;
 				scan->delim_outer_bindings = outer_bindings;
 			}
-			if (scan->delim_outer_child == outer_child) {
+			if (scan->delim_index.has_value() && *scan->delim_index == delim_index) {
 				for (size_t i = 0; i < scan->outputs.size() && i < scan->delim_outer_bindings.size(); ++i) {
 					if (scan->outputs[i].logical_type.IsValid()) {
 						continue;
@@ -84,7 +85,7 @@ void BindDelimScansToOuter(PhysicalOperator *op,
 		}
 	}
 	for (auto &child : op->children) {
-		BindDelimScansToOuter(child.get(), outer_child, outer_bindings);
+		BindDelimScansToOuter(child.get(), outer_child, delim_index, outer_bindings);
 	}
 }
 
@@ -147,12 +148,20 @@ core::LogicalType UnifySetOpOutputType(const core::LogicalType &l,
 }  // namespace
 
 std::unique_ptr<PhysicalOperator>
-PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
+PhysicalPlanGenerator::PlanRaw(std::unique_ptr<LogicalOperator> op)
 {
 	if (!op) {
 		return nullptr;
 	}
-	auto plan = CreatePlan(*op);
+	cte_outputs_.clear();
+	next_delim_index_ = 0;
+	return CreatePlan(*op);
+}
+
+std::unique_ptr<PhysicalOperator>
+PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
+{
+	auto plan = PlanRaw(std::move(op));
 	if (plan != nullptr) {
 		ValidatePhysicalPlan(*plan);
 		NormalizePhysicalPlan(*plan);
@@ -187,10 +196,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
 			return CreatePlan(static_cast<LogicalSetOperation &>(op));
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 			return CreatePlan(static_cast<LogicalComparisonJoin &>(op));
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-			return CreatePlan(static_cast<LogicalDependentJoin &>(op));
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			return CreatePlan(static_cast<LogicalDependentJoin &>(op));
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			return CreatePlan(static_cast<LogicalDelimGet &>(op));
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
@@ -485,7 +490,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 		std::vector<Expression *>{},
 		op.estimated_cardinality);
 	hash_join->conditions = hash_join->OwnExpressions(op.conditions);
-	hash_join->dependent = op.dependent;
+	hash_join->dependent = op.IsDependent();
 	hash_join->mark_index = op.mark_index;
 	hash_join->mark_inverted = op.invert_result;
 	hash_join->null_keys_match = op.null_keys_match;
@@ -509,28 +514,26 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 			"mark",
 			core::LogicalType::Boolean()});
 	}
-	FinalizePhysicalHashJoinExecMode(*hash_join);
-	return hash_join;
-}
-
-std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDependentJoin &op) {
-	auto physical = CreatePlan(static_cast<LogicalComparisonJoin &>(op));
-	auto *hash_join = static_cast<PhysicalHashJoin *>(physical.get());
+	if (!op.IsCorrelated()) {
+		FinalizePhysicalHashJoinExecMode(*hash_join);
+		return hash_join;
+	}
 	hash_join->correlated_columns = op.correlated_columns;
 	hash_join->delim_join = LogicalJoinRequiresDelim(op);
-	hash_join->mark_index = op.mark_index;
-	hash_join->mark_inverted = op.invert_result;
 	FinalizePhysicalHashJoinExecMode(*hash_join);
 	if (hash_join->delim_join &&
 		hash_join->children.size() == 2 &&
 		hash_join->children[0] != nullptr &&
 		hash_join->children[1] != nullptr &&
 		!hash_join->correlated_columns.empty()) {
+		const TableIndex delim_idx{next_delim_index_++};
+		hash_join->delim_index = delim_idx;
 		BindDelimScansToOuter(hash_join->children[1].get(),
 							  hash_join->children[0].get(),
+							  delim_idx,
 							  hash_join->correlated_columns);
 	}
-	return physical;
+	return hash_join;
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDelimGet &op) {

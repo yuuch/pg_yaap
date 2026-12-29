@@ -90,4 +90,10 @@ void AssertLogicalRootSchemaCompatible(const LogicalRootSchema &expected,
 
 LogicalPlanSignature ComputeLogicalPlanSignature(const LogicalOperator &root) noexcept;
 
+/*
+ * Formats a compact, deterministic multi-line tree representation of a
+ * LogicalOperator plan for trace logging and per-pass optimizer diffs.
+ */
+std::string FormatLogicalPlanTree(const LogicalOperator &root);
+
 }  // namespace yaap

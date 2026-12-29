@@ -89,22 +89,22 @@ struct JoinConditionPushPolicy {
 JoinConditionPushPolicy
 GetJoinConditionPushPolicy(const LogicalOperator &join_plan)
 {
-	if (join_plan.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+	if (join_plan.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		return {};
+	const auto &dep = static_cast<const LogicalComparisonJoin &>(join_plan);
+	if (dep.IsCorrelated())
 	{
-		const auto &dep = static_cast<const LogicalComparisonJoin &>(join_plan);
 		if (dep.null_keys_match)
 			return {false, false, false};
 		if (dep.join_type == JOIN_MARK && dep.null_aware_mark)
 			return {false, false, false};
 		const bool push_left =
-			(join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
-			 !dep.dependent &&
+			(dep.IsDelim() &&
 			 dep.join_type == JOIN_SEMI &&
-			 !static_cast<const LogicalDependentJoin &>(dep).has_branch_guard);
+			 !dep.has_branch_guard);
 		return {push_left, true, false};
 	}
-	if (join_plan.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+	if (false)
 		return {};
 
 	const auto &join = static_cast<const LogicalComparisonJoin &>(join_plan);
@@ -137,17 +137,14 @@ std::unique_ptr<LogicalOperator>
 PushJoinConditionFilters(FilterPushdownJoinContext &ctx,
 						 std::unique_ptr<LogicalOperator> join_plan)
 {
-	if (!join_plan ||
-		(join_plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 join_plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
-		 join_plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN))
+	if (!join_plan || join_plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		return join_plan;
 	}
 
 	auto *join = static_cast<LogicalComparisonJoin *>(join_plan.get());
 	SplitConjunctionList(join->conditions);
-	if (join->join_type == JOIN_INNER && !join->dependent && !join->null_keys_match)
+	if (join->join_type == JOIN_INNER && !join->IsCorrelated() && !join->null_keys_match)
 	{
 		join->conditions.erase(
 			std::remove_if(join->conditions.begin(), join->conditions.end(),
@@ -224,10 +221,9 @@ PushFilterIntoComparisonJoin(FilterPushdownJoinContext &ctx,
 	 * to the left side (evaluating expensive predicates once per outer row
 	 * instead of once per expanded delim/cross-product row).
 	 */
-	if (join_plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+	if (join->IsDelim() &&
 		join->join_type == JOIN_INNER &&
-		join->null_keys_match &&
-		!join->dependent)
+		join->null_keys_match)
 	{
 		std::map<BindingKey, ColumnBinding> delim_to_left;
 		auto try_record_eq = [&](const BoundColumnRefExpression *a,

@@ -14,9 +14,16 @@ SemiJoinSimplification::Pass() const
 std::unique_ptr<LogicalOperator>
 SemiJoinSimplification::Optimize(std::unique_ptr<LogicalOperator> plan)
 {
+	bool changed = false;
+	return Optimize(std::move(plan), changed);
+}
+
+std::unique_ptr<LogicalOperator>
+SemiJoinSimplification::Optimize(std::unique_ptr<LogicalOperator> plan, bool &changed)
+{
+	changed = false;
 	if (!plan)
 		return nullptr;
-	bool changed = false;
 	SimplifySemiAntiMarkJoinsInPlan(plan, changed);
 	BoundAllSemiAntiMarkUnusedBranches(plan, changed);
 	return plan;

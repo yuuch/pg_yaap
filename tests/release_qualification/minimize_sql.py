@@ -112,6 +112,94 @@ def minimize_failing_sql(
     return best
 
 
+ALL_OPTIMIZER_PASSES: tuple[str, ...] = (
+    "constant_simplification",
+    "mark_join_simplification",
+    "outer_join_simplification",
+    "join_predicate_extraction",
+    "filter_pushdown",
+    "onetime_gate_extraction",
+    "single_join_placement",
+    "empty_result_pullup",
+    "predicate_propagation",
+    "window_rank_pushdown",
+    "scan_filter_folding",
+    "remove_unused_columns",
+    "empty_projection_elimination",
+    "semi_join_simplification",
+    "join_order",
+    "eager_aggregation",
+    "scalar_aggregate_fusion",
+    "correlated_aggregate_reuse",
+    "self_join_aggregate_rewrite",
+    "common_subplan_elimination",
+    "limit_pushdown",
+    "residual_join_filter_folding",
+    "predicate_ordering",
+    "partition_pruning",
+)
+
+
+def bisect_culprit_optimizer_pass(
+    cluster: DisposablePGCluster,
+    sql: str,
+    target_status: str,
+    ordered: bool = False,
+    expected_mode: str = "yaap",
+    gucs: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Identify the single optimizer pass whose disabling eliminates target_status.
+
+    Returns:
+      - Pass name (e.g. "filter_pushdown") if disabling that single pass fixes the failure.
+      - "multiple" if disabling all passes fixes it, but no single pass suffices.
+      - None if disabling all passes still reproduces the failure (not a logical optimizer pass bug).
+    """
+    if not cluster.is_alive():
+        return None
+    base_gucs = dict(gucs or {})
+
+    def _still_fails(disabled_csv: str) -> bool:
+        if not cluster.is_alive():
+            return False
+        probe_gucs = dict(base_gucs)
+        probe_gucs["pg_yaap.disabled_optimizers"] = disabled_csv
+        res = run_diff_case(
+            cluster,
+            DiffCase(
+                case_id="bisect_probe",
+                category="bisect",
+                sql=sql,
+                ordered=ordered,
+                expected_mode=expected_mode,
+                gucs=probe_gucs,
+            ),
+        )
+        return res.status == target_status
+
+    if _still_fails("all"):
+        return None
+
+    # Binary search over ALL_OPTIMIZER_PASSES for a single culprit pass.
+    candidates = list(ALL_OPTIMIZER_PASSES)
+    while len(candidates) > 1:
+        mid = len(candidates) // 2
+        left = candidates[:mid]
+        if not _still_fails(",".join(left)):
+            candidates = left
+        else:
+            candidates = candidates[mid:]
+
+    if candidates and not _still_fails(candidates[0]):
+        return candidates[0]
+
+    # Fallback linear scan in case pass interactions masked the binary split.
+    for p in ALL_OPTIMIZER_PASSES:
+        if not _still_fails(p):
+            return p
+    return "multiple"
+
+
 def write_regression_case(
     out_path: Path,
     case_id: str,
@@ -119,11 +207,18 @@ def write_regression_case(
     minimized_sql: str,
     original_sql: str,
     detail: str,
+    culprit_optimizer_pass: Optional[str] = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    culprit_line = (
+        f"-- Culprit optimizer pass: {culprit_optimizer_pass}\n"
+        if culprit_optimizer_pass
+        else ""
+    )
     out_path.write_text(
         f"-- Auto-minimized regression case: {case_id}\n"
         f"-- Failure class: {status}\n"
+        f"{culprit_line}"
         f"-- Detail: {detail}\n"
         f"-- Original SQL:\n--   {' '.join(original_sql.split())}\n\n"
         f"{minimized_sql.rstrip(';')};\n"

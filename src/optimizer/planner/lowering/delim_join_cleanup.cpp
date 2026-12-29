@@ -66,9 +66,7 @@ CollectDefinedTableIndexes(const LogicalOperator *op, std::set<size_t> &out)
 		case LogicalOperatorType::LOGICAL_CTE_REF:
 			out.insert(static_cast<const LogicalCTERef *>(op)->table_index.index);
 			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value()) {
 				out.insert(join->mark_index->index);
@@ -102,26 +100,14 @@ PruneUnexposedDelimCorrelationEqualities(LogicalOperator &join_op)
 	if (join_op.children.size() != 2 || !join_op.children[0] || !join_op.children[1]) {
 		return false;
 	}
-	const bool is_delim_or_dep =
-		join_op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-		join_op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-		(join_op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		 static_cast<const LogicalComparisonJoin &>(join_op).dependent);
-	if (!is_delim_or_dep) {
+	if (join_op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return false;
 	}
-
 	auto &join = static_cast<LogicalComparisonJoin &>(join_op);
-	if (join.conditions.empty()) {
+	if (!join.IsCorrelated() || join.conditions.empty()) {
 		return false;
 	}
-
-	std::vector<ColumnBinding> correlated_columns;
-	if (join_op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
-		join_op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
-		correlated_columns =
-			static_cast<const LogicalDependentJoin &>(join_op).correlated_columns;
-	}
+	const std::vector<ColumnBinding> &correlated_columns = join.correlated_columns;
 
 	std::set<size_t> defined_in_children;
 	CollectDefinedTableIndexes(join.children[0].get(), defined_in_children);
@@ -193,26 +179,25 @@ CleanupRedundantDelimJoins(std::unique_ptr<LogicalOperator> plan, bool *changed)
 		MarkChanged(changed);
 	}
 
-	if (plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->children.size() != 2) {
 		return plan;
 	}
 
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (join->dependent || SubtreeContainsDelimGet(plan->children[1].get())) {
+	if (!join->IsDelim() || SubtreeContainsDelimGet(plan->children[1].get())) {
 		return plan;
 	}
 	if (join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) {
 		return plan;
 	}
 
-	auto *dependent_join = static_cast<LogicalDependentJoin *>(plan.get());
-	if (!dependent_join->correlated_columns.empty()) {
+	if (!join->correlated_columns.empty()) {
 		return plan;
 	}
-	dependent_join->correlated_columns.clear();
-	dependent_join->any_join = false;
-	plan->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+	join->correlated_columns.clear();
+	join->any_join = false;
+	join->correlation_mode = CorrelationMode::NONE;
 	MarkChanged(changed);
 	return plan;
 }
