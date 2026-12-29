@@ -4,11 +4,8 @@ extern "C" {
 #include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/elog.h"
-#include "utils/memutils.h"
-#include "utils/resowner.h"
 }
 
-#include "common/pg_interrupts.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
@@ -29,7 +26,6 @@ struct YaapGlobalMemoryBudgetSeg
 };
 
 static YaapGlobalMemoryBudgetSeg *g_global_budget_seg = nullptr;
-static bool g_global_budget_attach_failed = false;
 
 static void
 InitGlobalBudgetSeg(void *ptr)
@@ -59,8 +55,10 @@ UpdatePeak(YaapBufferSharedState *state, uint64_t resident)
 static bool
 TryChargeGlobalBytes(uint64_t global_limit, uint64_t bytes)
 {
-	if (global_limit == 0 || bytes == 0 || g_global_budget_seg == nullptr)
+	if (global_limit == 0 || bytes == 0)
 		return true;
+	if (g_global_budget_seg == nullptr)
+		return !IsUnderPostmaster;
 	if (bytes > global_limit)
 		return false;
 
@@ -104,38 +102,23 @@ SubtractGlobalBytesSaturating(uint64_t bytes)
 void
 YaapBufferPreattachGlobalBudget(void)
 {
-	if (g_global_budget_seg != nullptr || g_global_budget_attach_failed || !IsUnderPostmaster)
+	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
 		return;
 	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
-		return;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	ResourceOwner volatile saved_owner = CurrentResourceOwner;
-	pg_yaap::HoldInterrupts();
-	PG_TRY();
-	{
+		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
+	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
 		bool found = false;
-		void *ptr = GetNamedDSMSegment(kYaapGlobalBudgetSegName,
-									   sizeof(YaapGlobalMemoryBudgetSeg),
-									   InitGlobalBudgetSeg,
-									   &found);
-		if (ptr != nullptr)
-		{
-			auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
-			if (seg->magic == kYaapGlobalBudgetMagic)
-				g_global_budget_seg = seg;
-		}
-		pg_yaap::ResumeInterrupts();
-	}
-	PG_CATCH();
-	{
-		LWLockReleaseAll();
-		InterruptHoldoffCount = 0;
-		CurrentResourceOwner = saved_owner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		g_global_budget_attach_failed = true;
-	}
-	PG_END_TRY();
+		return GetNamedDSMSegment(kYaapGlobalBudgetSegName,
+								  sizeof(YaapGlobalMemoryBudgetSeg),
+								  InitGlobalBudgetSeg,
+								  &found);
+	});
+	if (ptr == nullptr)
+		YAAP_ERROR("pg_yaap: GetNamedDSMSegment returned null for global memory budget");
+	auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
+	if (seg->magic != kYaapGlobalBudgetMagic)
+		YAAP_ERROR("pg_yaap: global memory budget segment has invalid magic");
+	g_global_budget_seg = seg;
 }
 
 uint64_t
@@ -223,16 +206,17 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 		return false;
 	if (bytes > state->hard_limit)
 		return false;
-	const bool track_global = (state->global_hard_limit > 0 && bytes > 0 && g_global_budget_seg != nullptr);
-	if (track_global && !TryChargeGlobalBytes(state->global_hard_limit, bytes))
+	const bool use_global_budget = (state->global_hard_limit > 0 && bytes > 0);
+	if (use_global_budget && !TryChargeGlobalBytes(state->global_hard_limit, bytes))
 		return false;
+	const bool charged_global_seg = (use_global_budget && g_global_budget_seg != nullptr);
 
 	uint64_t resident = pg_atomic_read_u64(&state->resident_bytes);
 	for (;;)
 	{
 		if (resident > state->hard_limit - bytes)
 		{
-			if (track_global)
+			if (charged_global_seg)
 				SubtractGlobalBytesSaturating(bytes);
 			return false;
 		}
@@ -241,7 +225,7 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 											   &expected,
 											   resident + bytes))
 		{
-			if (track_global)
+			if (charged_global_seg)
 				pg_atomic_fetch_add_u64(&state->global_charged_bytes, bytes);
 			UpdatePeak(state, resident + bytes);
 			if (resident < state->soft_limit && resident + bytes >= state->soft_limit)

@@ -287,15 +287,29 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 					: nullptr;
 			if (optimizer_bundle == nullptr)
 				YAAP_ERROR("pg_yaap: recursive optimizer plan bundle not found");
-			if (state->runtime_dsa == nullptr)
+			try
 			{
-				const char *dsm_err = nullptr;
-				if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
-					YAAP_ERROR("pg_yaap: %s",
-							   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
+				if (state->runtime_dsa == nullptr)
+				{
+					MemoryContext old_context = MemoryContextSwitchTo(state->context);
+					struct RestoreMcxtGuard {
+						MemoryContext saved;
+						~RestoreMcxtGuard() noexcept { MemoryContextSwitchTo(saved); }
+					} mcxt_guard{old_context};
+
+					const char *dsm_err = nullptr;
+					if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
+						YAAP_ERROR("pg_yaap: %s",
+								   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
+				}
+				return pg_yaap::ExecuteRecursiveOptimizerPlan(
+					queryDesc, state, *optimizer_bundle, &failure_reason);
 			}
-			return pg_yaap::ExecuteRecursiveOptimizerPlan(
-				queryDesc, state, *optimizer_bundle, &failure_reason);
+			catch (...)
+			{
+				pg_yaap::pipeline::DestroyRuntimeDsm(state);
+				throw;
+			}
 		}
 		return pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
 	});

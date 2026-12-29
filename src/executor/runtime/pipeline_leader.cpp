@@ -562,6 +562,26 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			for (int i = 0; i < pcxt->nworkers_launched; ++i)
 				handles.push_back(pcxt->worker[i].bgwhandle);
 
+			if (handles.empty())
+			{
+				/* Zero background workers launched (e.g. max_parallel_workers
+				 * exhausted). Tear down the unused ParallelContext and leave
+				 * parallel mode immediately so single-process leader execution
+				 * and DestReceiver callbacks do not run under IsInParallelMode(). */
+				yaap::postgres::InvokePgKernelCall([&]() {
+					if (cleanup.parallel_context != nullptr)
+					{
+						DestroyParallelContext(cleanup.parallel_context);
+						cleanup.parallel_context = nullptr;
+					}
+					if (cleanup.parallel_mode)
+					{
+						ExitParallelMode();
+						cleanup.parallel_mode = false;
+					}
+				});
+			}
+
 			registered_pids.reserve(handles.size() + 1u);
 			for (size_t worker_idx = 0; worker_idx < handles.size(); ++worker_idx)
 			{
@@ -1112,16 +1132,18 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	}
 	PG_CATCH();
 	{
-		/* Preserve the query error while best-effort trace export handles
-		 * and flushes any error of its own. Keep the saved ErrorData in a
-		 * query context that survives FlushErrorState and DSM teardown. */
-		MemoryContextSwitchTo(leader_mcxt);
-		ErrorData *query_error = CopyErrorData();
+		/* Capture the primary query error into its own TopMemoryContext child
+		 * under an isolated PG_TRY before any teardown call can invoke
+		 * FlushErrorState() (e.g. trace export or InvokePgCleanupNoThrow) or
+		 * fail with OOM inside leader_mcxt. */
+		const int fallback_sqlstate = geterrcode();
+		ErrorData *query_error = yaap::postgres::CaptureErrorDataInOwnContext();
 		FlushErrorState();
+		pg_yaap::HoldInterrupts();
 		if (leader_snapshot_pushed)
 		{
-			PopActiveSnapshot();
 			leader_snapshot_pushed = false;
+			yaap::postgres::InvokePgCleanupNoThrow([]() { PopActiveSnapshot(); });
 		}
 		leader_session.CleanupOnError();
 		state->parallel_plan = nullptr;
@@ -1130,19 +1152,29 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		 * DestroyRuntimeDsm may have already unmapped it before the throw. */
 		PipelineSharedControl *error_control = nullptr;
 		dsa_area *error_dsa = (state->runtime_dsm != nullptr) ? state->runtime_dsa : nullptr;
-		if (state->runtime_dsm != nullptr) {
-			shm_toc *error_toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
-			if (error_toc != nullptr)
-				error_control = static_cast<PipelineSharedControl *>(shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, false));
+		if (state->runtime_dsm != nullptr)
+		{
+			yaap::postgres::InvokePgCleanupNoThrow([&]() {
+				shm_toc *error_toc = shm_toc_attach(
+					PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
+				if (error_toc != nullptr)
+					error_control = static_cast<PipelineSharedControl *>(
+						shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, true));
+			});
 		}
 		cleanup.control = error_control;
-		pg_yaap::HoldInterrupts();
-		SignalShutdownAndWaitRaw(cleanup, true);
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
+			SignalShutdownAndWaitRaw(cleanup, true);
+		});
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		cleanup.control = nullptr;
 		if (cleanup.state != nullptr)
-			DestroyRuntimeDsm(cleanup.state);
-		/* PG_RE_THROW skips operator destructors. Drain the raw-pointer
+		{
+			yaap::postgres::InvokePgCleanupNoThrow([&]() {
+				DestroyRuntimeDsm(cleanup.state);
+			});
+		}
+		/* ReThrow skips operator destructors. Drain the raw-pointer
 		 * registry before transaction abort releases its ResourceOwner. */
 		if (jit_exec_active)
 		{
@@ -1151,13 +1183,15 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		yaap::core::decimal_special::RestoreState(saved_dec_special);
 		/*
-		 * Bug L: do NOT DestroyLeaderMemoryContext here. PG_RE_THROW
+		 * Bug L: do NOT DestroyLeaderMemoryContext here. ReThrow
 		 * longjmps over C++ destructors, so PgVector containers above
 		 * never pfree(). leader_mcxt is a child of the caller's context
-		 * and dies on AbortCurrentTransaction / ExecutorEnd cleanup.
+		 * and dies on AbortCurrentTransaction / ExecutorEnd cleanup;
+		 * switch CurrentMemoryContext back to old_mcxt for subxact callers.
 		 */
+		MemoryContextSwitchTo(old_mcxt);
 		pg_yaap::ResumeInterrupts();
-		ReThrowError(query_error);
+		yaap::postgres::ReThrowTopMemoryErrorData(query_error, fallback_sqlstate);
 	}
 	PG_END_TRY();
 	if (jit_exec_active)
