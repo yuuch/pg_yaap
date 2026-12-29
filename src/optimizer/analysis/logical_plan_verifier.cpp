@@ -1,6 +1,7 @@
 #include "optimizer/analysis/logical_plan_verifier.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/output_schema.hpp"
 
 #include <map>
 #include <optional>
@@ -458,8 +459,10 @@ VerifyNode(const LogicalOperator &op,
 			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalJoin expects two non-null children");
+			const bool allow_dep =
+				ctx.opts.allow_dependent_joins || ctx.opts.level == InvariantLevel::Always;
 			if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || join.dependent) &&
-				!ctx.opts.allow_dependent_joins)
+				!allow_dep)
 			{
 				ThrowInvariant(ctx.stage_name,
 							   "unresolved dependent join survived past logical normalization");
@@ -611,6 +614,197 @@ VerifyLogicalPlan(const LogicalOperator &root,
 	ctx.opts = opts;
 	BindingTypeMap empty_outer;
 	(void) VerifyNode(root, ctx, empty_outer);
+}
+
+LogicalRootSchema
+CaptureLogicalRootSchema(const LogicalOperator &root)
+{
+	LogicalRootSchema schema;
+	std::vector<LogicalOutputColumn> cols;
+	if (!TryCollectLogicalOutputs(&root, cols))
+		return schema;
+	schema.valid = true;
+	schema.types.reserve(cols.size());
+	for (const auto &c : cols)
+		schema.types.push_back(c.type);
+	return schema;
+}
+
+void
+AssertLogicalRootSchemaCompatible(const LogicalRootSchema &expected,
+								  const LogicalRootSchema &actual,
+								  const char *stage_name)
+{
+	if (!expected.valid || !actual.valid)
+		return;
+	if (expected.types.size() != actual.types.size())
+	{
+		ThrowInvariant(stage_name,
+					   "root output column count changed from " +
+						   std::to_string(expected.types.size()) + " to " +
+						   std::to_string(actual.types.size()));
+	}
+	for (size_t i = 0; i < expected.types.size(); ++i)
+	{
+		if (!TypesCompatibleForBinding(expected.types[i], actual.types[i]))
+		{
+			ThrowInvariant(stage_name,
+						   "root output column " + std::to_string(i) + " type changed from " +
+							   expected.types[i].ToString() + " to " +
+							   actual.types[i].ToString());
+		}
+	}
+}
+
+namespace {
+
+inline void
+HashMixU64(uint64_t &h, uint64_t v) noexcept
+{
+	h ^= v;
+	h *= 1099511628211ULL;
+}
+
+inline void
+HashExpression(const Expression *expr, uint64_t &h) noexcept
+{
+	if (expr == nullptr)
+	{
+		HashMixU64(h, 0xdeadbeefULL);
+		return;
+	}
+	HashMixU64(h, static_cast<uint64_t>(expr->type));
+	HashMixU64(h, static_cast<uint64_t>(expr->Hash()));
+}
+
+void
+HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexcept
+{
+	++sig.node_count;
+	uint64_t &h = sig.plan_hash;
+	HashMixU64(h, static_cast<uint64_t>(op.type));
+	HashMixU64(h, op.children.size());
+
+	switch (op.type)
+	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto &g = static_cast<const LogicalGet &>(op);
+			HashMixU64(h, g.table_index.index);
+			HashMixU64(h, g.relid);
+			HashMixU64(h, g.projected_columns.size());
+			for (const auto &pc : g.projected_columns)
+				HashMixU64(h, pc.index);
+			HashMixU64(h, g.filters.size());
+			for (const auto &f : g.filters)
+				HashExpression(f.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto &p = static_cast<const LogicalProjection &>(op);
+			HashMixU64(h, p.table_index.index);
+			HashMixU64(h, p.guards.is_onetime_gate ? 1ULL : 0ULL);
+			HashMixU64(h, p.expressions.size());
+			for (const auto &e : p.expressions)
+				HashExpression(e.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER: {
+			const auto &f = static_cast<const LogicalFilter &>(op);
+			HashMixU64(h, f.expressions.size());
+			for (const auto &e : f.expressions)
+				HashExpression(e.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto &j = static_cast<const LogicalComparisonJoin &>(op);
+			HashMixU64(h, static_cast<uint64_t>(j.join_type));
+			HashMixU64(h, j.dependent ? 1ULL : 0ULL);
+			HashMixU64(h, j.mark_index.has_value() ? j.mark_index->index : 0xffffffffULL);
+			HashMixU64(h, j.conditions.size());
+			for (const auto &c : j.conditions)
+				HashExpression(c.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto &a = static_cast<const LogicalAggregate &>(op);
+			HashMixU64(h, a.group_index.index);
+			HashMixU64(h, a.aggregate_index.index);
+			HashMixU64(h, a.groups.size());
+			for (const auto &g : a.groups)
+				HashExpression(g.get(), h);
+			HashMixU64(h, a.expressions.size());
+			for (const auto &e : a.expressions)
+				HashExpression(e.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER: {
+			const auto &o = static_cast<const LogicalOrder &>(op);
+			HashMixU64(h, o.orders.size());
+			for (const auto &ord : o.orders)
+			{
+				HashMixU64(h, ord.ascending ? 1ULL : 0ULL);
+				HashMixU64(h, ord.nulls_first ? 1ULL : 0ULL);
+				HashExpression(ord.expression.get(), h);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto &l = static_cast<const LogicalLimit &>(op);
+			HashMixU64(h, l.limit_with_ties ? 1ULL : 0ULL);
+			HashExpression(l.limit_count.get(), h);
+			HashExpression(l.limit_offset.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto &s = static_cast<const LogicalSetOperation &>(op);
+			HashMixU64(h, s.table_index.index);
+			HashMixU64(h, static_cast<uint64_t>(s.setop_type));
+			HashMixU64(h, s.all ? 1ULL : 0ULL);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			const auto &m = static_cast<const LogicalMaterializedCTE &>(op);
+			HashMixU64(h, m.table_index.index);
+			HashMixU64(h, m.output_bindings.size());
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			const auto &r = static_cast<const LogicalCTERef &>(op);
+			HashMixU64(h, r.table_index.index);
+			HashMixU64(h, r.cte_index.index);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DELIM_GET: {
+			const auto &d = static_cast<const LogicalDelimGet &>(op);
+			HashMixU64(h, d.table_index.index);
+			HashMixU64(h, d.correlated_columns.size());
+			break;
+		}
+		default:
+			break;
+	}
+
+	for (const auto &ch : op.children)
+	{
+		if (ch)
+			HashLogicalOperator(*ch, sig);
+		else
+			HashMixU64(h, 0xbad00000ULL);
+	}
+}
+
+}  // namespace
+
+LogicalPlanSignature
+ComputeLogicalPlanSignature(const LogicalOperator &root) noexcept
+{
+	LogicalPlanSignature sig;
+	sig.node_count = 0;
+	sig.plan_hash = 14695981039346656037ULL;  // FNV-1a 64-bit offset basis
+	HashLogicalOperator(root, sig);
+	return sig;
 }
 
 }  // namespace yaap

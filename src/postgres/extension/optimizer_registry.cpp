@@ -355,7 +355,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
 		yaap::PhysicalPlanner physical_planner;
 		auto physical_plan = physical_planner.CreatePlan(
-			std::move(optimized_plan), &access_path_provider, std::move(type_registry));
+			std::move(optimized_plan), &access_path_provider, std::move(type_registry), verify_optimizer);
 		if (physical_plan.Empty())
 		{
 			std::snprintf(error_buf, error_buf_len,

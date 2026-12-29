@@ -48,6 +48,7 @@
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
@@ -9571,6 +9572,94 @@ TestOptimizerVerificationAndPassControls()
 		assert(untouched->children.size() == 1 &&
 			   untouched->children[0]->type == LogicalOperatorType::LOGICAL_GET);
 		assert(static_cast<const LogicalGet *>(untouched->children[0].get())->projected_columns.size() == 2);
+	}
+
+	/* 10. DataFusion-inspired InvariantLevel, Root Schema Conservation, and LogicalPlanSignature */
+	{
+		/* (a) InvariantLevel::Always allows dependent joins; Executable rejects them */
+		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		dep->children.push_back(make_get(80, "outer_df", 1));
+		dep->children.push_back(make_get(81, "inner_df", 1));
+
+		LogicalPlanVerifyOptions always_opts{};
+		always_opts.level = yaap::InvariantLevel::Always;
+		VerifyLogicalPlan(*dep, "df_always", always_opts);
+
+		LogicalPlanVerifyOptions exec_opts{};
+		exec_opts.level = yaap::InvariantLevel::Executable;
+		expect_verify_throws(*dep, exec_opts);
+
+		/* (b) Logical root schema conservation */
+		auto build_proj_root = [&](size_t base_tid, LogicalType col_type, size_t n_exprs) {
+			auto g = make_get(base_tid, "t_root", 2);
+			auto p = std::make_unique<LogicalProjection>(TableIndex{base_tid + 1});
+			for (size_t i = 0; i < n_exprs; ++i) {
+				p->output_names.push_back("c" + std::to_string(i));
+				p->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{base_tid}, ProjectionIndex{i}},
+					"t_root", "c" + std::to_string(i), col_type));
+			}
+			p->children.push_back(std::move(g));
+			return p;
+		};
+		auto r1 = build_proj_root(90, LogicalType::Integer(), 1);
+		auto r1_same = build_proj_root(92, LogicalType::Integer(), 1);
+		auto r1_wide = build_proj_root(94, LogicalType::Integer(), 2);
+		auto r1_str = build_proj_root(96, LogicalType::Varchar(), 1);
+
+		const auto s1 = yaap::CaptureLogicalRootSchema(*r1);
+		const auto s1_same = yaap::CaptureLogicalRootSchema(*r1_same);
+		const auto s1_wide = yaap::CaptureLogicalRootSchema(*r1_wide);
+		const auto s1_str = yaap::CaptureLogicalRootSchema(*r1_str);
+		assert(s1.valid && s1.types.size() == 1);
+		yaap::AssertLogicalRootSchemaCompatible(s1, s1_same, "root_same");
+
+		bool caught_width = false;
+		try {
+			yaap::AssertLogicalRootSchemaCompatible(s1, s1_wide, "root_width");
+		} catch (const InternalPlanInvariantException &) {
+			caught_width = true;
+		}
+		assert(caught_width);
+
+		bool caught_type = false;
+		try {
+			yaap::AssertLogicalRootSchemaCompatible(s1, s1_str, "root_type");
+		} catch (const InternalPlanInvariantException &) {
+			caught_type = true;
+		}
+		assert(caught_type);
+
+		/* (c) Physical root schema conservation & CheckPhysicalPlanInvariants stage context */
+		std::vector<LogicalType> phys_a{LogicalType::Integer(), LogicalType::Bigint()};
+		std::vector<LogicalType> phys_b{LogicalType::Integer(), LogicalType::Bigint()};
+		std::vector<LogicalType> phys_bad_len{LogicalType::Integer()};
+		std::vector<LogicalType> phys_bad_type{LogicalType::Integer(), LogicalType::Varchar()};
+		yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_b, "phys_same");
+
+		bool caught_phys_len = false;
+		try {
+			yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_bad_len, "phys_len");
+		} catch (const InternalPlanInvariantException &ex) {
+			caught_phys_len = std::string(ex.what()).find("phys_len") != std::string::npos;
+		}
+		assert(caught_phys_len);
+
+		bool caught_phys_type = false;
+		try {
+			yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_bad_type, "phys_type");
+		} catch (const InternalPlanInvariantException &ex) {
+			caught_phys_type = std::string(ex.what()).find("phys_type") != std::string::npos;
+		}
+		assert(caught_phys_type);
+
+		/* (d) LogicalPlanSignature determinism and sensitivity */
+		auto sig_a1 = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 1));
+		auto sig_a2 = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 1));
+		auto sig_b = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 2));
+		assert(sig_a1 == sig_a2);
+		assert(!(sig_a1 == sig_b));
+		assert(yaap::LogicalPlanSignatureHash{}(sig_a1) == yaap::LogicalPlanSignatureHash{}(sig_a2));
 	}
 }
 

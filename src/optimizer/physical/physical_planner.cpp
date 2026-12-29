@@ -10,11 +10,29 @@
 
 namespace yaap {
 
+namespace {
+
+bool
+ShouldVerifyPhysicalStages(bool verify_plan) noexcept
+{
+	if (verify_plan) {
+		return true;
+	}
+#ifndef NDEBUG
+	return true;
+#else
+	return false;
+#endif
+}
+
+}  // namespace
+
 PhysicalPlan
 PhysicalPlanner::CreatePlan(
 	std::unique_ptr<LogicalOperator> op,
 	const AccessPathProvider *access_path_provider,
-	core::TypeRegistry type_registry)
+	core::TypeRegistry type_registry,
+	bool verify_plan)
 {
 	if (!op) {
 		return PhysicalPlan{};
@@ -25,11 +43,15 @@ PhysicalPlanner::CreatePlan(
 		return PhysicalPlan{};
 	}
 	if (access_path_provider != nullptr) {
-		SelectAccessPaths(plan, *access_path_provider);
+		SelectAccessPaths(plan, *access_path_provider, verify_plan);
 	} else {
+		const auto root_schema = CapturePhysicalRootSchema(*plan.root);
 		SelectPhysicalOperators(plan.root);
 		if (!plan.Empty()) {
-			ValidatePhysicalPlanBindings(*plan.root);
+			AssertPhysicalRootSchemaCompatible(
+				root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::SelectPhysicalOperators");
+			CheckPhysicalPlanInvariants(
+				*plan.root, InvariantLevel::Executable, "PhysicalPlanner::SelectPhysicalOperators");
 		}
 	}
 	return plan;
@@ -38,18 +60,40 @@ PhysicalPlanner::CreatePlan(
 void
 PhysicalPlanner::SelectAccessPaths(
 	PhysicalPlan &plan,
-	const AccessPathProvider &access_path_provider)
+	const AccessPathProvider &access_path_provider,
+	bool verify_plan)
 {
 	if (plan.Empty()) {
 		return;
 	}
+	const bool verify_each_stage = ShouldVerifyPhysicalStages(verify_plan);
+	const auto root_schema = CapturePhysicalRootSchema(*plan.root);
+
 	SelectPhysicalAccessPaths(plan, access_path_provider);
+	if (plan.Empty()) {
+		return;
+	}
+	AssertPhysicalRootSchemaCompatible(
+		root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::SelectPhysicalAccessPaths");
+	if (verify_each_stage) {
+		CheckPhysicalPlanInvariants(
+			*plan.root, InvariantLevel::Executable, "PhysicalPlanner::SelectPhysicalAccessPaths");
+	}
+
+	PrunePhysicalColumns(*plan.root);
+	AssertPhysicalRootSchemaCompatible(
+		root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::PrunePhysicalColumns");
+	if (verify_each_stage) {
+		CheckPhysicalPlanInvariants(
+			*plan.root, InvariantLevel::Executable, "PhysicalPlanner::PrunePhysicalColumns");
+	}
+
+	SelectPhysicalOperators(plan.root);
 	if (!plan.Empty()) {
-		PrunePhysicalColumns(*plan.root);
-		SelectPhysicalOperators(plan.root);
-		if (!plan.Empty()) {
-			ValidatePhysicalPlanBindings(*plan.root);
-		}
+		AssertPhysicalRootSchemaCompatible(
+			root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::SelectPhysicalOperators");
+		CheckPhysicalPlanInvariants(
+			*plan.root, InvariantLevel::Executable, "PhysicalPlanner::SelectPhysicalOperators");
 	}
 }
 

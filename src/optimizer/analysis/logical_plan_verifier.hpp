@@ -2,11 +2,61 @@
 
 #include "optimizer/logical_operator.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 namespace yaap {
 
+/*
+ * Two-tier invariant levels inspired by Apache DataFusion:
+ *  - Always: structural invariants that must hold at every intermediate state
+ *    (e.g., unique TableIndex definitions, lexical CTE/Delim scopes, valid
+ *    column bindings; unresolved dependent joins are still allowed).
+ *  - Executable: full semantic invariants required after normalization and
+ *    throughout logical/physical optimization (implies Always, and rejects
+ *    unresolved dependent joins / unlowered shapes).
+ */
+enum class InvariantLevel : uint8_t {
+	Always = 0,
+	Executable = 1
+};
+
 struct LogicalPlanVerifyOptions {
+	InvariantLevel level = InvariantLevel::Executable;
 	bool allow_dependent_joins = false;
 	bool check_types = true;
+};
+
+/*
+ * Lightweight root output schema snapshot used for O(root_cols) schema
+ * conservation checks across optimizer passes in both Release and Debug builds.
+ */
+struct LogicalRootSchema {
+	bool valid = false;
+	std::vector<core::LogicalType> types;
+};
+
+/*
+ * Structural signature (node count + 64-bit structural FNV-1a hash) used to
+ * detect A -> B -> A rewrite oscillation during multi-round normalization.
+ */
+struct LogicalPlanSignature {
+	size_t node_count = 0;
+	uint64_t plan_hash = 0;
+
+	bool operator==(const LogicalPlanSignature &other) const noexcept
+	{
+		return node_count == other.node_count && plan_hash == other.plan_hash;
+	}
+};
+
+struct LogicalPlanSignatureHash {
+	size_t operator()(const LogicalPlanSignature &sig) const noexcept
+	{
+		return static_cast<size_t>(sig.plan_hash ^
+								   (static_cast<uint64_t>(sig.node_count) * 0x9e3779b97f4a7c15ULL));
+	}
 };
 
 /*
@@ -17,5 +67,13 @@ struct LogicalPlanVerifyOptions {
 void VerifyLogicalPlan(const LogicalOperator &root,
 					   const char *stage_name,
 					   const LogicalPlanVerifyOptions &opts = {});
+
+LogicalRootSchema CaptureLogicalRootSchema(const LogicalOperator &root);
+
+void AssertLogicalRootSchemaCompatible(const LogicalRootSchema &expected,
+									   const LogicalRootSchema &actual,
+									   const char *stage_name);
+
+LogicalPlanSignature ComputeLogicalPlanSignature(const LogicalOperator &root) noexcept;
 
 }  // namespace yaap

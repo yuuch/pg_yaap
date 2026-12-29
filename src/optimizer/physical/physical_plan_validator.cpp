@@ -805,6 +805,77 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 	}
 }
 
+bool
+PhysicalRootTypesCompatible(const core::LogicalType &expected,
+							const core::LogicalType &actual) noexcept
+{
+	if (!expected.IsValid() || !actual.IsValid()) {
+		return true;
+	}
+	if (expected.id != actual.id) {
+		return false;
+	}
+	if (expected.id == core::LogicalTypeId::DECIMAL) {
+		return expected.precision == actual.precision && expected.scale == actual.scale;
+	}
+	return true;
+}
+
 }  // namespace
+
+void
+CheckPhysicalPlanInvariants(const PhysicalOperator &root,
+							InvariantLevel level,
+							const char *stage_name)
+{
+	try {
+		ValidatePhysicalPlan(root);
+		if (level == InvariantLevel::Executable) {
+			ValidatePhysicalPlanBindings(root);
+		}
+	} catch (const InternalPlanInvariantException &ex) {
+		if (stage_name != nullptr && stage_name[0] != '\0') {
+			throw InternalPlanInvariantException(
+				std::string("PhysicalPlanVerifier [") + stage_name + "]: " + ex.what());
+		}
+		throw;
+	}
+}
+
+std::vector<core::LogicalType>
+CapturePhysicalRootSchema(const PhysicalOperator &root)
+{
+	std::vector<core::LogicalType> types;
+	types.reserve(root.outputs.size());
+	for (const auto &col : root.outputs) {
+		types.push_back(col.logical_type);
+	}
+	return types;
+}
+
+void
+AssertPhysicalRootSchemaCompatible(const std::vector<core::LogicalType> &expected,
+								   const std::vector<core::LogicalType> &actual,
+								   const char *stage_name)
+{
+	if (expected.empty() || actual.empty()) {
+		return;
+	}
+	const std::string prefix = (stage_name != nullptr && stage_name[0] != '\0')
+		? (std::string("PhysicalPlanVerifier [") + stage_name + "]: ")
+		: std::string("PhysicalPlanVerifier: ");
+	if (expected.size() != actual.size()) {
+		throw InternalPlanInvariantException(
+			prefix + "root output column count changed from " +
+			std::to_string(expected.size()) + " to " + std::to_string(actual.size()));
+	}
+	for (size_t i = 0; i < expected.size(); ++i) {
+		if (!PhysicalRootTypesCompatible(expected[i], actual[i])) {
+			throw InternalPlanInvariantException(
+				prefix + "root output column " + std::to_string(i) + " type changed from " +
+				expected[i].ToString() + " to " + actual[i].ToString());
+		}
+	}
+}
 
 }  // namespace yaap

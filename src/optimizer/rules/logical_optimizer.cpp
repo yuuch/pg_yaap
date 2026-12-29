@@ -290,9 +290,16 @@ LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 	if ((disabled_passes_ & OptimizerPassBit(pass)) != 0) {
 		return;
 	}
+	const LogicalRootSchema before_schema = CaptureLogicalRootSchema(*plan);
 	plan = rule.Optimize(std::move(plan));
-	if (plan && ShouldVerify()) {
-		VerifyLogicalPlan(*plan, OptimizerPassName(pass));
+	if (plan) {
+		AssertLogicalRootSchemaCompatible(
+			before_schema, CaptureLogicalRootSchema(*plan), OptimizerPassName(pass));
+		if (ShouldVerify()) {
+			LogicalPlanVerifyOptions opts{};
+			opts.level = InvariantLevel::Executable;
+			VerifyLogicalPlan(*plan, OptimizerPassName(pass), opts);
+		}
 	}
 }
 
@@ -303,8 +310,11 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		return nullptr;
 	}
 
+	const LogicalRootSchema starting_schema = CaptureLogicalRootSchema(*plan);
 	if (ShouldVerify()) {
-		VerifyLogicalPlan(*plan, "LogicalOptimizer::Input");
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Executable;
+		VerifyLogicalPlan(*plan, "LogicalOptimizer::Input", opts);
 	}
 
 	if ((disabled_passes_ & kAllOptimizerPassesMask) == kAllOptimizerPassesMask) {
@@ -474,6 +484,13 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
+		AssertLogicalRootSchemaCompatible(
+			starting_schema, CaptureLogicalRootSchema(*plan), "LogicalOptimizer::Output");
+		if (ShouldVerify()) {
+			LogicalPlanVerifyOptions opts{};
+			opts.level = InvariantLevel::Executable;
+			VerifyLogicalPlan(*plan, "LogicalOptimizer::Output", opts);
+		}
 	}
 
 	return plan;
