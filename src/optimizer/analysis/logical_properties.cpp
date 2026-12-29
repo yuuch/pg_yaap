@@ -295,6 +295,10 @@ IsSubplanProvablyAtMostOneRow(const LogicalOperator *op)
 				return true;
 			case LogicalOperatorType::LOGICAL_VALUES:
 				return static_cast<const LogicalValues *>(op)->rows.size() <= 1;
+			case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+				return op->children.size() == 2 &&
+					   IsSubplanProvablyAtMostOneRow(op->children[0].get()) &&
+					   IsSubplanProvablyAtMostOneRow(op->children[1].get());
 			case LogicalOperatorType::LOGICAL_LIMIT: {
 				const auto *lim = static_cast<const LogicalLimit *>(op);
 				uint64_t lv = 0;

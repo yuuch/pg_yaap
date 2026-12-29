@@ -213,6 +213,25 @@ VOLATILE_IDENTIFIERS = {
     "nextval",
     "currval",
     "lastval",
+    # Large object catalog-mutating / session-state volatile functions
+    "lo_creat",
+    "lo_create",
+    "lo_unlink",
+    "lo_import",
+    "lo_export",
+    "lo_open",
+    "lo_close",
+    "lo_from_bytea",
+    "lo_put",
+    "lo_get",
+    "loread",
+    "lowrite",
+    "lo_truncate",
+    "lo_truncate64",
+    "lo_lseek",
+    "lo_lseek64",
+    "lo_tell",
+    "lo_tell64",
     "pg_locks",
     "pg_cursors",
     "pg_backend_memory_contexts",
@@ -2481,6 +2500,16 @@ class SqlsmithHarness:
                         pg_log_tail=log_tail,
                     )
                 if yaap_recheck.timed_out:
+                    # Non-repeatable TABLESAMPLE executes PG and YAAP on different
+                    # random sample cardinalities (which can differ by orders of
+                    # magnitude); once we have confirmed the backend obeyed
+                    # statement_timeout (not hard_hung / crashed), a timeout
+                    # comparison against PG's sample is non-deterministic.
+                    if props.has_non_repeatable_tablesample:
+                        return EvalOutcome(
+                            category=STATUS_SKIP_NON_DETERMINISTIC,
+                            actual_path=actual_path,
+                        )
                     # A vectorized engine evaluates a full DataChunk (2048 rows) before
                     # an unordered top-level LIMIT can stop execution, whereas PG's
                     # Volcano executor may stop after a few rows (e.g. skipping heavy

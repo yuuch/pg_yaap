@@ -27,13 +27,9 @@ bool
 CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle,
                         bool force_leader_only) noexcept
 {
-	const bool multi_worker =
-		!bundle.requires_leader_only &&
-		!force_leader_only &&
-		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
+	(void) force_leader_only;
 	return bundle.precompiled_cache != nullptr &&
-	       !bundle.precompiled_cache->cached_plan.empty() &&
-	       bundle.precompiled_cache->cached_multi_worker == multi_worker;
+	       !bundle.precompiled_cache->cached_plan.empty();
 }
 
 std::vector<yaap::core::RuntimeParamSpec>
@@ -88,8 +84,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
 			    yaap::core::LogicalType &out_type) -> bool {
 				return collector.Bind(expr, out_slot_idx, out_type);
 			};
-		const bool multi_worker =
-			!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
 		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
 			bundle.physical_plan.type_registry,
@@ -101,7 +95,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
 			&param_binder,
 			nullptr,
 			&compile_reason,
-			multi_worker,
 			requires_runtime_compile ? nullptr : pruned_scan_partitions};
 		yaap::core::FrozenCompiledPlan frozen;
 		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan.root, lctx, root_stream) &&
@@ -123,7 +116,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
 		if (!requires_runtime_compile)
 		{
 			cache->cached_plan = std::move(frozen);
-			cache->cached_multi_worker = multi_worker;
 		}
 	}
 
@@ -172,10 +164,6 @@ CompileOptimizerPlanWithExternalCtes(
 		return yaap::core::FrozenCompiledPlan{};
 	}
 
-	const bool multi_worker =
-		!bundle.requires_leader_only &&
-		!force_leader_only &&
-		pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
@@ -207,7 +195,6 @@ CompileOptimizerPlanWithExternalCtes(
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		reason_sink,
-		multi_worker,
 		pruned_scan_partitions};
 	if (!CompileOptimizerNode(*bundle.physical_plan.root, lctx, node) || !node.valid())
 	{

@@ -103,7 +103,6 @@ struct PreCompiledPlanCache {
 	std::vector<yaap::core::RuntimeParamSpec> param_specs;
 
 	yaap::core::FrozenCompiledPlan cached_plan;
-	bool cached_multi_worker = false;
 };
 
 } /* namespace pg_yaap */

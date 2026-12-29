@@ -550,9 +550,9 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		yaap::core::agg_kernels::WelfordStddevStateOps::UpdateFinite(
+		yaap::core::agg_kernels::WelfordStddevStateOps::UpdateDecimalFinite(
 			row_ptr + agg.offset,
-			static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
+			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 		break;
 	case TdcAggKind::MIN_INT64:
 	case TdcAggKind::MAX_INT64:

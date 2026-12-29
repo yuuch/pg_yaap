@@ -646,6 +646,50 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_exp_bypass.category, BUG_ERROR_MISMATCH)
         self.assertEqual(out_exp_bypass.bug_status, BUG_ERROR_MISMATCH)
 
+    def test_sqlsmith_52562551095_oracle_volatile_lo_and_nonrep_tablesample_timeout(self) -> None:
+        exp_yaap = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        exp_fb = SessionResult(ok=True, rows=[("Seq Scan on chunk_2048",)])
+
+        # 1. lo_creat() is volatile -> pg_fallback timeout skips as STATUS_SKIP_NON_DETERMINISTIC.
+        sql_lo = "SELECT pg_catalog.lo_creat(id) FROM rq.chunk_2048"
+        props_lo = analyze_sql_determinism(sql_lo)
+        self.assertTrue(props_lo.has_volatile_hint)
+        h_lo = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)], elapsed_ms=17.0),
+            yaap_res=SessionResult(ok=False, timed_out=True, sqlstate="57014", error_msg="canceling statement due to statement timeout"),
+            explain_res=exp_fb,
+        )
+        out_lo = h_lo.evaluate_statement(sql_lo, props_lo, recover_on_crash=False)
+        self.assertEqual(out_lo.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_lo.bug_status)
+
+        # 2. Non-repeatable TABLESAMPLE cleanly obeying statement_timeout (not hard_hung)
+        #    on recheck skips as STATUS_SKIP_NON_DETERMINISTIC because PG and YAAP execute
+        #    different random samples.
+        sql_ts = "SELECT a.id FROM rq.chunk_4097 a, rq.fanout_j2 TABLESAMPLE BERNOULLI (5.7) b LIMIT 38"
+        props_ts = analyze_sql_determinism(sql_ts)
+        self.assertTrue(props_ts.has_non_repeatable_tablesample)
+        h_ts_to = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)], elapsed_ms=50.0),
+            yaap_res=SessionResult(ok=False, timed_out=True, hard_hung=False, sqlstate="57014", error_msg="canceling statement due to statement timeout"),
+            explain_res=exp_yaap,
+        )
+        out_ts_to = h_ts_to.evaluate_statement(sql_ts, props_ts, recover_on_crash=False)
+        self.assertEqual(out_ts_to.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_ts_to.bug_status)
+
+        # 3. Genuine hard_hung deadlock on a non-repeatable TABLESAMPLE query MUST STILL
+        #    report BUG_HANG_TIMEOUT (never masked!).
+        h_ts_hang = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)], elapsed_ms=50.0),
+            yaap_res=SessionResult(ok=False, timed_out=True, hard_hung=True, error_msg="Backend hard-hung", backtrace="#0 Spin"),
+            explain_res=exp_yaap,
+        )
+        h_ts_hang.cluster.read_log_tail = lambda _n=80: ""  # type: ignore[attr-defined]
+        out_ts_hang = h_ts_hang.evaluate_statement(sql_ts, props_ts, recover_on_crash=False)
+        self.assertEqual(out_ts_hang.category, BUG_HANG_TIMEOUT)
+        self.assertEqual(out_ts_hang.bug_status, BUG_HANG_TIMEOUT)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:
