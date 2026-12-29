@@ -35,6 +35,10 @@ size_t FindBindingDistinctUpperBound(LogicalOperator &op,
 									 ColumnBinding binding,
 									 const RelationStatisticsHelper &statistics_helper);
 
+size_t EstimateDelimCardinality(LogicalOperator &left_child,
+								const std::vector<OuterColDesc> &outer_descs,
+								const StatsProvider *stats_provider);
+
 bool ValidateDecorrelatedLimitSpecs(const LogicalLimit *limit,
 									Expression *&out_effective_count,
 									Expression *&out_effective_offset);

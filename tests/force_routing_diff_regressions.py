@@ -1491,6 +1491,34 @@ def main() -> int:
                 require_yaap=True,
             )
 
+        # R8-6: Pure-outer correlated JOIN_MARK under LIMIT (after safe LIMIT 1 OFFSET k
+        #       folding or with outer-only predicates on nullable keys) builds a DELIM_GET
+        #       mark join with equi-keys (null_keys_match=true) and passes capability validation.
+        assert_diff_equal(
+            cluster,
+            "R8-6A_pure_outer_delim_mark_nullable_keys",
+            "SELECT i2, "
+            "       (i2 = 1) OR EXISTS ("
+            "         SELECT 1 FROM reg_r8_region "
+            "         WHERE i2 IS NULL OR i2 > 10 "
+            "         LIMIT 5"
+            "       ) AS flag "
+            "FROM reg_r8_i2 ORDER BY i2 NULLS LAST;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R8-6B_pure_outer_delim_mark_empty_inner",
+            "SELECT i2, "
+            "       (i2 = 1) OR EXISTS ("
+            "         SELECT 1 FROM reg_r8_region "
+            "         WHERE r_regionkey < 0 AND (i2 IS NULL OR i2 > 0) "
+            "         LIMIT 5"
+            "       ) AS flag "
+            "FROM reg_r8_i2 ORDER BY i2 NULLS LAST;",
+            require_yaap=True,
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

@@ -363,29 +363,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
     }
 
     /* Compute delim_get cardinality from the outer relation statistics. */
-    RelationStatisticsHelper statistics_helper(stats_provider_);
-    auto outer_stats = statistics_helper.Extract(*plan->children[0]);
-    size_t delim_cardinality = std::max<size_t>(1, outer_stats.cardinality);
-    double correlated_distinct = 1.0;
-    bool used_outer_stats = false;
-    for (const auto& od : outer_descs) {
-        auto distinct_upper_bound = FindBindingDistinctUpperBound(
-            *plan->children[0], od.binding, statistics_helper);
-        if (distinct_upper_bound == 0) {
-            auto column = statistics_helper.LookupColumnStats(outer_stats, od.binding);
-            if (!column.HasStats() || column.distinct.distinct_count == 0) {
-                continue;
-            }
-            distinct_upper_bound = column.distinct.distinct_count;
-        }
-        correlated_distinct *= static_cast<double>(distinct_upper_bound);
-        used_outer_stats = true;
-    }
-    if (used_outer_stats) {
-        delim_cardinality = std::min(
-            delim_cardinality,
-            std::max<size_t>(1, static_cast<size_t>(std::ceil(correlated_distinct))));
-    }
+    const size_t delim_cardinality = EstimateDelimCardinality(
+        *plan->children[0], outer_descs, stats_provider_);
 
     auto make_delim_get = [&](std::vector<ColumnBinding>& out_bindings) -> std::unique_ptr<LogicalDelimGet> {
         const TableIndex delim_ti = AllocateTableIndex();

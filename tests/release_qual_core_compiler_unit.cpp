@@ -11924,6 +11924,63 @@ TestSqlsmithRun52562551095Remediation()
 		assert(saw_probe);
 		assert(saw_source);
 	}
+
+	/* 5. DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin: a dependent
+	 *    JOIN_MARK whose PushDownCorrelatedNode lifts only pure-outer predicates
+	 *    (e.g. a branch guard or outer-only filter under LIMIT after safe
+	 *    LIMIT 1 OFFSET k folding) must lower to a DELIM_GET mark join with
+	 *    equi-join keys (null_keys_match=true) and LIMIT 1 on the inner body,
+	 *    passing Executable verification and PhysicalCapabilityValidator. */
+	{
+		auto outer = make_int_get(40, "outer_r", 8, 1);
+		auto inner = make_int_get(41, "inner_c", 200, 1);
+
+		auto outer_is_not_null = std::make_unique<BoundFunctionExpression>("is_not_null");
+		outer_is_not_null->return_type = LogicalType::Boolean();
+		outer_is_not_null->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Integer()}, LogicalType::Boolean());
+		outer_is_not_null->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{40}, ProjectionIndex{0}}, "outer_r", "c0", LogicalType::Integer()));
+
+		auto inner_flt = std::make_unique<LogicalFilter>();
+		inner_flt->expressions.push_back(std::move(outer_is_not_null));
+		inner_flt->children.push_back(std::move(inner));
+
+		auto inner_lim = std::make_unique<LogicalLimit>();
+		inner_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(20, "20"));
+		inner_lim->children.push_back(std::move(inner_flt));
+
+		auto mj = std::make_unique<LogicalComparisonJoin>(JOIN_MARK, CorrelationMode::DEPENDENT);
+		mj->mark_index = TableIndex{45};
+		mj->correlated_columns = {ColumnBinding{TableIndex{40}, ProjectionIndex{0}}};
+		mj->any_join = true;
+		mj->children.push_back(std::move(outer));
+		mj->children.push_back(std::move(inner_lim));
+
+		DecorrelateDependentJoin decorr;
+		bool changed = false;
+		auto out = decorr.Optimize(std::move(mj), &changed);
+		assert(changed);
+		assert(out != nullptr && out->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *res_mj = static_cast<const LogicalComparisonJoin *>(out.get());
+		assert(res_mj->join_type == JOIN_MARK);
+		assert(res_mj->IsDelim());
+		assert(res_mj->null_keys_match);
+		assert(res_mj->correlated_columns.size() == 1);
+		assert(res_mj->conditions.size() == 1);
+		assert(res_mj->conditions[0]->type == ExpressionType::BOUND_FUNCTION);
+		assert(static_cast<const BoundFunctionExpression *>(res_mj->conditions[0].get())->function_name == "=");
+		assert(SubtreeContainsDelimGet(res_mj->children[1].get()));
+
+		LogicalPlanVerifyOptions vopts{};
+		vopts.level = InvariantLevel::Executable;
+		VerifyLogicalPlan(*out, "pure_outer_delim_mark_join", vopts);
+
+		PhysicalPlanner pp;
+		auto phys = pp.CreatePlan(std::move(out), nullptr, {}, /*verify_plan=*/true);
+		assert(phys && phys.root != nullptr);
+		assert(PhysicalCapabilityValidator::Validate(phys).supported);
+	}
 }
 
 }  // namespace
