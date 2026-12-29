@@ -7,6 +7,7 @@ extern "C" {
 #include "utils/wait_event.h"
 }
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -211,15 +212,28 @@ YaapSpillStore::WriteFileExact(File file, const void *data, size_t size, off_t o
 	off_t write_offset = offset;
 	while (remaining > 0)
 	{
+		int saved_errno = 0;
 		const ssize_t written = yaap::postgres::InvokePgKernelCall([&]() {
-			return FileWrite(file,
+			errno = 0;
+			const ssize_t rc = FileWrite(file,
 				cursor,
 				remaining,
 				write_offset,
 				WAIT_EVENT_BUFFILE_WRITE);
+			if (rc <= 0)
+				saved_errno = errno;
+			return rc;
 		});
 		if (written <= 0)
-			YAAP_ERROR("pg_yaap: failed to write shared spill file");
+		{
+			if (saved_errno == ENOSPC)
+				YAAP_ERROR_CODE(ERRCODE_DISK_FULL,
+					"pg_yaap: failed to write shared spill file: %s",
+					std::strerror(saved_errno));
+			YAAP_ERROR_CODE(ERRCODE_IO_ERROR,
+				"pg_yaap: failed to write shared spill file: %s",
+				saved_errno != 0 ? std::strerror(saved_errno) : "short write");
+		}
 		cursor += written;
 		write_offset += written;
 		remaining -= static_cast<size_t>(written);
@@ -234,15 +248,27 @@ YaapSpillStore::ReadFileExact(File file, void *data, size_t size, off_t offset)
 	off_t read_offset = offset;
 	while (remaining > 0)
 	{
+		int saved_errno = 0;
 		const ssize_t read = yaap::postgres::InvokePgKernelCall([&]() {
-			return FileRead(file,
+			errno = 0;
+			const ssize_t rc = FileRead(file,
 				cursor,
 				remaining,
 				read_offset,
 				WAIT_EVENT_BUFFILE_READ);
+			if (rc <= 0)
+				saved_errno = errno;
+			return rc;
 		});
 		if (read <= 0)
-			YAAP_ERROR("pg_yaap: failed to read shared spill file");
+		{
+			if (read == 0)
+				YAAP_ERROR_CODE(ERRCODE_DATA_CORRUPTED,
+					"pg_yaap: unexpected EOF reading shared spill file");
+			YAAP_ERROR_CODE(ERRCODE_IO_ERROR,
+				"pg_yaap: failed to read shared spill file: %s",
+				saved_errno != 0 ? std::strerror(saved_errno) : "short read");
+		}
 		cursor += read;
 		read_offset += read;
 		remaining -= static_cast<size_t>(read);

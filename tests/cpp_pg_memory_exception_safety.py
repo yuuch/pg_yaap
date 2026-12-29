@@ -737,6 +737,101 @@ def test_materialize_multi_consumer_zero_row_gate() -> None:
         sess.close()
 
 
+def test_segmented_agg_temp_file_limit_and_string_join_cleanup() -> None:
+    """F-01/F-04/F-05/F-07 regression: temp_file_limit PG ereport(ERROR) during
+    segmented HashAggregate spill under LWLock must unwind without asserting
+    InterruptHoldoffCount > 0 or wedging interrupts, and string-key flat
+    HashJoin combine must eagerly free local flat TDCs with exact parity."""
+    setup_on = (
+        lib_sql()
+        + "SET client_min_messages = warning; "
+        + "SET pg_yaap.enabled = on; "
+        + "SET pg_yaap.parallel_max_workers = 4; "
+    )
+    setup_off = f"SET search_path TO {SCHEMA}, public; SET pg_yaap.enabled = off; "
+
+    # 1. Segmented HashAggregate forced to spill into temp_file_limit error.
+    spill_agg_q = (
+        "SELECT a.id, b.id AS bid, a.payload || b.payload AS bigp, count(*), sum(a.v + b.v) "
+        "FROM spill_t a CROSS JOIN (SELECT id, v, payload FROM spill_t WHERE id <= 6) b "
+        "GROUP BY a.id, b.id, a.payload || b.payload ORDER BY a.id, bid LIMIT 10;"
+    )
+    plan = checked(setup_on + "SET pg_yaap.memory_limit = '16MB'; EXPLAIN (COSTS OFF) " + spill_agg_q)
+    if "YAAP optimizer" not in plan:
+        raise AssertionError(f"Spill agg query did not plan with YAAP:\n{plan}")
+
+    sess = PersistentPsqlSession()
+    try:
+        sess.send_and_sync("\\set VERBOSITY verbose\n" + setup_on)
+        sess.send_and_sync("SET pg_yaap.memory_limit = '16MB';")
+        saw_temp_limit = False
+        for i in range(6):
+            _, err = sess.send_and_sync(
+                f"SET temp_file_limit = '64kB'; {spill_agg_q}\nSET temp_file_limit = -1;"
+            )
+            if "53400:" in err:
+                saw_temp_limit = True
+            elif "53200:" in err:
+                # Tight memory_limit may also report OOM before spilling; both test
+                # PG/C++ error unwinding under AhtLwLockGuard.
+                pass
+            elif "ERROR:" in err:
+                raise AssertionError(
+                    f"Unexpected error on temp_file_limit segmented agg iter {i}:\n{err}"
+                )
+            if "reference leak" in err:
+                raise AssertionError(f"Reference leak on temp_file_limit iter {i}:\n{err}")
+        if not saw_temp_limit:
+            raise AssertionError(
+                "Expected at least one 53400 (temp_file_limit exceeded) error during segmented agg spill"
+            )
+
+        # Verify backend interrupts (statement_timeout -> 57014) still work cleanly
+        # after repeated temp_file_limit unwinds (proves InterruptHoldoffCount == 0).
+        sess.send_and_sync("SET pg_yaap.memory_limit = '64MB';")
+        heavy_q = (
+            "SELECT a.k, sum(a.v + b.v + c.v) "
+            "FROM err_t1 a JOIN err_t2 b ON a.k = b.k JOIN err_t2 c ON b.k = c.k "
+            "GROUP BY a.k ORDER BY a.k;"
+        )
+        _, err = sess.send_and_sync(
+            f"SET statement_timeout = '5ms'; {heavy_q}\nSET statement_timeout = '60s';"
+        )
+        if "57014:" not in err:
+            raise AssertionError(
+                f"Expected statement_timeout (57014) after temp_file_limit recovery, got:\n{err}"
+            )
+
+        # 2. String-key flat single-partition HashJoin parity + eager local TDC cleanup.
+        str_join_q = (
+            "SELECT count(*), sum(a.v + b.v) "
+            "FROM (SELECT id, payload || '_' || (id % 500)::text AS sk, v FROM spill_t WHERE id <= 6000) a "
+            "JOIN (SELECT id, payload || '_' || (id % 500)::text AS sk, v FROM spill_t WHERE id <= 4000) b "
+            "ON a.sk = b.sk;"
+        )
+        str_plan = checked(setup_on + "SET pg_yaap.memory_limit = '64MB'; EXPLAIN (COSTS OFF) " + str_join_q)
+        if "YAAP optimizer" not in str_plan:
+            raise AssertionError(f"String-key HashJoin query did not plan with YAAP:\n{str_plan}")
+        expected_str = checked(setup_off + str_join_q).strip()
+        for workers in (0, 4):
+            sess.send_and_sync(f"SET pg_yaap.parallel_max_workers = {workers};")
+            out, err = sess.send_and_sync(str_join_q)
+            if "ERROR:" in err or _has_unexpected_warning(err):
+                raise AssertionError(f"String-key HashJoin failed (workers={workers}):\n{err}")
+            if out.strip() != expected_str:
+                raise AssertionError(
+                    f"String-key HashJoin mismatch (workers={workers}): "
+                    f"expected={expected_str!r}, actual={out.strip()!r}"
+                )
+        print(
+            "PASS [R8 LWLock/temp_file_limit & String-Key Join]: temp_file_limit unwind + "
+            "post-error interrupts + string-key flat HashJoin parity verified",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
 def main() -> None:
     if not LIBRARY.exists():
         raise SystemExit(f"Missing library: {LIBRARY}")
@@ -809,6 +904,7 @@ def main() -> None:
         test_output_ring_tight_memory_and_error_release()
         test_multi_epoch_recursive_error_and_cancel()
         test_materialize_multi_consumer_zero_row_gate()
+        test_segmented_agg_temp_file_limit_and_string_join_cleanup()
         print("ALL C++/PG MEMORY & EXCEPTION-SAFETY REGRESSION TESTS PASSED!", flush=True)
     finally:
         run_psql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;", on_error_stop=False)

@@ -7,7 +7,7 @@
  * row indices in a flat TupleDataCollection or segmented row-reference table.
  *
  * Contiguous layout within a single DSA allocation (8-byte MAXIMUM_ALIGNOF):
- *   [ AggregateHashTable header (32 bytes, 8-byte aligned) ]
+ *   [ AggregateHashTable header (sizeof(AggregateHashTable), 8-byte aligned) ]
  *   [ uint16_t fingerprints[capacity + AHT_GROUP_WIDTH] (8-slot mirrored tail) ]
  *   [ uint32_t row_indices[capacity] ]
  *
@@ -54,11 +54,11 @@ struct alignas(8) AggregateHashTable
 	dsa_pointer tdc_dp;         /* -> TupleDataCollection backing canonical rows */
 	dsa_pointer row_refs_dp;    /* optional segment row-reference sidecar */
 	uint32_t    row_ref_capacity;
-
-	/* mutator-side guard. Insert and lookup-then-insert both take this. */
-	slock_t     mutex;
-
 	uint32_t    _pad;
+
+	/* mutator-side guard. Uses LWLock (never slock_t) because insert/combine
+	 * paths may allocate from DSA, evict segments, or throw C++ exceptions. */
+	LWLock      mutex;
 };
 static_assert(sizeof(AggregateHashTable) % 8 == 0,
               "AggregateHashTable header must be 8-byte aligned");

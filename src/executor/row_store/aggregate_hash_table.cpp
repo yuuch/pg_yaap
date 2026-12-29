@@ -23,6 +23,37 @@ namespace pipeline {
 
 namespace {
 
+struct AhtLwLockGuard
+{
+	LWLock *lock = nullptr;
+	bool    held = false;
+
+	explicit AhtLwLockGuard(LWLock *l) : lock(l)
+	{
+		if (lock != nullptr)
+		{
+			yaap::postgres::InvokePgKernelCall([&]() {
+				LWLockAcquire(lock, LW_EXCLUSIVE);
+			});
+			held = true;
+		}
+	}
+	~AhtLwLockGuard() noexcept
+	{
+		if (held && lock != nullptr)
+		{
+			LWLock *l = lock;
+			held = false;
+			lock = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([l]() {
+				LWLockRelease(l);
+			});
+		}
+	}
+	AhtLwLockGuard(const AhtLwLockGuard &) = delete;
+	AhtLwLockGuard &operator=(const AhtLwLockGuard &) = delete;
+};
+
 static inline bool
 InsertUniqueSlot(AggregateHashTable *aht, uint64_t hash, uint32_t row_idx)
 {
@@ -79,8 +110,8 @@ AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, dsa_pointer t
 	aht->tdc_dp           = tdc_dp;
 	aht->row_refs_dp      = InvalidDsaPointer;
 	aht->row_ref_capacity = 0;
-	SpinLockInit(&aht->mutex);
-	aht->_pad = 0;
+	aht->_pad             = 0;
+	LWLockInitialize(&aht->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
 
 	/* Fill fingerprints[0 .. capacity + AHT_GROUP_WIDTH - 1] with AHT_EMPTY_FP (0xFFFF). */
 	std::memset(AggregateHashTableFingerprints(aht),
@@ -336,7 +367,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				for (uint16_t p = 0; p < pre; ++p)
 					AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
 
-				SpinLockAcquire(&aht->mutex);
+				AhtLwLockGuard aht_guard(&aht->mutex);
 				SpinLockAcquire(&tdc->mutex);
 				uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
 				const uint32_t row_cap = tdc->row_capacity;
@@ -384,7 +415,6 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 							{
 								pg_atomic_write_u32(&tdc->row_count, row_count);
 								SpinLockRelease(&tdc->mutex);
-								SpinLockRelease(&aht->mutex);
 								YAAP_ERROR("pg_yaap: local hash aggregate row capacity exceeded");
 							}
 							const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
@@ -407,14 +437,12 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 					{
 						pg_atomic_write_u32(&tdc->row_count, row_count);
 						SpinLockRelease(&tdc->mutex);
-						SpinLockRelease(&aht->mutex);
 						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable full (capacity=%u)",
 						                capacity);
 					}
 				}
 				pg_atomic_write_u32(&tdc->row_count, row_count);
 				SpinLockRelease(&tdc->mutex);
-				SpinLockRelease(&aht->mutex);
 				return;
 			}
 		}
@@ -431,7 +459,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			dsa_get_address(segment_dsa, aht->row_refs_dp))
 		: nullptr;
 
-	SpinLockAcquire(&aht->mutex);
+	AhtLwLockGuard aht_guard(&aht->mutex);
 	for (uint16_t i = 0; i < count; ++i)
 	{
 		if (i + kPrefetchDist < count)
@@ -455,10 +483,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				{
 					const auto *ref = buffer::YaapSegmentRowRefGet(segment_dsa, refs, existing_idx);
 					if (ref == nullptr)
-					{
-						SpinLockRelease(&aht->mutex);
 						YAAP_ERROR("pg_yaap: segmented AHT match reference missing");
-					}
 					auto *segment = buffer::YaapSharedSegmentResolve(
 						segment_dsa, segment_arena_dp, ref->segment);
 					auto *row_store = segment != nullptr
@@ -467,10 +492,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 					const uint8_t *row = AggregateHashTableResolveRow(
 						segment_dsa, aht, tdc, existing_idx, segment_arena_dp);
 					if (row_store == nullptr || row == nullptr)
-					{
-						SpinLockRelease(&aht->mutex);
 						YAAP_ERROR("pg_yaap: segmented AHT match row unavailable");
-					}
 					matched = MatchGroup(layout, row_store, row, chunk, input_row_idx);
 				}
 				else
@@ -497,10 +519,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				uint8_t *candidate_row = nullptr;
 				const uint32_t candidate_idx = TupleDataCollectionAppendRow(tdc, &candidate_row);
 				if (candidate_idx == TDC_INVALID_ROW_INDEX)
-				{
-					SpinLockRelease(&aht->mutex);
 					YAAP_ERROR("pg_yaap: local hash aggregate row capacity exceeded");
-				}
 				ScatterGroupOnly(layout, tdc, candidate_row, chunk, input_row_idx);
 				AggregateHashTableSetSlot(aht, slot, tag, candidate_idx);
 				results[i].row_idx = input_row_idx;
@@ -513,13 +532,9 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			pos = (pos + jump) & mask;
 		}
 		if (unlikely(!resolved))
-		{
-			SpinLockRelease(&aht->mutex);
 			YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable full (capacity=%u)",
 			                capacity);
-		}
 	}
-	SpinLockRelease(&aht->mutex);
 }
 
 uint16_t
@@ -683,8 +698,8 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 	uint8_t *canonical_row = nullptr;
 	bool     overflow      = false;
 
-	SpinLockAcquire(&aht->mutex);
 	{
+		AhtLwLockGuard aht_guard(&aht->mutex);
 		for (uint32_t g = 0; g < max_groups; ++g)
 		{
 			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
@@ -727,7 +742,6 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 		if (canonical_row != nullptr)
 			CombineAggregates(layout, canonical_row, src_row, tdc, src_tdc, dsa);
 	}
-	SpinLockRelease(&aht->mutex);
 
 	if (overflow)
 		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRow TDC full");
@@ -764,7 +778,7 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 	uint32_t pos = static_cast<uint32_t>(hash) & mask;
 	uint32_t jump = 0;
 
-	SpinLockAcquire(&aht->mutex);
+	AhtLwLockGuard aht_guard(&aht->mutex);
 	for (uint32_t g = 0; g < max_groups; ++g)
 	{
 		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
@@ -776,16 +790,12 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
 				dsa, aht, existing_idx, arena_dp, &store);
 			if (existing == nullptr || store == nullptr)
-			{
-				SpinLockRelease(&aht->mutex);
 				YAAP_ERROR("pg_yaap: segmented aggregate probe referenced unavailable row %u",
 					existing_idx);
-			}
 			if (MatchGroup(layout, store, existing, chunk, input_row_idx))
 			{
 				*row_store = const_cast<TupleDataCollection *>(store);
 				*row = const_cast<uint8_t *>(existing);
-				SpinLockRelease(&aht->mutex);
 				return false;
 			}
 			m &= m - 1u;
@@ -799,29 +809,21 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
 				TupleDataCollectionRequiredHeapBytesForChunkRow(layout, chunk, input_row_idx),
 				&handle, row_store, row))
-			{
-				SpinLockRelease(&aht->mutex);
 				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented aggregate row append failed");
-			}
 			/* A retired DSA segment may be reused with stale payload bytes. */
 			std::memset(*row, 0, layout->row_width);
 			ScatterGroupOnly(layout, *row_store, *row, chunk, input_row_idx);
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				stable_row_idx, arena_dp, segment->self_dp, handle.segment, handle.row_index))
-			{
-				SpinLockRelease(&aht->mutex);
 				YAAP_ERROR("pg_yaap: segmented aggregate row reference append failed");
-			}
 			AggregateHashTableSetSlot(aht, slot, tag, stable_row_idx);
 			++*row_count;
-			SpinLockRelease(&aht->mutex);
 			return true;
 		}
 		jump += AHT_GROUP_WIDTH;
 		pos = (pos + jump) & mask;
 	}
-	SpinLockRelease(&aht->mutex);
 	YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented aggregate AHT full (capacity=%u)", aht->capacity);
 }
 

@@ -389,7 +389,7 @@ public:
 		ColumnVector &dst = col(dst_slot);
 		const ColumnVector *src = src_chunk.try_col(src_slot);
 		dst.Reference(*src);
-		if (&src_chunk != this && src->ptype() == PhysicalType::STRING && !src_chunk.shared_string_bufs_.Empty())
+		if (src->ptype() == PhysicalType::STRING && !src_chunk.shared_string_bufs_.Empty())
 			dst.ShareStringBuffers(src_chunk.shared_string_bufs_);
 	}
 
@@ -505,14 +505,27 @@ public:
 		shared_string_bytes_ = 0;
 	}
 
-	void trim_excess_buffers() noexcept
+	void trim_excess_buffers()
 	{
-		shared_string_bufs_.Clear();
+		bool has_active_string_col = false;
+		const bool has_shared_strings = !shared_string_bufs_.Empty();
 		for (ColumnVector &c : columns_)
 		{
-			if (!c.is_active())
+			if (c.is_active() && c.ptype() == PhysicalType::STRING)
+			{
+				has_active_string_col = true;
+				if (has_shared_strings)
+					c.ShareStringBuffers(shared_string_bufs_);
+			}
+			else if (!c.is_active())
+			{
 				c.ReleaseAll();
+			}
 		}
+		if (has_shared_strings)
+			shared_string_bufs_.Clear();
+		if (!has_active_string_col)
+			shared_string_bytes_ = 0;
 		pool_->TrimFreeLists();
 	}
 

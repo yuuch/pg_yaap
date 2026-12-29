@@ -14,6 +14,7 @@
 #include "postgres/compat/pg_yaap_postgres.h"
 
 extern "C" {
+#include "miscadmin.h"
 #include "utils/elog.h"
 #include "utils/errcodes.h"
 #include "utils/memutils.h"
@@ -46,6 +47,8 @@ __attribute__((noinline)) inline ErrorData *
 CaptureErrorDataInOwnContext() noexcept
 {
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	uint32 volatile saved_holdoff = InterruptHoldoffCount;
+	uint32 volatile saved_cancel_holdoff = QueryCancelHoldoffCount;
 	MemoryContext volatile edata_mcxt = nullptr;
 	ErrorData *volatile ed = nullptr;
 	PG_TRY();
@@ -56,13 +59,16 @@ CaptureErrorDataInOwnContext() noexcept
 			ALLOCSET_SMALL_SIZES);
 		MemoryContextSwitchTo(edata_mcxt);
 		ed = CopyErrorData();
-		ed->assoc_context = edata_mcxt;
+		if (ed != nullptr)
+			ed->assoc_context = edata_mcxt;
 	}
 	PG_CATCH();
 	{
 		ed = nullptr;
 		FlushErrorState();
 		MemoryContextSwitchTo(saved_mcxt);
+		InterruptHoldoffCount = saved_holdoff;
+		QueryCancelHoldoffCount = saved_cancel_holdoff;
 		if (edata_mcxt != nullptr)
 		{
 			MemoryContext mcxt = edata_mcxt;
@@ -93,6 +99,8 @@ FreeCapturedErrorDataNoThrow(ErrorData *ed) noexcept
 		return;
 	ErrorData *volatile ed_vol = ed;
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	uint32 volatile saved_holdoff = InterruptHoldoffCount;
+	uint32 volatile saved_cancel_holdoff = QueryCancelHoldoffCount;
 	PG_TRY();
 	{
 		FreeCapturedErrorData(ed_vol);
@@ -101,6 +109,8 @@ FreeCapturedErrorDataNoThrow(ErrorData *ed) noexcept
 	{
 		FlushErrorState();
 		MemoryContextSwitchTo(saved_mcxt);
+		InterruptHoldoffCount = saved_holdoff;
+		QueryCancelHoldoffCount = saved_cancel_holdoff;
 	}
 	PG_END_TRY();
 }
@@ -329,6 +339,8 @@ InvokePgKernelCall(Fn &&fn)
 
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	int volatile saved_scratch_depth = TransientScratchContextDepth();
+	uint32 volatile saved_holdoff = InterruptHoldoffCount;
+	uint32 volatile saved_cancel_holdoff = QueryCancelHoldoffCount;
 	ErrorData *volatile captured_edata = nullptr;
 	bool volatile caught_pg_error = false;
 	int volatile fallback_sqlstate = ERRCODE_OUT_OF_MEMORY;
@@ -357,6 +369,8 @@ InvokePgKernelCall(Fn &&fn)
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
 			TransientScratchContextDepth() = saved_scratch_depth;
+			InterruptHoldoffCount = saved_holdoff;
+			QueryCancelHoldoffCount = saved_cancel_holdoff;
 		}
 		PG_END_TRY();
 
@@ -395,6 +409,8 @@ InvokePgKernelCall(Fn &&fn)
 			FlushErrorState();
 			MemoryContextSwitchTo(saved_mcxt);
 			TransientScratchContextDepth() = saved_scratch_depth;
+			InterruptHoldoffCount = saved_holdoff;
+			QueryCancelHoldoffCount = saved_cancel_holdoff;
 		}
 		PG_END_TRY();
 
@@ -422,6 +438,8 @@ InvokePgCleanupNoThrow(Fn &&fn) noexcept
 {
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	int volatile saved_scratch_depth = TransientScratchContextDepth();
+	uint32 volatile saved_holdoff = InterruptHoldoffCount;
+	uint32 volatile saved_cancel_holdoff = QueryCancelHoldoffCount;
 	PG_TRY();
 	{
 		try
@@ -439,6 +457,8 @@ InvokePgCleanupNoThrow(Fn &&fn) noexcept
 		FlushErrorState();
 		MemoryContextSwitchTo(saved_mcxt);
 		TransientScratchContextDepth() = saved_scratch_depth;
+		InterruptHoldoffCount = saved_holdoff;
+		QueryCancelHoldoffCount = saved_cancel_holdoff;
 	}
 	PG_END_TRY();
 }

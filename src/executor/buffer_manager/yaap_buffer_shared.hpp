@@ -4,6 +4,7 @@ extern "C" {
 #include "postgres.h"
 #include "port/atomics.h"
 #include "utils/dsa.h"
+struct SharedFileSet;
 }
 
 #include <cstdint>
@@ -61,6 +62,15 @@ void YaapBufferRecordSpillBytes(YaapBufferSharedState *state, uint64_t bytes);
 
 uint64_t YaapBufferResidentBytes(const YaapBufferSharedState *state);
 bool YaapBufferOverSoftLimit(const YaapBufferSharedState *state);
+
+/* Process-local mapping from a query's YaapBufferSharedState to its DSM-backed
+ * SharedFileSet so internal eviction paths (segment arena / row-ref allocation)
+ * can spill never-before-spilled PUBLISHED segments without storing process-local
+ * pointers inside shared DSA memory. */
+void YaapBufferRegisterLocalSpillFileSet(const YaapBufferSharedState *state,
+                                         SharedFileSet *fileset);
+void YaapBufferUnregisterLocalSpillFileSet(const YaapBufferSharedState *state);
+SharedFileSet *YaapBufferLookupLocalSpillFileSet(const YaapBufferSharedState *state);
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

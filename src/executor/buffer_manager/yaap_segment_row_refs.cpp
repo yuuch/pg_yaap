@@ -35,6 +35,8 @@ EvictForRowRefPage(dsa_area *dsa, YaapBufferSharedState *budget, uint64_t bytes)
 {
 	if (budget == nullptr)
 		return;
+	SharedFileSet *spill_fileset = YaapBufferLookupLocalSpillFileSet(budget);
+	MemoryContext spill_mcxt = spill_fileset != nullptr ? CurrentMemoryContext : nullptr;
 	uint64_t freed = 0;
 	const dsa_pointer arenas[2] = {budget->large_arena_dp, budget->small_arena_dp};
 	for (dsa_pointer arena_dp : arenas)
@@ -44,7 +46,7 @@ EvictForRowRefPage(dsa_area *dsa, YaapBufferSharedState *budget, uint64_t bytes)
 		if (!DsaPointerIsValid(arena_dp))
 			continue;
 		freed += YaapSharedSegmentArenaEvictPublished(
-			dsa, budget, arena_dp, nullptr, nullptr, bytes - freed);
+			dsa, budget, arena_dp, spill_fileset, spill_mcxt, bytes - freed);
 	}
 }
 
