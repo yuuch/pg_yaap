@@ -15,14 +15,19 @@ JoinOrderDPJoinNode::JoinOrderDPJoinNode(JoinOrderRelationSet &set,
 										 const JoinOrderNeighborInfo *info,
 										 JoinOrderRelationSet &left_set,
 										 JoinOrderRelationSet &right_set,
-										 double cost)
+										 double cost,
+										 std::vector<const JoinOrderNeighborInfo *> connections_in)
 	: set(set),
 	  info(info),
+	  connections(std::move(connections_in)),
 	  is_leaf(false),
 	  left_set(left_set),
 	  right_set(right_set),
 	  cost(cost)
 {
+	if (connections.empty() && info != nullptr) {
+		connections.push_back(info);
+	}
 }
 
 }  // namespace yaap

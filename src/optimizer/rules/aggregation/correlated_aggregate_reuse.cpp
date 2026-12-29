@@ -72,7 +72,7 @@ TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator> &root,
 	}
 
 	auto *delim = static_cast<LogicalDependentJoin *>(node.get());
-	if (delim->correlated_columns.size() != 1)
+	if (delim->null_aware_mark || delim->correlated_columns.size() != 1)
 		return false;
 	if (SubtreeContainsDelimGet(delim->children[0].get()))
 		return false;
@@ -444,7 +444,10 @@ TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator> &root,
 	auto plain_join = std::make_unique<LogicalComparisonJoin>(plain_join_type);
 	plain_join->dependent = false;
 	plain_join->mark_index = delim->mark_index;
+	plain_join->convert_mark_to_semi = delim->convert_mark_to_semi;
 	plain_join->invert_result = delim->invert_result;
+	plain_join->null_aware_mark = delim->null_aware_mark;
+	plain_join->null_keys_match = delim->null_keys_match;
 	plain_join->estimated_cardinality = delim->estimated_cardinality;
 	plain_join->conditions = std::move(delim->conditions);
 	plain_join->children.push_back(std::move(scan1));

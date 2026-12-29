@@ -4061,6 +4061,7 @@ def main():
         test_sqlsmith_hang_timeout_147_152_fixes()
         test_sqlsmith_runs_51032_51108_fixes()
         test_rq_datafusion_pk_fd_and_exists_join()
+        test_optimizer_audit_reviews_1_and_2()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -6271,6 +6272,383 @@ def test_rq_datafusion_pk_fd_and_exists_join():
         'JOIN (SELECT * FROM rq_df_u3 ORDER BY t3_id LIMIT 1 OFFSET 1) b ON a.t2_int = b.t3_int) '
         'ORDER BY t1_id;',
         expect_yaap=True,
+    )
+
+
+def test_optimizer_audit_reviews_1_and_2():
+    """Differential regressions for Optimizer Deep Code Audit Reviews #1 & #2 (NEW-01..NEW-09, O1..O7)."""
+    checked_sql(
+        f'SET search_path TO {SCHEMA}, public;\n'
+        'DROP TABLE IF EXISTS opt_a, opt_b, opt_c, opt_d, opt_empty, opt_char, opt_txt CASCADE;\n'
+        'CREATE TABLE opt_a (id INT, k INT, v INT, denom INT);\n'
+        'INSERT INTO opt_a VALUES (1, 10, 5, 2), (2, 20, 7, 0), (3, NULL, 9, 5), (4, 40, 11, 4);\n'
+        'CREATE TABLE opt_b (id INT, k INT, v INT);\n'
+        'INSERT INTO opt_b VALUES (1, 10, 15), (4, 40, 9), (5, NULL, 30);\n'
+        'CREATE TABLE opt_c (id INT, k INT, v INT, lim INT);\n'
+        'INSERT INTO opt_c VALUES (1, 10, 20, 10), (2, 20, 99, 10), (4, 40, 20, 10);\n'
+        'CREATE TABLE opt_d (id INT, k INT, v INT);\n'
+        'INSERT INTO opt_d VALUES (1, 10, 100), (2, 10, 200), (3, 40, 50), (4, 40, NULL), (5, NULL, 300);\n'
+        'CREATE TABLE opt_empty (x INT);\n'
+        'CREATE TABLE opt_char (id INT, ch CHAR(4), v INT);\n'
+        "INSERT INTO opt_char VALUES (1, 'ab', 10), (2, 'ab  ', 20), (3, 'cd', 30);\n"
+        'CREATE TABLE opt_txt (id INT, tx TEXT);\n'
+        "INSERT INTO opt_txt VALUES (1, 'ab'), (2, 'ab  '), (3, 'ef');\n"
+        'ANALYZE opt_a, opt_b, opt_c, opt_d, opt_empty, opt_char, opt_txt;\n'
+    )
+
+    # 1. NEW-01 & O6: Recursive CTE where BOTH non-recursive (numeric(6,2)) and recursive
+    #    (numeric(12,4)) branches coerce to unconstrained numeric (exercising coerce_outputs
+    #    on both branches simultaneously without TableIndex collision), plus shadowed WITH
+    #    CTE scope depth (`ctelevelsup` parity inside recursive branches).
+    assert_parity(
+        'opt_audit_new01_recursive_cte_dual_branch_coercion',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.50::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, (acc + 2.2500)::numeric(12, 4) FROM r WHERE n < 5'
+        ') SELECT n, round(acc, 2) FROM r ORDER BY n;',
+        expect_yaap=True,
+        test_jit_modes=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_o6_recursive_cte_shadowed_with_scope',
+        'WITH x AS (SELECT 100 AS base_v) '
+        'SELECT * FROM ('
+        '  WITH RECURSIVE x_shadow AS (SELECT 1 AS dummy), '
+        '       rec(step, val) AS ('
+        '         SELECT 1, (SELECT base_v FROM x) '
+        '         UNION ALL '
+        '         SELECT step + 1, val + (SELECT base_v FROM x) FROM rec WHERE step < 3'
+        '       ) '
+        '  SELECT step, val FROM rec'
+        ') sub ORDER BY step;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 2. NEW-02 / OPT-03: 3-table join with both binary equalities (a.id = b.id, a.id = c.id)
+    #    and a 3-table hyperedge predicate (a.v + b.v = c.v).
+    assert_parity(
+        'opt_audit_new02_three_table_hyperedge_join_predicate',
+        'SELECT a.id, a.v, b.v, c.v '
+        'FROM opt_a a '
+        'JOIN opt_b b ON a.id = b.id '
+        'JOIN opt_c c ON a.id = c.id AND a.v + b.v = c.v '
+        'ORDER BY a.id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+        workers_list=(1, 4),
+    )
+
+    # 3. NEW-03: CorrelatedAggregateReuse & JOIN_MARK (null_aware_mark + convert_mark_to_semi = false)
+    #    on INNER-joined outer tables (opt_a JOIN opt_d ON d.k = a.k).
+    assert_parity(
+        'opt_audit_new03_corr_agg_reuse_single_and_projected_exists_mark',
+        'SELECT a.id, d.id, '
+        '       (SELECT MAX(x.v) FROM opt_d x WHERE x.k = a.k) AS max_v, '
+        '       EXISTS (SELECT MAX(x.v) FROM opt_d x WHERE x.k = a.k GROUP BY x.k) AS ex_res '
+        'FROM opt_a a JOIN opt_d d ON d.k = a.k '
+        'ORDER BY a.id, d.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_new03_corr_agg_where_in_max_yaap',
+        'SELECT a.id, d.id, d.v '
+        'FROM opt_a a JOIN opt_d d ON d.k = a.k '
+        'WHERE d.v IN (SELECT MAX(x.v) FROM opt_d x WHERE x.k = a.k GROUP BY x.k) '
+        'ORDER BY a.id, d.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_new03_corr_agg_in_max_3vl_parity',
+        'SELECT a.id, d.id, '
+        '       (d.v IN (SELECT MAX(x.v) FROM opt_d x WHERE x.k = a.k GROUP BY x.k)) AS in_res, '
+        '       (d.v NOT IN (SELECT MAX(x.v) FROM opt_d x WHERE x.k = a.k GROUP BY x.k)) AS not_in_res '
+        'FROM opt_a a JOIN opt_d d ON d.k = a.k '
+        'ORDER BY a.id, d.id;',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
+
+    # 4. NEW-04: Correlated scalar aggregate & DISTINCT subquery with CHAR(4) = TEXT
+    #    trailing-space keys ('ab' vs 'ab  ' must distinguish trailing spaces on TEXT!).
+    assert_parity(
+        'opt_audit_new04_corr_scalar_agg_bpchar_vs_text_trailing_spaces',
+        'SELECT t.id, t.tx, '
+        '       (SELECT SUM(c.v) FROM opt_char c WHERE c.ch::text = t.tx) AS s_as_text, '
+        '       (SELECT SUM(c.v) FROM opt_char c WHERE c.ch = t.tx) AS s_as_bpchar, '
+        '       EXISTS (SELECT DISTINCT c.ch FROM opt_char c WHERE c.ch::text = t.tx) AS ex_text '
+        'FROM opt_txt t ORDER BY t.id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 5. NEW-05: Outer WHERE filter filters out row where correlated scalar aggregate
+    #    projection would divide by zero, AND vice-versa when outer WHERE throws.
+    assert_parity(
+        'opt_audit_new05_corr_scalar_agg_throwing_proj_guarded_by_outer',
+        'SELECT a.id, '
+        '       (SELECT 1000 / (SUM(d.v) - 50) FROM opt_d d WHERE d.k = a.k) AS ratio '
+        'FROM opt_a a WHERE a.k = 10 ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 6. NEW-06: PREPARE runtime-parameter CASE guard ($1 = 1) with 0 column bindings
+    #    protecting an uncorrelated throwing scalar subquery (10 / COUNT(*) over empty table).
+    prep_case_sql = (
+        'PREPARE p_opt_new06(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN (SELECT (10 / COUNT(*))::bigint FROM opt_empty) ELSE 42::bigint END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_new06(0);\n'
+        'DEALLOCATE p_opt_new06;\n'
+    )
+    pg_prep = checked_sql(setup_prefix(workers=1, enabled=False) + prep_case_sql)
+    for w in (1, 2):
+        yaap_prep = checked_sql(setup_prefix(workers=w, enabled=True) + prep_case_sql)
+        if yaap_prep != pg_prep:
+            raise AssertionError(
+                f'opt_audit_new06_param_case_guard (w={w}) mismatch:\nPG:\n{pg_prep}\nYAAP:\n{yaap_prep}'
+            )
+    print('[PASS] opt_audit_new06_param_case_guard_short_circuits', flush=True)
+
+    prep_case_throw_sql = (
+        'PREPARE p_opt_new06_err(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN (SELECT (10 / COUNT(*))::bigint FROM opt_empty) ELSE 42::bigint END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_new06_err(1);\n'
+    )
+    for w in (1, 2):
+        res = run_sql(setup_prefix(workers=w, enabled=True) + prep_case_throw_sql)
+        if res.returncode == 0 or 'division by zero' not in res.stderr.lower():
+            raise AssertionError(f'opt_audit_new06_param_case_guard_taken (w={w}) did not raise div-by-zero:\n{res.stderr}')
+    print('[PASS] opt_audit_new06_param_case_guard_taken_raises_div_by_zero', flush=True)
+
+    # 7. NEW-07 / O1: LEFT JOIN + filter with throwing INNER JOIN predicate (`100 / sub.denom > c.lim`),
+    #    both with an OFFSET 0 subquery fence (where c contains id=2 and sub filters out id=2) and
+    #    pulled-up equi-join where hash equality `sub.id = c.id` filters non-matching denom=0 rows.
+    assert_parity(
+        'opt_audit_new07_o1_left_join_offset0_fence_guards_throwing_inner_join_cond',
+        'SELECT sub.id, c.lim '
+        'FROM ('
+        '  SELECT a.id, a.denom '
+        '  FROM opt_a a LEFT JOIN opt_b b ON a.id = b.id '
+        '  WHERE b.id IS NOT NULL '
+        '  OFFSET 0'
+        ') sub '
+        'INNER JOIN opt_c c ON sub.id = c.id AND (100 / sub.denom) > c.lim '
+        'ORDER BY sub.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_new07_o1_pulled_up_left_join_equi_hash_before_throwing_residual',
+        'SELECT a.id, b.v, c.lim '
+        'FROM opt_a a '
+        'LEFT JOIN opt_b b ON a.id = b.id '
+        'INNER JOIN (SELECT * FROM opt_c WHERE id <> 2) c '
+        '  ON a.id = c.id AND (100 / a.denom) > c.lim '
+        'ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    # 8. O2 / O3: Correlated EXISTS with CROSS JOIN / INNER JOIN where left arm has liftable
+    #    equality (b.k = a.k) and right arm has non-equality correlation under GROUP BY / LIMIT / DISTINCT
+    #    that fails PushDownCorrelatedNode and falls back to FlattenDependentJoinWithDelimGet
+    #    (plus correlated FULL JOIN / plain DISTINCT cleanly delegating without dropping predicates).
+    assert_parity(
+        'opt_audit_o2_o3_decorrelate_partial_pushdown_rollback_comma_cross_groupby_delim_get',
+        'SELECT a.id '
+        'FROM opt_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 '
+        '  FROM (SELECT * FROM opt_b b WHERE b.k = a.k) l, '
+        '       (SELECT c.k FROM opt_c c WHERE c.v > a.v * 2 GROUP BY c.k) r'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_o2_o3_decorrelate_partial_pushdown_rollback_groupby_delim_get',
+        'SELECT a.id '
+        'FROM opt_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 '
+        '  FROM (SELECT * FROM opt_b b WHERE b.k = a.k) l '
+        '  CROSS JOIN (SELECT c.k FROM opt_c c WHERE c.v > a.v * 2 GROUP BY c.k) r'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_o2_o3_decorrelate_partial_pushdown_rollback_distinct_on_delim_get',
+        'SELECT a.id '
+        'FROM opt_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 '
+        '  FROM (SELECT * FROM opt_b b WHERE b.k = a.k) l '
+        '  CROSS JOIN (SELECT DISTINCT c.k FROM opt_c c WHERE c.v > a.v * 2) r'
+        ') ORDER BY a.id;',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_o2_o3_decorrelate_partial_pushdown_rollback_join_limit_delim_get',
+        'SELECT a.id '
+        'FROM opt_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 '
+        '  FROM (SELECT * FROM opt_b b WHERE b.k = a.k) l '
+        '  INNER JOIN (SELECT c.k FROM opt_c c WHERE c.v > a.v * 2 ORDER BY c.id LIMIT 1) r '
+        '    ON l.k = r.k'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'opt_audit_o2_o3_decorrelate_partial_pushdown_full_join_clean_fallback',
+        'SELECT a.id '
+        'FROM opt_a a '
+        'WHERE EXISTS ('
+        '  SELECT 1 '
+        '  FROM (SELECT * FROM opt_b b WHERE b.k = a.k) l '
+        '  CROSS JOIN ('
+        '    SELECT COALESCE(c_sub.v, d.v) AS cv '
+        '    FROM (SELECT * FROM opt_c c WHERE c.v > a.v * 2) c_sub '
+        '    FULL JOIN opt_d d ON c_sub.id = d.id '
+        '    WHERE COALESCE(c_sub.v, d.v) > 25'
+        '  ) r'
+        ') ORDER BY a.id;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+
+    # 9. PR #272 Self-Review Follow-Ups:
+    #    (a) Recursive CTE exact 4-decimal scale retention (`2.2501::numeric(12, 4)` without
+    #        `round(acc, 2)` masking), scale > 6 Bank-128 promotion (`numeric(10, 8)`), and
+    #        non-convergent unconstrained `acc * 1.5` fallback without silent rounding.
+    assert_parity(
+        'opt_audit_pr272_rec_cte_exact_4dec_scale_retention',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.50::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, (acc + 2.2501)::numeric(12, 4) FROM r WHERE n < 5'
+        ') SELECT n, round(acc, 4) FROM r ORDER BY n;',
+        expect_yaap=True,
+        test_jit_modes=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_exact_4dec_uncast_add',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.5000::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, acc + 2.2501 FROM r WHERE n < 5'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_scale_gt6_bank128',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.12345678::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, (acc + 0.00000001)::numeric(12, 8) FROM r WHERE n < 5'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_growing_scale_mul_exact_parity',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.5::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, acc * 1.5 FROM r WHERE n < 8'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+
+    #    (b) Dead-branch runtime-parameter CASE guard ($1 = 0) over UNION ALL of two
+    #        ungrouped aggregates and over WINDOW(LEAD(1, -1)) above ungrouped aggregate:
+    #        must NOT throw cardinality_violation or negative-lead-offset error on dead branch!
+    prep_union_agg_sql = (
+        'PREPARE p_opt_pr272_union(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN ('
+        '         SELECT COUNT(*) FROM opt_empty UNION ALL SELECT COUNT(*) FROM opt_empty'
+        '       ) ELSE 42::bigint END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_pr272_union(0);\n'
+        'DEALLOCATE p_opt_pr272_union;\n'
+    )
+    pg_union_out = checked_sql(setup_prefix(workers=1, enabled=False) + prep_union_agg_sql)
+    for w in (1, 2):
+        yaap_union_out = checked_sql(setup_prefix(workers=w, enabled=True) + prep_union_agg_sql)
+        if yaap_union_out != pg_union_out:
+            raise AssertionError(
+                f'opt_audit_pr272_dead_branch_union_ungrouped_agg (w={w}) mismatch:\n'
+                f'PG:\n{pg_union_out}\nYAAP:\n{yaap_union_out}'
+            )
+    print('[PASS] opt_audit_pr272_dead_branch_union_ungrouped_agg', flush=True)
+
+    prep_win_agg_sql = (
+        'PREPARE p_opt_pr272_win(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN ('
+        '         SELECT LEAD(1, -1) OVER () FROM (SELECT COUNT(*) AS c FROM opt_empty) s'
+        '       ) ELSE 42 END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_pr272_win(0);\n'
+        'DEALLOCATE p_opt_pr272_win;\n'
+    )
+    pg_win_out = checked_sql(setup_prefix(workers=1, enabled=False) + prep_win_agg_sql)
+    for w in (1, 2):
+        yaap_win_out = checked_sql(setup_prefix(workers=w, enabled=True) + prep_win_agg_sql)
+        if yaap_win_out != pg_win_out:
+            raise AssertionError(
+                f'opt_audit_pr272_dead_branch_window_over_ungrouped_agg (w={w}) mismatch:\n'
+                f'PG:\n{pg_win_out}\nYAAP:\n{yaap_win_out}'
+            )
+    print('[PASS] opt_audit_pr272_dead_branch_window_over_ungrouped_agg', flush=True)
+
+    #    (c) Reverse throwing guard in PushInnerJoinsBelowLeftJoins: when LEFT JOIN ON
+    #        contains a throwing expression (`100 / a.denom > 0`) and INNER JOIN C filters
+    #        out the offending row (id=2), pushing INNER JOIN C below LEFT JOIN is blocked
+    #        so division-by-zero is NOT silently swallowed!
+    checked_sql(
+        f'SET search_path TO {SCHEMA}, public;\n'
+        'DROP TABLE IF EXISTS opt_b_match2, opt_c_one CASCADE;\n'
+        'CREATE TABLE opt_b_match2 (id INT, v INT);\n'
+        'INSERT INTO opt_b_match2 VALUES (1, 15), (2, 10);\n'
+        'CREATE TABLE opt_c_one (id INT);\n'
+        'INSERT INTO opt_c_one VALUES (1);\n'
+        'ANALYZE opt_b_match2, opt_c_one;\n'
+    )
+    lj_throw_q = (
+        'SELECT a.id '
+        'FROM opt_a a '
+        'LEFT JOIN opt_b_match2 b ON a.id = b.id AND (100 / a.denom) > 0 '
+        'INNER JOIN opt_c_one c ON a.id = c.id;'
+    )
+    pg_lj_err = run_sql(
+        setup_prefix(workers=1, enabled=False, extra='SET join_collapse_limit = 1;\n') + lj_throw_q
+    )
+    if pg_lj_err.returncode == 0 or 'division by zero' not in pg_lj_err.stderr.lower():
+        raise AssertionError(f'PG expected div-by-zero on lj_throw_q:\n{pg_lj_err.stderr}')
+    assert_error(
+        'opt_audit_pr272_reverse_lj_throwing_not_swallowed',
+        lj_throw_q,
+        'division by zero',
+        expect_yaap=True,
+        extra_setup='SET join_collapse_limit = 1;\n',
+        workers_list=(1, 2),
     )
 
 

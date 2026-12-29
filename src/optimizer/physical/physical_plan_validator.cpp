@@ -2,6 +2,8 @@
 
 #include "optimizer/analysis/binding_analysis.hpp"
 
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -422,14 +424,56 @@ VerifyExpressionListBindings(const std::vector<Expression *> &exprs,
 	}
 }
 
+void
+ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
+								 std::map<size_t, size_t> &active_cte_widths);
+
+struct ScopedCteWidthEntry {
+	std::map<size_t, size_t> &map;
+	size_t key;
+	std::optional<size_t> prev;
+
+	ScopedCteWidthEntry(std::map<size_t, size_t> &m, size_t k, size_t width)
+		: map(m), key(k)
+	{
+		auto it = map.find(key);
+		if (it != map.end()) {
+			prev = it->second;
+		}
+		map[key] = width;
+	}
+
+	~ScopedCteWidthEntry()
+	{
+		if (prev.has_value()) {
+			map[key] = *prev;
+		} else {
+			map.erase(key);
+		}
+	}
+};
+
 }  // namespace
 
 void
 ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 {
-	for (const auto &child : op.children) {
-		if (child != nullptr) {
-			ValidatePhysicalPlanBindings(*child);
+	std::map<size_t, size_t> active_cte_widths;
+	ValidatePhysicalPlanBindingsImpl(op, active_cte_widths);
+}
+
+namespace {
+
+void
+ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
+								 std::map<size_t, size_t> &active_cte_widths)
+{
+	if (op.type != PhysicalOperatorType::MATERIALIZED_CTE &&
+		op.type != PhysicalOperatorType::RECURSIVE_CTE) {
+		for (const auto &child : op.children) {
+			if (child != nullptr) {
+				ValidatePhysicalPlanBindingsImpl(*child, active_cte_widths);
+			}
 		}
 	}
 
@@ -600,14 +644,167 @@ ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 			VerifyExpressionBindings(order.limit_offset, avail, "PhysicalOrderBy.limit_offset");
 			return;
 		}
-		case PhysicalOperatorType::SET_OPERATION:
-		case PhysicalOperatorType::DELIM_SCAN:
-		case PhysicalOperatorType::MATERIALIZED_CTE:
-		case PhysicalOperatorType::RECURSIVE_CTE:
-		case PhysicalOperatorType::CTE_SCAN:
-		case PhysicalOperatorType::CROSS_PRODUCT:
+		case PhysicalOperatorType::SET_OPERATION: {
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalSetOperation expects two non-null children");
+			}
+			if (op.outputs.empty() ||
+				op.children[0]->outputs.size() != op.outputs.size() ||
+				op.children[1]->outputs.size() != op.outputs.size()) {
+				throw InternalPlanInvariantException(
+					"PhysicalSetOperation child output width mismatch");
+			}
+			for (size_t i = 0; i < op.outputs.size(); ++i) {
+				if (!op.outputs[i].logical_type.IsValid() ||
+					!op.children[0]->outputs[i].logical_type.IsValid() ||
+					!op.children[1]->outputs[i].logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"unresolved output column type in PhysicalSetOperation");
+				}
+			}
 			return;
+		}
+		case PhysicalOperatorType::DELIM_SCAN: {
+			const auto &ds = static_cast<const PhysicalDelimScan &>(op);
+			if (!op.children.empty() || ds.correlated_columns.empty() ||
+				op.outputs.size() != ds.correlated_columns.size()) {
+				throw InternalPlanInvariantException(
+					"invalid correlated column width in PhysicalDelimScan");
+			}
+			if (ds.delim_outer_child == nullptr) {
+				throw InternalPlanInvariantException(
+					"unbound delim_outer_child in PhysicalDelimScan");
+			}
+			BindingSet outer_avail = CollectOutputBindings(*ds.delim_outer_child);
+			const auto &outer_refs =
+				(ds.delim_outer_bindings.size() == ds.correlated_columns.size())
+					? ds.delim_outer_bindings
+					: ds.correlated_columns;
+			for (const auto &b : outer_refs) {
+				if (outer_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved delim_outer_binding in PhysicalDelimScan");
+				}
+			}
+			for (const auto &col : op.outputs) {
+				if (!col.logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"unresolved output column type in PhysicalDelimScan");
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::MATERIALIZED_CTE: {
+			const auto &cte = static_cast<const PhysicalMaterializedCTE &>(op);
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalMaterializedCTE expects two non-null children");
+			}
+			if (cte.output_bindings.empty()) {
+				throw InternalPlanInvariantException(
+					"PhysicalMaterializedCTE has empty output_bindings");
+			}
+			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths);
+			BindingSet prod_avail = CollectOutputBindings(*op.children[0]);
+			for (const auto &b : cte.output_bindings) {
+				if (prod_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved output_binding in PhysicalMaterializedCTE");
+				}
+			}
+			ScopedCteWidthEntry cte_scope(
+				active_cte_widths, cte.table_index.index, cte.output_bindings.size());
+			ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths);
+			return;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			if (op.children.size() != 3 || op.children[0] == nullptr ||
+				op.children[1] == nullptr || op.children[2] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalRecursiveCTE expects three non-null children");
+			}
+			if (rec.output_bindings.empty() ||
+				rec.output_bindings.size() != rec.recursive_output_bindings.size() ||
+				(!rec.output_types.empty() &&
+				 rec.output_types.size() != rec.output_bindings.size())) {
+				throw InternalPlanInvariantException(
+					"PhysicalRecursiveCTE branch output binding count mismatch");
+			}
+			for (const auto &lt : rec.output_types) {
+				if (!lt.IsValid()) {
+					throw InternalPlanInvariantException(
+						"unresolved output_type in PhysicalRecursiveCTE");
+				}
+			}
+			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths);
+			BindingSet nr_avail = CollectOutputBindings(*op.children[0]);
+			for (const auto &b : rec.output_bindings) {
+				if (nr_avail.count(ToBindingKey(b)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved non-recursive output_binding in PhysicalRecursiveCTE");
+					}
+			}
+			{
+				ScopedCteWidthEntry working_scope(
+					active_cte_widths, rec.working_table_index.index, rec.output_bindings.size());
+				ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths);
+				BindingSet rec_avail = CollectOutputBindings(*op.children[1]);
+				for (const auto &b : rec.recursive_output_bindings) {
+					if (rec_avail.count(ToBindingKey(b)) == 0) {
+						throw InternalPlanInvariantException(
+							"unresolved recursive_output_binding in PhysicalRecursiveCTE");
+					}
+				}
+			}
+			ScopedCteWidthEntry final_scope(
+				active_cte_widths, rec.table_index.index, rec.output_bindings.size());
+			ValidatePhysicalPlanBindingsImpl(*op.children[2], active_cte_widths);
+			return;
+		}
+		case PhysicalOperatorType::CTE_SCAN: {
+			const auto &scan = static_cast<const PhysicalCTEScan &>(op);
+			if (!op.children.empty()) {
+				throw InternalPlanInvariantException(
+					"PhysicalCTEScan must be a leaf operator");
+			}
+			auto it = active_cte_widths.find(scan.cte_index.index);
+			if (it == active_cte_widths.end()) {
+				throw InternalPlanInvariantException(
+					"out-of-scope cte_index in PhysicalCTEScan");
+			}
+			if (op.outputs.size() != it->second) {
+				throw InternalPlanInvariantException(
+					"PhysicalCTEScan output width does not match producer CTE");
+			}
+			for (const auto &col : op.outputs) {
+				if (!col.logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"unresolved output column type in PhysicalCTEScan");
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::CROSS_PRODUCT: {
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				throw InternalPlanInvariantException(
+					"PhysicalCrossProduct expects two non-null children");
+			}
+			BindingSet avail = CollectOutputBindings(*op.children[0]);
+			BindingSet right_avail = CollectOutputBindings(*op.children[1]);
+			avail.insert(right_avail.begin(), right_avail.end());
+			for (const auto &col : op.outputs) {
+				if (avail.count(ToBindingKey(col.binding)) == 0) {
+					throw InternalPlanInvariantException(
+						"unresolved output binding in PhysicalCrossProduct");
+				}
+			}
+			return;
+		}
 	}
 }
+
+}  // namespace
 
 }  // namespace yaap

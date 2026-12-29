@@ -619,8 +619,16 @@ DecorrelateDependentJoin::PushDownFilter(
 	const std::set<size_t> &allowed_tables,
 	std::vector<std::unique_ptr<Expression>> &lifted_filters)
 {
-	if (plan->children.size() != 1 || !PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+	if (plan->children.size() != 1) {
 		return false;
+	}
+	std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+	if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters)) {
+		RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
+		return false;
+	}
+	for (auto &expression : child_lifted_filters) {
+		lifted_filters.push_back(std::move(expression));
 	}
 
 	auto *filter = static_cast<LogicalFilter *>(plan.get());
@@ -765,6 +773,10 @@ DecorrelateDependentJoin::PushDownSetOperation(
 		!PushDownCorrelatedNode(plan->children[1]->children[0], right_allowed_tables, right_lifted_filters) ||
 		left_lifted_filters.size() != left_entries.size() ||
 		right_lifted_filters.size() != left_entries.size()) {
+		RestoreLiftedFiltersToChild(
+			plan->children[0]->children[0], plan->children[0]->estimated_cardinality, left_lifted_filters);
+		RestoreLiftedFiltersToChild(
+			plan->children[1]->children[0], plan->children[1]->estimated_cardinality, right_lifted_filters);
 		return false;
 	}
 
@@ -1068,13 +1080,20 @@ DecorrelateDependentJoin::PushDownJoin(
 		return false;
 	}
 
-	std::vector<std::unique_ptr<Expression>> local_lifted_filters;
+	std::vector<std::unique_ptr<Expression>> left_lifted_filters;
+	std::vector<std::unique_ptr<Expression>> right_lifted_filters;
+	auto restore_children = [&]() {
+		RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, left_lifted_filters);
+		RestoreLiftedFiltersToChild(plan->children[1], plan->estimated_cardinality, right_lifted_filters);
+	};
+
 	switch (join->join_type) {
 		case JOIN_INNER:
 			if ((left_has_correlation &&
-				 !PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters)) ||
+				 !PushDownCorrelatedNode(plan->children[0], allowed_tables, left_lifted_filters)) ||
 				(right_has_correlation &&
-				 !PushDownCorrelatedNode(plan->children[1], allowed_tables, local_lifted_filters))) {
+				 !PushDownCorrelatedNode(plan->children[1], allowed_tables, right_lifted_filters))) {
+				restore_children();
 				return false;
 			}
 			break;
@@ -1083,7 +1102,8 @@ DecorrelateDependentJoin::PushDownJoin(
 				return false;
 			}
 			if (left_has_correlation &&
-				!PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters)) {
+				!PushDownCorrelatedNode(plan->children[0], allowed_tables, left_lifted_filters)) {
+				restore_children();
 				return false;
 			}
 			break;
@@ -1092,7 +1112,8 @@ DecorrelateDependentJoin::PushDownJoin(
 				return false;
 			}
 			if (right_has_correlation &&
-				!PushDownCorrelatedNode(plan->children[1], allowed_tables, local_lifted_filters)) {
+				!PushDownCorrelatedNode(plan->children[1], allowed_tables, right_lifted_filters)) {
+				restore_children();
 				return false;
 			}
 			break;
@@ -1108,7 +1129,8 @@ DecorrelateDependentJoin::PushDownJoin(
 				return false;
 			}
 			if (left_has_correlation &&
-				!PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters)) {
+				!PushDownCorrelatedNode(plan->children[0], allowed_tables, left_lifted_filters)) {
+				restore_children();
 				return false;
 			}
 			break;
@@ -1121,13 +1143,39 @@ DecorrelateDependentJoin::PushDownJoin(
 			return false;
 	}
 
-	ExtractCorrelatedExpressions(join->conditions, allowed_tables, local_lifted_filters);
-	KeepSemiJoinHiddenLiftedFiltersOnRight(allowed_tables, *join, plan->children[1], local_lifted_filters);
+	std::vector<std::unique_ptr<Expression>> staged_join_conditions;
+	staged_join_conditions.reserve(join->conditions.size());
+	for (const auto &cond : join->conditions) {
+		staged_join_conditions.push_back(cond ? cond->Copy() : nullptr);
+	}
+	std::vector<std::unique_ptr<Expression>> staged_lifted_filters;
+	staged_lifted_filters.reserve(
+		left_lifted_filters.size() + right_lifted_filters.size() + staged_join_conditions.size());
+	for (const auto &f : left_lifted_filters) {
+		staged_lifted_filters.push_back(f ? f->Copy() : nullptr);
+	}
+	for (const auto &f : right_lifted_filters) {
+		staged_lifted_filters.push_back(f ? f->Copy() : nullptr);
+	}
+	ExtractCorrelatedExpressions(staged_join_conditions, allowed_tables, staged_lifted_filters);
+
+	std::unique_ptr<LogicalOperator> staged_right_probe = std::move(plan->children[1]);
+	const LogicalOperator *orig_right_ptr = staged_right_probe.get();
+	KeepSemiJoinHiddenLiftedFiltersOnRight(allowed_tables, *join, staged_right_probe, staged_lifted_filters);
 	if (!RewriteSemiJoinExpressionsToVisibleOutputs(
-			semi_join_hidden_tables, semi_join_replacements, local_lifted_filters, false)) {
+			semi_join_hidden_tables, semi_join_replacements, staged_lifted_filters, false)) {
+		if (staged_right_probe.get() != orig_right_ptr && !staged_right_probe->children.empty()) {
+			plan->children[1] = std::move(staged_right_probe->children[0]);
+		} else {
+			plan->children[1] = std::move(staged_right_probe);
+		}
+		restore_children();
 		return false;
 	}
-	for (auto &expression : local_lifted_filters) {
+
+	plan->children[1] = std::move(staged_right_probe);
+	join->conditions = std::move(staged_join_conditions);
+	for (auto &expression : staged_lifted_filters) {
 		lifted_filters.push_back(std::move(expression));
 	}
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
@@ -1155,15 +1203,24 @@ DecorrelateDependentJoin::PushDownCrossProduct(
 	bool left_has_correlation = SubtreeHasCorrelatedReferences(plan->children[0].get(), allowed_tables);
 	bool right_has_correlation = SubtreeHasCorrelatedReferences(plan->children[1].get(), allowed_tables);
 
-	std::vector<std::unique_ptr<Expression>> local_lifted_filters;
-	if ((left_has_correlation &&
-		 !PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters)) ||
-		(right_has_correlation &&
-		 !PushDownCorrelatedNode(plan->children[1], allowed_tables, local_lifted_filters))) {
+	std::vector<std::unique_ptr<Expression>> left_lifted_filters;
+	if (left_has_correlation &&
+		!PushDownCorrelatedNode(plan->children[0], allowed_tables, left_lifted_filters)) {
+		RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, left_lifted_filters);
+		return false;
+	}
+	std::vector<std::unique_ptr<Expression>> right_lifted_filters;
+	if (right_has_correlation &&
+		!PushDownCorrelatedNode(plan->children[1], allowed_tables, right_lifted_filters)) {
+		RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, left_lifted_filters);
+		RestoreLiftedFiltersToChild(plan->children[1], plan->estimated_cardinality, right_lifted_filters);
 		return false;
 	}
 
-	for (auto &expression : local_lifted_filters) {
+	for (auto &expression : left_lifted_filters) {
+		lifted_filters.push_back(std::move(expression));
+	}
+	for (auto &expression : right_lifted_filters) {
 		lifted_filters.push_back(std::move(expression));
 	}
 	return true;

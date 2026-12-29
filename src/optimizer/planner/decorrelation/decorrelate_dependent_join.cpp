@@ -274,7 +274,8 @@ FindDeepestCoveringSubtree(
 }  // namespace
 
 bool
-DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<LogicalOperator> &plan)
+DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<LogicalOperator> &plan,
+														 bool outer_or_anc_throwing)
 {
 	if (!plan || (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 				  plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
@@ -432,6 +433,8 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 
 	std::vector<std::unique_ptr<Expression>> lifted_filters;
 	if (!PushDownCorrelatedNode(aggregate->children[0], allowed_tables, lifted_filters)) {
+		RestoreLiftedFiltersToChild(
+			aggregate->children[0], aggregate->estimated_cardinality, lifted_filters);
 		return false;
 	}
 
@@ -467,7 +470,7 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 			break;
 		}
 	}
-	if (!all_outer_column_refs) {
+	if (!all_outer_column_refs || outer_or_anc_throwing) {
 		for (const auto &agg_expr : aggregate->expressions) {
 			if (agg_expr && !IsGuaranteedNonThrowingOptimizerExpr(agg_expr.get())) {
 				RestoreLiftedFiltersToChild(
@@ -855,8 +858,10 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	}
 
 	const bool force_leaf_delim = (dependent_join != nullptr && dependent_join->has_branch_guard);
+	const bool outer_or_anc_throwing =
+		base_anc_throwing || !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
 	const size_t orig_cond_count = join->conditions.size();
-	if (!force_leaf_delim && DecorrelateScalarAggregateJoin(plan)) {
+	if (!force_leaf_delim && DecorrelateScalarAggregateJoin(plan, outer_or_anc_throwing)) {
 		if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
 			auto *cur_join = static_cast<LogicalComparisonJoin *>(plan.get());
 			for (size_t i = 0; i < orig_cond_count && i < cur_join->conditions.size(); ++i) {
@@ -896,9 +901,6 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 		try_flatten();
 		return plan;
 	}
-
-	const bool outer_or_anc_throwing =
-		base_anc_throwing || !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
 	if (outer_or_anc_throwing &&
 		(join->join_type == JOIN_INNER ||
 		 join->join_type == JOIN_SEMI ||
@@ -928,6 +930,7 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 	std::vector<std::unique_ptr<Expression>> lifted_filters;
 	auto right = std::move(plan->children[1]);
 	if (!PushDownCorrelatedNode(right, allowed_tables, lifted_filters)) {
+		RestoreLiftedFiltersToChild(right, plan->estimated_cardinality, lifted_filters);
 		plan->children[1] = std::move(right);
 		try_flatten();
 		return plan;

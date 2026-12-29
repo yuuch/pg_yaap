@@ -49,8 +49,16 @@ ExtractDecorrelatedEquality(Expression *expression,
 	}
 
 	auto *function = static_cast<BoundFunctionExpression *>(expression);
+	if (!CanPropagateNativeEquality(function)) {
+		return false;
+	}
 	auto *left = function->children[0].get();
 	auto *right = function->children[1].get();
+	if (!left || !right ||
+		!left->return_type.SupportsHashEq() ||
+		!right->return_type.SupportsHashEq()) {
+		return false;
+	}
 	const bool left_only_inner =
 		ExpressionReferencesAnyAllowedTable(left, allowed_tables) &&
 		ExpressionReferencesOnlyAllowedTables(left, allowed_tables);
@@ -60,11 +68,11 @@ ExtractDecorrelatedEquality(Expression *expression,
 	const bool left_pure_outer = !ExpressionReferencesAnyAllowedTable(left, allowed_tables);
 	const bool right_pure_outer = !ExpressionReferencesAnyAllowedTable(right, allowed_tables);
 	if (left_only_inner && right_pure_outer) {
-		inner_expr = left ? left->Copy() : nullptr;
-		outer_expr = right ? right->Copy() : nullptr;
+		inner_expr = left->Copy();
+		outer_expr = right->Copy();
 	} else if (right_only_inner && left_pure_outer) {
-		inner_expr = right ? right->Copy() : nullptr;
-		outer_expr = left ? left->Copy() : nullptr;
+		inner_expr = right->Copy();
+		outer_expr = left->Copy();
 	} else {
 		return false;
 	}

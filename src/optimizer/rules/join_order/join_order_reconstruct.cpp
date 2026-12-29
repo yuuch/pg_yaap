@@ -384,36 +384,47 @@ JoinOrderReconstructor::CollectNodeFilters(
 {
 	std::set<size_t> used_filter_indexes;
 	std::set<const JoinOrderJoinCondition *> used_conditions;
-	if (node.info) {
-		for (const auto *filter : node.info->filters) {
-			used_filter_indexes.insert(filter->filter_index);
-			used_conditions.insert(&filter->condition);
-			if (!FilterBelongsToNode(*filter, node, mask)) {
+	auto try_accept_filter = [&](const JoinOrderFilterInfo &filter) {
+		if (used_filter_indexes.find(filter.filter_index) != used_filter_indexes.end()) {
+			return;
+		}
+		if (used_conditions.find(&filter.condition) != used_conditions.end()) {
+			return;
+		}
+		if (!FilterBelongsToNode(filter, node, mask)) {
+			return;
+		}
+		used_filter_indexes.insert(filter.filter_index);
+		used_conditions.insert(&filter.condition);
+		if (filter.from_residual_predicate) {
+			residual_filters.push_back(&filter);
+		} else {
+			join_filters.push_back(&filter);
+		}
+	};
+
+	if (!node.connections.empty()) {
+		for (const auto *conn : node.connections) {
+			if (!conn) {
 				continue;
 			}
-			if (filter->from_residual_predicate) {
-				residual_filters.push_back(filter);
-			} else {
-				join_filters.push_back(filter);
+			for (const auto *filter : conn->filters) {
+				if (filter) {
+					try_accept_filter(*filter);
+				}
+			}
+		}
+	} else if (node.info) {
+		for (const auto *filter : node.info->filters) {
+			if (filter) {
+				try_accept_filter(*filter);
 			}
 		}
 	}
 
 	for (const auto &filter_info_ptr : query_graph_manager_.GetFilterInfos()) {
-		const auto &filter = *filter_info_ptr;
-		if (used_filter_indexes.find(filter.filter_index) != used_filter_indexes.end()) {
-			continue;
-		}
-		if (used_conditions.find(&filter.condition) != used_conditions.end()) {
-			continue;
-		}
-		if (!FilterBelongsToNode(filter, node, mask)) {
-			continue;
-		}
-		if (filter.from_residual_predicate) {
-			residual_filters.push_back(&filter);
-		} else {
-			join_filters.push_back(&filter);
+		if (filter_info_ptr) {
+			try_accept_filter(*filter_info_ptr);
 		}
 	}
 }
@@ -456,6 +467,18 @@ JoinOrderReconstructor::MakeJoinNode(
 	bool swap_children = false;
 	if (primary_filter) {
 		join_type = primary_filter->join_type;
+		for (const auto *filter : join_filters) {
+			if (!filter) {
+				continue;
+			}
+			if (filter->join_type != join_type ||
+				filter->invert_result != primary_filter->invert_result ||
+				(IsSemiOrAntiJoinType(join_type) &&
+				 filter->condition.semi_group_id != primary_filter->condition.semi_group_id)) {
+				throw UnsupportedQueryException(
+					"Unsupported query shape: heterogeneous join types in reconstructed DP join node");
+			}
+		}
 	}
 	if (primary_filter && IsSemiOrAntiJoinType(join_type)) {
 		swap_children = IsInvertedFilter(*primary_filter, *left.set, *right.set);

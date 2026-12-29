@@ -1,5 +1,6 @@
 #include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
 
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
@@ -67,6 +68,202 @@ FindLCASlot(std::unique_ptr<LogicalOperator> &cur,
 			return deeper;
 	}
 	return &cur;
+}
+
+bool
+SubplanNonThrowingOutsideTargets(const LogicalOperator *op,
+								 const std::set<const LogicalOperator *> &skip_targets)
+{
+	if (op == nullptr || skip_targets.count(op) != 0)
+		return true;
+	if (OperatorLocalConditionMayThrow(op))
+		return false;
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			for (const auto &e : static_cast<const LogicalProjection *>(op)->expressions)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+					return false;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto *agg = static_cast<const LogicalAggregate *>(op);
+			for (const auto &g : agg->groups)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(g.get()))
+					return false;
+			}
+			for (const auto &e : agg->expressions)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+					return false;
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			for (const auto &e : static_cast<const LogicalDistinct *>(op)->expressions)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+					return false;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
+			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(o.expression.get()))
+					return false;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto &win = static_cast<const LogicalWindow &>(*op);
+			if (WindowClausesMayThrow(win))
+				return false;
+			for (const auto &we : win.window_exprs)
+			{
+				if (WindowExprMayThrow(we))
+					return false;
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_VALUES:
+			for (const auto &row : static_cast<const LogicalValues *>(op)->rows)
+			{
+				for (const auto &e : row)
+				{
+					if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+						return false;
+				}
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
+			if (j->join_type == JOIN_SINGLE &&
+				(op->children.size() != 2 ||
+				 !(IsSubplanProvablyAtMostOneRow(op->children[1].get()) ||
+				   IsSubtreeStaticallyEmpty(op->children[1].get()))))
+			{
+				return false;
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &ch : op->children)
+	{
+		if (!SubplanNonThrowingOutsideTargets(ch.get(), skip_targets))
+			return false;
+	}
+	return true;
+}
+
+bool
+PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
+									 const LogicalOperator *target,
+									 const std::set<const LogicalOperator *> &skip_targets)
+{
+	if (!cur)
+		return false;
+	if (cur == target)
+		return true;
+
+	auto is_safe_sibling = [&](const LogicalOperator *op) {
+		return op != nullptr &&
+			   !IsOnetimeGateOperator(op) &&
+			   !IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) &&
+			   op->estimated_cardinality != 0 &&
+			   SubplanNonThrowingOutsideTargets(op, skip_targets);
+	};
+
+	switch (cur->type)
+	{
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			if (static_cast<const LogicalProjection *>(cur)->guards.is_onetime_gate)
+				return false;
+			return cur->children.size() == 1 &&
+				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_ORDER:
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			return cur->children.size() == 1 &&
+				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto *setop = static_cast<const LogicalSetOperation *>(cur);
+			if (setop->setop_type != SetOperationType::UNION || !setop->all)
+				return false;
+			for (const auto &ch : cur->children)
+			{
+				if (IsAncestorOf(ch.get(), target))
+					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target, skip_targets);
+			}
+			return false;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			if (cur->children.size() != 2)
+				return false;
+			if (IsAncestorOf(cur->children[0].get(), target))
+			{
+				return is_safe_sibling(cur->children[1].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
+			}
+			if (IsAncestorOf(cur->children[1].get(), target))
+			{
+				return is_safe_sibling(cur->children[0].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target, skip_targets);
+			}
+			return false;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			const auto *join = static_cast<const LogicalComparisonJoin *>(cur);
+			if (join->dependent || cur->children.size() != 2)
+				return false;
+			if (join->join_type == JOIN_INNER)
+			{
+				if (IsAncestorOf(cur->children[0].get(), target))
+				{
+					return is_safe_sibling(cur->children[1].get()) &&
+						   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
+				}
+				if (IsAncestorOf(cur->children[1].get(), target))
+				{
+					return is_safe_sibling(cur->children[0].get()) &&
+						   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target, skip_targets);
+				}
+				return false;
+			}
+			if (join->join_type == JOIN_LEFT ||
+				join->join_type == JOIN_SEMI ||
+				join->join_type == JOIN_ANTI ||
+				join->join_type == JOIN_MARK ||
+				join->join_type == JOIN_SINGLE)
+			{
+				return IsAncestorOf(cur->children[0].get(), target) &&
+					   SubplanNonThrowingOutsideTargets(cur->children[1].get(), skip_targets) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
+			}
+			if (join->join_type == JOIN_RIGHT)
+			{
+				return IsAncestorOf(cur->children[1].get(), target) &&
+					   SubplanNonThrowingOutsideTargets(cur->children[0].get(), skip_targets) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target, skip_targets);
+			}
+			return false;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			if (cur->children.size() != 2)
+				return false;
+			for (const auto &ch : cur->children)
+			{
+				if (IsAncestorOf(ch.get(), target))
+					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target, skip_targets);
+			}
+			return false;
+		default:
+			return false;
+	}
 }
 
 bool
@@ -180,8 +377,25 @@ RunOneCseRound(std::unique_ptr<LogicalOperator> &root, size_t &next_table_index)
 		if (n == lca_slot->get())
 			return false;
 	}
-
 	std::set<const LogicalOperator *> skip_all(best_nodes.begin(), best_nodes.end());
+	if (!IsSubplanGuaranteedNonThrowing(
+			best_nodes[0],
+			/*allow_single_join_if_at_most_one=*/true,
+			/*allow_setop_and_cte=*/true))
+	{
+		bool any_unconditional = false;
+		for (auto *n : best_nodes)
+		{
+			if (PathFromLcaIsUnconditionallyExecuted(lca_slot->get(), n, skip_all))
+			{
+				any_unconditional = true;
+				break;
+			}
+		}
+		if (!any_unconditional)
+			return false;
+	}
+
 	std::set<BindingKey> ext_refs;
 	CollectReferencedBindingsOutside(root.get(), skip_all, ext_refs);
 

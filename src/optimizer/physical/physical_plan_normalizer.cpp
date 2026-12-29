@@ -303,6 +303,9 @@ bool ComputeJoinKeyTypeAlignment(
 	};
 
 	if (l_dec && r_dec) {
+		if (ls.scale < 0 || rs.scale < 0) {
+			return false;
+		}
 		const int8_t max_sc = std::max(ls.scale, rs.scale);
 		const int l_prec = ls.precision > 0
 			? static_cast<int>(ls.precision)
@@ -337,6 +340,9 @@ bool ComputeJoinKeyTypeAlignment(
 		return cast_left || cast_right;
 	}
 	if (l_dec && is_plain_int(rs)) {
+		if (ls.scale < 0) {
+			return false;
+		}
 		const int needed_prec = max_plain_int_digits(r_phys) + static_cast<int>(ls.scale);
 		if (needed_prec > 38) {
 			return false;
@@ -359,6 +365,9 @@ bool ComputeJoinKeyTypeAlignment(
 		return true;
 	}
 	if (r_dec && is_plain_int(ls)) {
+		if (rs.scale < 0) {
+			return false;
+		}
 		const int needed_prec = max_plain_int_digits(l_phys) + static_cast<int>(rs.scale);
 		if (needed_prec > 38) {
 			return false;
