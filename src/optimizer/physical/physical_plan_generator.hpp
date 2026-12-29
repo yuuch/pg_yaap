@@ -11,6 +11,7 @@ namespace yaap {
 
 class PhysicalPlanGenerator {
 public:
+	std::unique_ptr<PhysicalOperator> PlanRaw(std::unique_ptr<LogicalOperator> op);
 	std::unique_ptr<PhysicalOperator> Plan(std::unique_ptr<LogicalOperator> op);
 
 private:

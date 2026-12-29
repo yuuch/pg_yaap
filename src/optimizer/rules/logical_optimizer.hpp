@@ -9,6 +9,9 @@
 
 namespace yaap {
 
+struct LogicalPlanSignature;
+struct LogicalRootSchema;
+
 class LogicalOptimizer {
 public:
 	explicit LogicalOptimizer(const StatsProvider *stats_provider = nullptr,
@@ -24,9 +27,11 @@ public:
 	std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan);
 
 private:
-	void RunOptimizer(OptimizerPass pass,
+	bool RunOptimizer(OptimizerPass pass,
 					  OptimizerRule &rule,
-					  std::unique_ptr<LogicalOperator> &plan);
+					  std::unique_ptr<LogicalOperator> &plan,
+					  LogicalRootSchema &current_schema,
+					  LogicalPlanSignature &current_sig);
 	bool ShouldVerify() const noexcept
 	{
 		if (verify_plan_) {

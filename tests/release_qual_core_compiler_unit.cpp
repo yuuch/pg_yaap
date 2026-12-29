@@ -10216,6 +10216,77 @@ TestOptimizerAuditM4TraceDiff()
 	assert(saw_diff_log);
 }
 
+static void
+TestOptimizerAuditR3PassFrameworkAndPhysicalPipeline()
+{
+	using namespace yaap;
+
+	// 1. ParseDisabledOptimizers recognizes "partition_pruning" as a first-class OptimizerPass.
+	uint64_t mask = 0;
+	std::string err;
+	assert(ParseDisabledOptimizers("partition_pruning", mask, err));
+	assert(mask == OptimizerPassBit(OptimizerPass::PARTITION_PRUNING));
+	assert(std::string(OptimizerPassName(OptimizerPass::PARTITION_PRUNING)) == "partition_pruning");
+
+	// 2. PartitionPruningRule honors disabled_passes while pruning when enabled.
+	class MockPruner final : public PartitionPruner {
+	public:
+		mutable size_t calls = 0;
+		std::vector<PartitionLeafSpec> PruneLogicalGet(const LogicalGet &get) const override
+		{
+			++calls;
+			if (get.partitions.size() > 1 && !get.filters.empty())
+				return {get.partitions[0]};
+			return get.partitions;
+		}
+	};
+
+	auto make_partitioned_plan = []() {
+		auto g = std::make_unique<LogicalGet>(TableIndex{1}, 6001u, "part_sales");
+		g->output_names = {"k", "v"};
+		g->output_types = {
+			ColumnTypeInfo{LogicalType::Integer()},
+			ColumnTypeInfo{LogicalType::Integer()}};
+		g->projected_columns = {ProjectionIndex{0}, ProjectionIndex{1}};
+		g->is_partitioned = true;
+		g->SetBaseCardinality(2000);
+		g->partitions = {
+			PartitionLeafSpec{6101u, {1, 2}, 100u},
+			PartitionLeafSpec{6102u, {1, 2}, 1900u},
+		};
+		g->filters.push_back(MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}},
+				"part_sales", "k", LogicalType::Integer()),
+			std::make_unique<BoundConstantExpression>(Value::Integer(1, "1"))));
+		return g;
+	};
+
+	MockPruner pruner_enabled;
+	LogicalOptimizer opt_enabled(nullptr, &pruner_enabled, /*disabled_passes=*/0, /*verify_plan=*/true);
+	auto out_enabled = opt_enabled.Optimize(make_partitioned_plan());
+	assert(pruner_enabled.calls >= 1);
+	assert(out_enabled != nullptr && out_enabled->type == LogicalOperatorType::LOGICAL_GET);
+	assert(static_cast<const LogicalGet *>(out_enabled.get())->partitions.size() == 1);
+
+	MockPruner pruner_disabled;
+	LogicalOptimizer opt_disabled(
+		nullptr, &pruner_disabled,
+		OptimizerPassBit(OptimizerPass::PARTITION_PRUNING), /*verify_plan=*/true);
+	auto out_disabled = opt_disabled.Optimize(make_partitioned_plan());
+	assert(pruner_disabled.calls == 0);
+	assert(out_disabled != nullptr && out_disabled->type == LogicalOperatorType::LOGICAL_GET);
+	assert(static_cast<const LogicalGet *>(out_disabled.get())->partitions.size() == 2);
+
+	// 3. OptimizerRule::Optimize(plan, changed) reports changed == false on a no-op plan.
+	SemiJoinSimplification sjs;
+	bool sjs_changed = true;
+	auto noop_out = sjs.Optimize(make_partitioned_plan(), sjs_changed);
+	assert(noop_out != nullptr);
+	assert(!sjs_changed);
+}
+
 }  // namespace
 
 int
@@ -10253,6 +10324,7 @@ main()
 	TestOptimizerVerificationAndPassControls();
 	TestOptimizerAuditM3Invariants();
 	TestOptimizerAuditM4TraceDiff();
+	TestOptimizerAuditR3PassFrameworkAndPhysicalPipeline();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

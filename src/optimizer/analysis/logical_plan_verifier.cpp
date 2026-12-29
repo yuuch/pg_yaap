@@ -4,10 +4,10 @@
 #include "optimizer/analysis/output_schema.hpp"
 
 #include <cstring>
-#include <map>
 #include <optional>
-#include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -15,7 +15,15 @@ namespace yaap {
 
 namespace {
 
-using BindingTypeMap = std::map<BindingKey, core::LogicalType>;
+struct BindingKeyHash {
+	size_t operator()(const BindingKey &k) const noexcept
+	{
+		return (k.first * size_t{11400714819323198485ULL}) ^
+			   (k.second + size_t{0x9e3779b97f4a7c15ULL} + (k.first << 6) + (k.first >> 2));
+	}
+};
+
+using BindingTypeMap = std::unordered_map<BindingKey, core::LogicalType, BindingKeyHash>;
 
 [[noreturn]] void
 ThrowInvariant(const char *stage_name, const std::string &msg)
@@ -74,11 +82,11 @@ RootTypesCompatible(const core::LogicalType &expected,
 }
 
 struct ScopedCteSchemaEntry {
-	std::map<size_t, std::vector<core::LogicalType>> &map;
+	std::unordered_map<size_t, std::vector<core::LogicalType>> &map;
 	size_t key;
 	std::optional<std::vector<core::LogicalType>> prev;
 
-	ScopedCteSchemaEntry(std::map<size_t, std::vector<core::LogicalType>> &m,
+	ScopedCteSchemaEntry(std::unordered_map<size_t, std::vector<core::LogicalType>> &m,
 						 size_t k,
 						 std::vector<core::LogicalType> schema)
 		: map(m), key(k)
@@ -99,7 +107,7 @@ struct ScopedCteSchemaEntry {
 };
 
 struct DelimScopeFrame {
-	BindingTypeMap left_avail;
+	const BindingTypeMap *left_avail = nullptr;
 	size_t corr_width = 0;
 	bool is_dependent_join = false;
 };
@@ -107,8 +115,8 @@ struct DelimScopeFrame {
 struct VerifyContext {
 	const char *stage_name = "";
 	LogicalPlanVerifyOptions opts{};
-	std::set<size_t> defined_table_indexes;
-	std::map<size_t, std::vector<core::LogicalType>> active_cte_schemas;
+	std::unordered_set<size_t> defined_table_indexes;
+	std::unordered_map<size_t, std::vector<core::LogicalType>> active_cte_schemas;
 	std::vector<DelimScopeFrame> delim_scopes;
 };
 
@@ -138,9 +146,10 @@ RegisterUniqueTableIndex(VerifyContext &ctx, size_t table_index, const char *op_
 	}
 }
 
-BindingTypeMap VerifyNode(const LogicalOperator &op,
-						  VerifyContext &ctx,
-						  const BindingTypeMap &outer_avail);
+void VerifyNode(const LogicalOperator &op,
+				VerifyContext &ctx,
+				const BindingTypeMap &outer_avail,
+				BindingTypeMap &out_avail);
 
 void
 VerifyExpression(const Expression *expr,
@@ -149,7 +158,8 @@ VerifyExpression(const Expression *expr,
 				 VerifyContext &ctx,
 				 const char *op_label,
 				 bool allow_aggregate = false,
-				 bool required = false)
+				 bool required = false,
+				 const BindingTypeMap *secondary_local_avail = nullptr)
 {
 	const bool is_executable = (ctx.opts.level == InvariantLevel::Executable);
 	if (expr == nullptr)
@@ -179,7 +189,13 @@ VerifyExpression(const Expression *expr,
 			{
 				resolved_type = &local_it->second;
 			}
-			else
+			else if (secondary_local_avail != nullptr)
+			{
+				auto sec_it = secondary_local_avail->find(bk);
+				if (sec_it != secondary_local_avail->end())
+					resolved_type = &sec_it->second;
+			}
+			if (resolved_type == nullptr)
 			{
 				auto outer_it = outer_avail.find(bk);
 				if (outer_it == outer_avail.end())
@@ -228,10 +244,10 @@ VerifyExpression(const Expression *expr,
 			for (const auto &ch : fn->children)
 			{
 				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			VerifyExpression(fn->filter_expr.get(), local_avail, outer_avail, ctx, op_label,
-							 /*allow_aggregate=*/false, /*required=*/false);
+							 /*allow_aggregate=*/false, /*required=*/false, secondary_local_avail);
 			return;
 		}
 		case ExpressionType::BOUND_AGGREGATE: {
@@ -245,19 +261,19 @@ VerifyExpression(const Expression *expr,
 			for (const auto &ch : agg->children)
 			{
 				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			VerifyExpression(agg->filter_expr.get(), local_avail, outer_avail, ctx, op_label,
-							 /*allow_aggregate=*/false, /*required=*/false);
+							 /*allow_aggregate=*/false, /*required=*/false, secondary_local_avail);
 			for (const auto &ok : agg->order_by)
 			{
 				VerifyExpression(ok.expr.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			for (const auto &da : agg->direct_args)
 			{
 				VerifyExpression(da.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			return;
 		}
@@ -266,7 +282,7 @@ VerifyExpression(const Expression *expr,
 			for (const auto &ch : conj->children)
 			{
 				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			return;
 		}
@@ -275,18 +291,18 @@ VerifyExpression(const Expression *expr,
 			for (const auto &chk : c->case_checks)
 			{
 				VerifyExpression(chk.when_expr.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 				VerifyExpression(chk.then_expr.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			VerifyExpression(c->else_expr.get(), local_avail, outer_avail, ctx, op_label,
-							 /*allow_aggregate=*/false, /*required=*/false);
+							 /*allow_aggregate=*/false, /*required=*/false, secondary_local_avail);
 			return;
 		}
 		case ExpressionType::BOUND_CAST:
 			VerifyExpression(static_cast<const BoundCastExpression *>(expr)->child.get(),
 							 local_avail, outer_avail, ctx, op_label,
-							 /*allow_aggregate=*/false, /*required=*/true);
+							 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			return;
 		case ExpressionType::BOUND_SUBQUERY: {
 			if (is_executable)
@@ -298,14 +314,22 @@ VerifyExpression(const Expression *expr,
 			for (const auto &ch : subq->children)
 			{
 				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true);
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			if (subq->subquery_plan != nullptr)
 			{
 				BindingTypeMap merged_outer = outer_avail;
+				merged_outer.reserve(outer_avail.size() + local_avail.size() +
+									 (secondary_local_avail ? secondary_local_avail->size() : 0));
 				for (const auto &kv : local_avail)
 					merged_outer[kv.first] = kv.second;
-				(void) VerifyNode(*subq->subquery_plan, ctx, merged_outer);
+				if (secondary_local_avail != nullptr)
+				{
+					for (const auto &kv : *secondary_local_avail)
+						merged_outer[kv.first] = kv.second;
+				}
+				BindingTypeMap sub_out;
+				VerifyNode(*subq->subquery_plan, ctx, merged_outer, sub_out);
 			}
 			return;
 		}
@@ -320,12 +344,13 @@ VerifyExpressionList(const std::vector<std::unique_ptr<Expression>> &exprs,
 					 const BindingTypeMap &outer_avail,
 					 VerifyContext &ctx,
 					 const char *op_label,
-					 bool allow_aggregate = false)
+					 bool allow_aggregate = false,
+					 const BindingTypeMap *secondary_local_avail = nullptr)
 {
 	for (const auto &e : exprs)
 	{
 		VerifyExpression(e.get(), local_avail, outer_avail, ctx, op_label,
-						 allow_aggregate, /*required=*/true);
+						 allow_aggregate, /*required=*/true, secondary_local_avail);
 	}
 }
 
@@ -335,7 +360,8 @@ ValidateProjectedColumns(const std::vector<ProjectionIndex> &projected_columns,
 						 VerifyContext &ctx,
 						 const char *op_label)
 {
-	std::set<size_t> seen;
+	std::unordered_set<size_t> seen;
+	seen.reserve(projected_columns.size());
 	for (const auto &pc : projected_columns)
 	{
 		if (pc.index >= col_count)
@@ -429,10 +455,11 @@ ComputeLogicalPositionalWidth(const LogicalOperator &op) noexcept
 	return 0;
 }
 
-BindingTypeMap
+void
 VerifyNode(const LogicalOperator &op,
 		   VerifyContext &ctx,
-		   const BindingTypeMap &outer_avail)
+		   const BindingTypeMap &outer_avail,
+		   BindingTypeMap &out_avail)
 {
 	switch (op.type)
 	{
@@ -444,7 +471,22 @@ VerifyNode(const LogicalOperator &op,
 			const size_t col_count = std::max(get.output_names.size(), get.output_types.size());
 			ValidateProjectedColumns(get.projected_columns, col_count, ctx, "LogicalGet");
 
+			if (get.projected_columns.empty())
+			{
+				out_avail.reserve(out_avail.size() + col_count);
+				for (size_t i = 0; i < col_count; ++i)
+				{
+					const core::LogicalType lt = (i < get.output_types.size())
+						? get.output_types[i].logical_type
+						: core::LogicalType::Invalid();
+					out_avail[BindingKey{get.table_index.index, i}] = lt;
+				}
+				VerifyExpressionList(get.filters, out_avail, outer_avail, ctx, "LogicalGet");
+				return;
+			}
+
 			BindingTypeMap full_avail;
+			full_avail.reserve(col_count);
 			for (size_t i = 0; i < col_count; ++i)
 			{
 				const core::LogicalType lt = (i < get.output_types.size())
@@ -454,25 +496,21 @@ VerifyNode(const LogicalOperator &op,
 			}
 			VerifyExpressionList(get.filters, full_avail, outer_avail, ctx, "LogicalGet");
 
-			if (get.projected_columns.empty())
-				return full_avail;
-
-			BindingTypeMap projected_out;
+			out_avail.reserve(out_avail.size() + get.projected_columns.size());
 			for (const auto &pc : get.projected_columns)
 			{
 				const BindingKey bk{get.table_index.index, pc.index};
-				projected_out[bk] = full_avail[bk];
+				out_avail[bk] = full_avail[bk];
 			}
-			return projected_out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_DUMMY: {
 			const auto &dummy = static_cast<const LogicalDummyScan &>(op);
 			if (!op.children.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalDummyScan must be a leaf operator");
 			RegisterUniqueTableIndex(ctx, dummy.table_index.index, "LogicalDummyScan");
-			BindingTypeMap out;
-			out[BindingKey{dummy.table_index.index, 0}] = core::LogicalType::Boolean();
-			return out;
+			out_avail[BindingKey{dummy.table_index.index, 0}] = core::LogicalType::Boolean();
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_VALUES: {
 			const auto &vals = static_cast<const LogicalValues &>(op);
@@ -510,24 +548,28 @@ VerifyNode(const LogicalOperator &op,
 				}
 			}
 
-			BindingTypeMap full_out;
-			for (size_t i = 0; i < col_count; ++i)
-			{
-				const core::LogicalType lt = (i < vals.output_types.size())
-					? vals.output_types[i].logical_type
-					: core::LogicalType::Invalid();
-				full_out[BindingKey{vals.table_index.index, i}] = lt;
-			}
 			if (vals.projected_columns.empty())
-				return full_out;
+			{
+				out_avail.reserve(out_avail.size() + col_count);
+				for (size_t i = 0; i < col_count; ++i)
+				{
+					const core::LogicalType lt = (i < vals.output_types.size())
+						? vals.output_types[i].logical_type
+						: core::LogicalType::Invalid();
+					out_avail[BindingKey{vals.table_index.index, i}] = lt;
+				}
+				return;
+			}
 
-			BindingTypeMap projected_out;
+			out_avail.reserve(out_avail.size() + vals.projected_columns.size());
 			for (const auto &pc : vals.projected_columns)
 			{
-				const BindingKey bk{vals.table_index.index, pc.index};
-				projected_out[bk] = full_out[bk];
+				const core::LogicalType lt = (pc.index < vals.output_types.size())
+					? vals.output_types[pc.index].logical_type
+					: core::LogicalType::Invalid();
+				out_avail[BindingKey{vals.table_index.index, pc.index}] = lt;
 			}
-			return projected_out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_DELIM_GET: {
 			const auto &dg = static_cast<const LogicalDelimGet &>(op);
@@ -551,7 +593,7 @@ VerifyNode(const LogicalOperator &op,
 					bool all_present = true;
 					for (const auto &ob : dg.outer_bindings)
 					{
-						if (it->left_avail.count(ToBindingKey(ob)) == 0)
+						if (it->left_avail == nullptr || it->left_avail->count(ToBindingKey(ob)) == 0)
 						{
 							all_present = false;
 							break;
@@ -586,16 +628,16 @@ VerifyNode(const LogicalOperator &op,
 				}
 			}
 			RegisterUniqueTableIndex(ctx, dg.table_index.index, "LogicalDelimGet");
-			BindingTypeMap out;
+			out_avail.reserve(out_avail.size() + dg.correlated_columns.size());
 			for (size_t i = 0; i < dg.correlated_columns.size(); ++i)
 			{
 				core::LogicalType lt = (i < dg.output_types.size())
 					? dg.output_types[i]
 					: core::LogicalType::Invalid();
-				if (matched_frame != nullptr && i < dg.outer_bindings.size())
+				if (matched_frame != nullptr && matched_frame->left_avail != nullptr && i < dg.outer_bindings.size())
 				{
-					auto oit = matched_frame->left_avail.find(ToBindingKey(dg.outer_bindings[i]));
-					if (oit != matched_frame->left_avail.end())
+					auto oit = matched_frame->left_avail->find(ToBindingKey(dg.outer_bindings[i]));
+					if (oit != matched_frame->left_avail->end())
 					{
 						if (ctx.opts.check_types && !TypesCompatibleForBinding(lt, oit->second))
 						{
@@ -607,9 +649,9 @@ VerifyNode(const LogicalOperator &op,
 							lt = oit->second;
 					}
 				}
-				out[BindingKey{dg.table_index.index, i}] = lt;
+				out_avail[BindingKey{dg.table_index.index, i}] = lt;
 			}
-			return out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_CTE_REF: {
 			const auto &ref = static_cast<const LogicalCTERef &>(op);
@@ -632,7 +674,7 @@ VerifyNode(const LogicalOperator &op,
 								   ") does not match CTE producer width (" +
 								   std::to_string(cte_types.size()) + ")");
 			}
-			BindingTypeMap out;
+			out_avail.reserve(out_avail.size() + ref_cols);
 			for (size_t i = 0; i < ref_cols; ++i)
 			{
 				core::LogicalType lt = (i < ref.output_types.size())
@@ -646,26 +688,27 @@ VerifyNode(const LogicalOperator &op,
 				}
 				if (!lt.IsValid())
 					lt = cte_types[i];
-				out[BindingKey{ref.table_index.index, i}] = lt;
+				out_avail[BindingKey{ref.table_index.index, i}] = lt;
 			}
-			return out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			const auto &proj = static_cast<const LogicalProjection &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalProjection expects one non-null child");
 			RegisterUniqueTableIndex(ctx, proj.table_index.index, "LogicalProjection");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			BindingTypeMap child_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, child_avail);
 			VerifyExpressionList(proj.expressions, child_avail, outer_avail, ctx, "LogicalProjection");
-			BindingTypeMap out;
+			out_avail.reserve(out_avail.size() + proj.expressions.size());
 			for (size_t i = 0; i < proj.expressions.size(); ++i)
 			{
 				const core::LogicalType lt = proj.expressions[i]
 					? proj.expressions[i]->return_type
 					: core::LogicalType::Invalid();
-				out[BindingKey{proj.table_index.index, i}] = lt;
+				out_avail[BindingKey{proj.table_index.index, i}] = lt;
 			}
-			return out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto &agg = static_cast<const LogicalAggregate &>(op);
@@ -685,34 +728,37 @@ VerifyNode(const LogicalOperator &op,
 				RegisterUniqueTableIndex(ctx, agg.group_index.index, "LogicalAggregate(group)");
 				RegisterUniqueTableIndex(ctx, agg.aggregate_index.index, "LogicalAggregate(agg)");
 			}
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			BindingTypeMap child_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, child_avail);
 			VerifyExpressionList(agg.groups, child_avail, outer_avail, ctx, "LogicalAggregate(groups)");
 			VerifyExpressionList(agg.expressions, child_avail, outer_avail, ctx, "LogicalAggregate(aggs)",
 								 /*allow_aggregate=*/true);
-			BindingTypeMap out;
+			out_avail.reserve(out_avail.size() + agg.groups.size() + agg.expressions.size());
 			for (size_t i = 0; i < agg.groups.size(); ++i)
 			{
 				const core::LogicalType lt = agg.groups[i]
 					? agg.groups[i]->return_type
 					: core::LogicalType::Invalid();
-				out[BindingKey{agg.group_index.index, i}] = lt;
+				out_avail[BindingKey{agg.group_index.index, i}] = lt;
 			}
 			for (size_t i = 0; i < agg.expressions.size(); ++i)
 			{
 				const core::LogicalType lt = agg.expressions[i]
 					? agg.expressions[i]->return_type
 					: core::LogicalType::Invalid();
-				out[BindingKey{agg.aggregate_index.index, i}] = lt;
+				out_avail[BindingKey{agg.aggregate_index.index, i}] = lt;
 			}
-			return out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto &setop = static_cast<const LogicalSetOperation &>(op);
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalSetOperation expects two non-null children");
 			RegisterUniqueTableIndex(ctx, setop.table_index.index, "LogicalSetOperation");
-			(void) VerifyNode(*op.children[0], ctx, outer_avail);
-			(void) VerifyNode(*op.children[1], ctx, outer_avail);
+			BindingTypeMap branch_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, branch_avail);
+			branch_avail.clear();
+			VerifyNode(*op.children[1], ctx, outer_avail, branch_avail);
 			const size_t col_count = std::max(setop.output_names.size(), setop.output_types.size());
 			if (col_count == 0)
 				ThrowInvariant(ctx.stage_name, "LogicalSetOperation has empty output schema");
@@ -748,98 +794,97 @@ VerifyNode(const LogicalOperator &op,
 					}
 				}
 			}
-			BindingTypeMap out;
+			out_avail.reserve(out_avail.size() + col_count);
 			for (size_t i = 0; i < col_count; ++i)
 			{
 				const core::LogicalType lt = (i < setop.output_types.size())
 					? setop.output_types[i]
 					: core::LogicalType::Invalid();
-				out[BindingKey{setop.table_index.index, i}] = lt;
+				out_avail[BindingKey{setop.table_index.index, i}] = lt;
 			}
-			return out;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			const auto &win = static_cast<const LogicalWindow &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalWindow expects one non-null child");
 			RegisterUniqueTableIndex(ctx, win.table_index.index, "LogicalWindow");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			VerifyExpressionList(win.partitions, child_avail, outer_avail, ctx, "LogicalWindow(partition)");
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyExpressionList(win.partitions, out_avail, outer_avail, ctx, "LogicalWindow(partition)");
 			for (const auto &ord : win.orders)
 			{
-				VerifyExpression(ord.expression.get(), child_avail, outer_avail, ctx,
+				VerifyExpression(ord.expression.get(), out_avail, outer_avail, ctx,
 								 "LogicalWindow(order)", /*allow_aggregate=*/false, /*required=*/true);
 			}
 			for (const auto &we : win.window_exprs)
 			{
-				VerifyExpressionList(we.args, child_avail, outer_avail, ctx, "LogicalWindow(arg)");
-				VerifyExpression(we.filter_expr.get(), child_avail, outer_avail, ctx,
+				VerifyExpressionList(we.args, out_avail, outer_avail, ctx, "LogicalWindow(arg)");
+				VerifyExpression(we.filter_expr.get(), out_avail, outer_avail, ctx,
 								 "LogicalWindow(filter)", /*allow_aggregate=*/false, /*required=*/false);
 			}
 			const size_t win_cols = std::max(win.function_names.size(), win.window_exprs.size());
+			out_avail.reserve(out_avail.size() + win_cols);
 			for (size_t i = 0; i < win_cols; ++i)
 			{
 				const core::LogicalType lt = (i < win.window_exprs.size())
 					? win.window_exprs[i].return_type
 					: core::LogicalType::Invalid();
-				child_avail[BindingKey{win.table_index.index, i}] = lt;
+				out_avail[BindingKey{win.table_index.index, i}] = lt;
 			}
-			return child_avail;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_FILTER: {
 			const auto &flt = static_cast<const LogicalFilter &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalFilter expects one non-null child");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			VerifyExpressionList(flt.expressions, child_avail, outer_avail, ctx, "LogicalFilter");
-			return child_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyExpressionList(flt.expressions, out_avail, outer_avail, ctx, "LogicalFilter");
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER: {
 			const auto &ord = static_cast<const LogicalOrder &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalOrder expects one non-null child");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
 			for (const auto &node : ord.orders)
 			{
-				VerifyExpression(node.expression.get(), child_avail, outer_avail, ctx,
+				VerifyExpression(node.expression.get(), out_avail, outer_avail, ctx,
 								 "LogicalOrder", /*allow_aggregate=*/false, /*required=*/true);
 			}
-			return child_avail;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			const auto &dist = static_cast<const LogicalDistinct &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalDistinct expects one non-null child");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			VerifyExpressionList(dist.expressions, child_avail, outer_avail, ctx, "LogicalDistinct");
-			return child_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyExpressionList(dist.expressions, out_avail, outer_avail, ctx, "LogicalDistinct");
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto &lim = static_cast<const LogicalLimit &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalLimit expects one non-null child");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			VerifyExpression(lim.limit_count.get(), child_avail, outer_avail, ctx, "LogicalLimit");
-			VerifyExpression(lim.limit_offset.get(), child_avail, outer_avail, ctx, "LogicalLimit");
-			return child_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyExpression(lim.limit_count.get(), out_avail, outer_avail, ctx, "LogicalLimit");
+			VerifyExpression(lim.limit_offset.get(), out_avail, outer_avail, ctx, "LogicalLimit");
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
 			const auto &exp = static_cast<const LogicalExpandRows &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalExpandRows expects one non-null child");
-			BindingTypeMap child_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			VerifyExpression(exp.repeat_count.get(), child_avail, outer_avail, ctx,
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyExpression(exp.repeat_count.get(), out_avail, outer_avail, ctx,
 							 "LogicalExpandRows", /*allow_aggregate=*/false, /*required=*/true);
-			return child_avail;
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalCrossProduct expects two non-null children");
-			BindingTypeMap out = VerifyNode(*op.children[0], ctx, outer_avail);
-			BindingTypeMap right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
-			for (const auto &kv : right_avail)
-				out[kv.first] = kv.second;
-			return out;
+			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
+			VerifyNode(*op.children[1], ctx, outer_avail, out_avail);
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
@@ -854,19 +899,21 @@ VerifyNode(const LogicalOperator &op,
 			if (join.mark_index.has_value())
 				RegisterUniqueTableIndex(ctx, join.mark_index->index, "LogicalJoin(mark)");
 
-			BindingTypeMap left_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			BindingTypeMap left_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, left_avail);
 			BindingTypeMap right_avail;
 			if (join.IsDependent())
 			{
 				BindingTypeMap dep_outer = outer_avail;
+				dep_outer.reserve(outer_avail.size() + left_avail.size());
 				for (const auto &kv : left_avail)
 					dep_outer[kv.first] = kv.second;
 				DelimScopeFrame frame;
-				frame.left_avail = left_avail;
+				frame.left_avail = &left_avail;
 				frame.corr_width = join.correlated_columns.size();
 				frame.is_dependent_join = true;
 				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
-				right_avail = VerifyNode(*op.children[1], ctx, dep_outer);
+				VerifyNode(*op.children[1], ctx, dep_outer, right_avail);
 			}
 			else if (join.IsDelim())
 			{
@@ -882,33 +929,44 @@ VerifyNode(const LogicalOperator &op,
 					}
 				}
 				DelimScopeFrame frame;
-				frame.left_avail = left_avail;
+				frame.left_avail = &left_avail;
 				frame.corr_width = join.correlated_columns.size();
 				frame.is_dependent_join = false;
 				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
-				right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
+				VerifyNode(*op.children[1], ctx, outer_avail, right_avail);
 			}
 			else
 			{
-				right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
+				VerifyNode(*op.children[1], ctx, outer_avail, right_avail);
 			}
 
-			BindingTypeMap join_avail = left_avail;
-			for (const auto &kv : right_avail)
-				join_avail[kv.first] = kv.second;
-			VerifyExpressionList(join.conditions, join_avail, outer_avail, ctx, "LogicalJoin");
+			VerifyExpressionList(join.conditions, left_avail, outer_avail, ctx, "LogicalJoin",
+								 /*allow_aggregate=*/false, &right_avail);
 
-			BindingTypeMap out = std::move(left_avail);
-			if (join.mark_index.has_value())
-				out[BindingKey{join.mark_index->index, 0}] = core::LogicalType::Boolean();
-			if (join.join_type != JOIN_SEMI &&
-				join.join_type != JOIN_ANTI &&
-				join.join_type != JOIN_MARK)
+			const bool include_right =
+				(join.join_type != JOIN_SEMI &&
+				 join.join_type != JOIN_ANTI &&
+				 join.join_type != JOIN_MARK);
+			if (out_avail.empty())
 			{
-				for (const auto &kv : right_avail)
-					out[kv.first] = kv.second;
+				out_avail = std::move(left_avail);
 			}
-			return out;
+			else
+			{
+				out_avail.reserve(out_avail.size() + left_avail.size() +
+								  (include_right ? right_avail.size() : 0));
+				for (const auto &kv : left_avail)
+					out_avail[kv.first] = kv.second;
+			}
+			if (join.mark_index.has_value())
+				out_avail[BindingKey{join.mark_index->index, 0}] = core::LogicalType::Boolean();
+			if (include_right)
+			{
+				out_avail.reserve(out_avail.size() + right_avail.size());
+				for (const auto &kv : right_avail)
+					out_avail[kv.first] = kv.second;
+			}
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
 			const auto &cte = static_cast<const LogicalMaterializedCTE &>(op);
@@ -917,7 +975,8 @@ VerifyNode(const LogicalOperator &op,
 			if (cte.output_bindings.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalMaterializedCTE has empty output_bindings");
 			RegisterUniqueTableIndex(ctx, cte.table_index.index, "LogicalMaterializedCTE");
-			BindingTypeMap prod_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			BindingTypeMap prod_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, prod_avail);
 			std::vector<core::LogicalType> cte_schema;
 			cte_schema.reserve(cte.output_bindings.size());
 			for (const auto &b : cte.output_bindings)
@@ -934,7 +993,8 @@ VerifyNode(const LogicalOperator &op,
 			}
 			ScopedCteSchemaEntry scope(
 				ctx.active_cte_schemas, cte.table_index.index, std::move(cte_schema));
-			return VerifyNode(*op.children[1], ctx, outer_avail);
+			VerifyNode(*op.children[1], ctx, outer_avail, out_avail);
+			return;
 		}
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
 			const auto &rec = static_cast<const LogicalRecursiveCTE &>(op);
@@ -957,7 +1017,8 @@ VerifyNode(const LogicalOperator &op,
 			RegisterUniqueTableIndex(ctx, rec.table_index.index, "LogicalRecursiveCTE(final)");
 			RegisterUniqueTableIndex(ctx, rec.working_table_index.index, "LogicalRecursiveCTE(working)");
 
-			BindingTypeMap nr_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			BindingTypeMap nr_avail;
+			VerifyNode(*op.children[0], ctx, outer_avail, nr_avail);
 			std::vector<core::LogicalType> cte_schema;
 			cte_schema.reserve(rec.output_bindings.size());
 			for (size_t i = 0; i < rec.output_bindings.size(); ++i)
@@ -985,7 +1046,8 @@ VerifyNode(const LogicalOperator &op,
 			{
 				ScopedCteSchemaEntry working_scope(
 					ctx.active_cte_schemas, rec.working_table_index.index, cte_schema);
-				BindingTypeMap rec_avail = VerifyNode(*op.children[1], ctx, outer_avail);
+				BindingTypeMap rec_avail;
+				VerifyNode(*op.children[1], ctx, outer_avail, rec_avail);
 				for (size_t i = 0; i < rec.recursive_output_bindings.size(); ++i)
 				{
 					const BindingKey bk = ToBindingKey(rec.recursive_output_bindings[i]);
@@ -1006,10 +1068,10 @@ VerifyNode(const LogicalOperator &op,
 			}
 			ScopedCteSchemaEntry final_scope(
 				ctx.active_cte_schemas, rec.table_index.index, std::move(cte_schema));
-			return VerifyNode(*op.children[2], ctx, outer_avail);
+			VerifyNode(*op.children[2], ctx, outer_avail, out_avail);
+			return;
 		}
 	}
-	return {};
 }
 
 }  // namespace
@@ -1023,7 +1085,8 @@ VerifyLogicalPlan(const LogicalOperator &root,
 	ctx.stage_name = stage_name != nullptr ? stage_name : "";
 	ctx.opts = opts;
 	BindingTypeMap empty_outer;
-	(void) VerifyNode(root, ctx, empty_outer);
+	BindingTypeMap root_avail;
+	VerifyNode(root, ctx, empty_outer, root_avail);
 }
 
 LogicalRootSchema

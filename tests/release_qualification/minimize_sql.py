@@ -136,6 +136,7 @@ ALL_OPTIMIZER_PASSES: tuple[str, ...] = (
     "limit_pushdown",
     "residual_join_filter_folding",
     "predicate_ordering",
+    "partition_pruning",
 )
 
 

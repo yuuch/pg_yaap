@@ -131,7 +131,7 @@ ScanPlanShapeFlags(const LogicalOperator *root) noexcept
 }
 
 void
-PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_pruner)
+PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_pruner, bool &changed)
 {
 	if (op == nullptr || partition_pruner == nullptr) {
 		return;
@@ -147,13 +147,41 @@ PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_prun
 				}
 				get.partitions = std::move(pruned);
 				get.SetBaseCardinality(get.partitions.empty() ? 0 : std::max<size_t>(1, total_rows));
+				changed = true;
 			}
 		}
 	}
 	for (auto &child : op->children) {
-		PrunePartitionsInPlan(child.get(), partition_pruner);
+		PrunePartitionsInPlan(child.get(), partition_pruner, changed);
 	}
 }
+
+class PartitionPruningRule final : public OptimizerRule {
+public:
+	explicit PartitionPruningRule(const PartitionPruner *pruner) noexcept : pruner_(pruner) {}
+
+	OptimizerPass Pass() const override { return OptimizerPass::PARTITION_PRUNING; }
+
+	std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override
+	{
+		bool changed = false;
+		return Optimize(std::move(plan), changed);
+	}
+
+	std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan,
+											  bool &changed) override
+	{
+		changed = false;
+		if (!plan || pruner_ == nullptr) {
+			return plan;
+		}
+		PrunePartitionsInPlan(plan.get(), pruner_, changed);
+		return plan;
+	}
+
+private:
+	const PartitionPruner *pruner_ = nullptr;
+};
 
 }  // namespace
 
@@ -207,6 +235,8 @@ OptimizerPassName(OptimizerPass pass) noexcept
 			return "residual_join_filter_folding";
 		case OptimizerPass::PREDICATE_ORDERING:
 			return "predicate_ordering";
+		case OptimizerPass::PARTITION_PRUNING:
+			return "partition_pruning";
 		case OptimizerPass::COUNT:
 			break;
 	}
@@ -278,46 +308,56 @@ ParseDisabledOptimizers(std::string_view csv,
 	return true;
 }
 
-void
+bool
 LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 							   OptimizerRule &rule,
-							   std::unique_ptr<LogicalOperator> &plan)
+							   std::unique_ptr<LogicalOperator> &plan,
+							   LogicalRootSchema &current_schema,
+							   LogicalPlanSignature &current_sig)
 {
 	if (!plan || rule.Pass() != pass) {
-		return;
+		return false;
 	}
 	if ((disabled_passes_ & OptimizerPassBit(pass)) != 0) {
-		return;
+		return false;
 	}
 	const bool trace_enabled = OptimizerTraceEnabled();
-	LogicalPlanSignature before_sig{};
 	std::string before_tree;
 	if (trace_enabled) {
-		before_sig = ComputeLogicalPlanSignature(*plan);
 		before_tree = FormatLogicalPlanTree(*plan);
 	}
-	const LogicalRootSchema before_schema = CaptureLogicalRootSchema(*plan);
-	plan = rule.Optimize(std::move(plan));
-	if (plan) {
-		if (trace_enabled) {
-			const LogicalPlanSignature after_sig = ComputeLogicalPlanSignature(*plan);
-			if (!(after_sig == before_sig)) {
-				OptimizerTraceLog(std::string("yaap: optimizer pass [") +
-								  OptimizerPassName(pass) + "] changed plan (nodes " +
-								  std::to_string(before_sig.node_count) + " -> " +
-								  std::to_string(after_sig.node_count) + ")\n--- before ---\n" +
-								  before_tree + "--- after ---\n" +
-								  FormatLogicalPlanTree(*plan));
-			}
-		}
-		AssertLogicalRootSchemaCompatible(
-			before_schema, CaptureLogicalRootSchema(*plan), OptimizerPassName(pass));
-		if (ShouldVerify()) {
-			LogicalPlanVerifyOptions opts{};
-			opts.level = InvariantLevel::Executable;
-			VerifyLogicalPlan(*plan, OptimizerPassName(pass), opts);
-		}
+	bool rule_changed = true;
+	plan = rule.Optimize(std::move(plan), rule_changed);
+	if (!plan) {
+		return true;
 	}
+	if (!rule_changed) {
+		return false;
+	}
+	const LogicalPlanSignature after_sig = ComputeLogicalPlanSignature(*plan);
+	if (after_sig == current_sig) {
+		return false;
+	}
+	const size_t before_nodes = current_sig.node_count;
+	current_sig = after_sig;
+	if (trace_enabled) {
+		OptimizerTraceLog(std::string("yaap: optimizer pass [") +
+						  OptimizerPassName(pass) + "] changed plan (nodes " +
+						  std::to_string(before_nodes) + " -> " +
+						  std::to_string(after_sig.node_count) + ")\n--- before ---\n" +
+						  before_tree + "--- after ---\n" +
+						  FormatLogicalPlanTree(*plan));
+	}
+	LogicalRootSchema after_schema = CaptureLogicalRootSchema(*plan);
+	AssertLogicalRootSchemaCompatible(
+		current_schema, after_schema, OptimizerPassName(pass));
+	current_schema = std::move(after_schema);
+	if (ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Executable;
+		VerifyLogicalPlan(*plan, OptimizerPassName(pass), opts);
+	}
+	return true;
 }
 
 std::unique_ptr<LogicalOperator>
@@ -347,6 +387,9 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		return plan;
 	}
 
+	LogicalRootSchema current_schema = starting_schema;
+	LogicalPlanSignature current_sig = ComputeLogicalPlanSignature(*plan);
+
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
 	 * counter through all TableIndex-allocating optimizer passes
@@ -373,14 +416,16 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	LimitPushdown limit_pushdown;
 	ResidualJoinFilterFolding residual_join_filter_folding;
 	PredicateOrdering predicate_ordering;
+	PartitionPruningRule partition_pruning(partition_pruner_);
 
 	PlanShapeFlags shape = ScanPlanShapeFlags(plan.get());
 	auto run_pass = [&](bool applicable, OptimizerPass pass, OptimizerRule &rule) {
 		if (!applicable || !plan) {
 			return;
 		}
-		RunOptimizer(pass, rule, plan);
-		shape = ScanPlanShapeFlags(plan.get());
+		if (RunOptimizer(pass, rule, plan, current_schema, current_sig)) {
+			shape = ScanPlanShapeFlags(plan.get());
+		}
 	};
 
 	/* Phase 1: Initial expression simplification, join reduction, predicate pushdown & subquery placement. */
@@ -421,9 +466,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
 	run_pass(shape.has_semi_or_anti || shape.has_mark_join,
 			 OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
-	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
-		PrunePartitionsInPlan(plan.get(), partition_pruner_);
-	}
+	run_pass(shape.has_partitioned_get && partition_pruner_ != nullptr,
+			 OptimizerPass::PARTITION_PRUNING, partition_pruning);
 
 	/* Phase 4: Cost-based DP Join Ordering & post-join-order cleanup. */
 	CardinalityEstimator cardinality_estimator(stats_provider_);
@@ -450,9 +494,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
 	run_pass(shape.has_semi_or_anti || shape.has_mark_join,
 			 OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification);
-	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
-		PrunePartitionsInPlan(plan.get(), partition_pruner_);
-	}
+	run_pass(shape.has_partitioned_get && partition_pruner_ != nullptr,
+			 OptimizerPass::PARTITION_PRUNING, partition_pruning);
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
@@ -493,9 +536,8 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(shape.has_filter || shape.has_join_conditions,
 			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
 	run_pass(shape.has_filter, OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding);
-	if (shape.has_partitioned_get && partition_pruner_ != nullptr) {
-		PrunePartitionsInPlan(plan.get(), partition_pruner_);
-	}
+	run_pass(shape.has_partitioned_get && partition_pruner_ != nullptr,
+			 OptimizerPass::PARTITION_PRUNING, partition_pruning);
 	run_pass(true, OptimizerPass::EMPTY_RESULT_PULLUP, empty_result_pullup);
 	run_pass(shape.has_window, OptimizerPass::WINDOW_RANK_PUSHDOWN, window_rank_pushdown);
 	run_pass(shape.has_limit, OptimizerPass::LIMIT_PUSHDOWN, limit_pushdown);

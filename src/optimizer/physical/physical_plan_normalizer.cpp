@@ -31,89 +31,7 @@ inline bool OutputBindingVisible(const ColumnBinding &binding,
 	return PhysicalOutputBindingVisible(binding, visible_outputs);
 }
 
-void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
-	auto bump = [&](TableIndex ti) {
-		if (ti.index != static_cast<size_t>(-1) && ti.index > max_idx) {
-			max_idx = ti.index;
-		}
-	};
-	for (const auto& oc : op.outputs) {
-		bump(oc.binding.table_index);
-	}
-	switch (op.type) {
-		case PhysicalOperatorType::TABLE_SCAN: {
-			const auto& scan = static_cast<const PhysicalTableScan&>(op);
-			bump(scan.table_index);
-			if (scan.emit_rowref) {
-				bump(scan.rowref_binding.table_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::HEAP_FETCH: {
-			const auto& hf = static_cast<const PhysicalHeapFetch&>(op);
-			bump(hf.table_index);
-			bump(hf.rowref_binding.table_index);
-			break;
-		}
-		case PhysicalOperatorType::TOP_N: {
-			const auto& tn = static_cast<const PhysicalTopN&>(op);
-			for (const auto& pp : tn.pre_projections) {
-				bump(pp.binding.table_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::DUMMY_SCAN:
-			bump(static_cast<const PhysicalDummyScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::VALUES_SCAN:
-			bump(static_cast<const PhysicalValuesScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::PROJECTION:
-			bump(static_cast<const PhysicalProjection&>(op).table_index);
-			break;
-		case PhysicalOperatorType::SET_OPERATION:
-			bump(static_cast<const PhysicalSetOperation&>(op).table_index);
-			break;
-		case PhysicalOperatorType::WINDOW:
-			bump(static_cast<const PhysicalWindow&>(op).table_index);
-			break;
-		case PhysicalOperatorType::HASH_JOIN: {
-			const auto& hj = static_cast<const PhysicalHashJoin&>(op);
-			if (hj.mark_index.has_value()) {
-				bump(*hj.mark_index);
-			}
-			break;
-		}
-		case PhysicalOperatorType::DELIM_SCAN:
-			bump(static_cast<const PhysicalDelimScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::MATERIALIZED_CTE:
-			bump(static_cast<const PhysicalMaterializedCTE&>(op).table_index);
-			break;
-		case PhysicalOperatorType::RECURSIVE_CTE: {
-			const auto& rc = static_cast<const PhysicalRecursiveCTE&>(op);
-			bump(rc.table_index);
-			bump(rc.working_table_index);
-			break;
-		}
-		case PhysicalOperatorType::CTE_SCAN:
-			bump(static_cast<const PhysicalCTEScan&>(op).table_index);
-			break;
-		case PhysicalOperatorType::HASH_GROUP_BY: {
-			const auto& agg = static_cast<const PhysicalHashAggregate&>(op);
-			bump(agg.group_index);
-			bump(agg.aggregate_index);
-			break;
-		}
-		default:
-			break;
-	}
-	for (const auto& ch : op.children) {
-		if (ch != nullptr) {
-			CollectMaxTableIndex(*ch, max_idx);
-		}
-	}
-}
+
 
 inline void CollectExprColumnBindings(const Expression *expr, std::vector<ColumnBinding> &out) {
 	CollectUniqueExpressionColumnRefs(expr, out);
@@ -1536,13 +1454,113 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 
 }  // namespace
 
-void NormalizePhysicalPlan(PhysicalOperator &root) {
+void CollectMaxPhysicalTableIndex(const PhysicalOperator &op, size_t &max_idx) {
+	auto bump = [&](TableIndex ti) {
+		if (ti.index != static_cast<size_t>(-1) && ti.index > max_idx) {
+			max_idx = ti.index;
+		}
+	};
+	for (const auto &oc : op.outputs) {
+		bump(oc.binding.table_index);
+	}
+	switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN: {
+			const auto &scan = static_cast<const PhysicalTableScan &>(op);
+			bump(scan.table_index);
+			if (scan.emit_rowref) {
+				bump(scan.rowref_binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::HEAP_FETCH: {
+			const auto &hf = static_cast<const PhysicalHeapFetch &>(op);
+			bump(hf.table_index);
+			bump(hf.rowref_binding.table_index);
+			break;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			const auto &tn = static_cast<const PhysicalTopN &>(op);
+			for (const auto &pp : tn.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+			bump(static_cast<const PhysicalDummyScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::VALUES_SCAN:
+			bump(static_cast<const PhysicalValuesScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::PROJECTION:
+			bump(static_cast<const PhysicalProjection &>(op).table_index);
+			break;
+		case PhysicalOperatorType::SET_OPERATION:
+			bump(static_cast<const PhysicalSetOperation &>(op).table_index);
+			break;
+		case PhysicalOperatorType::WINDOW: {
+			const auto &win = static_cast<const PhysicalWindow &>(op);
+			bump(win.table_index);
+			for (const auto &pp : win.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto &hj = static_cast<const PhysicalHashJoin &>(op);
+			if (hj.mark_index.has_value()) {
+				bump(*hj.mark_index);
+			}
+			for (const auto &kp : hj.left_key_projections) {
+				bump(kp.binding.table_index);
+			}
+			for (const auto &kp : hj.right_key_projections) {
+				bump(kp.binding.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::DELIM_SCAN:
+			bump(static_cast<const PhysicalDelimScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+			bump(static_cast<const PhysicalMaterializedCTE &>(op).table_index);
+			break;
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			const auto &rc = static_cast<const PhysicalRecursiveCTE &>(op);
+			bump(rc.table_index);
+			bump(rc.working_table_index);
+			break;
+		}
+		case PhysicalOperatorType::CTE_SCAN:
+			bump(static_cast<const PhysicalCTEScan &>(op).table_index);
+			break;
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			const auto &agg = static_cast<const PhysicalHashAggregate &>(op);
+			bump(agg.group_index);
+			bump(agg.aggregate_index);
+			for (const auto &pp : agg.pre_projections) {
+				bump(pp.binding.table_index);
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &ch : op.children) {
+		if (ch != nullptr) {
+			CollectMaxPhysicalTableIndex(*ch, max_idx);
+		}
+	}
+}
+
+void NormalizePhysicalPlan(PhysicalOperator &root, bool prune_columns) {
 	size_t max_ti = 0;
-	CollectMaxTableIndex(root, max_ti);
+	CollectMaxPhysicalTableIndex(root, max_ti);
 	size_t next_synth_ti = max_ti + 1;
 	NormalizePhysicalHashJoinKeysTree(root, next_synth_ti);
 	NormalizePhysicalPreProjectionsTree(root, next_synth_ti);
-	PrunePhysicalPlanColumns(root, nullptr);
+	if (prune_columns) {
+		PrunePhysicalPlanColumns(root, nullptr);
+	}
 }
 
 void PrunePhysicalColumns(PhysicalOperator &root) {

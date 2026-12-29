@@ -148,14 +148,20 @@ core::LogicalType UnifySetOpOutputType(const core::LogicalType &l,
 }  // namespace
 
 std::unique_ptr<PhysicalOperator>
-PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
+PhysicalPlanGenerator::PlanRaw(std::unique_ptr<LogicalOperator> op)
 {
 	if (!op) {
 		return nullptr;
 	}
 	cte_outputs_.clear();
 	next_delim_index_ = 0;
-	auto plan = CreatePlan(*op);
+	return CreatePlan(*op);
+}
+
+std::unique_ptr<PhysicalOperator>
+PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
+{
+	auto plan = PlanRaw(std::move(op));
 	if (plan != nullptr) {
 		ValidatePhysicalPlan(*plan);
 		NormalizePhysicalPlan(*plan);

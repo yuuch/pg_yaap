@@ -38,14 +38,25 @@ PhysicalPlanner::CreatePlan(
 		return PhysicalPlan{};
 	}
 	PhysicalPlanGenerator generator;
-	PhysicalPlan plan(generator.Plan(std::move(op)), std::move(type_registry));
+	PhysicalPlan plan(generator.PlanRaw(std::move(op)), std::move(type_registry));
 	if (plan.Empty()) {
 		return PhysicalPlan{};
 	}
+	ValidatePhysicalPlan(*plan.root);
+	const auto root_schema = CapturePhysicalRootSchema(*plan.root);
+	/*
+	 * When access_path_provider is provided, defer column pruning to the single
+	 * post-access-path PrunePhysicalColumns stage inside SelectAccessPaths so
+	 * the physical plan is pruned once rather than twice.
+	 */
+	NormalizePhysicalPlan(*plan.root, /*prune_columns=*/access_path_provider == nullptr);
+	AssertPhysicalRootSchemaCompatible(
+		root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::NormalizePhysicalPlan");
+	ValidatePhysicalPlanBindings(*plan.root);
+
 	if (access_path_provider != nullptr) {
 		SelectAccessPaths(plan, *access_path_provider, verify_plan);
 	} else {
-		const auto root_schema = CapturePhysicalRootSchema(*plan.root);
 		SelectPhysicalOperators(plan.root);
 		if (!plan.Empty()) {
 			AssertPhysicalRootSchemaCompatible(
