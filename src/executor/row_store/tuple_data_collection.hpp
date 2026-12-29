@@ -199,16 +199,6 @@ TupleDataCollectionGetRowConst(const TupleDataCollection *tdc, uint32_t row_idx)
 }
 
 /*
- * Cooperative parallel scan: atomically claim the next row to read.
- * Returns TDC_INVALID_ROW_INDEX once scan_cursor reaches the snapshot of
- * row_count taken at call time.
- *
- * v1 hands out one row at a time. Q3+ may switch to morsel-style stride
- * for cache friendliness.
- */
-uint32_t TupleDataCollectionClaimScanRow(TupleDataCollection *tdc);
-
-/*
  * Reset scan_cursor back to 0. Called by the leader between pipelines if a
  * TDC is scanned more than once (not used by Q1 — kept for §10 step 7
  * Output sink completeness).

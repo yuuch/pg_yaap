@@ -67,17 +67,6 @@ BuildExprInputColumns(const std::vector<yaap::PhysicalOperator::OutputColumn> *i
 }  // namespace
 
 bool
-InferOptimizerExprType(const Expression *expr,
-					   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
-					   const std::vector<ColumnRef> &cols,
-					   const std::vector<ColumnSchema> &schema,
-					   LogicalType &out_type)
-{
-	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::InferExprType(expr, inputs, out_type);
-}
-
-bool
 CompileOptimizerExpr(const Expression *expr,
 					 ExprProgram &program,
 					 uint16_t &next_output_slot,

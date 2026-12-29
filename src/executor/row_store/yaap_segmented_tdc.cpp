@@ -920,25 +920,6 @@ YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader, dsa_area *dsa,
 		*reader = YaapSegmentedTdcReader{};
 }
 
-void
-YaapSegmentedTdcReaderInit(YaapSegmentedTdcReader *reader,
-						   dsa_area *dsa, dsa_pointer arena_dp, const YaapSegmentedTdc &tdc)
-{
-	if (reader == nullptr)
-		return;
-	*reader = YaapSegmentedTdcReader{};
-	reader->arena_dp = arena_dp;
-	reader->current_segment = tdc.first;
-	if (tdc.first.IsValid())
-	{
-		auto *segment = YaapSharedSegmentResolve(dsa, arena_dp, tdc.first);
-		reader->current_desc_dp = segment != nullptr ? segment->self_dp : InvalidDsaPointer;
-		if (segment != nullptr && !YaapSharedSegmentAcquireRead(dsa, arena_dp,
-			tdc.first, &reader->lease))
-			reader->current_desc_dp = InvalidDsaPointer;
-	}
-}
-
 bool
 YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 							YaapSegmentedRowHandle *handle,

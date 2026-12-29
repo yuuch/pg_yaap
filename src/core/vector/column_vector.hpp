@@ -41,50 +41,6 @@ struct VecConstantSlot {
 static_assert(std::is_trivially_copyable_v<VecConstantSlot>,
 			  "VecConstantSlot must remain trivially copyable");
 
-/*
- * Unified ("Orrified") read-only view over any FLAT, CONSTANT, or DICTIONARY
- * ColumnVector so generic kernels and hash/agg loops can decode any encoding
- * through a single branchless index & validity interface.
- */
-struct UnifiedVectorView {
-	const void *data = nullptr;
-	const EvalValidityMask *validity = nullptr;
-	const uint16_t *sel = nullptr;
-	PhysicalType ptype = PhysicalType::INVALID;
-	VecEncodingKind encoding = VecEncodingKind::FLAT;
-	bool is_constant = false;
-	bool is_constant_null = false;
-	uint16_t dict_size = 0;
-
-	inline uint16_t ResolvedIndex(uint16_t row) const noexcept
-	{
-		if (__builtin_expect(is_constant, 0))
-			return 0;
-		return sel != nullptr ? sel[row] : row;
-	}
-
-	inline bool RowIsValid(uint16_t row) const noexcept
-	{
-		if (__builtin_expect(is_constant, 0))
-			return !is_constant_null;
-		if (validity == nullptr || validity->all_valid)
-			return true;
-		const uint16_t idx = sel != nullptr ? sel[row] : row;
-		return validity->row_is_valid(idx);
-	}
-
-	inline bool RowIsNull(uint16_t row) const noexcept
-	{
-		return !RowIsValid(row);
-	}
-
-	template <typename T>
-	inline const T &ValueAt(uint16_t row) const noexcept
-	{
-		return static_cast<const T *>(data)[ResolvedIndex(row)];
-	}
-};
-
 template <typename T>
 inline constexpr PhysicalType
 PhysicalTypeForCppType() noexcept
@@ -297,7 +253,6 @@ public:
 	}
 
 	inline const BufferPtr &data_buf() const noexcept { return data_buf_; }
-	inline const BufferPtr &validity_buf() const noexcept { return validity_buf_; }
 	inline const BufferPtr &sel_buf() const noexcept { return sel_buf_; }
 	inline const StringBufferList &string_bufs() const noexcept { return string_bufs_; }
 	inline size_t string_bytes() const noexcept { return string_bytes_; }
@@ -333,14 +288,6 @@ public:
 		EnsureWritableValidity().set_valid(row);
 	}
 
-	inline void SetRowNull(uint16_t row, bool is_null_flag)
-	{
-		if (is_null_flag)
-			SetNull(row);
-		else
-			SetValid(row);
-	}
-
 	inline bool IsNull(uint16_t row) const noexcept
 	{
 		if (__builtin_expect(encoding_ == VecEncodingKind::CONSTANT, 0))
@@ -373,9 +320,6 @@ public:
 	void SetFloat32Constant(float value, bool is_null = false) noexcept;
 	void SetDoubleConstant(double value, bool is_null = false) noexcept;
 	void SetStringConstant(const char *data, uint32_t len, bool is_null = false);
-	void SetStringViewConstant(const YaapStringView &sv,
-							   const StringBufferList *owner_bufs = nullptr,
-							   bool is_null = false);
 
 	/* ---- Zero-Copy Reference, Dictionary Slice & Materialization ---- */
 	void Reference(const ColumnVector &other);
@@ -411,8 +355,6 @@ public:
 						  uint16_t first_diff,
 						  bool is_identity_prefix,
 						  bool monotonic);
-
-	UnifiedVectorView ToUnifiedView() const noexcept;
 
 	/* ---- Typed Row Getters (decode FLAT / CONSTANT / DICTIONARY transparently) ---- */
 	template <ColumnVectorElement T>
@@ -461,11 +403,6 @@ public:
 
 	/* ---- String Heap Operations ---- */
 	YaapStringView StoreString(const char *data, uint32_t len);
-
-	inline void ShareStringBuffer(const BufferPtr &buf)
-	{
-		string_bufs_.AddSharedRef(buf);
-	}
 
 	inline void ShareStringBuffersFrom(const ColumnVector &other)
 	{

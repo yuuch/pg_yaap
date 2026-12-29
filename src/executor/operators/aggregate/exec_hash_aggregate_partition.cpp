@@ -3194,14 +3194,6 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		&global.payload->combine_partitions_done, 1);
 	if (completed == global.partition_count)
 	{
-		if (DsaPointerIsValid(global.payload->publication_dp))
-		{
-			auto *buffer_state = ResolveBufferState(ctx);
-			if (buffer_state != nullptr)
-				buffer::YaapSegmentPublicationDirectoryDestroy(ctx.dsa, buffer_state,
-					global.payload->publication_dp);
-			global.payload->publication_dp = InvalidDsaPointer;
-		}
 		ReleaseLocalBypassSlabs(ctx, global.payload);
 		ReleaseLocalPartitionArrays(ctx, global.payload);
 	}

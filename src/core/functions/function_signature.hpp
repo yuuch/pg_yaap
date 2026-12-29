@@ -253,12 +253,6 @@ struct KernelBindData {
 		return KernelBindData{BindDataKind::ROUND_DIGITS, 0, 0, 0, digits, static_cast<int64_t>(digits)};
 	}
 
-	static constexpr KernelBindData BoolStrFormat(bool short_tf) noexcept
-	{
-		return KernelBindData{
-			BindDataKind::BOOL_STR_FORMAT, static_cast<uint8_t>(short_tf ? 1 : 0), 0, 0, short_tf ? 1 : 0, 0};
-	}
-
 	static constexpr KernelBindData NumericTypmod(uint8_t precision, int8_t scale) noexcept
 	{
 		return KernelBindData{
@@ -400,32 +394,6 @@ IsNativeUnaryMinusKernel(NativeKernelId kid) noexcept
 		case NativeKernelId::kNegDec:
 		case NativeKernelId::kNegF32:
 		case NativeKernelId::kNegF64:
-			return true;
-		default:
-			return false;
-	}
-}
-
-inline constexpr bool
-IsNativeComparisonKernel(NativeKernelId kid) noexcept
-{
-	switch (kid)
-	{
-		case NativeKernelId::kCmpU8:
-		case NativeKernelId::kCmpI16:
-		case NativeKernelId::kCmpI32:
-		case NativeKernelId::kCmpI64:
-		case NativeKernelId::kCmpU32:
-		case NativeKernelId::kCmpDec:
-		case NativeKernelId::kCmpF32:
-		case NativeKernelId::kCmpF64:
-		case NativeKernelId::kCmpStrEqNe:
-		case NativeKernelId::kCmpStrOrder:
-		case NativeKernelId::kCmpBytesEqNe:
-		case NativeKernelId::kCmpBytesOrder:
-		case NativeKernelId::kCmpInterval:
-		case NativeKernelId::kCmpTimetz:
-		case NativeKernelId::kCmpVarNumeric:
 			return true;
 		default:
 			return false;

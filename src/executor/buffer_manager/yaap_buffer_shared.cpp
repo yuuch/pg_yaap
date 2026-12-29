@@ -342,12 +342,5 @@ YaapBufferOverSoftLimit(const YaapBufferSharedState *state)
 	return false;
 }
 
-uint64_t
-YaapBufferPressureEpoch(const YaapBufferSharedState *state)
-{
-	return state == nullptr ? 0 :
-		pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->pressure_epoch));
-}
-
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

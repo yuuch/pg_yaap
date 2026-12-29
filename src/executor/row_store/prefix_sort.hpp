@@ -236,18 +236,6 @@ PrefixLess(const PrefixSortEntry<NWords> &a, const PrefixSortEntry<NWords> &b) n
 	}
 }
 
-template <size_t NWords>
-inline bool
-PrefixEqual(const PrefixSortEntry<NWords> &a, const PrefixSortEntry<NWords> &b) noexcept
-{
-	if constexpr (NWords == 1)
-		return a.words[0] == b.words[0];
-	else if constexpr (NWords == 2)
-		return a.words[0] == b.words[0] && a.words[1] == b.words[1];
-	else
-		return a.words[0] == b.words[0] && a.words[1] == b.words[1] && a.words[2] == b.words[2];
-}
-
 inline void
 InvertBytes(uint8_t *buf, uint8_t n) noexcept
 {
@@ -276,7 +264,6 @@ struct PrefixSortKeyPlan {
 };
 
 struct PrefixSortPlan {
-	static constexpr uint8_t  kMaxPrefixBytes = 24;
 	static constexpr uint16_t kMaxEncodedKeys = 24;
 
 	PrefixSortKeyPlan keys[kMaxEncodedKeys];

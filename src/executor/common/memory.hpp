@@ -220,12 +220,4 @@ inline std::unique_ptr<T> MakePgUnique(MemoryContext mcxt, Args &&...args)
 	return std::unique_ptr<T>(new (target) T(std::forward<Args>(args)...));
 }
 
-template <typename T, typename... Args>
-inline std::shared_ptr<T> AllocatePgShared(MemoryContext mcxt, Args &&...args)
-{
-	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
-	return std::allocate_shared<T>(PgMemoryContextAllocator<T>(mcxt),
-	                               std::forward<Args>(args)...);
-}
-
 } // namespace pg_yaap

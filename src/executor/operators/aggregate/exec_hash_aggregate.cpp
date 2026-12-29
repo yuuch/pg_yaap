@@ -257,7 +257,6 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		payload->local_bypass_slabs_dp = dsa_allocate0(ctx.dsa,
 			static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
 	});
-	payload->publication_dp = InvalidDsaPointer;
 	pg_atomic_init_u64(&payload->topn_bound_w0, UINT64_MAX);
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
 	pg_atomic_init_u32(&payload->distinct_saw_input, 0);
@@ -328,14 +327,6 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		AllocAhtForTdc(ctx, part.tdc_dp, initial_global_partition_rows, &part.aht_dp, &aht);
 	}
 	InitDistinctGlobalPartitions(ctx, payload, layout);
-	if (!has_any_distinct && CanUseSegmentBackedLocalTdc(layout, partition_count) &&
-		SegmentBackingFits(ctx, layout, per_partition_groups))
-	{
-		auto *buffer_state = ResolveBufferState(ctx);
-		if (buffer_state != nullptr && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-			payload->publication_dp = buffer::YaapSegmentPublicationDirectoryCreate(
-				ctx.dsa, buffer_state, 1, partition_count, workers);
-	}
 	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
 }
 
@@ -1509,14 +1500,6 @@ ExecHashAggregate::ReleaseHashAggSharedResources(ExecCtx &ctx)
 	{
 		dsa_free(ctx.dsa, payload->local_bypass_slabs_dp);
 		payload->local_bypass_slabs_dp = InvalidDsaPointer;
-	}
-
-	if (DsaPointerIsValid(payload->publication_dp))
-	{
-		if (auto *buffer_state = ResolveBufferState(ctx); buffer_state != nullptr)
-			buffer::YaapSegmentPublicationDirectoryDestroy(ctx.dsa, buffer_state,
-				payload->publication_dp);
-		payload->publication_dp = InvalidDsaPointer;
 	}
 }
 

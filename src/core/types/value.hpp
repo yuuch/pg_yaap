@@ -43,7 +43,6 @@ public:
 	void SetNull(bool n) noexcept { is_null_ = n; }
 
 	const std::string &Text() const noexcept { return text_; }
-	void SetText(std::string t) { text_ = std::move(t); }
 
 	bool HasInt64() const noexcept { return has_i64_; }
 	int64_t GetInt64() const noexcept { return i64_; }

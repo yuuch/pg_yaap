@@ -229,11 +229,6 @@ public:
 		return static_cast<uint16_t>(columns_.size());
 	}
 
-	inline bool has_column(uint16_t slot) const noexcept
-	{
-		return slot < columns_.size() && columns_[slot].is_active();
-	}
-
 	inline ColumnVector *try_col(uint16_t slot) noexcept
 	{
 		return slot < columns_.size() ? &columns_[slot] : nullptr;
@@ -267,25 +262,6 @@ public:
 		return columns_[slot];
 	}
 
-	void Initialize(const PhysicalType *types,
-					uint16_t n_cols,
-					const bool *zero_copy_passthrough_mask = nullptr)
-	{
-		reset_pool_lease();
-		if (n_cols == 0 || types == nullptr)
-			return;
-		EnsureColumnSlots(n_cols);
-		for (uint16_t i = 0; i < n_cols; ++i)
-		{
-			columns_[i].BindPool(pool_.get());
-			if (types[i] == PhysicalType::INVALID)
-				continue;
-			if (zero_copy_passthrough_mask != nullptr && zero_copy_passthrough_mask[i])
-				continue;
-			columns_[i].InitializeFlat(types[i], false);
-		}
-	}
-
 	inline ColumnVector &ensure_column(uint16_t slot,
 									   PhysicalType ptype,
 									   uint16_t preserve_rows = 0)
@@ -294,14 +270,6 @@ public:
 		const PhysicalType bank = CanonicalBankType(ptype);
 		c.EnsureWritableFlatBytes(bank, preserve_rows, false);
 		return c;
-	}
-
-	inline void *ensure_flat_data(uint16_t slot,
-								  PhysicalType ptype,
-								  uint16_t preserve_rows = 0)
-	{
-		return ensure_column(slot, ptype, preserve_rows).EnsureWritableFlatBytes(
-			ptype, preserve_rows, false);
 	}
 
 	/* ---- Typed Flat Column Pointers ---- */
@@ -572,27 +540,6 @@ public:
 		return c != nullptr ? c->constant_slot() : kEmpty;
 	}
 
-	inline void clear_constant(uint16_t slot)
-	{
-		ColumnVector *c = try_col(slot);
-		if (c != nullptr && c->is_constant())
-			c->InitializeFlat(c->ptype(), false);
-	}
-
-	void clear_constants()
-	{
-		for (ColumnVector &c : columns_)
-		{
-			if (c.is_active() && c.is_constant())
-				c.InitializeFlat(c.ptype(), false);
-		}
-	}
-
-	inline void set_null_constant(uint16_t slot, PhysicalType ptype)
-	{
-		col(slot).SetNullConstant(ptype);
-	}
-
 	inline void set_uint8_constant(uint16_t slot, uint8_t value, bool null_flag = false)
 	{
 		col(slot).SetUInt8Constant(value, null_flag);
@@ -710,11 +657,6 @@ public:
 		const ColumnVector *c = try_col(slot);
 		return c != nullptr && c->is_dictionary() && c->ptype() == PhysicalType::INT64;
 	}
-	inline bool has_double_dictionary(uint16_t slot) const noexcept
-	{
-		const ColumnVector *c = try_col(slot);
-		return c != nullptr && c->is_dictionary() && c->ptype() == PhysicalType::FLOAT64;
-	}
 	inline bool has_string_dictionary(uint16_t slot) const noexcept
 	{
 		const ColumnVector *c = try_col(slot);
@@ -725,33 +667,6 @@ public:
 	{
 		const ColumnVector *c = try_col(slot);
 		return c != nullptr ? c->dict_size() : 0;
-	}
-
-	inline uint16_t dictionary_source_slot(uint16_t slot) const noexcept
-	{
-		return slot;
-	}
-
-	inline const uint16_t *dictionary_indices(uint16_t slot) const noexcept
-	{
-		const ColumnVector *c = try_col(slot);
-		return c != nullptr ? c->dict_indices() : nullptr;
-	}
-
-	inline void clear_dictionary(uint16_t slot)
-	{
-		ColumnVector *c = try_col(slot);
-		if (c != nullptr && c->is_dictionary())
-			c->InitializeFlat(c->ptype(), false);
-	}
-
-	inline void clear_dictionaries()
-	{
-		for (ColumnVector &c : columns_)
-		{
-			if (c.is_active() && c.is_dictionary())
-				c.InitializeFlat(c.ptype(), false);
-		}
 	}
 
 	void set_dictionary(uint16_t slot,
@@ -786,12 +701,6 @@ public:
 									 uint16_t logical_n, uint16_t dict_size_in = 0)
 	{
 		set_dictionary(slot, PhysicalType::INT64, source_slot, indices, logical_n, dict_size_in);
-	}
-
-	inline void set_double_dictionary(uint16_t slot, uint16_t source_slot, const uint16_t *indices,
-									  uint16_t logical_n, uint16_t dict_size_in = 0)
-	{
-		set_dictionary(slot, PhysicalType::FLOAT64, source_slot, indices, logical_n, dict_size_in);
 	}
 
 	inline void set_string_dictionary(uint16_t slot, uint16_t source_slot, const uint16_t *indices,
@@ -943,11 +852,6 @@ public:
 			if (c->is_dictionary())
 				c->Flatten(n);
 		}
-	}
-
-	inline void materialize_dictionary(uint16_t slot)
-	{
-		materialize_dictionary_slot(slot, count);
 	}
 
 	void materialize_dictionaries()

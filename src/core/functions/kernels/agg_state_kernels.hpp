@@ -368,7 +368,6 @@ private:
  */
 struct DecimalSumStateOps {
 	static constexpr size_t kStateSize = 32;
-	static constexpr int64_t kAvgScaleFactor = 1000000000000LL;
 	static constexpr int64_t kFlagNaN = static_cast<int64_t>(UINT64_C(1) << 63);
 	static constexpr int64_t kFlagPosInf = static_cast<int64_t>(UINT64_C(1) << 62);
 	static constexpr int64_t kFlagNegInf = static_cast<int64_t>(UINT64_C(1) << 61);

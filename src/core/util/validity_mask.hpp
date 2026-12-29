@@ -92,14 +92,6 @@ struct alignas(64) ValidityMask {
 		all_valid = false;
 	}
 
-	inline void set_row_valid(uint16_t row, bool valid) noexcept
-	{
-		if (valid)
-			set_valid(row);
-		else
-			set_null(row);
-	}
-
 	inline void set_row_null(uint16_t row, bool is_null) noexcept
 	{
 		if (is_null)

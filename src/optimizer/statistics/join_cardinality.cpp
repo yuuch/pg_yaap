@@ -56,12 +56,6 @@ struct ExprAndColRootEqual {
 
 }  // namespace
 
-ColumnBindingKey
-RelationStatisticsHelper::FindEquivRoot(const RelationStats &stats, ColumnBindingKey key)
-{
-	return FindEquivRep(stats.equiv_parent, key);
-}
-
 void
 RelationStatisticsHelper::UnionEquiv(RelationStats &stats,
 									 ColumnBindingKey a,

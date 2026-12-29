@@ -97,7 +97,6 @@ struct HashAggSharedPayload
 	dsa_pointer distinct_partitions_dps_dp;    /* dsa_pointer[distinct_agg_count] */
 	dsa_pointer local_partitions_registry_dp;  /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer local_bypass_slabs_dp;         /* dsa_pointer[local_state_slot_count] */
-	dsa_pointer publication_dp;                /* YaapSegmentPublicationDirectory, optional */
 	pg_atomic_uint64 topn_bound_w0;
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 distinct_saw_input;
@@ -169,12 +168,6 @@ HashAggPartitionShift(uint32_t partition_mask) noexcept
 		tmp >>= 1;
 	}
 	return 64u - bits;
-}
-
-inline uint32_t
-HashAggPartitionIndex(uint64_t hash, uint32_t partition_mask) noexcept
-{
-	return static_cast<uint32_t>(hash >> HashAggPartitionShift(partition_mask)) & partition_mask;
 }
 
 }  /* namespace pipeline */

@@ -22,8 +22,6 @@ namespace pg_yaap {
 namespace pipeline {
 namespace tuple_ops_detail {
 
-inline constexpr int64_t kAvgNumericScaleFactor = 1000000000000LL;
-
 inline int64_t
 ReadInt64At(const uint8_t *row_ptr, uint32_t offset)
 {
@@ -64,12 +62,6 @@ ReadChunkSignedInt64(const PipelineChunk &chunk,
 		default:
 			return chunk.get_int64(slot, row_idx);
 	}
-}
-
-inline bool
-IsUninitializedStringAgg(const TdcStringRef &ref) noexcept
-{
-	return IsUninitializedTdcStringAgg(ref);
 }
 
 inline const yaap::core::AggregateFunction *

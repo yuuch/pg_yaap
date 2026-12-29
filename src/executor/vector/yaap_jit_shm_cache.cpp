@@ -947,37 +947,4 @@ pg_yaap_jit_shm_cache_abort_owned_claims() noexcept
 	}
 }
 
-bool
-pg_yaap_jit_shm_cache_get_stats(YaapJitShmCacheStats *out_stats) noexcept
-{
-	if (out_stats == nullptr)
-		return false;
-	YaapJitShmSegment *seg = ensure_shm_segment_attached(/*allow_create=*/true);
-	if (seg == nullptr || MyProc == nullptr)
-		return false;
-
-	volatile bool ok = false;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	PG_TRY();
-	{
-		LWLockAcquire(&seg->lock, LW_SHARED);
-		out_stats->hits = pg_atomic_read_u64(&seg->hits);
-		out_stats->misses = pg_atomic_read_u64(&seg->misses);
-		out_stats->stores = pg_atomic_read_u64(&seg->stores);
-		out_stats->single_flight_waits = pg_atomic_read_u64(&seg->single_flight_waits);
-		out_stats->ring_bytes_written = seg->ring_write_pos;
-		LWLockRelease(&seg->lock);
-		ok = true;
-	}
-	PG_CATCH();
-	{
-		release_seg_lock_if_held(seg);
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		ok = false;
-	}
-	PG_END_TRY();
-	return ok;
-}
-
 }  // namespace pg_yaap

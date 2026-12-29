@@ -496,11 +496,6 @@ PgEdgeCodec::PgTypeOidForLogicalType(const LogicalType &type) noexcept
 	}
 }
 
-Oid PgEdgeCodec::PgIntervalTypeOid() noexcept { return INTERVALOID; }
-Oid PgEdgeCodec::PgByteaTypeOid() noexcept { return BYTEAOID; }
-Oid PgEdgeCodec::PgDefaultCollationOid() noexcept { return DEFAULT_COLLATION_OID; }
-Oid PgEdgeCodec::PgCCollationOid() noexcept { return C_COLLATION_OID; }
-
 bool
 PgEdgeCodec::IsPgSingleByteCharType(Oid type_oid, int32 typmod) noexcept
 {
@@ -509,66 +504,6 @@ PgEdgeCodec::IsPgSingleByteCharType(Oid type_oid, int32 typmod) noexcept
 	if (type_oid != BPCHAROID || typmod < VARHDRSZ)
 		return false;
 	return (typmod - VARHDRSZ) == 1 && pg_database_encoding_max_length() == 1;
-}
-
-bool PgEdgeCodec::IsPgDateOid(Oid oid) noexcept { return oid == DATEOID; }
-bool PgEdgeCodec::IsPgTimestampOid(Oid oid) noexcept { return oid == TIMESTAMPOID; }
-bool PgEdgeCodec::IsPgTimestamptzOid(Oid oid) noexcept { return oid == TIMESTAMPTZOID; }
-bool PgEdgeCodec::IsPgTimeOid(Oid oid) noexcept { return oid == TIMEOID; }
-bool PgEdgeCodec::IsPgBoolOid(Oid oid) noexcept { return oid == BOOLOID; }
-bool PgEdgeCodec::IsPgInt2Oid(Oid oid) noexcept { return oid == INT2OID; }
-bool PgEdgeCodec::IsPgInt4Oid(Oid oid) noexcept { return oid == INT4OID; }
-bool PgEdgeCodec::IsPgInt8Oid(Oid oid) noexcept { return oid == INT8OID; }
-bool PgEdgeCodec::IsPgFloat4Oid(Oid oid) noexcept { return oid == FLOAT4OID; }
-bool PgEdgeCodec::IsPgFloat8Oid(Oid oid) noexcept { return oid == FLOAT8OID; }
-bool PgEdgeCodec::IsPgNumericOid(Oid oid) noexcept { return oid == NUMERICOID; }
-
-bool
-PgEdgeCodec::IsPgOidTypeOid(Oid oid) noexcept
-{
-	switch (oid)
-	{
-		case OIDOID:
-		case REGPROCOID:
-		case REGPROCEDUREOID:
-		case REGOPEROID:
-		case REGOPERATOROID:
-		case REGCLASSOID:
-		case REGTYPEOID:
-		case REGROLEOID:
-		case REGNAMESPACEOID:
-		case XIDOID:
-		case CIDOID:
-			return true;
-		default:
-			return false;
-	}
-}
-
-bool PgEdgeCodec::IsPgBpcharOid(Oid oid) noexcept { return oid == BPCHAROID; }
-bool PgEdgeCodec::IsPgCharOid(Oid oid) noexcept { return oid == CHAROID; }
-bool PgEdgeCodec::IsPgNameOid(Oid oid) noexcept { return oid == NAMEOID; }
-bool PgEdgeCodec::IsPgUuidOid(Oid oid) noexcept { return oid == UUIDOID; }
-
-bool
-PgEdgeCodec::IsPgVarlenaStringOid(Oid oid) noexcept
-{
-	return oid == BPCHAROID || oid == TEXTOID || oid == VARCHAROID;
-}
-
-int
-PgEdgeCodec::CompareTextDefaultCollation(const char *a,
-										 uint32_t alen,
-										 const char *b,
-										 uint32_t blen)
-{
-	const char *sa = a != nullptr ? a : "";
-	const char *sb = b != nullptr ? b : "";
-	return InvokePgKernelCall([&]() {
-		return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
-						  const_cast<char *>(sb), static_cast<int>(blen),
-						  DEFAULT_COLLATION_OID);
-	});
 }
 
 int
@@ -709,15 +644,6 @@ PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
 	if (ok)
 		out = converted;
 	return ok;
-}
-
-bool
-PgEdgeCodec::ConvertTextToDatum(const char *cstr,
-								const LogicalType &target_type,
-								int32 typmod,
-								Datum &out)
-{
-	return ConvertTextToDatumOid(cstr, PgTypeOidForLogicalType(target_type), typmod, out);
 }
 
 bool
@@ -998,44 +924,6 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 	}
 }
 
-bool
-PgEdgeCodec::ExtractConstantStringBytes(const char *cstr,
-										bool is_null,
-										Oid type_oid,
-										int32 typmod,
-										std::vector<char> &out_bytes)
-{
-	out_bytes.clear();
-	if (cstr == nullptr || is_null)
-		return false;
-	Datum datum = 0;
-	if (!ConvertTextToDatumOid(cstr, type_oid, typmod, datum))
-		return false;
-	if (type_oid == BPCHAROID || type_oid == TEXTOID || type_oid == VARCHAROID)
-	{
-		auto *raw = reinterpret_cast<text *>(DatumGetPointer(datum));
-		ScopedPallocPtr<text> raw_guard(raw);
-		ScopedPallocPtr<text> txt(
-			InvokePgKernelCall([&]() { return DatumGetTextPP(datum); }),
-			raw);
-		const char *ptr = VARDATA_ANY(txt.get());
-		const size_t len = VARSIZE_ANY_EXHDR(txt.get());
-		out_bytes.assign(ptr, ptr + len);
-		return true;
-	}
-	if (type_oid == NAMEOID)
-	{
-		ScopedPallocPtr<NameData> nm(DatumGetName(datum));
-		const char *ptr = NameStr(*nm.get());
-		const size_t len = strnlen(ptr, NAMEDATALEN);
-		out_bytes.assign(ptr, ptr + len);
-		return true;
-	}
-	const size_t len = std::strlen(cstr);
-	out_bytes.assign(cstr, cstr + len);
-	return true;
-}
-
 LogicalType
 PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 										int32 typmod,
@@ -1092,68 +980,6 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 			return LogicalType::Invalid();
 		default:
 			return LogicalType::Invalid();
-	}
-}
-
-PhysicalType
-PgEdgeCodec::ClassifyPgOidStorageType(Oid type_oid,
-									  int32 typmod,
-									  bool &out_is_single_byte_char,
-									  bool &out_is_decimal,
-									  bool &out_supported) noexcept
-{
-	out_is_single_byte_char = false;
-	out_is_decimal = false;
-	out_supported = true;
-	switch (type_oid)
-	{
-		case BOOLOID:
-			return PhysicalType::INT8;
-		case CHAROID:
-			out_is_single_byte_char = true;
-			return PhysicalType::INT8;
-		case INT2OID:
-			return PhysicalType::INT16;
-		case INT4OID:
-		case DATEOID:
-			return PhysicalType::INT32;
-		case OIDOID:
-			return PhysicalType::UINT32;
-		case INT8OID:
-		case TIMEOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-			return PhysicalType::INT64;
-		case FLOAT4OID:
-			return PhysicalType::FLOAT32;
-		case FLOAT8OID:
-			return PhysicalType::FLOAT64;
-		case NUMERICOID:
-		{
-			out_is_decimal = true;
-			uint8_t prec = 0;
-			int8_t scale = 0;
-			if (PgDecodeNumericTypmod(typmod, prec, scale) && prec > 18)
-				return PhysicalType::INT128;
-			return PhysicalType::INT64;
-		}
-		case BPCHAROID:
-			if (IsPgSingleByteCharType(type_oid, typmod))
-			{
-				out_is_single_byte_char = true;
-				return PhysicalType::INT8;
-			}
-			return PhysicalType::STRING;
-		case NAMEOID:
-		case TEXTOID:
-		case VARCHAROID:
-			return PhysicalType::STRING;
-		case INTERVALOID:
-		case TIMETZOID:
-			return PhysicalType::FIXED_BYTES;
-		default:
-			out_supported = false;
-			return PhysicalType::INT32;
 	}
 }
 

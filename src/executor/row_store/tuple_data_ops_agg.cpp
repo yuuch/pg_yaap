@@ -353,50 +353,6 @@ ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 	}
 }
 
-static void
-UpdateAggregatesBatchGroupedGeneric(const TupleDataLayout *layout,
-                                    uint8_t **row_ptrs,
-                                    const PipelineChunk &chunk,
-                                    const uint16_t *row_indices,
-                                    uint16_t count)
-{
-	PgVector<AggDelta> deltas(static_cast<size_t>(count));
-	uint16_t delta_slots[AGG_DELTA_HASH_SLOTS];
-	uint16_t delta_count = 0;
-	std::fill_n(delta_slots, AGG_DELTA_HASH_SLOTS, AGG_DELTA_EMPTY_SLOT);
-
-	for (uint16_t i = 0; i < count; ++i)
-	{
-		Assert(row_ptrs[i] != nullptr);
-		Assert(row_indices[i] < chunk.count);
-		const uintptr_t row_key = reinterpret_cast<uintptr_t>(row_ptrs[i]) >> 3;
-		uint16_t delta_idx = AGG_DELTA_EMPTY_SLOT;
-		uint16_t slot = static_cast<uint16_t>(row_key & (AGG_DELTA_HASH_SLOTS - 1));
-		for (;;)
-		{
-			const uint16_t existing = delta_slots[slot];
-			if (existing == AGG_DELTA_EMPTY_SLOT)
-			{
-				delta_idx = delta_count;
-				InitAggDelta(deltas[delta_idx], row_ptrs[i], layout->aggregate_count);
-				delta_slots[slot] = delta_idx;
-				++delta_count;
-				break;
-			}
-			if (deltas[existing].row_ptr == row_ptrs[i])
-			{
-				delta_idx = existing;
-				break;
-			}
-			slot = static_cast<uint16_t>((slot + 1) & (AGG_DELTA_HASH_SLOTS - 1));
-		}
-		AccumulateAggDelta(layout, deltas[delta_idx], chunk, row_indices[i]);
-	}
-
-	for (uint16_t i = 0; i < delta_count; ++i)
-		ApplyAggDelta(layout, deltas[i]);
-}
-
 template <bool UseGroupPtrs>
 static inline uint8_t *
 DenseSmallGroupRowPtr(uint8_t *tdc_base,
@@ -799,35 +755,6 @@ ResetAggregateOutputDecimalSpecial(const TupleDataLayout *layout, PipelineChunk 
 			 (aggs[a].input_flags & kTdcColFlagIsDecimal) != 0))
 			chunk.clear_dec_special_bit(static_cast<uint16_t>(layout->column_count + a));
 	}
-}
-
-void
-UpdateAggregatesBatch(const TupleDataLayout *layout,
-                      uint8_t **row_ptrs,
-                      const PipelineChunk &chunk,
-                      const uint16_t *row_indices,
-                      uint16_t count,
-                      TupleDataCollection *tdc,
-                      dsa_area *dsa,
-                      buffer::YaapBufferSharedState *buffer_state)
-{
-	Assert(layout != nullptr && row_ptrs != nullptr);
-	Assert(row_indices != nullptr);
-	Assert(count <= chunk.count);
-
-	if (DecimalAggInputMayHaveSpecial(layout, chunk))
-	{
-		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
-		return;
-	}
-	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
-	{
-		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregates(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
-		return;
-	}
-	UpdateAggregatesBatchGroupedGeneric(layout, row_ptrs, chunk, row_indices, count);
 }
 
 void

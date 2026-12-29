@@ -172,14 +172,6 @@ bool MatchGroupLayouts(const TupleDataLayout *row_layout,
                        const PipelineChunk &chunk,
                        uint16_t row_idx);
 
-void MatchGroupBatch(const TupleDataLayout *layout,
-                     const TupleDataCollection *tdc,
-                     const uint8_t *const *row_ptrs,
-                     const PipelineChunk &chunk,
-                     const uint16_t *row_indices,
-                     uint16_t count,
-                     bool *matches);
-
 /*
  * MatchGroupRow:
  *   Row-vs-row variant of MatchGroup. Returns true iff the group columns
@@ -218,15 +210,6 @@ void UpdateAggregates(const TupleDataLayout *layout,
                       TupleDataCollection *tdc = nullptr,
                       dsa_area *dsa = nullptr,
                       buffer::YaapBufferSharedState *buffer_state = nullptr);
-
-void UpdateAggregatesBatch(const TupleDataLayout *layout,
-                           uint8_t **row_ptrs,
-                           const PipelineChunk &chunk,
-                           const uint16_t *row_indices,
-                           uint16_t count,
-                           TupleDataCollection *tdc = nullptr,
-                           dsa_area *dsa = nullptr,
-                           buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 void UpdateAggregatesGather(const TupleDataLayout *layout,
                             uint8_t *tdc_base,

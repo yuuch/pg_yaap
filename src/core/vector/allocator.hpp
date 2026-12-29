@@ -37,8 +37,6 @@ inline constexpr uint32_t kMaxDataChunkStringBytes = 0x3fffffffu;
 inline constexpr size_t kTargetDataChunkStringBytes = 8u * 1024u * 1024u;
 /* Velox keepAtMostOneStringBuffer threshold (1 MiB) per string ColumnVector. */
 inline constexpr uint32_t kMaxRetainedColumnStringBufferBytes = 1u * 1024u * 1024u;
-/* Maximum byte arena capacity retained across ChunkByteArena::release_if_oversized(). */
-inline constexpr size_t kMaxRetainedChunkStringArenaBytes = 4u * 1024u * 1024u;
 /* Threshold (16 MiB) above which ChunkByteArena stops 2x capacity doubling. */
 inline constexpr size_t kChunkArenaLinearGrowthThreshold = 16u * 1024u * 1024u;
 
@@ -355,18 +353,6 @@ public:
 	bool empty() const noexcept { return size_ == 0; }
 	void clear() noexcept { size_ = 0; }
 
-	void release_if_oversized(size_t max_retained_bytes) noexcept
-	{
-		size_ = 0;
-		if (__builtin_expect(capacity_ > max_retained_bytes && data_ != nullptr, 0))
-		{
-			const ChunkAllocatorOps *use_ops = (ops_ != nullptr) ? ops_ : GetDefaultChunkAllocatorOps();
-			use_ops->free_ptr(context_, data_);
-			data_ = nullptr;
-			capacity_ = 0;
-		}
-	}
-
 	static size_t compute_next_capacity(size_t current_cap, size_t required) noexcept
 	{
 		if (required <= kChunkArenaLinearGrowthThreshold)
@@ -413,30 +399,6 @@ public:
 		if (new_size > capacity_)
 			reserve(new_size);
 		size_ = new_size;
-	}
-
-	void shrink_to_fit()
-	{
-		const ChunkAllocatorOps *use_ops = (ops_ != nullptr) ? ops_ : GetDefaultChunkAllocatorOps();
-		if (size_ == 0)
-		{
-			if (data_ != nullptr)
-			{
-				use_ops->free_ptr(context_, data_);
-				data_ = nullptr;
-				capacity_ = 0;
-			}
-			return;
-		}
-		if (size_ < capacity_)
-		{
-			void *ctx = (context_ != nullptr) ? context_ : use_ops->capture_context();
-			char *next = static_cast<char *>(use_ops->alloc_aligned(ctx, size_, sizeof(void *), false));
-			std::memcpy(next, data_, size_);
-			use_ops->free_ptr(context_, data_);
-			data_ = next;
-			capacity_ = size_;
-		}
 	}
 
 	void append(const char *src, size_t len)

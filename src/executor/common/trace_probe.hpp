@@ -363,16 +363,6 @@ void YaapTraceRecordDurationImpl(YaapTraceEventType event_type,
                                  uint64_t arg,
                                  YaapTraceWaitKind wait_kind = YaapTraceWaitKind::NONE) noexcept;
 
-/* Wall-only overload kept for synthetic/manual duration recording (tests). */
-void YaapTraceRecordDurationWallImpl(YaapTraceEventType event_type,
-                                     YaapTraceCategory category,
-                                     uint32_t pipeline_id,
-                                     uint32_t task_id,
-                                     uint64_t begin_ns,
-                                     uint64_t end_ns,
-                                     uint64_t arg,
-                                     YaapTraceWaitKind wait_kind = YaapTraceWaitKind::NONE) noexcept;
-
 inline void
 YaapTraceInstant(YaapTraceEventType event_type,
                  YaapTraceCategory category = YaapTraceCategory::EXECUTION,
@@ -382,20 +372,6 @@ YaapTraceInstant(YaapTraceEventType event_type,
 {
 	if (unlikely(YaapTraceIsEnabled()))
 		YaapTraceRecordInstantImpl(event_type, category, pipeline_id, task_id, arg);
-}
-
-inline void
-YaapTraceDuration(YaapTraceEventType event_type,
-                  YaapTraceCategory category,
-                  uint32_t pipeline_id,
-                  uint32_t task_id,
-                  uint64_t begin_ns,
-                  uint64_t end_ns,
-                  uint64_t arg = 0) noexcept
-{
-	if (unlikely(YaapTraceIsEnabled()))
-		YaapTraceRecordDurationWallImpl(event_type, category, pipeline_id, task_id,
-		                                begin_ns, end_ns, arg);
 }
 
 /*
@@ -477,10 +453,8 @@ public:
 		YaapTraceEnd(&scope_);
 	}
 
-	void SetArg(uint64_t arg) noexcept { scope_.arg = arg; }
 	void Finish() noexcept { YaapTraceEnd(&scope_); }
 	void Finish(uint64_t arg) noexcept { YaapTraceEnd(&scope_, arg); }
-	void Cancel() noexcept { scope_.active = false; }
 
 	YaapTraceScoped(const YaapTraceScoped &) = delete;
 	YaapTraceScoped &operator=(const YaapTraceScoped &) = delete;

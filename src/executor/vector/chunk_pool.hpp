@@ -102,10 +102,6 @@ public:
 	}
 
 	uint32_t Size() const { return static_cast<uint32_t>(chunks_.size()); }
-	uint32_t LeasedCount() const
-	{
-		return static_cast<uint32_t>(chunks_.size() - free_slots_.size());
-	}
 
 private:
 	MemoryContext mcxt_;

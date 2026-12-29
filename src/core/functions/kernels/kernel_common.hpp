@@ -44,12 +44,6 @@ PropagateUnaryNullsKnown(EvalValidityMask *out_v,
 }
 
 inline void
-PropagateUnaryNulls(EvalValidityMask *out_v, const EvalValidityMask *in_v, uint16_t count) noexcept
-{
-	PropagateUnaryNullsKnown(out_v, in_v, ColumnHasNulls(in_v, count), count);
-}
-
-inline void
 PropagateBinaryNullsKnown(EvalValidityMask *out_v,
 						const EvalValidityMask *l_v,
 						bool l_has,
@@ -73,25 +67,6 @@ PropagateBinaryNullsKnown(EvalValidityMask *out_v,
 		return;
 	}
 	out_v->combine_and(*l_v, *r_v, count);
-}
-
-inline void
-PropagateBinaryNulls(EvalValidityMask *out_v,
-					 const EvalValidityMask *l_v,
-					 const EvalValidityMask *r_v,
-					 uint16_t count,
-					 bool &any_null_out) noexcept
-{
-	if (count == 0)
-	{
-		any_null_out = false;
-		out_v->set_all_valid();
-		return;
-	}
-	const bool l_has = ColumnHasNulls(l_v, count);
-	const bool r_has = ColumnHasNulls(r_v, count);
-	any_null_out = l_has || r_has;
-	PropagateBinaryNullsKnown(out_v, l_v, l_has, r_v, r_has, count);
 }
 
 inline uint16_t
@@ -435,22 +410,6 @@ CopyActiveRowsForSelect(const EvalCtx &ctx, const EvalBatch &batch, uint16_t *ou
 	for (uint16_t r = 0; r < n; ++r)
 		out_sel[r] = r;
 	return n;
-}
-
-inline void
-WriteOutBool(EvalBatchArena &arena,
-			 const StepOperand &out,
-			 uint16_t row,
-			 bool value)
-{
-	const uint8_t b = value ? 1u : 0u;
-	switch (out.BankType())
-	{
-		case PhysicalType::INT8:  arena.EnsureUInt8Slot(out.slot)[row] = b; break;
-		case PhysicalType::INT32: arena.EnsureInt32Slot(out.slot)[row] = static_cast<int32_t>(b); break;
-		case PhysicalType::INT64: arena.EnsureInt64Slot(out.slot)[row] = static_cast<int64_t>(b); break;
-		default:                  arena.EnsureUInt8Slot(out.slot)[row] = b; break;
-	}
 }
 
 inline void
