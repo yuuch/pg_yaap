@@ -9482,7 +9482,7 @@ TestOptimizerVerificationAndPassControls()
 		expect_verify_throws(*delim);
 	}
 
-	/* 7. Unresolved LogicalDependentJoin rejected by default, allowed with allow_dependent_joins=true */
+	/* 7. Unresolved LogicalDependentJoin rejected at Executable level, allowed at Always level */
 	{
 		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
 		dep->children.push_back(make_get(60, "outer_t", 1));
@@ -9490,7 +9490,7 @@ TestOptimizerVerificationAndPassControls()
 		expect_verify_throws(*dep);
 
 		LogicalPlanVerifyOptions allow_dep;
-		allow_dep.allow_dependent_joins = true;
+		allow_dep.level = yaap::InvariantLevel::Always;
 		VerifyLogicalPlan(*dep, "allow_dep_join", allow_dep);
 	}
 

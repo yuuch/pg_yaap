@@ -15,6 +15,8 @@ All `pg_yaap` runtime GUCs are registered in [`src/postgres/extension/guc.c`](..
 | `pg_yaap.global_memory_limit` | `int` | `0` | `0` or `64`–`INT_MAX / 1024` | MB | `PGC_SUSET` | Instance-wide shared breaker memory ceiling enforced atomically across all concurrent YAAP queries via PostgreSQL DSM Registry (`0` disables instance-wide capping). |
 | `pg_yaap.trace_mode` | `enum` | `off` | `off` / `basic` / `detail` | — | `PGC_USERSET` | Cross-platform Execution Trace & Profiling mode: `off` disables tracing, `basic` records task/pipeline wall + thread CPU time and process `getrusage` (1 MB per-process ring), `detail` additionally records coarse-grained spill/eviction/lock/backpressure wait events (4 MB per-process ring). |
 | `pg_yaap.trace_output_dir` | `string` | `""` | Absolute server path, no `..`, `< MAXPGPATH - 96` | — | `PGC_SUSET` | Server-side directory for exported Perfetto Chrome Trace JSON files (requires superuser or `pg_write_server_files`). |
+| `pg_yaap.verify_optimizer` | `bool` | `off` | `on` / `off` | — | `PGC_USERSET` | Enables per-pass logical/physical plan invariant verification (also active automatically in debug builds without `NDEBUG`) and normalization oscillation/convergence assertions; toggling invalidates cached prepared plans. |
+| `pg_yaap.disabled_optimizers` | `string` | `""` | Comma-separated `LogicalOptimizer` pass names, `all`, `none`, or `cse` alias (case-insensitive) | — | `PGC_USERSET` | Skips the named `LogicalOptimizer` passes (`all` disables all 23 passes; `none` or `""` enables all; `cse` aliases `common_subplan_elimination`). Validated by a GUC check hook; changing the value invalidates cached prepared plans. |
 
 ## Diagnostics & Memory Interaction
 

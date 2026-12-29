@@ -663,8 +663,7 @@ VerifyNode(const LogicalOperator &op,
 			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalJoin expects two non-null children");
-			const bool allow_dep =
-				ctx.opts.allow_dependent_joins || ctx.opts.level == InvariantLevel::Always;
+			const bool allow_dep = (ctx.opts.level == InvariantLevel::Always);
 			if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || join.dependent) &&
 				!allow_dep)
 			{

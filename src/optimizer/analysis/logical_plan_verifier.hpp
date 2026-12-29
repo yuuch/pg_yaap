@@ -25,7 +25,6 @@ enum class InvariantLevel : uint8_t {
 
 struct LogicalPlanVerifyOptions {
 	InvariantLevel level = InvariantLevel::Executable;
-	bool allow_dependent_joins = false;
 	bool check_types = true;
 };
 

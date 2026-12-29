@@ -494,17 +494,19 @@ pg_yaap_validate_disabled_optimizers_csv(const char *csv,
 										 char *err_token_buf,
 										 size_t err_token_buf_len)
 {
-	if (err_token_buf != nullptr && err_token_buf_len > 0)
-		err_token_buf[0] = '\0';
-	if (csv == nullptr || csv[0] == '\0')
-		return true;
-	uint64_t mask = 0;
-	std::string bad_token;
-	if (yaap::ParseDisabledOptimizers(csv, mask, bad_token))
-		return true;
-	if (err_token_buf != nullptr && err_token_buf_len > 0)
-		std::snprintf(err_token_buf, err_token_buf_len, "%s", bad_token.c_str());
-	return false;
+	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
+		if (err_token_buf != nullptr && err_token_buf_len > 0)
+			err_token_buf[0] = '\0';
+		if (csv == nullptr || csv[0] == '\0')
+			return true;
+		uint64_t mask = 0;
+		std::string bad_token;
+		if (yaap::ParseDisabledOptimizers(csv, mask, bad_token))
+			return true;
+		if (err_token_buf != nullptr && err_token_buf_len > 0)
+			std::snprintf(err_token_buf, err_token_buf_len, "%s", bad_token.c_str());
+		return false;
+	});
 }
 
 bool

@@ -160,6 +160,9 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 	 * live CASE/boolean expressions that reference scalar subqueries.
 	 */
 	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/true);
+	if (!plan) {
+		return nullptr;
+	}
 
 	CardinalityEstimator cardinality_estimator(stats_provider_);
 	std::unordered_set<LogicalPlanSignature, LogicalPlanSignatureHash> seen_signatures;
@@ -167,12 +170,20 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 	seen_signatures.insert(prev_sig);
 	bool converged = false;
 	for (size_t iteration = 0; iteration < MAX_PLANNER_NORMALIZATION_ROUNDS; ++iteration) {
+		if (!plan) {
+			converged = true;
+			break;
+		}
 		bool iteration_changed = false;
 		(void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);
 		FoldConstantNullExpressionsInPlan(plan.get());
 		PruneConstantOrderKeysInPlan(plan);
 		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
 		plan = PruneUnusedColumnsInPlan(std::move(plan));
+		if (!plan) {
+			converged = true;
+			break;
+		}
 		cardinality_estimator.Estimate(*plan);
 
 		std::map<BindingKey, ColumnBinding> lifted_replacements;
@@ -193,8 +204,12 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		}
 		if (prep_changed || !lifted_replacements.empty() || bound_changed) {
 			plan = PruneUnusedColumnsInPlan(std::move(plan));
+			if (!plan) {
+				converged = true;
+				break;
+			}
 			cardinality_estimator.Estimate(*plan);
-			if (plan && ShouldVerify()) {
+			if (ShouldVerify()) {
 				LogicalPlanVerifyOptions opts{};
 				opts.level = InvariantLevel::Always;
 				VerifyLogicalPlan(*plan, "LogicalPlanner::PrepareDependentJoins", opts);
@@ -203,7 +218,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
 		RunSubqueryCleanupLoop(plan, iteration_changed);
-		if (!iteration_changed) {
+		if (!iteration_changed || !plan) {
 			converged = true;
 			break;
 		}
