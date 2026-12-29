@@ -104,10 +104,8 @@ GetJoinConditionPushPolicy(const LogicalOperator &join_plan)
 			 !dep.has_branch_guard);
 		return {push_left, true, false};
 	}
-	if (false)
-		return {};
 
-	const auto &join = static_cast<const LogicalComparisonJoin &>(join_plan);
+	const auto &join = dep;
 	if (join.null_keys_match)
 		return {false, false, false};
 	switch (join.join_type)

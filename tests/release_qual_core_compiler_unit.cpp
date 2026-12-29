@@ -11144,6 +11144,228 @@ TestOptimizerCorrectnessAuditFixes()
 	}
 }
 
+static void
+TestPr274To276ReviewFixRegressions()
+{
+	using namespace yaap;
+	auto &freg = FunctionRegistry::Instance();
+
+	auto make_get = [](size_t tid, const std::string &name, size_t ncols = 2, uint64_t card = 100) {
+		auto g = std::make_unique<LogicalGet>(TableIndex{tid}, static_cast<uint32_t>(9800 + tid), name);
+		g->estimated_cardinality = card;
+		for (size_t i = 0; i < ncols; ++i)
+		{
+			g->output_names.push_back("c" + std::to_string(i));
+			g->output_types.push_back(ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(ProjectionIndex{i});
+		}
+		return g;
+	};
+
+	auto make_native_eq = [&](size_t lt, size_t lc, size_t rt, size_t rc) {
+		auto cmp = MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{lt}, ProjectionIndex{lc}}, "l", "c0", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{rt}, ProjectionIndex{rc}}, "r", "c0", LogicalType::Integer()));
+		cmp->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ));
+		return cmp;
+	};
+
+	/* 1. PruneDanglingSemiReferences must NOT downgrade a CorrelationMode::DELIM
+	 *    JOIN_INNER with empty conditions into LogicalCrossProduct. */
+	{
+		auto cp = std::make_unique<LogicalCrossProduct>();
+		cp->children.push_back(make_get(1, "semi_a", 2, 100));
+		cp->children.push_back(make_get(2, "semi_b", 2, 100));
+
+		auto semi = std::make_unique<LogicalComparisonJoin>(JOIN_SEMI);
+		semi->conditions.push_back(make_native_eq(1, 0, 3, 0));
+		semi->children.push_back(std::move(cp));
+		semi->children.push_back(make_get(3, "semi_r", 2, 10));
+
+		auto dg = std::make_unique<LogicalDelimGet>(TableIndex{4});
+		dg->correlated_columns = {ColumnBinding{TableIndex{4}, ProjectionIndex{0}}};
+		dg->outer_bindings = {ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+		dg->output_names = {"c0"};
+		dg->output_types = {LogicalType::Integer()};
+
+		auto delim_ij = std::make_unique<LogicalComparisonJoin>(JOIN_INNER, CorrelationMode::DELIM);
+		delim_ij->correlated_columns = {ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+		delim_ij->children.push_back(std::move(semi));
+		delim_ij->children.push_back(std::move(dg));
+
+		JoinOrderOptimizer joo(nullptr);
+		auto out = joo.Optimize(std::move(delim_ij));
+		assert(out != nullptr && out->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *out_j = static_cast<const LogicalComparisonJoin *>(out.get());
+		assert(out_j->IsCorrelated());
+		assert(out_j->correlation_mode == CorrelationMode::DELIM);
+		assert(out_j->join_type == JOIN_INNER);
+	}
+
+	/* 2. SingleJoinPlacement: inner_is_plain_inner_join must reject CorrelationMode::DELIM
+	 *    even when null_keys_match == false, so a throwing filter is NOT pushed onto the left
+	 *    arm of a has_branch_guard DELIM JOIN_INNER. */
+	{
+		auto dg = std::make_unique<LogicalDelimGet>(TableIndex{12});
+		dg->correlated_columns = {ColumnBinding{TableIndex{12}, ProjectionIndex{0}}};
+		dg->outer_bindings = {ColumnBinding{TableIndex{11}, ProjectionIndex{0}}};
+		dg->output_names = {"c0"};
+		dg->output_types = {LogicalType::Integer()};
+		dg->estimated_cardinality = 50;
+
+		auto inner_delim = std::make_unique<LogicalComparisonJoin>(JOIN_INNER, CorrelationMode::DELIM);
+		inner_delim->has_branch_guard = true;
+		inner_delim->null_keys_match = false;
+		inner_delim->correlated_columns = {ColumnBinding{TableIndex{11}, ProjectionIndex{0}}};
+		inner_delim->conditions.push_back(make_native_eq(11, 0, 12, 0));
+		inner_delim->children.push_back(make_get(11, "sjp_lhs", 2, 100));
+		inner_delim->children.push_back(std::move(dg));
+
+		auto sj = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
+		sj->children.push_back(std::move(inner_delim));
+		sj->children.push_back(make_get(13, "sjp_single_rhs", 1, 1));
+
+		auto div_expr = std::make_unique<BoundFunctionExpression>("/");
+		div_expr->return_type = LogicalType::Integer();
+		div_expr->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div32",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_expr->children.push_back(
+			std::make_unique<BoundConstantExpression>(Value::Integer(100)));
+		div_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{11}, ProjectionIndex{1}}, "sjp_lhs", "c1", LogicalType::Integer()));
+		auto throwing_cmp = MakeBoundComparison(
+			">",
+			std::move(div_expr),
+			std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+
+		auto flt = std::make_unique<LogicalFilter>();
+		flt->expressions.push_back(std::move(throwing_cmp));
+		flt->children.push_back(std::move(sj));
+
+		SingleJoinPlacement sjp;
+		auto out = sjp.Optimize(std::move(flt));
+		assert(out != nullptr);
+		/* Find the DELIM JOIN_INNER and confirm its left child is still the bare LogicalGet
+		 * (the throwing filter was NOT pushed below the branch-guarded DELIM join). */
+		const LogicalComparisonJoin *found_delim = nullptr;
+		std::vector<const LogicalOperator *> st{out.get()};
+		while (!st.empty())
+		{
+			const LogicalOperator *cur = st.back();
+			st.pop_back();
+			if (!cur)
+				continue;
+			if (cur->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+			{
+				const auto *j = static_cast<const LogicalComparisonJoin *>(cur);
+				if (j->correlation_mode == CorrelationMode::DELIM)
+				{
+					found_delim = j;
+					break;
+				}
+			}
+			for (const auto &ch : cur->children)
+				st.push_back(ch.get());
+		}
+		assert(found_delim != nullptr);
+		assert(found_delim->children[0]->type == LogicalOperatorType::LOGICAL_GET);
+	}
+
+	/* 3. CloneExpressionWithLeafRewrite (via CloneExpressionWithBindingReplacements):
+	 *    (a) throws InternalPlanInvariantException when BoundSubqueryExpression has a live subquery_plan;
+	 *    (b) preserves return_type and subplan_semantic_key when subquery_plan == nullptr. */
+	{
+		std::map<BindingKey, ColumnBinding> empty_rep;
+
+		BoundSubqueryExpression live_subq(1, "live_subq");
+		live_subq.return_type = LogicalType::Bigint();
+		live_subq.subplan_semantic_key = "sem_key_live";
+		live_subq.subquery_plan = make_get(20, "subq_rel", 1, 5);
+		bool threw = false;
+		try
+		{
+			(void) CloneExpressionWithBindingReplacements(&live_subq, empty_rep);
+		}
+		catch (const InternalPlanInvariantException &)
+		{
+			threw = true;
+		}
+		assert(threw);
+
+		BoundSubqueryExpression detached_subq(2, "detached_subq");
+		detached_subq.return_type = LogicalType::Bigint();
+		detached_subq.subplan_semantic_key = "sem_key_detached";
+		auto cloned = CloneExpressionWithBindingReplacements(&detached_subq, empty_rep);
+		assert(cloned != nullptr && cloned->type == ExpressionType::BOUND_SUBQUERY);
+		const auto *cloned_subq = static_cast<const BoundSubqueryExpression *>(cloned.get());
+		assert(cloned_subq->return_type == LogicalType::Bigint());
+		assert(cloned_subq->subplan_semantic_key == "sem_key_detached");
+	}
+
+	/* 4. CorrelatedAggregateReuse must refuse to rewrite when outer_join or inner_join
+	 *    is correlated or has null_keys_match = true. */
+	{
+		const auto max_fn = AggregateRegistry::Instance().Resolve(
+			"max", {LogicalType::Integer()}, false, LogicalType::Integer());
+
+		auto build_plan = [&](bool outer_null_keys_match) {
+			auto outer_a = make_get(30, "car_a", 2, 50);
+			auto outer_d = make_get(31, "car_d", 2, 50);
+			auto outer_ij = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			outer_ij->null_keys_match = outer_null_keys_match;
+			outer_ij->conditions.push_back(make_native_eq(31, 0, 30, 0));
+			outer_ij->children.push_back(std::move(outer_a));
+			outer_ij->children.push_back(std::move(outer_d));
+
+			auto inner_d = make_get(32, "car_d", 2, 50);
+			inner_d->relid = 9831u;
+			auto dg = std::make_unique<LogicalDelimGet>(TableIndex{33});
+			dg->correlated_columns = {ColumnBinding{TableIndex{33}, ProjectionIndex{0}}};
+			dg->outer_bindings = {ColumnBinding{TableIndex{30}, ProjectionIndex{0}}};
+			dg->output_names = {"c0"};
+			dg->output_types = {LogicalType::Integer()};
+
+			auto inner_ij = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			inner_ij->conditions.push_back(make_native_eq(32, 0, 33, 0));
+			inner_ij->children.push_back(std::move(inner_d));
+			inner_ij->children.push_back(std::move(dg));
+
+			auto agg = std::make_unique<LogicalAggregate>(TableIndex{34}, TableIndex{35});
+			agg->group_names = {"c0"};
+			agg->groups.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{32}, ProjectionIndex{0}}, "car_d", "c0", LogicalType::Integer()));
+			agg->aggregate_names = {"mx"};
+			auto mx = std::make_unique<BoundAggregateExpression>("max", max_fn, false, LogicalType::Integer());
+			mx->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{32}, ProjectionIndex{1}}, "car_d", "c1", LogicalType::Integer()));
+			agg->expressions.push_back(std::move(mx));
+			agg->children.push_back(std::move(inner_ij));
+
+			auto dm = std::make_unique<LogicalComparisonJoin>(JOIN_MARK, CorrelationMode::DELIM);
+			dm->mark_index = TableIndex{36};
+			dm->convert_mark_to_semi = false;
+			dm->correlated_columns = {ColumnBinding{TableIndex{30}, ProjectionIndex{0}}};
+			dm->conditions.push_back(make_native_eq(30, 0, 34, 0));
+			dm->conditions.push_back(make_native_eq(31, 1, 35, 0));
+			dm->children.push_back(std::move(outer_ij));
+			dm->children.push_back(std::move(agg));
+			return dm;
+		};
+
+		CorrelatedAggregateReuse car;
+		auto blocked = car.Optimize(build_plan(/*outer_null_keys_match=*/true));
+		assert(blocked != nullptr && blocked->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const LogicalComparisonJoin *>(blocked.get())->join_type == JOIN_MARK);
+	}
+}
+
 }  // namespace
 
 int
@@ -11184,6 +11406,7 @@ main()
 	TestOptimizerAuditR3PassFrameworkAndPhysicalPipeline();
 	TestOptimizerAuditReviewFixes();
 	TestOptimizerCorrectnessAuditFixes();
+	TestPr274To276ReviewFixRegressions();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

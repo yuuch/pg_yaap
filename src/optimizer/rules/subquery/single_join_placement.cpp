@@ -599,7 +599,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		CollectOutputTables(inner_op->children[1].get(), inner_right_tables);
 		const bool inner_is_plain_inner_join =
 			inner_is_join &&
-			!static_cast<const LogicalComparisonJoin *>(inner_op)->IsDependent() &&
+			!static_cast<const LogicalComparisonJoin *>(inner_op)->IsCorrelated() &&
 			!static_cast<const LogicalComparisonJoin *>(inner_op)->null_keys_match &&
 			static_cast<const LogicalComparisonJoin *>(inner_op)->join_type == JOIN_INNER;
 		if (inner_is_plain_inner_join)

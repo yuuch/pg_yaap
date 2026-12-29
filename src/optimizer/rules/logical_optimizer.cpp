@@ -332,6 +332,14 @@ LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 		return true;
 	}
 	if (!rule_changed) {
+		if (ShouldVerify()) {
+			const LogicalPlanSignature check_sig = ComputeLogicalPlanSignature(*plan);
+			if (!(check_sig == current_sig)) {
+				throw InternalPlanInvariantException(
+					std::string("LogicalOptimizer [") + OptimizerPassName(pass) +
+					"]: rule reported changed=false after mutating plan");
+			}
+		}
 		return false;
 	}
 	const LogicalPlanSignature after_sig = ComputeLogicalPlanSignature(*plan);

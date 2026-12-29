@@ -351,9 +351,9 @@ PruneDanglingSemiReferences(
 			hidden_tables.insert(semi_right_tables.begin(), semi_right_tables.end());
 			return hidden_tables;
 		}
-		if (join->join_type == JOIN_INNER)
+		if (!join->IsCorrelated() && join->join_type == JOIN_INNER)
 			RemoveFiltersReferencing(join->conditions, hidden_tables);
-		if (join->join_type == JOIN_INNER && join->conditions.empty()) {
+		if (!join->IsCorrelated() && join->join_type == JOIN_INNER && join->conditions.empty()) {
 			auto cross_product = std::make_unique<LogicalCrossProduct>();
 			cross_product->children = std::move(plan->children);
 			cross_product->estimated_cardinality = SaturatingCardinalityMul(

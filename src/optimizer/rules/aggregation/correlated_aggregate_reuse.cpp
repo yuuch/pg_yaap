@@ -92,8 +92,11 @@ TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator> &root,
 		return false;
 	}
 	auto *outer_join = static_cast<LogicalComparisonJoin *>(left_body);
-	if (outer_join->join_type != JOIN_INNER || outer_join->conditions.size() != 1)
+	if (outer_join->IsCorrelated() || outer_join->null_keys_match ||
+		outer_join->join_type != JOIN_INNER || outer_join->conditions.size() != 1)
+	{
 		return false;
+	}
 	const BoundColumnRefExpression *outer_lhs = nullptr;
 	const BoundColumnRefExpression *outer_rhs = nullptr;
 	if (!ExtractSimpleEquality(outer_join->conditions[0].get(), outer_lhs, outer_rhs))
@@ -188,8 +191,11 @@ TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator> &root,
 		return false;
 	}
 	auto *inner_join = static_cast<LogicalComparisonJoin *>(inner_join_slot->get());
-	if (inner_join->join_type != JOIN_INNER || inner_join->conditions.size() != 1)
+	if (inner_join->IsCorrelated() || inner_join->null_keys_match ||
+		inner_join->join_type != JOIN_INNER || inner_join->conditions.size() != 1)
+	{
 		return false;
+	}
 
 	LogicalGet *inner_get = nullptr;
 	LogicalDelimGet *delim_get = nullptr;
