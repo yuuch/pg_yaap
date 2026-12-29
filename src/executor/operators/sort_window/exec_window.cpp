@@ -510,6 +510,85 @@ ExecWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 		ctx.mcxt, ctx.mcxt, ctx.dsa, global.payload, ResolveWindowBufferState(ctx));
 }
 
+/* Write precomputed window function outputs for row `idx` into `out[dst_row]`. */
+static void
+WriteWindowFuncOutputs(PipelineChunk &out,
+                       uint16_t dst_row,
+                       const WindowGlobalSourceState &global,
+                       const PgVector<WindowFuncOutputCol> &func_outputs,
+                       size_t idx)
+{
+	for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+	{
+		const WindowFuncDesc &wf = global.window_funcs[w];
+		const auto &fo = func_outputs[w];
+		const uint16_t slot = wf.out_chunk_slot;
+		if (dst_row == 0)
+		{
+			out.ensure_column(slot, wf.out_storage_phys);
+			/* A new output chunk: no special value until a row writes one. */
+			if (wf.out_is_decimal != 0)
+				out.clear_dec_special_bit(slot);
+		}
+		const uint8_t is_null = fo.nulls[idx];
+		out.set_row_null(slot, dst_row, is_null != 0);
+		const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+		if (is_null)
+		{
+			if (out_bank == yaap::core::PhysicalType::INT128)
+				out.int128_col(slot)[dst_row] = WideIntFromInt64(0);
+			else if (out_bank == yaap::core::PhysicalType::STRING)
+				out.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
+			continue;
+		}
+		if (wf.out_is_decimal != 0 &&
+			(out_bank == yaap::core::PhysicalType::INT128 ||
+			 out_bank == yaap::core::PhysicalType::INT64) &&
+			yaap::core::IsDecimalSpecial(fo.wide_vals[idx]))
+			out.set_dec_may_have_special(slot);
+		switch (out_bank)
+		{
+			case yaap::core::PhysicalType::INT8:
+				out.uint8_col(slot)[dst_row] = static_cast<uint8_t>(fo.int64_vals[idx]);
+				break;
+			case yaap::core::PhysicalType::INT16:
+				out.int16_col(slot)[dst_row] = static_cast<int16_t>(fo.int64_vals[idx]);
+				break;
+			case yaap::core::PhysicalType::INT32:
+				out.int32_col(slot)[dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
+				break;
+			case yaap::core::PhysicalType::UINT32:
+				out.uint32_col(slot)[dst_row] = static_cast<uint32_t>(fo.int64_vals[idx]);
+				break;
+			case yaap::core::PhysicalType::INT64:
+				out.int64_col(slot)[dst_row] = (wf.out_is_decimal != 0)
+					? WindowDecimalTo64(fo.wide_vals[idx])
+					: fo.int64_vals[idx];
+				break;
+			case yaap::core::PhysicalType::INT128:
+				out.int128_col(slot)[dst_row] = (wf.out_is_decimal != 0)
+					? WindowDecimal128(fo.wide_vals[idx])
+					: fo.wide_vals[idx];
+				break;
+			case yaap::core::PhysicalType::FLOAT32:
+				out.float32_col(slot)[dst_row] = static_cast<float>(fo.double_vals[idx]);
+				break;
+			case yaap::core::PhysicalType::FLOAT64:
+				out.double_col(slot)[dst_row] = fo.double_vals[idx];
+				break;
+			case yaap::core::PhysicalType::STRING:
+			{
+				const auto &sv = fo.str_vals[idx];
+				out.string_col(slot)[dst_row] = out.store_column_string_bytes(slot, sv.first, sv.second);
+				break;
+			}
+			default:
+				out.int64_col(slot)[dst_row] = fo.int64_vals[idx];
+				break;
+		}
+	}
+}
+
 SourceResultType
 ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 {
@@ -880,75 +959,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			const uint16_t dst_row = out.count++;
 			const WindowRowPtr &rp = local.rows[idx];
 			Gather(layout, rp.tdc, rp.row, out, dst_row);
-			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
-			{
-				const WindowFuncDesc &wf = global.window_funcs[w];
-				const auto &fo = local.func_outputs[w];
-				const uint16_t slot = wf.out_chunk_slot;
-				if (dst_row == 0)
-				{
-					out.ensure_column(slot, wf.out_storage_phys);
-					/* A new output chunk: no special value until a row writes one. */
-					if (wf.out_is_decimal != 0)
-						out.clear_dec_special_bit(slot);
-				}
-				const uint8_t is_null = fo.nulls[idx];
-				out.set_row_null(slot, dst_row, is_null != 0);
-				const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
-				if (is_null)
-				{
-					if (out_bank == yaap::core::PhysicalType::INT128)
-						out.int128_col(slot)[dst_row] = WideIntFromInt64(0);
-					else if (out_bank == yaap::core::PhysicalType::STRING)
-						out.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
-					continue;
-				}
-				if (wf.out_is_decimal != 0 &&
-					(out_bank == yaap::core::PhysicalType::INT128 ||
-					 out_bank == yaap::core::PhysicalType::INT64) &&
-					yaap::core::IsDecimalSpecial(fo.wide_vals[idx]))
-					out.set_dec_may_have_special(slot);
-				switch (out_bank)
-				{
-					case yaap::core::PhysicalType::INT8:
-						out.uint8_col(slot)[dst_row] = static_cast<uint8_t>(fo.int64_vals[idx]);
-						break;
-					case yaap::core::PhysicalType::INT16:
-						out.int16_col(slot)[dst_row] = static_cast<int16_t>(fo.int64_vals[idx]);
-						break;
-					case yaap::core::PhysicalType::INT32:
-						out.int32_col(slot)[dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
-						break;
-					case yaap::core::PhysicalType::UINT32:
-						out.uint32_col(slot)[dst_row] = static_cast<uint32_t>(fo.int64_vals[idx]);
-						break;
-					case yaap::core::PhysicalType::INT64:
-						out.int64_col(slot)[dst_row] = (wf.out_is_decimal != 0)
-							? WindowDecimalTo64(fo.wide_vals[idx])
-							: fo.int64_vals[idx];
-						break;
-					case yaap::core::PhysicalType::INT128:
-						out.int128_col(slot)[dst_row] = (wf.out_is_decimal != 0)
-							? WindowDecimal128(fo.wide_vals[idx])
-							: fo.wide_vals[idx];
-						break;
-					case yaap::core::PhysicalType::FLOAT32:
-						out.float32_col(slot)[dst_row] = static_cast<float>(fo.double_vals[idx]);
-						break;
-					case yaap::core::PhysicalType::FLOAT64:
-						out.double_col(slot)[dst_row] = fo.double_vals[idx];
-						break;
-					case yaap::core::PhysicalType::STRING:
-					{
-						const auto &sv = fo.str_vals[idx];
-						out.string_col(slot)[dst_row] = out.store_column_string_bytes(slot, sv.first, sv.second);
-						break;
-					}
-					default:
-						out.int64_col(slot)[dst_row] = fo.int64_vals[idx];
-						break;
-				}
-			}
+			WriteWindowFuncOutputs(out, dst_row, global, local.func_outputs, idx);
 		}
 
 		if (local.emit_cursor >= local.rows.size())

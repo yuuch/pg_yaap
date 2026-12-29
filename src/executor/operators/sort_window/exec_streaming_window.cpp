@@ -11,43 +11,6 @@ using namespace window_detail;
 
 namespace {
 
-struct StreamingSavedVal {
-	explicit StreamingSavedVal(MemoryContext mcxt)
-		: str_bytes(PgMemoryContextAllocator<char>(mcxt))
-	{
-	}
-
-	bool           is_null = true;
-	int64_t        i64 = 0;
-	NumericWideInt wide = 0;
-	double         f64 = 0.0;
-	float          f32 = 0.0f;
-	PgVector<char> str_bytes;
-};
-
-struct StreamingWinFuncState {
-	explicit StreamingWinFuncState(MemoryContext mcxt)
-		: best_str(PgMemoryContextAllocator<char>(mcxt)),
-		  first_val(mcxt),
-		  lag_ring(PgMemoryContextAllocator<StreamingSavedVal>(mcxt))
-	{
-	}
-
-	int64_t                    cnt = 0;
-	NumericWideInt             acc_i = 0;
-	double                     acc_d = 0.0;
-	double                     avg_sxx = 0.0;
-	float                      acc_f32 = 0.0f;
-	DecimalFrameSum            decimal_sum{};
-	bool                       has_str = false;
-	PgVector<char>             best_str;
-	bool                       first_captured = false;
-	StreamingSavedVal          first_val;
-	uint32_t                   lag_cap = 0;
-	uint32_t                   lag_pos = 0;
-	PgVector<StreamingSavedVal> lag_ring;
-};
-
 class StreamingWindowOperatorState final : public OperatorState {
 public:
 	explicit StreamingWindowOperatorState(MemoryContext mcxt)
@@ -414,7 +377,247 @@ WriteStreamingWindowOutput(PipelineChunk &chunk,
 	}
 }
 
+static void
+EmitStreamingAggOutput(PipelineChunk &chunk,
+                       const WindowFuncDesc &wf,
+                       uint16_t dst_row,
+                       const StreamingWinFuncState &fs)
+{
+	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+	const bool is_double_out =
+		(out_bank == yaap::core::PhysicalType::FLOAT32 ||
+		 out_bank == yaap::core::PhysicalType::FLOAT64);
+	const bool is_f32_sum =
+		(wf.kind == WindowFuncKind::SUM &&
+		 out_bank == yaap::core::PhysicalType::FLOAT32);
+	const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
+	const bool is_numeric_out =
+		(out_bank == yaap::core::PhysicalType::INT128 ||
+		 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
+	const bool is_decimal_sum =
+		is_numeric_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
+
+	if (wf.kind == WindowFuncKind::COUNT)
+	{
+		WriteStreamingWindowOutput(chunk, wf, dst_row, false, fs.cnt, 0, 0.0, nullptr, 0);
+	}
+	else if (fs.cnt == 0 && !(is_decimal_sum && !fs.decimal_sum.Empty()))
+	{
+		WriteStreamingWindowOutput(chunk, wf, dst_row, true, 0, 0, 0.0, nullptr, 0);
+	}
+	else if (is_string_out)
+	{
+		WriteStreamingWindowOutput(chunk, wf, dst_row, false, 0, 0, 0.0,
+		                           fs.best_str.data(),
+		                           static_cast<uint32_t>(fs.best_str.size()));
+	}
+	else if (is_double_out)
+	{
+		const double res = is_f32_sum
+			? static_cast<double>(fs.acc_f32)
+			: ((wf.kind == WindowFuncKind::AVG)
+				? (fs.acc_d / static_cast<double>(fs.cnt))
+				: fs.acc_d);
+		WriteStreamingWindowOutput(chunk, wf, dst_row, false, 0, 0, res, nullptr, 0);
+	}
+	else if (is_decimal_sum)
+	{
+		const NumericWideInt res = fs.decimal_sum.HasSpecial()
+			? fs.decimal_sum.SumResult()
+			: DecimalFrameAverage(wf, fs.decimal_sum.sum, fs.decimal_sum.finite,
+			                      wf.kind == WindowFuncKind::AVG);
+		WriteStreamingWindowOutput(chunk, wf, dst_row, false, 0, res, 0.0, nullptr, 0);
+	}
+	else
+	{
+		const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
+			? DecimalFrameAverage(wf, fs.acc_i, fs.cnt, true)
+			: fs.acc_i;
+		WriteStreamingWindowOutput(chunk, wf, dst_row, false,
+		                           static_cast<int64_t>(res), res, 0.0, nullptr, 0);
+	}
+}
+
 }  /* namespace */
+
+namespace window_detail {
+
+void
+AccumulateStreamingAggRow(const TupleDataLayout *layout,
+                          const WindowFuncDesc &wf,
+                          const PipelineChunk &chunk,
+                          uint16_t r,
+                          StreamingWinFuncState &fs)
+{
+	bool passes_filter = true;
+	if (wf.filter_col_idx != UINT16_MAX)
+	{
+		const uint16_t fslot = layout->columns[wf.filter_col_idx].src_col_idx;
+		passes_filter = !chunk.is_null(fslot, r) && (chunk.get_uint8(fslot, r) != 0);
+	}
+	if (!passes_filter)
+		return;
+
+	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+	const bool is_double_out =
+		(out_bank == yaap::core::PhysicalType::FLOAT32 ||
+		 out_bank == yaap::core::PhysicalType::FLOAT64);
+	const bool is_f32_sum =
+		(wf.kind == WindowFuncKind::SUM &&
+		 out_bank == yaap::core::PhysicalType::FLOAT32);
+	const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
+	const bool is_numeric_out =
+		(out_bank == yaap::core::PhysicalType::INT128 ||
+		 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
+	const bool is_decimal_sum =
+		is_numeric_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
+	const bool ties_prefer_newer =
+		(wf.arg_col_idx < layout->column_count) &&
+		((layout->columns[wf.arg_col_idx].flags & kTdcColFlagTrimsTrailingSpaces) == 0);
+
+	if (wf.kind == WindowFuncKind::COUNT)
+	{
+		if (wf.arg_col_idx == UINT16_MAX ||
+		    !chunk.is_null(layout->columns[wf.arg_col_idx].src_col_idx, r))
+			++fs.cnt;
+		return;
+	}
+	if (is_string_out)
+	{
+		const char *p = nullptr;
+		uint32_t len = 0;
+		bool is_null = false;
+		ReadChunkAsString(layout, wf.arg_col_idx, chunk, r, p, len, is_null);
+		if (!is_null)
+		{
+			if (!fs.has_str)
+			{
+				fs.best_str.assign(p, p + len);
+				fs.has_str = true;
+			}
+			else
+			{
+				const uint8_t cflags = layout->columns[wf.arg_col_idx].flags;
+				const int cmp = CompareSortStrings(
+					p, len,
+					fs.best_str.data(),
+					static_cast<uint32_t>(fs.best_str.size()),
+					cflags, wf.arg_collation_oid);
+				const bool replace = (wf.kind == WindowFuncKind::MIN)
+					? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
+					: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
+				if (replace)
+					fs.best_str.assign(p, p + len);
+			}
+			++fs.cnt;
+		}
+		return;
+	}
+	if (is_double_out)
+	{
+		bool is_null = false;
+		const double v = ReadChunkAsDouble(layout, wf.arg_col_idx, chunk, r, is_null);
+		if (!is_null)
+		{
+			auto throw_float_ovf = []() {
+				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+				                "value out of range: overflow");
+			};
+			if (is_f32_sum)
+			{
+				const float fv = static_cast<float>(v);
+				if (fs.cnt == 0)
+				{
+					fs.acc_f32 = fv;
+				}
+				else
+				{
+					const float next = fs.acc_f32 + fv;
+					if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_f32) && !std::isinf(fv)))
+						throw_float_ovf();
+					fs.acc_f32 = next;
+				}
+			}
+			else if (wf.kind == WindowFuncKind::SUM)
+			{
+				if (fs.cnt == 0)
+				{
+					fs.acc_d = v;
+				}
+				else
+				{
+					const double next = fs.acc_d + v;
+					if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_d) && !std::isinf(v)))
+						throw_float_ovf();
+					fs.acc_d = next;
+				}
+			}
+			else if (wf.kind == WindowFuncKind::AVG)
+			{
+				if (fs.cnt == 0)
+				{
+					fs.acc_d = (v == 0.0) ? 0.0 : v;
+					fs.avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
+				}
+				else
+				{
+					const double prev_n = static_cast<double>(fs.cnt);
+					const double avg_n = prev_n + 1.0;
+					const double prev_sx = fs.acc_d;
+					fs.acc_d = prev_sx + v;
+					const double tmp = v * avg_n - fs.acc_d;
+					fs.avg_sxx += (tmp * tmp) / (avg_n * prev_n);
+					if (YAAP_UNLIKELY(std::isinf(fs.acc_d) || std::isinf(fs.avg_sxx)))
+					{
+						if (!std::isinf(prev_sx) && !std::isinf(v))
+							throw_float_ovf();
+						fs.avg_sxx = static_cast<double>(NAN);
+					}
+				}
+			}
+			else if (fs.cnt == 0)
+			{
+				fs.acc_d = v;
+			}
+			else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
+			{
+				const int cmp = ::yaap::core::kernels::CompareDoublePg(v, fs.acc_d);
+				const bool replace = (wf.kind == WindowFuncKind::MIN)
+					? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
+					: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
+				if (replace)
+					fs.acc_d = v;
+			}
+			++fs.cnt;
+		}
+		return;
+	}
+
+	bool is_null = false;
+	const NumericWideInt v = ReadChunkAsWideInt(layout, wf.arg_col_idx, chunk, r, is_null);
+	if (!is_null)
+	{
+		if (is_decimal_sum)
+		{
+			if (WindowFoldDecimalSum(fs.decimal_sum, v))
+				fs.decimal_sum.AddFinite(v);
+		}
+		else
+		{
+			if (fs.cnt == 0)
+				fs.acc_i = v;
+			else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+				fs.acc_i += v;
+			else if (wf.kind == WindowFuncKind::MIN)
+				fs.acc_i = (v < fs.acc_i) ? v : fs.acc_i;
+			else if (wf.kind == WindowFuncKind::MAX)
+				fs.acc_i = (v > fs.acc_i) ? v : fs.acc_i;
+		}
+		++fs.cnt;
+	}
+}
+
+}  /* namespace window_detail */
 
 std::unique_ptr<OperatorState>
 ExecStreamingWindow::GetOperatorState(ExecCtx &ctx)
@@ -604,211 +807,8 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 				case WindowFuncKind::MIN:
 				case WindowFuncKind::MAX:
 				{
-					bool passes_filter = true;
-					if (wf.filter_col_idx != UINT16_MAX)
-					{
-						const uint16_t fslot = layout_->columns[wf.filter_col_idx].src_col_idx;
-						passes_filter = !chunk.is_null(fslot, r) && (chunk.get_uint8(fslot, r) != 0);
-					}
-					const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
-					const bool is_double_out =
-						(out_bank == yaap::core::PhysicalType::FLOAT32 ||
-						 out_bank == yaap::core::PhysicalType::FLOAT64);
-					const bool is_f32_sum =
-						(wf.kind == WindowFuncKind::SUM &&
-						 out_bank == yaap::core::PhysicalType::FLOAT32);
-					const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
-					const bool is_numeric_out =
-						(out_bank == yaap::core::PhysicalType::INT128 ||
-						 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
-					const bool is_decimal_sum =
-						is_numeric_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
-					const bool ties_prefer_newer =
-						(wf.arg_col_idx < layout_->column_count) &&
-						((layout_->columns[wf.arg_col_idx].flags & kTdcColFlagTrimsTrailingSpaces) == 0);
-
-					if (passes_filter)
-					{
-						if (wf.kind == WindowFuncKind::COUNT)
-						{
-							if (wf.arg_col_idx == UINT16_MAX ||
-							    !chunk.is_null(layout_->columns[wf.arg_col_idx].src_col_idx, r))
-								++fs.cnt;
-						}
-						else if (is_string_out)
-						{
-							const char *p = nullptr;
-							uint32_t len = 0;
-							bool is_null = false;
-							ReadChunkAsString(layout_, wf.arg_col_idx, chunk, r, p, len, is_null);
-							if (!is_null)
-							{
-								if (!fs.has_str)
-								{
-									fs.best_str.assign(p, p + len);
-									fs.has_str = true;
-								}
-								else
-								{
-									const uint8_t cflags = layout_->columns[wf.arg_col_idx].flags;
-									const int cmp = CompareSortStrings(
-										p, len,
-										fs.best_str.data(),
-										static_cast<uint32_t>(fs.best_str.size()),
-										cflags, wf.arg_collation_oid);
-									const bool replace = (wf.kind == WindowFuncKind::MIN)
-										? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
-										: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
-									if (replace)
-										fs.best_str.assign(p, p + len);
-								}
-								++fs.cnt;
-							}
-						}
-						else if (is_double_out)
-						{
-							bool is_null = false;
-							const double v = ReadChunkAsDouble(layout_, wf.arg_col_idx, chunk, r, is_null);
-							if (!is_null)
-							{
-								auto throw_float_ovf = []() {
-									YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-									                "value out of range: overflow");
-								};
-								if (is_f32_sum)
-								{
-									const float fv = static_cast<float>(v);
-									if (fs.cnt == 0)
-									{
-										fs.acc_f32 = fv;
-									}
-									else
-									{
-										const float next = fs.acc_f32 + fv;
-										if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_f32) && !std::isinf(fv)))
-											throw_float_ovf();
-										fs.acc_f32 = next;
-									}
-								}
-								else if (wf.kind == WindowFuncKind::SUM)
-								{
-									if (fs.cnt == 0)
-									{
-										fs.acc_d = v;
-									}
-									else
-									{
-										const double next = fs.acc_d + v;
-										if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(fs.acc_d) && !std::isinf(v)))
-											throw_float_ovf();
-										fs.acc_d = next;
-									}
-								}
-								else if (wf.kind == WindowFuncKind::AVG)
-								{
-									if (fs.cnt == 0)
-									{
-										fs.acc_d = (v == 0.0) ? 0.0 : v;
-										fs.avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
-									}
-									else
-									{
-										const double prev_n = static_cast<double>(fs.cnt);
-										const double avg_n = prev_n + 1.0;
-										const double prev_sx = fs.acc_d;
-										fs.acc_d = prev_sx + v;
-										const double tmp = v * avg_n - fs.acc_d;
-										fs.avg_sxx += (tmp * tmp) / (avg_n * prev_n);
-										if (YAAP_UNLIKELY(std::isinf(fs.acc_d) || std::isinf(fs.avg_sxx)))
-										{
-											if (!std::isinf(prev_sx) && !std::isinf(v))
-												throw_float_ovf();
-											fs.avg_sxx = static_cast<double>(NAN);
-										}
-									}
-								}
-								else if (fs.cnt == 0)
-								{
-									fs.acc_d = v;
-								}
-								else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
-								{
-									const int cmp = ::yaap::core::kernels::CompareDoublePg(v, fs.acc_d);
-									const bool replace = (wf.kind == WindowFuncKind::MIN)
-										? (ties_prefer_newer ? (cmp <= 0) : (cmp < 0))
-										: (ties_prefer_newer ? (cmp >= 0) : (cmp > 0));
-									if (replace)
-										fs.acc_d = v;
-								}
-								++fs.cnt;
-							}
-						}
-						else
-						{
-							bool is_null = false;
-							const NumericWideInt v = ReadChunkAsWideInt(layout_, wf.arg_col_idx, chunk, r, is_null);
-							if (!is_null)
-							{
-								if (is_decimal_sum)
-								{
-									if (WindowFoldDecimalSum(fs.decimal_sum, v))
-										fs.decimal_sum.AddFinite(v);
-								}
-								else
-								{
-									if (fs.cnt == 0)
-										fs.acc_i = v;
-									else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
-										fs.acc_i += v;
-									else if (wf.kind == WindowFuncKind::MIN)
-										fs.acc_i = (v < fs.acc_i) ? v : fs.acc_i;
-									else if (wf.kind == WindowFuncKind::MAX)
-										fs.acc_i = (v > fs.acc_i) ? v : fs.acc_i;
-								}
-								++fs.cnt;
-							}
-						}
-					}
-
-					if (wf.kind == WindowFuncKind::COUNT)
-					{
-						WriteStreamingWindowOutput(chunk, wf, r, false, fs.cnt, 0, 0.0, nullptr, 0);
-					}
-					else if (fs.cnt == 0 && !(is_decimal_sum && !fs.decimal_sum.Empty()))
-					{
-						WriteStreamingWindowOutput(chunk, wf, r, true, 0, 0, 0.0, nullptr, 0);
-					}
-					else if (is_string_out)
-					{
-						WriteStreamingWindowOutput(chunk, wf, r, false, 0, 0, 0.0,
-						                           fs.best_str.data(),
-						                           static_cast<uint32_t>(fs.best_str.size()));
-					}
-					else if (is_double_out)
-					{
-						const double res = is_f32_sum
-							? static_cast<double>(fs.acc_f32)
-							: ((wf.kind == WindowFuncKind::AVG)
-								? (fs.acc_d / static_cast<double>(fs.cnt))
-								: fs.acc_d);
-						WriteStreamingWindowOutput(chunk, wf, r, false, 0, 0, res, nullptr, 0);
-					}
-					else if (is_decimal_sum)
-					{
-						const NumericWideInt res = fs.decimal_sum.HasSpecial()
-							? fs.decimal_sum.SumResult()
-							: DecimalFrameAverage(wf, fs.decimal_sum.sum, fs.decimal_sum.finite,
-							                      wf.kind == WindowFuncKind::AVG);
-						WriteStreamingWindowOutput(chunk, wf, r, false, 0, res, 0.0, nullptr, 0);
-					}
-					else
-					{
-						const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
-							? DecimalFrameAverage(wf, fs.acc_i, fs.cnt, true)
-							: fs.acc_i;
-						WriteStreamingWindowOutput(chunk, wf, r, false,
-						                           static_cast<int64_t>(res), res, 0.0, nullptr, 0);
-					}
+					AccumulateStreamingAggRow(layout_, wf, chunk, r, fs);
+					EmitStreamingAggOutput(chunk, wf, r, fs);
 					break;
 				}
 

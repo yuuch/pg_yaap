@@ -511,4 +511,47 @@ struct WindowAccelScratch {
 	}
 };
 
+struct StreamingSavedVal {
+	explicit StreamingSavedVal(MemoryContext mcxt)
+		: str_bytes(PgMemoryContextAllocator<char>(mcxt))
+	{
+	}
+
+	bool           is_null = true;
+	int64_t        i64 = 0;
+	NumericWideInt wide = 0;
+	double         f64 = 0.0;
+	float          f32 = 0.0f;
+	PgVector<char> str_bytes;
+};
+
+struct StreamingWinFuncState {
+	explicit StreamingWinFuncState(MemoryContext mcxt)
+		: best_str(PgMemoryContextAllocator<char>(mcxt)),
+		  first_val(mcxt),
+		  lag_ring(PgMemoryContextAllocator<StreamingSavedVal>(mcxt))
+	{
+	}
+
+	int64_t                     cnt = 0;
+	NumericWideInt              acc_i = 0;
+	double                      acc_d = 0.0;
+	double                      avg_sxx = 0.0;
+	float                       acc_f32 = 0.0f;
+	DecimalFrameSum             decimal_sum{};
+	bool                        has_str = false;
+	PgVector<char>              best_str;
+	bool                        first_captured = false;
+	StreamingSavedVal           first_val;
+	uint32_t                    lag_cap = 0;
+	uint32_t                    lag_pos = 0;
+	PgVector<StreamingSavedVal> lag_ring;
+};
+
+void AccumulateStreamingAggRow(const TupleDataLayout *layout,
+                               const WindowFuncDesc &wf,
+                               const PipelineChunk &chunk,
+                               uint16_t r,
+                               StreamingWinFuncState &fs);
+
 }  // namespace pg_yaap::pipeline::window_detail
