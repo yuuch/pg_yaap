@@ -6529,6 +6529,128 @@ def test_optimizer_audit_reviews_1_and_2():
         workers_list=(1, 2),
     )
 
+    # 9. PR #272 Self-Review Follow-Ups:
+    #    (a) Recursive CTE exact 4-decimal scale retention (`2.2501::numeric(12, 4)` without
+    #        `round(acc, 2)` masking), scale > 6 Bank-128 promotion (`numeric(10, 8)`), and
+    #        non-convergent unconstrained `acc * 1.5` fallback without silent rounding.
+    assert_parity(
+        'opt_audit_pr272_rec_cte_exact_4dec_scale_retention',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.50::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, (acc + 2.2501)::numeric(12, 4) FROM r WHERE n < 5'
+        ') SELECT n, round(acc, 4) FROM r ORDER BY n;',
+        expect_yaap=True,
+        test_jit_modes=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_exact_4dec_uncast_add',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.5000::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, acc + 2.2501 FROM r WHERE n < 5'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_scale_gt6_bank128',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.12345678::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, (acc + 0.00000001)::numeric(12, 8) FROM r WHERE n < 5'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'opt_audit_pr272_rec_cte_growing_scale_mul_exact_parity',
+        'WITH RECURSIVE r(n, acc) AS ('
+        '  SELECT 1, 1.5::numeric '
+        '  UNION ALL '
+        '  SELECT n + 1, acc * 1.5 FROM r WHERE n < 8'
+        ') SELECT n, acc FROM r ORDER BY n;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+
+    #    (b) Dead-branch runtime-parameter CASE guard ($1 = 0) over UNION ALL of two
+    #        ungrouped aggregates and over WINDOW(LEAD(1, -1)) above ungrouped aggregate:
+    #        must NOT throw cardinality_violation or negative-lead-offset error on dead branch!
+    prep_union_agg_sql = (
+        'PREPARE p_opt_pr272_union(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN ('
+        '         SELECT COUNT(*) FROM opt_empty UNION ALL SELECT COUNT(*) FROM opt_empty'
+        '       ) ELSE 42::bigint END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_pr272_union(0);\n'
+        'DEALLOCATE p_opt_pr272_union;\n'
+    )
+    pg_union_out = checked_sql(setup_prefix(workers=1, enabled=False) + prep_union_agg_sql)
+    for w in (1, 2):
+        yaap_union_out = checked_sql(setup_prefix(workers=w, enabled=True) + prep_union_agg_sql)
+        if yaap_union_out != pg_union_out:
+            raise AssertionError(
+                f'opt_audit_pr272_dead_branch_union_ungrouped_agg (w={w}) mismatch:\n'
+                f'PG:\n{pg_union_out}\nYAAP:\n{yaap_union_out}'
+            )
+    print('[PASS] opt_audit_pr272_dead_branch_union_ungrouped_agg', flush=True)
+
+    prep_win_agg_sql = (
+        'PREPARE p_opt_pr272_win(int) AS '
+        'SELECT a.id, '
+        '       CASE WHEN $1 = 1 THEN ('
+        '         SELECT LEAD(1, -1) OVER () FROM (SELECT COUNT(*) AS c FROM opt_empty) s'
+        '       ) ELSE 42 END AS res '
+        'FROM opt_a a WHERE a.id <= 2 ORDER BY a.id;\n'
+        'EXECUTE p_opt_pr272_win(0);\n'
+        'DEALLOCATE p_opt_pr272_win;\n'
+    )
+    pg_win_out = checked_sql(setup_prefix(workers=1, enabled=False) + prep_win_agg_sql)
+    for w in (1, 2):
+        yaap_win_out = checked_sql(setup_prefix(workers=w, enabled=True) + prep_win_agg_sql)
+        if yaap_win_out != pg_win_out:
+            raise AssertionError(
+                f'opt_audit_pr272_dead_branch_window_over_ungrouped_agg (w={w}) mismatch:\n'
+                f'PG:\n{pg_win_out}\nYAAP:\n{yaap_win_out}'
+            )
+    print('[PASS] opt_audit_pr272_dead_branch_window_over_ungrouped_agg', flush=True)
+
+    #    (c) Reverse throwing guard in PushInnerJoinsBelowLeftJoins: when LEFT JOIN ON
+    #        contains a throwing expression (`100 / a.denom > 0`) and INNER JOIN C filters
+    #        out the offending row (id=2), pushing INNER JOIN C below LEFT JOIN is blocked
+    #        so division-by-zero is NOT silently swallowed!
+    checked_sql(
+        f'SET search_path TO {SCHEMA}, public;\n'
+        'DROP TABLE IF EXISTS opt_b_match2, opt_c_one CASCADE;\n'
+        'CREATE TABLE opt_b_match2 (id INT, v INT);\n'
+        'INSERT INTO opt_b_match2 VALUES (1, 15), (2, 10);\n'
+        'CREATE TABLE opt_c_one (id INT);\n'
+        'INSERT INTO opt_c_one VALUES (1);\n'
+        'ANALYZE opt_b_match2, opt_c_one;\n'
+    )
+    lj_throw_q = (
+        'SELECT a.id '
+        'FROM opt_a a '
+        'LEFT JOIN opt_b_match2 b ON a.id = b.id AND (100 / a.denom) > 0 '
+        'INNER JOIN opt_c_one c ON a.id = c.id;'
+    )
+    pg_lj_err = run_sql(
+        setup_prefix(workers=1, enabled=False, extra='SET join_collapse_limit = 1;\n') + lj_throw_q
+    )
+    if pg_lj_err.returncode == 0 or 'division by zero' not in pg_lj_err.stderr.lower():
+        raise AssertionError(f'PG expected div-by-zero on lj_throw_q:\n{pg_lj_err.stderr}')
+    assert_error(
+        'opt_audit_pr272_reverse_lj_throwing_not_swallowed',
+        lj_throw_q,
+        'division by zero',
+        expect_yaap=True,
+        extra_setup='SET join_collapse_limit = 1;\n',
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()

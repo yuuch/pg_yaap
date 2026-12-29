@@ -398,12 +398,19 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 {
 	if (!op)
 		return;
+	auto wrap_with_guard_filter = [&](std::unique_ptr<yaap::LogicalOperator> &slot) {
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(guard_expr.Copy());
+		flt->children.push_back(std::move(slot));
+		slot = std::move(flt);
+	};
+	const bool zero_col_guard = CollectColumnBindings(&guard_expr, {}).empty();
 	switch (op->type)
 	{
 		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
 		{
 			auto *proj = static_cast<yaap::LogicalProjection *>(op.get());
-			if (!proj->guards.is_onetime_gate && CollectColumnBindings(&guard_expr, {}).empty())
+			if (!proj->guards.is_onetime_gate && zero_col_guard)
 			{
 				for (auto &e : proj->expressions)
 					e = WrapValueExprWithGuardCase(guard_expr, std::move(e));
@@ -412,28 +419,29 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 				InjectSubqueryBranchGuard(ch, guard_expr);
 			return;
 		}
-		case yaap::LogicalOperatorType::LOGICAL_GET:
-		{
-			auto *get = static_cast<yaap::LogicalGet *>(op.get());
-			for (auto &f : get->filters)
-				f = WrapFilterWithGuardCase(guard_expr, std::move(f));
-			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->expressions.push_back(guard_expr.Copy());
-			flt->children.push_back(std::move(op));
-			op = std::move(flt);
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+			for (auto &ch : op->children)
+				InjectSubqueryBranchGuard(ch, guard_expr);
+			if (!op->children.empty() && op->children[0] && zero_col_guard)
+				wrap_with_guard_filter(op->children[0]);
 			return;
-		}
+		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
+			for (auto &ch : op->children)
+				InjectSubqueryBranchGuard(ch, guard_expr);
+			if (zero_col_guard)
+				wrap_with_guard_filter(op);
+			return;
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+			for (auto &f : static_cast<yaap::LogicalGet *>(op.get())->filters)
+				f = WrapFilterWithGuardCase(guard_expr, std::move(f));
+			wrap_with_guard_filter(op);
+			return;
 		case yaap::LogicalOperatorType::LOGICAL_DUMMY:
 		case yaap::LogicalOperatorType::LOGICAL_VALUES:
 		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
 		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
-		{
-			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->expressions.push_back(guard_expr.Copy());
-			flt->children.push_back(std::move(op));
-			op = std::move(flt);
+			wrap_with_guard_filter(op);
 			return;
-		}
 		case yaap::LogicalOperatorType::LOGICAL_FILTER:
 		{
 			auto *flt = static_cast<yaap::LogicalFilter *>(op.get());
@@ -444,19 +452,14 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 			return;
 		}
 		case yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		{
 			if (IsGuaranteedNonThrowingSubplan(op.get()))
 			{
-				auto flt = std::make_unique<yaap::LogicalFilter>();
-				flt->expressions.push_back(guard_expr.Copy());
-				flt->children.push_back(std::move(op));
-				op = std::move(flt);
+				wrap_with_guard_filter(op);
 				return;
 			}
 			for (auto &ch : op->children)
 				InjectSubqueryBranchGuard(ch, guard_expr);
 			return;
-		}
 		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
@@ -464,10 +467,7 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 			auto *j = static_cast<yaap::LogicalComparisonJoin *>(op.get());
 			if (j->join_type == yaap::JOIN_INNER && IsGuaranteedNonThrowingSubplan(op.get()))
 			{
-				auto flt = std::make_unique<yaap::LogicalFilter>();
-				flt->expressions.push_back(guard_expr.Copy());
-				flt->children.push_back(std::move(op));
-				op = std::move(flt);
+				wrap_with_guard_filter(op);
 				return;
 			}
 			for (auto &c : j->conditions)
@@ -869,6 +869,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				((!is_array_sublink && !yaap::IsSubplanProvablyAtMostOneRow(subquery_plan.get())) ||
 				 !IsGuaranteedNonThrowingSubplan(subquery_plan.get()));
 			bool guard_has_outer_refs = false;
+			std::unique_ptr<yaap::Expression> zero_col_root_guard;
 			if (need_branch_guard)
 			{
 				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
@@ -880,6 +881,8 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				guard_has_outer_refs =
 					!CollectColumnBindings(guard_expr.get(), guard_left_tables).empty();
 				InjectSubqueryBranchGuard(subquery_plan, *guard_expr);
+				if (!is_array_sublink && CollectColumnBindings(guard_expr.get(), {}).empty())
+					zero_col_root_guard = std::move(guard_expr);
 			}
 
 			auto join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
@@ -896,6 +899,14 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				join->any_join = false;
 				join->has_branch_guard = false;
 				join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+				if (zero_col_root_guard != nullptr &&
+					!yaap::IsSubplanProvablyAtMostOneRow(join->children[1].get()))
+				{
+					auto flt = std::make_unique<yaap::LogicalFilter>();
+					flt->expressions.push_back(std::move(zero_col_root_guard));
+					flt->children.push_back(std::move(join->children[1]));
+					join->children[1] = std::move(flt);
+				}
 			}
 			plan = std::move(join);
 			if (is_rowcompare)

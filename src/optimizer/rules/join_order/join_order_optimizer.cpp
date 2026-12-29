@@ -1098,6 +1098,17 @@ PushInnerJoinsBelowLeftJoins(
 		if (!conds_valid || !refs_a || !refs_c) {
 			continue;
 		}
+		bool lj_conds_safe = true;
+		for (const auto &lj_cond : left_join->conditions) {
+			if (!lj_cond || !IsGuaranteedNonThrowingOptimizerExpr(lj_cond.get())) {
+				lj_conds_safe = false;
+				break;
+			}
+		}
+		if (!lj_conds_safe ||
+			!IsSubplanGuaranteedNonThrowing(left_join->children[1].get(), true)) {
+			continue;
+		}
 		if (!IsSubplanGuaranteedNonThrowing(inner->children[other_side].get(), true) &&
 			(wrap_filter != nullptr || !IsSubplanGuaranteedNonThrowing(left_join, true))) {
 			continue;
@@ -1108,6 +1119,10 @@ PushInnerJoinsBelowLeftJoins(
 			ab_tables.insert(b_tables.begin(), b_tables.end());
 			bool filter_valid = true;
 			for (const auto &fe : wrap_filter->expressions) {
+				if (!fe || !IsGuaranteedNonThrowingOptimizerExpr(fe.get())) {
+					filter_valid = false;
+					break;
+				}
 				std::set<size_t> refs;
 				CollectReferencedTables(fe.get(), refs);
 				if (!IsSubset(refs, ab_tables)) {

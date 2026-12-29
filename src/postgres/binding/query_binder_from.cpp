@@ -1280,30 +1280,75 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		common_types.push_back(common);
 	}
 
-	/* If non-recursive branch uses numeric precision > 18 with unconstrained DECIMAL overall,
-	 * widen common_types[idx] BEFORE binding recursive term so working_cte_idx schema matches. */
-	for (size_t idx = 0; idx < col_count; ++idx)
-	{
-		const Oid col_oid = list_nth_oid(col_types_list, static_cast<int>(idx));
-		const int32 col_typmod = (col_typmods_list != nullptr &&
-			static_cast<size_t>(list_length(col_typmods_list)) == col_count)
-			? list_nth_int(col_typmods_list, static_cast<int>(idx))
-			: -1;
-		if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
-			common_types[idx].id == yaap::core::LogicalTypeId::DECIMAL &&
-			idx < nr_outputs.size())
+	const std::vector<LogicalType> base_common_types = common_types;
+
+	/* Widen unconstrained NUMERIC columns across both non-recursive and recursive
+	 * terms while respecting Bank-64 (precision=18, scale<=6) vs Bank-128 (precision=38)
+	 * boundaries and verifying fixpoint convergence across the recursive self-reference. */
+	auto resolve_unconstrained_numeric = [&](const std::vector<ProducedOutput> *rec_outs) -> bool {
+		auto branch_dec_info = [](const LogicalType &bt, int &out_int, int &out_scale, bool &out_wide) -> bool {
+			if (bt.id == yaap::core::LogicalTypeId::VARNUMERIC)
+				throw yaap::UnsupportedQueryException("Unsupported VARNUMERIC in recursive CTE");
+			if (bt.id == yaap::core::LogicalTypeId::DECIMAL)
+			{
+				out_scale = std::max<int>(0, bt.scale);
+				const int b_prec = bt.precision > 0
+					? static_cast<int>(bt.precision)
+					: (bt.StoragePhysicalType() == PhysicalType::INT128 ? 38 : 18);
+				out_int = std::max<int>(0, b_prec - static_cast<int>(bt.scale));
+				out_wide = (b_prec > 18 || bt.StoragePhysicalType() == PhysicalType::INT128);
+				return true;
+			}
+			if (bt.IsIntegral() && bt.id != yaap::core::LogicalTypeId::BOOLEAN)
+			{
+				out_scale = 0;
+				out_int = (bt.id == yaap::core::LogicalTypeId::BIGINT) ? 19
+					: ((bt.id == yaap::core::LogicalTypeId::INTEGER ||
+						bt.id == yaap::core::LogicalTypeId::UINTEGER) ? 10 : 5);
+				out_wide = (bt.id == yaap::core::LogicalTypeId::BIGINT);
+				return true;
+			}
+			return false;
+		};
+
+		bool any_changed = false;
+		for (size_t idx = 0; idx < col_count && idx < nr_outputs.size(); ++idx)
 		{
-			const LogicalType &nt = nr_outputs[idx].logical_type;
-			if (nt.id == yaap::core::LogicalTypeId::DECIMAL && nt.precision > 18)
-				common_types[idx] = LogicalType::Decimal(
-					38, std::max<int8_t>(nt.scale, common_types[idx].scale));
-			else if (nt.id == yaap::core::LogicalTypeId::DECIMAL &&
-					 nt.scale > common_types[idx].scale)
-				common_types[idx] = LogicalType::Decimal(18, nt.scale);
-			else if (nt.id == yaap::core::LogicalTypeId::BIGINT)
-				common_types[idx] = LogicalType::Decimal(38, common_types[idx].scale);
+			const Oid col_oid = list_nth_oid(col_types_list, static_cast<int>(idx));
+			const int32 col_typmod = (col_typmods_list != nullptr &&
+				static_cast<size_t>(list_length(col_typmods_list)) == col_count)
+				? list_nth_int(col_typmods_list, static_cast<int>(idx))
+				: -1;
+			if (col_oid != NUMERICOID || col_typmod >= VARHDRSZ ||
+				base_common_types[idx].id != yaap::core::LogicalTypeId::DECIMAL)
+			{
+				continue;
+			}
+			int nr_int = 0, nr_scale = 0, rec_int = 0, rec_scale = 0;
+			bool nr_wide = false, rec_wide = false;
+			const bool nr_ok = branch_dec_info(nr_outputs[idx].logical_type, nr_int, nr_scale, nr_wide);
+			const bool rec_ok = (rec_outs != nullptr && idx < rec_outs->size())
+				? branch_dec_info((*rec_outs)[idx].logical_type, rec_int, rec_scale, rec_wide)
+				: false;
+			if (!nr_ok && !rec_ok)
+				continue;
+			const int out_scale = (nr_ok && rec_ok) ? std::max(nr_scale, rec_scale) : (nr_ok ? nr_scale : rec_scale);
+			const int max_int = (nr_ok && rec_ok) ? std::max(nr_int, rec_int) : (nr_ok ? nr_int : rec_int);
+			if (out_scale < 0 || out_scale > 18)
+				throw yaap::UnsupportedQueryException(
+					"Recursive CTE unconstrained NUMERIC scale exceeds 128-bit decimal bounds");
+			const bool wide = nr_wide || rec_wide || out_scale > 6 || (max_int + out_scale) > 18;
+			LogicalType target = LogicalType::Decimal(wide ? 38 : 18, static_cast<int8_t>(out_scale));
+			target.flags |= (base_common_types[idx].flags & yaap::core::kFlagUnconstrainedDecimal);
+			if (!target.ExactEquals(common_types[idx]))
+			{
+				common_types[idx] = target;
+				any_changed = true;
+			}
 		}
-	}
+		return any_changed;
+	};
+	(void) resolve_unconstrained_numeric(nullptr);
 
 	auto coerce_outputs = [&](std::unique_ptr<yaap::LogicalOperator> &branch,
 							  std::vector<ProducedOutput> &branch_outs) {
@@ -1347,18 +1392,32 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		branch_outs = CollectProducedOutputs(branch.get());
 	};
 
-	QueryBinder rec_binder = MakeUncorrelatedSubBinder();
-	rec_binder.rtable_ = cte_q->rtable;
-	rec_binder.rteperminfos_ = cte_q->rteperminfos;
-	rec_binder.cte_scopes_.emplace_back();
-	rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
-		cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});
-	auto rec_plan = rec_binder.BindSetOperation(cte_q, sos->rarg);
-	next_table_index_ = rec_binder.next_table_index_;
-	if (!rec_plan)
-		throw yaap::UnsupportedQueryException("Failed to bind recursive CTE recursive term");
+	auto bind_recursive_term = [&]() {
+		QueryBinder rec_binder = MakeUncorrelatedSubBinder();
+		rec_binder.rtable_ = cte_q->rtable;
+		rec_binder.rteperminfos_ = cte_q->rteperminfos;
+		rec_binder.cte_scopes_.emplace_back();
+		rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
+			cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});
+		auto plan = rec_binder.BindSetOperation(cte_q, sos->rarg);
+		next_table_index_ = rec_binder.next_table_index_;
+		if (!plan)
+			throw yaap::UnsupportedQueryException("Failed to bind recursive CTE recursive term");
+		return plan;
+	};
 
+	const size_t pre_rec_table_index = next_table_index_;
+	auto rec_plan = bind_recursive_term();
 	auto rec_outputs = CollectProducedOutputs(rec_plan.get());
+	if (resolve_unconstrained_numeric(&rec_outputs))
+	{
+		next_table_index_ = pre_rec_table_index;
+		rec_plan = bind_recursive_term();
+		rec_outputs = CollectProducedOutputs(rec_plan.get());
+		if (resolve_unconstrained_numeric(&rec_outputs))
+			throw yaap::UnsupportedQueryException(
+				"Recursive CTE unconstrained NUMERIC scale grows across iterations");
+	}
 
 	coerce_outputs(non_rec, nr_outputs);
 	coerce_outputs(rec_plan, rec_outputs);

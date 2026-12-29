@@ -9213,6 +9213,142 @@ TestOptimizerAuditReviews1And2Remediation()
 		assert(rewritten_join->join_type == yaap::JOIN_MARK);
 		assert(!rewritten_join->convert_mark_to_semi);
 	}
+
+	/* 6. PR #272 Self-Review Follow-Ups:
+	 *    (a) PushInnerJoinsBelowLeftJoins reverse throwing guard: non-throwing INNER JOIN C
+	 *        must NOT push below LEFT JOIN when LEFT JOIN ON contains a throwing expression;
+	 *    (b) CommonSubplanElimination must NOT hoist even non-throwing join/agg subtrees out
+	 *        from underneath `is_onetime_gate` projections;
+	 *    (c) ValidatePhysicalPlanBindings rejects out-of-scope CTE_SCAN and unbound DELIM_SCAN. */
+	{
+		/* (a) Reverse throwing LEFT JOIN ON guard */
+		auto ga = make_int_get(70, "a", 1000);
+		auto gb = make_int_get(71, "b", 1000);
+		auto gc = make_int_get(72, "c", 5);
+
+		auto div_lj = std::make_unique<yaap::BoundFunctionExpression>("/");
+		div_lj->return_type = LogicalType::Integer();
+		div_lj->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_lj->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(100, "100")));
+		div_lj->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{70}, yaap::ProjectionIndex{1}},
+			"a", "c1", LogicalType::Integer()));
+
+		auto lj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT);
+		lj->estimated_cardinality = 1000;
+		lj->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{70}, yaap::ProjectionIndex{0}},
+				"a", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{71}, yaap::ProjectionIndex{0}},
+				"b", "c0", LogicalType::Integer())));
+		lj->conditions.push_back(yaap::MakeBoundComparison(
+			">",
+			std::move(div_lj),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0"))));
+		lj->children.push_back(std::move(ga));
+		lj->children.push_back(std::move(gb));
+
+		auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		ij->estimated_cardinality = 5;
+		auto safe_eq = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{70}, yaap::ProjectionIndex{0}},
+				"a", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{72}, yaap::ProjectionIndex{0}},
+				"c", "c0", LogicalType::Integer()));
+		safe_eq->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ));
+		ij->conditions.push_back(std::move(safe_eq));
+		ij->children.push_back(std::move(lj));
+		ij->children.push_back(std::move(gc));
+
+		yaap::JoinOrderOptimizer joo(nullptr);
+		auto out = joo.Optimize(std::move(ij));
+		assert(out != nullptr);
+		assert(out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const yaap::LogicalComparisonJoin *>(out.get())->join_type ==
+			   yaap::JOIN_INNER);
+
+		/* (b) CSE must NOT hoist non-throwing agg subtree out of `is_onetime_gate` */
+		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+			"count", {}, true, LogicalType::Bigint());
+		auto build_gated_agg_branch = [&](size_t base_tid) {
+			auto g = make_int_get(base_tid, "big_tbl", 5000, /*ncols=*/1);
+			g->relid = 9988u;
+			auto agg = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{base_tid + 1}, yaap::TableIndex{base_tid + 2});
+			agg->group_names = {"c0"};
+			agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{base_tid}, yaap::ProjectionIndex{0}},
+				"big_tbl", "c0", LogicalType::Integer()));
+			agg->aggregate_names = {"cnt"};
+			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+				"count", cnt_fn, false, LogicalType::Bigint()));
+			agg->estimated_cardinality = 100;
+			agg->children.push_back(std::move(g));
+
+			auto gate_proj = std::make_unique<yaap::LogicalProjection>(
+				yaap::TableIndex{base_tid + 3});
+			gate_proj->guards.is_onetime_gate = true;
+			gate_proj->output_names = {"c0"};
+			gate_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{base_tid + 1}, yaap::ProjectionIndex{0}},
+				"grp", "c0", LogicalType::Integer()));
+			gate_proj->estimated_cardinality = 100;
+			gate_proj->children.push_back(std::move(agg));
+			return gate_proj;
+		};
+
+		auto u_setop = std::make_unique<yaap::LogicalSetOperation>(
+			yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+		u_setop->output_names = {"c0"};
+		u_setop->output_types = {LogicalType::Integer()};
+		u_setop->children.push_back(build_gated_agg_branch(100));
+		u_setop->children.push_back(build_gated_agg_branch(110));
+
+		size_t cse_next_tid = 130;
+		yaap::CommonSubplanElimination cse(&cse_next_tid);
+		auto cse_out = cse.Optimize(std::move(u_setop));
+		assert(cse_out != nullptr);
+		assert(cse_out->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+
+		/* (c) Out-of-scope CTE_SCAN & unbound DELIM_SCAN rejected by ValidatePhysicalPlanBindings */
+		yaap::PhysicalPlanGenerator ppg;
+		auto orphan_cte = std::make_unique<yaap::LogicalCTERef>(
+			yaap::TableIndex{140}, yaap::TableIndex{9999}, "missing_cte");
+		orphan_cte->output_names = {"c0"};
+		orphan_cte->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		bool caught_orphan_cte = false;
+		try {
+			(void) ppg.Plan(std::move(orphan_cte));
+		} catch (const yaap::InternalPlanInvariantException &) {
+			caught_orphan_cte = true;
+		}
+		assert(caught_orphan_cte);
+
+		auto orphan_delim = std::make_unique<yaap::LogicalDelimGet>(yaap::TableIndex{141});
+		orphan_delim->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{141}, yaap::ProjectionIndex{0}}};
+		orphan_delim->output_names = {"c0"};
+		orphan_delim->output_types = {LogicalType::Integer()};
+		bool caught_orphan_delim = false;
+		try {
+			(void) ppg.Plan(std::move(orphan_delim));
+		} catch (const yaap::InternalPlanInvariantException &) {
+			caught_orphan_delim = true;
+		}
+		assert(caught_orphan_delim);
+	}
 }
 
 }  // namespace

@@ -32,6 +32,12 @@ ComputeSubtreeSignatures(LogicalOperator *op,
 {
 	if (!op)
 		return;
+	if (op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		static_cast<const LogicalProjection *>(op)->guards.is_onetime_gate)
+	{
+		sigs[op] = SubtreeSignature{};
+		return;
+	}
 	for (auto &child : op->children)
 		ComputeSubtreeSignatures(child.get(), sigs);
 
