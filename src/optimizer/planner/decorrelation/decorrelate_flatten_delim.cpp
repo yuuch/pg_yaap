@@ -262,6 +262,10 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
         return false;
     }
 
+    const size_t saved_flatten_next_ti = next_table_index_;
+    auto saved_rhs = CloneLogicalOperatorTree(plan->children[1].get());
+    auto saved_conds = CloneDecorrelateExprList(dependent_join->conditions);
+
     /* Separate pre-existing join conditions before mutating the right subtree so
      * regular SQL predicates are never evaluated under null_keys_match = true. */
     std::vector<std::unique_ptr<Expression>> post_inner_filters;
@@ -1220,6 +1224,11 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
     if (!handled_pure_outer_semi_anti_mark &&
         (!push_down(plan->children[1], top_ungrouped_agg != nullptr, right_delim_bindings) ||
          right_delim_bindings.size() != outer_descs.size())) {
+        plan->children[1] = std::move(saved_rhs);
+        dependent_join->conditions = std::move(saved_conds);
+        next_table_index_ = saved_flatten_next_ti;
+        out_zero_counts.clear();
+        out_empty_fallbacks.clear();
         return false;
     }
 

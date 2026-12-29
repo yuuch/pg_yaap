@@ -112,8 +112,11 @@ CollectRankBoundFromPredicate(const Expression *expr, LogicalWindow &win) noexce
 	if (expr->type != ExpressionType::BOUND_FUNCTION)
 		return;
 	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-	if (fn->children.size() != 2)
+	if (fn->children.size() != 2 ||
+		(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative()))
+	{
 		return;
+	}
 
 	const Expression *lhs = UnwrapNumericRankCast(fn->children[0].get());
 	const Expression *rhs = UnwrapNumericRankCast(fn->children[1].get());

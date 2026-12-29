@@ -28,6 +28,19 @@ struct BoundFunction {
 
 	bool IsNative() const noexcept { return provider == FunctionProviderKind::NATIVE; }
 	bool IsHost() const noexcept { return provider == FunctionProviderKind::HOST_ADAPTER; }
+
+	/* True for native ordering comparisons and built-in deterministic-collation
+	 * host ordering comparisons (tagged with KernelBindData::Cmp(LT/LE/GT/GE)),
+	 * while remaining false for arbitrary user-defined custom operators. */
+	bool IsStandardOrderComparison() const noexcept
+	{
+		if (IsNative())
+			return true;
+		if (bind_data.kind != BindDataKind::CMP)
+			return false;
+		const CmpKind k = bind_data.AsCmpKind();
+		return k == CmpKind::LT || k == CmpKind::LE || k == CmpKind::GT || k == CmpKind::GE;
+	}
 };
 
 }  // namespace yaap::core

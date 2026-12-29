@@ -212,7 +212,8 @@ CollectJoinKeys(const Expression *expr,
 		return true;
 	}
 	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-	if (func->function_name != "=" || func->children.size() != 2)
+	if (func->function_name != "=" || func->children.size() != 2 ||
+		(func->bound_fn.IsValid() && !func->bound_fn.IsNative()))
 	{
 		residuals.push_back(const_cast<Expression *>(expr));
 		return true;

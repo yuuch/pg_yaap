@@ -2103,6 +2103,17 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	BoundFunction bf = MakeHostScalarBinding(
 		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
 		arg_types, reg, /*force_cstring_return=*/false, func_variadic);
+	if (children.size() == 2 && IsDeterministicCollation(input_collid))
+	{
+		switch (static_cast<Oid>(func_oid))
+		{
+			case F_TEXT_LT: case F_BPCHARLT: bf.bind_data = KernelBindData::Cmp(CmpKind::LT); break;
+			case F_TEXT_LE: case F_BPCHARLE: bf.bind_data = KernelBindData::Cmp(CmpKind::LE); break;
+			case F_TEXT_GT: case F_BPCHARGT: bf.bind_data = KernelBindData::Cmp(CmpKind::GT); break;
+			case F_TEXT_GE: case F_BPCHARGE: bf.bind_data = KernelBindData::Cmp(CmpKind::GE); break;
+			default: break;
+		}
+	}
 	if (mark_unconstrained_host_numeric && bf.signature.return_type.id == LogicalTypeId::DECIMAL)
 	{
 		bf.signature.return_type.flags |= yaap::core::kFlagUnconstrainedDecimal;
