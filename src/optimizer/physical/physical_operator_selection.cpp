@@ -855,6 +855,7 @@ TryConvertHashJoinToRangeJoin(std::unique_ptr<PhysicalOperator> join_node)
 		std::move(residuals),
 		join.estimated_cardinality);
 	rj->delim_join = join.delim_join;
+	rj->delim_index = join.delim_index;
 	rj->correlated_columns = std::move(join.correlated_columns);
 	rj->outputs = std::move(join.outputs);
 	rj->children = std::move(join.children);

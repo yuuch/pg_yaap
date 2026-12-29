@@ -1859,9 +1859,9 @@ TestKernelReviewOptimizerFixes()
 
 	/* 5. CSE deterministic guard: non-deterministic functions (e.g. random()) must NOT be deduplicated into a CTE */
 	{
-		auto build_self_join_with_filter = [&](bool is_deterministic) {
+		auto build_self_join_with_filter = [&](bool is_deterministic, NativeKernelId kid) {
 			BoundFunction volatile_fn = freg.MakeNativeBoundFunction(
-				NativeKernelId::kAddI32Checked, "custom_fn",
+				kid, "custom_fn",
 				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
 			volatile_fn.properties.deterministic = is_deterministic;
 
@@ -1900,11 +1900,113 @@ TestKernelReviewOptimizerFixes()
 		};
 
 		yaap::CommonSubplanElimination cse;
-		auto det_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/true));
+		auto det_out = cse.Optimize(build_self_join_with_filter(
+			/*is_deterministic=*/true, NativeKernelId::kCoalesce));
 		assert(det_out != nullptr && det_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
 
-		auto nondet_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/false));
+		auto nondet_out = cse.Optimize(build_self_join_with_filter(
+			/*is_deterministic=*/false, NativeKernelId::kCoalesce));
 		assert(nondet_out != nullptr && nondet_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		/* M2: Throwing subplan under JOIN_INNER with potentially-empty sibling (min_rows == 0)
+		 * must NOT be hoisted even when heuristic estimated_cardinality != 0. */
+		auto throwing_out = cse.Optimize(build_self_join_with_filter(
+			/*is_deterministic=*/true, NativeKernelId::kAddI32Checked));
+		assert(throwing_out != nullptr &&
+			   throwing_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		/* M2 positive: Throwing subplan under JOIN_INNER with provably non-empty sibling
+		 * (ungrouped aggregate has min_rows == 1) IS safe to hoist. */
+		auto make_ungrouped_branch = [&](size_t tid, size_t agg_g, size_t agg_a) {
+			auto g = make_int_get(tid, "big_a", 2);
+			g->relid = 5001u;
+			g->SetBaseCardinality(50000);
+			BoundFunction checked_add = freg.MakeNativeBoundFunction(
+				NativeKernelId::kAddI32Checked, "checked_add",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			auto call = std::make_unique<yaap::BoundFunctionExpression>(
+				"checked_add", checked_add, LogicalType::Integer());
+			call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{0}},
+				"big_a", "c0", LogicalType::Integer()));
+			call->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+				Value::Integer(1, "1")));
+			g->filters.push_back(yaap::MakeBoundComparison(
+				">", std::move(call),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10"))));
+
+			auto agg = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{agg_g}, yaap::TableIndex{agg_a});
+			const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+				"count", {}, true, LogicalType::Bigint());
+			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+				"count", cnt_fn, false, LogicalType::Bigint()));
+			agg->aggregate_names = {"cnt"};
+			agg->children.push_back(std::move(g));
+			return agg;
+		};
+		auto ungrp_ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		ungrp_ij->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{11}, yaap::ProjectionIndex{0}},
+				"a1", "cnt", LogicalType::Bigint()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"a2", "cnt", LogicalType::Bigint())));
+		ungrp_ij->children.push_back(make_ungrouped_branch(1, 10, 11));
+		ungrp_ij->children.push_back(make_ungrouped_branch(2, 20, 21));
+		auto ungrp_out = cse.Optimize(std::move(ungrp_ij));
+		assert(ungrp_out != nullptr &&
+			   ungrp_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+
+	/* 6. M1: PhysicalDelimScan uses value delim_index (no raw delim_outer_child pointer),
+	 *    so replacing delim_join->children[0] (Limit+OrderBy -> TopN) in SelectPhysicalOperators
+	 *    never leaves a dangling pointer during ValidatePhysicalPlanBindings. */
+	{
+		auto outer_g = make_int_get(1, "outer_delim", 1);
+		auto outer_ord = std::make_unique<yaap::LogicalOrder>();
+		outer_ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"outer_delim", "outer_delim_c0", LogicalType::Integer()),
+			true, false});
+		outer_ord->children.push_back(std::move(outer_g));
+
+		auto outer_lim = std::make_unique<yaap::LogicalLimit>();
+		outer_lim->limit_count =
+			std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(5, "5"));
+		outer_lim->children.push_back(std::move(outer_ord));
+
+		auto dg = std::make_unique<yaap::LogicalDelimGet>(yaap::TableIndex{2});
+		dg->output_names = {"outer_delim_c0"};
+		dg->output_types = {LogicalType::Integer()};
+		dg->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+		dg->outer_bindings = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+
+		auto delim_join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+		delim_join->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		delim_join->dependent = false;
+		delim_join->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+		delim_join->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "outer_delim", 2, 0, "dg"));
+		delim_join->children.push_back(std::move(outer_lim));
+		delim_join->children.push_back(std::move(dg));
+
+		yaap::PhysicalPlanner pp;
+		auto phys = pp.CreatePlan(std::move(delim_join), nullptr);
+		assert(phys && !phys.Empty());
+		assert(phys.root->type == yaap::PhysicalOperatorType::HASH_JOIN);
+		const auto *hj = static_cast<const yaap::PhysicalHashJoin *>(phys.root.get());
+		assert(hj->delim_index.has_value());
+		/* SelectPhysicalOperators replaced PhysicalLimit(PhysicalOrderBy) with PhysicalTopN! */
+		assert(hj->children[0]->type == yaap::PhysicalOperatorType::TOP_N);
+		assert(hj->children[1]->type == yaap::PhysicalOperatorType::DELIM_SCAN);
+		const auto *ds = static_cast<const yaap::PhysicalDelimScan *>(hj->children[1].get());
+		assert(ds->delim_index.has_value() && ds->delim_index->index == hj->delim_index->index);
 	}
 }
 

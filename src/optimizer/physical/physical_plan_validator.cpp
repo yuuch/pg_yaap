@@ -426,7 +426,8 @@ VerifyExpressionListBindings(const std::vector<Expression *> &exprs,
 
 void
 ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
-								 std::map<size_t, size_t> &active_cte_widths);
+								 std::map<size_t, size_t> &active_cte_widths,
+								 std::map<size_t, BindingSet> &active_delim_outers);
 
 struct ScopedCteWidthEntry {
 	std::map<size_t, size_t> &map;
@@ -453,26 +454,57 @@ struct ScopedCteWidthEntry {
 	}
 };
 
+struct ScopedDelimOuterEntry {
+	std::map<size_t, BindingSet> &map;
+	size_t key;
+	std::optional<BindingSet> prev;
+
+	ScopedDelimOuterEntry(std::map<size_t, BindingSet> &m, size_t k, BindingSet outer_avail)
+		: map(m), key(k)
+	{
+		auto it = map.find(key);
+		if (it != map.end()) {
+			prev = std::move(it->second);
+		}
+		map[key] = std::move(outer_avail);
+	}
+
+	~ScopedDelimOuterEntry()
+	{
+		if (prev.has_value()) {
+			map[key] = std::move(*prev);
+		} else {
+			map.erase(key);
+		}
+	}
+};
+
 }  // namespace
 
 void
 ValidatePhysicalPlanBindings(const PhysicalOperator &op)
 {
 	std::map<size_t, size_t> active_cte_widths;
-	ValidatePhysicalPlanBindingsImpl(op, active_cte_widths);
+	std::map<size_t, BindingSet> active_delim_outers;
+	ValidatePhysicalPlanBindingsImpl(op, active_cte_widths, active_delim_outers);
 }
 
 namespace {
 
 void
 ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
-								 std::map<size_t, size_t> &active_cte_widths)
+								 std::map<size_t, size_t> &active_cte_widths,
+								 std::map<size_t, BindingSet> &active_delim_outers)
 {
-	if (op.type != PhysicalOperatorType::MATERIALIZED_CTE &&
-		op.type != PhysicalOperatorType::RECURSIVE_CTE) {
+	const bool scoped_children =
+		op.type == PhysicalOperatorType::MATERIALIZED_CTE ||
+		op.type == PhysicalOperatorType::RECURSIVE_CTE ||
+		op.type == PhysicalOperatorType::HASH_JOIN ||
+		op.type == PhysicalOperatorType::RANGE_JOIN;
+	if (!scoped_children) {
 		for (const auto &child : op.children) {
 			if (child != nullptr) {
-				ValidatePhysicalPlanBindingsImpl(*child, active_cte_widths);
+				ValidatePhysicalPlanBindingsImpl(*child, active_cte_widths, active_delim_outers);
 			}
 		}
 	}
@@ -582,9 +614,21 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 		}
 		case PhysicalOperatorType::HASH_JOIN: {
 			const auto &join = static_cast<const PhysicalHashJoin &>(op);
+			if (op.children.size() > 0 && op.children[0] != nullptr) {
+				ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths, active_delim_outers);
+			}
 			BindingSet left_avail = (op.children.size() > 0 && op.children[0] != nullptr)
 				? CollectOutputBindings(*op.children[0])
 				: BindingSet{};
+			if (op.children.size() > 1 && op.children[1] != nullptr) {
+				if (join.delim_join && join.delim_index.has_value()) {
+					ScopedDelimOuterEntry delim_scope(
+						active_delim_outers, join.delim_index->index, left_avail);
+					ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
+				} else {
+					ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
+				}
+			}
 			BindingSet right_avail = (op.children.size() > 1 && op.children[1] != nullptr)
 				? CollectOutputBindings(*op.children[1])
 				: BindingSet{};
@@ -603,9 +647,21 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 		}
 		case PhysicalOperatorType::RANGE_JOIN: {
 			const auto &rj = static_cast<const PhysicalRangeJoin &>(op);
+			if (op.children.size() > 0 && op.children[0] != nullptr) {
+				ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths, active_delim_outers);
+			}
 			BindingSet left_avail = (op.children.size() > 0 && op.children[0] != nullptr)
 				? CollectOutputBindings(*op.children[0])
 				: BindingSet{};
+			if (op.children.size() > 1 && op.children[1] != nullptr) {
+				if (rj.delim_join && rj.delim_index.has_value()) {
+					ScopedDelimOuterEntry delim_scope(
+						active_delim_outers, rj.delim_index->index, left_avail);
+					ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
+				} else {
+					ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
+				}
+			}
 			BindingSet right_avail = (op.children.size() > 1 && op.children[1] != nullptr)
 				? CollectOutputBindings(*op.children[1])
 				: BindingSet{};
@@ -672,11 +728,16 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 				throw InternalPlanInvariantException(
 					"invalid correlated column width in PhysicalDelimScan");
 			}
-			if (ds.delim_outer_child == nullptr) {
+			if (!ds.delim_index.has_value()) {
 				throw InternalPlanInvariantException(
-					"unbound delim_outer_child in PhysicalDelimScan");
+					"unbound delim_index in PhysicalDelimScan");
 			}
-			BindingSet outer_avail = CollectOutputBindings(*ds.delim_outer_child);
+			auto delim_it = active_delim_outers.find(ds.delim_index->index);
+			if (delim_it == active_delim_outers.end()) {
+				throw InternalPlanInvariantException(
+					"out-of-scope delim_index in PhysicalDelimScan");
+			}
+			const BindingSet &outer_avail = delim_it->second;
 			const auto &outer_refs =
 				(ds.delim_outer_bindings.size() == ds.correlated_columns.size())
 					? ds.delim_outer_bindings
@@ -705,7 +766,7 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 				throw InternalPlanInvariantException(
 					"PhysicalMaterializedCTE has empty output_bindings");
 			}
-			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths);
+			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths, active_delim_outers);
 			BindingSet prod_avail = CollectOutputBindings(*op.children[0]);
 			for (const auto &b : cte.output_bindings) {
 				if (prod_avail.count(ToBindingKey(b)) == 0) {
@@ -715,7 +776,7 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 			}
 			ScopedCteWidthEntry cte_scope(
 				active_cte_widths, cte.table_index.index, cte.output_bindings.size());
-			ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths);
+			ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
 			return;
 		}
 		case PhysicalOperatorType::RECURSIVE_CTE: {
@@ -738,7 +799,7 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 						"unresolved output_type in PhysicalRecursiveCTE");
 				}
 			}
-			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths);
+			ValidatePhysicalPlanBindingsImpl(*op.children[0], active_cte_widths, active_delim_outers);
 			BindingSet nr_avail = CollectOutputBindings(*op.children[0]);
 			for (const auto &b : rec.output_bindings) {
 				if (nr_avail.count(ToBindingKey(b)) == 0) {
@@ -749,7 +810,7 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 			{
 				ScopedCteWidthEntry working_scope(
 					active_cte_widths, rec.working_table_index.index, rec.output_bindings.size());
-				ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths);
+				ValidatePhysicalPlanBindingsImpl(*op.children[1], active_cte_widths, active_delim_outers);
 				BindingSet rec_avail = CollectOutputBindings(*op.children[1]);
 				for (const auto &b : rec.recursive_output_bindings) {
 					if (rec_avail.count(ToBindingKey(b)) == 0) {
@@ -760,7 +821,7 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 			}
 			ScopedCteWidthEntry final_scope(
 				active_cte_widths, rec.table_index.index, rec.output_bindings.size());
-			ValidatePhysicalPlanBindingsImpl(*op.children[2], active_cte_widths);
+			ValidatePhysicalPlanBindingsImpl(*op.children[2], active_cte_widths, active_delim_outers);
 			return;
 		}
 		case PhysicalOperatorType::CTE_SCAN: {

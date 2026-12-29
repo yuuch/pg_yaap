@@ -417,6 +417,7 @@ public:
     PhysicalHashJoinExecMode exec_mode = PhysicalHashJoinExecMode::INNER;
     bool dependent = false;
     bool delim_join = false;
+    std::optional<TableIndex> delim_index;
     std::optional<TableIndex> mark_index;
     bool mark_inverted = false;
     bool null_keys_match = false;
@@ -452,6 +453,7 @@ class PhysicalRangeJoin : public PhysicalOperator {
 public:
     bool build_left = false;
     bool delim_join = false;
+    std::optional<TableIndex> delim_index;
     std::vector<ColumnBinding> correlated_columns;
     std::vector<PhysicalRangeJoinPred> range_preds;
     std::vector<Expression*> residual_filters;
@@ -470,7 +472,7 @@ class PhysicalDelimScan : public PhysicalOperator {
 public:
     TableIndex table_index;
     std::vector<ColumnBinding> correlated_columns;
-    const PhysicalOperator* delim_outer_child = nullptr;
+    std::optional<TableIndex> delim_index;
     std::vector<ColumnBinding> delim_outer_bindings;
     std::vector<std::string> output_names;
 

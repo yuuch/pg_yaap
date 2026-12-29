@@ -39,8 +39,8 @@ bool TryBuildJoinFilterProgram(
 	std::vector<HashJoinFilterInputDesc> &out_inputs,
 	yaap::core::ExprProgram &out_program);
 
-bool HasDelimScanForOuter(const yaap::PhysicalOperator *op,
-                          const yaap::PhysicalOperator *outer);
+bool HasDelimScanForDelimIndex(const yaap::PhysicalOperator *op,
+                               yaap::TableIndex delim_index);
 bool IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op);
 bool HasPhysicalCrossProduct(const PhysicalOperator &op);
 

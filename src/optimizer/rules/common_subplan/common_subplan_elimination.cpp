@@ -174,7 +174,7 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		return op != nullptr &&
 			   !IsOnetimeGateOperator(op) &&
 			   !IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) &&
-			   op->estimated_cardinality != 0 &&
+			   DeriveCardinalityBounds(op).min_rows >= 1 &&
 			   SubplanNonThrowingOutsideTargets(op, skip_targets);
 	};
 

@@ -912,14 +912,14 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 }
 
 void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
-                                        const PhysicalOperator* outer_target,
+                                        TableIndex delim_index,
                                         std::vector<ColumnBinding>& out) {
-	if (sub == nullptr || outer_target == nullptr) {
+	if (sub == nullptr) {
 		return;
 	}
 	if (sub->type == PhysicalOperatorType::DELIM_SCAN) {
 		const auto* ds = static_cast<const PhysicalDelimScan*>(sub);
-		if (ds->delim_outer_child == outer_target) {
+		if (ds->delim_index.has_value() && *ds->delim_index == delim_index) {
 			const auto& bindings = (ds->delim_outer_bindings.size() == ds->correlated_columns.size())
 			    ? ds->delim_outer_bindings
 			    : ds->correlated_columns;
@@ -929,7 +929,7 @@ void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
 		}
 	}
 	for (const auto& ch : sub->children) {
-		CollectDelimOuterBindingsForTarget(ch.get(), outer_target, out);
+		CollectDelimOuterBindingsForTarget(ch.get(), delim_index, out);
 	}
 }
 
@@ -1175,18 +1175,29 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			for (const Expression* e : rj.residual_filters) {
 				CollectExprColumnBindings(e, cond_req);
 			}
-			std::vector<ColumnBinding> eff_req = cond_req;
+			std::vector<ColumnBinding> left_req = cond_req;
+			std::vector<ColumnBinding> right_req = cond_req;
 			if (required_from_parent != nullptr && !required_from_parent->empty()) {
 				for (const auto& r : *required_from_parent) {
-					AppendUniqueBinding(r, eff_req);
+					AppendUniqueBinding(r, left_req);
+					AppendUniqueBinding(r, right_req);
 				}
 			} else {
 				for (const auto& oc : rj.outputs) {
-					AppendUniqueBinding(oc.binding, eff_req);
+					AppendUniqueBinding(oc.binding, left_req);
+					AppendUniqueBinding(oc.binding, right_req);
 				}
 			}
-			PrunePhysicalPlanColumns(*rj.children[0], eff_req.empty() ? nullptr : &eff_req);
-			PrunePhysicalPlanColumns(*rj.children[1], eff_req.empty() ? nullptr : &eff_req);
+			if (rj.delim_join) {
+				for (const auto& corr : rj.correlated_columns) {
+					AppendUniqueBinding(corr, left_req);
+				}
+				if (rj.delim_index.has_value()) {
+					CollectDelimOuterBindingsForTarget(rj.children[1].get(), *rj.delim_index, left_req);
+				}
+			}
+			PrunePhysicalPlanColumns(*rj.children[0], left_req.empty() ? nullptr : &left_req);
+			PrunePhysicalPlanColumns(*rj.children[1], right_req.empty() ? nullptr : &right_req);
 			std::vector<OutputColumn> avail = rj.children[0]->outputs;
 			avail.insert(avail.end(), rj.children[1]->outputs.begin(), rj.children[1]->outputs.end());
 			if (required_from_parent == nullptr) {
@@ -1461,7 +1472,9 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 				for (const auto& corr : join.correlated_columns) {
 					AppendUniqueBinding(corr, left_req);
 				}
-				CollectDelimOuterBindingsForTarget(join.children[1].get(), join.children[0].get(), left_req);
+				if (join.delim_index.has_value()) {
+					CollectDelimOuterBindingsForTarget(join.children[1].get(), *join.delim_index, left_req);
+				}
 			}
 			if (!semi_or_anti && !mark_join && required_from_parent == nullptr) {
 				for (const auto& oc : join.children[0]->outputs) {

@@ -7,7 +7,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 					 LoweringContext &lctx,
 					 CompiledStream &out)
 {
-	if (lctx.builder == nullptr || scan.delim_outer_child == nullptr)
+	if (lctx.builder == nullptr || !scan.delim_index.has_value())
 		return false;
 	if (!scan.children.empty() || scan.correlated_columns.empty())
 		return false;
@@ -30,7 +30,8 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 		[&](const std::vector<ColumnRef> *required_ptr) -> bool
 	{
 		auto *context = lctx.delim_head;
-		while (context != nullptr && (context->outer != scan.delim_outer_child ||
+		while (context != nullptr && (!context->delim_index.has_value() ||
+									  *context->delim_index != *scan.delim_index ||
 									  context->producer_pipeline_id == kInvalidDraftPipeline))
 			context = context->previous;
 		if (context == nullptr)

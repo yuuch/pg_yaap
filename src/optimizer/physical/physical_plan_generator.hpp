@@ -36,6 +36,7 @@ private:
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOrder &op);
 
 	std::map<size_t, std::vector<PhysicalOperator::OutputColumn>> cte_outputs_;
+	size_t next_delim_index_ = 0;
 };
 
 }  // namespace yaap

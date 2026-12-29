@@ -42,13 +42,14 @@ bool ChooseHashJoinBuildLeft(const PhysicalOperator &left, const PhysicalOperato
 
 void BindDelimScansToOuter(PhysicalOperator *op,
 						   const PhysicalOperator *outer_child,
+						   TableIndex delim_index,
 						   const std::vector<ColumnBinding> &outer_bindings) {
 	if (op == nullptr || outer_child == nullptr) {
 		return;
 	}
 	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
 		auto *scan = static_cast<PhysicalDelimScan *>(op);
-		if (scan->delim_outer_child == nullptr) {
+		if (!scan->delim_index.has_value()) {
 			if (!scan->delim_outer_bindings.empty()) {
 				std::set<std::pair<size_t, size_t>> exposed;
 				for (const auto &oc : outer_child->outputs) {
@@ -62,13 +63,13 @@ void BindDelimScansToOuter(PhysicalOperator *op,
 					}
 				}
 				if (all_present) {
-					scan->delim_outer_child = outer_child;
+					scan->delim_index = delim_index;
 				}
 			} else {
-				scan->delim_outer_child = outer_child;
+				scan->delim_index = delim_index;
 				scan->delim_outer_bindings = outer_bindings;
 			}
-			if (scan->delim_outer_child == outer_child) {
+			if (scan->delim_index.has_value() && *scan->delim_index == delim_index) {
 				for (size_t i = 0; i < scan->outputs.size() && i < scan->delim_outer_bindings.size(); ++i) {
 					if (scan->outputs[i].logical_type.IsValid()) {
 						continue;
@@ -84,7 +85,7 @@ void BindDelimScansToOuter(PhysicalOperator *op,
 		}
 	}
 	for (auto &child : op->children) {
-		BindDelimScansToOuter(child.get(), outer_child, outer_bindings);
+		BindDelimScansToOuter(child.get(), outer_child, delim_index, outer_bindings);
 	}
 }
 
@@ -152,6 +153,8 @@ PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
 	if (!op) {
 		return nullptr;
 	}
+	cte_outputs_.clear();
+	next_delim_index_ = 0;
 	auto plan = CreatePlan(*op);
 	if (plan != nullptr) {
 		ValidatePhysicalPlan(*plan);
@@ -526,8 +529,11 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 		hash_join->children[0] != nullptr &&
 		hash_join->children[1] != nullptr &&
 		!hash_join->correlated_columns.empty()) {
+		const TableIndex delim_idx{next_delim_index_++};
+		hash_join->delim_index = delim_idx;
 		BindDelimScansToOuter(hash_join->children[1].get(),
 							  hash_join->children[0].get(),
+							  delim_idx,
 							  hash_join->correlated_columns);
 	}
 	return physical;

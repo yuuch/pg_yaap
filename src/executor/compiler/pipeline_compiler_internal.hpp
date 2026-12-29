@@ -133,7 +133,7 @@ struct CompiledStream {
 };
 
 struct DelimScopeEntry {
-	const yaap::PhysicalOperator *outer = nullptr;
+	std::optional<yaap::TableIndex> delim_index;
 	const CompiledStream *stream = nullptr;
 	uint32_t producer_pipeline_id = kInvalidDraftPipeline;
 	yaap::core::RelOffset layout_off{};
@@ -195,13 +195,13 @@ struct ScopedDelimScope {
 	DelimScopeEntry entry;
 
 	ScopedDelimScope(LoweringContext &ctx,
-	                 const yaap::PhysicalOperator *outer,
+	                 std::optional<yaap::TableIndex> delim_index,
 	                 const CompiledStream *stream,
 	                 uint32_t producer_pipeline_id,
 	                 yaap::core::RelOffset layout_off,
 	                 pipeline::SharedChannelId channel_id)
 		: lctx(ctx),
-		  entry{outer, stream, producer_pipeline_id, layout_off, channel_id, ctx.delim_head}
+		  entry{delim_index, stream, producer_pipeline_id, layout_off, channel_id, ctx.delim_head}
 	{
 		lctx.delim_head = &entry;
 	}
