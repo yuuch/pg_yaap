@@ -668,15 +668,10 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			continue;
 		}
-		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL) ||
+			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SEALED_LOCAL))
 		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
-			continue;
-		}
-		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SEALED_LOCAL))
-		{
-			buffer::YaapSharedSegmentPublish(segment);
+			buffer::YaapSegmentSealPublishIfWritable(segment);
 			continue;
 		}
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||

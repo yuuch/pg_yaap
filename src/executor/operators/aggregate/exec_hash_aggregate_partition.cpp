@@ -1185,27 +1185,6 @@ RetireHashAggSegmentWithRetry(ExecCtx &ctx,
 	YAAP_ERROR("pg_yaap: %s retire failed", label);
 }
 
-bool
-EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
-								   dsa_pointer arena_dp,
-								   buffer::YaapSharedSegmentDesc *segment,
-								   HashAggPartition *partitions,
-								   uint32_t partition_count,
-								   uint32_t current_part_id,
-								   HashAggGlobalSinkState *global)
-{
-	if (segment == nullptr)
-		YAAP_ERROR("pg_yaap: hash aggregate global segment is missing");
-	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
-		segment->generation};
-	buffer::YaapSharedSegmentReadLease lease;
-	if (!AcquireHashAggSegmentReadOrReload(ctx, arena_dp, segment, handle, &lease,
-		"hash aggregate global segment", partitions, partition_count, current_part_id, global))
-		return false;
-	buffer::YaapSharedSegmentReleaseRead(ctx.dsa, arena_dp, &lease);
-	return true;
-}
-
 void
 RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 {

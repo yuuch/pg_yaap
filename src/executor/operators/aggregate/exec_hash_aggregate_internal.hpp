@@ -245,13 +245,6 @@ void SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
     const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr);
 void GrowSegmentedLocalAht(ExecCtx &ctx, HashAggPartition &part,
     uint32_t row_count, const TupleDataLayout *layout);
-bool EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
-    dsa_pointer arena_dp,
-    buffer::YaapSharedSegmentDesc *segment,
-    HashAggPartition *partitions = nullptr,
-    uint32_t partition_count = 0,
-    uint32_t current_part_id = UINT32_MAX,
-    HashAggGlobalSinkState *global = nullptr);
 bool AcquireHashAggSegmentReadOrReload(ExecCtx &ctx,
     dsa_pointer arena_dp,
     buffer::YaapSharedSegmentDesc *segment,

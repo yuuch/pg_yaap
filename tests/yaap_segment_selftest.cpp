@@ -384,6 +384,9 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 			return fail("pg_yaap segment self-test SEALED_LOCAL page was illegally spilled");
 
 		pg_yaap::buffer::YaapSegmentedTdcSealPublish(dsa, &pinned_aht_tdc);
+		/* Calling YaapSegmentSealPublishIfWritable again on already-PUBLISHED
+		 * segments must be a race-safe no-op (no check-then-act failure). */
+		pg_yaap::buffer::YaapSegmentSealPublishIfWritable(first_unpub);
 		for (dsa_pointer dp = pg_yaap::buffer::YaapSegmentedTdcFirstDescDp(dsa, pinned_aht_tdc);
 			 DsaPointerIsValid(dp);)
 		{
@@ -398,6 +401,12 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		if (!pg_yaap::buffer::YaapSharedSegmentSpill(dsa, buffer_state,
 			pinned_aht_tdc.first, arena_dp, &spill, &unpub_extent))
 			return fail("pg_yaap segment self-test PUBLISHED page failed to spill");
+		/* Calling YaapSegmentSealPublishIfWritable on a SPILLED segment must also
+		 * remain a safe no-op and preserve the SPILLED state. */
+		pg_yaap::buffer::YaapSegmentSealPublishIfWritable(first_unpub);
+		if (pg_atomic_read_u32(&first_unpub->state) !=
+			static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::SPILLED))
+			return fail("pg_yaap segment self-test SealPublishIfWritable mutated SPILLED segment");
 		pg_yaap::buffer::YaapSharedSegmentReadLease reload_lease;
 		pg_yaap::buffer::YaapSegmentAcquireReadOrReload(
 			dsa, buffer_state, arena_dp, InvalidDsaPointer, arena_dp,

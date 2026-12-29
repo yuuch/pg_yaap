@@ -24,15 +24,19 @@ YaapSegmentSealPublishIfWritable(YaapSharedSegmentDesc *segment)
 {
 	if (segment == nullptr)
 		return;
-	const uint32_t st = pg_atomic_read_u32(&segment->state);
+	uint32_t st = pg_atomic_read_u32(&segment->state);
 	if (st == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
-		YaapSharedSegmentSeal(segment);
-		YaapSharedSegmentPublish(segment);
+		if (pg_atomic_compare_exchange_u32(
+				&segment->state, &st,
+				static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL)))
+			st = static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL);
 	}
-	else if (st == static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
+	if (st == static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
 	{
-		YaapSharedSegmentPublish(segment);
+		pg_atomic_compare_exchange_u32(
+			&segment->state, &st,
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 	}
 }
 

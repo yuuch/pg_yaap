@@ -30,16 +30,50 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 		for (uint32_t p = 0; p < payload->partition_count; ++p)
 		{
 			uint64_t part_rows = gparts[p].segment_backed ? gparts[p].segment_row_count : 0ULL;
-			uint64_t part_bytes = 0;
+			uint64_t global_resident_bytes = 0;
+			if (gparts[p].segment_backed)
+			{
+				for (dsa_pointer sdp = gparts[p].segment_first_desc_dp; DsaPointerIsValid(sdp);)
+				{
+					const auto *seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(ctx.dsa, sdp));
+					if (seg == nullptr)
+						break;
+					const uint32_t st = pg_atomic_read_u32(
+						const_cast<pg_atomic_uint32 *>(&seg->state));
+					if (st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
+						st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) &&
+						st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::FREE))
+						global_resident_bytes += seg->capacity;
+					sdp = seg->chain_next_dp;
+				}
+			}
+			else if (const auto *gtdc = ResolveTdc(ctx.dsa, gparts[p].tdc_dp); gtdc != nullptr)
+			{
+				const uint32_t r = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&gtdc->row_count));
+				const uint32_t h = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&gtdc->heap_used));
+				part_rows += r;
+				global_resident_bytes += static_cast<uint64_t>(r) * lay->row_width + h;
+			}
+			/* Spilled local batches live on disk until Combine reads them one at a
+			 * time, but their distinct rows accumulate into gparts[p]'s non-evictable
+			 * SEALED_LOCAL global chain while the current batch buffer is also resident. */
+			uint64_t spill_bytes = 0;
+			uint64_t max_spill_batch_bytes = 0;
 			for (dsa_pointer bdp = gparts[p].local_spill_head_dp; DsaPointerIsValid(bdp);)
 			{
 				const auto *b = static_cast<const HashAggSpilledBatch *>(dsa_get_address(ctx.dsa, bdp));
 				if (b == nullptr)
 					break;
 				part_rows += b->row_count;
-				part_bytes += b->extent.bytes;
+				spill_bytes += b->extent.bytes;
+				max_spill_batch_bytes = std::max<uint64_t>(max_spill_batch_bytes, b->extent.bytes);
 				bdp = b->next_dp;
 			}
+			uint64_t local_bytes = 0;
+			uint64_t max_local_slot_bytes = 0;
 			if (registry != nullptr)
 			{
 				for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
@@ -51,6 +85,7 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 					if (lparts == nullptr)
 						continue;
 					const HashAggPartition &lp = lparts[p];
+					uint64_t slot_bytes = 0;
 					if (lp.segment_backed)
 					{
 						part_rows += lp.segment_row_count;
@@ -60,7 +95,7 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 								dsa_get_address(ctx.dsa, sdp));
 							if (seg == nullptr)
 								break;
-							part_bytes += seg->used > 0 ? seg->used : seg->capacity;
+							slot_bytes += seg->used > 0 ? seg->used : seg->capacity;
 							sdp = seg->chain_next_dp;
 						}
 					}
@@ -73,15 +108,20 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 							const uint32_t h = pg_atomic_read_u32(
 								const_cast<pg_atomic_uint32 *>(&ltdc->heap_used));
 							part_rows += r;
-							part_bytes += static_cast<uint64_t>(r) * lay->row_width + h;
+							slot_bytes += static_cast<uint64_t>(r) * lay->row_width + h;
 						}
 						part_rows += lp.bypass_row_count;
-						part_bytes += static_cast<uint64_t>(lp.bypass_row_count) * lay->row_width;
+						slot_bytes += static_cast<uint64_t>(lp.bypass_row_count) * lay->row_width;
 					}
+					local_bytes += slot_bytes;
+					max_local_slot_bytes = std::max(max_local_slot_bytes, slot_bytes);
 				}
 			}
-			/* Active segmented Combine holds non-evictable SEALED_LOCAL pages plus
-			 * the partition AHT and row-ref directory until Combine finishes. */
+			/* Active segmented Combine holds gparts[p]'s existing and newly built
+			 * non-evictable SEALED_LOCAL pages, the transient input currently being
+			 * merged, and the partition AHT + row-ref directory until Combine finishes. */
+			const uint64_t part_bytes = global_resident_bytes + spill_bytes + local_bytes +
+				std::max(max_spill_batch_bytes, max_local_slot_bytes);
 			const uint64_t aht_est = AggregateHashTableAllocSize(
 				AggregateHashTableChooseCapacity(
 					static_cast<uint32_t>(std::min<uint64_t>(part_rows, 1u << 24)))) +
