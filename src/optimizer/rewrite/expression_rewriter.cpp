@@ -146,8 +146,10 @@ CloneExpressionWithBindingReplacements(
 			const auto it = replacements.find(ToBindingKey(column->binding));
 			if (it != replacements.end())
 			{
-				return std::make_unique<BoundColumnRefExpression>(
+				auto cloned = std::make_unique<BoundColumnRefExpression>(
 					it->second, column->table_name, column->column_name, column->return_type);
+				cloned->not_null = column->not_null;
+				return cloned;
 			}
 			return column->Clone();
 		}

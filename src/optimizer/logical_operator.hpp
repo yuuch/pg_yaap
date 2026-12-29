@@ -473,6 +473,11 @@ public:
 
 	std::unique_ptr<Expression> Copy() const override
 	{
+		if (subquery_plan != nullptr)
+		{
+			throw InternalPlanInvariantException(
+				"BoundSubqueryExpression::Copy() cannot clone a live subquery_plan");
+		}
 		auto copy = std::make_unique<BoundSubqueryExpression>(sublink_type, sublink_name);
 		copy->return_type = return_type;
 		copy->subplan_semantic_key = subplan_semantic_key;

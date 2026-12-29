@@ -43,6 +43,7 @@
 #include "optimizer/access_path_provider.hpp"
 #include "optimizer/physical/access_path_cost_model.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
+#include "optimizer/rewrite/expression_rewriter.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
@@ -9974,6 +9975,202 @@ TestOptimizerVerificationAndPassControls()
 	}
 }
 
+static void
+TestOptimizerAuditM3Invariants()
+{
+	using yaap::BoundAggregateExpression;
+	using yaap::BoundColumnRefExpression;
+	using yaap::BoundConstantExpression;
+	using yaap::BoundFunctionExpression;
+	using yaap::BoundParamExpression;
+	using yaap::BoundSubqueryExpression;
+	using yaap::ColumnBinding;
+	using yaap::ColumnTypeInfo;
+	using yaap::InternalPlanInvariantException;
+	using yaap::InvariantLevel;
+	using yaap::LogicalGet;
+	using yaap::LogicalPlanVerifyOptions;
+	using yaap::LogicalProjection;
+	using yaap::LogicalSetOperation;
+	using yaap::LogicalValues;
+	using yaap::ParamKind;
+	using yaap::ProjectionIndex;
+	using yaap::TableIndex;
+
+	auto expect_invariant_throw = [](auto &&fn) {
+		bool threw = false;
+		try {
+			fn();
+		} catch (const InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	};
+
+	auto make_get2 = [](size_t tid) {
+		auto g = std::make_unique<LogicalGet>(TableIndex{tid}, static_cast<unsigned int>(8000u + tid), "m3_t");
+		g->output_names = {"c0", "c1"};
+		g->output_types = {ColumnTypeInfo{LogicalType::Integer()}, ColumnTypeInfo{LogicalType::Integer()}};
+		g->projected_columns = {ProjectionIndex{0}};
+		return g;
+	};
+
+	/* 1. LogicalGet projected_columns visibility: filter may reference unprojected c1,
+	 *    but parent Projection referencing unprojected c1 MUST fail VerifyLogicalPlan. */
+	{
+		auto g = make_get2(1);
+		g->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{1}}, "m3_t", "c1", LogicalType::Integer()),
+			std::make_unique<BoundConstantExpression>(Value::Integer(1, "1"))));
+		yaap::VerifyLogicalPlan(*g, "M3::GetFilterUnprojectedOk");
+
+		auto bad_proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		bad_proj->output_names = {"c1"};
+		bad_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{1}}, "m3_t", "c1", LogicalType::Integer()));
+		bad_proj->children.push_back(std::move(g));
+		expect_invariant_throw([&]() {
+			yaap::VerifyLogicalPlan(*bad_proj, "M3::ParentRefUnprojectedMustFail");
+		});
+	}
+
+	/* 2. Executable invariants: reject nullptr expr, Invalid return_type, BOUND_SUBQUERY,
+	 *    ParamKind::SUBLINK, winref != 0, __deferred_*, and BOUND_AGGREGATE outside LogicalAggregate. */
+	{
+		auto make_proj = [&](std::unique_ptr<yaap::Expression> expr) {
+			auto p = std::make_unique<LogicalProjection>(TableIndex{10});
+			p->output_names = {"x"};
+			p->expressions.push_back(std::move(expr));
+			p->children.push_back(make_get2(11));
+			return p;
+		};
+		expect_invariant_throw([&]() {
+			yaap::VerifyLogicalPlan(*make_proj(nullptr), "M3::NullExpr");
+		});
+		{
+			auto inv_c = std::make_unique<BoundConstantExpression>(Value::Integer(1, "1"));
+			inv_c->return_type = LogicalType::Invalid();
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(inv_c)), "M3::InvalidType");
+			});
+		}
+		{
+			auto subq = std::make_unique<BoundSubqueryExpression>(0, "sub");
+			subq->return_type = LogicalType::Integer();
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(subq)), "M3::BoundSubquery");
+			});
+		}
+		{
+			auto sp = std::make_unique<BoundParamExpression>(
+				1, 23, -1, 0, "$sub", LogicalType::Integer(), ParamKind::SUBLINK);
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(sp)), "M3::SublinkParam");
+			});
+		}
+		{
+			auto wf = std::make_unique<BoundFunctionExpression>("row_number");
+			wf->return_type = LogicalType::Bigint();
+			wf->winref = 1;
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(wf)), "M3::WinrefNonZero");
+			});
+		}
+		{
+			auto df = std::make_unique<BoundFunctionExpression>("__deferred_array_agg");
+			df->return_type = LogicalType::Integer();
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(df)), "M3::DeferredFn");
+			});
+		}
+		{
+			const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+				"count", {}, true, LogicalType::Bigint());
+			auto agg_e = std::make_unique<BoundAggregateExpression>(
+				"count", cnt_fn, false, LogicalType::Bigint());
+			expect_invariant_throw([&]() {
+				yaap::VerifyLogicalPlan(*make_proj(std::move(agg_e)), "M3::AggOutsideAggregate");
+			});
+		}
+	}
+
+	/* 3. StoragePhysicalType bank mismatch (kFlagBpcharSingleByte) and root name erasure detection */
+	{
+		LogicalType bp1 = LogicalType::Bpchar(1);
+		bp1.flags |= yaap::core::kFlagBpcharSingleByte;
+		LogicalType bp_str = LogicalType::Bpchar(4);
+		assert(bp1.SameLogicalKind(bp_str));
+		assert(bp1.StoragePhysicalType() != bp_str.StoragePhysicalType());
+
+		auto g = std::make_unique<LogicalGet>(TableIndex{20}, 8020u, "bp_t");
+		g->output_names = {"ch"};
+		g->output_types = {ColumnTypeInfo{bp1}};
+		g->projected_columns = {ProjectionIndex{0}};
+		auto p = std::make_unique<LogicalProjection>(TableIndex{21});
+		p->output_names = {"ch"};
+		p->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{20}, ProjectionIndex{0}}, "bp_t", "ch", bp_str));
+		p->children.push_back(std::move(g));
+		expect_invariant_throw([&]() {
+			yaap::VerifyLogicalPlan(*p, "M3::BpcharBankFlip");
+		});
+
+		yaap::LogicalRootSchema s1;
+		s1.status = yaap::SchemaCaptureStatus::Known;
+		s1.types = {LogicalType::Integer()};
+		s1.names = {"important_col"};
+		yaap::LogicalRootSchema s2 = s1;
+		s2.names = {""};
+		expect_invariant_throw([&]() {
+			yaap::AssertLogicalRootSchemaCompatible(s1, s2, "M3::NameErasure");
+		});
+	}
+
+	/* 4. BoundSubqueryExpression::Copy throws if subquery_plan != nullptr, and
+	 *    CloneExpressionWithBindingReplacements preserves not_null. */
+	{
+		BoundSubqueryExpression subq(0, "live");
+		subq.return_type = LogicalType::Integer();
+		subq.subquery_plan = make_get2(30);
+		expect_invariant_throw([&]() { (void) subq.Copy(); });
+
+		auto cr = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{31}, ProjectionIndex{0}}, "t", "c", LogicalType::Integer());
+		cr->not_null = true;
+		std::map<yaap::BindingKey, ColumnBinding> rep{
+			{{31, 0}, ColumnBinding{TableIndex{32}, ProjectionIndex{1}}}};
+		auto cloned = yaap::CloneExpressionWithBindingReplacements(cr.get(), rep);
+		assert(cloned && cloned->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		assert(static_cast<const BoundColumnRefExpression *>(cloned.get())->not_null);
+	}
+
+	/* 5. LogicalPlanSignature covers convert_mark_to_semi, ProjectionGuardSpec, and not_null. */
+	{
+		auto p0 = std::make_unique<LogicalProjection>(TableIndex{40});
+		auto c0 = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{41}, ProjectionIndex{0}}, "t", "c", LogicalType::Integer());
+		c0->not_null = false;
+		p0->expressions.push_back(std::move(c0));
+		p0->children.push_back(make_get2(41));
+
+		auto p1 = std::make_unique<LogicalProjection>(TableIndex{40});
+		auto c1 = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{41}, ProjectionIndex{0}}, "t", "c", LogicalType::Integer());
+		c1->not_null = true;
+		p1->expressions.push_back(std::move(c1));
+		p1->children.push_back(make_get2(41));
+		assert(!(yaap::ComputeLogicalPlanSignature(*p0) ==
+				 yaap::ComputeLogicalPlanSignature(*p1)));
+
+		p1->guards.preserve_throwing_expressions = true;
+		const auto sig_guard_on = yaap::ComputeLogicalPlanSignature(*p1);
+		p1->guards.preserve_throwing_expressions = false;
+		assert(!(sig_guard_on == yaap::ComputeLogicalPlanSignature(*p1)));
+	}
+}
+
 }  // namespace
 
 int
@@ -10009,6 +10206,7 @@ main()
 	TestSqlsmithRun52136697312Remediation();
 	TestOptimizerAuditReviews1And2Remediation();
 	TestOptimizerVerificationAndPassControls();
+	TestOptimizerAuditM3Invariants();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

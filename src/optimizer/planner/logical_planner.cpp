@@ -109,20 +109,20 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 		bool iteration_changed = false;
 		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
 		RunPass(PlannerPass::REDUNDANT_DELIM_CLEANUP, plan, iteration_changed);
-		if (!iteration_changed) {
-			return;
-		}
-		changed = true;
 		if (!plan) {
 			return;
 		}
 		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
-		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
+		if (cur_sig == prev_sig) {
+			return;
+		}
+		changed = true;
+		if (!seen_signatures.insert(cur_sig).second) {
 			if (OptimizerTraceEnabled()) {
 				OptimizerTraceLog("yaap: logical-planner subquery cleanup detected plan oscillation at iteration " +
 								  std::to_string(iteration + 1));
 			}
-			if (verify_plan_) {
+			if (ShouldVerify()) {
 				throw InternalPlanInvariantException(
 					"LogicalPlanner::RunSubqueryCleanupLoop detected plan oscillation at iteration " +
 					std::to_string(iteration + 1));
@@ -135,7 +135,7 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 		OptimizerTraceLog("yaap: logical-planner subquery cleanup reached iteration cap (" +
 						  std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + ")");
 	}
-	if (verify_plan_) {
+	if (ShouldVerify()) {
 		throw InternalPlanInvariantException(
 			"LogicalPlanner::RunSubqueryCleanupLoop did not converge within " +
 			std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + " iterations");
@@ -149,6 +149,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		return nullptr;
 	}
 
+	const LogicalRootSchema input_root_schema = CaptureLogicalRootSchema(*plan);
 	if (ShouldVerify()) {
 		LogicalPlanVerifyOptions opts{};
 		opts.level = InvariantLevel::Always;
@@ -218,17 +219,21 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
 		RunSubqueryCleanupLoop(plan, iteration_changed);
-		if (!iteration_changed || !plan) {
+		if (!plan) {
 			converged = true;
 			break;
 		}
 		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
-		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
+		if (cur_sig == prev_sig) {
+			converged = true;
+			break;
+		}
+		if (!seen_signatures.insert(cur_sig).second) {
 			if (OptimizerTraceEnabled()) {
 				OptimizerTraceLog("yaap: logical-planner normalization detected plan oscillation at round " +
 								  std::to_string(iteration + 1));
 			}
-			if (verify_plan_) {
+			if (ShouldVerify()) {
 				throw InternalPlanInvariantException(
 					"LogicalPlanner::Normalize detected plan oscillation at round " +
 					std::to_string(iteration + 1));
@@ -243,7 +248,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 			OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
 							  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
 		}
-		if (verify_plan_) {
+		if (ShouldVerify()) {
 			throw InternalPlanInvariantException(
 				"LogicalPlanner::Normalize did not converge within " +
 				std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + " rounds");
@@ -254,10 +259,14 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		throw UnsupportedQueryException(
 			"Unsupported query shape: un-decorrelated dependent join after logical normalization");
 	}
-	if (plan && ShouldVerify()) {
-		LogicalPlanVerifyOptions opts{};
-		opts.level = InvariantLevel::Executable;
-		VerifyLogicalPlan(*plan, "LogicalPlanner::Normalize", opts);
+	if (plan) {
+		AssertLogicalRootSchemaCompatible(
+			input_root_schema, CaptureLogicalRootSchema(*plan), "LogicalPlanner::Normalize");
+		if (ShouldVerify()) {
+			LogicalPlanVerifyOptions opts{};
+			opts.level = InvariantLevel::Executable;
+			VerifyLogicalPlan(*plan, "LogicalPlanner::Normalize", opts);
+		}
 	}
 	return plan;
 }
