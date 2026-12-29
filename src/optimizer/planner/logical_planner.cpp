@@ -1,5 +1,6 @@
 #include "optimizer/planner/logical_planner.hpp"
 
+#include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
@@ -16,6 +17,8 @@
 #include <cstddef>
 #include <map>
 #include <set>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace yaap {
@@ -24,6 +27,20 @@ namespace {
 
 constexpr size_t MAX_PLANNER_NORMALIZATION_ROUNDS = 8;
 constexpr size_t MAX_SUBQUERY_CLEANUP_ITERATIONS = 8;
+
+const char *
+PlannerPassName(PlannerPass pass) noexcept
+{
+	switch (pass) {
+		case PlannerPass::DECORRELATE_DEPENDENT_JOIN:
+			return "LogicalPlanner::DECORRELATE_DEPENDENT_JOIN";
+		case PlannerPass::EXISTS_STYLE_MARK_CLEANUP:
+			return "LogicalPlanner::EXISTS_STYLE_MARK_CLEANUP";
+		case PlannerPass::REDUNDANT_DELIM_CLEANUP:
+			return "LogicalPlanner::REDUNDANT_DELIM_CLEANUP";
+	}
+	return "LogicalPlanner::UNKNOWN";
+}
 
 bool
 SubtreeHasUnresolvedDependentJoin(const LogicalOperator *op) noexcept
@@ -61,14 +78,19 @@ LogicalPlanner::RunPass(PlannerPass pass,
 		case PlannerPass::DECORRELATE_DEPENDENT_JOIN: {
 			DecorrelateDependentJoin decorrelate_dependent_join(stats_provider_);
 			plan = decorrelate_dependent_join.Optimize(std::move(plan), &changed);
-			return;
+			break;
 		}
 		case PlannerPass::EXISTS_STYLE_MARK_CLEANUP:
 			plan = NormalizeExistsStyleMarkJoins(std::move(plan), &changed);
-			return;
+			break;
 		case PlannerPass::REDUNDANT_DELIM_CLEANUP:
 			plan = CleanupRedundantDelimJoins(std::move(plan), &changed);
-			return;
+			break;
+	}
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Always;
+		VerifyLogicalPlan(*plan, PlannerPassName(pass), opts);
 	}
 }
 
@@ -76,6 +98,13 @@ void
 LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 									   bool &changed)
 {
+	if (!plan) {
+		return;
+	}
+	std::unordered_set<LogicalPlanSignature, LogicalPlanSignatureHash> seen_signatures;
+	LogicalPlanSignature prev_sig = ComputeLogicalPlanSignature(*plan);
+	seen_signatures.insert(prev_sig);
+
 	for (size_t iteration = 0; iteration < MAX_SUBQUERY_CLEANUP_ITERATIONS; ++iteration) {
 		bool iteration_changed = false;
 		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
@@ -84,10 +113,32 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 			return;
 		}
 		changed = true;
+		if (!plan) {
+			return;
+		}
+		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
+		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
+			if (OptimizerTraceEnabled()) {
+				OptimizerTraceLog("yaap: logical-planner subquery cleanup detected plan oscillation at iteration " +
+								  std::to_string(iteration + 1));
+			}
+			if (verify_plan_) {
+				throw InternalPlanInvariantException(
+					"LogicalPlanner::RunSubqueryCleanupLoop detected plan oscillation at iteration " +
+					std::to_string(iteration + 1));
+			}
+			return;
+		}
+		prev_sig = cur_sig;
 	}
 	if (OptimizerTraceEnabled()) {
 		OptimizerTraceLog("yaap: logical-planner subquery cleanup reached iteration cap (" +
 						  std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + ")");
+	}
+	if (verify_plan_) {
+		throw InternalPlanInvariantException(
+			"LogicalPlanner::RunSubqueryCleanupLoop did not converge within " +
+			std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + " iterations");
 	}
 }
 
@@ -98,21 +149,41 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		return nullptr;
 	}
 
+	if (ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Always;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::Input", opts);
+	}
+
 	/*
 	 * Prune dead subquery outputs up front before constant-NULL folding collapses
 	 * live CASE/boolean expressions that reference scalar subqueries.
 	 */
 	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/true);
+	if (!plan) {
+		return nullptr;
+	}
 
 	CardinalityEstimator cardinality_estimator(stats_provider_);
+	std::unordered_set<LogicalPlanSignature, LogicalPlanSignatureHash> seen_signatures;
+	LogicalPlanSignature prev_sig = ComputeLogicalPlanSignature(*plan);
+	seen_signatures.insert(prev_sig);
 	bool converged = false;
 	for (size_t iteration = 0; iteration < MAX_PLANNER_NORMALIZATION_ROUNDS; ++iteration) {
+		if (!plan) {
+			converged = true;
+			break;
+		}
 		bool iteration_changed = false;
 		(void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);
 		FoldConstantNullExpressionsInPlan(plan.get());
 		PruneConstantOrderKeysInPlan(plan);
 		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
 		plan = PruneUnusedColumnsInPlan(std::move(plan));
+		if (!plan) {
+			converged = true;
+			break;
+		}
 		cardinality_estimator.Estimate(*plan);
 
 		std::map<BindingKey, ColumnBinding> lifted_replacements;
@@ -133,24 +204,60 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		}
 		if (prep_changed || !lifted_replacements.empty() || bound_changed) {
 			plan = PruneUnusedColumnsInPlan(std::move(plan));
+			if (!plan) {
+				converged = true;
+				break;
+			}
 			cardinality_estimator.Estimate(*plan);
+			if (ShouldVerify()) {
+				LogicalPlanVerifyOptions opts{};
+				opts.level = InvariantLevel::Always;
+				VerifyLogicalPlan(*plan, "LogicalPlanner::PrepareDependentJoins", opts);
+			}
 		}
 
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
 		RunSubqueryCleanupLoop(plan, iteration_changed);
-		if (!iteration_changed) {
+		if (!iteration_changed || !plan) {
 			converged = true;
 			break;
 		}
+		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
+		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
+			if (OptimizerTraceEnabled()) {
+				OptimizerTraceLog("yaap: logical-planner normalization detected plan oscillation at round " +
+								  std::to_string(iteration + 1));
+			}
+			if (verify_plan_) {
+				throw InternalPlanInvariantException(
+					"LogicalPlanner::Normalize detected plan oscillation at round " +
+					std::to_string(iteration + 1));
+			}
+			converged = true;
+			break;
+		}
+		prev_sig = cur_sig;
 	}
-	if (!converged && OptimizerTraceEnabled()) {
-		OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
-						  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
+	if (!converged) {
+		if (OptimizerTraceEnabled()) {
+			OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
+							  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
+		}
+		if (verify_plan_) {
+			throw InternalPlanInvariantException(
+				"LogicalPlanner::Normalize did not converge within " +
+				std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + " rounds");
+		}
 	}
 	plan = PruneUnusedColumnsInPlan(std::move(plan));
 	if (SubtreeHasUnresolvedDependentJoin(plan.get())) {
 		throw UnsupportedQueryException(
 			"Unsupported query shape: un-decorrelated dependent join after logical normalization");
+	}
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Executable;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::Normalize", opts);
 	}
 	return plan;
 }

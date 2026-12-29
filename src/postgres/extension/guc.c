@@ -31,6 +31,8 @@ char *pg_yaap_trace_output_dir = NULL;
  * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
 int pg_yaap_memory_limit_mb = 256;
 int pg_yaap_global_memory_limit_mb = 0;
+bool pg_yaap_verify_optimizer = false;
+char *pg_yaap_disabled_optimizers = NULL;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 
 bool
@@ -92,6 +94,48 @@ pg_yaap_assign_numeric_mode(int newval, void *extra)
 {
 	(void) extra;
 	if (pg_yaap_gucs_registered && newval != pg_yaap_numeric_mode)
+		ResetPlanCache();
+}
+
+static void
+pg_yaap_assign_verify_optimizer(bool newval, void *extra)
+{
+	(void) extra;
+	if (pg_yaap_gucs_registered && newval != pg_yaap_verify_optimizer)
+		ResetPlanCache();
+}
+
+static bool
+pg_yaap_check_disabled_optimizers(char **newval, void **extra, GucSource source)
+{
+	char bad_token[128];
+
+	(void) extra;
+	(void) source;
+	if (newval == NULL || *newval == NULL || **newval == '\0')
+		return true;
+	bad_token[0] = '\0';
+	if (!pg_yaap_validate_disabled_optimizers_csv(*newval, bad_token, sizeof(bad_token)))
+	{
+		GUC_check_errdetail("Unrecognized optimizer pass name \"%s\" in pg_yaap.disabled_optimizers.",
+							bad_token[0] != '\0' ? bad_token : *newval);
+		return false;
+	}
+	return true;
+}
+
+static void
+pg_yaap_assign_disabled_optimizers(const char *newval, void *extra)
+{
+	const char *cur;
+	const char *nxt;
+
+	(void) extra;
+	if (!pg_yaap_gucs_registered)
+		return;
+	cur = pg_yaap_disabled_optimizers != NULL ? pg_yaap_disabled_optimizers : "";
+	nxt = newval != NULL ? newval : "";
+	if (strcmp(cur, nxt) != 0)
 		ResetPlanCache();
 }
 
@@ -411,6 +455,28 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 pg_yaap_assign_numeric_mode,
 							 NULL);
+
+	DefineCustomBoolVariable("pg_yaap.verify_optimizer",
+							 "Enable per-pass logical plan invariant verification and normalization convergence assertions.",
+							 NULL,
+							 &pg_yaap_verify_optimizer,
+							 false,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 pg_yaap_assign_verify_optimizer,
+							 NULL);
+
+	DefineCustomStringVariable("pg_yaap.disabled_optimizers",
+							   "Comma-separated list of YAAP LogicalOptimizer pass names to skip ('all' disables all logical optimization passes).",
+							   NULL,
+							   &pg_yaap_disabled_optimizers,
+							   "",
+							   PGC_USERSET,
+							   0,
+							   pg_yaap_check_disabled_optimizers,
+							   pg_yaap_assign_disabled_optimizers,
+							   NULL);
 
 	pg_yaap_gucs_registered = true;
 }

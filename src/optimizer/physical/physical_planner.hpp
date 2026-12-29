@@ -14,11 +14,13 @@ public:
 	PhysicalPlan CreatePlan(
 		std::unique_ptr<LogicalOperator> op,
 		const AccessPathProvider *access_path_provider = nullptr,
-		core::TypeRegistry type_registry = {});
+		core::TypeRegistry type_registry = {},
+		bool verify_plan = false);
 
 	void SelectAccessPaths(
 		PhysicalPlan &plan,
-		const AccessPathProvider &access_path_provider);
+		const AccessPathProvider &access_path_provider,
+		bool verify_plan = false);
 };
 
 }  // namespace yaap

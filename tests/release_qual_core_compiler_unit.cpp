@@ -46,7 +46,9 @@
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
@@ -3552,7 +3554,14 @@ TestSqlsmithRun49334757102Remediation()
 		pen_semi->children.push_back(std::move(semi_l));
 		pen_semi->children.push_back(std::move(pass_proj));
 
-		auto out_pen = sjs.Optimize(normalizer.Normalize(std::move(pen_semi)));
+		/*
+		 * Note: `pen_semi` deliberately constructs a synthetic penetrating
+		 * binding `(21, 0)` across `pass_proj` to exercise SemiJoinSimplification's
+		 * defensive `BoundUnusedDuplicateInsensitiveBranches` guard; bypass
+		 * `LogicalPlanner::Normalize` so `VerifyLogicalPlan` doesn't reject the
+		 * intentionally malformed projection boundary.
+		 */
+		auto out_pen = sjs.Optimize(std::move(pen_semi));
 		assert(out_pen != nullptr);
 		bool used_branch_bounded = false;
 		bool unused_branch_bounded = false;
@@ -9351,6 +9360,518 @@ TestOptimizerAuditReviews1And2Remediation()
 	}
 }
 
+void
+TestOptimizerVerificationAndPassControls()
+{
+	using yaap::ColumnBinding;
+	using yaap::ColumnTypeInfo;
+	using yaap::InternalPlanInvariantException;
+	using yaap::LogicalComparisonJoin;
+	using yaap::LogicalCTERef;
+	using yaap::LogicalDelimGet;
+	using yaap::LogicalDependentJoin;
+	using yaap::LogicalGet;
+	using yaap::LogicalMaterializedCTE;
+	using yaap::LogicalOperator;
+	using yaap::LogicalOperatorType;
+	using yaap::LogicalOptimizer;
+	using yaap::LogicalPlanVerifyOptions;
+	using yaap::LogicalProjection;
+	using yaap::OptimizerPass;
+	using yaap::OptimizerPassBit;
+	using yaap::OptimizerPassName;
+	using yaap::ParseDisabledOptimizers;
+	using yaap::ProjectionIndex;
+	using yaap::TableIndex;
+	using yaap::VerifyLogicalPlan;
+	using yaap::core::LogicalType;
+
+	auto make_get = [](size_t tid, const char *tname, size_t ncols = 2) {
+		auto g = std::make_unique<LogicalGet>(
+			TableIndex{tid}, 1000u + static_cast<unsigned int>(tid), tname);
+		g->SetBaseCardinality(5000);
+		for (size_t i = 0; i < ncols; ++i) {
+			g->output_names.push_back("c" + std::to_string(i));
+			g->output_types.push_back(ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(ProjectionIndex{i});
+		}
+		return g;
+	};
+
+	auto expect_verify_throws = [](const LogicalOperator &op,
+								   const LogicalPlanVerifyOptions &opts = {}) {
+		bool threw = false;
+		try {
+			VerifyLogicalPlan(op, "unit_test", opts);
+		} catch (const InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	};
+
+	/* 1. Valid plan passes VerifyLogicalPlan cleanly */
+	{
+		auto g = make_get(1, "t1", 2);
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj->output_names = {"c0"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t1", "c0", LogicalType::Integer()));
+		proj->children.push_back(std::move(g));
+		VerifyLogicalPlan(*proj, "valid_proj");
+	}
+
+	/* 2. Duplicate TableIndex rejected */
+	{
+		auto j = std::make_unique<LogicalComparisonJoin>(yaap::JOIN_INNER);
+		j->children.push_back(make_get(10, "t_left", 1));
+		j->children.push_back(make_get(10, "t_right", 1));
+		expect_verify_throws(*j);
+	}
+
+	/* 3. Unresolved BoundColumnRefExpression rejected */
+	{
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{21});
+		proj->output_names = {"bad"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{999}, ProjectionIndex{0}}, "ghost", "c0", LogicalType::Integer()));
+		proj->children.push_back(make_get(20, "t20", 1));
+		expect_verify_throws(*proj);
+	}
+
+	/* 4. Type mismatch rejected when check_types=true, allowed when check_types=false */
+	{
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{31});
+		proj->output_names = {"wrong_type"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{30}, ProjectionIndex{0}}, "t30", "c0", LogicalType::Varchar()));
+		proj->children.push_back(make_get(30, "t30", 1));
+		expect_verify_throws(*proj);
+
+		LogicalPlanVerifyOptions relaxed;
+		relaxed.check_types = false;
+		VerifyLogicalPlan(*proj, "type_mismatch_relaxed", relaxed);
+	}
+
+	/* 5. Out-of-scope LogicalCTERef and width-mismatched LogicalCTERef rejected */
+	{
+		auto orphan_cte = std::make_unique<LogicalCTERef>(
+			TableIndex{40}, TableIndex{400}, "missing_cte");
+		orphan_cte->output_names = {"c0"};
+		orphan_cte->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		expect_verify_throws(*orphan_cte);
+
+		auto mat = std::make_unique<LogicalMaterializedCTE>(TableIndex{41}, "cte_w");
+		auto def_get = make_get(42, "cte_src", 1);
+		mat->output_bindings = {ColumnBinding{TableIndex{42}, ProjectionIndex{0}}};
+		mat->output_names = {"c0"};
+		auto bad_ref = std::make_unique<LogicalCTERef>(TableIndex{43}, TableIndex{41}, "cte_w");
+		bad_ref->output_names = {"c0", "c1"};
+		bad_ref->output_types = {ColumnTypeInfo{LogicalType::Integer()},
+								 ColumnTypeInfo{LogicalType::Integer()}};
+		mat->children.push_back(std::move(def_get));
+		mat->children.push_back(std::move(bad_ref));
+		expect_verify_throws(*mat);
+	}
+
+	/* 6. Orphan LogicalDelimGet rejected */
+	{
+		auto delim = std::make_unique<LogicalDelimGet>(TableIndex{50});
+		delim->correlated_columns = {ColumnBinding{TableIndex{50}, ProjectionIndex{0}}};
+		delim->output_names = {"c0"};
+		delim->output_types = {LogicalType::Integer()};
+		expect_verify_throws(*delim);
+	}
+
+	/* 7. Unresolved LogicalDependentJoin rejected at Executable level, allowed at Always level */
+	{
+		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		dep->children.push_back(make_get(60, "outer_t", 1));
+		dep->children.push_back(make_get(61, "inner_t", 1));
+		expect_verify_throws(*dep);
+
+		LogicalPlanVerifyOptions allow_dep;
+		allow_dep.level = yaap::InvariantLevel::Always;
+		VerifyLogicalPlan(*dep, "allow_dep_join", allow_dep);
+	}
+
+	/* 8. ParseDisabledOptimizers: valid names, aliases, case/whitespace, and invalid tokens */
+	{
+		uint64_t mask = 0;
+		std::string err;
+
+		assert(ParseDisabledOptimizers("", mask, err) && mask == 0);
+		assert(ParseDisabledOptimizers("  none , NONE ", mask, err) && mask == 0);
+		assert(ParseDisabledOptimizers("all", mask, err) && mask == yaap::kAllOptimizerPassesMask);
+		assert(ParseDisabledOptimizers("  CSE , Join_Order ", mask, err));
+		assert(mask == (OptimizerPassBit(OptimizerPass::COMMON_SUBPLAN_ELIMINATION) |
+						OptimizerPassBit(OptimizerPass::JOIN_ORDER)));
+
+		for (uint8_t i = 0; i < static_cast<uint8_t>(OptimizerPass::COUNT); ++i) {
+			const auto p = static_cast<OptimizerPass>(i);
+			const char *name = OptimizerPassName(p);
+			assert(name != nullptr && name[0] != '\0');
+			uint64_t single = 0;
+			assert(ParseDisabledOptimizers(name, single, err));
+			assert(single == OptimizerPassBit(p));
+		}
+
+		assert(!ParseDisabledOptimizers("filter_pushdown, bogus_pass", mask, err));
+		assert(err == "bogus_pass");
+	}
+
+	/* 9. LogicalOptimizer respects disabled_passes bitmask (e.g. REMOVE_UNUSED_COLUMNS & ALL) */
+	{
+		auto build_unused_col_plan = [&]() {
+			auto g = make_get(70, "t70", 2);
+			auto proj = std::make_unique<LogicalProjection>(TableIndex{71});
+			proj->output_names = {"c0"};
+			proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{70}, ProjectionIndex{0}},
+				"t70", "c0", LogicalType::Integer()));
+			proj->children.push_back(std::move(g));
+			return proj;
+		};
+
+		/* With REMOVE_UNUSED_COLUMNS enabled, c1 is pruned from LogicalGet */
+		LogicalOptimizer opt_default(nullptr, nullptr, /*disabled_passes=*/0, /*verify_plan=*/true);
+		auto pruned = opt_default.Optimize(build_unused_col_plan());
+		assert(pruned != nullptr);
+		const LogicalGet *pruned_get = nullptr;
+		for (const LogicalOperator *cur = pruned.get(); cur != nullptr;
+			 cur = cur->children.empty() ? nullptr : cur->children[0].get()) {
+			if (cur->type == LogicalOperatorType::LOGICAL_GET) {
+				pruned_get = static_cast<const LogicalGet *>(cur);
+				break;
+			}
+		}
+		assert(pruned_get != nullptr && pruned_get->projected_columns.size() == 1);
+
+		/* With REMOVE_UNUSED_COLUMNS disabled, both columns remain in LogicalGet */
+		LogicalOptimizer opt_no_ruc(nullptr, nullptr,
+									OptimizerPassBit(OptimizerPass::REMOVE_UNUSED_COLUMNS),
+									/*verify_plan=*/true);
+		auto unpruned = opt_no_ruc.Optimize(build_unused_col_plan());
+		assert(unpruned != nullptr);
+		const LogicalGet *unpruned_get = nullptr;
+		for (const LogicalOperator *cur = unpruned.get(); cur != nullptr;
+			 cur = cur->children.empty() ? nullptr : cur->children[0].get()) {
+			if (cur->type == LogicalOperatorType::LOGICAL_GET) {
+				unpruned_get = static_cast<const LogicalGet *>(cur);
+				break;
+			}
+		}
+		assert(unpruned_get != nullptr && unpruned_get->projected_columns.size() == 2);
+
+		/* With kAllOptimizerPassesMask, all passes are skipped and plan still verifies */
+		LogicalOptimizer opt_all_off(nullptr, nullptr,
+									 yaap::kAllOptimizerPassesMask,
+									 /*verify_plan=*/true);
+		auto untouched = opt_all_off.Optimize(build_unused_col_plan());
+		assert(untouched != nullptr);
+		assert(untouched->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(untouched->children.size() == 1 &&
+			   untouched->children[0]->type == LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const LogicalGet *>(untouched->children[0].get())->projected_columns.size() == 2);
+	}
+
+	/* 10. DataFusion-inspired InvariantLevel, Root Schema Conservation, and LogicalPlanSignature */
+	{
+		/* (a) InvariantLevel::Always allows dependent joins; Executable rejects them */
+		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		dep->children.push_back(make_get(80, "outer_df", 1));
+		dep->children.push_back(make_get(81, "inner_df", 1));
+
+		LogicalPlanVerifyOptions always_opts{};
+		always_opts.level = yaap::InvariantLevel::Always;
+		VerifyLogicalPlan(*dep, "df_always", always_opts);
+
+		LogicalPlanVerifyOptions exec_opts{};
+		exec_opts.level = yaap::InvariantLevel::Executable;
+		expect_verify_throws(*dep, exec_opts);
+
+		/* (b) Logical root schema conservation */
+		auto build_proj_root = [&](size_t base_tid, LogicalType col_type, size_t n_exprs) {
+			auto g = make_get(base_tid, "t_root", 2);
+			auto p = std::make_unique<LogicalProjection>(TableIndex{base_tid + 1});
+			for (size_t i = 0; i < n_exprs; ++i) {
+				p->output_names.push_back("c" + std::to_string(i));
+				p->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{base_tid}, ProjectionIndex{i}},
+					"t_root", "c" + std::to_string(i), col_type));
+			}
+			p->children.push_back(std::move(g));
+			return p;
+		};
+		auto r1 = build_proj_root(90, LogicalType::Integer(), 1);
+		auto r1_same = build_proj_root(92, LogicalType::Integer(), 1);
+		auto r1_wide = build_proj_root(94, LogicalType::Integer(), 2);
+		auto r1_str = build_proj_root(96, LogicalType::Varchar(), 1);
+
+		const auto s1 = yaap::CaptureLogicalRootSchema(*r1);
+		const auto s1_same = yaap::CaptureLogicalRootSchema(*r1_same);
+		const auto s1_wide = yaap::CaptureLogicalRootSchema(*r1_wide);
+		const auto s1_str = yaap::CaptureLogicalRootSchema(*r1_str);
+		assert(s1.IsKnown() && s1.status == yaap::SchemaCaptureStatus::Known && s1.types.size() == 1);
+		yaap::AssertLogicalRootSchemaCompatible(s1, s1_same, "root_same");
+
+		bool caught_width = false;
+		try {
+			yaap::AssertLogicalRootSchemaCompatible(s1, s1_wide, "root_width");
+		} catch (const InternalPlanInvariantException &) {
+			caught_width = true;
+		}
+		assert(caught_width);
+
+		bool caught_type = false;
+		try {
+			yaap::AssertLogicalRootSchemaCompatible(s1, s1_str, "root_type");
+		} catch (const InternalPlanInvariantException &) {
+			caught_type = true;
+		}
+		assert(caught_type);
+
+		/* (c) Physical root schema conservation & CheckPhysicalPlanInvariants stage context */
+		std::vector<LogicalType> phys_a{LogicalType::Integer(), LogicalType::Bigint()};
+		std::vector<LogicalType> phys_b{LogicalType::Integer(), LogicalType::Bigint()};
+		std::vector<LogicalType> phys_bad_len{LogicalType::Integer()};
+		std::vector<LogicalType> phys_bad_type{LogicalType::Integer(), LogicalType::Varchar()};
+		yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_b, "phys_same");
+
+		bool caught_phys_len = false;
+		try {
+			yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_bad_len, "phys_len");
+		} catch (const InternalPlanInvariantException &ex) {
+			caught_phys_len = std::string(ex.what()).find("phys_len") != std::string::npos;
+		}
+		assert(caught_phys_len);
+
+		bool caught_phys_type = false;
+		try {
+			yaap::AssertPhysicalRootSchemaCompatible(phys_a, phys_bad_type, "phys_type");
+		} catch (const InternalPlanInvariantException &ex) {
+			caught_phys_type = std::string(ex.what()).find("phys_type") != std::string::npos;
+		}
+		assert(caught_phys_type);
+
+		/* (d) LogicalPlanSignature determinism and sensitivity */
+		auto sig_a1 = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 1));
+		auto sig_a2 = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 1));
+		auto sig_b = yaap::ComputeLogicalPlanSignature(*build_proj_root(90, LogicalType::Integer(), 2));
+		assert(sig_a1 == sig_a2);
+		assert(!(sig_a1 == sig_b));
+		assert(yaap::LogicalPlanSignatureHash{}(sig_a1) == yaap::LogicalPlanSignatureHash{}(sig_a2));
+	}
+
+	/* 11. Post-review tightenings: Delim outer_bindings, CTE type propagation, SetOp branch width,
+	 *     EXTERNAL/BPCHAR type precision, root schema loss/projected_columns, and full operator hashing */
+	{
+		/* (a) LogicalDelimJoin + LogicalDelimGet: valid outer_bindings pass, dangling outer_bindings rejected */
+		auto build_delim_plan = [&](size_t outer_ref_tid) {
+			auto dj = std::make_unique<LogicalDependentJoin>(yaap::JOIN_SEMI);
+			dj->type = LogicalOperatorType::LOGICAL_DELIM_JOIN;
+			dj->dependent = false;
+			dj->correlated_columns = {ColumnBinding{TableIndex{200}, ProjectionIndex{0}}};
+			dj->children.push_back(make_get(200, "delim_lhs", 2));
+
+			auto dg = std::make_unique<LogicalDelimGet>(TableIndex{201});
+			dg->correlated_columns = {ColumnBinding{TableIndex{201}, ProjectionIndex{0}}};
+			dg->outer_bindings = {ColumnBinding{TableIndex{outer_ref_tid}, ProjectionIndex{0}}};
+			dg->output_names = {"c0"};
+			dg->output_types = {LogicalType::Integer()};
+			dj->children.push_back(std::move(dg));
+			return dj;
+		};
+		VerifyLogicalPlan(*build_delim_plan(200), "delim_valid_outer");
+		expect_verify_throws(*build_delim_plan(999));
+
+		/* Dangling LogicalDelimJoin::correlated_columns rejected */
+		auto bad_dj = build_delim_plan(200);
+		bad_dj->correlated_columns = {ColumnBinding{TableIndex{999}, ProjectionIndex{0}}};
+		expect_verify_throws(*bad_dj);
+
+		/* (b) CTE column type check + producer type propagation when LogicalCTERef::output_types is empty */
+		{
+			auto mat = std::make_unique<LogicalMaterializedCTE>(TableIndex{210}, "cte_typed");
+			mat->output_bindings = {ColumnBinding{TableIndex{211}, ProjectionIndex{0}}};
+			mat->output_names = {"c0"};
+			mat->children.push_back(make_get(211, "cte_src_typed", 1));
+
+			auto bad_type_ref = std::make_unique<LogicalCTERef>(TableIndex{212}, TableIndex{210}, "cte_typed");
+			bad_type_ref->output_names = {"c0"};
+			bad_type_ref->output_types = {ColumnTypeInfo{LogicalType::Varchar()}};
+			mat->children.push_back(std::move(bad_type_ref));
+			expect_verify_throws(*mat);
+		}
+		{
+			auto mat = std::make_unique<LogicalMaterializedCTE>(TableIndex{215}, "cte_infer");
+			mat->output_bindings = {ColumnBinding{TableIndex{216}, ProjectionIndex{0}}};
+			mat->output_names = {"c0"};
+			mat->children.push_back(make_get(216, "cte_src_infer", 1));
+
+			/* Empty LogicalCTERef::output_types (as emitted by CSE) inherits Integer from producer */
+			auto cse_ref = std::make_unique<LogicalCTERef>(TableIndex{217}, TableIndex{215}, "cte_infer");
+			cse_ref->output_names = {"c0"};
+			auto consumer_proj = std::make_unique<LogicalProjection>(TableIndex{218});
+			consumer_proj->output_names = {"bad_consumer"};
+			consumer_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{217}, ProjectionIndex{0}}, "cte_infer", "c0", LogicalType::Varchar()));
+			consumer_proj->children.push_back(std::move(cse_ref));
+			mat->children.push_back(std::move(consumer_proj));
+			expect_verify_throws(*mat);
+		}
+
+		/* (c) LogicalSetOperation branch positional width mismatch rejected */
+		{
+			auto setop = std::make_unique<yaap::LogicalSetOperation>(
+				TableIndex{220}, yaap::SetOperationType::UNION, /*all=*/true);
+			setop->output_names = {"c0", "c1"};
+			setop->output_types = {LogicalType::Integer(), LogicalType::Integer()};
+			setop->children.push_back(make_get(221, "u_left_2col", 2));
+			setop->children.push_back(make_get(222, "u_right_1col", 1));
+			expect_verify_throws(*setop);
+		}
+
+		/* (d) EXTERNAL ext_handle mismatch & BPCHAR length root schema conservation */
+		{
+			const auto ext_a = LogicalType::External(
+				101, yaap::core::PhysicalType::STRING, 0, LogicalType::kFullCaps);
+			const auto ext_b = LogicalType::External(
+				102, yaap::core::PhysicalType::STRING, 0, LogicalType::kFullCaps);
+			auto g = std::make_unique<LogicalGet>(TableIndex{230}, 2230u, "t_ext");
+			g->output_names = {"e0"};
+			g->output_types = {ColumnTypeInfo{ext_a}};
+			g->projected_columns = {ProjectionIndex{0}};
+			auto p = std::make_unique<LogicalProjection>(TableIndex{231});
+			p->output_names = {"e0"};
+			p->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{230}, ProjectionIndex{0}}, "t_ext", "e0", ext_b));
+			p->children.push_back(std::move(g));
+			expect_verify_throws(*p);
+
+			yaap::LogicalRootSchema bp4{yaap::SchemaCaptureStatus::Known, {LogicalType::Bpchar(4)}, {"c0"}};
+			yaap::LogicalRootSchema bp6{yaap::SchemaCaptureStatus::Known, {LogicalType::Bpchar(6)}, {"c0"}};
+			bool caught_bpchar_len = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(bp4, bp6, "bpchar_root");
+			} catch (const InternalPlanInvariantException &) {
+				caught_bpchar_len = true;
+			}
+			assert(caught_bpchar_len);
+		}
+
+		/* (e) Root schema loss, KnownEmpty 0-col schemas, column-name swaps, valid->Invalid degradation,
+		 *     and root LogicalGet projected_columns */
+		{
+			yaap::LogicalRootSchema valid_s{yaap::SchemaCaptureStatus::Known, {LogicalType::Integer()}, {"id"}};
+			yaap::LogicalRootSchema lost_s{yaap::SchemaCaptureStatus::Unsupported, {}, {}};
+			bool caught_lost_logical = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(valid_s, lost_s, "lost_root");
+			} catch (const InternalPlanInvariantException &) {
+				caught_lost_logical = true;
+			}
+			assert(caught_lost_logical);
+
+			/* 0-column KnownEmpty schema (e.g. SELECT FROM t) is explicitly tracked */
+			auto empty_proj = std::make_unique<LogicalProjection>(TableIndex{238});
+			empty_proj->children.push_back(make_get(237, "t_zero_col", 1));
+			const auto s_zero = yaap::CaptureLogicalRootSchema(*empty_proj);
+			assert(s_zero.IsKnown() && s_zero.status == yaap::SchemaCaptureStatus::KnownEmpty && s_zero.types.empty());
+			yaap::AssertLogicalRootSchemaCompatible(s_zero, s_zero, "zero_col_same");
+
+			bool caught_zero_to_one = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(s_zero, valid_s, "zero_to_one");
+			} catch (const InternalPlanInvariantException &) {
+				caught_zero_to_one = true;
+			}
+			assert(caught_zero_to_one);
+
+			/* Swapped column names with identical types rejected */
+			yaap::LogicalRootSchema named_a{
+				yaap::SchemaCaptureStatus::Known,
+				{LogicalType::Integer(), LogicalType::Integer()},
+				{"customer_id", "region_id"}};
+			yaap::LogicalRootSchema named_swapped{
+				yaap::SchemaCaptureStatus::Known,
+				{LogicalType::Integer(), LogicalType::Integer()},
+				{"region_id", "customer_id"}};
+			bool caught_name_swap = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(named_a, named_swapped, "name_swap");
+			} catch (const InternalPlanInvariantException &) {
+				caught_name_swap = true;
+			}
+			assert(caught_name_swap);
+
+			/* Valid type degrading to LogicalType::Invalid() rejected in both logical & physical checks */
+			yaap::LogicalRootSchema degraded_inv{
+				yaap::SchemaCaptureStatus::Known, {LogicalType::Invalid()}, {"id"}};
+			bool caught_logical_inv = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(valid_s, degraded_inv, "logical_inv");
+			} catch (const InternalPlanInvariantException &) {
+				caught_logical_inv = true;
+			}
+			assert(caught_logical_inv);
+
+			bool caught_phys_inv = false;
+			try {
+				yaap::AssertPhysicalRootSchemaCompatible(
+					{LogicalType::Integer()}, {LogicalType::Invalid()}, "phys_inv");
+			} catch (const InternalPlanInvariantException &) {
+				caught_phys_inv = true;
+			}
+			assert(caught_phys_inv);
+
+			bool caught_empty_phys = false;
+			try {
+				yaap::AssertPhysicalRootSchemaCompatible(
+					{LogicalType::Integer()}, {}, "empty_phys_root");
+			} catch (const InternalPlanInvariantException &) {
+				caught_empty_phys = true;
+			}
+			assert(caught_empty_phys);
+
+			auto g2 = make_get(240, "root_get", 2);
+			const auto s_before = yaap::CaptureLogicalRootSchema(*g2);
+			g2->projected_columns = {ProjectionIndex{0}};
+			const auto s_pruned = yaap::CaptureLogicalRootSchema(*g2);
+			assert(s_before.IsKnown() && s_before.types.size() == 2);
+			assert(s_pruned.IsKnown() && s_pruned.types.size() == 1);
+			bool caught_root_get_prune = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(s_before, s_pruned, "root_get_prune");
+			} catch (const InternalPlanInvariantException &) {
+				caught_root_get_prune = true;
+			}
+			assert(caught_root_get_prune);
+		}
+
+		/* (f) LogicalPlanSignature sensitivity on LogicalDistinct and LogicalDelimGet::outer_bindings */
+		{
+			auto make_distinct = [](size_t col_idx) {
+				auto d = std::make_unique<yaap::LogicalDistinct>();
+				d->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{250}, ProjectionIndex{col_idx}},
+					"t250", "c", LogicalType::Integer()));
+				d->children.push_back(std::make_unique<LogicalGet>(TableIndex{250}, 2250u, "t250"));
+				return d;
+			};
+			const auto dsig0 = yaap::ComputeLogicalPlanSignature(*make_distinct(0));
+			const auto dsig1 = yaap::ComputeLogicalPlanSignature(*make_distinct(1));
+			assert(!(dsig0 == dsig1));
+
+			auto dj0 = build_delim_plan(200);
+			auto dj1 = build_delim_plan(200);
+			static_cast<LogicalDelimGet *>(dj1->children[1].get())->outer_bindings[0].column_index =
+				ProjectionIndex{1};
+			assert(!(yaap::ComputeLogicalPlanSignature(*dj0) ==
+					 yaap::ComputeLogicalPlanSignature(*dj1)));
+		}
+	}
+}
+
 }  // namespace
 
 int
@@ -9385,6 +9906,7 @@ main()
 	TestTpcdsQ14AndQ23OptimizerFixes();
 	TestSqlsmithRun52136697312Remediation();
 	TestOptimizerAuditReviews1And2Remediation();
+	TestOptimizerVerificationAndPassControls();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -805,6 +805,99 @@ ValidatePhysicalPlanBindingsImpl(const PhysicalOperator &op,
 	}
 }
 
+bool
+PhysicalRootTypesCompatible(const core::LogicalType &expected,
+							const core::LogicalType &actual) noexcept
+{
+	if (!expected.IsValid()) {
+		return true;
+	}
+	if (!actual.IsValid()) {
+		return false;
+	}
+	if (!expected.SameLogicalKind(actual)) {
+		return false;
+	}
+	if (expected.id == core::LogicalTypeId::DECIMAL) {
+		return expected.precision == actual.precision && expected.scale == actual.scale;
+	}
+	if (expected.id == core::LogicalTypeId::BPCHAR &&
+		expected.fixed_byte_len != actual.fixed_byte_len) {
+		return false;
+	}
+	if (expected.IsStringLike() && expected.collation_tag != actual.collation_tag) {
+		return false;
+	}
+	return true;
+}
+
 }  // namespace
+
+void
+CheckPhysicalPlanInvariants(const PhysicalOperator &root,
+							InvariantLevel level,
+							const char *stage_name)
+{
+	try {
+		ValidatePhysicalPlan(root);
+		if (level == InvariantLevel::Executable) {
+			ValidatePhysicalPlanBindings(root);
+			for (size_t i = 0; i < root.outputs.size(); ++i) {
+				if (!root.outputs[i].logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"executable physical root output column " + std::to_string(i) +
+						" has invalid LogicalType");
+				}
+			}
+		}
+	} catch (const InternalPlanInvariantException &ex) {
+		if (stage_name != nullptr && stage_name[0] != '\0') {
+			throw InternalPlanInvariantException(
+				std::string("PhysicalPlanVerifier [") + stage_name + "]: " + ex.what());
+		}
+		throw;
+	}
+}
+
+std::vector<core::LogicalType>
+CapturePhysicalRootSchema(const PhysicalOperator &root)
+{
+	std::vector<core::LogicalType> types;
+	types.reserve(root.outputs.size());
+	for (const auto &col : root.outputs) {
+		types.push_back(col.logical_type);
+	}
+	return types;
+}
+
+void
+AssertPhysicalRootSchemaCompatible(const std::vector<core::LogicalType> &expected,
+								   const std::vector<core::LogicalType> &actual,
+								   const char *stage_name)
+{
+	if (expected.empty()) {
+		return;
+	}
+	const std::string prefix = (stage_name != nullptr && stage_name[0] != '\0')
+		? (std::string("PhysicalPlanVerifier [") + stage_name + "]: ")
+		: std::string("PhysicalPlanVerifier: ");
+	if (actual.empty()) {
+		throw InternalPlanInvariantException(
+			prefix + "root output schema became empty (expected " +
+			std::to_string(expected.size()) + " columns)");
+	}
+	if (expected.size() != actual.size()) {
+		throw InternalPlanInvariantException(
+			prefix + "root output column count changed from " +
+			std::to_string(expected.size()) + " to " + std::to_string(actual.size()));
+	}
+	for (size_t i = 0; i < expected.size(); ++i) {
+		if (!PhysicalRootTypesCompatible(expected[i], actual[i])) {
+			throw InternalPlanInvariantException(
+				prefix + "root output column " + std::to_string(i) + " type changed from " +
+				expected[i].ExactToString() + " to " + actual[i].ExactToString());
+		}
+	}
+}
 
 }  // namespace yaap

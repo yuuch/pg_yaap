@@ -4062,6 +4062,7 @@ def main():
         test_sqlsmith_runs_51032_51108_fixes()
         test_rq_datafusion_pk_fd_and_exists_join()
         test_optimizer_audit_reviews_1_and_2()
+        test_optimizer_verification_and_disabled_passes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -6650,6 +6651,176 @@ def test_optimizer_audit_reviews_1_and_2():
         extra_setup='SET join_collapse_limit = 1;\n',
         workers_list=(1, 2),
     )
+
+
+def test_optimizer_verification_and_disabled_passes():
+    """Verify pg_yaap.verify_optimizer, pg_yaap.disabled_optimizers, and differential parity."""
+    # 1. GUC validation: valid toggles and rejection of unknown pass names.
+    guc_ok = checked_sql(
+        setup_prefix(workers=1, enabled=True)
+        + "SET pg_yaap.verify_optimizer = on;\n"
+        + "SHOW pg_yaap.verify_optimizer;\n"
+        + "SET pg_yaap.disabled_optimizers = 'cse, join_order';\n"
+        + "SHOW pg_yaap.disabled_optimizers;\n"
+        + "SET pg_yaap.disabled_optimizers = 'all';\n"
+        + "SET pg_yaap.disabled_optimizers = 'none';\n"
+        + "SET pg_yaap.disabled_optimizers = '';\n"
+    )
+    if 'on' not in guc_ok or 'cse, join_order' not in guc_ok:
+        raise AssertionError(f'Unexpected GUC SHOW output:\n{guc_ok}')
+
+    bad_guc = run_sql(
+        setup_prefix(workers=1, enabled=True)
+        + "SET pg_yaap.disabled_optimizers = 'filter_pushdown, no_such_pass';\n"
+    )
+    if bad_guc.returncode == 0 or 'no_such_pass' not in bad_guc.stderr:
+        raise AssertionError(
+            f'Expected invalid disabled_optimizers error mentioning no_such_pass, got:\n{bad_guc.stderr}'
+        )
+    print('[PASS] opt_verify_guc_validation', flush=True)
+
+    # 2. Setup tables for differential & EXPLAIN checks.
+    checked_sql(
+        f'SET search_path TO {SCHEMA}, public;\n'
+        'DROP TABLE IF EXISTS opt_ver_t1, opt_ver_t2, opt_ver_t3 CASCADE;\n'
+        'CREATE TABLE opt_ver_t1 (id INT, grp INT, val INT, tag TEXT);\n'
+        'CREATE TABLE opt_ver_t2 (id INT, t1_id INT, score INT);\n'
+        'CREATE TABLE opt_ver_t3 (id INT, grp INT, flag BOOL);\n'
+        'INSERT INTO opt_ver_t1 '
+        'SELECT g, g % 7, (g * 13) % 97, CASE WHEN g % 5 = 0 THEN NULL ELSE \'k\' || (g % 4) END '
+        'FROM generate_series(1, 200) g;\n'
+        'INSERT INTO opt_ver_t2 '
+        'SELECT g, (g % 200) + 1, (g * 7) % 50 '
+        'FROM generate_series(1, 300) g;\n'
+        'INSERT INTO opt_ver_t3 VALUES '
+        '(1, 0, true), (2, 1, false), (3, 2, true), (4, 3, true), (5, 4, NULL), (6, 5, false);\n'
+        'ANALYZE opt_ver_t1, opt_ver_t2, opt_ver_t3;\n'
+    )
+
+    # 3. EXPLAIN proof that disabled_optimizers actually alters optimization & invalidates plan cache.
+    push_q = (
+        'SELECT t1.id, t2.score '
+        'FROM opt_ver_t1 t1 '
+        'INNER JOIN opt_ver_t2 t2 ON t1.id = t2.t1_id '
+        'WHERE t1.val > 30 AND t2.score > 20;'
+    )
+    exp_full = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra='SET pg_yaap.verify_optimizer = on;\n')
+        + 'EXPLAIN ' + push_q
+    )
+    exp_no_fp = checked_sql(
+        setup_prefix(
+            workers=1,
+            enabled=True,
+            extra="SET pg_yaap.verify_optimizer = on;\nSET pg_yaap.disabled_optimizers = 'filter_pushdown';\n",
+        )
+        + 'EXPLAIN ' + push_q
+    )
+    exp_all_off = checked_sql(
+        setup_prefix(
+            workers=1,
+            enabled=True,
+            extra="SET pg_yaap.verify_optimizer = on;\nSET pg_yaap.disabled_optimizers = 'all';\n",
+        )
+        + 'EXPLAIN ' + push_q
+    )
+    if 'YAAP' not in exp_full or 'YAAP' not in exp_no_fp or 'YAAP' not in exp_all_off:
+        raise AssertionError(
+            f'Expected YAAP plan for all modes:\nFULL:\n{exp_full}\nNO_FP:\n{exp_no_fp}\nOFF:\n{exp_all_off}'
+        )
+    if exp_full == exp_no_fp or exp_full == exp_all_off:
+        raise AssertionError(
+            f'Expected EXPLAIN to differ when filter_pushdown/all is disabled:\nFULL:\n{exp_full}\nNO_FP:\n{exp_no_fp}\nOFF:\n{exp_all_off}'
+        )
+    print('[PASS] opt_verify_explain_pass_disable_effect', flush=True)
+
+    # 4. DuckDB UnoptimizedStatementVerifier-style 3-way differential parity:
+    #    PG vs YAAP(full + verify) vs YAAP(disabled_optimizers='all' + verify)
+    #    vs targeted single-pass disables.
+    diff_queries = [
+        (
+            'multi_join_left_filter',
+            'SELECT t1.id, t1.grp, COALESCE(t2.score, -1) AS sc, t3.flag '
+            'FROM opt_ver_t1 t1 '
+            'LEFT JOIN opt_ver_t2 t2 ON t1.id = t2.t1_id AND t2.score > 20 '
+            'INNER JOIN opt_ver_t3 t3 ON t1.grp = t3.grp '
+            'WHERE t1.val > 30 AND (t3.flag IS TRUE OR t1.tag IS NULL) '
+            'ORDER BY t1.id, sc NULLS LAST LIMIT 40;',
+        ),
+        (
+            'correlated_exists_and_scalar_agg',
+            'SELECT t1.id, t1.grp, '
+            '       (SELECT COUNT(*) FROM opt_ver_t2 t2 WHERE t2.t1_id = t1.id AND t2.score > 10) AS cnt '
+            'FROM opt_ver_t1 t1 '
+            'WHERE EXISTS (SELECT 1 FROM opt_ver_t3 t3 WHERE t3.grp = t1.grp AND t3.flag IS TRUE) '
+            '  AND t1.id <= 50 '
+            'ORDER BY t1.id;',
+        ),
+        (
+            'cte_and_repeated_subplan',
+            'WITH agg AS ('
+            '  SELECT grp, SUM(val) AS total_v, COUNT(*) AS n FROM opt_ver_t1 GROUP BY grp'
+            ') '
+            'SELECT a.grp, a.total_v, b.n '
+            'FROM agg a INNER JOIN agg b ON a.grp = b.grp '
+            'WHERE a.total_v > 100 '
+            'ORDER BY a.grp;',
+        ),
+        (
+            'window_rank_pushdown',
+            'SELECT id, grp, val, rn FROM ('
+            '  SELECT id, grp, val, '
+            '         ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC, id ASC) AS rn '
+            '  FROM opt_ver_t1'
+            ') s '
+            'WHERE rn <= 2 '
+            'ORDER BY grp, rn, id;',
+        ),
+        (
+            'groupby_having_distinct',
+            'SELECT DISTINCT t1.grp, COUNT(*) AS cnt, SUM(t1.val) AS s '
+            'FROM opt_ver_t1 t1 '
+            'GROUP BY t1.grp '
+            'HAVING COUNT(*) > 5 AND SUM(t1.val) > 500 '
+            'ORDER BY t1.grp;',
+        ),
+        (
+            'setop_union_intersect',
+            '(SELECT grp FROM opt_ver_t1 WHERE val > 60 '
+            ' INTERSECT '
+            ' SELECT grp FROM opt_ver_t3 WHERE flag IS TRUE) '
+            'UNION ALL '
+            'SELECT grp FROM opt_ver_t3 WHERE flag IS NULL '
+            'ORDER BY grp;',
+        ),
+    ]
+
+    modes = [
+        ('full', ''),
+        ('all_disabled', "SET pg_yaap.disabled_optimizers = 'all';\n"),
+        ('no_join_order', "SET pg_yaap.disabled_optimizers = 'join_order';\n"),
+        ('no_filter_pushdown', "SET pg_yaap.disabled_optimizers = 'filter_pushdown';\n"),
+        ('no_cse', "SET pg_yaap.disabled_optimizers = 'cse';\n"),
+        ('no_remove_unused_cols', "SET pg_yaap.disabled_optimizers = 'remove_unused_columns';\n"),
+    ]
+
+    for qname, sql in diff_queries:
+        pg_out = checked_sql(setup_prefix(workers=1, enabled=False) + sql)
+        for mname, m_extra in modes:
+            yaap_out = checked_sql(
+                setup_prefix(
+                    workers=2,
+                    enabled=True,
+                    extra='SET pg_yaap.verify_optimizer = on;\n' + m_extra,
+                )
+                + sql
+            )
+            if yaap_out != pg_out:
+                raise AssertionError(
+                    f'Differential parity mismatch on {qname} (mode={mname}):\n'
+                    f'PG:\n{pg_out}\nYAAP:\n{yaap_out}'
+                )
+        print(f'[PASS] opt_verify_diff_{qname}', flush=True)
 
 
 if __name__ == '__main__':
