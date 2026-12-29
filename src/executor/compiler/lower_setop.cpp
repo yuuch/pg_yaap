@@ -141,8 +141,8 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 
 	TupleDataLayoutSpec hash_layout{};
 	if (!BuildHashGroupLayout(group_cols,
-							  child.cols,
-							  child.schema,
+							  group_cols,
+							  group_schemas,
 							  {}, {}, {},
 							  hash_layout))
 		return false;

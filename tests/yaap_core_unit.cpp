@@ -6756,9 +6756,19 @@ TestExprTypeSystemAuditFixes()
 		assert(ov != nullptr && ov->row_is_valid(0) && ov->row_is_valid(1) && ov->row_is_null(2));
 		assert(out[0] == 1240);
 		assert(out[1] == 1200);
+
+		/* Also verify constant 2nd arg rescales consistently to out_scale. */
+		TestEvalBatchArena arena_c;
+		arena_c.phys_count = 1;
+		arena_c.SetInt64Constant(0, 1235, false);
+		arena_c.SetInt32Constant(1, 0, false);
+		EvalBatch batch_c{1, false, nullptr, 0, &arena_c};
+		ExprExecutor::Execute(ctx, batch_c, prog);
+		assert(arena_c.IsConstant(2) && !arena_c.ConstantIsNull(2));
+		assert(arena_c.ConstantInt64(2) == 1200);
 	}
 
-	/* 4. Cast string->float rejects hex floats; string->OID wraps negative int32 */
+	/* 4. Cast string->float matches PG strtod (hex floats accepted); string->OID mirrors uint32in_subr */
 	{
 		ExprProgram prog_hex;
 		const uint16_t fid1 = prog_hex.AddFuncBinding(reg.MakeNativeBoundFunction(
@@ -6772,21 +6782,18 @@ TestExprTypeSystemAuditFixes()
 		prog_hex.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
 		prog_hex.ResolveBindings();
 
-		TestEvalBatchArena arena;
-		arena.phys_count = 1;
-		arena.SetStringConstant(0, "0x1p4", 5, false);
-		EvalBatch batch{1, false, nullptr, 0, &arena};
 		EvalCtx ctx{};
-		bool threw = false;
-		try
-		{
+		auto eval_str_f64 = [&](const char *s) -> double {
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			arena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			EvalBatch batch{1, false, nullptr, 0, &arena};
 			ExprExecutor::Execute(ctx, batch, prog_hex);
-		}
-		catch (const CoreEvalError &e)
-		{
-			threw = (e.code() == CoreErrorCode::INVALID_TEXT_REPRESENTATION);
-		}
-		assert(threw);
+			assert(arena.IsConstant(1) && !arena.ConstantIsNull(1));
+			return arena.ConstantDouble(1);
+		};
+		assert(eval_str_f64("0x1p4") == 16.0);
+		assert(eval_str_f64("0x1p0") == 1.0);
 
 		ExprProgram prog_oid;
 		const uint16_t fid2 = prog_oid.AddFuncBinding(reg.MakeNativeBoundFunction(
@@ -6800,21 +6807,45 @@ TestExprTypeSystemAuditFixes()
 		prog_oid.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
 		prog_oid.ResolveBindings();
 
-		TestEvalBatchArena arena2;
-		arena2.phys_count = 1;
-		arena2.SetStringConstant(0, "-1", 2, false);
-		EvalBatch batch2{1, false, nullptr, 0, &arena2};
-		ExprExecutor::Execute(ctx, batch2, prog_oid);
-		assert(arena2.IsConstant(1) && !arena2.ConstantIsNull(1));
-		assert(static_cast<uint32_t>(arena2.ConstantInt64(1)) == 4294967295u);
+		auto eval_str_oid = [&](const char *s) -> uint32_t {
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			arena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			ExprExecutor::Execute(ctx, batch, prog_oid);
+			assert(arena.IsConstant(1) && !arena.ConstantIsNull(1));
+			return static_cast<uint32_t>(arena.ConstantInt64(1));
+		};
+		auto expect_oid_err = [&](const char *s, CoreErrorCode expected_code) {
+			bool matched = false;
+			try
+			{
+				(void) eval_str_oid(s);
+			}
+			catch (const CoreEvalError &e)
+			{
+				matched = (e.code() == expected_code);
+			}
+			assert(matched);
+		};
+		assert(eval_str_oid("-1") == 4294967295u);
+		assert(eval_str_oid("-2147483648") == 2147483648u);
+		assert(eval_str_oid("0x10") == 16u);
+		assert(eval_str_oid("010") == 8u);
+		assert(eval_str_oid("-0x1") == 4294967295u);
+		expect_oid_err("-2147483649", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_oid_err("4294967296", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_oid_err("1_0", CoreErrorCode::INVALID_TEXT_REPRESENTATION);
 	}
 
 	/* 5. IsTransparentCastSpec & IsGuaranteedNonThrowingExpr tightening */
 	{
 		LogicalType i64 = LogicalType::Bigint();
+		LogicalType i128 = LogicalType::Hugeint();
 		LogicalType f64 = LogicalType::Double();
 		LogicalType dec10_2 = LogicalType::Decimal(10, 2);
 		LogicalType dec22_2 = LogicalType::Decimal(22, 2);
+		LogicalType dec38_0 = LogicalType::Decimal(38, 0);
 		LogicalType v_c = LogicalType::Varchar(950, kCapByteOrderable | kCapByteHashEq);
 		LogicalType v_icu = LogicalType::Varchar(12345, 0);
 		auto mk_col = [](LogicalType t) {
@@ -6822,9 +6853,11 @@ TestExprTypeSystemAuditFixes()
 				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}}, "t", "a", t);
 		};
 		auto c_i64 = mk_col(i64);
+		auto c_i128 = mk_col(i128);
 		auto c_f64 = mk_col(f64);
 		auto c_dec10 = mk_col(dec10_2);
 		auto c_dec22 = mk_col(dec22_2);
+		auto c_dec38 = mk_col(dec38_0);
 		auto c_bp4 = mk_col(LogicalType::Bpchar(4));
 		auto c_vc = mk_col(v_c);
 		auto c_vicu = mk_col(v_icu);
@@ -6837,6 +6870,7 @@ TestExprTypeSystemAuditFixes()
 		assert(IsTransparentCastSpec(&c_vc, &c_vc, NativeKernelId::kCopySlot));
 		assert(!IsTransparentCastSpec(&c_dec10, &c_i64, NativeKernelId::kCastIntToDec));
 		assert(IsTransparentCastSpec(&c_dec22, &c_i64, NativeKernelId::kCastIntToDec));
+		assert(!IsTransparentCastSpec(&c_dec38, &c_i128, NativeKernelId::kCastIntToDec));
 
 		KernelBindData narrow_tm = KernelBindData::NumericTypmod(10, 2);
 		assert(!IsTransparentCastSpec(&c_dec22, &c_i64, NativeKernelId::kCastIntToDec, narrow_tm));

@@ -491,7 +491,8 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 			const int src_digits = (src.id == LogicalTypeId::TINYINT) ? 3
 								 : (src.id == LogicalTypeId::SMALLINT) ? 5
 								 : (src.id == LogicalTypeId::INTEGER || src.id == LogicalTypeId::UINTEGER) ? 10
-								 : 19;
+								 : (src.id == LogicalTypeId::BIGINT) ? 19
+								 : 39;
 			if (!dst.IsUnconstrainedDecimal() && dst.precision > 0 &&
 				(static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) < src_digits)
 				return false;

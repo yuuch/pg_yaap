@@ -1009,34 +1009,56 @@ DecimalUnaryEvalFinite(NumericWideInt v, int in_scale, int out_scale, int target
 	else
 	{
 		/* The rounding halves use quotient + remainder comparison so large
-		 * scale-38 values near the 128-bit ceiling cannot overflow (abs_v + half). */
-		if (target_digits >= in_scale)
-			return RescaleDecimalUpChecked(v, target_digits - in_scale);
-		const bool is_neg = (v < WideIntFromInt64(0));
-		const NumericWideInt abs_v = is_neg ? -v : v;
-		if (target_digits >= 0)
+		 * scale-38 values near the 128-bit ceiling cannot overflow (abs_v + half).
+		 * Clamp target_digits to out_scale and rescale up to out_scale when
+		 * rounding to fewer fractional digits than the output slot's scale. */
+		const int eff_digits = std::min(target_digits, out_scale);
+		const int res_scale = std::max(0, eff_digits);
+		NumericWideInt res;
+		if (eff_digits >= in_scale)
 		{
-			const int diff = in_scale - target_digits;
-			if (diff >= 39)
-				return WideIntFromInt64(0);
-			const NumericWideInt div = Pow10WideInt(diff);
-			const NumericWideInt half = div / WideIntFromInt64(2);
-			NumericWideInt q = abs_v / div;
-			if (abs_v % div >= half)
-				q = q + WideIntFromInt64(1);
-			return is_neg ? -q : q;
+			res = RescaleDecimalUpChecked(v, eff_digits - in_scale);
 		}
-		const int64_t neg_digits64 = -static_cast<int64_t>(target_digits);
-		if (static_cast<int64_t>(in_scale) + neg_digits64 >= 39)
-			return WideIntFromInt64(0);
-		const int neg_digits = static_cast<int>(neg_digits64);
-		const NumericWideInt div = Pow10WideInt(in_scale + neg_digits);
-		const NumericWideInt half = div / WideIntFromInt64(2);
-		NumericWideInt mag_q = abs_v / div;
-		if (abs_v % div >= half)
-			mag_q = mag_q + WideIntFromInt64(1);
-		const NumericWideInt q = is_neg ? -mag_q : mag_q;
-		return RescaleDecimalUpChecked(q, neg_digits);
+		else
+		{
+			const bool is_neg = (v < WideIntFromInt64(0));
+			const NumericWideInt abs_v = is_neg ? -v : v;
+			if (eff_digits >= 0)
+			{
+				const int diff = in_scale - eff_digits;
+				if (diff >= 39)
+					res = WideIntFromInt64(0);
+				else
+				{
+					const NumericWideInt div = Pow10WideInt(diff);
+					const NumericWideInt half = div / WideIntFromInt64(2);
+					NumericWideInt q = abs_v / div;
+					if (abs_v % div >= half)
+						q = q + WideIntFromInt64(1);
+					res = is_neg ? -q : q;
+				}
+			}
+			else
+			{
+				const int64_t neg_digits64 = -static_cast<int64_t>(eff_digits);
+				if (static_cast<int64_t>(in_scale) + neg_digits64 >= 39)
+					res = WideIntFromInt64(0);
+				else
+				{
+					const int neg_digits = static_cast<int>(neg_digits64);
+					const NumericWideInt div = Pow10WideInt(in_scale + neg_digits);
+					const NumericWideInt half = div / WideIntFromInt64(2);
+					NumericWideInt mag_q = abs_v / div;
+					if (abs_v % div >= half)
+						mag_q = mag_q + WideIntFromInt64(1);
+					const NumericWideInt q = is_neg ? -mag_q : mag_q;
+					res = RescaleDecimalUpChecked(q, neg_digits);
+				}
+			}
+		}
+		if (out_scale > res_scale)
+			res = RescaleDecimalUpChecked(res, out_scale - res_scale);
+		return res;
 	}
 }
 
@@ -1145,8 +1167,10 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			}
 			else
 			{
-				/* Non-constant 2nd argument to ROUND(numeric, integer): evaluate per-row
-				 * digits and propagate per-row NULLs. */
+				/* Defensive kernel path for direct 2-arg kRoundDec with non-constant
+				 * digits: evaluate per-row digits and propagate per-row NULLs.
+				 * (FunctionBinder currently routes variable-digit ROUND(numeric, int)
+				 * to PG host dispatch because PostgreSQL numeric preserves per-row dscale.) */
 				arena.ClearConstant(step.out.slot);
 				if (arena.IsConstant(in_op.slot))
 					arena.MaterializeConstant(in_op.slot);
@@ -1171,21 +1195,13 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 						return;
 					}
 					const int row_digits = static_cast<int>(ReadIntFromOperandRow(arena, dig_op, row));
-					const int eff_digits = std::min(row_digits, out_scale);
-					const int res_scale = std::max(0, eff_digits);
-					auto eval_row_round = [&](NumericWideInt v) -> NumericWideInt {
-						NumericWideInt r = DecimalUnaryEvalFinite<Kind>(v, in_scale, out_scale, eff_digits);
-						if (out_scale > res_scale)
-							r = RescaleDecimalUpChecked(r, out_scale - res_scale);
-						return r;
-					};
 					NumericWideInt res;
 					if (in_may)
 					{
 						const NumericWideInt raw = in_reader.Read<true>(row);
 						res = IsDecimalSpecial(raw)
 							? DecimalUnarySpecial<Kind>(raw)
-							: eval_row_round(raw);
+							: DecimalUnaryEvalFinite<Kind>(raw, in_scale, out_scale, row_digits);
 						if (IsDecimalSpecial(res))
 						{
 							if (out_is_128)
@@ -1198,7 +1214,8 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 					}
 					else
 					{
-						res = eval_row_round(in_reader.Read<false>(row));
+						res = DecimalUnaryEvalFinite<Kind>(
+							in_reader.Read<false>(row), in_scale, out_scale, row_digits);
 					}
 					if (YAAP_UNLIKELY(!DecimalFitsBank(res, out_is_128)))
 					{
