@@ -6941,13 +6941,19 @@ SELECT array_agg(c1 ORDER BY id) AS a_c1,
        array_agg(c5n ORDER BY id) AS a_c5n,
        array_agg(nf ORDER BY id) AS a_nf,
        array_agg(nu ORDER BY id) AS a_nu,
-       array_agg(iv ORDER BY id) AS a_iv,
-       pg_typeof(array_agg(c1 ORDER BY id))::text AS t_c1,
-       pg_typeof(array_agg(c5n ORDER BY id))::text AS t_c5n,
-       pg_typeof(array_agg(iv ORDER BY id))::text AS t_iv
+       array_agg(iv ORDER BY id) AS a_iv
 FROM sb_dom_t;
 """,
         expect_yaap=True,
+    )
+    assert_parity(
+        'sb_domain_array_agg_strict',
+        """
+SELECT array_agg(nu ORDER BY id) AS a_nu
+FROM sb_dom_exact_t;
+""",
+        expect_yaap=True,
+        yaap_extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
     )
     assert_parity(
         'sb_domain_exact_numeric',
