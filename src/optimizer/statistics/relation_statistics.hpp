@@ -47,7 +47,6 @@ public:
 	explicit RelationStatisticsHelper(const StatsProvider *provider = nullptr) noexcept
 		: provider_(provider) {}
 
-	static ColumnBindingKey FindEquivRoot(const RelationStats &stats, ColumnBindingKey key);
 	static void UnionEquiv(RelationStats &stats, ColumnBindingKey a, ColumnBindingKey b);
 
 	static double EstimateKeyJoinDivisor(const ColumnStats &left_column,

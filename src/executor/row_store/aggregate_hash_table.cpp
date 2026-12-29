@@ -23,55 +23,6 @@ namespace pipeline {
 
 namespace {
 
-static bool
-FindOrInsertLocked(AggregateHashTable *aht,
-                   TupleDataCollection *tdc,
-                   const TupleDataLayout *layout,
-                   uint32_t group_row_idx,
-                   const uint8_t *group_row_ptr,
-                   uint64_t hash,
-                   uint32_t *out_existing_row_idx)
-{
-	const uint16_t tag = AggregateHashTableSalt(hash);
-	const uint32_t mask = aht->capacity_mask;
-	const uint32_t max_groups = aht->capacity >> 3;
-	uint16_t *const fps = AggregateHashTableFingerprints(aht);
-	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
-	uint32_t pos = static_cast<uint32_t>(hash) & mask;
-	uint32_t jump = 0;
-
-	for (uint32_t g = 0; g < max_groups; ++g)
-	{
-		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
-		while (m != 0)
-		{
-			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
-			const uint32_t existing_idx = idxs[slot];
-			const uint8_t *existing_ptr = TupleDataCollectionGetRowConst(tdc, existing_idx);
-			if (MatchGroupRow(layout, tdc, group_row_ptr, tdc, existing_ptr))
-			{
-				*out_existing_row_idx = existing_idx;
-				return false;
-			}
-			m &= m - 1u;
-		}
-		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
-		if (em != 0)
-		{
-			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
-			AggregateHashTableSetSlot(aht, slot, tag, group_row_idx);
-			*out_existing_row_idx = group_row_idx;
-			return true;
-		}
-		jump += AHT_GROUP_WIDTH;
-		pos = (pos + jump) & mask;
-	}
-
-	YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable full (capacity=%u)",
-	                aht->capacity);
-	pg_unreachable();
-}
-
 static inline bool
 InsertUniqueSlot(AggregateHashTable *aht, uint64_t hash, uint32_t row_idx)
 {
@@ -221,112 +172,6 @@ ResolveSegmentedHitRowAndStore(dsa_area *dsa,
 	return TupleDataCollectionGetRowConst(store, ref->row_index);
 }
 
-void
-AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
-                                      dsa_area *dsa,
-                                      dsa_pointer arena_dp,
-                                      buffer::YaapBufferSharedState *buffer_state,
-                                      buffer::YaapSegmentedTdc *segmented_tdc,
-                                      uint32_t *row_count,
-                                      const TupleDataLayout *layout,
-                                      const TupleDataCollection *src_tdc,
-                                      const uint8_t *src_row,
-                                      uint64_t hash)
-{
-	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
-		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
-		src_tdc == nullptr || src_row == nullptr)
-		YAAP_ERROR("pg_yaap: invalid segmented hash aggregate combine state");
-
-	const uint16_t tag = AggregateHashTableSalt(hash);
-	const uint32_t mask = aht->capacity_mask;
-	const uint32_t max_groups = aht->capacity >> 3;
-	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
-	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
-	uint32_t pos = static_cast<uint32_t>(hash) & mask;
-	uint32_t jump = 0;
-
-	/* Partition owner serializes combine; appending may allocate or ERROR. */
-	for (uint32_t g = 0; g < max_groups; ++g)
-	{
-		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
-		while (m != 0)
-		{
-			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
-			const uint32_t existing_index = idxs[slot];
-			const TupleDataCollection *store = nullptr;
-			const uint8_t *existing_row = ResolveSegmentedHitRowAndStore(
-				dsa, aht, existing_index, arena_dp, &store);
-			if (existing_row == nullptr || store == nullptr)
-				YAAP_ERROR("pg_yaap: segmented hash aggregate combine referenced unavailable row %u",
-					existing_index);
-			if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
-			{
-				CombineAggregates(layout, const_cast<uint8_t *>(existing_row), src_row,
-					const_cast<TupleDataCollection *>(store), src_tdc, dsa);
-				return;
-			}
-			m &= m - 1u;
-		}
-		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
-		if (em != 0)
-		{
-			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
-			const uint32_t global_row_index = *row_count;
-			buffer::YaapSegmentedRowHandle handle;
-			TupleDataCollection *store = nullptr;
-			uint8_t *canonical_row = nullptr;
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
-				TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row),
-				&handle, &store, &canonical_row) || store == nullptr)
-			{
-				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate row append failed");
-			}
-			/* A retired DSA segment can be reused with old payload bytes. Every
-			 * newly claimed canonical row must start with zero aggregate state. */
-			std::memset(canonical_row, 0, layout->row_width);
-			CopyGroupColumns(layout, src_tdc, src_row, store, canonical_row);
-			InitAggregateRowStates(layout, canonical_row);
-			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
-			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
-				global_row_index, arena_dp, segment->self_dp, handle.segment, handle.row_index))
-			{
-				YAAP_ERROR("pg_yaap: segmented hash aggregate row reference append failed");
-			}
-			AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
-			++*row_count;
-			CombineAggregates(layout, canonical_row, src_row, store, src_tdc, dsa);
-			return;
-		}
-		jump += AHT_GROUP_WIDTH;
-		pos = (pos + jump) & mask;
-	}
-	YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
-						aht->capacity);
-}
-
-void
-AggregateHashTableCopySegmentRefs(dsa_area *dsa, const AggregateHashTable *src,
-                                  AggregateHashTable *dst)
-{
-	if (src == nullptr || dst == nullptr || !DsaPointerIsValid(src->row_refs_dp))
-		return;
-	const auto *src_table = static_cast<const buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, src->row_refs_dp));
-	const uint32_t count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&src_table->count));
-	AggregateHashTableEnableSegmentRefs(dsa, dst, dst->row_ref_capacity > 0 ?
-		dst->row_ref_capacity : src->row_ref_capacity, src_table->budget_dp);
-	auto *dst_table = static_cast<buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, dst->row_refs_dp));
-	for (uint32_t i = 0; i < count; ++i)
-	{
-		const auto *ref = buffer::YaapSegmentRowRefGet(dsa, src_table, i);
-		if (ref == nullptr || buffer::YaapSegmentRowRefAppend(dsa, dst_table, *ref) != i)
-			YAAP_ERROR("pg_yaap: AHT segmented reference copy failed at row %u", i);
-	}
-}
-
 const uint8_t *
 AggregateHashTableResolveRow(dsa_area *dsa, const AggregateHashTable *aht,
                              const TupleDataCollection *flat_tdc,
@@ -418,35 +263,6 @@ AggregateHashTableShouldResize(const AggregateHashTable *aht,
 	Assert(aht != nullptr && tdc != nullptr);
 	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
 	return AggregateHashTableNeedsResizeForCount(aht->capacity, row_count);
-}
-
-bool
-AggregateHashTableFindOrInsert(AggregateHashTable *aht,
-                               TupleDataCollection *tdc,
-                               const TupleDataLayout *layout,
-                               uint32_t group_row_idx,
-                               const uint8_t *group_row_ptr,
-                               uint64_t hash,
-                               uint32_t *out_existing_row_idx)
-{
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
-	Assert(group_row_ptr != nullptr && out_existing_row_idx != nullptr);
-	Assert(group_row_idx != AHT_INVALID_ROW_INDEX);
-
-	AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hash) & aht->capacity_mask);
-	uint32_t found_idx = AHT_INVALID_ROW_INDEX;
-	SpinLockAcquire(&aht->mutex);
-	const bool inserted = FindOrInsertLocked(aht,
-		tdc,
-		layout,
-		group_row_idx,
-		group_row_ptr,
-		hash,
-		&found_idx);
-	SpinLockRelease(&aht->mutex);
-
-	*out_existing_row_idx = found_idx;
-	return inserted;
 }
 
 void

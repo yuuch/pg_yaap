@@ -35,20 +35,6 @@ IsMarkerPolarityWrapperName(const std::string &name, bool &flip) noexcept
 	return false;
 }
 
-LogicalOperator *
-SkipTransparentOperators(LogicalOperator *input)
-{
-	while (input &&
-		   ((input->type == LogicalOperatorType::LOGICAL_FILTER && input->children.size() == 1) ||
-			(input->type == LogicalOperatorType::LOGICAL_DISTINCT && input->children.size() == 1) ||
-			(input->type == LogicalOperatorType::LOGICAL_ORDER && input->children.size() == 1) ||
-			(input->type == LogicalOperatorType::LOGICAL_LIMIT && input->children.size() == 1)))
-	{
-		input = input->children[0].get();
-	}
-	return input;
-}
-
 bool
 IsExistsStyleMarkJoinCandidate(LogicalOperator *plan)
 {
@@ -830,20 +816,6 @@ DisableMarkJoinConversionForConsumedMarkers(LogicalOperator *plan,
 				obs.join->convert_mark_to_semi = false;
 		}
 	}
-}
-
-bool
-IsExistsStyleMarkJoinRHS(LogicalOperator *rhs)
-{
-	rhs = SkipTransparentOperators(rhs);
-	if (!rhs || rhs->type != LogicalOperatorType::LOGICAL_PROJECTION)
-		return false;
-
-	auto *projection = static_cast<LogicalProjection *>(rhs);
-	if (projection->expressions.empty())
-		return false;
-	auto *marker = projection->expressions[0].get();
-	return marker && marker->type == ExpressionType::BOUND_CONSTANT;
 }
 
 bool

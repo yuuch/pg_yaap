@@ -64,7 +64,6 @@ public:
     void WakeRegisteredWorkers();
     void WakeIdleWorkers(uint32_t max_to_wake);
     uint32_t Capacity() const { return capacity_; }
-    uint32_t WorkerCount() const { return workers_; }
 
 private:
     uint32_t capacity_;

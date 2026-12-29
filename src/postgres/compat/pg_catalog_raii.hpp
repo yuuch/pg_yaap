@@ -132,12 +132,6 @@ public:
 			InvokePgKernelCall([&]() { return SearchSysCache1(cacheId, key1); }));
 	}
 
-	static ScopedSysCacheTuple Search2(int cacheId, Datum key1, Datum key2)
-	{
-		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache2(cacheId, key1, key2); }));
-	}
-
 	static ScopedSysCacheTuple Search3(int cacheId, Datum key1, Datum key2, Datum key3)
 	{
 		return ScopedSysCacheTuple(

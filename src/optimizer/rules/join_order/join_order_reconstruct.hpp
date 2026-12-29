@@ -52,9 +52,6 @@ private:
 	bool IsInvertedFilter(const JoinOrderFilterInfo &filter,
 						  const JoinOrderRelationSet &left_set,
 						  const JoinOrderRelationSet &right_set) const;
-	std::unique_ptr<Expression> CloneOrientedFilter(const JoinOrderFilterInfo &filter,
-													const JoinOrderRelationSet &left_set,
-													const JoinOrderRelationSet &right_set) const;
 
 	const JoinOrderQueryGraphManager &query_graph_manager_;
 };

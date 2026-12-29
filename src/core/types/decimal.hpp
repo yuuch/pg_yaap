@@ -284,14 +284,6 @@ void Note() noexcept;
 bool Seen() noexcept;
 }  // namespace decimal_special
 
-inline int64_t
-WideIntToInt64Checked(NumericWideInt value, const char *what)
-{
-	if (!WideIntFitsInt64(value))
-		throw std::overflow_error(std::string("pg_yaap ") + (what ? what : "value") + " exceeds int64 range");
-	return static_cast<int64_t>(value);
-}
-
 inline NumericWideInt
 WideIntMul(NumericWideInt left, NumericWideInt right) noexcept
 {

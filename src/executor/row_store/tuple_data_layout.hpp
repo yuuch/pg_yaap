@@ -171,59 +171,6 @@ struct SortKeyDesc {
 	uint32_t _pad;
 };
 
-static constexpr uint32_t kTdcMinMaxStringEmptyOffset = yaap::core::TdcStringRef::kUninitializedAggTag;
-
-constexpr int64_t kDecSumFlagNaN      = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNaN;
-constexpr int64_t kDecSumFlagPosInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagPosInf;
-constexpr int64_t kDecSumFlagNegInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNegInf;
-constexpr int64_t kDecSumCountMask    = yaap::core::agg_kernels::DecimalSumStateOps::kCountMask;
-constexpr int64_t kDecSumFlags        = yaap::core::agg_kernels::DecimalSumStateOps::kFlagsMask;
-
-inline int64_t
-DecimalSumFlagOf(yaap::core::NumericWideInt value) noexcept
-{
-	return yaap::core::agg_kernels::DecimalSumStateOps::FlagOf(value);
-}
-
-inline bool
-DecimalSumHasSpecial(int64_t word) noexcept
-{
-	return yaap::core::agg_kernels::DecimalSumStateOps::HasSpecial(word);
-}
-
-inline int64_t
-DecimalSumCount(int64_t word) noexcept
-{
-	return yaap::core::agg_kernels::DecimalSumStateOps::CountOf(word);
-}
-
-inline yaap::core::NumericWideInt
-DecimalSumFiniteResult(yaap::core::NumericWideInt sum)
-{
-	if (!yaap::core::DecimalFitsBank128(sum))
-		throw yaap::core::CoreEvalError(
-			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-			"numeric value out of range for 128-bit decimal");
-	return sum;
-}
-
-inline yaap::core::NumericWideInt
-DecimalSumAverage(yaap::core::NumericWideInt sum, int64_t cnt, int64_t scale_factor)
-{
-	yaap::core::NumericWideInt res = yaap::core::WideIntFromInt64(0);
-	if (!yaap::core::agg_kernels::DecimalSumStateOps::TryAverage(sum, cnt, scale_factor, res))
-		throw yaap::core::CoreEvalError(
-			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-			"numeric value out of range for 128-bit decimal");
-	return res;
-}
-
-inline yaap::core::NumericWideInt
-DecimalSumSpecialResult(int64_t word) noexcept
-{
-	return yaap::core::agg_kernels::DecimalSumStateOps::SpecialResult(word);
-}
-
 enum TdcColFlags : uint8_t {
 	kTdcColFlagNone                = 0,
 	kTdcColFlagTrimsTrailingSpaces = 1 << 0,

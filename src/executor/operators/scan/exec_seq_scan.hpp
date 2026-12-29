@@ -281,9 +281,6 @@ public:
 	const SeqScanPartitionDesc *partitions() const { return partitions_; }
 	uint32_t                    n_partitions() const { return n_partitions_; }
 	uint8_t                     n_runtime_filters() const { return n_runtime_filters_; }
-	SeqScanRuntimeFilterDesc runtime_filter(uint8_t idx) const {
-		return idx < MAX_SEQ_SCAN_RUNTIME_FILTERS ? runtime_filters_[idx] : SeqScanRuntimeFilterDesc{};
-	}
 	bool AttachRuntimeFilter(const SeqScanRuntimeFilterDesc &rf) {
 		if (n_runtime_filters_ >= MAX_SEQ_SCAN_RUNTIME_FILTERS)
 			return false;

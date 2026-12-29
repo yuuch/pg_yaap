@@ -144,9 +144,6 @@ public:
 	void SetProbeBatch(OperatorState &state, dsa_pointer batch_dp);
 	void SetProbeBatchChunkOrdinalBase(OperatorState &state, uint64_t base_ord);
 	void BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id);
-	bool IsBatchBuildRowMatched(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx) const;
-	void EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx,
-						OperatorState &state, PipelineChunk &out);
 	void DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t &cursor,
 						  uint32_t end, OperatorState &state, PipelineChunk &out);
 	OperatorWorkBatchPlan PlanNextOperatorWork(ExecCtx &ctx, uint32_t max_workers) override;

@@ -89,15 +89,6 @@ public:
 		return cid;
 	}
 
-	void RetireChannel(pipeline::SharedChannelId cid) noexcept
-	{
-		if (cid < channels_.size())
-		{
-			channels_[cid].payload_kind = pipeline::SharedPayloadKind::NONE;
-			channels_[cid].consumer_count = 0;
-		}
-	}
-
 	uint16_t AddRuntimeFilter(yaap::core::PhysicalType key_phys, uint64_t estimated_rows)
 	{
 		if (runtime_filters_.size() >= std::numeric_limits<uint16_t>::max())

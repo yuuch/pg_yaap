@@ -713,24 +713,6 @@ ResolveCachedBatchRow(const HashJoinOperatorState &state,
 	return reinterpret_cast<const uint8_t *>(tdc) + ref.row_offset;
 }
 
-static const uint8_t *
-ResolveBatchRow(dsa_area *dsa, const HashJoinBatch *batch,
-				const HashJoinBatchRowRef *refs, uint32_t row,
-				TupleDataCollection **store)
-{
-	if (row >= batch->row_count || refs[row].segment_index >= batch->segment_count)
-		YAAP_ERROR("pg_yaap: batch hash join row reference out of bounds");
-	const auto *segments = static_cast<const HashJoinBatchSegment *>(
-		dsa_get_address(dsa, batch->segments_dp));
-	const auto &segment = segments[refs[row].segment_index];
-	*store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment.payload_dp));
-	if (refs[row].row_offset < offsetof(TupleDataCollection, rows) ||
-		refs[row].row_offset > segment.capacity ||
-		(*store)->row_width > segment.capacity - refs[row].row_offset)
-		YAAP_ERROR("pg_yaap: batch hash join row offset out of bounds");
-	return reinterpret_cast<const uint8_t *>(*store) + refs[row].row_offset;
-}
-
 static void
 InitializeHashJoinOutputState(ExecCtx &ctx, ExecHashJoin &join,
 			      HashJoinOperatorState &state, HashJoinMatchMode join_mode)
@@ -993,35 +975,6 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	}
 	if (static_cast<uint64_t>(batch->partition_offsets[partition_id]) + expected_rows != row_idx || row_idx != row_end)
 		YAAP_ERROR("pg_yaap: batch hash join partition row count mismatch");
-}
-
-bool
-ExecHashJoin::IsBatchBuildRowMatched(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx) const
-{
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, batch_dp));
-	if (batch == nullptr || row_idx >= batch->row_count || !DsaPointerIsValid(batch->matched_bitmap_dp))
-		YAAP_ERROR("pg_yaap: invalid build-output hash join matched-bit lookup");
-	auto *words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp));
-	const uint32_t word = pg_atomic_read_u32(&words[row_idx >> 5]);
-	return (word & (UINT32_C(1) << (row_idx & 31u))) != 0;
-}
-
-void
-ExecHashJoin::EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx,
-					     OperatorState &state, PipelineChunk &out)
-{
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, batch_dp));
-	if (batch == nullptr || row_idx >= batch->row_count || !DsaPointerIsValid(batch->row_refs_dp))
-		YAAP_ERROR("pg_yaap: invalid build-output hash join row reference");
-	auto *refs = static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->row_refs_dp));
-	TupleDataCollection *store = nullptr;
-	const uint8_t *row = ResolveBatchRow(ctx.dsa, batch, refs, row_idx, &store);
-	auto &join_state = static_cast<HashJoinOperatorState &>(state);
-	const HashJoinMatchMode mode = join_mode_;
-	InitializeHashJoinOutputState(ctx, *this, join_state, mode);
-	CopyUnmatchedBuildRow(store, row, join_state.fast_probe.resolved_output_columns.data(),
-			      join_state.fast_probe.output_column_count, out, out.count);
-	++out.count;
 }
 
 void

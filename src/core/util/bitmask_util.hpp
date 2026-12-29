@@ -81,17 +81,6 @@ AnyNonZero64(const uint8_t *__restrict bytes) noexcept
 	return acc != 0;
 }
 
-inline bool
-AnyNonZero(const uint8_t *__restrict bytes, uint16_t count) noexcept
-{
-	if (count == 0 || bytes == nullptr)
-		return false;
-	uint8_t acc = 0;
-	for (uint16_t i = 0; i < count; ++i)
-		acc |= bytes[i];
-	return acc != 0;
-}
-
 inline uint64_t
 PackNonZeroBytes64(const uint8_t *__restrict bytes, uint16_t limit) noexcept
 {

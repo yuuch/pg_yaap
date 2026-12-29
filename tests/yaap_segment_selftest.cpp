@@ -54,18 +54,6 @@ YaapTraceRecordDurationImpl(YaapTraceEventType,
 {
 }
 
-void
-YaapTraceRecordDurationWallImpl(YaapTraceEventType,
-                                YaapTraceCategory,
-                                uint32_t,
-                                uint32_t,
-                                uint64_t,
-                                uint64_t,
-                                uint64_t,
-                                YaapTraceWaitKind) noexcept
-{
-}
-
 }  // namespace pg_yaap::pipeline
 
 /* Regression: unrelated resident data above 75% must not empty all probe
@@ -245,13 +233,6 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		return fail("pg_yaap segment self-test live lease protection failed");
 	}
 	pg_yaap::buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, &lease);
-
-	const uint64_t before_directory = pg_yaap::buffer::YaapBufferResidentBytes(buffer_state);
-	const dsa_pointer directory = pg_yaap::buffer::YaapSegmentPublicationDirectoryCreate(
-		dsa, buffer_state, 1, 3, 2);
-	pg_yaap::buffer::YaapSegmentPublicationDirectoryDestroy(dsa, buffer_state, directory);
-	if (pg_yaap::buffer::YaapBufferResidentBytes(buffer_state) != before_directory)
-		return fail("pg_yaap segment self-test publication accounting mismatch");
 
 	const auto old_handle = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
 		dsa, buffer_state, arena_dp, 0, 0);

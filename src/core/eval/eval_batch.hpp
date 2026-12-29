@@ -162,7 +162,6 @@ struct MaskFramePool {
 struct ExprScratchBank : public CoreHostObject {
 	static constexpr uint16_t kScratchSlotBase = kExprScratchSlotBase;
 	static constexpr uint16_t kMaxScratchSlots = kExprMaxScratchSlots;
-	static constexpr uint16_t kSlotCapacity = kDefaultChunkCapacity;
 
 	MaskFramePool mask_frame_pool;
 
@@ -214,11 +213,6 @@ struct ExprScratchBank : public CoreHostObject {
 			while (cols_.size() < slot_count)
 				cols_.emplace_back(alloc_ops, alloc_context);
 		}
-	}
-
-	uint16_t SlotCapacity() const noexcept
-	{
-		return static_cast<uint16_t>(cols_.size());
 	}
 
 	void BindChunkPool(VectorBufferPool *pool)
@@ -420,12 +414,6 @@ public:
 		return &Col(slot).EnsureWritableValidity(chunk_->count);
 	}
 
-	inline void ResetSlotAllValid(uint16_t slot) noexcept
-	{
-		if (ColumnVector *c = TryCol(slot))
-			c->ResetValidityAllValid();
-	}
-
 	/* ---- Read-Only Payload / Validity Accessors ---- */
 	template <typename T>
 	inline const T *TryPayloadTypedSlot(uint16_t slot) const noexcept
@@ -582,12 +570,6 @@ public:
 		return slot;
 	}
 
-	inline uint16_t DictionarySize(uint16_t slot) const noexcept
-	{
-		const ColumnVector *c = TryCol(slot);
-		return c != nullptr ? c->dict_size() : 0;
-	}
-
 	inline const uint16_t *DictionaryIndices(uint16_t slot) const noexcept
 	{
 		const ColumnVector *c = TryCol(slot);
@@ -735,11 +717,6 @@ struct EvalBatch {
 	const uint16_t *sel_rows = nullptr;
 	uint16_t sel_count = 0;
 	EvalBatchArena *arena = nullptr;
-
-	inline bool HasMask(const EvalCtx &ctx) const noexcept
-	{
-		return ctx.active_rows_override != nullptr || has_selection;
-	}
 
 	inline bool IsDenseFlat(const EvalCtx &ctx) const noexcept
 	{

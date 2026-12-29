@@ -387,26 +387,6 @@ ColumnVector::SetStringConstant(const char *data, uint32_t len, bool is_null)
 }
 
 void
-ColumnVector::SetStringViewConstant(const YaapStringView &sv,
-									const StringBufferList *owner_bufs,
-									bool is_null)
-{
-	ptype_ = PhysicalType::STRING;
-	encoding_ = VecEncodingKind::CONSTANT;
-	sel_buf_.Reset();
-	dict_size_ = 0;
-	const_slot_ = VecConstantSlot{};
-	const_slot_.kind = PhysicalType::STRING;
-	const_slot_.is_null = is_null;
-	if (!is_null)
-	{
-		const_slot_.val.str = sv;
-		if (!sv.is_inline() && owner_bufs != nullptr)
-			string_bufs_.AddSharedRefsFrom(*owner_bufs);
-	}
-}
-
-void
 ColumnVector::Reference(const ColumnVector &other)
 {
 	if (this == &other)
@@ -977,29 +957,6 @@ ColumnVector::CompactSelection(const uint16_t *sids,
 				validity_buf_ = std::move(fresh_v);
 		}
 	}
-}
-
-UnifiedVectorView
-ColumnVector::ToUnifiedView() const noexcept
-{
-	UnifiedVectorView u{};
-	u.ptype = ptype_;
-	u.encoding = encoding_;
-	if (encoding_ == VecEncodingKind::CONSTANT)
-	{
-		u.is_constant = true;
-		u.is_constant_null = const_slot_.is_null;
-		u.data = &const_slot_.val;
-		return u;
-	}
-	u.data = data_buf_ ? data_buf_.data() : nullptr;
-	u.validity = try_validity();
-	if (encoding_ == VecEncodingKind::DICTIONARY && sel_buf_)
-	{
-		u.sel = sel_buf_.as<const uint16_t>();
-		u.dict_size = dict_size_;
-	}
-	return u;
 }
 
 YaapStringView

@@ -66,13 +66,4 @@ ResolveArenaDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelOffset off) n
 		: InvalidDsaPointer;
 }
 
-template <typename T>
-inline dsa_pointer
-ResolveArenaSliceDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelSlice<T> slice) noexcept
-{
-	return (!slice.empty() && DsaPointerIsValid(aligned_base_dp))
-		? static_cast<dsa_pointer>(aligned_base_dp + slice.byte_offset)
-		: InvalidDsaPointer;
-}
-
 }  // namespace pg_yaap::pipeline

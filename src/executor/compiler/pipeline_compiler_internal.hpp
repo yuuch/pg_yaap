@@ -291,11 +291,6 @@ bool LookupOrAddScanFilterInput(const ColumnSchema &col,
 using ExprCompileResult = yaap::core::ExprCompileResult;
 
 yaap::core::LogicalType SchemaLogicalType(const ColumnSchema &col);
-bool InferOptimizerExprType(const Expression *expr,
-                            const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
-                            const std::vector<ColumnRef> &cols,
-                            const std::vector<ColumnSchema> &schema,
-                            yaap::core::LogicalType &out_type);
 bool CompileOptimizerExpr(const Expression *expr,
                           yaap::core::ExprProgram &program,
                           uint16_t &next_output_slot,

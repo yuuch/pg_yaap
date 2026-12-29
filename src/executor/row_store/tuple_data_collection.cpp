@@ -380,27 +380,6 @@ TupleDataCollectionAppendRow(TupleDataCollection *tdc, uint8_t **out_row)
 	return my_idx;
 }
 
-uint32_t
-TupleDataCollectionClaimScanRow(TupleDataCollection *tdc)
-{
-	Assert(tdc != nullptr);
-
-	const uint32_t total = pg_atomic_read_u32(&tdc->row_count);
-	uint32_t claimed = pg_atomic_fetch_add_u32(&tdc->scan_cursor, 1);
-	if (claimed >= total)
-	{
-		/* Over-claim: pull the cursor back so subsequent claims still see
-		 * the same total bound. Without this, scan_cursor can race past
-		 * UINT32_MAX in pathological cases. CAS is best-effort: if another
-		 * thread also over-claimed and rewound, we leave it. Note CAS
-		 * writes back to `claimed` on failure — must be non-const. */
-		uint32_t expected = claimed + 1;
-		pg_atomic_compare_exchange_u32(&tdc->scan_cursor, &expected, total);
-		return TDC_INVALID_ROW_INDEX;
-	}
-	return claimed;
-}
-
 void
 TupleDataCollectionResetScan(TupleDataCollection *tdc)
 {

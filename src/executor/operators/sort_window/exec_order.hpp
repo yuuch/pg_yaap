@@ -193,7 +193,6 @@ public:
 	SourceResultType                   GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
-	void                               ClearSharedPayloadHandle() { shared_payload_dp_ = InvalidDsaPointer; }
 
 	const SortKeyDesc                 *sort_keys() const { return sort_keys_; }
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }

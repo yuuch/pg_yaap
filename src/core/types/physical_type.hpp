@@ -20,14 +20,6 @@ enum class PhysicalType : uint8_t {
 	INVALID = 255,
 };
 
-inline constexpr bool
-PhysicalTypeIsFixedWidth(PhysicalType p) noexcept
-{
-	return p != PhysicalType::STRING &&
-		   p != PhysicalType::VAR_BYTES &&
-		   p != PhysicalType::INVALID;
-}
-
 inline constexpr uint16_t
 PhysicalTypeByteWidth(PhysicalType p) noexcept
 {

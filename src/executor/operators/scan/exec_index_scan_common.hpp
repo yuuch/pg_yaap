@@ -41,13 +41,6 @@ extern "C" {
 
 namespace pg_yaap::pipeline::scan_detail {
 
-inline bool
-ScanTraceEnabled(const ExecCtx &ctx) noexcept
-{
-	return ctx.control != nullptr &&
-		pg_atomic_read_u32(&ctx.control->trace_execution_path) != 0;
-}
-
 inline YaapJitMode
 ResolveScanJitMode(const ExecCtx &ctx) noexcept
 {

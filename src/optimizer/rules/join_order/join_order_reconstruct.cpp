@@ -556,19 +556,4 @@ JoinOrderReconstructor::IsInvertedFilter(const JoinOrderFilterInfo &filter,
 			 JoinOrderRelationSet::IsSubset(right_set, filter.right_set));
 }
 
-std::unique_ptr<Expression>
-JoinOrderReconstructor::CloneOrientedFilter(
-	const JoinOrderFilterInfo &filter,
-	const JoinOrderRelationSet &left_set,
-	const JoinOrderRelationSet &right_set) const
-{
-	bool invert = IsInvertedFilter(filter, left_set, right_set);
-	auto clone = filter.condition.expression ? filter.condition.expression->Copy() : nullptr;
-	if (!invert || !clone) {
-		return clone;
-	}
-	OrientJoinConditionExpr(clone.get(), {}, {}, /*fallback_invert=*/true);
-	return clone;
-}
-
 }  // namespace yaap

@@ -61,7 +61,6 @@ void YaapBufferRecordSpillBytes(YaapBufferSharedState *state, uint64_t bytes);
 
 uint64_t YaapBufferResidentBytes(const YaapBufferSharedState *state);
 bool YaapBufferOverSoftLimit(const YaapBufferSharedState *state);
-uint64_t YaapBufferPressureEpoch(const YaapBufferSharedState *state);
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

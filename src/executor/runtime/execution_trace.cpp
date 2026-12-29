@@ -257,26 +257,6 @@ YaapTraceRecordDurationImpl(YaapTraceEventType event_type,
 	AppendEventLocal(local, ev);
 }
 
-void
-YaapTraceRecordDurationWallImpl(YaapTraceEventType event_type,
-                                YaapTraceCategory category,
-                                uint32_t pipeline_id,
-                                uint32_t task_id,
-                                uint64_t begin_ns,
-                                uint64_t end_ns,
-                                uint64_t arg,
-                                YaapTraceWaitKind wait_kind) noexcept
-{
-	YaapTraceTimePoint begin_tp{};
-	begin_tp.monotonic_ns = begin_ns;
-	begin_tp.cpu_valid = false;
-	YaapTraceTimePoint end_tp{};
-	end_tp.monotonic_ns = end_ns;
-	end_tp.cpu_valid = false;
-	YaapTraceRecordDurationImpl(event_type, category, pipeline_id, task_id,
-	                            begin_tp, end_tp, arg, wait_kind);
-}
-
 bool
 YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
                              dsa_area *dsa,

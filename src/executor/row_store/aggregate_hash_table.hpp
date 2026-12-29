@@ -272,10 +272,6 @@ bool AggregateHashTableRecordSegmentRow(dsa_area *dsa,
                                         const buffer::YaapSegmentHandle &segment,
                                         uint32_t segment_row_index = UINT32_MAX);
 
-void AggregateHashTableCopySegmentRefs(dsa_area *dsa,
-                                       const AggregateHashTable *src,
-                                       AggregateHashTable *dst);
-
 const uint8_t *AggregateHashTableResolveRow(dsa_area *dsa,
                                             const AggregateHashTable *aht,
                                             const TupleDataCollection *flat_tdc,
@@ -294,19 +290,6 @@ void AggregateHashTableRehashSegmented(AggregateHashTable *aht,
 
 bool AggregateHashTableShouldResize(const AggregateHashTable *aht,
                                     TupleDataCollection *tdc);
-
-/*
- * Lookup-or-insert: given group_row_ptr (a fully-Scattered row in tdc that
- * the caller pre-allocated via TupleDataCollectionAppendRow), find an
- * existing matching group or claim this entry as the new group.
- */
-bool AggregateHashTableFindOrInsert(AggregateHashTable *aht,
-                                    TupleDataCollection *tdc,
-                                    const TupleDataLayout *layout,
-                                    uint32_t group_row_idx,
-                                    const uint8_t *group_row_ptr,
-                                    uint64_t hash,
-                                    uint32_t *out_existing_row_idx);
 
 void AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
                                          TupleDataCollection *tdc,
@@ -346,17 +329,6 @@ void AggregateHashTableCombineRow(AggregateHashTable *aht,
                                   const uint8_t *src_row,
                                   uint64_t hash,
                                   dsa_area *dsa = nullptr);
-
-void AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
-                                           dsa_area *dsa,
-                                           dsa_pointer arena_dp,
-                                           buffer::YaapBufferSharedState *buffer_state,
-                                           buffer::YaapSegmentedTdc *segmented_tdc,
-                                           uint32_t *row_count,
-                                           const TupleDataLayout *layout,
-                                           const TupleDataCollection *src_tdc,
-                                           const uint8_t *src_row,
-                                           uint64_t hash);
 
 void AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
                                            TupleDataCollection *tdc,

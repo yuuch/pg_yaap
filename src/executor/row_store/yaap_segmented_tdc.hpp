@@ -252,10 +252,6 @@ void YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader,
 									 dsa_area *dsa,
 									 const YaapSegmentedTdcSharedDesc *desc);
 
-void YaapSegmentedTdcReaderInit(YaapSegmentedTdcReader *reader,
-								dsa_area *dsa, dsa_pointer arena_dp,
-								const YaapSegmentedTdc &tdc);
-
 bool YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 								YaapSegmentedRowHandle *handle,
 								TupleDataCollection **store, const uint8_t **row);

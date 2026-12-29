@@ -49,23 +49,6 @@ YaapSpillStore::AttachSharedFileSet(SharedFileSet *fileset)
 }
 
 void
-YaapSpillStore::SetSharedFileName(const char *file_name)
-{
-	if (shared_fileset_ == nullptr)
-		return;
-	if (local_file_ != nullptr || file_name == nullptr || file_name[0] == '\0')
-		YAAP_ERROR("pg_yaap: invalid shared spill file name update");
-	if (shared_file_ >= 0)
-	{
-		const File to_close = shared_file_;
-		shared_file_ = -1;
-		yaap::postgres::InvokePgKernelCall([&]() { FileClose(to_close); });
-	}
-	std::snprintf(shared_file_name_, sizeof(shared_file_name_), "%s", file_name);
-	shared_write_offset_ = 0;
-}
-
-void
 YaapSpillStore::DeleteSharedFile(const char *file_name)
 {
 	if (shared_fileset_ != nullptr && file_name != nullptr && file_name[0] != '\0')

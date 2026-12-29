@@ -162,11 +162,6 @@ public:
 	inline VectorBufferHeader *operator->() const noexcept { return hdr_; }
 	inline explicit operator bool() const noexcept { return hdr_ != nullptr; }
 
-	inline uint32_t RefCount() const noexcept
-	{
-		return hdr_ != nullptr ? hdr_->ref_count : 0u;
-	}
-
 	inline bool IsUnique() const noexcept
 	{
 		return hdr_ != nullptr && hdr_->ref_count == 1u;
@@ -236,7 +231,6 @@ public:
 	void TrimFreeLists() noexcept;
 
 	const ChunkMemoryResource &resource() const noexcept { return resource_; }
-	uint32_t outstanding_slabs() const noexcept { return outstanding_slabs_; }
 
 	static uint8_t ClassifyBytes(uint32_t min_bytes) noexcept;
 	static uint32_t RequiredPrimaryBytes(PhysicalType bank_type, uint16_t capacity) noexcept;
@@ -360,11 +354,6 @@ public:
 	bool Empty() const noexcept
 	{
 		return !primary_ && extra_.empty();
-	}
-
-	size_t SlabCount() const noexcept
-	{
-		return (primary_ ? 1u : 0u) + extra_.size();
 	}
 
 	const BufferPtr &primary() const noexcept { return primary_; }

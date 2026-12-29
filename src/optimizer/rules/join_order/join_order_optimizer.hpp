@@ -60,7 +60,6 @@ private:
 	std::unique_ptr<LogicalOperator> Rewrite(std::unique_ptr<LogicalOperator> plan);
 	bool IsReorderableJoinTree(LogicalOperator *op);
 	bool IsSafeJoinOrderTree(LogicalOperator *op);
-	bool IsJoinComponent(LogicalOperator *op);
 	void ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 						  std::vector<JoinRelation> &relations,
 						  std::vector<JoinCondition> &conditions);

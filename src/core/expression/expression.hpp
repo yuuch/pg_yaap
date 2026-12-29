@@ -395,11 +395,6 @@ public:
 		  try_cast(try_cast),
 		  bound_fn(std::move(bound_fn)) {}
 
-	core::LogicalType source_type() const noexcept
-	{
-		return child ? child->return_type : core::LogicalType::Invalid();
-	}
-
 	std::unique_ptr<Expression> Copy() const override;
 	bool Equals(const Expression &other) const override;
 	uint64_t Hash() const override;

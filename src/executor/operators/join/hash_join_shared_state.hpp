@@ -186,15 +186,6 @@ IsHashJoinSegmentedBuild(const HashJoinSharedPayload *payload) noexcept
 }
 
 inline bool
-IsHashJoinPartitionedBuild(const HashJoinSharedPayload *payload) noexcept
-{
-	return payload != nullptr &&
-	       (payload->build_mode == HashJoinBuildMode::FLAT_PARTITIONED ||
-	        payload->build_mode == HashJoinBuildMode::SEGMENTED_PARTITIONED ||
-	        payload->build_mode == HashJoinBuildMode::PAIRED_PARTITION_PROBE);
-}
-
-inline bool
 IsHashJoinPairedProbeBuild(const HashJoinSharedPayload *payload) noexcept
 {
 	return payload != nullptr &&
@@ -288,13 +279,6 @@ IsSegmentedProbeMode(HashJoinProbeMode mode) noexcept
 {
 	return mode == HashJoinProbeMode::SEGMENTED_GLOBAL ||
 	       mode == HashJoinProbeMode::SEGMENTED_PARTITIONED;
-}
-
-inline bool
-IsPairedBatchProbeMode(HashJoinProbeMode mode) noexcept
-{
-	return mode == HashJoinProbeMode::PAIRED_BATCH ||
-	       mode == HashJoinProbeMode::PAIRED_SKEW_BATCH;
 }
 
 }  // namespace pg_yaap::pipeline

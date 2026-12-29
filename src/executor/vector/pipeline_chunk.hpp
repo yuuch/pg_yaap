@@ -22,7 +22,6 @@ namespace pg_yaap
 {
 
 using ::yaap::core::DEFAULT_CHUNK_SIZE;
-static constexpr int DEFAULT_NUMERIC_SCALE = ::yaap::core::kDefaultNumericScale;
 using ::yaap::core::kDataChunkMaxSlots;
 using ::yaap::core::kMaxDataChunkStringBytes;
 using ::yaap::core::kVectorSimdAlignment;
@@ -56,7 +55,6 @@ using ::yaap::core::TdcStringRef;
 using ::yaap::core::TdcStringRefDataPtr;
 using ::yaap::core::TdcStringRefHeapBytes;
 using ::yaap::core::TdcStringRefIsInline;
-using ::yaap::core::UnifiedVectorView;
 using ::yaap::core::VecConstantSlot;
 using ::yaap::core::VecEncodingKind;
 using ::yaap::core::VecStringRef;
@@ -65,8 +63,6 @@ using ::yaap::core::VecStringRefIsInline;
 using ::yaap::core::VectorBufferPool;
 using ::yaap::core::VectorBufferPoolPtr;
 using ::yaap::core::YaapStringView;
-
-using PgByteArena = ::yaap::core::ChunkByteArena;
 
 template <uint16_t Capacity = DEFAULT_CHUNK_SIZE>
 using ValidityMask = ::yaap::core::ValidityMask<Capacity>;

@@ -70,7 +70,6 @@ enum class SinkCombineResultType : uint8_t {
 
 enum class SinkFinalizeType : uint8_t {
 	READY,
-	NO_OUTPUT_POSSIBLE,
 	BLOCKED, /* Reserved protocol slot; forbidden under whole-task execution. */
 };
 

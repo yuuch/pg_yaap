@@ -21,13 +21,6 @@ public:
 class LocalSinkState : public virtual PgMemoryContextObject {
 public:
 	virtual ~LocalSinkState() = default;
-
-	/*
-	 * Optional zero-copy access to a DSA-published partial owned by another
-	 * worker. Default returns nullptr; concrete sinks override only when the
-	 * partial layout is safe to read in place.
-	 */
-	virtual void *unsafe_borrow_partial(int /*worker_index*/) { return nullptr; }
 };
 
 struct OperatorSinkInput {
