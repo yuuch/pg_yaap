@@ -150,8 +150,15 @@ CloneExpressionWithLeafRewrite(
 				return nullptr;
 			}
 			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expr);
+			if (subquery->subquery_plan != nullptr)
+			{
+				throw InternalPlanInvariantException(
+					"CloneExpressionWithLeafRewrite cannot clone a live BoundSubqueryExpression::subquery_plan");
+			}
 			auto clone = std::make_unique<BoundSubqueryExpression>(
 				subquery->sublink_type, subquery->sublink_name);
+			clone->return_type = subquery->return_type;
+			clone->subplan_semantic_key = subquery->subplan_semantic_key;
 			clone->subquery_plan = nullptr;
 			clone->children.reserve(subquery->children.size());
 			for (const auto &ch : subquery->children)
