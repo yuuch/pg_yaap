@@ -332,7 +332,6 @@ struct TestArena {
         for (int i = 0; i < 8; ++i)
             g_procs[i].pid = (i == 0) ? 100 : (100 + i);
         control->leader_pid = 100;
-        control->leader_proc = &g_procs[0];
         control->num_workers = num_workers;
         pg_atomic_init_u32(&control->shutdown_requested, 0);
         pid_t pids[7] = {101, 102, 103, 104, 105, 106, 107};
@@ -1678,7 +1677,7 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
                 if (pg_atomic_read_membarrier_u32(&arena.control->epoch_state) !=
                     EpochStateValue(target_epoch, EpochPhase::ACTIVE)) {
                     if (pg_atomic_sub_fetch_u32(&arena.control->workers_in_epoch, 1) == 0)
-                        WakeProcessCached(arena.control->leader_pid, arena.control->leader_proc);
+                        WakeProcessByPid(arena.control->leader_pid);
                     local_epoch = std::max(local_epoch, target_epoch);
                     continue;
                 }
@@ -1718,7 +1717,7 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
                 }
                 arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), false);
                 if (pg_atomic_sub_fetch_u32(&arena.control->workers_in_epoch, 1) == 0)
-                    WakeProcessCached(arena.control->leader_pid, arena.control->leader_proc);
+                    WakeProcessByPid(arena.control->leader_pid);
             }
             _exit(0);
         }

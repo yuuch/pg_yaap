@@ -189,9 +189,7 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 
 		if (unlikely(InterruptPending))
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		if (ctx.control != nullptr && ctx.control->leader_pid != 0 &&
-		    ctx.control->leader_pid != MyProcPid &&
-		    BackendPidGetProc(ctx.control->leader_pid) == nullptr)
+		if (LatchShutdownIfLeaderDead(ctx.control))
 			return false;
 	}
 }

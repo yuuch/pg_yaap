@@ -175,6 +175,8 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 		const bool advanced = yaap::postgres::InvokePgKernelCall([&]() {
 			return scheduler.Advance();
 		});
+		if (hooks.ShouldAbortBeforeDequeue())
+			break;
 		TaskDescriptor desc;
 		if (!queue.TryPop(&desc))
 		{
@@ -214,8 +216,6 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 				break;
 			continue;
 		}
-		if (hooks.ShouldAbortBeforeDequeue())
-			break;
 
 		YAAP_TRACE_INSTANT(YaapTraceEventType::TASK_DEQUEUE,
 		                   YaapTraceCategory::SCHEDULER,

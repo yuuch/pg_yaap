@@ -708,7 +708,7 @@ TaskScheduler::FinishEvent(EventId id)
 	if (prev_events_rem == 0) [[unlikely]]
 		YAAP_ERROR("pg_yaap: events_remaining underflow on event %u", id);
 	if (prev_events_rem == 1)
-		WakeProcessCached(ctx_.control->leader_pid, ctx_.control->leader_proc);
+		WakeProcessByPid(ctx_.control->leader_pid);
 }
 
 bool
@@ -894,7 +894,7 @@ TaskScheduler::Advance()
 			pg_atomic_write_membarrier_u32(&control->shutdown_requested, 1);
 			pg_atomic_write_membarrier_u32(&control->scheduler_busy, 0);
 			queue_.WakeRegisteredWorkers();
-			WakeProcessCached(control->leader_pid, control->leader_proc);
+			WakeProcessByPid(control->leader_pid);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();

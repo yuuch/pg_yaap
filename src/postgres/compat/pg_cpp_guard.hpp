@@ -61,6 +61,7 @@ CaptureErrorDataInOwnContext() noexcept
 		ed = CopyErrorData();
 		if (ed != nullptr)
 			ed->assoc_context = edata_mcxt;
+		MemoryContextSwitchTo(saved_mcxt);
 	}
 	PG_CATCH();
 	{
@@ -288,13 +289,14 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
  * Must only be called after all C++ stack frames and catch blocks have unwound.
  */
 [[noreturn]] inline void
-ReThrowTopMemoryErrorData(ErrorData *top_edata)
+ReThrowTopMemoryErrorData(ErrorData *top_edata,
+                          int fallback_sqlstate = ERRCODE_OUT_OF_MEMORY)
 {
 	if (top_edata == nullptr)
 	{
 		ereport(ERROR,
-				(errcode(ERRCODE_INTERNAL_ERROR),
-				 errmsg("pg_yaap: missing captured PostgreSQL ErrorData")));
+				(errcode(fallback_sqlstate != 0 ? fallback_sqlstate : ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pg_yaap: out of memory while capturing PostgreSQL error")));
 	}
 
 	MemoryContext mcxt = GetMemoryChunkContext(top_edata);

@@ -12,6 +12,7 @@ Covers all 7 audited failure modes:
 """
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
@@ -73,24 +74,40 @@ class PersistentPsqlSession:
 
     def send_and_sync(self, sql: str) -> tuple[str, str]:
         sentinel = f"__YAAP_SYNC_{time.monotonic_ns()}__"
-        assert self.proc.stdin is not None and self.proc.stdout is not None
+        assert self.proc.stdin is not None and self.proc.stdout is not None and self.proc.stderr is not None
         self.proc.stdin.write(f"{sql}\nSELECT '{sentinel}';\n")
         self.proc.stdin.flush()
-        out_lines = []
-        while True:
-            line = self.proc.stdout.readline()
-            if line == "":
-                err = self.drain_stderr()
-                raise AssertionError(
-                    f"Backend PID {self.backend_pid} died unexpectedly!\nstderr:\n{err}"
-                )
-            stripped = line.rstrip("\n")
-            if stripped == sentinel:
-                break
-            out_lines.append(stripped)
+        out_fd = self.proc.stdout.fileno()
+        err_fd = self.proc.stderr.fileno()
+        os.set_blocking(out_fd, False)
+        out_buf = ""
+        err_chunks: list[str] = []
+        out_lines: list[str] = []
+        found_sentinel = False
+        while not found_sentinel:
+            ready, _, _ = select.select([out_fd, err_fd], [], [], 1.0)
+            if err_fd in ready:
+                err_chunks.append(self.drain_stderr())
+            if out_fd in ready:
+                try:
+                    data = os.read(out_fd, 65536)
+                except BlockingIOError:
+                    data = b""
+                if not data:
+                    err_chunks.append(self.drain_stderr())
+                    raise AssertionError(
+                        f"Backend PID {self.backend_pid} died unexpectedly!\nstderr:\n{''.join(err_chunks)}"
+                    )
+                out_buf += data.decode("utf-8", errors="replace")
+                while "\n" in out_buf:
+                    line, out_buf = out_buf.split("\n", 1)
+                    if line == sentinel:
+                        found_sentinel = True
+                        break
+                    out_lines.append(line)
         time.sleep(0.002)
-        err = self.drain_stderr()
-        return "\n".join(out_lines), err
+        err_chunks.append(self.drain_stderr())
+        return "\n".join(out_lines), "".join(err_chunks)
 
     def query_scalar(self, sql: str) -> str:
         out, err = self.send_and_sync(sql)
@@ -737,6 +754,230 @@ def test_materialize_multi_consumer_zero_row_gate() -> None:
         sess.close()
 
 
+def test_parallel_coordination_and_subxact_recovery() -> None:
+    """Parallel execution & coordination audit fixes:
+      1. Recursive CTE cursor + SAVEPOINT / ROLLBACK TO SAVEPOINT (TopMemoryContext dsa_area).
+      2. Multi-segment DSA (>4 MiB) worker exception inside PL/pgSQL EXCEPTION subtransaction
+         with active trace export failure on PG_CATCH (preserves SQLSTATE & caller mcxt).
+      3. Global memory budget (pg_yaap.global_memory_limit) parallel worker attach & zero-drift
+         release across repeated parallel worker exceptions.
+      4. Zero-launched-bgworker fallback (max_parallel_workers=0 with parallel_max_workers=4)
+         exiting ParallelMode cleanly before single-process leader execution.
+    """
+    sess = PersistentPsqlSession()
+    try:
+        _, setup_err = sess.send_and_sync(
+            "\\set VERBOSITY verbose\n"
+            + lib_sql()
+            + "SET client_min_messages = warning;\n"
+            + "SET pg_yaap.enabled = on;\n"
+            + "SET pg_yaap.parallel_max_workers = 4;\n"
+            + "SET pg_yaap.memory_limit = '64MB';"
+        )
+        if "ERROR:" in setup_err:
+            raise AssertionError(f"Setup failed in parallel coordination test:\n{setup_err}")
+
+        # 1. Recursive CTE inside DECLARE CURSOR + SAVEPOINT + FETCH ALL + ROLLBACK TO SAVEPOINT
+        #    and failing recursive CTE inside SAVEPOINT across 12 iterations.
+        rec_cursor_sql = (
+            "BEGIN;\n"
+            "DECLARE rec_cur CURSOR FOR "
+            "  WITH RECURSIVE r AS ("
+            "    SELECT id, v, 1 AS depth FROM err_t1 WHERE id <= 40 "
+            "    UNION ALL "
+            "    SELECT e.id, r.v + e.v, r.depth + 1 "
+            "    FROM r JOIN err_t2 e ON e.id = r.id WHERE r.depth < 5"
+            "  ) SELECT count(*), sum(v) FROM r;\n"
+            "SAVEPOINT sp_rec;\n"
+            "FETCH ALL FROM rec_cur;\n"
+            "ROLLBACK TO SAVEPOINT sp_rec;\n"
+            "CLOSE rec_cur;\n"
+            "COMMIT;"
+        )
+        rec_fail_subxact_sql = (
+            "BEGIN;\n"
+            "SAVEPOINT sp_fail;\n"
+            "WITH RECURSIVE r AS ("
+            "  SELECT id, v, 1 AS depth FROM err_t1 WHERE id <= 80 "
+            "  UNION ALL "
+            "  SELECT e.id, (r.v + 1000000 / (r.depth - 4))::bigint, r.depth + 1 "
+            "  FROM r JOIN err_t2 e ON e.id = r.id WHERE r.depth < 7"
+            ") SELECT count(*), sum(v) FROM r;\n"
+            "ROLLBACK TO SAVEPOINT sp_fail;\n"
+            "SELECT count(*) FROM err_t1 WHERE id <= 10;\n"
+            "COMMIT;"
+        )
+        for i in range(12):
+            out, err = sess.send_and_sync(rec_cursor_sql)
+            if "ERROR:" in err or _has_unexpected_warning(err):
+                raise AssertionError(f"Recursive cursor SAVEPOINT failed on iter {i}:\n{err}")
+            if "200|65600" not in out:
+                raise AssertionError(f"Unexpected recursive cursor output on iter {i}:\n{out}")
+
+            out2, err2 = sess.send_and_sync(rec_fail_subxact_sql)
+            if "22012:" not in err2 or "XX000:" in err2 or _has_unexpected_warning(err2):
+                raise AssertionError(
+                    f"Recursive failing subtransaction unexpected stderr on iter {i}:\n{err2}"
+                )
+            if out2.strip().splitlines()[-1] != "10":
+                raise AssertionError(
+                    f"Post-ROLLBACK TO SAVEPOINT query failed on iter {i}:\n{out2}"
+                )
+
+        # 2. Multi-segment DSA (>4 MiB) worker exception inside PL/pgSQL EXCEPTION block
+        #    while trace_mode='basic' attempts export to a non-existent directory on PG_CATCH
+        #    and debug_path=on + client_min_messages=debug1 exercises DestroyRuntimeDsm DEBUG1
+        #    logging & spill cleanup during error teardown.
+        plpgsql_subxact = f"""
+        CREATE OR REPLACE FUNCTION {SCHEMA}.catch_parallel_multi_seg_err(iters int)
+        RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            caught int := 0;
+            v_cnt bigint;
+        BEGIN
+            FOR i IN 1..iters LOOP
+                BEGIN
+                    SELECT sum(a.v / (b.id - 23999)) + sum(length(a.payload) + length(b.payload))
+                    INTO v_cnt
+                    FROM {SCHEMA}.spill_t a
+                    JOIN {SCHEMA}.spill_t b ON a.id = b.id;
+                EXCEPTION WHEN division_by_zero THEN
+                    caught := caught + 1;
+                END;
+            END LOOP;
+            RETURN caught;
+        END;
+        $$;
+        """
+        sess.send_and_sync(plpgsql_subxact)
+        sess.send_and_sync(
+            "SET pg_yaap.trace_mode = 'basic';\n"
+            "SET pg_yaap.trace_output_dir = '/nonexistent_yaap_trace_dir_for_catch_test';\n"
+            "SET pg_yaap.debug_path = on;\n"
+            "SET client_min_messages = debug1;"
+        )
+        out_pl, err_pl = sess.send_and_sync(
+            f"SELECT {SCHEMA}.catch_parallel_multi_seg_err(10);"
+        )
+        sess.send_and_sync(
+            "RESET pg_yaap.trace_mode; RESET pg_yaap.trace_output_dir; "
+            "RESET pg_yaap.debug_path; SET client_min_messages = warning;"
+        )
+        if "ERROR:" in err_pl or "FATAL:" in err_pl or "PANIC:" in err_pl:
+            raise AssertionError(f"PL/pgSQL subtransaction catch with trace/debug_path failed:\n{err_pl}")
+        if "pg_yaap memory resident=" not in err_pl:
+            raise AssertionError(
+                f"Expected DestroyRuntimeDsm DEBUG1 memory summary during error teardown:\n{err_pl[:1000]}"
+            )
+        if out_pl.strip() != "10":
+            raise AssertionError(f"Expected 10 caught division_by_zero exceptions, got: {out_pl}")
+
+        # Verify no captured ErrorData child contexts leaked under TopMemoryContext
+        # across the 10 subtransaction PG_CATCH cycles.
+        leaked_edata_ctx = sess.query_scalar(
+            "SELECT count(*) FROM pg_backend_memory_contexts "
+            "WHERE name = 'pg_yaap captured ErrorData';"
+        )
+        if leaked_edata_ctx != "0":
+            raise AssertionError(
+                f"Expected 0 residual 'pg_yaap captured ErrorData' contexts, found {leaked_edata_ctx}"
+            )
+
+        # 2b. Non-recursive cursor declared inside SAVEPOINT and rolled back without FETCH
+        #     (exercises AtSubAbort_Portals -> MemoryContextResetCallback -> pg_yaap_delete_plan
+        #     -> noexcept DestroyRuntimeDsm) with debug_path=on and global_memory_limit set.
+        sess.send_and_sync(
+            "SET pg_yaap.global_memory_limit = '64MB';\n"
+            "SET pg_yaap.debug_path = on;"
+        )
+        subxact_unfetched_cursor_sql = (
+            "BEGIN;\n"
+            "SAVEPOINT sp_cur;\n"
+            "DECLARE unfetched_cur CURSOR FOR "
+            "  SELECT a.k, sum(a.v + b.v) FROM err_t1 a JOIN err_t2 b ON a.id = b.id GROUP BY a.k;\n"
+            "ROLLBACK TO SAVEPOINT sp_cur;\n"
+            "SAVEPOINT sp_cur_fail;\n"
+            "DECLARE failing_cur CURSOR FOR "
+            "  SELECT sum(a.v / (b.id - 2500)) FROM err_t1 a JOIN err_t2 b ON a.id = b.id;\n"
+            "FETCH ALL FROM failing_cur;\n"
+            "ROLLBACK TO SAVEPOINT sp_cur_fail;\n"
+            "SELECT count(*) FROM err_t1 WHERE id <= 15;\n"
+            "COMMIT;"
+        )
+        for i in range(8):
+            out_uc, err_uc = sess.send_and_sync(subxact_unfetched_cursor_sql)
+            if "22012:" not in err_uc or "XX000:" in err_uc or _has_unexpected_warning(err_uc):
+                raise AssertionError(
+                    f"Subxact cursor rollback/fail iter {i} unexpected stderr:\n{err_uc}"
+                )
+            if out_uc.strip().splitlines()[-1] != "15":
+                raise AssertionError(
+                    f"Post-subxact cursor rollback query failed on iter {i}:\n{out_uc}"
+                )
+        sess.send_and_sync("RESET pg_yaap.debug_path; RESET pg_yaap.global_memory_limit;")
+
+        # 3. Global memory budget enforcement & zero-drift release across parallel worker errors.
+        sess.send_and_sync(
+            "SET pg_yaap.global_memory_limit = '64MB';\n"
+            "SET pg_yaap.memory_limit = '64MB';\n"
+            "SET pg_yaap.parallel_max_workers = 4;"
+        )
+        for i in range(12):
+            _, g_err = sess.send_and_sync(
+                "SELECT sum(a.v / (b.id - 23500)) + sum(length(a.payload)) "
+                "FROM spill_t a JOIN spill_t b ON a.id = b.id;"
+            )
+            if "22012:" not in g_err or "XX000:" in g_err or _has_unexpected_warning(g_err):
+                raise AssertionError(f"Global budget worker error iter {i} failed:\n{g_err}")
+
+        g_ok = sess.query_scalar(
+            "SELECT count(*) FROM (SELECT k, sum(v), min(payload) FROM spill_t GROUP BY k) s;"
+        )
+        if g_ok != "6000":
+            raise AssertionError(f"Global memory budget drifted or failed after worker errors: {g_ok}")
+        sess.send_and_sync("RESET pg_yaap.global_memory_limit;")
+
+        # 4. Zero-bgworker fallback (max_parallel_workers = 0 while parallel_max_workers = 4)
+        #    must exit ParallelMode cleanly so SPI + subsequent DML in the same transaction succeed.
+        try:
+            sess.send_and_sync("SET max_parallel_workers = 0;")
+            zero_bg_sql = f"""
+            DO $$
+            DECLARE
+                v_sum bigint;
+            BEGIN
+                CREATE TEMP TABLE IF NOT EXISTS yaap_zero_bg_sink(v bigint) ON COMMIT DROP;
+                SELECT sum(a.v + b.v) INTO v_sum
+                FROM {SCHEMA}.err_t1 a JOIN {SCHEMA}.err_t2 b ON a.id = b.id;
+                IF v_sum IS NULL OR v_sum <= 0 THEN
+                    RAISE EXCEPTION 'unexpected sum %', v_sum;
+                END IF;
+                INSERT INTO yaap_zero_bg_sink VALUES (v_sum);
+            END;
+            $$;
+            """
+            _, zb_err = sess.send_and_sync("BEGIN;\n" + zero_bg_sql + "\nCOMMIT;")
+            if "ERROR:" in zb_err or _has_unexpected_warning(zb_err):
+                raise AssertionError(f"Zero-bgworker fallback left ParallelMode active or failed:\n{zb_err}")
+            exp_zb, exp_err = sess.send_and_sync(
+                "EXPLAIN ANALYZE SELECT sum(a.v + b.v) FROM err_t1 a JOIN err_t2 b ON a.id = b.id;"
+            )
+            if "ERROR:" in exp_err or "Workers: 1 (bgworkers=0, leader=on)" not in exp_zb:
+                raise AssertionError(
+                    f"Expected zero-bgworker leader fallback in EXPLAIN ANALYZE, got:\n{exp_zb}\n{exp_err}"
+                )
+        finally:
+            sess.send_and_sync("RESET max_parallel_workers;")
+
+        print(
+            "PASS [Parallel Coordination]: recursive cursor/SAVEPOINT, PL/pgSQL multi-seg DSA "
+            "catch + trace error, global budget release, and 0-bgworker ParallelMode exit",
+            flush=True,
+        )
+    finally:
+        sess.close()
+
+
 def test_segmented_agg_temp_file_limit_and_string_join_cleanup() -> None:
     """F-01/F-04/F-05/F-07 regression: temp_file_limit PG ereport(ERROR) during
     segmented HashAggregate spill under LWLock must unwind without asserting
@@ -904,6 +1145,7 @@ def main() -> None:
         test_output_ring_tight_memory_and_error_release()
         test_multi_epoch_recursive_error_and_cancel()
         test_materialize_multi_consumer_zero_row_gate()
+        test_parallel_coordination_and_subxact_recovery()
         test_segmented_agg_temp_file_limit_and_string_join_cleanup()
         print("ALL C++/PG MEMORY & EXCEPTION-SAFETY REGRESSION TESTS PASSED!", flush=True)
     finally:

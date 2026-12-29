@@ -40,6 +40,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/exec_runtime_config.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
@@ -65,15 +66,15 @@ namespace {
 static uint32 wait_event_extension = 0;
 
 static inline bool
-WorkerShutdownRequested(PipelineSharedControl *ctl)
+WorkerShutdownRequested(PipelineSharedControl *ctl,
+                        bool force_leader_probe = false)
 {
 	if (pg_atomic_read_u32(&ctl->shutdown_requested) != 0)
 		return true;
-	if (ctl->leader_pid == 0)
-		return false;
-	if (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
-		return false;
-	return BackendPidGetProc(ctl->leader_pid) == nullptr;
+	static uint32_t s_worker_poll_tick = 0;
+	if (force_leader_probe || ((++s_worker_poll_tick & 63u) == 0))
+		return LatchShutdownIfLeaderDead(ctl);
+	return false;
 }
 
 static void
@@ -83,7 +84,7 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 		return;
 
 	pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
-	WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+	WakeProcessByPid(ctl->leader_pid);
 }
 
 static inline bool
@@ -97,7 +98,7 @@ TryEnterWorkerEpoch(PipelineSharedControl *ctl, uint32_t target_epoch) noexcept
 	        EpochStateValue(target_epoch, EpochPhase::ACTIVE))
 	{
 		if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-			WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+			WakeProcessByPid(ctl->leader_pid);
 		return false;
 	}
 	return true;
@@ -107,7 +108,7 @@ static inline void
 LeaveWorkerEpoch(PipelineSharedControl *ctl) noexcept
 {
 	if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-		WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+		WakeProcessByPid(ctl->leader_pid);
 }
 
 static void
@@ -117,11 +118,23 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   void *dsa_buf,
 						   void *queue_buf,
 						   int32_t worker_index,
+						   dsa_area *volatile *dsa_out,
 						   volatile bool *dsm_detached_out,
 						   const buffer::YaapBufferSharedState *volatile *registered_bstate_out)
 {
 	pg_yaap::SetExecRuntimeConfig(ctl->runtime_config);
-	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	dsa_area *dsa = yaap::postgres::InvokePgKernelCall([&]() {
+		/* Allocate struct dsa_area in TopMemoryContext and pin its mapping to
+		 * match dsm_pin_mapping(seg), keeping extra dynamic DSA segments under
+		 * explicit worker detach control rather than TopTransactionResourceOwner. */
+		MemoryContext old_mcxt = MemoryContextSwitchTo(TopMemoryContext);
+		dsa_area *attached = dsa_attach_in_place(dsa_buf, seg);
+		MemoryContextSwitchTo(old_mcxt);
+		dsa_pin_mapping(attached);
+		return attached;
+	});
+	if (dsa_out != nullptr)
+		*dsa_out = dsa;
 	buffer::YaapBufferSharedState *bstate = nullptr;
 	if (DsaPointerIsValid(ctl->buffer_state_root))
 	{
@@ -130,14 +143,14 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		if (bstate != nullptr && bstate->global_hard_limit > 0)
 			buffer::YaapBufferPreattachGlobalBudget();
 	}
-	PGPROC *leader_proc = (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
-		? ctl->leader_proc
-		: BackendPidGetProc(ctl->leader_pid);
+	PGPROC *leader_proc = BackendPidGetProc(ctl->leader_pid);
 	if (leader_proc == nullptr)
 		YAAP_ERROR("pg_yaap worker could not find leader process");
 
 	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
-	SharedFileSetAttach(&ctl->spill_fileset, seg);
+	yaap::postgres::InvokePgKernelCall([&]() {
+		SharedFileSetAttach(&ctl->spill_fileset, seg);
+	});
 	/* Keep local spill fileset registration POD-managed (no non-trivial RAII
 	 * destructor across the epoch PG_TRY/PG_RE_THROW boundary below). Outer
 	 * pg_yaap_parallel_worker_main PG_CATCH unregisters via registered_bstate_out
@@ -201,7 +214,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			{
 				ResetLatch(MyLatch);
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-				if (WorkerShutdownRequested(ctl))
+				if (WorkerShutdownRequested(ctl, /*force_leader_probe=*/true))
 					break;
 				const uint32_t st = pg_atomic_read_membarrier_u32(&ctl->epoch_state);
 				if (EpochStateIsActive(st) && EpochStateEpoch(st) > local_epoch)
@@ -219,9 +232,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					               wait_event_extension);
 				}
 				if (rc & WL_POSTMASTER_DEATH)
-					break;
+					proc_exit(1);
 			}
-			if (WorkerShutdownRequested(ctl) || target_epoch == 0)
+			if (WorkerShutdownRequested(ctl, /*force_leader_probe=*/true) || target_epoch == 0)
 				break;
 
 			if (!TryEnterWorkerEpoch(ctl, target_epoch))
@@ -263,11 +276,14 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state));
 					}
 					bool PollWhileEmptyAndShouldStop() const {
-						return WorkerShutdownRequested(ctl) ||
+						return WorkerShutdownRequested(ctl, /*force_leader_probe=*/true) ||
 						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state)) ||
 						       pg_atomic_read_membarrier_u32(&ctl->events_remaining) == 0;
 					}
-					bool OnPostmasterDeath() const { return true; }
+					bool OnPostmasterDeath() const {
+						proc_exit(1);
+						return true;
+					}
 					bool ShouldAbortBeforeDequeue() const { return WorkerShutdownRequested(ctl); }
 					bool IsCancelled() const { return WorkerShutdownRequested(ctl); }
 					void OnTaskCompleted() const {}
@@ -275,7 +291,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
 						/* The control block goes away with this query: stop writing to it. */
 						yaap::core::decimal_special::Detach();
-						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+						WakeProcessByPid(ctl->leader_pid);
 					}
 				};
 				RunEpochTaskWorkerLoop(rt, *queue, lookup, scheduler,
@@ -319,7 +335,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   YAAP_TRACE_INVALID_ID,
 				                   1);
 				YaapTraceDetachProcess(true);
-				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+				WakeProcessByPid(ctl->leader_pid);
 				pg_yaap::ResumeInterrupts();
 				PG_RE_THROW();
 			}
@@ -343,6 +359,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	if (registered_bstate_out != nullptr)
 		*registered_bstate_out = nullptr;
 	buffer::YaapBufferUnregisterLocalSpillFileSet(bstate);
+	if (dsa_out != nullptr)
+		*dsa_out = nullptr;
 	dsa_detach(dsa);
 	if (dsm_detached_out != nullptr)
 		*dsm_detached_out = true;
@@ -365,10 +383,15 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     dsm_pin_mapping(seg);
     shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
     if (toc == nullptr)
+    {
+        dsm_detach(seg);
         ereport(ERROR, (errmsg("pg_yaap parallel worker runtime DSM has invalid magic")));
+    }
     PipelineSharedControl *ctl = static_cast<PipelineSharedControl *>(shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, false));
     void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
     void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
+    MemoryContext old_mcxt = CurrentMemoryContext;
+    dsa_area *volatile attached_dsa = nullptr;
     volatile bool detached = false;
     volatile bool jit_exec_active = true;
     const buffer::YaapBufferSharedState *volatile registered_bstate = nullptr;
@@ -377,7 +400,7 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     {
         yaap::postgres::InvokeWithCppToPgBridge([&]() {
             ExecuteWorkerQueryAttached(seg, toc, ctl, dsa_buf, queue_buf,
-                                       ParallelWorkerNumber, &detached,
+                                       ParallelWorkerNumber, &attached_dsa, &detached,
                                        &registered_bstate);
         });
         if (jit_exec_active)
@@ -388,6 +411,11 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     }
     PG_CATCH();
     {
+        const int fallback_sqlstate = geterrcode();
+        ErrorData *worker_error = yaap::postgres::CaptureErrorDataInOwnContext();
+        FlushErrorState();
+        MemoryContextSwitchTo(old_mcxt);
+        pg_yaap::HoldInterrupts();
         yaap::core::decimal_special::Detach();
         if (registered_bstate != nullptr)
         {
@@ -403,7 +431,23 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
             jit_exec_active = false;
             pg_yaap_jit_leave_execution();
         }
-        PG_RE_THROW();
+        if (attached_dsa != nullptr)
+        {
+            dsa_area *to_detach_dsa = attached_dsa;
+            attached_dsa = nullptr;
+            yaap::postgres::InvokePgCleanupNoThrow([&]() {
+                dsa_detach(to_detach_dsa);
+            });
+        }
+        if (!detached && seg != nullptr)
+        {
+            detached = true;
+            yaap::postgres::InvokePgCleanupNoThrow([&]() {
+                dsm_detach(seg);
+            });
+        }
+        pg_yaap::ResumeInterrupts();
+        yaap::postgres::ReThrowTopMemoryErrorData(worker_error, fallback_sqlstate);
     }
     PG_END_TRY();
 }

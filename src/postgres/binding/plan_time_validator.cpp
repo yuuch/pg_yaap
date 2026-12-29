@@ -121,10 +121,12 @@ pg_yaap_eval_const_jointree_quals(Node *jtnode)
 }
 
 static void
-pg_yaap_store_or_rethrow_const_eval_error(YaapConstEvalVerifyContext *ctx, ErrorData *ed)
+pg_yaap_store_or_rethrow_const_eval_error(YaapConstEvalVerifyContext *ctx,
+                                          ErrorData *ed,
+                                          int fallback_sqlstate = ERRCODE_OUT_OF_MEMORY)
 {
 	if (!ctx->capture_rethrow)
-		yaap::postgres::ReThrowTopMemoryErrorData(ed);
+		yaap::postgres::ReThrowTopMemoryErrorData(ed, fallback_sqlstate);
 	if (ctx->rethrow_edata != NULL)
 		yaap::postgres::FreeCapturedErrorData(ctx->rethrow_edata);
 	ctx->rethrow_edata = ed;
@@ -178,6 +180,7 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 		}
 		PG_CATCH();
 		{
+			const int fallback_sqlstate = geterrcode();
 			ErrorData *walk_ed = yaap::postgres::CaptureErrorDataInOwnContext();
 			MemoryContextSwitchTo(saved_mcxt);
 			FlushErrorState();
@@ -186,7 +189,7 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 				MemoryContextDelete(tmp_cxt);
 				tmp_cxt = NULL;
 			}
-			pg_yaap_store_or_rethrow_const_eval_error(ctx, walk_ed);
+			pg_yaap_store_or_rethrow_const_eval_error(ctx, walk_ed, fallback_sqlstate);
 			stop = true;
 		}
 		PG_END_TRY();
@@ -223,10 +226,11 @@ pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
 	}
 	PG_CATCH();
 	{
+		const int fallback_sqlstate = geterrcode();
 		ErrorData *ed = yaap::postgres::CaptureErrorDataInOwnContext();
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
-		pg_yaap_store_or_rethrow_const_eval_error(&ctx, ed);
+		pg_yaap_store_or_rethrow_const_eval_error(&ctx, ed, fallback_sqlstate);
 	}
 	PG_END_TRY();
 	if (ctx.rethrow_edata != NULL && out_rethrow_edata != NULL)
