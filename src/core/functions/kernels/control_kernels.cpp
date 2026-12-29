@@ -569,12 +569,27 @@ EqualRowValues(EvalBatchArena &arena,
 				: arena.EnsureStringSlot(rhs_op.slot)[row];
 			const char *lp = batch.GetStringPtr(lref);
 			const char *rp = batch.GetStringPtr(rref);
+			if (lhs_op.type.id == LogicalTypeId::VARNUMERIC || rhs_op.type.id == LogicalTypeId::VARNUMERIC)
+				return CompareVarNumericBytes(lp, lref.len, rp, rref.len) == 0;
+			if (lhs_op.type.id == LogicalTypeId::INTERVAL || rhs_op.type.id == LogicalTypeId::INTERVAL)
+				return CompareIntervalBytes(lp, lref.len, rp, rref.len) == 0;
+			if (lhs_op.type.id == LogicalTypeId::TIMETZ || rhs_op.type.id == LogicalTypeId::TIMETZ)
+				return CompareTimetzBytes(lp, lref.len, rp, rref.len) == 0;
 			const uint32_t ll = lhs_op.type.TrimsTrailingSpaces()
 				? TrimTrailingSpacesLen(lp, lref.len)
 				: lref.len;
 			const uint32_t rl = rhs_op.type.TrimsTrailingSpaces()
 				? TrimTrailingSpacesLen(rp, rref.len)
 				: rref.len;
+			const uint32_t coll_tag = (lhs_op.type.collation_tag != 0)
+				? lhs_op.type.collation_tag
+				: rhs_op.type.collation_tag;
+			if ((!lhs_op.type.SupportsByteHashEq() || !rhs_op.type.SupportsByteHashEq()) &&
+				coll_tag != 0)
+			{
+				if (const HostRuntimeBridge *bridge = GetHostRuntimeBridge())
+					return bridge->CompareTextCollation(lp, ll, rp, rl, coll_tag) == 0;
+			}
 			return ll == rl && (ll == 0 || std::memcmp(lp, rp, ll) == 0);
 		}
 		default:

@@ -437,26 +437,31 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 
 	if (dst_id == LogicalTypeId::UINTEGER)
 	{
-		if (data[b] == '+')
-			++b;
-		if (b == e || !std::isdigit(static_cast<unsigned char>(data[b])))
+		/* Mirror PostgreSQL uint32in_subr() (oidin): base-0 strtoull with full
+		 * trailing-junk check and 32-bit signed/unsigned range validation. */
+		const std::string trimmed(data + b, e - b);
+		errno = 0;
+		char *endptr = nullptr;
+		const unsigned long long cvt = std::strtoull(trimmed.c_str(), &endptr, 0);
+		if ((errno != 0 && errno != ERANGE) || endptr == trimmed.c_str())
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								std::string("invalid input syntax for type ") + type_name +
 									": \"" + raw + "\"");
-		uint64_t val = 0;
-		for (size_t i = b; i < e; ++i)
-		{
-			unsigned char ch = static_cast<unsigned char>(data[i]);
-			if (!std::isdigit(ch))
-				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
-									std::string("invalid input syntax for type ") + type_name +
-										": \"" + raw + "\"");
-			val = val * 10u + static_cast<uint64_t>(ch - '0');
-			if (val > std::numeric_limits<uint32_t>::max())
-				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-									"value \"" + raw + "\" is out of range for type " + type_name);
-		}
-		return static_cast<int64_t>(static_cast<uint32_t>(val));
+		if (errno == ERANGE)
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+								"value \"" + raw + "\" is out of range for type " + type_name);
+		if (endptr != trimmed.c_str() + trimmed.size())
+			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+								std::string("invalid input syntax for type ") + type_name +
+									": \"" + raw + "\"");
+		const uint32_t uval = static_cast<uint32_t>(cvt);
+		const unsigned long long unsigned_ext = static_cast<unsigned long long>(uval);
+		const unsigned long long signed_ext =
+			static_cast<unsigned long long>(static_cast<long long>(static_cast<int32_t>(uval)));
+		if (cvt != unsigned_ext && cvt != signed_ext)
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+								"value \"" + raw + "\" is out of range for type " + type_name);
+		return static_cast<int64_t>(uval);
 	}
 
 	bool neg = false;
