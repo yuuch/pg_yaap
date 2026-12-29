@@ -711,7 +711,6 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 				mid_proj->expressions = std::move(kept_exprs);
 				if (sync_names)
 					mid_proj->output_names = std::move(kept_names);
-				mid_proj->output_semantic_keys.clear();
 				if (!mid_remap.empty())
 				{
 					for (auto &g : outer_agg->groups)
@@ -740,8 +739,6 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 					mid_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
 						agg_arg_binding, cte_name, col_name, inner_lt));
 					mid_proj->output_names.push_back(col_name);
-					if (!mid_proj->output_semantic_keys.empty())
-						mid_proj->output_semantic_keys.clear();
 					agg_arg_binding = ColumnBinding{mid_proj->table_index, ProjectionIndex{mid_idx}};
 					cte_pos_to_mid_binding[cte_pos] = agg_arg_binding;
 				}

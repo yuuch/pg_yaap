@@ -112,7 +112,6 @@ public:
 	TableIndex table_index;
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> output_names;
-	std::vector<std::string> output_semantic_keys;
 	ProjectionGuardSpec guards;
 	explicit LogicalProjection(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
@@ -126,8 +125,6 @@ public:
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> group_names;
 	std::vector<std::string> aggregate_names;
-	std::vector<std::string> raw_group_keys;
-	std::vector<std::string> raw_aggregate_keys;
 	LogicalAggregate(TableIndex group_index, TableIndex aggregate_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY),
 		  group_index(group_index),
@@ -147,7 +144,6 @@ public:
 	bool all = false;
 	std::vector<std::string> output_names;
 	std::vector<core::LogicalType> output_types;
-	std::vector<std::string> output_semantic_keys;
 
 	LogicalSetOperation(TableIndex table_index, SetOperationType setop_type, bool all)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_SET_OPERATION),
@@ -266,9 +262,7 @@ struct WindowExprNode {
 	core::LogicalType return_type = core::LogicalType::Invalid();
 	std::string output_name;
 	std::vector<std::unique_ptr<Expression>> args;
-	std::vector<std::string> raw_arg_keys;
 	std::unique_ptr<Expression> filter_expr;
-	std::string raw_filter_key;
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
 	WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;

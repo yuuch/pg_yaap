@@ -146,7 +146,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
 				throw yaap::UnsupportedQueryException("Materialized view has not been populated");
 			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-				*uses_temp_table_ = true;
+				shared_state_->uses_temp_table = true;
 
 			const bool is_partitioned_parent = (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
 			const bool is_inherited_parent = (!is_partitioned_parent && rte->inh && rel->rd_rel->relhassubclass);
@@ -222,7 +222,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					if (leaf->rd_rel->relrowsecurity)
 						throw yaap::UnsupportedQueryException("Unsupported row-level security on leaf partition/child");
 					if (leaf->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-						*uses_temp_table_ = true;
+						shared_state_->uses_temp_table = true;
 
 					TupleDesc leaf_td = RelationGetDescr(leaf);
 					yaap::PartitionLeafSpec spec;
@@ -443,7 +443,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (!rte->subquery || !IsA(rte->subquery, Query))
 				throw yaap::UnsupportedQueryException("Unsupported subquery RTE");
 			QueryBinder child(type_registry_, this);
-			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
 			::Query *sub_q = reinterpret_cast<::Query *>(rte->subquery);
 			auto subquery = child.BindQuery(
@@ -451,7 +450,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				binding_setop_leaf_ && preserve_targetlist_throwing_exprs_);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
-			next_table_index_ = child.next_table_index_;
 			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
 				CollectPulledUpSubqueryConsts(rtref->rtindex, sub_q, child);
 			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
@@ -505,7 +503,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query))
 				throw yaap::UnsupportedQueryException("Unsupported CTE RTE");
 			QueryBinder child(type_registry_, this);
-			child.next_table_index_ = next_table_index_;
 			if (found_scope_idx < cte_scopes_.size())
 				child.cte_scopes_.assign(cte_scopes_.begin(), cte_scopes_.begin() + found_scope_idx + 1);
 			else
@@ -513,7 +510,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			auto cte_plan = child.BindQuery(reinterpret_cast<::Query *>(cte->ctequery));
 			if (!cte_plan)
 				throw yaap::UnsupportedQueryException("Failed to bind CTE RTE");
-			next_table_index_ = child.next_table_index_;
 			RegisterOutputBindings(rtref->rtindex, rte, cte_plan.get());
 			return cte_plan;
 		}
@@ -820,8 +816,8 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 	if (!left || !right)
 		throw yaap::UnsupportedQueryException("Failed to bind set operation children");
 
-	auto left_outputs = CollectProducedOutputs(left.get());
-	auto right_outputs = CollectProducedOutputs(right.get());
+	auto left_outputs = CollectProducedOutputs(left.get(), shared_state_.get());
+	auto right_outputs = CollectProducedOutputs(right.get(), shared_state_.get());
 	if (left_outputs.empty() || right_outputs.empty() || left_outputs.size() != right_outputs.size())
 		throw yaap::UnsupportedQueryException("Set operation children must expose equal width");
 
@@ -935,12 +931,13 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		proj->guards.preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
-		proj->output_semantic_keys.reserve(col_count);
+		auto &proj_keys = shared_state_->output_semantic_keys[proj.get()];
+		proj_keys.reserve(col_count);
 		proj->expressions.reserve(col_count);
 		for (size_t idx = 0; idx < col_count; ++idx)
 		{
 			proj->output_names.push_back(branch_outs[idx].name);
-			proj->output_semantic_keys.push_back(branch_outs[idx].semantic_key);
+			proj_keys.push_back(branch_outs[idx].semantic_key);
 			std::unique_ptr<yaap::Expression> expr;
 			if (!branch_outs[idx].logical_type.IsValid() ||
 				branch_outs[idx].logical_type.id == yaap::core::LogicalTypeId::UNTYPED_NULL)
@@ -960,7 +957,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		}
 		proj->children.push_back(std::move(branch));
 		branch = std::move(proj);
-		branch_outs = CollectProducedOutputs(branch.get());
+		branch_outs = CollectProducedOutputs(branch.get(), shared_state_.get());
 		remap_pg_bindings(old_outs, branch_outs);
 	};
 
@@ -1136,7 +1133,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		}
 		out_proj->children.push_back(std::move(expand));
 
-		auto out_proj_outs = CollectProducedOutputs(out_proj.get());
+		auto out_proj_outs = CollectProducedOutputs(out_proj.get(), shared_state_.get());
 		remap_pg_bindings(left_outputs, out_proj_outs);
 		remap_pg_bindings(right_outputs, out_proj_outs);
 		return out_proj;
@@ -1151,7 +1148,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 	setop->children.push_back(std::move(left));
 	setop->children.push_back(std::move(right));
 
-	auto setop_outs = CollectProducedOutputs(setop.get());
+	auto setop_outs = CollectProducedOutputs(setop.get(), shared_state_.get());
 	remap_pg_bindings(left_outputs, setop_outs);
 	remap_pg_bindings(right_outputs, setop_outs);
 
@@ -1219,11 +1216,10 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	nr_binder.rteperminfos_ = cte_q->rteperminfos;
 	nr_binder.cte_scopes_.emplace_back();
 	auto non_rec = nr_binder.BindSetOperation(cte_q, sos->larg);
-	next_table_index_ = nr_binder.next_table_index_;
 	if (!non_rec)
 		throw yaap::UnsupportedQueryException("Failed to bind recursive CTE non-recursive term");
 
-	auto nr_outputs = CollectProducedOutputs(non_rec.get());
+	auto nr_outputs = CollectProducedOutputs(non_rec.get(), shared_state_.get());
 	const size_t col_count = nr_outputs.size();
 	if (col_count == 0)
 		throw yaap::UnsupportedQueryException("Recursive CTE must output at least 1 column");
@@ -1389,7 +1385,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		}
 		proj->children.push_back(std::move(branch));
 		branch = std::move(proj);
-		branch_outs = CollectProducedOutputs(branch.get());
+		branch_outs = CollectProducedOutputs(branch.get(), shared_state_.get());
 	};
 
 	auto bind_recursive_term = [&]() {
@@ -1400,20 +1396,19 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
 			cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});
 		auto plan = rec_binder.BindSetOperation(cte_q, sos->rarg);
-		next_table_index_ = rec_binder.next_table_index_;
 		if (!plan)
 			throw yaap::UnsupportedQueryException("Failed to bind recursive CTE recursive term");
 		return plan;
 	};
 
-	const size_t pre_rec_table_index = next_table_index_;
+	const size_t pre_rec_table_index = shared_state_->next_table_index;
 	auto rec_plan = bind_recursive_term();
-	auto rec_outputs = CollectProducedOutputs(rec_plan.get());
+	auto rec_outputs = CollectProducedOutputs(rec_plan.get(), shared_state_.get());
 	if (resolve_unconstrained_numeric(&rec_outputs))
 	{
-		next_table_index_ = pre_rec_table_index;
+		shared_state_->next_table_index = pre_rec_table_index;
 		rec_plan = bind_recursive_term();
-		rec_outputs = CollectProducedOutputs(rec_plan.get());
+		rec_outputs = CollectProducedOutputs(rec_plan.get(), shared_state_.get());
 		if (resolve_unconstrained_numeric(&rec_outputs))
 			throw yaap::UnsupportedQueryException(
 				"Recursive CTE unconstrained NUMERIC scale grows across iterations");

@@ -531,7 +531,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 		const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
 		PromoteScalarSubqueryExpression(group_expr, input, *this);
 		aggregate->groups.push_back(std::move(group_expr));
-		aggregate->raw_group_keys.push_back(raw_group_key);
+		shared_state_->raw_group_keys[aggregate.get()].push_back(raw_group_key);
 		aggregate->group_names.push_back(
 			tle->resname ? tle->resname : DerivedColumnName(aggregate->groups.back().get(), aggregate->group_names.size()));
 	}
@@ -546,7 +546,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			continue;
 		PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
 		aggregate->expressions.push_back(std::move(aggregate_expr));
-		aggregate->raw_aggregate_keys.push_back(raw_fp);
+		shared_state_->raw_aggregate_keys[aggregate.get()].push_back(raw_fp);
 		aggregate->aggregate_names.push_back(
 			DerivedColumnName(aggregate->expressions.back().get(), aggregate->aggregate_names.size()));
 	}
@@ -580,9 +580,10 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			walk_ungrouped(pg_query->havingQual);
 		if (!candidate_vars.empty())
 		{
+			auto &agg_raw_groups = shared_state_->raw_group_keys[aggregate.get()];
 			std::set<std::string> group_key_set(
-				aggregate->raw_group_keys.begin(), aggregate->raw_group_keys.end());
-			const auto produced_outputs = CollectProducedOutputs(input.get());
+				agg_raw_groups.begin(), agg_raw_groups.end());
+			const auto produced_outputs = CollectProducedOutputs(input.get(), shared_state_.get());
 			for (Var *var : candidate_vars)
 			{
 				auto var_expr = BindExpression(reinterpret_cast<::Node *>(var));
@@ -608,7 +609,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				aggregate->group_names.push_back(
 					DerivedColumnName(var_expr.get(), aggregate->group_names.size()));
 				aggregate->groups.push_back(std::move(var_expr));
-				aggregate->raw_group_keys.push_back(raw_key);
+				agg_raw_groups.push_back(raw_key);
 			}
 		}
 	}
@@ -626,7 +627,7 @@ QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 	auto having_expr = BindFilterExpression(pg_query->havingQual);
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
-	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));
+	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr), shared_state_.get());
 	return BindFilterWithSubqueries(
 		*this, std::move(input), std::move(having_expr), /*allow_onetime_gate=*/true);
 }
@@ -767,9 +768,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			auto pexpr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!pexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind window partition expression");
-			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
+			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr), shared_state_.get());
 			if (PromoteScalarSubqueryExpression(pexpr, input, *this))
-				pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
+				pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr), shared_state_.get());
 			window->partitions.push_back(std::move(pexpr));
 		}
 
@@ -791,9 +792,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");
-			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
 			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
-				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
 			window->orders.push_back(std::move(order_node));
 		}
 
@@ -826,6 +827,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.end_offset = end_offset;
 			wnode.start_range_offset = start_range_offset;
 			wnode.end_range_offset = end_range_offset;
+			WindowSemanticKeys wsem;
 			std::unique_ptr<yaap::Expression> win_arg_guard;
 			if (window_func->aggfilter != nullptr)
 			{
@@ -842,10 +844,10 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				auto filter_expr = BindExpression(reinterpret_cast<::Node *>(window_func->aggfilter));
 				if (!filter_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
-				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
-				wnode.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
+				wsem.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
 				PromoteScalarSubqueryExpression(filter_expr, input, *this);
-				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
 				auto guard_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
 				guard_case->case_checks.push_back(
 					yaap::CaseCheck{filter_expr->Copy(), MakeTypedBoolConst(true)});
@@ -860,15 +862,15 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				auto arg_expr = BindExpression(static_cast<::Node *>(lfirst(alc)));
 				if (!arg_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
-				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr), shared_state_.get());
 				raw_args.push_back(std::move(arg_expr));
 			}
 			CoerceLagLeadArgs(kind, raw_args, type_registry_);
 			for (auto &arg_expr : raw_args)
 			{
-				wnode.raw_arg_keys.push_back(ExpressionSemanticKey(arg_expr.get()));
+				wsem.raw_arg_keys.push_back(ExpressionSemanticKey(arg_expr.get()));
 				PromoteScalarSubqueryExpressionWithGuard(arg_expr, input, *this, win_arg_guard.get());
-				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr), shared_state_.get());
 				wnode.args.push_back(std::move(arg_expr));
 			}
 			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
@@ -906,6 +908,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			window->function_names.push_back(wnode.function_name);
 			window->output_names.push_back(wnode.output_name);
 			window->window_exprs.push_back(std::move(wnode));
+			shared_state_->window_semantic_keys[window.get()].push_back(std::move(wsem));
 		}
 
 		window->children.push_back(std::move(input));

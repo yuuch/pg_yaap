@@ -214,7 +214,7 @@ BuildDependentJoin(QueryBinder &binder,
 
 	if (!subquery->children.empty())
 	{
-		auto outputs = CollectProducedOutputs(join->children[1].get());
+		auto outputs = CollectProducedOutputs(join->children[1].get(), &binder.SharedState());
 		if (!outputs.empty())
 		{
 			std::set<size_t> matched_outputs;
@@ -776,7 +776,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					(!subquery->children.empty() && !IsGuaranteedNonThrowingExpr(subquery->children[0].get()));
 				if (active_guard != nullptr && mark_may_throw)
 				{
-					guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
+					guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy(), &binder.SharedState());
 					if (!guard_expr || ContainsUnmaterializedAggOrWindow(guard_expr.get()))
 						throw yaap::UnsupportedQueryException(
 							"Unsupported conditional mark subquery guard");
@@ -810,7 +810,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				subquery->sublink_type != static_cast<int>(ARRAY_SUBLINK))
 				return false;
 
-			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get());
+			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get(), &binder.SharedState());
 			const bool is_rowcompare = (subquery->sublink_type == static_cast<int>(ROWCOMPARE_SUBLINK));
 			if (is_rowcompare ? (outputs.empty() || subquery->children.empty())
 							  : (outputs.size() != 1))
@@ -869,7 +869,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			std::unique_ptr<yaap::Expression> zero_col_root_guard;
 			if (need_branch_guard)
 			{
-				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
+				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy(), &binder.SharedState());
 				if (!guard_expr || ContainsUnmaterializedAggOrWindow(guard_expr.get()))
 					throw yaap::UnsupportedQueryException(
 						"Unsupported conditional scalar subquery guard");
@@ -1443,7 +1443,7 @@ WrapArraySublinkPlan(QueryBinder &binder,
 	if (!sub_plan || !empty_arr_const)
 		throw yaap::UnsupportedQueryException("Invalid ARRAY_SUBLINK plan");
 
-	auto outputs = CollectProducedOutputs(sub_plan.get());
+	auto outputs = CollectProducedOutputs(sub_plan.get(), &binder.SharedState());
 	if (outputs.size() != 1)
 		throw yaap::UnsupportedQueryException("ARRAY(SELECT ...) subquery must return 1 column");
 

@@ -245,7 +245,9 @@ SameBinding(yaap::ColumnBinding left, yaap::ColumnBinding right)
 }
 
 yaap::LogicalOperator *SkipTransparentOperators(yaap::LogicalOperator *input);
-std::vector<ProducedOutput> CollectProducedOutputs(yaap::LogicalOperator *input);
+std::vector<ProducedOutput> CollectProducedOutputs(
+    yaap::LogicalOperator *input,
+    const BinderSharedState *state);
 std::vector<::Aggref *> CollectQueryAggregates(::Query *pg_query);
 std::vector<yaap::ColumnBinding> CollectCorrelatedColumnsFromPlan(
     yaap::LogicalOperator *op,
@@ -281,7 +283,8 @@ std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
     bool allow_onetime_gate = false);
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
-    std::unique_ptr<yaap::Expression> expression);
+    std::unique_ptr<yaap::Expression> expression,
+    const BinderSharedState *state);
 std::unique_ptr<yaap::LogicalOperator> WrapArraySublinkPlan(
     QueryBinder &binder,
     std::unique_ptr<yaap::LogicalOperator> sub_plan,

@@ -529,7 +529,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			{
 				const size_t n = proj->expressions.size();
 				const bool sync_names = (proj->output_names.size() == n);
-				const bool sync_keys = (proj->output_semantic_keys.size() == n);
 				std::vector<size_t> kept_indices;
 				kept_indices.reserve(n);
 				/* Deduplicate identical pass-through column references within a
@@ -563,14 +562,9 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 							const size_t first_old_idx = kept_indices[it->second];
 							const auto *first_cref = static_cast<const BoundColumnRefExpression *>(
 								proj->expressions[first_old_idx].get());
-							const bool same_key =
-								!sync_keys ||
-								proj->output_semantic_keys[idx] ==
-									proj->output_semantic_keys[first_old_idx];
 							if (first_cref &&
 								first_cref->return_type.ExactEquals(cref->return_type) &&
-								first_cref->not_null == cref->not_null &&
-								same_key)
+								first_cref->not_null == cref->not_null)
 							{
 								duplicate_remaps.emplace_back(idx, it->second);
 								continue;
@@ -588,20 +582,15 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 					kept_indices.push_back(0);
 					proj->expressions[0] = std::make_unique<BoundConstantExpression>(
 						core::Value::Null(core::LogicalType::Integer()));
-					if (!proj->output_semantic_keys.empty())
-						proj->output_semantic_keys[0].clear();
 				}
 				if (kept_indices.size() < n)
 				{
 					std::vector<std::unique_ptr<Expression>> new_exprs;
 					std::vector<std::string> new_names;
-					std::vector<std::string> new_keys;
 					std::set<size_t> new_pinned;
 					new_exprs.reserve(kept_indices.size());
 					if (sync_names)
 						new_names.reserve(kept_indices.size());
-					if (sync_keys)
-						new_keys.reserve(kept_indices.size());
 
 					for (size_t new_idx = 0; new_idx < kept_indices.size(); ++new_idx)
 					{
@@ -609,8 +598,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 						new_exprs.push_back(std::move(proj->expressions[old_idx]));
 						if (sync_names)
 							new_names.push_back(std::move(proj->output_names[old_idx]));
-						if (sync_keys)
-							new_keys.push_back(std::move(proj->output_semantic_keys[old_idx]));
 						if (proj->guards.IsPinned(old_idx))
 							new_pinned.insert(new_idx);
 						if (new_idx != old_idx)
@@ -627,8 +614,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 					proj->expressions = std::move(new_exprs);
 					if (sync_names)
 						proj->output_names = std::move(new_names);
-					if (sync_keys)
-						proj->output_semantic_keys = std::move(new_keys);
 					proj->guards.pinned_expression_indices = std::move(new_pinned);
 				}
 			}

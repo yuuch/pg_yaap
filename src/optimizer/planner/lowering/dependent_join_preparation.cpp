@@ -673,9 +673,6 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 				local_replacements[pkey] = target;
 				proj->expressions[p] = std::make_unique<BoundConstantExpression>(
 					core::Value::Null(cr->return_type));
-				if (p < proj->output_semantic_keys.size()) {
-					proj->output_semantic_keys[p].clear();
-				}
 				changed = true;
 			}
 			if (op->children.size() == 1) {

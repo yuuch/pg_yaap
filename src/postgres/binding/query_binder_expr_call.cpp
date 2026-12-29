@@ -446,7 +446,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 					return expand_function_arguments(
 						copied, false, func->funcresulttype, proc_tup.get());
 				});
-				CollectNodeFuncAcls(reinterpret_cast<const ::Node *>(effective_args), *extra_func_acls_);
+				CollectNodeFuncAcls(reinterpret_cast<const ::Node *>(effective_args), shared_state_->extra_func_acls);
 			}
 			proc_tup.Reset();
 		}
