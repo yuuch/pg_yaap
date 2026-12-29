@@ -414,6 +414,7 @@ BoundAggregateExpression::Equals(const Expression &other) const
 		if (order_by[i].ascending != o.order_by[i].ascending ||
 			order_by[i].nulls_first != o.order_by[i].nulls_first ||
 			order_by[i].collation_tag != o.order_by[i].collation_tag ||
+			order_by[i].byte_orderable != o.order_by[i].byte_orderable ||
 			(order_by[i].expr == nullptr) != (o.order_by[i].expr == nullptr))
 			return false;
 		if (order_by[i].expr && !order_by[i].expr->Equals(*o.order_by[i].expr))
@@ -448,7 +449,8 @@ BoundAggregateExpression::Hash() const
 	for (const auto &ok : order_by)
 	{
 		HashMix(h, ok.expr ? ok.expr->Hash() : 0ULL);
-		HashMix(h, static_cast<uint64_t>((ok.ascending ? 1 : 0) | (ok.nulls_first ? 2 : 0)));
+		HashMix(h, static_cast<uint64_t>((ok.ascending ? 1 : 0) | (ok.nulls_first ? 2 : 0) |
+										 (ok.byte_orderable ? 4 : 0)));
 		HashMix(h, static_cast<uint64_t>(ok.collation_tag));
 	}
 	HashMix(h, static_cast<uint64_t>(direct_args.size()));
@@ -1176,10 +1178,25 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 						   PhysicalTypeByteWidth(dst.physical_type) >=
 							   PhysicalTypeByteWidth(src.physical_type);
 				case NativeKernelId::kCastIntToDec:
-					return src.IsSignedIntegral() &&
-						   dst.id == LogicalTypeId::DECIMAL &&
-						   dst.scale >= 0 &&
-						   (static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) >= 20;
+				{
+					if (!src.IsSignedIntegral() ||
+						dst.id != LogicalTypeId::DECIMAL ||
+						dst.scale < 0 ||
+						(static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) < 20)
+						return false;
+					if (cast->bound_fn.bind_data.kind == BindDataKind::NUMERIC_TYPMOD)
+					{
+						const int tp = static_cast<int>(cast->bound_fn.bind_data.AsNumericTypmodPrecision());
+						const int ts = static_cast<int>(cast->bound_fn.bind_data.scale);
+						const int src_digits = (src.id == LogicalTypeId::TINYINT) ? 3
+											 : (src.id == LogicalTypeId::SMALLINT) ? 5
+											 : (src.id == LogicalTypeId::INTEGER) ? 10
+											 : 19;
+						if ((tp - ts) < src_digits)
+							return false;
+					}
+					return true;
+				}
 				case NativeKernelId::kCastDecToDec:
 					if (src.id != LogicalTypeId::DECIMAL ||
 						dst.id != LogicalTypeId::DECIMAL ||

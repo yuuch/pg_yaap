@@ -479,17 +479,46 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 	{
 		case NativeKernelId::kCopySlot:
 		case NativeKernelId::kCastReinterpret:
-		case NativeKernelId::kCastBpcharTrim:
 		case NativeKernelId::kChar1ByteToStr:
+			return src.collation_tag == dst.collation_tag &&
+				   src.capabilities == dst.capabilities &&
+				   src.TrimsTrailingSpaces() == dst.TrimsTrailingSpaces();
 		case NativeKernelId::kCastIntToDec:
-		case NativeKernelId::kCastIntToFloat:
-		case NativeKernelId::kCastDecToFloat:
+		{
+			if (!src.IsIntegral() || src.id == LogicalTypeId::BOOLEAN ||
+				dst.id != LogicalTypeId::DECIMAL || dst.scale < 0)
+				return false;
+			const int src_digits = (src.id == LogicalTypeId::TINYINT) ? 3
+								 : (src.id == LogicalTypeId::SMALLINT) ? 5
+								 : (src.id == LogicalTypeId::INTEGER || src.id == LogicalTypeId::UINTEGER) ? 10
+								 : 19;
+			if (!dst.IsUnconstrainedDecimal() && dst.precision > 0 &&
+				(static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) < src_digits)
+				return false;
+			if (bind_data.kind == BindDataKind::NUMERIC_TYPMOD)
+			{
+				const int tp = static_cast<int>(bind_data.AsNumericTypmodPrecision());
+				const int ts = static_cast<int>(bind_data.scale);
+				if ((tp - ts) < src_digits)
+					return false;
+			}
 			return true;
+		}
 		case NativeKernelId::kCastDecToDec:
 			if (src.id != LogicalTypeId::DECIMAL || dst.id != LogicalTypeId::DECIMAL)
 				return false;
 			if (dst.scale < src.scale)
 				return false;
+			if (PhysicalTypeByteWidth(dst.StoragePhysicalType()) <
+				PhysicalTypeByteWidth(src.StoragePhysicalType()))
+				return false;
+			if (!dst.IsUnconstrainedDecimal() && dst.precision > 0)
+			{
+				if (src.IsUnconstrainedDecimal() || src.precision == 0 ||
+					(static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) <
+						(static_cast<int>(src.precision) - static_cast<int>(src.scale)))
+					return false;
+			}
 			if (bind_data.kind == BindDataKind::NUMERIC_TYPMOD)
 			{
 				const int tp = static_cast<int>(bind_data.AsNumericTypmodPrecision());

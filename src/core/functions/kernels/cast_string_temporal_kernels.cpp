@@ -437,12 +437,23 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 
 	if (dst_id == LogicalTypeId::UINTEGER)
 	{
-		if (data[b] == '+')
+		bool neg_u = false;
+		if (data[b] == '-')
+		{
+			neg_u = true;
 			++b;
+		}
+		else if (data[b] == '+')
+		{
+			++b;
+		}
 		if (b == e || !std::isdigit(static_cast<unsigned char>(data[b])))
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								std::string("invalid input syntax for type ") + type_name +
 									": \"" + raw + "\"");
+		const uint64_t limit = neg_u
+			? (static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1ULL)
+			: static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
 		uint64_t val = 0;
 		for (size_t i = b; i < e; ++i)
 		{
@@ -452,11 +463,14 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 									std::string("invalid input syntax for type ") + type_name +
 										": \"" + raw + "\"");
 			val = val * 10u + static_cast<uint64_t>(ch - '0');
-			if (val > std::numeric_limits<uint32_t>::max())
+			if (val > limit)
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 									"value \"" + raw + "\" is out of range for type " + type_name);
 		}
-		return static_cast<int64_t>(static_cast<uint32_t>(val));
+		const uint32_t uval = neg_u
+			? static_cast<uint32_t>(0u - static_cast<uint32_t>(val))
+			: static_cast<uint32_t>(val);
+		return static_cast<int64_t>(uval);
 	}
 
 	bool neg = false;
@@ -748,6 +762,15 @@ ParseStringToFloat(const char *data, uint32_t len, bool to_real)
 		return MakeDoubleFromBits(0xFFF0000000000000ULL);
 
 	std::string tmp(p, n);
+	/* PostgreSQL float4in/float8in reject C99 hexadecimal floats (0x.../0X...). */
+	const size_t hex_pos = (n > 0 && (p[0] == '+' || p[0] == '-')) ? 1 : 0;
+	if (n >= hex_pos + 2 && p[hex_pos] == '0' &&
+		(p[hex_pos + 1] == 'x' || p[hex_pos + 1] == 'X'))
+	{
+		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+							std::string("invalid input syntax for type ") +
+								(to_real ? "real" : "double precision") + ": \"" + tmp + "\"");
+	}
 	errno = 0;
 	char *endptr = nullptr;
 	if (to_real)

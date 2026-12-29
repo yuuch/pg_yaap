@@ -445,6 +445,13 @@ Value::Equals(const Value &other) const noexcept
 		return false;
 	if (is_null_)
 		return true;
+	if (type_.id == LogicalTypeId::DECIMAL &&
+		(has_i128_ || has_i64_) && (other.has_i128_ || other.has_i64_))
+	{
+		const NumericWideInt lhs_w = has_i128_ ? i128_ : WideIntFromInt64(i64_);
+		const NumericWideInt rhs_w = other.has_i128_ ? other.i128_ : WideIntFromInt64(other.i64_);
+		return lhs_w == rhs_w;
+	}
 	if (has_i128_ != other.has_i128_ || has_i64_ != other.has_i64_ ||
 		has_f64_ != other.has_f64_ || has_raw_bytes_ != other.has_raw_bytes_)
 		return false;
@@ -486,6 +493,14 @@ Value::Hash() const noexcept
 	HashCombineU64(h, static_cast<uint64_t>(is_null_ ? 1 : 0));
 	if (is_null_)
 		return h;
+	if (type_.id == LogicalTypeId::DECIMAL && (has_i128_ || has_i64_))
+	{
+		const NumericWideInt w = has_i128_ ? i128_ : WideIntFromInt64(i64_);
+		HashCombineU64(h, 0xDEC128U);
+		HashCombineU64(h, WideIntLow64(w));
+		HashCombineU64(h, static_cast<uint64_t>(WideIntHigh64(w)));
+		return h;
+	}
 	if (has_i128_)
 	{
 		HashCombineU64(h, 0x128U);

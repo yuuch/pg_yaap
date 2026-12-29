@@ -48,7 +48,7 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 	{
 		struct ResolvedDistinctExpr {
 			ColumnRef ref{};
-			const ColumnSchema *col = nullptr;
+			ColumnSchema schema{};
 			const yaap::PhysicalOperator::OutputColumn *output = nullptr;
 		};
 		std::vector<ResolvedDistinctExpr> resolved_exprs;
@@ -65,6 +65,17 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 				if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
 					pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer distinct rejected: group expr not found in child");
 				return false;
+			}
+			ColumnSchema merged_schema = *col;
+			if (col_expr->return_type.IsValid() &&
+				col_expr->return_type.id == merged_schema.logical_type.id &&
+				col_expr->return_type.StoragePhysicalType() == merged_schema.logical_type.StoragePhysicalType())
+			{
+				const uint16_t preserved_single_byte = merged_schema.logical_type.flags & yaap::core::kFlagBpcharSingleByte;
+				merged_schema.logical_type.collation_tag = col_expr->return_type.collation_tag;
+				merged_schema.logical_type.capabilities = col_expr->return_type.capabilities;
+				merged_schema.logical_type.flags = static_cast<uint16_t>(
+					(col_expr->return_type.flags & ~yaap::core::kFlagBpcharSingleByte) | preserved_single_byte);
 			}
 			const yaap::PhysicalOperator::OutputColumn *matched_output = nullptr;
 			for (const auto &oc : distinct.outputs)
@@ -86,16 +97,27 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 					}
 				}
 			}
-			resolved_exprs.push_back(ResolvedDistinctExpr{ref, col, matched_output});
+			resolved_exprs.push_back(ResolvedDistinctExpr{ref, merged_schema, matched_output});
 		}
 		for (const auto &oc : distinct.outputs)
 		{
+			const ResolvedDistinctExpr *resolved_match = nullptr;
+			for (const auto &r : resolved_exprs)
+			{
+				if (r.ref == oc.binding)
+				{
+					resolved_match = &r;
+					break;
+				}
+			}
 			bool matched = false;
 			for (size_t i = 0; i < child.outputs.size() && i < child.cols.size() && i < child.schema.size(); ++i)
 			{
 				if (child.outputs[i].binding == oc.binding)
 				{
-					append_group_ref(child.cols[i], child.schema[i], &oc);
+					append_group_ref(child.cols[i],
+									 resolved_match != nullptr ? resolved_match->schema : child.schema[i],
+									 &oc);
 					matched = true;
 					break;
 				}
@@ -105,11 +127,13 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 				const ColumnRef ref = oc.binding;
 				const ColumnSchema *col = nullptr;
 				if (LookupRawColumn(ref, child.cols, child.schema, col) && col != nullptr)
-					append_group_ref(ref, *col, &oc);
+					append_group_ref(ref,
+									 resolved_match != nullptr ? resolved_match->schema : *col,
+									 &oc);
 			}
 		}
 		for (const auto &resolved : resolved_exprs)
-			append_group_ref(resolved.ref, *resolved.col, resolved.output);
+			append_group_ref(resolved.ref, resolved.schema, resolved.output);
 	}
 
 	if (group_cols.empty())

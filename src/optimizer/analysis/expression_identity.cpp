@@ -306,7 +306,7 @@ CanonicalizeExpr(const Expression *expr,
 			for (const auto &ord : agg->order_by)
 			{
 				ss << ";OB(" << (ord.ascending ? "A" : "D") << (ord.nulls_first ? "F" : "L")
-				   << "," << ord.collation_tag << ")="
+				   << "," << ord.collation_tag << "," << (ord.byte_orderable ? "B" : "C") << ")="
 				   << CanonicalizeExpr(ord.expr.get(), table_to_canon, ok);
 				if (!ok)
 					return {};

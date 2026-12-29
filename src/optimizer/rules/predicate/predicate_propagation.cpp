@@ -356,10 +356,13 @@ CollectReferencedColumnsForEnvelope(const Expression *expr, std::set<ColumnBindi
 			out_cols.insert(
 				MakeColumnBindingKey(static_cast<const BoundColumnRefExpression *>(expr)->binding));
 			return;
-		case ExpressionType::BOUND_FUNCTION:
-			for (const auto &ch : static_cast<const BoundFunctionExpression *>(expr)->children)
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &ch : fn->children)
 				CollectReferencedColumnsForEnvelope(ch.get(), out_cols);
+			CollectReferencedColumnsForEnvelope(fn->filter_expr.get(), out_cols);
 			return;
+		}
 		case ExpressionType::BOUND_CONJUNCTION:
 			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
 				CollectReferencedColumnsForEnvelope(ch.get(), out_cols);

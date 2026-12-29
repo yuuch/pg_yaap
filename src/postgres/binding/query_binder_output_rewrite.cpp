@@ -153,7 +153,10 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 		matched_output->table_name.empty() ? "output" : matched_output->table_name,
 		matched_output->name,
 		col_lt);
-	result->not_null = matched_output->not_null;
+	bool out_not_null = matched_output->not_null;
+	if (expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+		out_not_null = out_not_null && static_cast<const yaap::BoundColumnRefExpression *>(expression)->not_null;
+	result->not_null = out_not_null;
 	return result;
 }
 
@@ -367,7 +370,18 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 			{
 				if (left_only_output && child_idx > 0)
 					continue;
+				const bool child_nullable_by_join = (join != nullptr) &&
+					((child_idx == 1 && (join->join_type == yaap::JOIN_LEFT ||
+										 join->join_type == yaap::JOIN_FULL ||
+										 join->join_type == yaap::JOIN_SINGLE)) ||
+					 (child_idx == 0 && (join->join_type == yaap::JOIN_RIGHT ||
+										 join->join_type == yaap::JOIN_FULL)));
 				auto child_outputs = CollectProducedOutputs(input->children[child_idx].get(), state);
+				if (child_nullable_by_join)
+				{
+					for (auto &co : child_outputs)
+						co.not_null = false;
+				}
 				outputs.insert(outputs.end(),
 							   std::make_move_iterator(child_outputs.begin()),
 							   std::make_move_iterator(child_outputs.end()));

@@ -276,12 +276,34 @@ RescaleDecimalUpChecked(NumericWideInt value, int up)
  * evaluation was too large for the compiler to keep it in the row loop, and
  * the common division paid one call more per row.
  */
+inline NumericWideInt
+RoundDecimalDivHalfAway(const DecimalDivQR &qr, NumericWideInt l, NumericWideInt r, unsigned __int128 d_mag)
+{
+	constexpr unsigned __int128 kBankMax = static_cast<unsigned __int128>(kDecimalInfinity) - 1u;
+	const unsigned __int128 rem_mag = DecimalMagnitude(qr.r);
+	unsigned __int128 q_mag = DecimalMagnitude(qr.q);
+	if (rem_mag >= d_mag - rem_mag)
+	{
+		if (q_mag >= kBankMax)
+			ThrowDecOverflow128();
+		++q_mag;
+	}
+	const bool neg = (l < 0) != (r < 0);
+	const NumericWideInt sq = static_cast<NumericWideInt>(q_mag);
+	return neg ? -sq : sq;
+}
+
 __attribute__((noinline)) inline NumericWideInt
 DecimalDivSlow(NumericWideInt l, NumericWideInt r, int factor_exp)
 {
 	if (factor_exp >= 0)
-		return DecimalScaledDiv(l, factor_exp, r).q;
-	return DecimalScaledDiv(l, 0, RescaleDecimalUpChecked(r, -factor_exp)).q;
+	{
+		const DecimalDivQR qr = DecimalScaledDiv(l, factor_exp, r);
+		return RoundDecimalDivHalfAway(qr, l, r, DecimalMagnitude(r));
+	}
+	const NumericWideInt scaled_r = RescaleDecimalUpChecked(r, -factor_exp);
+	const DecimalDivQR qr = DecimalScaledDiv(l, 0, scaled_r);
+	return RoundDecimalDivHalfAway(qr, l, scaled_r, DecimalMagnitude(scaled_r));
 }
 
 template <ArithOp Op>
@@ -325,10 +347,23 @@ DecimalBinOpEvalFiniteRaw(NumericWideInt l, NumericWideInt r, int lhs_scale, int
 		if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
 			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const int factor_exp = out_scale + rhs_scale - lhs_scale;
-		/* (l * 10^factor_exp) / r as it always was when that product cannot
-		 * overflow: a 64-bit magnitude times at most 10^18 fits the bank. */
+		/* (l * 10^factor_exp) / r rounded half away from zero (PostgreSQL
+		 * numeric_div semantics) when that product cannot overflow: a 64-bit
+		 * magnitude times at most 10^18 fits the bank. */
 		if (factor_exp >= 0 && WideIntFitsInt64(l) && factor_exp <= 18)
-			return WideIntMul(l, Pow10WideSmall(factor_exp)) / r;
+		{
+			const NumericWideInt num = WideIntMul(l, Pow10WideSmall(factor_exp));
+			NumericWideInt q = num / r;
+			const NumericWideInt rem = num % r;
+			const unsigned __int128 rem_mag = DecimalMagnitude(rem);
+			const unsigned __int128 d_mag = DecimalMagnitude(r);
+			if (rem_mag >= d_mag - rem_mag)
+			{
+				const bool neg = (l < 0) != (r < 0);
+				q = neg ? (q - WideIntFromInt64(1)) : (q + WideIntFromInt64(1));
+			}
+			return q;
+		}
 		return DecimalDivSlow(l, r, factor_exp);
 	}
 	else
@@ -1110,7 +1145,77 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			}
 			else
 			{
-				target_digits = step.bind_data.AsRoundDigits();
+				/* Non-constant 2nd argument to ROUND(numeric, integer): evaluate per-row
+				 * digits and propagate per-row NULLs. */
+				arena.ClearConstant(step.out.slot);
+				if (arena.IsConstant(in_op.slot))
+					arena.MaterializeConstant(in_op.slot);
+				EnsureMaterializedFlat(arena, in_op);
+				EnsureMaterializedFlat(arena, dig_op);
+				const EvalValidityMask *in_v = arena.TryValiditySlot(in_op.slot);
+				const EvalValidityMask *dig_v = arena.TryValiditySlot(dig_op.slot);
+				const bool in_has = ColumnHasNulls(in_v, batch.physical_count);
+				const bool dig_has = ColumnHasNulls(dig_v, batch.physical_count);
+				const bool in_may = DecimalOperandMayHaveSpecial(ctx, arena, in_op);
+				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+				NumericWideInt *wdst = out_is_128 ? arena.EnsureInt128Slot(step.out.slot) : nullptr;
+				int64_t *idst = out_is_128 ? nullptr : arena.EnsureInt64Slot(step.out.slot);
+				DecimalFlatReader in_reader;
+				in_reader.Init(arena, in_op);
+				bool overflow = false;
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) YAAP_ROW_BODY {
+					if ((in_has && in_v->row_is_null(row)) ||
+						(dig_has && dig_v->row_is_null(row)))
+					{
+						out_v->set_null(row);
+						return;
+					}
+					const int row_digits = static_cast<int>(ReadIntFromOperandRow(arena, dig_op, row));
+					const int eff_digits = std::min(row_digits, out_scale);
+					const int res_scale = std::max(0, eff_digits);
+					auto eval_row_round = [&](NumericWideInt v) -> NumericWideInt {
+						NumericWideInt r = DecimalUnaryEvalFinite<Kind>(v, in_scale, out_scale, eff_digits);
+						if (out_scale > res_scale)
+							r = RescaleDecimalUpChecked(r, out_scale - res_scale);
+						return r;
+					};
+					NumericWideInt res;
+					if (in_may)
+					{
+						const NumericWideInt raw = in_reader.Read<true>(row);
+						res = IsDecimalSpecial(raw)
+							? DecimalUnarySpecial<Kind>(raw)
+							: eval_row_round(raw);
+						if (IsDecimalSpecial(res))
+						{
+							if (out_is_128)
+								wdst[row] = res;
+							else
+								idst[row] = DecimalNarrowTo64(res);
+							out_v->set_valid(row);
+							return;
+						}
+					}
+					else
+					{
+						res = eval_row_round(in_reader.Read<false>(row));
+					}
+					if (YAAP_UNLIKELY(!DecimalFitsBank(res, out_is_128)))
+					{
+						overflow = true;
+						return;
+					}
+					if (out_is_128)
+						wdst[row] = res;
+					else
+						idst[row] = static_cast<int64_t>(WideIntLow64(res));
+					out_v->set_valid(row);
+				});
+				if (in_may)
+					arena.SetDecimalMayHaveSpecial(step.out.slot, true);
+				if (YAAP_UNLIKELY(overflow))
+					ThrowDecimalBankOverflow(out_is_128);
+				return;
 			}
 		}
 		else
