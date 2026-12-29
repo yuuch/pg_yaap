@@ -531,7 +531,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 		const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
 		PromoteScalarSubqueryExpression(group_expr, input, *this);
 		aggregate->groups.push_back(std::move(group_expr));
-		shared_state_->raw_group_keys[aggregate.get()].push_back(raw_group_key);
+		shared_state_->raw_group_keys[aggregate->group_index.index].push_back(raw_group_key);
 		aggregate->group_names.push_back(
 			tle->resname ? tle->resname : DerivedColumnName(aggregate->groups.back().get(), aggregate->group_names.size()));
 	}
@@ -546,7 +546,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			continue;
 		PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
 		aggregate->expressions.push_back(std::move(aggregate_expr));
-		shared_state_->raw_aggregate_keys[aggregate.get()].push_back(raw_fp);
+		shared_state_->raw_aggregate_keys[aggregate->aggregate_index.index].push_back(raw_fp);
 		aggregate->aggregate_names.push_back(
 			DerivedColumnName(aggregate->expressions.back().get(), aggregate->aggregate_names.size()));
 	}
@@ -580,7 +580,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			walk_ungrouped(pg_query->havingQual);
 		if (!candidate_vars.empty())
 		{
-			auto &agg_raw_groups = shared_state_->raw_group_keys[aggregate.get()];
+			auto &agg_raw_groups = shared_state_->raw_group_keys[aggregate->group_index.index];
 			std::set<std::string> group_key_set(
 				agg_raw_groups.begin(), agg_raw_groups.end());
 			const auto produced_outputs = CollectProducedOutputs(input.get(), shared_state_.get());
@@ -908,7 +908,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			window->function_names.push_back(wnode.function_name);
 			window->output_names.push_back(wnode.output_name);
 			window->window_exprs.push_back(std::move(wnode));
-			shared_state_->window_semantic_keys[window.get()].push_back(std::move(wsem));
+			shared_state_->window_semantic_keys[window->table_index.index].push_back(std::move(wsem));
 		}
 
 		window->children.push_back(std::move(input));

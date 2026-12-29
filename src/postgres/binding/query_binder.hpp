@@ -58,10 +58,27 @@ struct BinderSharedState {
 	std::vector<uint32_t> extra_func_acls;
 	bool uses_temp_table = false;
 	bool saw_host_adapter = false;
-	std::unordered_map<const yaap::LogicalOperator *, std::vector<std::string>> output_semantic_keys;
-	std::unordered_map<const yaap::LogicalOperator *, std::vector<std::string>> raw_group_keys;
-	std::unordered_map<const yaap::LogicalOperator *, std::vector<std::string>> raw_aggregate_keys;
-	std::unordered_map<const yaap::LogicalOperator *, std::vector<WindowSemanticKeys>> window_semantic_keys;
+	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
+	std::unordered_map<size_t, std::vector<std::string>> raw_group_keys;
+	std::unordered_map<size_t, std::vector<std::string>> raw_aggregate_keys;
+	std::unordered_map<size_t, std::vector<WindowSemanticKeys>> window_semantic_keys;
+
+	void RollbackTableIndexesFrom(size_t threshold) noexcept
+	{
+		auto erase_from = [threshold](auto &m) {
+			for (auto it = m.begin(); it != m.end();)
+			{
+				if (it->first >= threshold)
+					it = m.erase(it);
+				else
+					++it;
+			}
+		};
+		erase_from(output_semantic_keys);
+		erase_from(raw_group_keys);
+		erase_from(raw_aggregate_keys);
+		erase_from(window_semantic_keys);
+	}
 };
 
 class QueryBinder {

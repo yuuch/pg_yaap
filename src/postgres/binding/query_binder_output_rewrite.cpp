@@ -64,38 +64,38 @@ MergeRewrittenColumnType(const LogicalType &produced_lt, const LogicalType &expr
 }
 
 const std::vector<std::string> *
-FindOutputSemanticKeys(const BinderSharedState *state, const yaap::LogicalOperator *op)
+FindOutputSemanticKeys(const BinderSharedState *state, size_t table_index)
 {
-	if (state == nullptr || op == nullptr)
+	if (state == nullptr)
 		return nullptr;
-	auto it = state->output_semantic_keys.find(op);
+	auto it = state->output_semantic_keys.find(table_index);
 	return it != state->output_semantic_keys.end() ? &it->second : nullptr;
 }
 
 const std::vector<std::string> *
-FindRawGroupKeys(const BinderSharedState *state, const yaap::LogicalOperator *op)
+FindRawGroupKeys(const BinderSharedState *state, size_t group_index)
 {
-	if (state == nullptr || op == nullptr)
+	if (state == nullptr)
 		return nullptr;
-	auto it = state->raw_group_keys.find(op);
+	auto it = state->raw_group_keys.find(group_index);
 	return it != state->raw_group_keys.end() ? &it->second : nullptr;
 }
 
 const std::vector<std::string> *
-FindRawAggregateKeys(const BinderSharedState *state, const yaap::LogicalOperator *op)
+FindRawAggregateKeys(const BinderSharedState *state, size_t aggregate_index)
 {
-	if (state == nullptr || op == nullptr)
+	if (state == nullptr)
 		return nullptr;
-	auto it = state->raw_aggregate_keys.find(op);
+	auto it = state->raw_aggregate_keys.find(aggregate_index);
 	return it != state->raw_aggregate_keys.end() ? &it->second : nullptr;
 }
 
 const std::vector<WindowSemanticKeys> *
-FindWindowSemanticKeys(const BinderSharedState *state, const yaap::LogicalOperator *op)
+FindWindowSemanticKeys(const BinderSharedState *state, size_t table_index)
 {
-	if (state == nullptr || op == nullptr)
+	if (state == nullptr)
 		return nullptr;
-	auto it = state->window_semantic_keys.find(op);
+	auto it = state->window_semantic_keys.find(table_index);
 	return it != state->window_semantic_keys.end() ? &it->second : nullptr;
 }
 
@@ -189,7 +189,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
 		{
 			auto *projection = static_cast<yaap::LogicalProjection *>(input);
-			const auto *proj_keys = FindOutputSemanticKeys(state, projection);
+			const auto *proj_keys = FindOutputSemanticKeys(state, projection->table_index.index);
 			for (size_t idx = 0; idx < projection->expressions.size(); ++idx)
 			{
 				auto *source = projection->expressions[idx].get();
@@ -214,8 +214,8 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		{
 			auto *aggregate = static_cast<yaap::LogicalAggregate *>(input);
-			const auto *group_keys = FindRawGroupKeys(state, aggregate);
-			const auto *agg_keys = FindRawAggregateKeys(state, aggregate);
+			const auto *group_keys = FindRawGroupKeys(state, aggregate->group_index.index);
+			const auto *agg_keys = FindRawAggregateKeys(state, aggregate->aggregate_index.index);
 			for (size_t idx = 0; idx < aggregate->groups.size(); ++idx)
 			{
 				auto *source = aggregate->groups[idx].get();
@@ -253,7 +253,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
 		{
 			auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
-			const auto *setop_keys = FindOutputSemanticKeys(state, setop);
+			const auto *setop_keys = FindOutputSemanticKeys(state, setop->table_index.index);
 			std::vector<ProducedOutput> left_outs;
 			std::vector<ProducedOutput> right_outs;
 			if (!setop->children.empty() && setop->children[0] != nullptr)
@@ -749,7 +749,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 		{
 			auto *setop = static_cast<yaap::LogicalSetOperation *>(eff_input);
-			const auto *setop_keys = FindOutputSemanticKeys(state, setop);
+			const auto *setop_keys = FindOutputSemanticKeys(state, setop->table_index.index);
 			if (setop_keys != nullptr)
 			{
 				for (size_t idx = 0; idx < setop_keys->size() && idx < setop->output_names.size(); ++idx)
@@ -766,8 +766,8 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		else if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
 		{
 			auto *agg = static_cast<yaap::LogicalAggregate *>(eff_input);
-			const auto *group_keys = FindRawGroupKeys(state, agg);
-			const auto *agg_keys = FindRawAggregateKeys(state, agg);
+			const auto *group_keys = FindRawGroupKeys(state, agg->group_index.index);
+			const auto *agg_keys = FindRawAggregateKeys(state, agg->aggregate_index.index);
 			for (size_t idx = 0; idx < agg->groups.size(); ++idx)
 			{
 				if (ExpressionSemanticKey(agg->groups[idx].get()) == raw_fp ||
@@ -806,7 +806,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		else if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
 		{
 			auto *proj = static_cast<yaap::LogicalProjection *>(eff_input);
-			const auto *proj_keys = FindOutputSemanticKeys(state, proj);
+			const auto *proj_keys = FindOutputSemanticKeys(state, proj->table_index.index);
 			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 			{
 				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp ||
@@ -1174,7 +1174,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
 			{
 				auto *proj = static_cast<yaap::LogicalProjection *>(cur_op);
-				const auto *proj_keys = FindOutputSemanticKeys(state, proj);
+				const auto *proj_keys = FindOutputSemanticKeys(state, proj->table_index.index);
 				for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 				{
 					if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint ||
@@ -1199,8 +1199,8 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
 			{
 				auto *agg = static_cast<yaap::LogicalAggregate *>(cur_op);
-				const auto *group_keys = FindRawGroupKeys(state, agg);
-				const auto *agg_keys = FindRawAggregateKeys(state, agg);
+				const auto *group_keys = FindRawGroupKeys(state, agg->group_index.index);
+				const auto *agg_keys = FindRawAggregateKeys(state, agg->aggregate_index.index);
 				for (size_t idx = 0; idx < agg->groups.size(); ++idx)
 				{
 					if (ExpressionSemanticKey(agg->groups[idx].get()) == fingerprint ||
@@ -1271,7 +1271,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						if (cur->type == yaap::LogicalOperatorType::LOGICAL_WINDOW)
 						{
 							auto *window = static_cast<yaap::LogicalWindow *>(cur);
-							const auto *win_keys = FindWindowSemanticKeys(state, window);
+							const auto *win_keys = FindWindowSemanticKeys(state, window->table_index.index);
 							for (size_t idx = 0; idx < window->function_names.size(); ++idx)
 							{
 								const bool winref_ok =
@@ -1395,7 +1395,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 			{
 				auto *setop = static_cast<yaap::LogicalSetOperation *>(cur_op);
-				const auto *setop_keys = FindOutputSemanticKeys(state, setop);
+				const auto *setop_keys = FindOutputSemanticKeys(state, setop->table_index.index);
 				auto left_outputs = CollectProducedOutputs(
 					cur_op->children.size() >= 1 ? cur_op->children[0].get() : nullptr, state);
 				if (setop_keys != nullptr)

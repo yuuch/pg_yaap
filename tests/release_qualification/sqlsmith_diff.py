@@ -2977,7 +2977,7 @@ class SqlsmithHarness:
                     bug.original_sql, _repro, max_probes=bi_probes, max_seconds=15.0
                 )
                 bug.minimizer = "builtin"
-            if bug.status != BUG_CRASH and bug.actual_path == "yaap" and self.cluster.is_alive():
+            if bug.status != BUG_CRASH and bug.actual_path in ("yaap", "error") and self.cluster.is_alive():
                 culprit = self._bisect_culprit_optimizer_pass(bug.minimized_sql, bug)
                 if culprit:
                     bug.culprit_optimizer_pass = culprit
@@ -3043,7 +3043,11 @@ def write_sqlsmith_artifacts(
         bdir = bugs_dir / bug.fingerprint
         bdir.mkdir(parents=True, exist_ok=True)
         write_json_report(bdir / "bug.json", asdict(bug))
-        guc_lines = "\n".join(f"SET {k} = '{v}';" for k, v in bug.gucs.items())
+        guc_lines = "\n".join(
+            f"SET {k} = '{v}';"
+            for k, v in bug.gucs.items()
+            if k not in ("pg_yaap.enabled", "pg_yaap.verify_optimizer")
+        )
         culprit_comment = (
             f"-- Culprit optimizer pass: {bug.culprit_optimizer_pass}\n"
             if bug.culprit_optimizer_pass

@@ -53,6 +53,7 @@
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
+#include "optimizer/physical/access_path_selection.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
@@ -10287,6 +10288,157 @@ TestOptimizerAuditR3PassFrameworkAndPhysicalPipeline()
 	assert(!sjs_changed);
 }
 
+void
+TestOptimizerAuditReviewFixes()
+{
+	using namespace yaap;
+
+	// 1. LOGICAL_CROSS_PRODUCT must not leak LHS bindings into RHS scope.
+	{
+		auto lhs = std::make_unique<LogicalGet>(TableIndex{1}, 7001u, "lhs");
+		lhs->output_names = {"a"};
+		lhs->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+
+		auto rhs_scan = std::make_unique<LogicalGet>(TableIndex{2}, 7002u, "rhs");
+		rhs_scan->output_names = {"b"};
+		rhs_scan->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+
+		// RHS filter erroneously references LHS column (1, 0).
+		auto rhs_flt = std::make_unique<LogicalFilter>();
+		rhs_flt->expressions.push_back(MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}},
+				"lhs", "a", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{2}, ProjectionIndex{0}},
+				"rhs", "b", LogicalType::Integer())));
+		rhs_flt->children.push_back(std::move(rhs_scan));
+
+		auto cp = std::make_unique<LogicalCrossProduct>();
+		cp->children.push_back(std::move(lhs));
+		cp->children.push_back(std::move(rhs_flt));
+
+		bool threw = false;
+		try {
+			VerifyLogicalPlan(*cp, "TestCrossProductScope");
+		} catch (const InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	// 2. PhysicalPlanner::CreatePlan prunes physical scan columns BEFORE
+	//    SelectTableAccessPath, and SelectPhysicalAccessPaths reports order elision.
+	{
+		class InspectPrunedAccessPathProvider final : public AccessPathProvider {
+		public:
+			mutable size_t seen_projected_count = 0;
+			bool grant_ordered_index = false;
+			bool SelectTableAccessPath(
+				const TableAccessPathRequest &req,
+				TableAccessPath &out_path) const override
+			{
+				if (req.projected_columns != nullptr) {
+					seen_projected_count = req.projected_columns->size();
+				}
+				if (grant_ordered_index && req.order_req != nullptr && !req.order_req->keys.empty()) {
+					out_path.method = TableAccessMethod::INDEX_SCAN;
+					out_path.preserves_order = true;
+					return true;
+				}
+				return false;
+			}
+		};
+
+		auto make_scan_proj = []() {
+			auto scan = std::make_unique<LogicalGet>(TableIndex{1}, 7010u, "t");
+			scan->output_names = {"c0", "c1", "c2"};
+			scan->output_types = {
+				ColumnTypeInfo{LogicalType::Integer()},
+				ColumnTypeInfo{LogicalType::Integer()},
+				ColumnTypeInfo{LogicalType::Integer()}};
+			scan->projected_columns = {
+				ProjectionIndex{0}, ProjectionIndex{1}, ProjectionIndex{2}};
+			scan->SetBaseCardinality(1000);
+			auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+			proj->output_names = {"c0"};
+			proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}},
+				"t", "c0", LogicalType::Integer()));
+			proj->children.push_back(std::move(scan));
+			return proj;
+		};
+
+		PhysicalPlanner planner;
+		InspectPrunedAccessPathProvider provider;
+		PhysicalPlan plan = planner.CreatePlan(
+			make_scan_proj(), &provider, core::TypeRegistry{}, /*verify_plan=*/true);
+		assert(!plan.Empty());
+		assert(provider.seen_projected_count == 1);
+		assert(!SelectPhysicalAccessPaths(plan, provider));
+
+		// OrderBy elision path returns true and removes PhysicalOrderBy.
+		auto scan2 = std::make_unique<LogicalGet>(TableIndex{1}, 7011u, "t2");
+		scan2->output_names = {"c0", "c1"};
+		scan2->output_types = {
+			ColumnTypeInfo{LogicalType::Integer()},
+			ColumnTypeInfo{LogicalType::Integer()}};
+		scan2->SetBaseCardinality(1000);
+		auto ord = std::make_unique<LogicalOrder>();
+		OrderByNode ob;
+		ob.expression = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}},
+			"t2", "c0", LogicalType::Integer());
+		ob.ascending = true;
+		ob.nulls_first = false;
+		ord->orders.push_back(std::move(ob));
+		ord->children.push_back(std::move(scan2));
+
+		PhysicalPlan plan2 = planner.CreatePlan(
+			std::move(ord), nullptr, core::TypeRegistry{}, /*verify_plan=*/true);
+		assert(!plan2.Empty());
+		assert(plan2.root->type == PhysicalOperatorType::ORDER_BY);
+		InspectPrunedAccessPathProvider ord_provider;
+		ord_provider.grant_ordered_index = true;
+		assert(SelectPhysicalAccessPaths(plan2, ord_provider));
+		assert(plan2.root->type == PhysicalOperatorType::TABLE_SCAN);
+	}
+
+	// 3. AssertPhysicalRootSchemaCompatible rejects BPCHAR(1) StoragePhysicalType flips.
+	{
+		core::LogicalType bpchar_str = core::LogicalType::Bpchar(1);
+		core::LogicalType bpchar_i8 = core::LogicalType::Bpchar(1);
+		bpchar_i8.flags |= core::kFlagBpcharSingleByte;
+		assert(bpchar_str.StoragePhysicalType() != bpchar_i8.StoragePhysicalType());
+		bool threw = false;
+		try {
+			AssertPhysicalRootSchemaCompatible({bpchar_str}, {bpchar_i8}, "TestBpcharBankFlip");
+		} catch (const InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	// 4. ComputeLogicalPlanSignature is sensitive to output column names.
+	{
+		auto scan = std::make_unique<LogicalGet>(TableIndex{1}, 7020u, "t3");
+		scan->output_names = {"x"};
+		scan->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj->output_names = {"alias_a"};
+		proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}},
+			"t3", "x", LogicalType::Integer()));
+		proj->children.push_back(std::move(scan));
+
+		const LogicalPlanSignature sig_a = ComputeLogicalPlanSignature(*proj);
+		proj->output_names[0] = "alias_b";
+		const LogicalPlanSignature sig_b = ComputeLogicalPlanSignature(*proj);
+		assert(sig_a != sig_b);
+	}
+}
+
 }  // namespace
 
 int
@@ -10325,6 +10477,7 @@ main()
 	TestOptimizerAuditM3Invariants();
 	TestOptimizerAuditM4TraceDiff();
 	TestOptimizerAuditR3PassFrameworkAndPhysicalPipeline();
+	TestOptimizerAuditReviewFixes();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

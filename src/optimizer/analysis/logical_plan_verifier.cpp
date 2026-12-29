@@ -883,7 +883,11 @@ VerifyNode(const LogicalOperator &op,
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalCrossProduct expects two non-null children");
 			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
-			VerifyNode(*op.children[1], ctx, outer_avail, out_avail);
+			BindingTypeMap right_avail;
+			VerifyNode(*op.children[1], ctx, outer_avail, right_avail);
+			out_avail.reserve(out_avail.size() + right_avail.size());
+			for (const auto &kv : right_avail)
+				out_avail[kv.first] = kv.second;
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
@@ -1173,6 +1177,14 @@ HashString(const std::string &s, uint64_t &h) noexcept
 }
 
 inline void
+HashStringVec(const std::vector<std::string> &vec, uint64_t &h) noexcept
+{
+	HashMixU64(h, static_cast<uint64_t>(vec.size()));
+	for (const auto &s : vec)
+		HashString(s, h);
+}
+
+inline void
 HashLogicalType(const core::LogicalType &t, uint64_t &h) noexcept
 {
 	HashMixU64(h, static_cast<uint64_t>(t.id));
@@ -1313,6 +1325,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			HashMixU64(h, g.tablesample.sample_cutoff);
 			HashMixU64(h, g.tablesample.repeat_seed);
 			HashMixU64(h, g.tablesample.has_repeat_seed ? 1ULL : 0ULL);
+			HashStringVec(g.output_names, h);
 			HashMixU64(h, g.projected_columns.size());
 			for (const auto &pc : g.projected_columns)
 				HashMixU64(h, pc.index);
@@ -1329,6 +1342,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_VALUES: {
 			const auto &v = static_cast<const LogicalValues &>(op);
 			HashMixU64(h, v.table_index.index);
+			HashStringVec(v.output_names, h);
 			HashMixU64(h, v.projected_columns.size());
 			for (const auto &pc : v.projected_columns)
 				HashMixU64(h, pc.index);
@@ -1344,6 +1358,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			const auto &p = static_cast<const LogicalProjection &>(op);
 			HashMixU64(h, p.table_index.index);
+			HashStringVec(p.output_names, h);
 			HashMixU64(h, p.guards.preserve_throwing_expressions ? 1ULL : 0ULL);
 			HashMixU64(h, p.guards.is_onetime_gate ? 1ULL : 0ULL);
 			HashMixU64(h, p.guards.pinned_expression_indices.size());
@@ -1376,6 +1391,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			const auto &w = static_cast<const LogicalWindow &>(op);
 			HashMixU64(h, w.table_index.index);
+			HashStringVec(w.output_names, h);
 			HashMixU64(h, w.rank_limit);
 			HashMixU64(h, w.partitions.size());
 			for (const auto &p : w.partitions)
@@ -1431,6 +1447,8 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &a = static_cast<const LogicalAggregate &>(op);
 			HashMixU64(h, a.group_index.index);
 			HashMixU64(h, a.aggregate_index.index);
+			HashStringVec(a.group_names, h);
+			HashStringVec(a.aggregate_names, h);
 			HashMixU64(h, a.groups.size());
 			for (const auto &g : a.groups)
 				HashExpression(g.get(), h);
@@ -1460,6 +1478,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto &s = static_cast<const LogicalSetOperation &>(op);
 			HashMixU64(h, s.table_index.index);
+			HashStringVec(s.output_names, h);
 			HashMixU64(h, static_cast<uint64_t>(s.setop_type));
 			HashMixU64(h, s.all ? 1ULL : 0ULL);
 			HashMixU64(h, s.output_types.size());
@@ -1470,6 +1489,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
 			const auto &m = static_cast<const LogicalMaterializedCTE &>(op);
 			HashMixU64(h, m.table_index.index);
+			HashStringVec(m.output_names, h);
 			HashMixU64(h, m.output_bindings.size());
 			for (const auto &b : m.output_bindings)
 				HashBinding(b, h);
@@ -1479,6 +1499,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &rc = static_cast<const LogicalRecursiveCTE &>(op);
 			HashMixU64(h, rc.table_index.index);
 			HashMixU64(h, rc.working_table_index.index);
+			HashStringVec(rc.output_names, h);
 			HashMixU64(h, rc.union_all ? 1ULL : 0ULL);
 			HashMixU64(h, rc.output_bindings.size());
 			for (const auto &b : rc.output_bindings)
@@ -1495,6 +1516,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &r = static_cast<const LogicalCTERef &>(op);
 			HashMixU64(h, r.table_index.index);
 			HashMixU64(h, r.cte_index.index);
+			HashStringVec(r.output_names, h);
 			HashMixU64(h, r.output_types.size());
 			for (const auto &ot : r.output_types)
 				HashLogicalType(ot.logical_type, h);
@@ -1503,6 +1525,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		case LogicalOperatorType::LOGICAL_DELIM_GET: {
 			const auto &d = static_cast<const LogicalDelimGet &>(op);
 			HashMixU64(h, d.table_index.index);
+			HashStringVec(d.output_names, h);
 			HashMixU64(h, d.correlated_columns.size());
 			for (const auto &cb : d.correlated_columns)
 				HashBinding(cb, h);

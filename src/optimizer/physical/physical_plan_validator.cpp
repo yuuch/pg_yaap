@@ -879,6 +879,9 @@ PhysicalRootTypesCompatible(const core::LogicalType &expected,
 	if (!expected.SameLogicalKind(actual)) {
 		return false;
 	}
+	if (expected.StoragePhysicalType() != actual.StoragePhysicalType()) {
+		return false;
+	}
 	if (expected.id == core::LogicalTypeId::DECIMAL) {
 		return expected.precision == actual.precision && expected.scale == actual.scale;
 	}

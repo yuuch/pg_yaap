@@ -197,6 +197,7 @@ SelectAccessPathsNode(
 	const AccessPathProvider &access_path_provider,
 	const core::TypeRegistry *type_registry,
 	const PhysicalLimit *parent_limit,
+	bool &elided_order_by,
 	bool forbid_order_elision = false)
 {
 	if (node == nullptr) {
@@ -211,6 +212,7 @@ SelectAccessPathsNode(
 				access_path_provider,
 				type_registry,
 				lim.with_ties ? nullptr : &lim,
+				elided_order_by,
 				lim.with_ties);
 		}
 		return;
@@ -232,12 +234,13 @@ SelectAccessPathsNode(
 					(target_scan->access_path.method == TableAccessMethod::INDEX_SCAN ||
 					 target_scan->access_path.method == TableAccessMethod::INDEX_ONLY_SCAN)) {
 					node = std::move(ord.children[0]);
+					elided_order_by = true;
 				}
 				return;
 			}
 		}
 		for (auto &ch : ord.children) {
-			SelectAccessPathsNode(ch, access_path_provider, type_registry, nullptr, false);
+			SelectAccessPathsNode(ch, access_path_provider, type_registry, nullptr, elided_order_by, false);
 		}
 		return;
 	}
@@ -252,18 +255,20 @@ SelectAccessPathsNode(
 	}
 
 	for (auto &ch : node->children) {
-		SelectAccessPathsNode(ch, access_path_provider, type_registry, nullptr, false);
+		SelectAccessPathsNode(ch, access_path_provider, type_registry, nullptr, elided_order_by, false);
 	}
 }
 
 }  // namespace
 
-void
+bool
 SelectPhysicalAccessPaths(
 	PhysicalPlan &plan,
 	const AccessPathProvider &access_path_provider)
 {
-	SelectAccessPathsNode(plan.root, access_path_provider, &plan.type_registry, nullptr);
+	bool elided_order_by = false;
+	SelectAccessPathsNode(plan.root, access_path_provider, &plan.type_registry, nullptr, elided_order_by);
+	return elided_order_by;
 }
 
 }  // namespace yaap

@@ -931,7 +931,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		proj->guards.preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
-		auto &proj_keys = shared_state_->output_semantic_keys[proj.get()];
+		auto &proj_keys = shared_state_->output_semantic_keys[proj->table_index.index];
 		proj_keys.reserve(col_count);
 		proj->expressions.reserve(col_count);
 		for (size_t idx = 0; idx < col_count; ++idx)
@@ -1407,6 +1407,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	if (resolve_unconstrained_numeric(&rec_outputs))
 	{
 		shared_state_->next_table_index = pre_rec_table_index;
+		shared_state_->RollbackTableIndexesFrom(pre_rec_table_index);
 		rec_plan = bind_recursive_term();
 		rec_outputs = CollectProducedOutputs(rec_plan.get(), shared_state_.get());
 		if (resolve_unconstrained_numeric(&rec_outputs))

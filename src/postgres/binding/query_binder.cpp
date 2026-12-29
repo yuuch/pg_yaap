@@ -521,7 +521,7 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		auto post_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		post_proj->expressions.reserve(inner_outputs.size());
 		post_proj->output_names.reserve(inner_outputs.size());
-		auto &post_keys = shared_state_->output_semantic_keys[post_proj.get()];
+		auto &post_keys = shared_state_->output_semantic_keys[post_proj->table_index.index];
 		post_keys.reserve(inner_outputs.size());
 		for (const auto &out_col : inner_outputs)
 		{
