@@ -43,42 +43,83 @@ TypesCompatibleForBinding(const core::LogicalType &ref_type,
 {
 	if (!ref_type.IsValid() || !prod_type.IsValid())
 		return true;
-	if (ref_type.id != prod_type.id)
+	if (!ref_type.SameLogicalKind(prod_type))
 		return false;
 	if (ref_type.id == core::LogicalTypeId::DECIMAL)
 		return ref_type.precision == prod_type.precision && ref_type.scale == prod_type.scale;
 	return true;
 }
 
-struct ScopedCteWidthEntry {
-	std::map<size_t, size_t> &map;
-	size_t key;
-	std::optional<size_t> prev;
+bool
+RootTypesCompatible(const core::LogicalType &expected,
+					const core::LogicalType &actual) noexcept
+{
+	if (!TypesCompatibleForBinding(expected, actual))
+		return false;
+	if (!expected.IsValid() || !actual.IsValid())
+		return true;
+	if (expected.id == core::LogicalTypeId::BPCHAR &&
+		expected.fixed_byte_len != actual.fixed_byte_len)
+	{
+		return false;
+	}
+	if (expected.IsStringLike() && expected.collation_tag != actual.collation_tag)
+		return false;
+	return true;
+}
 
-	ScopedCteWidthEntry(std::map<size_t, size_t> &m, size_t k, size_t width)
+struct ScopedCteSchemaEntry {
+	std::map<size_t, std::vector<core::LogicalType>> &map;
+	size_t key;
+	std::optional<std::vector<core::LogicalType>> prev;
+
+	ScopedCteSchemaEntry(std::map<size_t, std::vector<core::LogicalType>> &m,
+						 size_t k,
+						 std::vector<core::LogicalType> schema)
 		: map(m), key(k)
 	{
 		auto it = map.find(key);
 		if (it != map.end())
-			prev = it->second;
-		map[key] = width;
+			prev = std::move(it->second);
+		map[key] = std::move(schema);
 	}
 
-	~ScopedCteWidthEntry()
+	~ScopedCteSchemaEntry()
 	{
 		if (prev.has_value())
-			map[key] = *prev;
+			map[key] = std::move(*prev);
 		else
 			map.erase(key);
 	}
+};
+
+struct DelimScopeFrame {
+	BindingTypeMap left_avail;
+	size_t corr_width = 0;
+	bool is_dependent_join = false;
 };
 
 struct VerifyContext {
 	const char *stage_name = "";
 	LogicalPlanVerifyOptions opts{};
 	std::set<size_t> defined_table_indexes;
-	std::map<size_t, size_t> active_cte_widths;
-	size_t delim_scope_depth = 0;
+	std::map<size_t, std::vector<core::LogicalType>> active_cte_schemas;
+	std::vector<DelimScopeFrame> delim_scopes;
+};
+
+struct ScopedDelimFrame {
+	std::vector<DelimScopeFrame> &stack;
+
+	ScopedDelimFrame(std::vector<DelimScopeFrame> &s, DelimScopeFrame frame)
+		: stack(s)
+	{
+		stack.push_back(std::move(frame));
+	}
+
+	~ScopedDelimFrame()
+	{
+		stack.pop_back();
+	}
 };
 
 void
@@ -196,6 +237,83 @@ VerifyExpressionList(const std::vector<std::unique_ptr<Expression>> &exprs,
 		VerifyExpression(e.get(), local_avail, outer_avail, ctx, op_label);
 }
 
+static size_t
+ComputeLogicalPositionalWidth(const LogicalOperator &op) noexcept
+{
+	switch (op.type)
+	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto &get = static_cast<const LogicalGet &>(op);
+			return !get.projected_columns.empty()
+				? get.projected_columns.size()
+				: std::max(get.output_names.size(), get.output_types.size());
+		}
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto &vals = static_cast<const LogicalValues &>(op);
+			return !vals.projected_columns.empty()
+				? vals.projected_columns.size()
+				: std::max(vals.output_names.size(), vals.output_types.size());
+		}
+		case LogicalOperatorType::LOGICAL_DUMMY:
+			return 1;
+		case LogicalOperatorType::LOGICAL_DELIM_GET:
+			return static_cast<const LogicalDelimGet &>(op).correlated_columns.size();
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			const auto &ref = static_cast<const LogicalCTERef &>(op);
+			return std::max(ref.output_names.size(), ref.output_types.size());
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			return static_cast<const LogicalProjection &>(op).expressions.size();
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto &agg = static_cast<const LogicalAggregate &>(op);
+			return agg.groups.size() + agg.expressions.size();
+		}
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto &setop = static_cast<const LogicalSetOperation &>(op);
+			return std::max(setop.output_names.size(), setop.output_types.size());
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto &win = static_cast<const LogicalWindow &>(op);
+			const size_t child_w =
+				(!op.children.empty() && op.children[0]) ? ComputeLogicalPositionalWidth(*op.children[0]) : 0;
+			return child_w + std::max(win.function_names.size(), win.window_exprs.size());
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_ORDER:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			return (!op.children.empty() && op.children[0]) ? ComputeLogicalPositionalWidth(*op.children[0]) : 0;
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			return (op.children.size() == 2 && op.children[1]) ? ComputeLogicalPositionalWidth(*op.children[1]) : 0;
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+			return (op.children.size() == 3 && op.children[2]) ? ComputeLogicalPositionalWidth(*op.children[2]) : 0;
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			return (op.children.size() == 2 && op.children[0] && op.children[1])
+				? (ComputeLogicalPositionalWidth(*op.children[0]) +
+				   ComputeLogicalPositionalWidth(*op.children[1]))
+				: 0;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto &join = static_cast<const LogicalComparisonJoin &>(op);
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return 0;
+			size_t w = ComputeLogicalPositionalWidth(*op.children[0]);
+			if (join.join_type != JOIN_SEMI &&
+				join.join_type != JOIN_ANTI &&
+				join.join_type != JOIN_MARK)
+			{
+				w += ComputeLogicalPositionalWidth(*op.children[1]);
+			}
+			if (join.mark_index.has_value())
+				++w;
+			return w;
+		}
+	}
+	return 0;
+}
+
 BindingTypeMap
 VerifyNode(const LogicalOperator &op,
 		   VerifyContext &ctx,
@@ -252,7 +370,7 @@ VerifyNode(const LogicalOperator &op,
 			const auto &dg = static_cast<const LogicalDelimGet &>(op);
 			if (!op.children.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalDelimGet must be a leaf operator");
-			if (ctx.delim_scope_depth == 0)
+			if (ctx.delim_scopes.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalDelimGet outside LogicalDelimJoin RHS scope");
 			if (dg.correlated_columns.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalDelimGet has empty correlated_columns");
@@ -262,13 +380,70 @@ VerifyNode(const LogicalOperator &op,
 				ThrowInvariant(ctx.stage_name,
 							   "LogicalDelimGet outer_bindings width mismatches correlated_columns");
 			}
+			const DelimScopeFrame *matched_frame = nullptr;
+			if (!dg.outer_bindings.empty())
+			{
+				for (auto it = ctx.delim_scopes.rbegin(); it != ctx.delim_scopes.rend(); ++it)
+				{
+					bool all_present = true;
+					for (const auto &ob : dg.outer_bindings)
+					{
+						if (it->left_avail.count(ToBindingKey(ob)) == 0)
+						{
+							all_present = false;
+							break;
+						}
+					}
+					if (all_present)
+					{
+						matched_frame = &(*it);
+						break;
+					}
+				}
+				if (matched_frame == nullptr)
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "unresolved outer_bindings in LogicalDelimGet (not exposed by any enclosing DelimJoin LHS)");
+				}
+			}
+			else
+			{
+				for (auto it = ctx.delim_scopes.rbegin(); it != ctx.delim_scopes.rend(); ++it)
+				{
+					if (it->is_dependent_join || it->corr_width == dg.correlated_columns.size())
+					{
+						matched_frame = &(*it);
+						break;
+					}
+				}
+				if (matched_frame == nullptr)
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "LogicalDelimGet correlated_columns width mismatches enclosing DelimJoin");
+				}
+			}
 			RegisterUniqueTableIndex(ctx, dg.table_index.index, "LogicalDelimGet");
 			BindingTypeMap out;
 			for (size_t i = 0; i < dg.correlated_columns.size(); ++i)
 			{
-				const core::LogicalType lt = (i < dg.output_types.size())
+				core::LogicalType lt = (i < dg.output_types.size())
 					? dg.output_types[i]
 					: core::LogicalType::Invalid();
+				if (matched_frame != nullptr && i < dg.outer_bindings.size())
+				{
+					auto oit = matched_frame->left_avail.find(ToBindingKey(dg.outer_bindings[i]));
+					if (oit != matched_frame->left_avail.end())
+					{
+						if (ctx.opts.check_types && !TypesCompatibleForBinding(lt, oit->second))
+						{
+							ThrowInvariant(ctx.stage_name,
+										   "LogicalDelimGet output_type mismatches outer_binding type at column " +
+											   std::to_string(i));
+						}
+						if (!lt.IsValid())
+							lt = oit->second;
+					}
+				}
 				out[BindingKey{dg.table_index.index, i}] = lt;
 			}
 			return out;
@@ -278,27 +453,36 @@ VerifyNode(const LogicalOperator &op,
 			if (!op.children.empty())
 				ThrowInvariant(ctx.stage_name, "LogicalCTERef must be a leaf operator");
 			RegisterUniqueTableIndex(ctx, ref.table_index.index, "LogicalCTERef");
-			auto it = ctx.active_cte_widths.find(ref.cte_index.index);
-			if (it == ctx.active_cte_widths.end())
+			auto it = ctx.active_cte_schemas.find(ref.cte_index.index);
+			if (it == ctx.active_cte_schemas.end())
 			{
 				ThrowInvariant(ctx.stage_name,
 							   "out-of-scope cte_index " + std::to_string(ref.cte_index.index) +
 								   " in LogicalCTERef");
 			}
+			const auto &cte_types = it->second;
 			const size_t ref_cols = std::max(ref.output_names.size(), ref.output_types.size());
-			if (ref_cols != it->second)
+			if (ref_cols != cte_types.size())
 			{
 				ThrowInvariant(ctx.stage_name,
 							   "LogicalCTERef output width (" + std::to_string(ref_cols) +
 								   ") does not match CTE producer width (" +
-								   std::to_string(it->second) + ")");
+								   std::to_string(cte_types.size()) + ")");
 			}
 			BindingTypeMap out;
 			for (size_t i = 0; i < ref_cols; ++i)
 			{
-				const core::LogicalType lt = (i < ref.output_types.size())
+				core::LogicalType lt = (i < ref.output_types.size())
 					? ref.output_types[i].logical_type
 					: core::LogicalType::Invalid();
+				if (ctx.opts.check_types && !TypesCompatibleForBinding(lt, cte_types[i]))
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "LogicalCTERef column " + std::to_string(i) +
+									   " type mismatches CTE producer type");
+				}
+				if (!lt.IsValid())
+					lt = cte_types[i];
 				out[BindingKey{ref.table_index.index, i}] = lt;
 			}
 			return out;
@@ -368,6 +552,16 @@ VerifyNode(const LogicalOperator &op,
 			const size_t col_count = std::max(setop.output_names.size(), setop.output_types.size());
 			if (col_count == 0)
 				ThrowInvariant(ctx.stage_name, "LogicalSetOperation has empty output schema");
+			const size_t left_w = ComputeLogicalPositionalWidth(*op.children[0]);
+			const size_t right_w = ComputeLogicalPositionalWidth(*op.children[1]);
+			if (left_w != col_count || right_w != col_count)
+			{
+				ThrowInvariant(ctx.stage_name,
+							   "LogicalSetOperation branch width mismatch (expected " +
+								   std::to_string(col_count) + ", got left=" +
+								   std::to_string(left_w) + ", right=" +
+								   std::to_string(right_w) + ")");
+			}
 			BindingTypeMap out;
 			for (size_t i = 0; i < col_count; ++i)
 			{
@@ -474,34 +668,37 @@ VerifyNode(const LogicalOperator &op,
 			BindingTypeMap right_avail;
 			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
 			{
+				const auto &dep_join = static_cast<const LogicalDependentJoin &>(op);
 				BindingTypeMap dep_outer = outer_avail;
 				for (const auto &kv : left_avail)
 					dep_outer[kv.first] = kv.second;
-				++ctx.delim_scope_depth;
-				try
-				{
-					right_avail = VerifyNode(*op.children[1], ctx, dep_outer);
-				}
-				catch (...)
-				{
-					--ctx.delim_scope_depth;
-					throw;
-				}
-				--ctx.delim_scope_depth;
+				DelimScopeFrame frame;
+				frame.left_avail = left_avail;
+				frame.corr_width = dep_join.correlated_columns.size();
+				frame.is_dependent_join = true;
+				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
+				right_avail = VerifyNode(*op.children[1], ctx, dep_outer);
 			}
 			else if (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
 			{
-				++ctx.delim_scope_depth;
-				try
+				const auto &delim_join = static_cast<const LogicalDependentJoin &>(op);
+				for (const auto &cb : delim_join.correlated_columns)
 				{
-					right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
+					const BindingKey bk = ToBindingKey(cb);
+					if (left_avail.count(bk) == 0 &&
+						!(allow_dep && outer_avail.count(bk) > 0))
+					{
+						ThrowInvariant(ctx.stage_name,
+									   "unresolved correlated_column " + FormatBinding(bk) +
+										   " in LogicalDelimJoin");
+					}
 				}
-				catch (...)
-				{
-					--ctx.delim_scope_depth;
-					throw;
-				}
-				--ctx.delim_scope_depth;
+				DelimScopeFrame frame;
+				frame.left_avail = left_avail;
+				frame.corr_width = delim_join.correlated_columns.size();
+				frame.is_dependent_join = false;
+				ScopedDelimFrame delim_guard(ctx.delim_scopes, std::move(frame));
+				right_avail = VerifyNode(*op.children[1], ctx, outer_avail);
 			}
 			else
 			{
@@ -533,18 +730,22 @@ VerifyNode(const LogicalOperator &op,
 				ThrowInvariant(ctx.stage_name, "LogicalMaterializedCTE has empty output_bindings");
 			RegisterUniqueTableIndex(ctx, cte.table_index.index, "LogicalMaterializedCTE");
 			BindingTypeMap prod_avail = VerifyNode(*op.children[0], ctx, outer_avail);
+			std::vector<core::LogicalType> cte_schema;
+			cte_schema.reserve(cte.output_bindings.size());
 			for (const auto &b : cte.output_bindings)
 			{
 				const BindingKey bk = ToBindingKey(b);
-				if (prod_avail.count(bk) == 0)
+				auto pit = prod_avail.find(bk);
+				if (pit == prod_avail.end())
 				{
 					ThrowInvariant(ctx.stage_name,
 								   "unresolved output_binding " + FormatBinding(bk) +
 									   " in LogicalMaterializedCTE");
 				}
+				cte_schema.push_back(pit->second);
 			}
-			ScopedCteWidthEntry scope(
-				ctx.active_cte_widths, cte.table_index.index, cte.output_bindings.size());
+			ScopedCteSchemaEntry scope(
+				ctx.active_cte_schemas, cte.table_index.index, std::move(cte_schema));
 			return VerifyNode(*op.children[1], ctx, outer_avail);
 		}
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
@@ -569,33 +770,54 @@ VerifyNode(const LogicalOperator &op,
 			RegisterUniqueTableIndex(ctx, rec.working_table_index.index, "LogicalRecursiveCTE(working)");
 
 			BindingTypeMap nr_avail = VerifyNode(*op.children[0], ctx, outer_avail);
-			for (const auto &b : rec.output_bindings)
+			std::vector<core::LogicalType> cte_schema;
+			cte_schema.reserve(rec.output_bindings.size());
+			for (size_t i = 0; i < rec.output_bindings.size(); ++i)
 			{
-				const BindingKey bk = ToBindingKey(b);
-				if (nr_avail.count(bk) == 0)
+				const BindingKey bk = ToBindingKey(rec.output_bindings[i]);
+				auto nrit = nr_avail.find(bk);
+				if (nrit == nr_avail.end())
 				{
 					ThrowInvariant(ctx.stage_name,
 								   "unresolved non-recursive output_binding " + FormatBinding(bk) +
 									   " in LogicalRecursiveCTE");
 				}
+				core::LogicalType col_lt =
+					(i < rec.output_types.size() && rec.output_types[i].IsValid())
+						? rec.output_types[i]
+						: nrit->second;
+				if (ctx.opts.check_types && !TypesCompatibleForBinding(col_lt, nrit->second))
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "LogicalRecursiveCTE non-recursive column " + std::to_string(i) +
+									   " type mismatches output_types");
+				}
+				cte_schema.push_back(col_lt);
 			}
 			{
-				ScopedCteWidthEntry working_scope(
-					ctx.active_cte_widths, rec.working_table_index.index, rec.output_bindings.size());
+				ScopedCteSchemaEntry working_scope(
+					ctx.active_cte_schemas, rec.working_table_index.index, cte_schema);
 				BindingTypeMap rec_avail = VerifyNode(*op.children[1], ctx, outer_avail);
-				for (const auto &b : rec.recursive_output_bindings)
+				for (size_t i = 0; i < rec.recursive_output_bindings.size(); ++i)
 				{
-					const BindingKey bk = ToBindingKey(b);
-					if (rec_avail.count(bk) == 0)
+					const BindingKey bk = ToBindingKey(rec.recursive_output_bindings[i]);
+					auto rcit = rec_avail.find(bk);
+					if (rcit == rec_avail.end())
 					{
 						ThrowInvariant(ctx.stage_name,
 									   "unresolved recursive_output_binding " + FormatBinding(bk) +
 										   " in LogicalRecursiveCTE");
 					}
+					if (ctx.opts.check_types && !TypesCompatibleForBinding(cte_schema[i], rcit->second))
+					{
+						ThrowInvariant(ctx.stage_name,
+									   "LogicalRecursiveCTE recursive column " + std::to_string(i) +
+										   " type mismatches non-recursive/CTE type");
+					}
 				}
 			}
-			ScopedCteWidthEntry final_scope(
-				ctx.active_cte_widths, rec.table_index.index, rec.output_bindings.size());
+			ScopedCteSchemaEntry final_scope(
+				ctx.active_cte_schemas, rec.table_index.index, std::move(cte_schema));
 			return VerifyNode(*op.children[2], ctx, outer_avail);
 		}
 	}
@@ -616,17 +838,112 @@ VerifyLogicalPlan(const LogicalOperator &root,
 	(void) VerifyNode(root, ctx, empty_outer);
 }
 
+namespace {
+
+bool
+TryCollectRootOutputTypes(const LogicalOperator *op, std::vector<core::LogicalType> &out)
+{
+	if (op == nullptr)
+		return false;
+
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto *get = static_cast<const LogicalGet *>(op);
+			if (!get->projected_columns.empty())
+			{
+				out.reserve(out.size() + get->projected_columns.size());
+				for (const auto &pc : get->projected_columns)
+				{
+					out.push_back(pc.index < get->output_types.size()
+									  ? get->output_types[pc.index].logical_type
+									  : core::LogicalType::Invalid());
+				}
+				return !out.empty();
+			}
+			const size_t ncols = std::max(get->output_names.size(), get->output_types.size());
+			out.reserve(out.size() + ncols);
+			for (size_t i = 0; i < ncols; ++i)
+			{
+				out.push_back(i < get->output_types.size()
+								  ? get->output_types[i].logical_type
+								  : core::LogicalType::Invalid());
+			}
+			return !out.empty();
+		}
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto *vals = static_cast<const LogicalValues *>(op);
+			if (!vals->projected_columns.empty())
+			{
+				out.reserve(out.size() + vals->projected_columns.size());
+				for (const auto &pc : vals->projected_columns)
+				{
+					out.push_back(pc.index < vals->output_types.size()
+									  ? vals->output_types[pc.index].logical_type
+									  : core::LogicalType::Invalid());
+				}
+				return !out.empty();
+			}
+			const size_t ncols = std::max(vals->output_names.size(), vals->output_types.size());
+			out.reserve(out.size() + ncols);
+			for (size_t i = 0; i < ncols; ++i)
+			{
+				out.push_back(i < vals->output_types.size()
+								  ? vals->output_types[i].logical_type
+								  : core::LogicalType::Invalid());
+			}
+			return !out.empty();
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto *win = static_cast<const LogicalWindow *>(op);
+			if (win->children.size() != 1 || !TryCollectRootOutputTypes(win->children[0].get(), out))
+				return false;
+			const size_t wcols = std::max(win->function_names.size(), win->window_exprs.size());
+			for (size_t i = 0; i < wcols; ++i)
+			{
+				out.push_back(i < win->window_exprs.size()
+								  ? win->window_exprs[i].return_type
+								  : core::LogicalType::Invalid());
+			}
+			return !out.empty();
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_ORDER:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			return op->children.size() == 1 &&
+				   TryCollectRootOutputTypes(op->children[0].get(), out);
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			return op->children.size() == 2 &&
+				   TryCollectRootOutputTypes(op->children[1].get(), out);
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+			return op->children.size() == 3 &&
+				   TryCollectRootOutputTypes(op->children[2].get(), out);
+		default: {
+			std::vector<LogicalOutputColumn> cols;
+			if (!TryCollectLogicalOutputs(op, cols))
+				return false;
+			out.reserve(out.size() + cols.size());
+			for (const auto &c : cols)
+				out.push_back(c.type);
+			return !out.empty();
+		}
+	}
+}
+
+}  // namespace
+
 LogicalRootSchema
 CaptureLogicalRootSchema(const LogicalOperator &root)
 {
 	LogicalRootSchema schema;
-	std::vector<LogicalOutputColumn> cols;
-	if (!TryCollectLogicalOutputs(&root, cols))
+	if (!TryCollectRootOutputTypes(&root, schema.types))
+	{
+		schema.types.clear();
 		return schema;
+	}
 	schema.valid = true;
-	schema.types.reserve(cols.size());
-	for (const auto &c : cols)
-		schema.types.push_back(c.type);
 	return schema;
 }
 
@@ -635,8 +952,14 @@ AssertLogicalRootSchemaCompatible(const LogicalRootSchema &expected,
 								  const LogicalRootSchema &actual,
 								  const char *stage_name)
 {
-	if (!expected.valid || !actual.valid)
+	if (!expected.valid)
 		return;
+	if (!actual.valid)
+	{
+		ThrowInvariant(stage_name,
+					   "root plan lost positional output schema (expected " +
+						   std::to_string(expected.types.size()) + " columns)");
+	}
 	if (expected.types.size() != actual.types.size())
 	{
 		ThrowInvariant(stage_name,
@@ -646,12 +969,12 @@ AssertLogicalRootSchemaCompatible(const LogicalRootSchema &expected,
 	}
 	for (size_t i = 0; i < expected.types.size(); ++i)
 	{
-		if (!TypesCompatibleForBinding(expected.types[i], actual.types[i]))
+		if (!RootTypesCompatible(expected.types[i], actual.types[i]))
 		{
 			ThrowInvariant(stage_name,
 						   "root output column " + std::to_string(i) + " type changed from " +
-							   expected.types[i].ToString() + " to " +
-							   actual.types[i].ToString());
+							   expected.types[i].ExactToString() + " to " +
+							   actual.types[i].ExactToString());
 		}
 	}
 }
@@ -663,6 +986,13 @@ HashMixU64(uint64_t &h, uint64_t v) noexcept
 {
 	h ^= v;
 	h *= 1099511628211ULL;
+}
+
+inline void
+HashBinding(const ColumnBinding &b, uint64_t &h) noexcept
+{
+	HashMixU64(h, b.table_index.index);
+	HashMixU64(h, b.column_index.index);
 }
 
 inline void
@@ -699,6 +1029,26 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 				HashExpression(f.get(), h);
 			break;
 		}
+		case LogicalOperatorType::LOGICAL_DUMMY: {
+			const auto &d = static_cast<const LogicalDummyScan &>(op);
+			HashMixU64(h, d.table_index.index);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto &v = static_cast<const LogicalValues &>(op);
+			HashMixU64(h, v.table_index.index);
+			HashMixU64(h, v.projected_columns.size());
+			for (const auto &pc : v.projected_columns)
+				HashMixU64(h, pc.index);
+			HashMixU64(h, v.rows.size());
+			for (const auto &row : v.rows)
+			{
+				HashMixU64(h, row.size());
+				for (const auto &e : row)
+					HashExpression(e.get(), h);
+			}
+			break;
+		}
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			const auto &p = static_cast<const LogicalProjection &>(op);
 			HashMixU64(h, p.table_index.index);
@@ -715,16 +1065,70 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 				HashExpression(e.get(), h);
 			break;
 		}
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto &d = static_cast<const LogicalDistinct &>(op);
+			HashMixU64(h, d.expressions.size());
+			for (const auto &e : d.expressions)
+				HashExpression(e.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+			const auto &er = static_cast<const LogicalExpandRows &>(op);
+			HashExpression(er.repeat_count.get(), h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto &w = static_cast<const LogicalWindow &>(op);
+			HashMixU64(h, w.table_index.index);
+			HashMixU64(h, w.rank_limit);
+			HashMixU64(h, w.partitions.size());
+			for (const auto &p : w.partitions)
+				HashExpression(p.get(), h);
+			HashMixU64(h, w.orders.size());
+			for (const auto &ord : w.orders)
+			{
+				HashMixU64(h, ord.ascending ? 1ULL : 0ULL);
+				HashMixU64(h, ord.nulls_first ? 1ULL : 0ULL);
+				HashExpression(ord.expression.get(), h);
+			}
+			HashMixU64(h, w.window_exprs.size());
+			for (const auto &we : w.window_exprs)
+			{
+				HashMixU64(h, static_cast<uint64_t>(we.kind));
+				HashMixU64(h, static_cast<uint64_t>(we.frame_mode));
+				HashMixU64(h, static_cast<uint64_t>(we.frame_start));
+				HashMixU64(h, static_cast<uint64_t>(we.frame_end));
+				HashMixU64(h, static_cast<uint64_t>(we.frame_exclude));
+				HashMixU64(h, static_cast<uint64_t>(we.start_offset));
+				HashMixU64(h, static_cast<uint64_t>(we.end_offset));
+				HashMixU64(h, we.args.size());
+				for (const auto &a : we.args)
+					HashExpression(a.get(), h);
+				HashExpression(we.filter_expr.get(), h);
+			}
+			break;
+		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
 			const auto &j = static_cast<const LogicalComparisonJoin &>(op);
 			HashMixU64(h, static_cast<uint64_t>(j.join_type));
 			HashMixU64(h, j.dependent ? 1ULL : 0ULL);
+			HashMixU64(h, j.invert_result ? 1ULL : 0ULL);
+			HashMixU64(h, j.null_keys_match ? 1ULL : 0ULL);
+			HashMixU64(h, j.null_aware_mark ? 1ULL : 0ULL);
 			HashMixU64(h, j.mark_index.has_value() ? j.mark_index->index : 0xffffffffULL);
 			HashMixU64(h, j.conditions.size());
 			for (const auto &c : j.conditions)
 				HashExpression(c.get(), h);
+			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			{
+				const auto &dj = static_cast<const LogicalDependentJoin &>(op);
+				HashMixU64(h, dj.correlated_columns.size());
+				for (const auto &cb : dj.correlated_columns)
+					HashBinding(cb, h);
+			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -768,6 +1172,21 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &m = static_cast<const LogicalMaterializedCTE &>(op);
 			HashMixU64(h, m.table_index.index);
 			HashMixU64(h, m.output_bindings.size());
+			for (const auto &b : m.output_bindings)
+				HashBinding(b, h);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto &rc = static_cast<const LogicalRecursiveCTE &>(op);
+			HashMixU64(h, rc.table_index.index);
+			HashMixU64(h, rc.working_table_index.index);
+			HashMixU64(h, rc.union_all ? 1ULL : 0ULL);
+			HashMixU64(h, rc.output_bindings.size());
+			for (const auto &b : rc.output_bindings)
+				HashBinding(b, h);
+			HashMixU64(h, rc.recursive_output_bindings.size());
+			for (const auto &b : rc.recursive_output_bindings)
+				HashBinding(b, h);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_CTE_REF: {
@@ -780,9 +1199,14 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &d = static_cast<const LogicalDelimGet &>(op);
 			HashMixU64(h, d.table_index.index);
 			HashMixU64(h, d.correlated_columns.size());
+			for (const auto &cb : d.correlated_columns)
+				HashBinding(cb, h);
+			HashMixU64(h, d.outer_bindings.size());
+			for (const auto &ob : d.outer_bindings)
+				HashBinding(ob, h);
 			break;
 		}
-		default:
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 			break;
 	}
 

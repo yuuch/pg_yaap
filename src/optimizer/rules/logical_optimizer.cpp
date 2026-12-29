@@ -320,6 +320,13 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	if ((disabled_passes_ & kAllOptimizerPassesMask) == kAllOptimizerPassesMask) {
 		CardinalityEstimator cardinality_estimator(stats_provider_);
 		cardinality_estimator.Estimate(*plan);
+		AssertLogicalRootSchemaCompatible(
+			starting_schema, CaptureLogicalRootSchema(*plan), "LogicalOptimizer::Output");
+		if (ShouldVerify()) {
+			LogicalPlanVerifyOptions opts{};
+			opts.level = InvariantLevel::Executable;
+			VerifyLogicalPlan(*plan, "LogicalOptimizer::Output", opts);
+		}
 		return plan;
 	}
 

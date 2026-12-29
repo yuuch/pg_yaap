@@ -117,10 +117,7 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 			return;
 		}
 		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
-		if (!seen_signatures.insert(cur_sig).second) {
-			if (cur_sig == prev_sig) {
-				return;
-			}
+		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
 			if (OptimizerTraceEnabled()) {
 				OptimizerTraceLog("yaap: logical-planner subquery cleanup detected plan oscillation at iteration " +
 								  std::to_string(iteration + 1));
@@ -197,6 +194,11 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 		if (prep_changed || !lifted_replacements.empty() || bound_changed) {
 			plan = PruneUnusedColumnsInPlan(std::move(plan));
 			cardinality_estimator.Estimate(*plan);
+			if (plan && ShouldVerify()) {
+				LogicalPlanVerifyOptions opts{};
+				opts.level = InvariantLevel::Always;
+				VerifyLogicalPlan(*plan, "LogicalPlanner::PrepareDependentJoins", opts);
+			}
 		}
 
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
@@ -206,11 +208,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 			break;
 		}
 		const LogicalPlanSignature cur_sig = ComputeLogicalPlanSignature(*plan);
-		if (!seen_signatures.insert(cur_sig).second) {
-			if (cur_sig == prev_sig) {
-				converged = true;
-				break;
-			}
+		if (!seen_signatures.insert(cur_sig).second && !(cur_sig == prev_sig)) {
 			if (OptimizerTraceEnabled()) {
 				OptimizerTraceLog("yaap: logical-planner normalization detected plan oscillation at round " +
 								  std::to_string(iteration + 1));

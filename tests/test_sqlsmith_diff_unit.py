@@ -1200,7 +1200,7 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
             yaap_res=SessionResult(
                 ok=False,
                 sqlstate="XX000",
-                error_msg="pg_yaap: internal physical plan invariant violation: unresolved column binding",
+                error_msg="pg_yaap: internal plan invariant violation: unresolved column binding",
             ),
         )
         out_real_xx = h_real_xx.evaluate_statement(sql_pg_builtin_xx, analyze_sql_determinism(sql_pg_builtin_xx), recover_on_crash=False)

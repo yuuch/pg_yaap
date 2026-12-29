@@ -812,11 +812,18 @@ PhysicalRootTypesCompatible(const core::LogicalType &expected,
 	if (!expected.IsValid() || !actual.IsValid()) {
 		return true;
 	}
-	if (expected.id != actual.id) {
+	if (!expected.SameLogicalKind(actual)) {
 		return false;
 	}
 	if (expected.id == core::LogicalTypeId::DECIMAL) {
 		return expected.precision == actual.precision && expected.scale == actual.scale;
+	}
+	if (expected.id == core::LogicalTypeId::BPCHAR &&
+		expected.fixed_byte_len != actual.fixed_byte_len) {
+		return false;
+	}
+	if (expected.IsStringLike() && expected.collation_tag != actual.collation_tag) {
+		return false;
 	}
 	return true;
 }
@@ -858,12 +865,17 @@ AssertPhysicalRootSchemaCompatible(const std::vector<core::LogicalType> &expecte
 								   const std::vector<core::LogicalType> &actual,
 								   const char *stage_name)
 {
-	if (expected.empty() || actual.empty()) {
+	if (expected.empty()) {
 		return;
 	}
 	const std::string prefix = (stage_name != nullptr && stage_name[0] != '\0')
 		? (std::string("PhysicalPlanVerifier [") + stage_name + "]: ")
 		: std::string("PhysicalPlanVerifier: ");
+	if (actual.empty()) {
+		throw InternalPlanInvariantException(
+			prefix + "root output schema became empty (expected " +
+			std::to_string(expected.size()) + " columns)");
+	}
 	if (expected.size() != actual.size()) {
 		throw InternalPlanInvariantException(
 			prefix + "root output column count changed from " +
@@ -873,7 +885,7 @@ AssertPhysicalRootSchemaCompatible(const std::vector<core::LogicalType> &expecte
 		if (!PhysicalRootTypesCompatible(expected[i], actual[i])) {
 			throw InternalPlanInvariantException(
 				prefix + "root output column " + std::to_string(i) + " type changed from " +
-				expected[i].ToString() + " to " + actual[i].ToString());
+				expected[i].ExactToString() + " to " + actual[i].ExactToString());
 		}
 	}
 }
