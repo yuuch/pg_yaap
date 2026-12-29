@@ -809,8 +809,11 @@ bool
 PhysicalRootTypesCompatible(const core::LogicalType &expected,
 							const core::LogicalType &actual) noexcept
 {
-	if (!expected.IsValid() || !actual.IsValid()) {
+	if (!expected.IsValid()) {
 		return true;
+	}
+	if (!actual.IsValid()) {
+		return false;
 	}
 	if (!expected.SameLogicalKind(actual)) {
 		return false;
@@ -839,6 +842,13 @@ CheckPhysicalPlanInvariants(const PhysicalOperator &root,
 		ValidatePhysicalPlan(root);
 		if (level == InvariantLevel::Executable) {
 			ValidatePhysicalPlanBindings(root);
+			for (size_t i = 0; i < root.outputs.size(); ++i) {
+				if (!root.outputs[i].logical_type.IsValid()) {
+					throw InternalPlanInvariantException(
+						"executable physical root output column " + std::to_string(i) +
+						" has invalid LogicalType");
+				}
+			}
 		}
 	} catch (const InternalPlanInvariantException &ex) {
 		if (stage_name != nullptr && stage_name[0] != '\0') {

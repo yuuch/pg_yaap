@@ -9611,7 +9611,7 @@ TestOptimizerVerificationAndPassControls()
 		const auto s1_same = yaap::CaptureLogicalRootSchema(*r1_same);
 		const auto s1_wide = yaap::CaptureLogicalRootSchema(*r1_wide);
 		const auto s1_str = yaap::CaptureLogicalRootSchema(*r1_str);
-		assert(s1.valid && s1.types.size() == 1);
+		assert(s1.IsKnown() && s1.status == yaap::SchemaCaptureStatus::Known && s1.types.size() == 1);
 		yaap::AssertLogicalRootSchemaCompatible(s1, s1_same, "root_same");
 
 		bool caught_width = false;
@@ -9748,8 +9748,8 @@ TestOptimizerVerificationAndPassControls()
 			p->children.push_back(std::move(g));
 			expect_verify_throws(*p);
 
-			yaap::LogicalRootSchema bp4{true, {LogicalType::Bpchar(4)}};
-			yaap::LogicalRootSchema bp6{true, {LogicalType::Bpchar(6)}};
+			yaap::LogicalRootSchema bp4{yaap::SchemaCaptureStatus::Known, {LogicalType::Bpchar(4)}, {"c0"}};
+			yaap::LogicalRootSchema bp6{yaap::SchemaCaptureStatus::Known, {LogicalType::Bpchar(6)}, {"c0"}};
 			bool caught_bpchar_len = false;
 			try {
 				yaap::AssertLogicalRootSchemaCompatible(bp4, bp6, "bpchar_root");
@@ -9759,10 +9759,11 @@ TestOptimizerVerificationAndPassControls()
 			assert(caught_bpchar_len);
 		}
 
-		/* (e) Root schema loss (valid -> !valid, non-empty -> empty) and root LogicalGet projected_columns */
+		/* (e) Root schema loss, KnownEmpty 0-col schemas, column-name swaps, valid->Invalid degradation,
+		 *     and root LogicalGet projected_columns */
 		{
-			yaap::LogicalRootSchema valid_s{true, {LogicalType::Integer()}};
-			yaap::LogicalRootSchema lost_s{false, {}};
+			yaap::LogicalRootSchema valid_s{yaap::SchemaCaptureStatus::Known, {LogicalType::Integer()}, {"id"}};
+			yaap::LogicalRootSchema lost_s{yaap::SchemaCaptureStatus::Unsupported, {}, {}};
 			bool caught_lost_logical = false;
 			try {
 				yaap::AssertLogicalRootSchemaCompatible(valid_s, lost_s, "lost_root");
@@ -9770,6 +9771,58 @@ TestOptimizerVerificationAndPassControls()
 				caught_lost_logical = true;
 			}
 			assert(caught_lost_logical);
+
+			/* 0-column KnownEmpty schema (e.g. SELECT FROM t) is explicitly tracked */
+			auto empty_proj = std::make_unique<LogicalProjection>(TableIndex{238});
+			empty_proj->children.push_back(make_get(237, "t_zero_col", 1));
+			const auto s_zero = yaap::CaptureLogicalRootSchema(*empty_proj);
+			assert(s_zero.IsKnown() && s_zero.status == yaap::SchemaCaptureStatus::KnownEmpty && s_zero.types.empty());
+			yaap::AssertLogicalRootSchemaCompatible(s_zero, s_zero, "zero_col_same");
+
+			bool caught_zero_to_one = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(s_zero, valid_s, "zero_to_one");
+			} catch (const InternalPlanInvariantException &) {
+				caught_zero_to_one = true;
+			}
+			assert(caught_zero_to_one);
+
+			/* Swapped column names with identical types rejected */
+			yaap::LogicalRootSchema named_a{
+				yaap::SchemaCaptureStatus::Known,
+				{LogicalType::Integer(), LogicalType::Integer()},
+				{"customer_id", "region_id"}};
+			yaap::LogicalRootSchema named_swapped{
+				yaap::SchemaCaptureStatus::Known,
+				{LogicalType::Integer(), LogicalType::Integer()},
+				{"region_id", "customer_id"}};
+			bool caught_name_swap = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(named_a, named_swapped, "name_swap");
+			} catch (const InternalPlanInvariantException &) {
+				caught_name_swap = true;
+			}
+			assert(caught_name_swap);
+
+			/* Valid type degrading to LogicalType::Invalid() rejected in both logical & physical checks */
+			yaap::LogicalRootSchema degraded_inv{
+				yaap::SchemaCaptureStatus::Known, {LogicalType::Invalid()}, {"id"}};
+			bool caught_logical_inv = false;
+			try {
+				yaap::AssertLogicalRootSchemaCompatible(valid_s, degraded_inv, "logical_inv");
+			} catch (const InternalPlanInvariantException &) {
+				caught_logical_inv = true;
+			}
+			assert(caught_logical_inv);
+
+			bool caught_phys_inv = false;
+			try {
+				yaap::AssertPhysicalRootSchemaCompatible(
+					{LogicalType::Integer()}, {LogicalType::Invalid()}, "phys_inv");
+			} catch (const InternalPlanInvariantException &) {
+				caught_phys_inv = true;
+			}
+			assert(caught_phys_inv);
 
 			bool caught_empty_phys = false;
 			try {
@@ -9784,8 +9837,8 @@ TestOptimizerVerificationAndPassControls()
 			const auto s_before = yaap::CaptureLogicalRootSchema(*g2);
 			g2->projected_columns = {ProjectionIndex{0}};
 			const auto s_pruned = yaap::CaptureLogicalRootSchema(*g2);
-			assert(s_before.valid && s_before.types.size() == 2);
-			assert(s_pruned.valid && s_pruned.types.size() == 1);
+			assert(s_before.IsKnown() && s_before.types.size() == 2);
+			assert(s_pruned.IsKnown() && s_pruned.types.size() == 1);
 			bool caught_root_get_prune = false;
 			try {
 				yaap::AssertLogicalRootSchemaCompatible(s_before, s_pruned, "root_get_prune");

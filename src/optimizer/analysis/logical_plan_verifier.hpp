@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace yaap {
@@ -28,13 +29,27 @@ struct LogicalPlanVerifyOptions {
 	bool check_types = true;
 };
 
+enum class SchemaCaptureStatus : uint8_t {
+	Unsupported = 0,
+	Known = 1,
+	KnownEmpty = 2
+};
+
 /*
  * Lightweight root output schema snapshot used for O(root_cols) schema
- * conservation checks across optimizer passes in both Release and Debug builds.
+ * conservation checks (column count, column names, and exact LogicalTypes)
+ * across optimizer passes in both Release and Debug builds.
  */
 struct LogicalRootSchema {
-	bool valid = false;
+	SchemaCaptureStatus status = SchemaCaptureStatus::Unsupported;
 	std::vector<core::LogicalType> types;
+	std::vector<std::string> names;
+
+	constexpr bool IsKnown() const noexcept
+	{
+		return status == SchemaCaptureStatus::Known ||
+			   status == SchemaCaptureStatus::KnownEmpty;
+	}
 };
 
 /*
