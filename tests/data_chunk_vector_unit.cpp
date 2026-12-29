@@ -25,6 +25,8 @@ ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
+volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 QueryCancelHoldoffCount = 0;
 static size_t g_mock_aligned_alloc_calls = 0;
 static MemoryContext g_last_mock_alloc_mcxt = nullptr;
 static MemoryContext g_last_deleted_mcxt = nullptr;
@@ -1685,12 +1687,19 @@ TestDataChunk20Invariants()
 		schunk.string_col(0)[1] = schunk.store_string_bytes(ext1, static_cast<uint32_t>(std::strlen(ext1)));
 		assert(!schunk.shared_string_bufs().Empty());
 
+		const size_t expected_str_bytes = std::strlen(ext0) + std::strlen(ext1);
+		assert(schunk.total_string_bytes() == expected_str_bytes);
+
 		/* Intra-chunk ReferenceColumn must also retain shared_string_bufs_. */
 		schunk.ReferenceColumn(1, schunk, 0);
 		/* trim_excess_buffers() transfers shared_string_bufs_ to active STRING columns
-		 * before clearing shared_string_bufs_ so pointers remain valid. */
+		 * before clearing shared_string_bufs_ so pointers and byte accounting stay valid. */
 		schunk.trim_excess_buffers();
 		assert(schunk.shared_string_bufs().Empty());
+		assert(schunk.total_string_bytes() == expected_str_bytes);
+		/* Repeated trim_excess_buffers() must remain idempotent for total_string_bytes(). */
+		schunk.trim_excess_buffers();
+		assert(schunk.total_string_bytes() == expected_str_bytes);
 		assert(std::memcmp(schunk.get_string_ptr(0, 0), ext0, std::strlen(ext0)) == 0);
 		assert(std::memcmp(schunk.get_string_ptr(0, 1), ext1, std::strlen(ext1)) == 0);
 		assert(std::memcmp(schunk.get_string_ptr(1, 0), ext0, std::strlen(ext0)) == 0);
@@ -1698,8 +1707,15 @@ TestDataChunk20Invariants()
 
 		/* Clearing slot 0 still keeps slot 1's referenced string slab alive. */
 		schunk.col(0).ReleaseAll();
+		assert(schunk.total_string_bytes() == expected_str_bytes);
 		assert(std::memcmp(schunk.get_string_ptr(1, 0), ext0, std::strlen(ext0)) == 0);
 		assert(std::memcmp(schunk.get_string_ptr(1, 1), ext1, std::strlen(ext1)) == 0);
+
+		/* Releasing the last active STRING column allows trim_excess_buffers()
+		 * to zero shared_string_bytes_. */
+		schunk.col(1).ReleaseAll();
+		schunk.trim_excess_buffers();
+		assert(schunk.total_string_bytes() == 0);
 	}
 }
 

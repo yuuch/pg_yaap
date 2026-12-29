@@ -39,6 +39,8 @@ ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
+volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 QueryCancelHoldoffCount = 0;
 
 extern "C" {
 

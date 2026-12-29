@@ -30,7 +30,7 @@ inline constexpr size_t kYaapMaxSafeDsaOddSegmentBytes = 700ull * 1024ull * 1024
 
 constexpr size_t YaapDsaSafeAllocBytes(size_t bytes)
 {
-	if (bytes <= 8192u)
+	if (bytes <= 8192u || bytes > kYaapMaxSafeDsaOddSegmentBytes)
 		return bytes;
 	const size_t ptr_size = sizeof(dsa_pointer);
 	const size_t pages_per_pagemap_page = kYaapPgFpmPageSize / ptr_size;

@@ -25,16 +25,30 @@ namespace {
 
 struct AhtLwLockGuard
 {
-	LWLock *lock;
+	LWLock *lock = nullptr;
+	bool    held = false;
+
 	explicit AhtLwLockGuard(LWLock *l) : lock(l)
 	{
 		if (lock != nullptr)
-			LWLockAcquire(lock, LW_EXCLUSIVE);
+		{
+			yaap::postgres::InvokePgKernelCall([&]() {
+				LWLockAcquire(lock, LW_EXCLUSIVE);
+			});
+			held = true;
+		}
 	}
-	~AhtLwLockGuard()
+	~AhtLwLockGuard() noexcept
 	{
-		if (lock != nullptr)
-			LWLockRelease(lock);
+		if (held && lock != nullptr)
+		{
+			LWLock *l = lock;
+			held = false;
+			lock = nullptr;
+			yaap::postgres::InvokePgCleanupNoThrow([l]() {
+				LWLockRelease(l);
+			});
+		}
 	}
 	AhtLwLockGuard(const AhtLwLockGuard &) = delete;
 	AhtLwLockGuard &operator=(const AhtLwLockGuard &) = delete;

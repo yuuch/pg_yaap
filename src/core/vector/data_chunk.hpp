@@ -507,21 +507,25 @@ public:
 
 	void trim_excess_buffers()
 	{
-		if (!shared_string_bufs_.Empty())
-		{
-			for (ColumnVector &c : columns_)
-			{
-				if (c.is_active() && c.ptype() == PhysicalType::STRING)
-					c.ShareStringBuffers(shared_string_bufs_);
-			}
-			shared_string_bufs_.Clear();
-		}
-		shared_string_bytes_ = 0;
+		bool has_active_string_col = false;
+		const bool has_shared_strings = !shared_string_bufs_.Empty();
 		for (ColumnVector &c : columns_)
 		{
-			if (!c.is_active())
+			if (c.is_active() && c.ptype() == PhysicalType::STRING)
+			{
+				has_active_string_col = true;
+				if (has_shared_strings)
+					c.ShareStringBuffers(shared_string_bufs_);
+			}
+			else if (!c.is_active())
+			{
 				c.ReleaseAll();
+			}
 		}
+		if (has_shared_strings)
+			shared_string_bufs_.Clear();
+		if (!has_active_string_col)
+			shared_string_bytes_ = 0;
 		pool_->TrimFreeLists();
 	}
 

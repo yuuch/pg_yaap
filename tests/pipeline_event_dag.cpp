@@ -44,6 +44,8 @@ ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
+volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 QueryCancelHoldoffCount = 0;
 
 static PGPROC g_procs[8];
 static pg_atomic_uint32 *g_leader_wakes = nullptr;

@@ -247,10 +247,13 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	if (state == nullptr)
 		return;
 	pg_yaap::HoldInterrupts();
+	/* DestroyRuntimeDsm may run inside a MemoryContextCallback during abort or
+	 * reset where throwing is forbidden. Wrap each cleanup phase in
+	 * InvokePgCleanupNoThrow so CurrentMemoryContext and InterruptHoldoffCount
+	 * are always restored on error and dsa_detach/dsm_detach always execute. */
 	if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 	{
-		PG_TRY();
-		{
+		yaap::postgres::InvokePgCleanupNoThrow([&]() {
 			shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
 				dsm_segment_address(state->runtime_dsm));
 			auto *control = static_cast<PipelineSharedControl *>(
@@ -292,45 +295,30 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 				if (control->spill_fileset_initialized != 0)
 					SharedFileSetDeleteAll(&control->spill_fileset);
 			}
-		}
-		PG_CATCH();
-		{
-			/* DestroyRuntimeDsm may run inside a MemoryContextCallback during
-			 * abort/reset where throwing is forbidden. Swallow cleanup errors
-			 * so dsa_detach and dsm_detach always execute. */
-			FlushErrorState();
-		}
-		PG_END_TRY();
+		});
 	}
 	if (state->runtime_dsm != nullptr)
-		cancel_on_dsm_detach(state->runtime_dsm, RuntimeDsmOnDetach, PointerGetDatum(state));
+	{
+		dsm_segment *seg = state->runtime_dsm;
+		yaap::postgres::InvokePgCleanupNoThrow([seg, state]() {
+			cancel_on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
+		});
+	}
 	if (state->runtime_dsa != nullptr)
 	{
 		dsa_area *dsa = state->runtime_dsa;
 		state->runtime_dsa = nullptr;
-		PG_TRY();
-		{
+		yaap::postgres::InvokePgCleanupNoThrow([dsa]() {
 			dsa_detach(dsa);
-		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-		}
-		PG_END_TRY();
+		});
 	}
 	if (state->runtime_dsm != nullptr)
 	{
 		dsm_segment *seg = state->runtime_dsm;
 		state->runtime_dsm = nullptr;
-		PG_TRY();
-		{
+		yaap::postgres::InvokePgCleanupNoThrow([seg]() {
 			dsm_detach(seg);
-		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-		}
-		PG_END_TRY();
+		});
 	}
 	pg_yaap::ResumeInterrupts();
 }

@@ -9,6 +9,7 @@ extern "C" {
 #include <cstring>
 
 #include "common/dsa_allocation.hpp"
+#include "common/pg_interrupts.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
@@ -449,6 +450,80 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		}
 		if (counter.capacity() != 0 || pg_yaap::buffer::YaapBufferResidentBytes(&tiny_budget) != 0)
 			return fail("WindowUnorderedKeyCounter charged bytes despite failed initial charge");
+	}
+
+	/* Regression (F-01 / F-07): Verify real PostgreSQL ereport(ERROR) inside
+	 * InvokePgKernelCall while holding a real LWLock restores InterruptHoldoffCount
+	 * so RAII LWLockRelease() does not trip Assert(InterruptHoldoffCount > 0), and
+	 * InvokePgCleanupNoThrow restores both InterruptHoldoffCount and
+	 * CurrentMemoryContext when swallowing cleanup errors. */
+	{
+		const uint32 holdoff_before = InterruptHoldoffCount;
+		const uint32 cancel_before = QueryCancelHoldoffCount;
+		MemoryContext mcxt_before = CurrentMemoryContext;
+
+		LWLock test_lock{};
+		LWLockInitialize(&test_lock, GetSelftestDsaTrancheId());
+		bool caught_expected = false;
+		try
+		{
+			struct SelftestLwLockGuard {
+				LWLock *lock = nullptr;
+				bool held = false;
+				explicit SelftestLwLockGuard(LWLock *l) : lock(l)
+				{
+					yaap::postgres::InvokePgKernelCall([&]() {
+						LWLockAcquire(lock, LW_EXCLUSIVE);
+					});
+					held = true;
+				}
+				~SelftestLwLockGuard() noexcept
+				{
+					if (held && lock != nullptr)
+					{
+						LWLock *l = lock;
+						held = false;
+						lock = nullptr;
+						yaap::postgres::InvokePgCleanupNoThrow([l]() {
+							LWLockRelease(l);
+						});
+					}
+				}
+			} guard(&test_lock);
+
+			yaap::postgres::InvokePgKernelCall([]() {
+				ereport(ERROR,
+					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+					 errmsg("pg_yaap selftest simulated PG error under LWLock")));
+			});
+		}
+		catch (const yaap::postgres::PgKernelErrorException &e)
+		{
+			caught_expected = (e.sqlerrcode() == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		}
+		if (!caught_expected)
+			return fail("InvokePgKernelCall failed to propagate PG error under LWLock");
+		if (InterruptHoldoffCount != holdoff_before ||
+			QueryCancelHoldoffCount != cancel_before ||
+			CurrentMemoryContext != mcxt_before)
+			return fail("InvokePgKernelCall corrupted holdoff count or MemoryContext under LWLock");
+		/* Lock must have been released cleanly during C++ unwind. */
+		if (!LWLockConditionalAcquire(&test_lock, LW_EXCLUSIVE))
+			return fail("LWLock was leaked across PG error unwind");
+		LWLockRelease(&test_lock);
+
+		/* InvokePgCleanupNoThrow under HoldInterrupts() (DestroyRuntimeDsm pattern). */
+		pg_yaap::HoldInterrupts();
+		yaap::postgres::InvokePgCleanupNoThrow([]() {
+			ereport(ERROR, (errmsg("pg_yaap selftest simulated cleanup error")));
+		});
+		const bool cleanup_restored =
+			(InterruptHoldoffCount == holdoff_before + 1u &&
+			 QueryCancelHoldoffCount == cancel_before &&
+			 CurrentMemoryContext == mcxt_before);
+		pg_yaap::ResumeInterrupts();
+		if (!cleanup_restored || InterruptHoldoffCount != holdoff_before)
+			return fail("InvokePgCleanupNoThrow corrupted holdoff count or MemoryContext");
 	}
 	return true;
 }
