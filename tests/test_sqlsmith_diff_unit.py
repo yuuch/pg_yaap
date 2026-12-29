@@ -1362,6 +1362,70 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         out_or_42883 = h_or_42883.evaluate_statement(sql_or_acl, analyze_sql_determinism(sql_or_acl), recover_on_crash=False)
         self.assertEqual(out_or_42883.category, BUG_ERROR_MISMATCH)
 
+        # #265: Undefined AND conjunction order on JOIN where PG throws 42602 (has_column_privilege)
+        # before an always-NULL/FALSE conjunct while YAAP returns 0 rows skips cleanly.
+        sql_join_42602 = (
+            "SELECT NULL FROM rq.type_extremes AS ref_0 INNER JOIN rq.j_left AS ref_1 "
+            "ON ref_1.k >= ref_0.id "
+            "WHERE pg_catalog.has_column_privilege(ref_0.s, ref_0.i2, ref_1.tag) "
+            "AND COALESCE(NULL::float4, NULL::float4) < NULL::float4"
+        )
+        h_265 = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42602", error_msg="invalid name syntax"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_265 = h_265.evaluate_statement(sql_join_42602, analyze_sql_determinism(sql_join_42602), recover_on_crash=False)
+        self.assertEqual(out_265.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_265.bug_status)
+
+        # Must still catch PG 42501 ACL error or 22012 data error vs YAAP OK on plain JOIN!
+        for must_fail_code, must_fail_msg in (
+            ("42501", "permission denied for table t"),
+            ("22012", "division by zero"),
+        ):
+            h_265_fail = self._make_harness(
+                pg_res=SessionResult(ok=False, sqlstate=must_fail_code, error_msg=must_fail_msg),
+                yaap_res=SessionResult(ok=True, rows=[]),
+            )
+            out_265_fail = h_265_fail.evaluate_statement(sql_join_42602, analyze_sql_determinism(sql_join_42602), recover_on_crash=False)
+            self.assertEqual(out_265_fail.category, BUG_ERROR_MISMATCH, must_fail_code)
+
+        # #267: PG regexicsel plan-time 2201B on provably-NULL NULLIF(x, x) ~* pattern skips cleanly,
+        # while non-self NULLIF(a, b) ~* pattern and direct pattern matches still fail.
+        sql_267 = (
+            "SELECT NULL AS c3 FROM pg_catalog.pg_user AS ref_0 "
+            "WHERE NULLIF(ref_0.usename, ref_0.usename) ~* ref_0.passwd"
+        )
+        h_267 = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="2201B", error_msg="invalid regular expression: quantifier operand invalid"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_267 = h_267.evaluate_statement(sql_267, analyze_sql_determinism(sql_267), recover_on_crash=False)
+        self.assertEqual(out_267.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_267.bug_status)
+
+        sql_267_nonself = (
+            "SELECT NULL AS c3 FROM pg_catalog.pg_user AS ref_0 "
+            "WHERE NULLIF(ref_0.usename, ref_0.passwd) ~* ref_0.passwd"
+        )
+        h_267_ns = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="2201B", error_msg="invalid regular expression: quantifier operand invalid"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_267_ns = h_267_ns.evaluate_statement(sql_267_nonself, analyze_sql_determinism(sql_267_nonself), recover_on_crash=False)
+        self.assertEqual(out_267_ns.category, BUG_ERROR_MISMATCH)
+
+        sql_267_direct = (
+            "SELECT NULL AS c3 FROM pg_catalog.pg_user AS ref_0 "
+            "WHERE ref_0.usename ~* ref_0.passwd"
+        )
+        h_267_dir = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="2201B", error_msg="invalid regular expression: quantifier operand invalid"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_267_dir = h_267_dir.evaluate_statement(sql_267_direct, analyze_sql_determinism(sql_267_direct), recover_on_crash=False)
+        self.assertEqual(out_267_dir.category, BUG_ERROR_MISMATCH)
+
 
 class TestClientSideHangWatchdog(unittest.TestCase):
     def test_hard_hung_classification_and_recovery(self) -> None:
