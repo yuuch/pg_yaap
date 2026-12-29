@@ -216,7 +216,7 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 			return false;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(cur);
-			if (join->IsDependent() || cur->children.size() != 2)
+			if (join->IsCorrelated() || cur->children.size() != 2)
 				return false;
 			if (join->join_type == JOIN_INNER)
 			{

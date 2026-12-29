@@ -376,6 +376,9 @@ void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator>& op,
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            if (join->IsCorrelated()) {
+                return;
+            }
             if (join->join_type == JOIN_SINGLE) {
                 if (!join->children.empty()) {
                     ExtractPureOuterPredicatesFromSubtree(join->children[0], outer_tables, extracted);
@@ -579,6 +582,9 @@ void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator>& op,
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            if (join->IsCorrelated()) {
+                return;
+            }
             rewrite_list(join->conditions);
             for (auto& ch : join->children) {
                 UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);

@@ -1049,7 +1049,7 @@ DecorrelateDependentJoin::PushDownJoin(
 	std::vector<std::unique_ptr<Expression>> &lifted_filters)
 {
 	auto *join = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (join->IsDependent() || plan->children.size() != 2) {
+	if (join->IsCorrelated() || plan->children.size() != 2) {
 		return false;
 	}
 
@@ -1173,6 +1173,7 @@ DecorrelateDependentJoin::PushDownJoin(
 		lifted_filters.push_back(std::move(expression));
 	}
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		!join->IsCorrelated() &&
 		join->join_type == JOIN_INNER &&
 		join->conditions.empty()) {
 		auto cross = std::make_unique<LogicalCrossProduct>();

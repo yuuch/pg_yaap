@@ -63,7 +63,7 @@ SubtreeHasReorderableCrossProduct(const LogicalOperator *sub) noexcept
 	if (sub->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto *cj = static_cast<const LogicalComparisonJoin *>(sub);
-		if (!cj->IsDependent() && cj->join_type == JOIN_INNER && sub->children.size() == 2)
+		if (!cj->IsCorrelated() && cj->join_type == JOIN_INNER && sub->children.size() == 2)
 		{
 			return SubtreeHasReorderableCrossProduct(sub->children[0].get()) ||
 				   SubtreeHasReorderableCrossProduct(sub->children[1].get());

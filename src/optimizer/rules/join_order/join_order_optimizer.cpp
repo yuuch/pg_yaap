@@ -45,7 +45,7 @@ NormalizeJoinCardinality(LogicalOperator *plan)
 	if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 		plan->children.size() == 2 && plan->children[0]) {
 		auto *join = static_cast<LogicalComparisonJoin *>(plan);
-		if (!join->IsDependent() && IsSemiOrAntiJoinType(join->join_type)) {
+		if (!join->IsCorrelated() && IsSemiOrAntiJoinType(join->join_type)) {
 			plan->estimated_cardinality =
 				std::min(plan->estimated_cardinality, plan->children[0]->estimated_cardinality);
 		}
@@ -407,7 +407,7 @@ PushSelectiveSemiJoinsDown(
 		plan->children.size() != 2)
 		return plan;
 	auto *semi = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (semi->join_type != JOIN_SEMI || semi->IsDependent() || semi->mark_index.has_value() ||
+	if (semi->join_type != JOIN_SEMI || semi->IsCorrelated() || semi->mark_index.has_value() ||
 		semi->children[0] == nullptr || semi->children[1] == nullptr)
 		return plan;
 
@@ -424,7 +424,7 @@ PushSelectiveSemiJoinsDown(
 		return plan;
 	if (inner_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto *inner = static_cast<LogicalComparisonJoin *>(inner_op);
-		if (inner->join_type != JOIN_INNER || inner->IsDependent())
+		if (inner->join_type != JOIN_INNER || inner->IsCorrelated())
 			return plan;
 	}
 	if (inner_op->children[0] == nullptr || inner_op->children[1] == nullptr)
@@ -1038,7 +1038,7 @@ PushInnerJoinsBelowLeftJoins(
 		return plan;
 	}
 	auto *inner = static_cast<LogicalComparisonJoin *>(plan.get());
-	if (inner->join_type != JOIN_INNER || inner->IsDependent() || inner->conditions.empty() ||
+	if (inner->join_type != JOIN_INNER || inner->IsCorrelated() || inner->conditions.empty() ||
 		!inner->children[0] || !inner->children[1]) {
 		return plan;
 	}
@@ -1057,7 +1057,7 @@ PushInnerJoinsBelowLeftJoins(
 			continue;
 		}
 		auto *left_join = static_cast<LogicalComparisonJoin *>(cand);
-		if (left_join->join_type != JOIN_LEFT || left_join->IsDependent()) {
+		if (left_join->join_type != JOIN_LEFT || left_join->IsCorrelated()) {
 			continue;
 		}
 

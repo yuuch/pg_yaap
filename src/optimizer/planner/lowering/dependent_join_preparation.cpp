@@ -220,7 +220,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 				}
 				const bool single_rhs_safe =
 					j->join_type != JOIN_SINGLE ||
-					(!j->IsDependent() &&
+					(!j->IsCorrelated() &&
 					 IsSubplanProvablyAtMostOneRow(op->children[1].get()) &&
 					 IsSubplanGuaranteedNonThrowing(op->children[1].get(), true));
 				if (!cond_may_throw && single_rhs_safe) {
@@ -483,7 +483,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 					return false;
 			}
 			if (j->join_type == JOIN_SINGLE &&
-				!j->IsDependent() &&
+				!j->IsCorrelated() &&
 				j->conditions.empty() &&
 				IsSubplanProvablyAtMostOneRow(op->children[1].get()) &&
 				IsSubplanGuaranteedNonThrowing(op->children[1].get(), true) &&
@@ -542,7 +542,7 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 			if (node->children.size() != 2 || !node->children[0] || !node->children[1]) {
 				return;
 			}
-			if (j->join_type == JOIN_SINGLE && !j->IsDependent() && !j->mark_index.has_value() && j->conditions.empty()) {
+			if (j->join_type == JOIN_SINGLE && !j->IsCorrelated() && !j->mark_index.has_value() && j->conditions.empty()) {
 				HoistUncorrelatedSingleJoinsFromSpine(node->children[0],
 													  spine_root,
 													  outer_tables,
@@ -573,7 +573,7 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 				}
 				return;
 			}
-			if (j->join_type == JOIN_INNER && !j->IsDependent() && !j->null_aware_mark) {
+			if (j->join_type == JOIN_INNER && !j->IsCorrelated() && !j->null_aware_mark) {
 				HoistUncorrelatedSingleJoinsFromSpine(node->children[0],
 													  spine_root,
 													  outer_tables,
@@ -730,7 +730,7 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			return;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
-			if (j->IsDependent() || op->children.size() != 2) return;
+			if (j->IsCorrelated() || op->children.size() != 2) return;
 			if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,

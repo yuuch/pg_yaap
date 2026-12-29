@@ -153,7 +153,7 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				is_authoritative_empty_gate(j->children[0].get()) ||
 				is_correlated_empty_outer;
 			const bool c1_auth_empty =
-				!j->IsDependent() && is_authoritative_empty_gate(j->children[1].get());
+				!j->IsCorrelated() && is_authoritative_empty_gate(j->children[1].get());
 			if (c0_auth_empty || c1_auth_empty)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get());
@@ -174,7 +174,7 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				is_correlated_empty_outer)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get());
-				if (!j->IsDependent() || is_correlated_empty_outer)
+				if (!j->IsCorrelated() || is_correlated_empty_outer)
 					ForceSubtreeScansEmpty(j->children[1].get());
 				else
 					ForceSubtreeScansEmptyIfSafe(j->children[1].get());

@@ -284,7 +284,7 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 		proj_child->children[0] && proj_child->children[1] &&
 		(proj_child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
 		 (proj_child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		  !static_cast<const LogicalComparisonJoin *>(proj_child)->IsDependent() &&
+		  !static_cast<const LogicalComparisonJoin *>(proj_child)->IsCorrelated() &&
 		  static_cast<const LogicalComparisonJoin *>(proj_child)->join_type == JOIN_INNER)))
 	{
 		proj_over_inner_or_cross = true;

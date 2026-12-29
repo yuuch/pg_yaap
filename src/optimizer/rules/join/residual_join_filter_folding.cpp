@@ -42,7 +42,7 @@ FoldResidualInnerJoinFilters(std::unique_ptr<LogicalOperator> &plan)
 	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		auto *join = static_cast<LogicalComparisonJoin *>(child);
-		if (join->join_type == JOIN_INNER && !join->IsDependent() && !join->null_keys_match)
+		if (join->join_type == JOIN_INNER && !join->IsCorrelated() && !join->null_keys_match)
 		{
 			for (auto &expr : filter->expressions)
 			{

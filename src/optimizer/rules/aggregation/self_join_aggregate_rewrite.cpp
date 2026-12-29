@@ -78,7 +78,8 @@ CollectTransitiveEqualities(const LogicalOperator *op,
 	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto *join = static_cast<const LogicalComparisonJoin *>(op);
-		if (join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI)
+		if (!join->IsCorrelated() &&
+			(join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI))
 		{
 			for (const auto &cond : join->conditions)
 			{
@@ -157,7 +158,7 @@ FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator> &node,
 	if (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && node->children.size() == 2)
 	{
 		auto *join = static_cast<LogicalComparisonJoin *>(node.get());
-		if (join->join_type == JOIN_SEMI && join->conditions.size() == 1)
+		if (!join->IsCorrelated() && join->join_type == JOIN_SEMI && join->conditions.size() == 1)
 		{
 			const BoundColumnRefExpression *lhs = nullptr;
 			const BoundColumnRefExpression *rhs = nullptr;
@@ -419,7 +420,7 @@ TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator> &node, size_t &ne
 		return false;
 	}
 	auto *outer_join = static_cast<LogicalComparisonJoin *>(join_cand);
-	if (outer_join->join_type != JOIN_INNER || outer_join->conditions.size() != 1)
+	if (outer_join->IsCorrelated() || outer_join->join_type != JOIN_INNER || outer_join->conditions.size() != 1)
 		return false;
 	const BoundColumnRefExpression *jlhs = nullptr;
 	const BoundColumnRefExpression *jrhs = nullptr;

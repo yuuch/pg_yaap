@@ -101,7 +101,7 @@ CollectSubtreeEqualities(LogicalOperator *op, EqualitySet &equalities)
 		}
 	} else if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		auto *join = static_cast<LogicalComparisonJoin *>(op);
-		if (!join->IsDependent() && join->join_type == JOIN_INNER) {
+		if (!join->IsCorrelated() && join->join_type == JOIN_INNER) {
 			for (const auto &expression : join->conditions) {
 				ColumnBinding left;
 				ColumnBinding right;

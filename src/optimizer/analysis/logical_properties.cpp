@@ -233,7 +233,7 @@ ChildAncestorMayThrow(const LogicalOperator *op,
 		if (child_idx == 0)
 		{
 			return (j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
-				   !j->IsDependent() &&
+				   !j->IsCorrelated() &&
 				   !IsSubplanGuaranteedNonThrowing(op->children[1].get(), true);
 		}
 		if (child_idx == 1)
@@ -258,7 +258,7 @@ IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 	}
 	const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
 	return sj->join_type == JOIN_SINGLE &&
-		   !sj->IsDependent() &&
+		   !sj->IsCorrelated() &&
 		   !sj->mark_index.has_value() &&
 		   sj->conditions.empty() &&
 		   !SubtreeContainsDelimGet(sj->children[1].get());
@@ -1126,7 +1126,7 @@ DeriveCardinalityBounds(const LogicalOperator *op)
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
-			if (j->IsDependent() || op->children.size() != 2 ||
+			if (j->IsCorrelated() || op->children.size() != 2 ||
 				op->children[0] == nullptr || op->children[1] == nullptr)
 			{
 				return bounds;

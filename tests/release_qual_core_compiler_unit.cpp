@@ -2009,6 +2009,57 @@ TestKernelReviewOptimizerFixes()
 		const auto *ds = static_cast<const yaap::PhysicalDelimScan *>(hj->children[1].get());
 		assert(ds->delim_index.has_value() && ds->delim_index->index == hj->delim_index->index);
 	}
+
+	/* 7. R1 regression: CorrelationMode::DELIM JOIN_SINGLE with LogicalDelimGet on RHS
+	 *    must not be misclassified as an uncorrelated single join by LogicalOptimizer rules
+	 *    (e.g. ScalarAggregateFusion, SingleJoinPlacement, LimitPushdown), preserving
+	 *    CorrelationMode::DELIM and a bound PhysicalDelimScan::delim_index. */
+	{
+		auto outer_g = make_int_get(1, "delim_single_outer", 1);
+		auto dg = std::make_unique<yaap::LogicalDelimGet>(yaap::TableIndex{2});
+		dg->output_names = {"delim_single_outer_c0"};
+		dg->output_types = {LogicalType::Integer()};
+		dg->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+		dg->outer_bindings = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+
+		auto inner_g = make_int_get(3, "delim_single_inner", 1);
+		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+		cp->children.push_back(std::move(dg));
+		cp->children.push_back(std::move(inner_g));
+
+		auto agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{4}, yaap::TableIndex{5});
+		agg->group_names = {"g0"};
+		agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"dg", "delim_single_outer_c0", LogicalType::Integer()));
+		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
+			"count", {}, true, LogicalType::Bigint());
+		agg->aggregate_names = {"cnt"};
+		agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_fn, false, LogicalType::Bigint()));
+		agg->children.push_back(std::move(cp));
+
+		auto delim_single = std::make_unique<yaap::LogicalComparisonJoin>(
+			yaap::JOIN_SINGLE, yaap::CorrelationMode::DELIM);
+		delim_single->correlated_columns = {
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}}};
+		delim_single->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "delim_single_outer", 4, 0, "agg"));
+		delim_single->children.push_back(std::move(outer_g));
+		delim_single->children.push_back(std::move(agg));
+
+		assert(!yaap::IsUncorrelatedSingleJoinLink(delim_single.get()));
+
+		yaap::LogicalOptimizer opt;
+		auto opt_plan = opt.Optimize(std::move(delim_single));
+		assert(opt_plan != nullptr);
+
+		yaap::PhysicalPlanner pp;
+		auto phys = pp.CreatePlan(std::move(opt_plan), nullptr);
+		assert(phys && !phys.Empty());
+	}
 }
 
 static void

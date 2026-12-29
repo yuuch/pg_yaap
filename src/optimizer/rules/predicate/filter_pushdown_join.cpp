@@ -144,7 +144,7 @@ PushJoinConditionFilters(FilterPushdownJoinContext &ctx,
 
 	auto *join = static_cast<LogicalComparisonJoin *>(join_plan.get());
 	SplitConjunctionList(join->conditions);
-	if (join->join_type == JOIN_INNER && !join->IsDependent() && !join->null_keys_match)
+	if (join->join_type == JOIN_INNER && !join->IsCorrelated() && !join->null_keys_match)
 	{
 		join->conditions.erase(
 			std::remove_if(join->conditions.begin(), join->conditions.end(),
