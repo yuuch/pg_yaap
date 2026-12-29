@@ -439,34 +439,35 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 			return LogicalType::Bigint();
 		case yaap::WindowFunctionKind::AVG:
 		{
-			if (!args.empty() && args[0] && args[0]->return_type.IsFloatingPoint())
-				return LogicalType::Double();
 			if (pg_bound_ret.id == LogicalTypeId::VARNUMERIC ||
-				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::VARNUMERIC))
+				(pg_bound_ret.id == LogicalTypeId::DECIMAL &&
+				 !args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::VARNUMERIC))
 				return LogicalType::VarNumeric();
-			const bool is_dec_in =
-				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL);
-			const int8_t in_scale = is_dec_in ? args[0]->return_type.scale : int8_t{0};
-			const int in_prec = is_dec_in ? static_cast<int>(args[0]->return_type.precision) : 0;
-			const int8_t out_scale = yaap::core::ComputeAvgDecimalScale(
-				in_prec, static_cast<int>(in_scale), is_dec_in);
-			return LogicalType::Decimal(38, out_scale);
+			if (pg_bound_ret.id == LogicalTypeId::DECIMAL)
+			{
+				const bool is_dec_in =
+					(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL);
+				const int8_t in_scale = is_dec_in ? args[0]->return_type.scale : int8_t{0};
+				const int in_prec = is_dec_in ? static_cast<int>(args[0]->return_type.precision) : 0;
+				const int8_t out_scale = yaap::core::ComputeAvgDecimalScale(
+					in_prec, static_cast<int>(in_scale), is_dec_in);
+				return LogicalType::Decimal(38, out_scale);
+			}
+			return pg_bound_ret;
 		}
 		case yaap::WindowFunctionKind::SUM:
 		{
-			if (!args.empty() && args[0])
+			if ((pg_bound_ret.id == LogicalTypeId::DECIMAL ||
+				 pg_bound_ret.id == LogicalTypeId::VARNUMERIC) &&
+				!args.empty() && args[0])
 			{
 				const LogicalType &arg_lt = args[0]->return_type;
 				if (arg_lt.id == LogicalTypeId::VARNUMERIC)
 					return LogicalType::VarNumeric();
-				if (arg_lt.IsFloatingPoint())
-					return LogicalType::Double();
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
 					return LogicalType::Decimal(38, arg_lt.scale);
 				if (arg_lt.id == LogicalTypeId::BIGINT)
 					return LogicalType::Decimal(38, 0);
-				if (arg_lt.IsIntegral() && pg_bound_ret.IsIntegral())
-					return LogicalType::Bigint();
 			}
 			return pg_bound_ret;
 		}
@@ -874,6 +875,14 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				wnode.args.push_back(std::move(arg_expr));
 			}
 			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
+			if ((kind == yaap::WindowFunctionKind::SUM ||
+				 kind == yaap::WindowFunctionKind::AVG) &&
+				(wnode.args.size() != 1 || !wnode.args[0] ||
+				 !yaap::IsWindowSumAvgSupportedArgType(wnode.args[0]->return_type)))
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported window function argument type for: " + function_name);
+			}
 			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
 
 			bool duplicate = false;

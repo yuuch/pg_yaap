@@ -1266,6 +1266,102 @@ def main() -> int:
             require_yaap=True,
         )
 
+        # R7: Nightly SQLsmith run 52499328693 optimizer/binder invariant regressions
+        r7_setup = cluster.exec_sql(
+            """
+            CREATE TABLE reg_r7_dec (id INT, d12 NUMERIC(12, 2), d10 NUMERIC(10, 2), f4 FLOAT4);
+            INSERT INTO reg_r7_dec VALUES
+                (1, 1.25, 0.50, 1.5),
+                (2, 'NaN'::numeric(12, 2), 2.25, 2.25),
+                (3, NULL, NULL, NULL);
+            CREATE VIEW reg_r7_join_view AS
+                SELECT l.k, r.v FROM reg_r6_oj_l l LEFT JOIN reg_r6_oj_r r ON l.k = r.k;
+            """
+        )
+        if not r7_setup.ok:
+            raise AssertionError(f"R7 setup failed: {r7_setup.stderr}")
+
+        for num_mode in ("strict", "bounded"):
+            r7_guc = f"{verify_guc}\nSET pg_yaap.numeric_mode = '{num_mode}';"
+
+            # R7-1: Window SUM(float4) returns float4 (Real), not Double, across subquery refs
+            assert_diff_equal(
+                cluster,
+                f"R7-1A_window_sum_float4_subquery_filter_{num_mode}",
+                "SELECT s.c2 FROM ("
+                "  SELECT pg_catalog.sum(f4) OVER () AS c2 FROM reg_r7_dec"
+                ") AS s WHERE s.c2 IS NOT NULL ORDER BY 1;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                f"R7-1B_window_sum_float4_null_subquery_window_order_{num_mode}",
+                "SELECT s.c0, COUNT(*) OVER (ORDER BY s.c0) FROM ("
+                "  SELECT pg_catalog.sum(CAST(NULL AS float4)) OVER () AS c0 FROM reg_r7_dec"
+                ") AS s ORDER BY 1, 2;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+
+            # R7-2: Window AVG(interval) preserves PG Interval return type (never Decimal)
+            assert_diff_equal(
+                cluster,
+                f"R7-2_window_avg_interval_lateral_{num_mode}",
+                "SELECT NULL AS c0 FROM ("
+                "  SELECT pg_catalog.avg(CAST(NULL AS interval)) OVER () AS c0"
+                ") AS subq_1, LATERAL (SELECT subq_1.c0 AS c2) AS subq_2;",
+                extra_gucs=r7_guc,
+                require_yaap=False,
+            )
+
+            # R7-3: CASE/COALESCE folding across different-precision same-scale DECIMALs
+            #       preserves producer binding type & DECIMAL special values (NaN)
+            assert_diff_equal(
+                cluster,
+                f"R7-3A_case_exists_false_dec_precision_and_nan_{num_mode}",
+                "SELECT id, (CASE WHEN EXISTS (SELECT WHERE NULL) THEN NULL ELSE d12 END) + 1.00::numeric(10, 2) AS v "
+                "FROM reg_r7_dec ORDER BY id;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                f"R7-3B_case_constant_fold_two_dec_precisions_{num_mode}",
+                "SELECT id, CASE WHEN (CAST(NULL AS int) = 1) THEN d10 ELSE d12 END AS v "
+                "FROM reg_r7_dec ORDER BY id;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                f"R7-3C_values_mixed_precision_same_scale_dec_{num_mode}",
+                "SELECT x FROM (VALUES (1.23::numeric(5, 2)), (123456.78::numeric(10, 2))) AS v(x) ORDER BY x;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+
+            # R7-4: SemiJoinSimplification unused LogicalProjection over simplified view joins
+            assert_diff_equal(
+                cluster,
+                f"R7-4A_semi_join_unused_view_proj_{num_mode}",
+                "SELECT id FROM reg_r7_dec d WHERE EXISTS ("
+                "  SELECT FROM reg_r7_join_view v WHERE d.id <= d.id"
+                ") ORDER BY id;",
+                extra_gucs=r7_guc,
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                f"R7-4B_semi_join_catalog_view_exists_{num_mode}",
+                "SELECT NULL AS c3 FROM pg_catalog.pg_type AS sample_0 WHERE EXISTS ("
+                "  SELECT FROM information_schema.view_table_usage AS ref_0 "
+                "  WHERE sample_0.typdefault ~<=~ sample_0.typdefault"
+                ");",
+                extra_gucs=r7_guc,
+                require_yaap=False,
+            )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

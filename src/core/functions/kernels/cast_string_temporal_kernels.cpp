@@ -952,6 +952,8 @@ CastReinterpretFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 				writer.Write(row, in_const ? ic : ReadIntFromOperandRow(arena, in_op, row));
 				out_v->set_valid(row);
 			});
+			if (step.out.type.id == LogicalTypeId::DECIMAL)
+				arena.SetDecimalMayHaveSpecial(step.out.slot, arena.DecimalMayHaveSpecial(in_op.slot));
 			return;
 		}
 		case PhysicalType::INT128:
@@ -970,6 +972,8 @@ CastReinterpretFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 				op128[row] = in_const ? ic128 : (ip128 != nullptr ? ip128[row] : ReadWideFromOperand(arena, in_op, row));
 				out_v->set_valid(row);
 			});
+			if (step.out.type.id == LogicalTypeId::DECIMAL)
+				arena.SetDecimalMayHaveSpecial(step.out.slot, arena.DecimalMayHaveSpecial(in_op.slot));
 			return;
 		}
 		case PhysicalType::FLOAT32:

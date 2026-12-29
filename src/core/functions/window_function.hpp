@@ -1,5 +1,7 @@
 #pragma once
 
+#include "types/logical_type.hpp"
+
 #include <cstdint>
 
 namespace yaap {
@@ -24,5 +26,24 @@ enum class WindowFunctionKind : uint8_t {
 	PERCENT_RANK,
 	CUME_DIST,
 };
+
+inline constexpr bool
+IsWindowSumAvgSupportedArgType(const core::LogicalType &lt) noexcept
+{
+	switch (lt.id)
+	{
+		case core::LogicalTypeId::SMALLINT:
+		case core::LogicalTypeId::INTEGER:
+		case core::LogicalTypeId::BIGINT:
+		case core::LogicalTypeId::HUGEINT:
+		case core::LogicalTypeId::UINTEGER:
+		case core::LogicalTypeId::REAL:
+		case core::LogicalTypeId::DOUBLE:
+		case core::LogicalTypeId::DECIMAL:
+			return true;
+		default:
+			return false;
+	}
+}
 
 }  // namespace yaap

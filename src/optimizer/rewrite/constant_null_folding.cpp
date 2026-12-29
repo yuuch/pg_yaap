@@ -1,4 +1,5 @@
 #include "optimizer/rewrite/constant_null_folding.hpp"
+#include "functions/function_registry.hpp"
 #include "types/varnumeric_compare.hpp"
 
 #include "optimizer/analysis/binding_analysis.hpp"
@@ -161,6 +162,7 @@ CanAdoptFoldedReturnType(const core::LogicalType &src, const core::LogicalType &
 	return src.id == core::LogicalTypeId::DECIMAL &&
 		   dst.id == core::LogicalTypeId::DECIMAL &&
 		   src.scale == dst.scale &&
+		   dst.precision >= src.precision &&
 		   src.collation_tag == dst.collation_tag &&
 		   src.capabilities == dst.capabilities &&
 		   src.flags == dst.flags;
@@ -175,11 +177,43 @@ MakeFoldedConst(core::Value v)
 void
 AdoptFoldedReturnType(std::unique_ptr<Expression> &e, const core::LogicalType &dst)
 {
-	if (!e || !dst.IsValid())
+	if (!e || !dst.IsValid() || e->return_type.ExactEquals(dst))
 		return;
-	e->return_type = dst;
 	if (e->type == ExpressionType::BOUND_CONSTANT)
+	{
+		e->return_type = dst;
 		static_cast<BoundConstantExpression *>(e.get())->val.SetType(dst);
+		return;
+	}
+	if (e->type == ExpressionType::BOUND_CAST)
+	{
+		auto *cast = static_cast<BoundCastExpression *>(e.get());
+		if (cast->bound_fn.IsNative() &&
+			cast->bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret &&
+			cast->child != nullptr)
+		{
+			if (cast->child->return_type.ExactEquals(dst))
+			{
+				e = std::move(cast->child);
+				return;
+			}
+			if (CanAdoptFoldedReturnType(cast->child->return_type, dst))
+			{
+				cast->return_type = dst;
+				cast->bound_fn.signature.return_type = dst;
+				return;
+			}
+		}
+	}
+	const core::LogicalType src = e->return_type;
+	core::BoundFunction bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		core::NativeKernelId::kCastReinterpret,
+		"cast",
+		{src},
+		dst,
+		core::KernelBindData::None());
+	e = std::make_unique<BoundCastExpression>(
+		std::move(e), dst, std::move(bf), /*try_cast=*/false);
 }
 
 bool
