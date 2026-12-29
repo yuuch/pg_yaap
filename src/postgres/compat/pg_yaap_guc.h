@@ -4,6 +4,7 @@
 #ifndef __cplusplus
 #include <stdbool.h>
 #endif
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,7 +59,13 @@ extern int pg_yaap_trace_mode;
 extern char *pg_yaap_trace_output_dir;
 extern int pg_yaap_memory_limit_mb;
 extern int pg_yaap_global_memory_limit_mb;
+extern bool pg_yaap_verify_optimizer;
+extern char *pg_yaap_disabled_optimizers;
 extern char pg_yaap_bgworker_library_path[];
+
+bool pg_yaap_validate_disabled_optimizers_csv(const char *csv,
+											  char *err_token_buf,
+											  size_t err_token_buf_len);
 
 bool pg_yaap_debug_hooks_enabled(void);
 bool pg_yaap_debug_path_enabled(void);

@@ -1,5 +1,6 @@
 #include "optimizer/planner/logical_planner.hpp"
 
+#include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <map>
 #include <set>
+#include <string>
 #include <utility>
 
 namespace yaap {
@@ -24,6 +26,20 @@ namespace {
 
 constexpr size_t MAX_PLANNER_NORMALIZATION_ROUNDS = 8;
 constexpr size_t MAX_SUBQUERY_CLEANUP_ITERATIONS = 8;
+
+const char *
+PlannerPassName(PlannerPass pass) noexcept
+{
+	switch (pass) {
+		case PlannerPass::DECORRELATE_DEPENDENT_JOIN:
+			return "LogicalPlanner::DECORRELATE_DEPENDENT_JOIN";
+		case PlannerPass::EXISTS_STYLE_MARK_CLEANUP:
+			return "LogicalPlanner::EXISTS_STYLE_MARK_CLEANUP";
+		case PlannerPass::REDUNDANT_DELIM_CLEANUP:
+			return "LogicalPlanner::REDUNDANT_DELIM_CLEANUP";
+	}
+	return "LogicalPlanner::UNKNOWN";
+}
 
 bool
 SubtreeHasUnresolvedDependentJoin(const LogicalOperator *op) noexcept
@@ -61,14 +77,19 @@ LogicalPlanner::RunPass(PlannerPass pass,
 		case PlannerPass::DECORRELATE_DEPENDENT_JOIN: {
 			DecorrelateDependentJoin decorrelate_dependent_join(stats_provider_);
 			plan = decorrelate_dependent_join.Optimize(std::move(plan), &changed);
-			return;
+			break;
 		}
 		case PlannerPass::EXISTS_STYLE_MARK_CLEANUP:
 			plan = NormalizeExistsStyleMarkJoins(std::move(plan), &changed);
-			return;
+			break;
 		case PlannerPass::REDUNDANT_DELIM_CLEANUP:
 			plan = CleanupRedundantDelimJoins(std::move(plan), &changed);
-			return;
+			break;
+	}
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.allow_dependent_joins = true;
+		VerifyLogicalPlan(*plan, PlannerPassName(pass), opts);
 	}
 }
 
@@ -89,6 +110,11 @@ LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
 		OptimizerTraceLog("yaap: logical-planner subquery cleanup reached iteration cap (" +
 						  std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + ")");
 	}
+	if (verify_plan_) {
+		throw InternalPlanInvariantException(
+			"LogicalPlanner::RunSubqueryCleanupLoop did not converge within " +
+			std::to_string(MAX_SUBQUERY_CLEANUP_ITERATIONS) + " iterations");
+	}
 }
 
 std::unique_ptr<LogicalOperator>
@@ -96,6 +122,12 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 {
 	if (!plan) {
 		return nullptr;
+	}
+
+	if (ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.allow_dependent_joins = true;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::Input", opts);
 	}
 
 	/*
@@ -143,14 +175,26 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 			break;
 		}
 	}
-	if (!converged && OptimizerTraceEnabled()) {
-		OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
-						  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
+	if (!converged) {
+		if (OptimizerTraceEnabled()) {
+			OptimizerTraceLog("yaap: logical-planner normalization reached round cap (" +
+							  std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + ")");
+		}
+		if (verify_plan_) {
+			throw InternalPlanInvariantException(
+				"LogicalPlanner::Normalize did not converge within " +
+				std::to_string(MAX_PLANNER_NORMALIZATION_ROUNDS) + " rounds");
+		}
 	}
 	plan = PruneUnusedColumnsInPlan(std::move(plan));
 	if (SubtreeHasUnresolvedDependentJoin(plan.get())) {
 		throw UnsupportedQueryException(
 			"Unsupported query shape: un-decorrelated dependent join after logical normalization");
+	}
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.allow_dependent_joins = false;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::Normalize", opts);
 	}
 	return plan;
 }

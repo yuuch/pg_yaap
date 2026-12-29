@@ -46,6 +46,7 @@
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
@@ -3552,7 +3553,14 @@ TestSqlsmithRun49334757102Remediation()
 		pen_semi->children.push_back(std::move(semi_l));
 		pen_semi->children.push_back(std::move(pass_proj));
 
-		auto out_pen = sjs.Optimize(normalizer.Normalize(std::move(pen_semi)));
+		/*
+		 * Note: `pen_semi` deliberately constructs a synthetic penetrating
+		 * binding `(21, 0)` across `pass_proj` to exercise SemiJoinSimplification's
+		 * defensive `BoundUnusedDuplicateInsensitiveBranches` guard; bypass
+		 * `LogicalPlanner::Normalize` so `VerifyLogicalPlan` doesn't reject the
+		 * intentionally malformed projection boundary.
+		 */
+		auto out_pen = sjs.Optimize(std::move(pen_semi));
 		assert(out_pen != nullptr);
 		bool used_branch_bounded = false;
 		bool unused_branch_bounded = false;
@@ -9351,6 +9359,221 @@ TestOptimizerAuditReviews1And2Remediation()
 	}
 }
 
+void
+TestOptimizerVerificationAndPassControls()
+{
+	using yaap::ColumnBinding;
+	using yaap::ColumnTypeInfo;
+	using yaap::InternalPlanInvariantException;
+	using yaap::LogicalComparisonJoin;
+	using yaap::LogicalCTERef;
+	using yaap::LogicalDelimGet;
+	using yaap::LogicalDependentJoin;
+	using yaap::LogicalGet;
+	using yaap::LogicalMaterializedCTE;
+	using yaap::LogicalOperator;
+	using yaap::LogicalOperatorType;
+	using yaap::LogicalOptimizer;
+	using yaap::LogicalPlanVerifyOptions;
+	using yaap::LogicalProjection;
+	using yaap::OptimizerPass;
+	using yaap::OptimizerPassBit;
+	using yaap::OptimizerPassName;
+	using yaap::ParseDisabledOptimizers;
+	using yaap::ProjectionIndex;
+	using yaap::TableIndex;
+	using yaap::VerifyLogicalPlan;
+	using yaap::core::LogicalType;
+
+	auto make_get = [](size_t tid, const char *tname, size_t ncols = 2) {
+		auto g = std::make_unique<LogicalGet>(
+			TableIndex{tid}, 1000u + static_cast<unsigned int>(tid), tname);
+		g->SetBaseCardinality(5000);
+		for (size_t i = 0; i < ncols; ++i) {
+			g->output_names.push_back("c" + std::to_string(i));
+			g->output_types.push_back(ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(ProjectionIndex{i});
+		}
+		return g;
+	};
+
+	auto expect_verify_throws = [](const LogicalOperator &op,
+								   const LogicalPlanVerifyOptions &opts = {}) {
+		bool threw = false;
+		try {
+			VerifyLogicalPlan(op, "unit_test", opts);
+		} catch (const InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	};
+
+	/* 1. Valid plan passes VerifyLogicalPlan cleanly */
+	{
+		auto g = make_get(1, "t1", 2);
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj->output_names = {"c0"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t1", "c0", LogicalType::Integer()));
+		proj->children.push_back(std::move(g));
+		VerifyLogicalPlan(*proj, "valid_proj");
+	}
+
+	/* 2. Duplicate TableIndex rejected */
+	{
+		auto j = std::make_unique<LogicalComparisonJoin>(yaap::JOIN_INNER);
+		j->children.push_back(make_get(10, "t_left", 1));
+		j->children.push_back(make_get(10, "t_right", 1));
+		expect_verify_throws(*j);
+	}
+
+	/* 3. Unresolved BoundColumnRefExpression rejected */
+	{
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{21});
+		proj->output_names = {"bad"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{999}, ProjectionIndex{0}}, "ghost", "c0", LogicalType::Integer()));
+		proj->children.push_back(make_get(20, "t20", 1));
+		expect_verify_throws(*proj);
+	}
+
+	/* 4. Type mismatch rejected when check_types=true, allowed when check_types=false */
+	{
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{31});
+		proj->output_names = {"wrong_type"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{30}, ProjectionIndex{0}}, "t30", "c0", LogicalType::Varchar()));
+		proj->children.push_back(make_get(30, "t30", 1));
+		expect_verify_throws(*proj);
+
+		LogicalPlanVerifyOptions relaxed;
+		relaxed.check_types = false;
+		VerifyLogicalPlan(*proj, "type_mismatch_relaxed", relaxed);
+	}
+
+	/* 5. Out-of-scope LogicalCTERef and width-mismatched LogicalCTERef rejected */
+	{
+		auto orphan_cte = std::make_unique<LogicalCTERef>(
+			TableIndex{40}, TableIndex{400}, "missing_cte");
+		orphan_cte->output_names = {"c0"};
+		orphan_cte->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		expect_verify_throws(*orphan_cte);
+
+		auto mat = std::make_unique<LogicalMaterializedCTE>(TableIndex{41}, "cte_w");
+		auto def_get = make_get(42, "cte_src", 1);
+		mat->output_bindings = {ColumnBinding{TableIndex{42}, ProjectionIndex{0}}};
+		mat->output_names = {"c0"};
+		auto bad_ref = std::make_unique<LogicalCTERef>(TableIndex{43}, TableIndex{41}, "cte_w");
+		bad_ref->output_names = {"c0", "c1"};
+		bad_ref->output_types = {ColumnTypeInfo{LogicalType::Integer()},
+								 ColumnTypeInfo{LogicalType::Integer()}};
+		mat->children.push_back(std::move(def_get));
+		mat->children.push_back(std::move(bad_ref));
+		expect_verify_throws(*mat);
+	}
+
+	/* 6. Orphan LogicalDelimGet rejected */
+	{
+		auto delim = std::make_unique<LogicalDelimGet>(TableIndex{50});
+		delim->correlated_columns = {ColumnBinding{TableIndex{50}, ProjectionIndex{0}}};
+		delim->output_names = {"c0"};
+		delim->output_types = {LogicalType::Integer()};
+		expect_verify_throws(*delim);
+	}
+
+	/* 7. Unresolved LogicalDependentJoin rejected by default, allowed with allow_dependent_joins=true */
+	{
+		auto dep = std::make_unique<LogicalDependentJoin>(yaap::JOIN_LEFT);
+		dep->children.push_back(make_get(60, "outer_t", 1));
+		dep->children.push_back(make_get(61, "inner_t", 1));
+		expect_verify_throws(*dep);
+
+		LogicalPlanVerifyOptions allow_dep;
+		allow_dep.allow_dependent_joins = true;
+		VerifyLogicalPlan(*dep, "allow_dep_join", allow_dep);
+	}
+
+	/* 8. ParseDisabledOptimizers: valid names, aliases, case/whitespace, and invalid tokens */
+	{
+		uint64_t mask = 0;
+		std::string err;
+
+		assert(ParseDisabledOptimizers("", mask, err) && mask == 0);
+		assert(ParseDisabledOptimizers("  none , NONE ", mask, err) && mask == 0);
+		assert(ParseDisabledOptimizers("all", mask, err) && mask == yaap::kAllOptimizerPassesMask);
+		assert(ParseDisabledOptimizers("  CSE , Join_Order ", mask, err));
+		assert(mask == (OptimizerPassBit(OptimizerPass::COMMON_SUBPLAN_ELIMINATION) |
+						OptimizerPassBit(OptimizerPass::JOIN_ORDER)));
+
+		for (uint8_t i = 0; i < static_cast<uint8_t>(OptimizerPass::COUNT); ++i) {
+			const auto p = static_cast<OptimizerPass>(i);
+			const char *name = OptimizerPassName(p);
+			assert(name != nullptr && name[0] != '\0');
+			uint64_t single = 0;
+			assert(ParseDisabledOptimizers(name, single, err));
+			assert(single == OptimizerPassBit(p));
+		}
+
+		assert(!ParseDisabledOptimizers("filter_pushdown, bogus_pass", mask, err));
+		assert(err == "bogus_pass");
+	}
+
+	/* 9. LogicalOptimizer respects disabled_passes bitmask (e.g. REMOVE_UNUSED_COLUMNS & ALL) */
+	{
+		auto build_unused_col_plan = [&]() {
+			auto g = make_get(70, "t70", 2);
+			auto proj = std::make_unique<LogicalProjection>(TableIndex{71});
+			proj->output_names = {"c0"};
+			proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{70}, ProjectionIndex{0}},
+				"t70", "c0", LogicalType::Integer()));
+			proj->children.push_back(std::move(g));
+			return proj;
+		};
+
+		/* With REMOVE_UNUSED_COLUMNS enabled, c1 is pruned from LogicalGet */
+		LogicalOptimizer opt_default(nullptr, nullptr, /*disabled_passes=*/0, /*verify_plan=*/true);
+		auto pruned = opt_default.Optimize(build_unused_col_plan());
+		assert(pruned != nullptr);
+		const LogicalGet *pruned_get = nullptr;
+		for (const LogicalOperator *cur = pruned.get(); cur != nullptr;
+			 cur = cur->children.empty() ? nullptr : cur->children[0].get()) {
+			if (cur->type == LogicalOperatorType::LOGICAL_GET) {
+				pruned_get = static_cast<const LogicalGet *>(cur);
+				break;
+			}
+		}
+		assert(pruned_get != nullptr && pruned_get->projected_columns.size() == 1);
+
+		/* With REMOVE_UNUSED_COLUMNS disabled, both columns remain in LogicalGet */
+		LogicalOptimizer opt_no_ruc(nullptr, nullptr,
+									OptimizerPassBit(OptimizerPass::REMOVE_UNUSED_COLUMNS),
+									/*verify_plan=*/true);
+		auto unpruned = opt_no_ruc.Optimize(build_unused_col_plan());
+		assert(unpruned != nullptr);
+		const LogicalGet *unpruned_get = nullptr;
+		for (const LogicalOperator *cur = unpruned.get(); cur != nullptr;
+			 cur = cur->children.empty() ? nullptr : cur->children[0].get()) {
+			if (cur->type == LogicalOperatorType::LOGICAL_GET) {
+				unpruned_get = static_cast<const LogicalGet *>(cur);
+				break;
+			}
+		}
+		assert(unpruned_get != nullptr && unpruned_get->projected_columns.size() == 2);
+
+		/* With kAllOptimizerPassesMask, all passes are skipped and plan still verifies */
+		LogicalOptimizer opt_all_off(nullptr, nullptr,
+									 yaap::kAllOptimizerPassesMask,
+									 /*verify_plan=*/true);
+		auto untouched = opt_all_off.Optimize(build_unused_col_plan());
+		assert(untouched != nullptr);
+		assert(untouched->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(untouched->children.size() == 1 &&
+			   untouched->children[0]->type == LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const LogicalGet *>(untouched->children[0].get())->projected_columns.size() == 2);
+	}
+}
+
 }  // namespace
 
 int
@@ -9385,6 +9608,7 @@ main()
 	TestTpcdsQ14AndQ23OptimizerFixes();
 	TestSqlsmithRun52136697312Remediation();
 	TestOptimizerAuditReviews1And2Remediation();
+	TestOptimizerVerificationAndPassControls();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

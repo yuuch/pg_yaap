@@ -1,5 +1,6 @@
 #include "optimizer/rules/logical_optimizer.hpp"
 
+#include "optimizer/analysis/logical_plan_verifier.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
 #include "optimizer/rules/aggregation/eager_aggregation.hpp"
@@ -27,6 +28,7 @@
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <utility>
 
@@ -156,6 +158,127 @@ PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_prun
 
 }  // namespace
 
+const char *
+OptimizerPassName(OptimizerPass pass) noexcept
+{
+	switch (pass) {
+		case OptimizerPass::CONSTANT_SIMPLIFICATION:
+			return "constant_simplification";
+		case OptimizerPass::MARK_JOIN_SIMPLIFICATION:
+			return "mark_join_simplification";
+		case OptimizerPass::OUTER_JOIN_SIMPLIFICATION:
+			return "outer_join_simplification";
+		case OptimizerPass::JOIN_PREDICATE_EXTRACTION:
+			return "join_predicate_extraction";
+		case OptimizerPass::FILTER_PUSHDOWN:
+			return "filter_pushdown";
+		case OptimizerPass::ONETIME_GATE_EXTRACTION:
+			return "onetime_gate_extraction";
+		case OptimizerPass::SINGLE_JOIN_PLACEMENT:
+			return "single_join_placement";
+		case OptimizerPass::EMPTY_RESULT_PULLUP:
+			return "empty_result_pullup";
+		case OptimizerPass::PREDICATE_PROPAGATION:
+			return "predicate_propagation";
+		case OptimizerPass::WINDOW_RANK_PUSHDOWN:
+			return "window_rank_pushdown";
+		case OptimizerPass::SCAN_FILTER_FOLDING:
+			return "scan_filter_folding";
+		case OptimizerPass::REMOVE_UNUSED_COLUMNS:
+			return "remove_unused_columns";
+		case OptimizerPass::EMPTY_PROJECTION_ELIMINATION:
+			return "empty_projection_elimination";
+		case OptimizerPass::SEMI_JOIN_SIMPLIFICATION:
+			return "semi_join_simplification";
+		case OptimizerPass::JOIN_ORDER:
+			return "join_order";
+		case OptimizerPass::EAGER_AGGREGATION:
+			return "eager_aggregation";
+		case OptimizerPass::SCALAR_AGGREGATE_FUSION:
+			return "scalar_aggregate_fusion";
+		case OptimizerPass::CORRELATED_AGGREGATE_REUSE:
+			return "correlated_aggregate_reuse";
+		case OptimizerPass::SELF_JOIN_AGGREGATE_REWRITE:
+			return "self_join_aggregate_rewrite";
+		case OptimizerPass::COMMON_SUBPLAN_ELIMINATION:
+			return "common_subplan_elimination";
+		case OptimizerPass::LIMIT_PUSHDOWN:
+			return "limit_pushdown";
+		case OptimizerPass::RESIDUAL_JOIN_FILTER_FOLDING:
+			return "residual_join_filter_folding";
+		case OptimizerPass::PREDICATE_ORDERING:
+			return "predicate_ordering";
+		case OptimizerPass::COUNT:
+			break;
+	}
+	return "unknown";
+}
+
+bool
+ParseDisabledOptimizers(std::string_view csv,
+						uint64_t &out_mask,
+						std::string &err_token)
+{
+	out_mask = 0;
+	err_token.clear();
+
+	size_t pos = 0;
+	while (pos < csv.size()) {
+		size_t comma = csv.find(',', pos);
+		if (comma == std::string_view::npos) {
+			comma = csv.size();
+		}
+		std::string_view raw = csv.substr(pos, comma - pos);
+		pos = comma + 1;
+
+		size_t start = 0;
+		while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+			++start;
+		}
+		size_t end = raw.size();
+		while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+			--end;
+		}
+		if (start == end) {
+			continue;
+		}
+
+		std::string tok;
+		tok.reserve(end - start);
+		for (size_t i = start; i < end; ++i) {
+			tok.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i]))));
+		}
+
+		if (tok == "all") {
+			out_mask = kAllOptimizerPassesMask;
+			continue;
+		}
+		if (tok == "none") {
+			continue;
+		}
+		if (tok == "cse") {
+			out_mask |= OptimizerPassBit(OptimizerPass::COMMON_SUBPLAN_ELIMINATION);
+			continue;
+		}
+
+		bool matched = false;
+		for (uint8_t idx = 0; idx < static_cast<uint8_t>(OptimizerPass::COUNT); ++idx) {
+			const auto pass = static_cast<OptimizerPass>(idx);
+			if (tok == OptimizerPassName(pass)) {
+				out_mask |= OptimizerPassBit(pass);
+				matched = true;
+				break;
+			}
+		}
+		if (!matched) {
+			err_token = std::move(tok);
+			out_mask = 0;
+			return false;
+		}
+	}
+	return true;
+}
+
 void
 LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 							   OptimizerRule &rule,
@@ -164,7 +287,13 @@ LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 	if (!plan || rule.Pass() != pass) {
 		return;
 	}
+	if ((disabled_passes_ & OptimizerPassBit(pass)) != 0) {
+		return;
+	}
 	plan = rule.Optimize(std::move(plan));
+	if (plan && ShouldVerify()) {
+		VerifyLogicalPlan(*plan, OptimizerPassName(pass));
+	}
 }
 
 std::unique_ptr<LogicalOperator>
@@ -172,6 +301,16 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 {
 	if (!plan) {
 		return nullptr;
+	}
+
+	if (ShouldVerify()) {
+		VerifyLogicalPlan(*plan, "LogicalOptimizer::Input");
+	}
+
+	if ((disabled_passes_ & kAllOptimizerPassesMask) == kAllOptimizerPassesMask) {
+		CardinalityEstimator cardinality_estimator(stats_provider_);
+		cardinality_estimator.Estimate(*plan);
+		return plan;
 	}
 
 	/*

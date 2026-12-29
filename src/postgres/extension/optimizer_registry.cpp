@@ -313,7 +313,20 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		using Clock = std::chrono::steady_clock;
 		const auto t_log_start = Clock::now();
 		const auto &stats_provider = yaap::postgres::PgStatsProvider::Instance();
-		yaap::LogicalPlanner logical_planner(&stats_provider);
+		const bool verify_optimizer = pg_yaap_verify_optimizer;
+		uint64_t disabled_passes = 0;
+		if (pg_yaap_disabled_optimizers != nullptr && pg_yaap_disabled_optimizers[0] != '\0')
+		{
+			std::string bad_tok;
+			if (!yaap::ParseDisabledOptimizers(pg_yaap_disabled_optimizers, disabled_passes, bad_tok))
+			{
+				std::snprintf(error_buf, error_buf_len,
+							  "pg_yaap: invalid pg_yaap.disabled_optimizers token: %s",
+							  bad_tok.c_str());
+				return BuildPlanOutcome::FATAL_ERROR;
+			}
+		}
+		yaap::LogicalPlanner logical_planner(&stats_provider, verify_optimizer);
 		logical_plan = logical_planner.Normalize(std::move(logical_plan));
 		if (!logical_plan)
 		{
@@ -325,7 +338,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		std::unique_ptr<yaap::LogicalOperator> optimized_plan;
 		{
 			yaap::postgres::PgPartitionPruner partition_pruner(type_registry);
-			yaap::LogicalOptimizer logical_optimizer(&stats_provider, &partition_pruner);
+			yaap::LogicalOptimizer logical_optimizer(
+				&stats_provider, &partition_pruner, disabled_passes, verify_optimizer);
 			optimized_plan = logical_optimizer.Optimize(std::move(logical_plan));
 		}
 		if (!optimized_plan)
@@ -474,6 +488,24 @@ TryBuildOptimizerPlanCpp(Query *parse,
 }  // namespace pg_yaap
 
 extern "C" {
+
+bool
+pg_yaap_validate_disabled_optimizers_csv(const char *csv,
+										 char *err_token_buf,
+										 size_t err_token_buf_len)
+{
+	if (err_token_buf != nullptr && err_token_buf_len > 0)
+		err_token_buf[0] = '\0';
+	if (csv == nullptr || csv[0] == '\0')
+		return true;
+	uint64_t mask = 0;
+	std::string bad_token;
+	if (yaap::ParseDisabledOptimizers(csv, mask, bad_token))
+		return true;
+	if (err_token_buf != nullptr && err_token_buf_len > 0)
+		std::snprintf(err_token_buf, err_token_buf_len, "%s", bad_token.c_str());
+	return false;
+}
 
 bool
 pg_yaap_try_build_optimizer_plan(Query *parse,

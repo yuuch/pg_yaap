@@ -1,13 +1,16 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace yaap {
 
 class LogicalOperator;
 
-enum class OptimizerPass {
-	CONSTANT_SIMPLIFICATION,
+enum class OptimizerPass : uint8_t {
+	CONSTANT_SIMPLIFICATION = 0,
 	MARK_JOIN_SIMPLIFICATION,
 	OUTER_JOIN_SIMPLIFICATION,
 	JOIN_PREDICATE_EXTRACTION,
@@ -29,8 +32,30 @@ enum class OptimizerPass {
 	COMMON_SUBPLAN_ELIMINATION,
 	LIMIT_PUSHDOWN,
 	RESIDUAL_JOIN_FILTER_FOLDING,
-	PREDICATE_ORDERING
+	PREDICATE_ORDERING,
+	COUNT
 };
+
+constexpr uint64_t
+OptimizerPassBit(OptimizerPass pass) noexcept
+{
+	return uint64_t{1} << static_cast<uint8_t>(pass);
+}
+
+constexpr uint64_t kAllOptimizerPassesMask =
+	(uint64_t{1} << static_cast<uint8_t>(OptimizerPass::COUNT)) - 1;
+
+const char *OptimizerPassName(OptimizerPass pass) noexcept;
+
+/*
+ * Parses a comma-separated list of optimizer pass names (case-insensitive,
+ * supporting "all" to disable every LogicalOptimizer pass and "cse" as an alias
+ * for "common_subplan_elimination"). Returns false and populates `err_token`
+ * on an unrecognized token.
+ */
+bool ParseDisabledOptimizers(std::string_view csv,
+							 uint64_t &out_mask,
+							 std::string &err_token);
 
 class OptimizerRule {
 public:
