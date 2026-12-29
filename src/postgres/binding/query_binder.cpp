@@ -103,6 +103,96 @@ TryResolveTargetListBinding(::Query *pg_query,
 	return false;
 }
 
+bool
+PlanContainsUnloweredSubquery(const yaap::LogicalOperator *op)
+{
+	if (!op)
+		return false;
+	auto any_in_list = [](const std::vector<std::unique_ptr<yaap::Expression>> &list) {
+		for (const auto &e : list)
+		{
+			if (ExpressionContainsSubquery(e.get()))
+				return true;
+		}
+		return false;
+	};
+	switch (op->type)
+	{
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+			if (any_in_list(static_cast<const yaap::LogicalGet *>(op)->filters))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_FILTER:
+			if (any_in_list(static_cast<const yaap::LogicalFilter *>(op)->expressions))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+			if (any_in_list(static_cast<const yaap::LogicalProjection *>(op)->expressions))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		{
+			const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
+			if (any_in_list(agg->groups) || any_in_list(agg->expressions))
+				return true;
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
+			if (any_in_list(static_cast<const yaap::LogicalDistinct *>(op)->expressions))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			if (any_in_list(static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &ord : static_cast<const yaap::LogicalOrder *>(op)->orders)
+				if (ExpressionContainsSubquery(ord.expression.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+		{
+			const auto *win = static_cast<const yaap::LogicalWindow *>(op);
+			if (any_in_list(win->partitions))
+				return true;
+			for (const auto &ord : win->orders)
+				if (ExpressionContainsSubquery(ord.expression.get()))
+					return true;
+			for (const auto &we : win->window_exprs)
+			{
+				if (any_in_list(we.args) || ExpressionContainsSubquery(we.filter_expr.get()))
+					return true;
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_LIMIT:
+		{
+			const auto *lim = static_cast<const yaap::LogicalLimit *>(op);
+			if (ExpressionContainsSubquery(lim->limit_count.get()) ||
+				ExpressionContainsSubquery(lim->limit_offset.get()))
+				return true;
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			if (ExpressionContainsSubquery(static_cast<const yaap::LogicalExpandRows *>(op)->repeat_count.get()))
+				return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_VALUES:
+			for (const auto &row : static_cast<const yaap::LogicalValues *>(op)->rows)
+				if (any_in_list(row))
+					return true;
+			break;
+		default:
+			break;
+	}
+	for (const auto &ch : op->children)
+	{
+		if (PlanContainsUnloweredSubquery(ch.get()))
+			return true;
+	}
+	return false;
+}
+
 }  // namespace
 
 QueryBinder::QueryBinder(TypeRegistry &type_registry,
@@ -828,6 +918,9 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		(*it)->children.push_back(std::move(plan));
 		plan = std::move(*it);
 	}
+
+	if (parent_ == nullptr && PlanContainsUnloweredSubquery(plan.get()))
+		throw yaap::UnsupportedQueryException("Unsupported unlowered subquery expression in bound plan");
 
 	return plan;
 }
