@@ -1327,7 +1327,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 						LLVMBuildBr(b, bb_merge);
 
 						LLVMPositionBuilderAtEnd(b, bb_empty);
-						LLVMBuildStore(b, LLVMConstInt(type_i8, 0, 0), v_dest);
+						LLVMBuildStore(b, LLVMConstInt(type_i8, static_cast<uint8_t>(' '), 0), v_dest);
 						LLVMBuildBr(b, bb_merge);
 
 						LLVMPositionBuilderAtEnd(b, bb_slow);

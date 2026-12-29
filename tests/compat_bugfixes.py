@@ -4063,6 +4063,7 @@ def main():
         test_rq_datafusion_pk_fd_and_exists_join()
         test_optimizer_audit_reviews_1_and_2()
         test_optimizer_verification_and_disabled_passes()
+        test_storage_bridge_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -6821,6 +6822,172 @@ def test_optimizer_verification_and_disabled_passes():
                     f'PG:\n{pg_out}\nYAAP:\n{yaap_out}'
                 )
         print(f'[PASS] opt_verify_diff_{qname}', flush=True)
+
+
+def test_storage_bridge_review_fixes():
+    """Regression coverage for PostgreSQL storage bridge review fixes:
+    1. Domain output codec (char(1), char(5), numeric(10,2), unbounded numeric).
+    2. kBpchar1 empty-string varlena decoding to space (' ', 0x20) in C++ and JIT.
+    3. EstimateRangeSel DatumEqualsForColumn on analyzed bpchar MCV + histogram.
+    4. RunPipelineEngineInternal PG_CATCH MemoryContext restoration across SAVEPOINT.
+    """
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE DOMAIN sb_dom_c1 AS char(1);
+CREATE DOMAIN sb_dom_c5 AS char(5);
+CREATE DOMAIN sb_dom_num_fixed AS numeric(10, 2);
+CREATE DOMAIN sb_dom_num_unbounded AS numeric;
+
+CREATE TABLE sb_dom_t (
+  id int,
+  c1 sb_dom_c1,
+  c5 sb_dom_c5,
+  nf sb_dom_num_fixed,
+  nu sb_dom_num_unbounded
+);
+INSERT INTO sb_dom_t VALUES
+  (1, 'a', 'hi', 12.34, 123456789.123),
+  (2, '', '', -0.50, 0.000),
+  (3, ' ', 'abcde', 99999999.99, -987654321.500),
+  (4, NULL, NULL, NULL, NULL),
+  (5, 'a', 'hi', 1.00, 42.250);
+
+CREATE TABLE sb_dom_exact_t (
+  id int,
+  nu sb_dom_num_unbounded
+);
+INSERT INTO sb_dom_exact_t VALUES
+  (1, 12345678901234567890.12345),
+  (2, -98765432109876543210.5),
+  (3, NULL);
+
+CREATE TABLE sb_bp1_t (
+  id int,
+  c1 char(1)
+);
+INSERT INTO sb_bp1_t VALUES
+  (1, ''::char(1)),
+  (2, ' '::char(1)),
+  (3, 'x'::char(1)),
+  (4, NULL);
+
+CREATE TABLE sb_bp_stats (
+  id int,
+  bp char(5)
+);
+INSERT INTO sb_bp_stats
+SELECT g,
+       CASE
+         WHEN g <= 200 THEN 'a'::char(5)
+         WHEN g <= 350 THEN 'ab'::char(5)
+         WHEN g <= 450 THEN 'abcde'::char(5)
+         ELSE ('b' || (g % 20)::text)::char(5)
+       END
+FROM generate_series(1, 1000) AS g;
+ANALYZE sb_bp_stats;
+
+CREATE TABLE sb_err_t (
+  id int
+);
+INSERT INTO sb_err_t SELECT g FROM generate_series(1, 100) AS g;
+""")
+
+    # 1. Domain output codec: direct scan + ORDER BY row-store + GROUP BY output
+    assert_parity(
+        'sb_domain_scan_and_order',
+        """
+SELECT id, c1, c5, nf, nu,
+       octet_length(c1::bpchar) AS c1_len,
+       octet_length(c5::bpchar) AS c5_len
+FROM sb_dom_t
+ORDER BY id;
+""",
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'sb_domain_groupby',
+        """
+SELECT c1, c5, COUNT(*) AS cnt, SUM(nf::numeric) AS s_nf
+FROM sb_dom_t
+GROUP BY c1, c5
+ORDER BY c1 NULLS LAST, c5 NULLS LAST;
+""",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'sb_domain_exact_numeric',
+        """
+SELECT id, nu
+FROM sb_dom_exact_t
+ORDER BY id;
+""",
+        expect_yaap=True,
+        yaap_extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
+    )
+
+    # 2. kBpchar1 empty-string varlena -> ' ' (0x20), both C++ deform and JIT deform
+    assert_parity(
+        'sb_bpchar1_empty_space',
+        """
+SELECT id, c1, octet_length(c1) AS olen, ascii(c1) AS code, (c1 = ' '::char(1)) AS eq_space
+FROM sb_bp1_t
+ORDER BY id;
+""",
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+
+    # 3. EstimateRangeSel DatumEqualsForColumn on analyzed bpchar MCV + histogram
+    assert_parity(
+        'sb_bpchar_range_sel_mcv_hist',
+        """
+SELECT COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id
+FROM sb_bp_stats
+WHERE bp >= 'a'::char(5) AND bp <= 'ab'::char(5);
+""",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'sb_bpchar_range_sel_open',
+        """
+SELECT COUNT(*) AS cnt
+FROM sb_bp_stats
+WHERE bp > 'a'::char(5) AND bp < 'b5'::char(5);
+""",
+        expect_yaap=True,
+    )
+
+    # 4. PG_CATCH MemoryContext restoration across subtransaction error recovery
+    for workers in (1, 4):
+        recovery_sql = (
+            setup_prefix(workers=workers, enabled=True)
+            + """
+DO $$
+DECLARE
+  caught_div0 boolean := false;
+  total_sum bigint := 0;
+BEGIN
+  BEGIN
+    PERFORM 1 / (id - id) FROM sb_err_t;
+  EXCEPTION WHEN division_by_zero THEN
+    caught_div0 := true;
+  END;
+  IF NOT caught_div0 THEN
+    RAISE EXCEPTION 'expected division_by_zero inside YAAP pipeline';
+  END IF;
+  SELECT SUM(id) INTO total_sum FROM sb_err_t;
+  IF total_sum <> 5050 THEN
+    RAISE EXCEPTION 'unexpected post-recovery sum: %', total_sum;
+  END IF;
+END $$;
+SELECT SUM(id) AS after_do_sum FROM sb_err_t;
+"""
+        )
+        out = checked_sql(recovery_sql)
+        if '5050' not in out:
+            raise AssertionError(f'sb_pg_catch_recovery (workers={workers}) failed:\n{out}')
+    print('[PASS] sb_pg_catch_recovery', flush=True)
 
 
 if __name__ == '__main__':

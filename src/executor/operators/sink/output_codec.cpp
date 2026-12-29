@@ -80,18 +80,29 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 	    spec.host_type_mod == out_typmod)
 		return spec;
 
-	spec.host_type_tag = static_cast<uint32_t>(out_oid);
-	spec.host_type_mod = out_typmod;
-	if (attr->attbyval && attr->attlen > 0)
-		spec.byval_len = static_cast<uint8_t>(attr->attlen);
-	else if (!attr->attbyval && attr->attlen > 0)
-		spec.fixed_len = static_cast<uint16_t>(attr->attlen);
+	int32 eff_typmod = out_typmod;
+	Oid eff_oid = getBaseTypeAndTypmod(out_oid, &eff_typmod);
+	if (!OidIsValid(eff_oid))
+	{
+		eff_oid = out_oid;
+		eff_typmod = out_typmod;
+	}
+
+	spec.host_type_tag = static_cast<uint32_t>(eff_oid);
+	spec.host_type_mod = eff_typmod;
+	spec.byval_len = (attr->attbyval && attr->attlen > 0)
+		? static_cast<uint8_t>(attr->attlen)
+		: 0;
+	spec.fixed_len = (!attr->attbyval && attr->attlen > 0)
+		? static_cast<uint16_t>(attr->attlen)
+		: 0;
 
 	if (col.logical_type.IsValid())
 	{
 		spec.physical_type = static_cast<uint8_t>(col.logical_type.physical_type);
 		spec.scale = col.logical_type.scale;
-		if (col.logical_type.fixed_byte_len > 0)
+		if (col.logical_type.physical_type == PhysicalType::FIXED_BYTES &&
+		    col.logical_type.fixed_byte_len > 0)
 			spec.fixed_len = col.logical_type.fixed_byte_len;
 	}
 	else if (col.codec.kind == PgCodecKind::kNone)
@@ -101,19 +112,7 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 
 	const PhysicalType phys = static_cast<PhysicalType>(spec.physical_type);
 	spec.kind = ClassifyPgTypeOidCodec(
-		static_cast<uint32_t>(out_oid), phys, spec.fixed_len, spec.byval_len);
-	if (spec.kind == PgCodecKind::kNone)
-	{
-		int32 base_mod = out_typmod;
-		Oid base_oid = getBaseTypeAndTypmod(out_oid, &base_mod);
-		if (OidIsValid(base_oid) && base_oid != out_oid)
-		{
-			spec.host_type_tag = static_cast<uint32_t>(base_oid);
-			spec.host_type_mod = base_mod;
-			spec.kind = ClassifyPgTypeOidCodec(
-				static_cast<uint32_t>(base_oid), phys, spec.fixed_len, spec.byval_len);
-		}
-	}
+		static_cast<uint32_t>(eff_oid), phys, spec.fixed_len, spec.byval_len);
 	return spec;
 }
 

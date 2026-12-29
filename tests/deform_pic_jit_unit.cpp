@@ -450,6 +450,20 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 	reinterpret_cast<BatchFn>(dup.batch_fn)(hdrs, 1, col_data, col_val, /*base_row_idx=*/1, nullptr);
 	Check(col0[1] == 42, "Second refcounted handle remains executable after first handle release");
 
+	/* Empty (0-byte payload) BPCHAR(1) short varlena must decode to space (0x20), not NUL (0x00). */
+	{
+		std::vector<uint8_t> d_empty;
+		int32_t i0 = 123;
+		d_empty.insert(d_empty.end(), reinterpret_cast<uint8_t *>(&i0), reinterpret_cast<uint8_t *>(&i0) + 4);
+		AppendShortVarlena(d_empty, "", 0);
+		std::vector<uint8_t> t_empty = MakeTuple(2, false, 0x03u, d_empty);
+		const void *empty_hdrs[1] = {t_empty.data()};
+		col1[0] = 0;
+		reinterpret_cast<BatchFn>(dup.batch_fn)(empty_hdrs, 1, col_data, col_val, /*base_row_idx=*/0, nullptr);
+		Check(col0[0] == 123 && col1[0] == static_cast<uint8_t>(' '),
+			  "Empty 0-byte BPCHAR(1) short varlena decodes to space (0x20)");
+	}
+
 	/* Exhaustively verify every 0..15B varlena length across 8-4-2-1 inline & >12B fallback */
 	{
 		static const char kPattern[] = "0123456789ABCDEF";

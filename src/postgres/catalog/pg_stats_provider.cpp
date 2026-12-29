@@ -434,7 +434,7 @@ EstimateRangeSel(const yaap::ColumnStats &column,
 	{
 		for (Datum bound : pg.histogram_bounds)
 		{
-			const bool equal = DatumEquals(bound, const_datum, pg.type_by_val, pg.type_len);
+			const bool equal = DatumEqualsForColumn(pg, bound, const_datum);
 			const bool bound_lt_const = CompareDatums(bound, const_datum, pg.sort_op, pg.collation_oid);
 			const bool const_lt_bound = CompareDatums(const_datum, bound, pg.sort_op, pg.collation_oid);
 			bool satisfies = false;
@@ -454,7 +454,7 @@ EstimateRangeSel(const yaap::ColumnStats &column,
 	for (size_t i = 0; i < pg.mcv_values.size() && i < pg.mcv_frequencies.size(); ++i)
 	{
 		Datum mcv = pg.mcv_values[i];
-		const bool equal = DatumEquals(mcv, const_datum, pg.type_by_val, pg.type_len);
+		const bool equal = DatumEqualsForColumn(pg, mcv, const_datum);
 		const bool mcv_lt_const = CompareDatums(mcv, const_datum, pg.sort_op, pg.collation_oid);
 		const bool const_lt_mcv = CompareDatums(const_datum, mcv, pg.sort_op, pg.collation_oid);
 		bool satisfies = false;

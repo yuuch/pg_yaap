@@ -835,6 +835,7 @@ NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres.h",
     "postgres/compat/pg_yaap_postgres.h",
     "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/compat/pg_dsm_compat.h",
     "miscadmin.h",
     "port/atomics.h",
     "utils/dsa.h",
