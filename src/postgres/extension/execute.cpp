@@ -302,8 +302,11 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 						YAAP_ERROR("pg_yaap: %s",
 								   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
 				}
-				return pg_yaap::ExecuteRecursiveOptimizerPlan(
+				const bool rec_ok = pg_yaap::ExecuteRecursiveOptimizerPlan(
 					queryDesc, state, *optimizer_bundle, &failure_reason);
+				if (!rec_ok)
+					pg_yaap::pipeline::DestroyRuntimeDsm(state);
+				return rec_ok;
 			}
 			catch (...)
 			{

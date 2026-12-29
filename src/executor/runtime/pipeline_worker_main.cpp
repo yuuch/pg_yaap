@@ -84,7 +84,7 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 		return;
 
 	pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
-	WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+	WakeProcessByPid(ctl->leader_pid);
 }
 
 static inline bool
@@ -98,7 +98,7 @@ TryEnterWorkerEpoch(PipelineSharedControl *ctl, uint32_t target_epoch) noexcept
 	        EpochStateValue(target_epoch, EpochPhase::ACTIVE))
 	{
 		if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-			WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+			WakeProcessByPid(ctl->leader_pid);
 		return false;
 	}
 	return true;
@@ -108,7 +108,7 @@ static inline void
 LeaveWorkerEpoch(PipelineSharedControl *ctl) noexcept
 {
 	if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-		WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+		WakeProcessByPid(ctl->leader_pid);
 }
 
 static void
@@ -279,7 +279,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
 						/* The control block goes away with this query: stop writing to it. */
 						yaap::core::decimal_special::Detach();
-						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+						WakeProcessByPid(ctl->leader_pid);
 					}
 				};
 				RunEpochTaskWorkerLoop(rt, *queue, lookup, scheduler,
@@ -320,7 +320,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   YAAP_TRACE_INVALID_ID,
 				                   1);
 				YaapTraceDetachProcess(true);
-				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+				WakeProcessByPid(ctl->leader_pid);
 				pg_yaap::ResumeInterrupts();
 				PG_RE_THROW();
 			}
@@ -372,6 +372,7 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     PipelineSharedControl *ctl = static_cast<PipelineSharedControl *>(shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, false));
     void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
     void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
+    MemoryContext old_mcxt = CurrentMemoryContext;
     dsa_area *volatile attached_dsa = nullptr;
     volatile bool detached = false;
     volatile bool jit_exec_active = true;
@@ -393,6 +394,7 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
         const int fallback_sqlstate = geterrcode();
         ErrorData *worker_error = yaap::postgres::CaptureErrorDataInOwnContext();
         FlushErrorState();
+        MemoryContextSwitchTo(old_mcxt);
         pg_yaap::HoldInterrupts();
         yaap::core::decimal_special::Detach();
         YaapTraceDetachProcess(true);

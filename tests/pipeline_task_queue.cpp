@@ -14,10 +14,13 @@ extern "C" {
 #include <sched.h>
 
 static PGPROC processes[3];
+static bool process_alive[3] = {true, true, true};
 static int wake_count[3];
 static pg_atomic_uint32 *g_shared_latches = nullptr;
 extern "C" PGPROC *BackendPidGetProc(int pid) {
-    return pid >= 11 && pid <= 13 ? &processes[pid - 11] : nullptr;
+    if (pid >= 11 && pid <= 13 && process_alive[pid - 11])
+        return &processes[pid - 11];
+    return nullptr;
 }
 extern "C" void SetLatch(Latch *latch) {
     for (int i = 0; i < 3; ++i) {
@@ -67,8 +70,20 @@ int main()
     assert(q->TryPush(descriptor(9000, 9)));
     // A published task may be claimed by any idle executor, not its slot's PID.
     assert(wake_count[0] == 1 && wake_count[1] == 1 && wake_count[2] == 0);
-    assert(q->TryPop(&out) && out.pipeline_id == 9 && out.task_index == 9000);
+    // WakeProcessByPid / DsmTaskQueue must resolve live PGPROC via
+    // BackendPidGetProc rather than dereferencing stale cached PGPROC pointers.
+    processes[0].pid = 11;
+    processes[1].pid = 12;
+    process_alive[0] = false;
+    WakeProcessByPid(0);
+    WakeProcessByPid(11);
+    WakeProcessByPid(9999);
     assert(wake_count[0] == 1 && wake_count[1] == 1 && wake_count[2] == 0);
+    q->WakeRegisteredWorkers();
+    assert(wake_count[0] == 1 && wake_count[1] == 2 && wake_count[2] == 0);
+    process_alive[0] = true;
+    assert(q->TryPop(&out) && out.pipeline_id == 9 && out.task_index == 9000);
+    assert(wake_count[0] == 1 && wake_count[1] == 2 && wake_count[2] == 0);
     const pid_t no_pids[] = {0, 0};
     q->RegisterWorkerPids(no_pids, 2);
 

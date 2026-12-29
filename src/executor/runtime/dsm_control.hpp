@@ -13,8 +13,6 @@ extern "C" {
 #include "common/exec_runtime_config.hpp"
 #include "runtime/dsm_task_queue.hpp"
 
-struct PGPROC;
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -84,7 +82,6 @@ struct PipelineSharedControl
 	uint32           runtime_param_str_bytes;
 
 	pid_t            leader_pid;
-	struct PGPROC   *leader_proc;
 	pg_atomic_uint32 shutdown_requested;
 
 	dsa_pointer      meta_pipeline_states_root; /* MetaPipelineShmState[meta_pipeline_count] */

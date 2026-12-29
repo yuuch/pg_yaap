@@ -57,6 +57,7 @@ CaptureErrorDataInOwnContext() noexcept
 		MemoryContextSwitchTo(edata_mcxt);
 		ed = CopyErrorData();
 		ed->assoc_context = edata_mcxt;
+		MemoryContextSwitchTo(saved_mcxt);
 	}
 	PG_CATCH();
 	{
@@ -279,7 +280,7 @@ MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
  */
 [[noreturn]] inline void
 ReThrowTopMemoryErrorData(ErrorData *top_edata,
-                          int fallback_sqlstate = ERRCODE_INTERNAL_ERROR)
+                          int fallback_sqlstate = ERRCODE_OUT_OF_MEMORY)
 {
 	if (top_edata == nullptr)
 	{

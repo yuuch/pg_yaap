@@ -108,13 +108,14 @@ SignalShutdownAndWaitRaw(LeaderCleanupState &cleanup,
 			WakeStartedWorkers(*cleanup.handles);
 		if (!terminate_workers)
 			WaitForParallelWorkersToFinish(cleanup.parallel_context);
-		DestroyParallelContext(cleanup.parallel_context);
+		ParallelContext *pcxt = cleanup.parallel_context;
 		cleanup.parallel_context = nullptr;
+		DestroyParallelContext(pcxt);
 	}
 	if (cleanup.parallel_mode)
 	{
-		ExitParallelMode();
 		cleanup.parallel_mode = false;
+		ExitParallelMode();
 	}
 
 	/* Invariant: DSA stays mapped after this returns. The success path drains
@@ -1139,6 +1140,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		const int fallback_sqlstate = geterrcode();
 		ErrorData *query_error = yaap::postgres::CaptureErrorDataInOwnContext();
 		FlushErrorState();
+		/* Switch out of ErrorContext immediately so teardown allocations stay
+		 * in leader_mcxt (never ErrorContext, edata_mcxt, or a surviving caller
+		 * subtransaction context). Switch back to old_mcxt before rethrowing. */
+		MemoryContextSwitchTo(leader_mcxt);
 		pg_yaap::HoldInterrupts();
 		if (leader_snapshot_pushed)
 		{
@@ -1166,14 +1171,15 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		yaap::postgres::InvokePgCleanupNoThrow([&]() {
 			SignalShutdownAndWaitRaw(cleanup, true);
 		});
+		if (cleanup.parallel_mode)
+		{
+			cleanup.parallel_mode = false;
+			yaap::postgres::InvokePgCleanupNoThrow([]() { ExitParallelMode(); });
+		}
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		cleanup.control = nullptr;
 		if (cleanup.state != nullptr)
-		{
-			yaap::postgres::InvokePgCleanupNoThrow([&]() {
-				DestroyRuntimeDsm(cleanup.state);
-			});
-		}
+			DestroyRuntimeDsm(cleanup.state);
 		/* ReThrow skips operator destructors. Drain the raw-pointer
 		 * registry before transaction abort releases its ResourceOwner. */
 		if (jit_exec_active)

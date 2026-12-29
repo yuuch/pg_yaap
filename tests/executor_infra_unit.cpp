@@ -29,6 +29,7 @@
 
 #include "common/pipeline_types.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/row_copy.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
@@ -36,6 +37,7 @@
 #include "runtime/execution_slots.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 using namespace pg_yaap::pipeline;
 using yaap::core::NumericWideInt;
@@ -53,18 +55,69 @@ MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
 
+static MemoryContextData g_fake_top_mcxt{};
+static MemoryContextData g_fake_error_mcxt{};
+static MemoryContextData g_fake_edata_mcxt{};
+static MemoryContext g_stub_deleted_mcxt = nullptr;
+static MemoryContext g_stub_reparented_mcxt = nullptr;
+static MemoryContext g_stub_reparented_parent = nullptr;
+static MemoryContext g_stub_copy_seen_mcxt = nullptr;
+static bool g_stub_copy_error_oom = false;
+static int g_stub_elevel = 0;
+static int g_stub_last_sqlstate = 0;
+static int g_stub_flush_count = 0;
+static ErrorData *g_stub_rethrown_edata = nullptr;
+
 extern "C" {
 
-MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size) { return nullptr; }
-MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
-void MemoryContextSetParent(MemoryContext, MemoryContext) {}
-void MemoryContextDelete(MemoryContext) {}
-ErrorData *CopyErrorData(void) { return nullptr; }
-int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
-void FlushErrorState(void) {}
+MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
+{
+	return &g_fake_edata_mcxt;
+}
+MemoryContext GetMemoryChunkContext(void *ptr)
+{
+	return ptr != nullptr ? &g_fake_edata_mcxt : nullptr;
+}
+void MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
+{
+	g_stub_reparented_mcxt = context;
+	g_stub_reparented_parent = new_parent;
+}
+void MemoryContextDelete(MemoryContext context) { g_stub_deleted_mcxt = context; }
+ErrorData *CopyErrorData(void)
+{
+	g_stub_copy_seen_mcxt = CurrentMemoryContext;
+	if (g_stub_copy_error_oom)
+	{
+		g_stub_elevel = ERROR;
+		g_stub_last_sqlstate = ERRCODE_OUT_OF_MEMORY;
+		CurrentMemoryContext = ErrorContext;
+		siglongjmp(*PG_exception_stack, 1);
+	}
+	auto *ed = static_cast<ErrorData *>(std::calloc(1, sizeof(ErrorData)));
+	ed->elevel = ERROR;
+	ed->sqlerrcode = g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_DIVISION_BY_ZERO;
+	ed->assoc_context = CurrentMemoryContext;
+	return ed;
+}
+int geterrcode(void) { return g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_INTERNAL_ERROR; }
+void FlushErrorState(void) { ++g_stub_flush_count; }
 void FreeErrorData(ErrorData *edata) { std::free(edata); }
-void ReThrowError(ErrorData *) { std::abort(); }
-void pg_re_throw(void) { std::abort(); }
+void ReThrowError(ErrorData *edata)
+{
+	g_stub_rethrown_edata = edata;
+	g_stub_last_sqlstate = edata != nullptr ? edata->sqlerrcode : 0;
+	CurrentMemoryContext = ErrorContext;
+	if (PG_exception_stack != nullptr)
+		siglongjmp(*PG_exception_stack, 1);
+	std::abort();
+}
+void pg_re_throw(void)
+{
+	if (PG_exception_stack != nullptr)
+		siglongjmp(*PG_exception_stack, 1);
+	std::abort();
+}
 void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
 void *MemoryContextAllocExtended(MemoryContext, Size size, int flags)
 {
@@ -89,8 +142,13 @@ bool
 errstart(int elevel, const char *domain)
 {
 	(void) domain;
+	g_stub_elevel = elevel;
 	if (elevel >= ERROR)
-		std::abort();
+	{
+		if (PG_exception_stack == nullptr)
+			std::abort();
+		return true;
+	}
 	return false;
 }
 
@@ -106,12 +164,19 @@ errfinish(const char *filename, int lineno, const char *funcname)
 	(void) filename;
 	(void) lineno;
 	(void) funcname;
+	if (g_stub_elevel >= ERROR)
+	{
+		CurrentMemoryContext = ErrorContext;
+		if (PG_exception_stack != nullptr)
+			siglongjmp(*PG_exception_stack, 1);
+		std::abort();
+	}
 }
 
 int
 errcode(int sqlerrcode)
 {
-	(void) sqlerrcode;
+	g_stub_last_sqlstate = sqlerrcode;
 	return 0;
 }
 
@@ -573,6 +638,98 @@ TestRequiredHeapBytesForRow()
 	       kLongCol.size() + kLongAgg.size());
 }
 
+static void
+TestErrorCaptureAndBridgeInvariants()
+{
+	/* P1 compile-time contract: DestroyRuntimeDsm must remain noexcept so
+	 * C++ catch(...) blocks and MemoryContextResetCallback never siglongjmp. */
+	static_assert(noexcept(pg_yaap::pipeline::DestroyRuntimeDsm(nullptr)),
+	              "DestroyRuntimeDsm must be noexcept");
+
+	MemoryContextData caller_mcxt{};
+	TopMemoryContext = &g_fake_top_mcxt;
+	ErrorContext = &g_fake_error_mcxt;
+
+	/* P2: CaptureErrorDataInOwnContext() must restore CurrentMemoryContext
+	 * on BOTH success and OOM failure paths. */
+	CurrentMemoryContext = &caller_mcxt;
+	g_stub_copy_error_oom = false;
+	g_stub_copy_seen_mcxt = nullptr;
+	g_stub_deleted_mcxt = nullptr;
+	g_stub_last_sqlstate = ERRCODE_DIVISION_BY_ZERO;
+	ErrorData *ed = yaap::postgres::CaptureErrorDataInOwnContext();
+	assert(ed != nullptr);
+	assert(ed->assoc_context == &g_fake_edata_mcxt);
+	assert(g_stub_copy_seen_mcxt == &g_fake_edata_mcxt);
+	assert(CurrentMemoryContext == &caller_mcxt);
+
+	/* ReThrowTopMemoryErrorData reparents edata context under ErrorContext. */
+	g_stub_reparented_mcxt = nullptr;
+	g_stub_reparented_parent = nullptr;
+	g_stub_rethrown_edata = nullptr;
+	volatile bool caught_rethrow = false;
+	PG_TRY();
+	{
+		yaap::postgres::ReThrowTopMemoryErrorData(ed);
+	}
+	PG_CATCH();
+	{
+		caught_rethrow = true;
+	}
+	PG_END_TRY();
+	assert(caught_rethrow);
+	assert(g_stub_reparented_mcxt == &g_fake_edata_mcxt);
+	assert(g_stub_reparented_parent == ErrorContext);
+	assert(g_stub_rethrown_edata == ed);
+	assert(g_stub_last_sqlstate == ERRCODE_DIVISION_BY_ZERO);
+	std::free(ed);
+
+	/* OOM inside CaptureErrorDataInOwnContext() returns nullptr, deletes its
+	 * child context, flushes error state, and restores caller context. */
+	CurrentMemoryContext = &caller_mcxt;
+	g_stub_copy_error_oom = true;
+	g_stub_deleted_mcxt = nullptr;
+	const int flushes_before = g_stub_flush_count;
+	ErrorData *oom_ed = yaap::postgres::CaptureErrorDataInOwnContext();
+	assert(oom_ed == nullptr);
+	assert(g_stub_deleted_mcxt == &g_fake_edata_mcxt);
+	assert(g_stub_flush_count == flushes_before + 1);
+	assert(CurrentMemoryContext == &caller_mcxt);
+	g_stub_copy_error_oom = false;
+
+	/* P3b: ReThrowTopMemoryErrorData(nullptr) must default to
+	 * ERRCODE_OUT_OF_MEMORY (never XX000), and preserve explicit SQLSTATE. */
+	auto verify_null_rethrow_sqlstate = [](auto call_fn, int expected_sqlstate) {
+		g_stub_last_sqlstate = 0;
+		volatile bool caught = false;
+		PG_TRY();
+		{
+			call_fn();
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		assert(caught);
+		assert(g_stub_last_sqlstate == expected_sqlstate);
+	};
+
+	verify_null_rethrow_sqlstate(
+		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr); },
+		ERRCODE_OUT_OF_MEMORY);
+	verify_null_rethrow_sqlstate(
+		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr, 0); },
+		ERRCODE_OUT_OF_MEMORY);
+	verify_null_rethrow_sqlstate(
+		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr, ERRCODE_QUERY_CANCELED); },
+		ERRCODE_QUERY_CANCELED);
+
+	CurrentMemoryContext = nullptr;
+	ErrorContext = nullptr;
+	TopMemoryContext = nullptr;
+}
+
 }  // namespace
 
 int
@@ -583,6 +740,7 @@ main()
 	TestAggStateKernels();
 	TestExecutionSlotsSeparation();
 	TestPlanDescriptorInvariants();
+	TestErrorCaptureAndBridgeInvariants();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }
