@@ -2466,16 +2466,27 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 				out_val.SetInt64(static_cast<int64_t>(cw));
 				return true;
 			}
-			out_val.SetInt128(cw);
-			if (yaap::core::DecimalFitsBank64(cw))
+			if (lt.physical_type == PhysicalType::INT64)
 			{
-				out_val.SetInt64(static_cast<int64_t>(cw));
+				if (yaap::core::DecimalFitsBank64(cw))
+				{
+					out_val.SetInt64(static_cast<int64_t>(cw));
+				}
+				else if (fixed_target_type == nullptr)
+				{
+					lt.precision = 38;
+					lt.physical_type = PhysicalType::INT128;
+					out_val.SetType(lt);
+					out_val.SetInt128(cw);
+				}
+				else
+				{
+					return fail("Unsupported query shape: NUMERIC constant overflows 64-bit decimal bank");
+				}
 			}
-			else if (fixed_target_type == nullptr)
+			else
 			{
-				lt.precision = 38;
-				lt.physical_type = PhysicalType::INT128;
-				out_val.SetType(lt);
+				out_val.SetInt128(cw);
 			}
 			return true;
 		}

@@ -534,6 +534,16 @@ public:
 			if (!ResolveColumn(col_expr, src_col) || src_col == nullptr)
 				return false;
 			LogicalType lt = src_col->type;
+			if (col_expr->return_type.IsValid() &&
+				col_expr->return_type.id == lt.id &&
+				col_expr->return_type.StoragePhysicalType() == lt.StoragePhysicalType())
+			{
+				const uint16_t preserved_single_byte = lt.flags & kFlagBpcharSingleByte;
+				lt.collation_tag = col_expr->return_type.collation_tag;
+				lt.capabilities = col_expr->return_type.capabilities;
+				lt.flags = static_cast<uint16_t>((col_expr->return_type.flags & ~kFlagBpcharSingleByte) |
+												 preserved_single_byte);
+			}
 			const PhysicalType phys = src_col->storage_phys;
 			if (phys == PhysicalType::STRING && lt.IsSingleByteChar())
 				lt.flags &= ~kFlagBpcharSingleByte;
@@ -1216,6 +1226,16 @@ private:
 		if (!ResolveColumn(col_expr, src_col) || src_col == nullptr)
 			return false;
 		LogicalType lt = src_col->type;
+		if (col_expr->return_type.IsValid() &&
+			col_expr->return_type.id == lt.id &&
+			col_expr->return_type.StoragePhysicalType() == lt.StoragePhysicalType())
+		{
+			const uint16_t preserved_single_byte = lt.flags & kFlagBpcharSingleByte;
+			lt.collation_tag = col_expr->return_type.collation_tag;
+			lt.capabilities = col_expr->return_type.capabilities;
+			lt.flags = static_cast<uint16_t>((col_expr->return_type.flags & ~kFlagBpcharSingleByte) |
+											 preserved_single_byte);
+		}
 		const PhysicalType phys = src_col->storage_phys;
 		if (phys == PhysicalType::STRING && lt.IsSingleByteChar())
 			lt.flags &= ~kFlagBpcharSingleByte;

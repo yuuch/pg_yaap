@@ -326,5 +326,71 @@ YaapBufferOverSoftLimit(const YaapBufferSharedState *state)
 	return false;
 }
 
+namespace {
+
+struct LocalSpillFileSetBinding
+{
+	const YaapBufferSharedState *state = nullptr;
+	SharedFileSet *fileset = nullptr;
+};
+
+static constexpr size_t kMaxLocalSpillBindings = 16;
+static LocalSpillFileSetBinding g_local_spill_bindings[kMaxLocalSpillBindings];
+static size_t g_local_spill_next_evict = 0;
+
+}  /* namespace */
+
+void
+YaapBufferRegisterLocalSpillFileSet(const YaapBufferSharedState *state,
+                                    SharedFileSet *fileset)
+{
+	if (state == nullptr || fileset == nullptr)
+		return;
+	size_t empty_slot = kMaxLocalSpillBindings;
+	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
+	{
+		if (g_local_spill_bindings[i].state == state)
+		{
+			g_local_spill_bindings[i].fileset = fileset;
+			return;
+		}
+		if (empty_slot == kMaxLocalSpillBindings && g_local_spill_bindings[i].state == nullptr)
+			empty_slot = i;
+	}
+	const size_t slot = (empty_slot < kMaxLocalSpillBindings)
+		? empty_slot
+		: (g_local_spill_next_evict++ % kMaxLocalSpillBindings);
+	g_local_spill_bindings[slot].state = state;
+	g_local_spill_bindings[slot].fileset = fileset;
+}
+
+void
+YaapBufferUnregisterLocalSpillFileSet(const YaapBufferSharedState *state)
+{
+	if (state == nullptr)
+		return;
+	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
+	{
+		if (g_local_spill_bindings[i].state == state)
+		{
+			g_local_spill_bindings[i].state = nullptr;
+			g_local_spill_bindings[i].fileset = nullptr;
+		}
+	}
+}
+
+SharedFileSet *
+YaapBufferLookupLocalSpillFileSet(const YaapBufferSharedState *state)
+{
+	if (state == nullptr)
+		return nullptr;
+	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
+	{
+		if (g_local_spill_bindings[i].state == state)
+			return g_local_spill_bindings[i].fileset;
+	}
+	return nullptr;
+}
+
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

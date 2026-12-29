@@ -217,8 +217,7 @@ PipelineMemoryOverSoftLimit(dsa_area *dsa, const PipelineSharedControl *control)
 		dsa_get_address(dsa, control->buffer_state_root));
 	if (state == nullptr)
 		return false;
-	return pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->resident_bytes)) >=
-		state->soft_limit;
+	return buffer::YaapBufferOverSoftLimit(state);
 }
 
 }  /* namespace pipeline */

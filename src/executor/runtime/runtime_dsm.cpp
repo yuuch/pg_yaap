@@ -57,6 +57,7 @@ RuntimeDsmOnDetach(dsm_segment *seg, Datum arg)
 					buffer_state = static_cast<buffer::YaapBufferSharedState *>(
 						dsa_get_address(dsa, control->buffer_state_root));
 				});
+				buffer::YaapBufferUnregisterLocalSpillFileSet(buffer_state);
 				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
 			}
 		}
@@ -242,6 +243,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 			SharedFileSetInit(&control->spill_fileset, seg);
 		});
 		control->spill_fileset_initialized = 1;
+		buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, &control->spill_fileset);
 
 		void *queue_mem = shm_toc_allocate(toc,
 										   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
@@ -266,13 +268,17 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 	if (state == nullptr)
 		return;
 	pg_yaap::HoldInterrupts();
+	/* DestroyRuntimeDsm may run inside a MemoryContextCallback during abort or
+	 * reset where throwing is forbidden. Wrap each cleanup phase in
+	 * InvokePgCleanupNoThrow so CurrentMemoryContext and InterruptHoldoffCount
+	 * are always restored on error and dsa_detach/dsm_detach always execute. */
 	if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 	{
-		yaap::postgres::InvokePgCleanupNoThrow([&]() {
-			cancel_on_dsm_detach(state->runtime_dsm, RuntimeDsmOnDetach, PointerGetDatum(state));
+		dsm_segment *seg = state->runtime_dsm;
+		yaap::postgres::InvokePgCleanupNoThrow([seg, state]() {
+			cancel_on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
 		});
-		shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
-			dsm_segment_address(state->runtime_dsm));
+		shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
 		auto *control = (toc != nullptr)
 			? static_cast<PipelineSharedControl *>(
 				shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true))
@@ -287,6 +293,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 						dsa_get_address(state->runtime_dsa, control->buffer_state_root));
 				});
 			}
+			buffer::YaapBufferUnregisterLocalSpillFileSet(buffer_state);
 			buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
 			if (buffer_state != nullptr && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 			{
@@ -328,16 +335,16 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 	{
 		dsa_area *dsa = state->runtime_dsa;
 		state->runtime_dsa = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		yaap::postgres::InvokePgCleanupNoThrow([dsa]() {
 			dsa_detach(dsa);
 		});
 	}
 	if (state->runtime_dsm != nullptr)
 	{
-		dsm_segment *dsm = state->runtime_dsm;
+		dsm_segment *seg = state->runtime_dsm;
 		state->runtime_dsm = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([&]() {
-			dsm_detach(dsm);
+		yaap::postgres::InvokePgCleanupNoThrow([seg]() {
+			dsm_detach(seg);
 		});
 	}
 	pg_yaap::ResumeInterrupts();

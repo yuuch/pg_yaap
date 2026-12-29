@@ -119,7 +119,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   void *queue_buf,
 						   int32_t worker_index,
 						   dsa_area *volatile *dsa_out,
-						   volatile bool *dsm_detached_out)
+						   volatile bool *dsm_detached_out,
+						   const buffer::YaapBufferSharedState *volatile *registered_bstate_out)
 {
 	pg_yaap::SetExecRuntimeConfig(ctl->runtime_config);
 	dsa_area *dsa = yaap::postgres::InvokePgKernelCall([&]() {
@@ -134,9 +135,10 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	});
 	if (dsa_out != nullptr)
 		*dsa_out = dsa;
+	buffer::YaapBufferSharedState *bstate = nullptr;
 	if (DsaPointerIsValid(ctl->buffer_state_root))
 	{
-		auto *bstate = static_cast<buffer::YaapBufferSharedState *>(
+		bstate = static_cast<buffer::YaapBufferSharedState *>(
 			dsa_get_address(dsa, ctl->buffer_state_root));
 		if (bstate != nullptr && bstate->global_hard_limit > 0)
 			buffer::YaapBufferPreattachGlobalBudget();
@@ -149,6 +151,16 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	yaap::postgres::InvokePgKernelCall([&]() {
 		SharedFileSetAttach(&ctl->spill_fileset, seg);
 	});
+	/* Keep local spill fileset registration POD-managed (no non-trivial RAII
+	 * destructor across the epoch PG_TRY/PG_RE_THROW boundary below). Outer
+	 * pg_yaap_parallel_worker_main PG_CATCH unregisters via registered_bstate_out
+	 * on any C++ exception or PG ereport(ERROR) exit path. */
+	if (bstate != nullptr)
+	{
+		buffer::YaapBufferRegisterLocalSpillFileSet(bstate, &ctl->spill_fileset);
+		if (registered_bstate_out != nullptr)
+			*registered_bstate_out = bstate;
+	}
 
 	if (worker_index < 0) [[unlikely]]
 		YAAP_ERROR("pg_yaap worker received negative worker index %d", worker_index);
@@ -314,6 +326,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					LeaveWorkerEpoch(ctl);
 				}
 				yaap::core::decimal_special::Detach();
+				if (registered_bstate_out != nullptr)
+					*registered_bstate_out = nullptr;
+				buffer::YaapBufferUnregisterLocalSpillFileSet(bstate);
 				YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
 				                   YaapTraceCategory::EXECUTION,
 				                   YAAP_TRACE_INVALID_ID,
@@ -341,6 +356,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	MemoryContextSwitchTo(prev_mcxt);
 	MemoryContextDelete(worker_mcxt);
 
+	if (registered_bstate_out != nullptr)
+		*registered_bstate_out = nullptr;
+	buffer::YaapBufferUnregisterLocalSpillFileSet(bstate);
 	if (dsa_out != nullptr)
 		*dsa_out = nullptr;
 	dsa_detach(dsa);
@@ -376,12 +394,14 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     dsa_area *volatile attached_dsa = nullptr;
     volatile bool detached = false;
     volatile bool jit_exec_active = true;
+    const buffer::YaapBufferSharedState *volatile registered_bstate = nullptr;
     pg_yaap_jit_enter_execution();
     PG_TRY();
     {
         yaap::postgres::InvokeWithCppToPgBridge([&]() {
             ExecuteWorkerQueryAttached(seg, toc, ctl, dsa_buf, queue_buf,
-                                       ParallelWorkerNumber, &attached_dsa, &detached);
+                                       ParallelWorkerNumber, &attached_dsa, &detached,
+                                       &registered_bstate);
         });
         if (jit_exec_active)
         {
@@ -397,6 +417,12 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
         MemoryContextSwitchTo(old_mcxt);
         pg_yaap::HoldInterrupts();
         yaap::core::decimal_special::Detach();
+        if (registered_bstate != nullptr)
+        {
+            const buffer::YaapBufferSharedState *bs = registered_bstate;
+            registered_bstate = nullptr;
+            buffer::YaapBufferUnregisterLocalSpillFileSet(bs);
+        }
         YaapTraceDetachProcess(true);
         if (!detached)
             ReportWorkerFailure(ctl);

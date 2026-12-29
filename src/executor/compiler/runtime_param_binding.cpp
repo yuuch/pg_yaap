@@ -40,6 +40,7 @@ CollectParamsFromExpr(const yaap::Expression *expr, RuntimeParamCollector &colle
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
 			for (const auto &ch : fn.children)
 				CollectParamsFromExpr(ch.get(), collector);
+			CollectParamsFromExpr(fn.filter_expr.get(), collector);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -99,7 +100,7 @@ ExprContainsRuntimeParam(const yaap::Expression *expr)
 			for (const auto &ch : fn.children)
 				if (ExprContainsRuntimeParam(ch.get()))
 					return true;
-			return false;
+			return ExprContainsRuntimeParam(fn.filter_expr.get());
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{

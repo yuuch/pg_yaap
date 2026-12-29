@@ -44,6 +44,8 @@ InlinePassThroughProjections(
 				return;
 			std::set<size_t> child_tables;
 			CollectOutputTables(child, child_tables);
+			std::vector<LogicalOutputColumn> child_outputs;
+			const bool have_child_outputs = TryCollectLogicalOutputs(child, child_outputs);
 			std::map<BindingKey, ColumnBinding> local_remap;
 			std::set<BindingKey> seen_targets;
 			for (size_t i = 0; i < proj->expressions.size(); ++i)
@@ -54,6 +56,19 @@ InlinePassThroughProjections(
 				const auto *col = static_cast<const BoundColumnRefExpression *>(e);
 				if (child_tables.find(col->binding.table_index.index) == child_tables.end())
 					return;
+				if (have_child_outputs && col->return_type.IsValid())
+				{
+					for (const auto &co : child_outputs)
+					{
+						if (co.binding.table_index.index == col->binding.table_index.index &&
+							co.binding.column_index.index == col->binding.column_index.index)
+						{
+							if (co.type.IsValid() && !co.type.ExactEquals(col->return_type))
+								return;
+							break;
+						}
+					}
+				}
 				if (!seen_targets.insert(ToBindingKey(col->binding)).second)
 					return;
 				local_remap[{proj->table_index.index, i}] = col->binding;

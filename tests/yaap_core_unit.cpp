@@ -6,6 +6,7 @@
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/logical_operator.hpp"
+#include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
 #include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
@@ -6666,6 +6667,295 @@ TestMainBranchReviewFixes()
 	}
 }
 
+void
+TestExprTypeSystemAuditFixes()
+{
+	const FunctionRegistry &reg = FunctionRegistry::Instance();
+
+	/* 1. Value 64-bit DECIMAL dual representation (SetInt64 vs SetInt128) */
+	{
+		Value v64 = Value::Decimal(static_cast<int64_t>(12345), 10, 2);
+		Value v_both = Value::Decimal(static_cast<int64_t>(12345), 10, 2);
+		v_both.SetInt128(WideIntFromInt64(12345));
+		assert(v64.Equals(v_both));
+		assert(v64.Hash() == v_both.Hash());
+	}
+
+	/* 2. DECIMAL / DECIMAL round-half-away-from-zero (PG numeric_div semantics) */
+	{
+		LogicalType dec2 = LogicalType::Decimal(10, 2);
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(reg.MakeNativeBoundFunction(
+			NativeKernelId::kDivDec, "/", {dec2, dec2}, dec2));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(2, dec2);
+		std::vector<StepOperand> args{MakeStepOperand(0, dec2), MakeStepOperand(1, dec2)};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 2, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		int64_t *lhs = arena.EnsureInt64Slot(0);
+		int64_t *rhs = arena.EnsureInt64Slot(1);
+		/* 2.00 / 3.00 = 0.67, -2.00 / 3.00 = -0.67, 0.05 / 2.00 = 0.03, -0.05 / 2.00 = -0.03 */
+		lhs[0] = 200;  rhs[0] = 300;
+		lhs[1] = -200; rhs[1] = 300;
+		lhs[2] = 5;    rhs[2] = 200;
+		lhs[3] = -5;   rhs[3] = 200;
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		arena.EnsureValiditySlot(1)->set_all_valid();
+
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		const int64_t *out = arena.EnsureInt64Slot(2);
+		assert(out[0] == 67);
+		assert(out[1] == -67);
+		assert(out[2] == 3);
+		assert(out[3] == -3);
+	}
+
+	/* 3. ROUND(DECIMAL, non-constant int) per-row digits and NULL propagation */
+	{
+		LogicalType dec2 = LogicalType::Decimal(10, 2);
+		LogicalType i32 = LogicalType::Integer();
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(reg.MakeNativeBoundFunction(
+			NativeKernelId::kRoundDec, "round", {dec2, i32}, dec2));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(2, dec2);
+		std::vector<StepOperand> args{MakeStepOperand(0, dec2), MakeStepOperand(1, i32)};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 2, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		int64_t *in = arena.EnsureInt64Slot(0);
+		int32_t *dig = arena.EnsureInt32Slot(1);
+		in[0] = 1235; dig[0] = 1;  /* 12.35 -> 12.40 */
+		in[1] = 1235; dig[1] = 0;  /* 12.35 -> 12.00 */
+		in[2] = 1235; dig[2] = 0;  /* NULL digits -> NULL */
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		EvalValidityMask *dv = arena.EnsureValiditySlot(1);
+		dv->set_all_valid();
+		dv->set_null(2);
+
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		const int64_t *out = arena.EnsureInt64Slot(2);
+		const EvalValidityMask *ov = arena.TryValiditySlot(2);
+		assert(ov != nullptr && ov->row_is_valid(0) && ov->row_is_valid(1) && ov->row_is_null(2));
+		assert(out[0] == 1240);
+		assert(out[1] == 1200);
+
+		/* Also verify constant 2nd arg rescales consistently to out_scale. */
+		TestEvalBatchArena arena_c;
+		arena_c.phys_count = 1;
+		arena_c.SetInt64Constant(0, 1235, false);
+		arena_c.SetInt32Constant(1, 0, false);
+		EvalBatch batch_c{1, false, nullptr, 0, &arena_c};
+		ExprExecutor::Execute(ctx, batch_c, prog);
+		assert(arena_c.IsConstant(2) && !arena_c.ConstantIsNull(2));
+		assert(arena_c.ConstantInt64(2) == 1200);
+	}
+
+	/* 4. Cast string->float matches PG strtod (hex floats accepted); string->OID mirrors uint32in_subr */
+	{
+		ExprProgram prog_hex;
+		const uint16_t fid1 = prog_hex.AddFuncBinding(reg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToFloat, "cast", {LogicalType::Varchar()}, LogicalType::Double()));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid1;
+		st.out = MakeStepOperand(1, LogicalType::Double());
+		std::vector<StepOperand> args1{MakeStepOperand(0, LogicalType::Varchar())};
+		prog_hex.AppendStep(st, &args1);
+		prog_hex.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog_hex.ResolveBindings();
+
+		EvalCtx ctx{};
+		auto eval_str_f64 = [&](const char *s) -> double {
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			arena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			ExprExecutor::Execute(ctx, batch, prog_hex);
+			assert(arena.IsConstant(1) && !arena.ConstantIsNull(1));
+			return arena.ConstantDouble(1);
+		};
+		assert(eval_str_f64("0x1p4") == 16.0);
+		assert(eval_str_f64("0x1p0") == 1.0);
+
+		ExprProgram prog_oid;
+		const uint16_t fid2 = prog_oid.AddFuncBinding(reg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "cast", {LogicalType::Varchar()}, LogicalType::UInteger()));
+		SerializedExprStep st2{};
+		st2.kind = StepKind::CALL_SCALAR;
+		st2.func_binding_idx = fid2;
+		st2.out = MakeStepOperand(1, LogicalType::UInteger());
+		std::vector<StepOperand> args2{MakeStepOperand(0, LogicalType::Varchar())};
+		prog_oid.AppendStep(st2, &args2);
+		prog_oid.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog_oid.ResolveBindings();
+
+		auto eval_str_oid = [&](const char *s) -> uint32_t {
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			arena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			ExprExecutor::Execute(ctx, batch, prog_oid);
+			assert(arena.IsConstant(1) && !arena.ConstantIsNull(1));
+			return static_cast<uint32_t>(arena.ConstantInt64(1));
+		};
+		auto expect_oid_err = [&](const char *s, CoreErrorCode expected_code) {
+			bool matched = false;
+			try
+			{
+				(void) eval_str_oid(s);
+			}
+			catch (const CoreEvalError &e)
+			{
+				matched = (e.code() == expected_code);
+			}
+			assert(matched);
+		};
+		assert(eval_str_oid("-1") == 4294967295u);
+		assert(eval_str_oid("-2147483648") == 2147483648u);
+		assert(eval_str_oid("0x10") == 16u);
+		assert(eval_str_oid("010") == 8u);
+		assert(eval_str_oid("-0x1") == 4294967295u);
+		expect_oid_err("-2147483649", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_oid_err("4294967296", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_oid_err("1_0", CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+	}
+
+	/* 5. IsTransparentCastSpec & IsGuaranteedNonThrowingExpr tightening */
+	{
+		LogicalType i64 = LogicalType::Bigint();
+		LogicalType i128 = LogicalType::Hugeint();
+		LogicalType f64 = LogicalType::Double();
+		LogicalType dec10_2 = LogicalType::Decimal(10, 2);
+		LogicalType dec22_2 = LogicalType::Decimal(22, 2);
+		LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+		LogicalType v_c = LogicalType::Varchar(950, kCapByteOrderable | kCapByteHashEq);
+		LogicalType v_icu = LogicalType::Varchar(12345, 0);
+		auto mk_col = [](LogicalType t) {
+			return yaap::BoundColumnRefExpression(
+				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}}, "t", "a", t);
+		};
+		auto c_i64 = mk_col(i64);
+		auto c_i128 = mk_col(i128);
+		auto c_f64 = mk_col(f64);
+		auto c_dec10 = mk_col(dec10_2);
+		auto c_dec22 = mk_col(dec22_2);
+		auto c_dec38 = mk_col(dec38_0);
+		auto c_bp4 = mk_col(LogicalType::Bpchar(4));
+		auto c_vc = mk_col(v_c);
+		auto c_vicu = mk_col(v_icu);
+		auto c_vplain = mk_col(LogicalType::Varchar());
+
+		assert(!IsTransparentCastSpec(&c_f64, &c_i64, NativeKernelId::kCastIntToFloat));
+		assert(!IsTransparentCastSpec(&c_f64, &c_dec10, NativeKernelId::kCastDecToFloat));
+		assert(!IsTransparentCastSpec(&c_vplain, &c_bp4, NativeKernelId::kCastBpcharTrim));
+		assert(!IsTransparentCastSpec(&c_vicu, &c_vc, NativeKernelId::kCopySlot));
+		assert(IsTransparentCastSpec(&c_vc, &c_vc, NativeKernelId::kCopySlot));
+		assert(!IsTransparentCastSpec(&c_dec10, &c_i64, NativeKernelId::kCastIntToDec));
+		assert(IsTransparentCastSpec(&c_dec22, &c_i64, NativeKernelId::kCastIntToDec));
+		assert(!IsTransparentCastSpec(&c_dec38, &c_i128, NativeKernelId::kCastIntToDec));
+
+		KernelBindData narrow_tm = KernelBindData::NumericTypmod(10, 2);
+		assert(!IsTransparentCastSpec(&c_dec22, &c_i64, NativeKernelId::kCastIntToDec, narrow_tm));
+
+		BoundFunction bf = reg.MakeNativeBoundFunction(
+			NativeKernelId::kCastIntToDec, "cast", {i64}, dec22_2, narrow_tm);
+		auto cast_expr = std::make_unique<yaap::BoundCastExpression>(
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}}, "t", "a", i64),
+			dec22_2, std::move(bf), false);
+		assert(!IsGuaranteedNonThrowingExpr(cast_expr.get()));
+	}
+
+	/* 6. BoundAggregateExpression::Equals/Hash include byte_orderable */
+	{
+		LogicalType txt = LogicalType::Varchar();
+		auto mk_agg = [&](bool byte_ord) {
+			auto agg = std::make_unique<yaap::BoundAggregateExpression>(
+				"string_agg", BoundAggregateFunction{}, false, txt);
+			yaap::AggregateOrderKey ok;
+			ok.expr = std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}}, "t", "c", txt);
+			ok.collation_tag = 100;
+			ok.byte_orderable = byte_ord;
+			agg->order_by.push_back(std::move(ok));
+			return agg;
+		};
+		auto a1 = mk_agg(true);
+		auto a2 = mk_agg(false);
+		assert(!a1->Equals(*a2));
+		assert(a1->Hash() != a2->Hash());
+	}
+
+	/* 7. ExprCompiler preserves CollateExpr collation traits on BoundColumnRefExpression */
+	{
+		LogicalType v_c = LogicalType::Varchar(950, kCapByteOrderable | kCapByteHashEq);
+		LogicalType v_icu = LogicalType::Varchar(12345, 0);
+		yaap::ColumnBinding bind{yaap::TableIndex{1}, yaap::ProjectionIndex{0}};
+		auto col_ref = std::make_unique<yaap::BoundColumnRefExpression>(bind, "t", "s", v_icu);
+
+		std::vector<ExprInputColumn> inputs;
+		ExprInputColumn in{};
+		in.has_primary = true;
+		in.primary_binding = bind;
+		in.chunk_slot = 0;
+		in.storage_phys = PhysicalType::STRING;
+		in.type = v_c;
+		inputs.push_back(in);
+
+		ExprProgram prog;
+		ExprCompileResult res{};
+		uint16_t next_out = 1;
+		assert(CompileExpr(col_ref.get(), prog, next_out, inputs, nullptr, res, false));
+		assert(res.type.collation_tag == 12345);
+		assert(res.type.capabilities == 0);
+	}
+
+	/* 8. Outer-join not_null columns must NOT be folded for IS NULL / IS NOT NULL */
+	{
+		auto left_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1u, "l");
+		auto right_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2u, "r");
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_LEFT);
+		join->children.push_back(std::move(left_get));
+		join->children.push_back(std::move(right_get));
+
+		auto filter = std::make_unique<yaap::LogicalFilter>();
+		filter->children.push_back(std::move(join));
+
+		auto r_col = std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"r", "id", LogicalType::Integer());
+		r_col->not_null = true;
+		BoundFunction is_null_bf = reg.MakeNativeBoundFunction(
+			NativeKernelId::kIsNull, "is_null", {LogicalType::Integer()}, LogicalType::Boolean());
+		auto is_null = std::make_unique<yaap::BoundFunctionExpression>(
+			"is_null", std::move(is_null_bf), LogicalType::Boolean());
+		is_null->children.push_back(std::move(r_col));
+		filter->expressions.push_back(std::move(is_null));
+
+		yaap::FoldConstantNullExpressionsInPlan(filter.get());
+		assert(filter->expressions.size() == 1);
+		assert(filter->expressions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+	}
+}
+
 }  // namespace
 
 int
@@ -6705,6 +6995,7 @@ main()
 	TestArchAuditRemediationInvariants();
 	TestArchReviewTransparentCastAndChar1Split();
 	TestMainBranchReviewFixes();
+	TestExprTypeSystemAuditFixes();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

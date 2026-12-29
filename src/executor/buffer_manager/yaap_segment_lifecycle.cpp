@@ -93,9 +93,7 @@ YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
 	    static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
 		return false;
 
-	const char *tag = (file_prefix_tag != nullptr && file_prefix_tag[0] != '\0')
-		? file_prefix_tag
-		: "seg";
+	(void) file_prefix_tag;
 	YaapSpillStore fallback_spill(mcxt);
 	YaapSpillStore *spill_ptr = nullptr;
 	if (segment->spill_extent.file_name[0] == '\0')
@@ -108,9 +106,6 @@ YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
 		{
 			if (spill_fileset == nullptr)
 				return false;
-			char prefix[96];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
-			              tag, segment->segment_id, segment->generation);
 			fallback_spill.AttachSharedFileSet(spill_fileset);
 			spill_ptr = &fallback_spill;
 		}

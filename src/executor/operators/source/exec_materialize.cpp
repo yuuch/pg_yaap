@@ -542,5 +542,16 @@ ExecMaterialize::ReleaseAfterConsumerRun(ExecCtx &ctx)
 	RetireMaterializeShared(ctx, payload_dp);
 }
 
+void
+ExecMaterialize::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	if (!DsaPointerIsValid(payload_dp))
+		return;
+	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
+	if (shared == nullptr || shared->retain_until_query_end != 0)
+		return;
+	RetireMaterializeShared(ctx, payload_dp);
+}
+
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

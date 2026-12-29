@@ -27,6 +27,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "common/dsa_allocation.hpp"
 #include "common/pipeline_types.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -54,6 +55,8 @@ ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
 MemoryContext ErrorContext = nullptr;
 MemoryContext TopMemoryContext = nullptr;
+volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 QueryCancelHoldoffCount = 0;
 
 static MemoryContextData g_fake_top_mcxt{};
 static MemoryContextData g_fake_error_mcxt{};
@@ -95,9 +98,14 @@ ErrorData *CopyErrorData(void)
 		siglongjmp(*PG_exception_stack, 1);
 	}
 	auto *ed = static_cast<ErrorData *>(std::calloc(1, sizeof(ErrorData)));
-	ed->elevel = ERROR;
-	ed->sqlerrcode = g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_DIVISION_BY_ZERO;
-	ed->assoc_context = CurrentMemoryContext;
+	if (ed != nullptr)
+	{
+		ed->elevel = ERROR;
+		ed->sqlerrcode = g_stub_last_sqlstate != 0
+			? g_stub_last_sqlstate
+			: ERRCODE_DIVISION_BY_ZERO;
+		ed->assoc_context = CurrentMemoryContext;
+	}
 	return ed;
 }
 int geterrcode(void) { return g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_INTERNAL_ERROR; }
@@ -730,6 +738,153 @@ TestErrorCaptureAndBridgeInvariants()
 	TopMemoryContext = nullptr;
 }
 
+static void
+TestDsaSafeAllocBounds()
+{
+	using namespace pg_yaap;
+	auto check_safe = [](size_t req) {
+		const size_t safe = YaapDsaSafeAllocBytes(req);
+		assert(safe >= req);
+		if (safe > 8192u && safe <= kYaapMaxSafeDsaOddSegmentBytes)
+		{
+			const size_t npages = (safe + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
+			const size_t rem = (npages * sizeof(dsa_pointer)) % kYaapPgFpmPageSize;
+			const size_t max_meta =
+				(kYaapPgDsaHeaderReserve + npages * sizeof(dsa_pointer) + kYaapPgFpmPageSize - 1u) /
+				kYaapPgFpmPageSize;
+			assert(kYaapPgDsaHeaderReserve + rem + max_meta * sizeof(dsa_pointer) <= kYaapPgFpmPageSize);
+		}
+	};
+	check_safe(4096u);
+	check_safe(8192u);
+	check_safe(16384u);
+	check_safe(2ull * 1024ull * 1024ull - 4096u);
+	check_safe(64ull * 1024ull * 1024ull + 12345u);
+	check_safe(512ull * 1024ull * 1024ull);
+	check_safe(512ull * 1024ull * 1024ull + 4096u);
+	check_safe(700ull * 1024ull * 1024ull);
+
+	/* Single allocation above 700 MiB (including values near SIZE_MAX that would
+	 * wrap unsigned page-rounding arithmetic) returns InvalidDsaPointer with
+	 * DSA_ALLOC_NO_OOM, and throws ERRCODE_PROGRAM_LIMIT_EXCEEDED otherwise. */
+	const size_t oversized_reqs[] = {
+		kYaapMaxSafeDsaOddSegmentBytes + 1u,
+		kYaapMaxSafeDsaOddSegmentBytes + 4096u,
+		std::numeric_limits<size_t>::max() - 4095u,
+		std::numeric_limits<size_t>::max() - 100u,
+		std::numeric_limits<size_t>::max(),
+	};
+	for (size_t req : oversized_reqs)
+	{
+		assert(YaapDsaSafeAllocBytes(req) == req);
+		assert(!DsaPointerIsValid(YaapDsaAllocate(nullptr, req, DSA_ALLOC_NO_OOM)));
+		bool rejected = false;
+		try
+		{
+			(void) YaapDsaAllocate(nullptr, req);
+		}
+		catch (const yaap::postgres::YaapPgError &e)
+		{
+			rejected = (e.sqlstate() == ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+		}
+		assert(rejected);
+	}
+}
+
+static void
+TestPgCppGuardHoldoffAndContextRestore()
+{
+	/* Simulate PostgreSQL errfinish() zeroing InterruptHoldoffCount /
+	 * QueryCancelHoldoffCount and switching CurrentMemoryContext to ErrorContext
+	 * before siglongjmp. Both InvokePgKernelCall and InvokePgCleanupNoThrow must
+	 * restore all three so outer LWLock / HoldInterrupts scopes never underflow
+	 * or remain stuck in ErrorContext. */
+	MemoryContextData caller_mcxt{};
+	MemoryContextData error_mcxt{};
+	MemoryContext saved_mcxt = CurrentMemoryContext;
+	MemoryContext saved_err_mcxt = ErrorContext;
+	uint32 saved_holdoff = InterruptHoldoffCount;
+	uint32 saved_cancel = QueryCancelHoldoffCount;
+
+	CurrentMemoryContext = &caller_mcxt;
+	ErrorContext = &error_mcxt;
+	InterruptHoldoffCount = 2;
+	QueryCancelHoldoffCount = 1;
+	g_stub_last_sqlstate = ERRCODE_CONFIGURATION_LIMIT_EXCEEDED;
+
+	/* 1. InvokePgKernelCall (void + value-returning) restores holdoff & context
+	 *    before throwing so RAII LWLockRelease destructors see holdoff > 0. */
+	bool saw_error_void = false;
+	bool saw_holdoff_in_dtor = false;
+	try
+	{
+		struct FakeLwLockGuard {
+			bool *ok_out;
+			~FakeLwLockGuard() noexcept
+			{
+				if (InterruptHoldoffCount == 2 && QueryCancelHoldoffCount == 1)
+				{
+					InterruptHoldoffCount = InterruptHoldoffCount - 1u;
+					*ok_out = true;
+				}
+			}
+		} guard{&saw_holdoff_in_dtor};
+		yaap::postgres::InvokePgKernelCall([&]() {
+			CurrentMemoryContext = ErrorContext;
+			InterruptHoldoffCount = 0;
+			QueryCancelHoldoffCount = 0;
+			siglongjmp(*PG_exception_stack, 1);
+		});
+	}
+	catch (const yaap::postgres::PgKernelErrorException &e)
+	{
+		saw_error_void = (e.sqlerrcode() == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+	}
+	assert(saw_error_void);
+	assert(saw_holdoff_in_dtor);
+	assert(InterruptHoldoffCount == 1);
+	assert(QueryCancelHoldoffCount == 1);
+	assert(CurrentMemoryContext == &caller_mcxt);
+
+	InterruptHoldoffCount = 3;
+	QueryCancelHoldoffCount = 2;
+	bool saw_error_ret = false;
+	try
+	{
+		(void) yaap::postgres::InvokePgKernelCall([&]() -> int {
+			CurrentMemoryContext = ErrorContext;
+			InterruptHoldoffCount = 0;
+			QueryCancelHoldoffCount = 0;
+			siglongjmp(*PG_exception_stack, 1);
+			return 0;
+		});
+	}
+	catch (const yaap::postgres::PgKernelErrorException &e)
+	{
+		saw_error_ret = (e.sqlerrcode() == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+	}
+	assert(saw_error_ret);
+	assert(InterruptHoldoffCount == 3);
+	assert(QueryCancelHoldoffCount == 2);
+	assert(CurrentMemoryContext == &caller_mcxt);
+
+	/* 2. InvokePgCleanupNoThrow swallows PG errors while restoring holdoff & context. */
+	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+		CurrentMemoryContext = ErrorContext;
+		InterruptHoldoffCount = 0;
+		QueryCancelHoldoffCount = 0;
+		siglongjmp(*PG_exception_stack, 1);
+	});
+	assert(InterruptHoldoffCount == 3);
+	assert(QueryCancelHoldoffCount == 2);
+	assert(CurrentMemoryContext == &caller_mcxt);
+
+	CurrentMemoryContext = saved_mcxt;
+	ErrorContext = saved_err_mcxt;
+	InterruptHoldoffCount = saved_holdoff;
+	QueryCancelHoldoffCount = saved_cancel;
+}
+
 }  // namespace
 
 int
@@ -741,6 +896,8 @@ main()
 	TestExecutionSlotsSeparation();
 	TestPlanDescriptorInvariants();
 	TestErrorCaptureAndBridgeInvariants();
+	TestDsaSafeAllocBounds();
+	TestPgCppGuardHoldoffAndContextRestore();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

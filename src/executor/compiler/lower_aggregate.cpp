@@ -123,13 +123,24 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		{
 			return false;
 		}
+		ColumnSchema group_schema = *input_col;
+		if (group_col->return_type.IsValid() &&
+			group_col->return_type.id == group_schema.logical_type.id &&
+			group_col->return_type.StoragePhysicalType() == group_schema.logical_type.StoragePhysicalType())
+		{
+			const uint16_t preserved_single_byte = group_schema.logical_type.flags & yaap::core::kFlagBpcharSingleByte;
+			group_schema.logical_type.collation_tag = group_col->return_type.collation_tag;
+			group_schema.logical_type.capabilities = group_col->return_type.capabilities;
+			group_schema.logical_type.flags = static_cast<uint16_t>(
+				(group_col->return_type.flags & ~yaap::core::kFlagBpcharSingleByte) | preserved_single_byte);
+		}
 		group_cols.push_back(input_ref);
-		agg_state.group_schemas.push_back(*input_col);
+		agg_state.group_schemas.push_back(group_schema);
 	}
 
 	if (!BuildHashGroupLayout(group_cols,
-							  effective_cols,
-							  effective_schema,
+							  group_cols,
+							  agg_state.group_schemas,
 							  agg_state.agg_input_cols,
 							  agg_state.agg_kinds,
 							  agg_state.agg_numeric_scales,

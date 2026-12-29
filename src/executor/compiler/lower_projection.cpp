@@ -128,6 +128,16 @@ CompileProjectionFromStream(const PhysicalProjection &projection,
 			}
 			mapped = *source_col;
 			mapped.chunk_slot = comp_res.slot;
+			if (comp_res.type.IsValid() &&
+				comp_res.type.id == mapped.logical_type.id &&
+				comp_res.type.StoragePhysicalType() == mapped.logical_type.StoragePhysicalType())
+			{
+				const uint16_t preserved_single_byte = mapped.logical_type.flags & yaap::core::kFlagBpcharSingleByte;
+				mapped.logical_type.collation_tag = comp_res.type.collation_tag;
+				mapped.logical_type.capabilities = comp_res.type.capabilities;
+				mapped.logical_type.flags = static_cast<uint16_t>(
+					(comp_res.type.flags & ~yaap::core::kFlagBpcharSingleByte) | preserved_single_byte);
+			}
 		}
 		else if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 		{

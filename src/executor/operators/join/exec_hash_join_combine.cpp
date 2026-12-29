@@ -433,6 +433,22 @@ ExecuteHashJoinCombine(ExecCtx &ctx,
 			global.build_rows,
 			entry.global_row_offset,
 			entry.global_row_heap_offset);
+
+	/* Release this worker's local flat build TDCs immediately once copied into
+	 * the global build TDC so peak probe-phase memory does not stay doubled. */
+	const dsa_pointer local_keys_dp = entry.build_keys_dp;
+	const dsa_pointer local_rows_dp = entry.build_rows_dp;
+	entry.build_keys_dp = InvalidDsaPointer;
+	entry.build_rows_dp = InvalidDsaPointer;
+	local.build_keys_dp = InvalidDsaPointer;
+	local.build_rows_dp = InvalidDsaPointer;
+	local.build_keys = nullptr;
+	local.build_rows = nullptr;
+	if (DsaPointerIsValid(local_keys_dp))
+		FreeChargedTdc(ctx, local_keys_dp);
+	if (!global.payload->build_rows_use_keys && DsaPointerIsValid(local_rows_dp) &&
+		local_rows_dp != local_keys_dp)
+		FreeChargedTdc(ctx, local_rows_dp);
 	return SinkCombineResultType::FINISHED;
 }
 

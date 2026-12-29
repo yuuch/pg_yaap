@@ -1954,6 +1954,31 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			LWLockRelease(&global.payload->mutex);
 		}
 
+		/* Release this worker's local flat build TDCs immediately once copied
+		 * into the global build TDC so probe-phase memory does not stay doubled. */
+		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
+		const uint32_t slot = ExecutionPartialSlot(ctx);
+		dsa_pointer local_keys_dp = local.build_keys_dp;
+		dsa_pointer local_rows_dp = local.build_rows_dp;
+		if (registry != nullptr && slot < global.payload->local_state_slot_count)
+		{
+			if (DsaPointerIsValid(registry[slot].build_keys_dp))
+				local_keys_dp = registry[slot].build_keys_dp;
+			if (DsaPointerIsValid(registry[slot].build_rows_dp))
+				local_rows_dp = registry[slot].build_rows_dp;
+			registry[slot].build_keys_dp = InvalidDsaPointer;
+			registry[slot].build_rows_dp = InvalidDsaPointer;
+		}
+		local.build_keys_dp = InvalidDsaPointer;
+		local.build_rows_dp = InvalidDsaPointer;
+		local.build_keys = nullptr;
+		local.build_rows = nullptr;
+		if (DsaPointerIsValid(local_keys_dp))
+			FreeChargedTdc(ctx, local_keys_dp);
+		if (!global.payload->build_rows_use_keys && DsaPointerIsValid(local_rows_dp) &&
+			local_rows_dp != local_keys_dp)
+			FreeChargedTdc(ctx, local_rows_dp);
+
 		return SinkCombineResultType::FINISHED;
 	}
 
