@@ -1966,6 +1966,17 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		}
 	};
 
+	bool output_has_string = false;
+	for (uint16_t c = 0; c < op_state.fast_probe.output_column_count; ++c)
+	{
+		const auto &rc = op_state.fast_probe.resolved_output_columns[c];
+		if (rc.is_valid() && rc.storage_phys == yaap::core::PhysicalType::STRING)
+		{
+			output_has_string = true;
+			break;
+		}
+	}
+
 	auto run_probe_loop = [&](HashJoinReadWindow *window_ptr) {
 		while (op_state.cursor.probe_row_idx < in_logical)
 		{
@@ -2251,7 +2262,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 						out.count++;
 						if (join_mode == HashJoinMatchMode::SEMI)
 							op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
-						if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+						    (out.count > 0 && out.string_budget_reached()))
 							break;
 						continue;
 					}
@@ -2266,6 +2278,22 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					}
 					if (out.count + batch_count >= PIPELINE_DEFAULT_CHUNK_SIZE)
 						break;
+					if (output_has_string && batch_count >= 64u)
+					{
+						CopyRowsByResolvedMappingBatch(in,
+							matched_probe_rows,
+							matched_build_row_tdcs,
+							matched_build_rows,
+							op_state.fast_probe.resolved_output_columns.data(),
+							op_state.fast_probe.output_column_count,
+							out,
+							out.count,
+							batch_count);
+						out.count += batch_count;
+						batch_count = 0;
+						if (out.count > 0 && out.string_budget_reached())
+							break;
+					}
 				}
 			}
 			const bool probe_complete = (op_state.cursor.build_row_idx == HASH_JOIN_INVALID_ROW);
@@ -2347,7 +2375,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				op_state.cursor.probe_matched = false;
 				op_state.cursor.have_build_cursor = false;
 				++op_state.cursor.probe_row_idx;
-				if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+				if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+				    (out.count > 0 && out.string_budget_reached()))
 					break;
 				continue;
 			}

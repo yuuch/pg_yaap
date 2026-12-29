@@ -2002,7 +2002,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 		const auto *agg_vm = in.try_validity(agg_slot);
 		const bool agg_has_nulls = (agg_vm != nullptr && agg_vm->has_any_null(logical_n));
 		const int64_t *__restrict agg_vals = in.try_int64_col(agg_slot);
-		int64_t cur_sum = 0;
+		uint64_t cur_sum = 0;
 		int64_t cur_cnt = 0;
 		run_n = CollapseConsecutiveIntRuns<KeyT>(
 			logical_n, keys, eff_key_vm, run_keys.data(), run_key_nulls.data(),
@@ -2010,12 +2010,12 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			[&](uint16_t i) {
 				if (!agg_has_nulls || !agg_vm->row_is_null(i))
 				{
-					cur_sum += agg_vals[i];
+					cur_sum += static_cast<uint64_t>(agg_vals[i]);
 					++cur_cnt;
 				}
 			},
 			[&](uint16_t r) {
-				run_sum64[r] = cur_sum;
+				run_sum64[r] = static_cast<int64_t>(cur_sum);
 				run_cnt[r] = cur_cnt;
 			});
 	}
@@ -2189,8 +2189,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 					if (buffer::YaapBufferResidentBytes(state) <= sink_target)
 						break;
 					if (local.local_partitions[sp].segment_backed)
-						SpillLocalPartitionPublishedChain(ctx, local.local_partitions[sp], sp,
-							false, sink_target);
+						FlushSegmentedLocalPartitionToSpill(ctx, global, local, sp, sink_target);
 				}
 			}
 			continue;

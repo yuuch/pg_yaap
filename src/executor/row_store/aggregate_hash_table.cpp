@@ -257,8 +257,10 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 			const TupleDataCollection *store = nullptr;
 			const uint8_t *existing_row = ResolveSegmentedHitRowAndStore(
 				dsa, aht, existing_index, arena_dp, &store);
-			if (existing_row != nullptr && store != nullptr &&
-				MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
+			if (existing_row == nullptr || store == nullptr)
+				YAAP_ERROR("pg_yaap: segmented hash aggregate combine referenced unavailable row %u",
+					existing_index);
+			if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
 			{
 				CombineAggregates(layout, const_cast<uint8_t *>(existing_row), src_row,
 					const_cast<TupleDataCollection *>(store), src_tdc, dsa);
@@ -957,8 +959,13 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			const TupleDataCollection *store = nullptr;
 			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
 				dsa, aht, existing_idx, arena_dp, &store);
-			if (existing != nullptr && store != nullptr &&
-				MatchGroup(layout, store, existing, chunk, input_row_idx))
+			if (existing == nullptr || store == nullptr)
+			{
+				SpinLockRelease(&aht->mutex);
+				YAAP_ERROR("pg_yaap: segmented aggregate probe referenced unavailable row %u",
+					existing_idx);
+			}
+			if (MatchGroup(layout, store, existing, chunk, input_row_idx))
 			{
 				*row_store = const_cast<TupleDataCollection *>(store);
 				*row = const_cast<uint8_t *>(existing);
@@ -1293,15 +1300,18 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 						}
 					}
 				}
-				if (store != nullptr && ref->row_index < pg_atomic_read_u32(&store->row_count))
+				if (store == nullptr || ref == nullptr ||
+					ref->row_index >= pg_atomic_read_u32(&store->row_count))
 				{
-					uint8_t *existing_row = TupleDataCollectionGetRow(store, ref->row_index);
-					if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
-					{
-						CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
-						done = true;
-						break;
-					}
+					YAAP_ERROR("pg_yaap: segmented global aggregate combine referenced unavailable row %u",
+						existing_index);
+				}
+				uint8_t *existing_row = TupleDataCollectionGetRow(store, ref->row_index);
+				if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
+				{
+					CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
+					done = true;
+					break;
 				}
 				m &= m - 1u;
 			}

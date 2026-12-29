@@ -24,11 +24,19 @@ YaapSegmentSealPublishIfWritable(YaapSharedSegmentDesc *segment)
 {
 	if (segment == nullptr)
 		return;
-	if (pg_atomic_read_u32(&segment->state) ==
-	    static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
+	uint32_t st = pg_atomic_read_u32(&segment->state);
+	if (st == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
-		YaapSharedSegmentSeal(segment);
-		YaapSharedSegmentPublish(segment);
+		if (pg_atomic_compare_exchange_u32(
+				&segment->state, &st,
+				static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL)))
+			st = static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL);
+	}
+	if (st == static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
+	{
+		pg_atomic_compare_exchange_u32(
+			&segment->state, &st,
+			static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 	}
 }
 
@@ -194,11 +202,14 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 		if (segment->generation != handle.generation)
 			YAAP_ERROR("pg_yaap: %s generation mismatch (stale segment handle)", ctx_label);
 
-		const uint32_t st = pg_atomic_read_u32(&segment->state);
+		const uint32_t st = pg_atomic_read_membarrier_u32(&segment->state);
 		if (st == static_cast<uint32_t>(YaapSharedSegmentState::SPILLED))
 		{
 			if (spill_fileset == nullptr && shared_spill == nullptr)
 				YAAP_ERROR("pg_yaap: %s spill fileset missing", ctx_label);
+			YaapSpillExtent spill_extent{};
+			if (!YaapSharedSegmentGetSpillExtent(dsa, handle, arena_dp, &spill_extent))
+				continue;
 			YaapSpillStore fallback_spill(mcxt);
 			YaapSpillStore *spill_ptr = shared_spill;
 			if (spill_ptr == nullptr)
@@ -209,7 +220,7 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 			if (yaap::postgres::InvokePgKernelCall([&]() {
 					return YaapSharedSegmentReload(
 						dsa, buffer_state, handle, arena_dp,
-						spill_ptr, segment->spill_extent, lease);
+						spill_ptr, spill_extent, lease);
 				}))
 				return;
 			if (buffer_state != nullptr)
@@ -238,7 +249,8 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 			                               spill_fileset, mcxt, segment->capacity, handle) > 0)
 				continue;
 		}
-		else if (st == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
+		else if (st == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL) ||
+		         st == static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
 		{
 			YaapSegmentSealPublishIfWritable(segment);
 			continue;

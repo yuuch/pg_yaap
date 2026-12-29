@@ -54,6 +54,9 @@ struct YaapSegmentedTdc
 	uint64_t row_count = 0;
 	dsa_pointer spill_cursor_dp = InvalidDsaPointer;
 	bool zero_payload = true;
+	/* Keep rotated non-tail pages in SEALED_LOCAL when an index (such as
+	 * segmented AggregateHashTable) still mutates or rehashes older pages. */
+	bool publish_on_rotate = true;
 };
 
 struct YaapSegmentedTdcReader

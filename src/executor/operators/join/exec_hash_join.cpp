@@ -645,7 +645,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 	{
 		if (PipelineCancelRequested(ctx))
 			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: hash join segment reload canceled");
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		const uint32_t state = pg_atomic_read_membarrier_u32(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{
 			const bool acquired = buffer::YaapSharedSegmentAcquireRead(ctx.dsa,
@@ -668,10 +668,10 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			continue;
 		}
-		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL) ||
+			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SEALED_LOCAL))
 		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
+			buffer::YaapSegmentSealPublishIfWritable(segment);
 			continue;
 		}
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
@@ -686,7 +686,10 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 			return nullptr;
 		if (ctx.control == nullptr)
 			return nullptr;
-		const buffer::YaapSpillExtent spill_extent = segment->spill_extent;
+		buffer::YaapSpillExtent spill_extent{};
+		if (!buffer::YaapSharedSegmentGetSpillExtent(ctx.dsa, ref->segment,
+			payload->segment_arena_dp, &spill_extent))
+			continue;
 		const bool reloaded = buffer::YaapSharedSegmentReload(ctx.dsa,
 			ResolveBufferState(ctx), ref->segment,
 			payload->segment_arena_dp, &window->spill_store, spill_extent,
@@ -705,10 +708,11 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 			}
 			continue;
 		}
-		const uint32_t retry_state = pg_atomic_read_u32(&segment->state);
-		if (retry_state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+		buffer::YaapSpillExtent retry_extent{};
+		if (!buffer::YaapSharedSegmentGetSpillExtent(ctx.dsa, ref->segment,
+			payload->segment_arena_dp, &retry_extent))
 			continue; /* Another reader already owns or completed this reload. */
-		if (!SameHashJoinSpillExtent(spill_extent, segment->spill_extent))
+		if (!SameHashJoinSpillExtent(spill_extent, retry_extent))
 			continue; /* The segment was re-spilled to a different extent. */
 		/* A reload can fail because other segments are pinned by this chunk's
 		 * locality cache. Drop those leases before asking the arena to evict a

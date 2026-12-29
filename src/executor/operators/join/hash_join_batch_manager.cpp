@@ -277,6 +277,7 @@ DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, ui
 		return plan;
 	}
 	plan.directory_bytes =
+		YaapDsaSafeAllocBytes(sizeof(HashJoinBatch)) +
 		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_table_bytes)) +
 		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_links_bytes)) +
 		YaapDsaSafeAllocBytes(static_cast<size_t>(hash_salts_bytes)) +
@@ -323,9 +324,15 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 	if (plan.directory_bytes == UINT64_MAX)
 		YAAP_ERROR("pg_yaap: batch hash table exceeds row-index range");
 	ChargeBatchDirectory(ctx, join, plan.directory_bytes);
-	const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa, sizeof(HashJoinBatch));
-	});
+	dsa_pointer dp = InvalidDsaPointer;
+	try {
+		dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(HashJoinBatch));
+		});
+	} catch (...) {
+		buffer::YaapBufferReleaseExternalBytes(Budget(ctx), plan.directory_bytes);
+		throw;
+	}
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
 	batch->partition_mask = mask;
 	batch->charged_bytes = plan.directory_bytes;
@@ -337,81 +344,86 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 	batch->perfect_min_key = plan.perfect_min_key;
 	batch->perfect_range = plan.perfect_range;
 	pg_atomic_init_u32(&batch->perfect_has_duplicates, 0);
-	auto alloc_dsa = [&](size_t sz) -> dsa_pointer {
-		return yaap::postgres::InvokePgKernelCall([&]() {
-			return YaapDsaAllocate(ctx.dsa, sz);
-		});
-	};
-	if (plan.matched_word_count > 0)
-		batch->matched_bitmap_dp = alloc_dsa(
-			static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
-	std::memcpy(batch->partition_offsets, plan.offsets, sizeof(plan.offsets));
-	std::memcpy(batch->bucket_offsets, plan.bucket_offsets, sizeof(plan.bucket_offsets));
-	std::memcpy(batch->bucket_masks, plan.bucket_masks, sizeof(plan.bucket_masks));
-	pg_atomic_init_u32(&batch->next_pin, 0);
-	pg_atomic_init_u32(&batch->next_partition, 0);
-	pg_atomic_init_u32(&batch->unmatched_cursor, 0);
-	pg_atomic_init_u32(&batch->matched_build_rows, 0);
-	if (plan.matched_word_count > 0) {
-		auto *matched_words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa,
-			batch->matched_bitmap_dp));
-		for (uint32_t i = 0; i < plan.matched_word_count; ++i)
-			pg_atomic_init_u32(&matched_words[i], 0);
-	}
-	const size_t entries = std::max<uint32_t>(1, batch->row_count);
-	batch->hash_table_dp = alloc_dsa(static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
-	batch->hash_links_dp = alloc_dsa(entries * sizeof(uint32_t));
-	batch->hash_salts_dp = plan.perfect_hash
-		? InvalidDsaPointer
-		: alloc_dsa(entries * sizeof(uint16_t));
-	if (build->build_rows_use_keys) {
-		batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
-		batch->row_refs_dp = batch->key_refs_dp;
-	} else if (plan.perfect_hash) {
-		batch->key_refs_dp = InvalidDsaPointer;
-		batch->row_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
-	} else {
-		batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
-		batch->row_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
-	}
-	if (plan.segments)
-		batch->segments_dp = alloc_dsa(static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
-	if (plan.map_count)
-		batch->segment_map_dp = alloc_dsa(static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
-	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	for (uint32_t i = 0; i < plan.capacity; ++i)
-		pg_atomic_init_u32(&heads[i], UINT32_MAX);
-	auto *segments = plan.segments
-		? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
-		: nullptr;
-	auto *map = plan.map_count
-		? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp))
-		: nullptr;
-	if (map)
-		std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
-	uint32_t index = 0;
-	for (uint32_t part = 0; part < build->build_partition_count; ++part) {
-		if (((mask >> part) & 1u) == 0)
-			continue;
-		ForEachBuildPartitionSegment(ctx, join, build, part, false,
-			[&](buffer::YaapSharedSegmentDesc *segment) {
-				if (index >= plan.segments || segment->segment_id >= plan.map_count ||
-					map[segment->segment_id] != UINT32_MAX)
-					YAAP_ERROR("pg_yaap: invalid or duplicate batch segment");
-				segments[index] = HashJoinBatchSegment{
-					segment->self_dp,
-					InvalidDsaPointer,
-					segment->arena_id,
-					segment->segment_id,
-					segment->generation,
-					segment->capacity
-				};
-				map[segment->segment_id] = index++;
+	try {
+		auto alloc_dsa = [&](size_t sz) -> dsa_pointer {
+			return yaap::postgres::InvokePgKernelCall([&]() {
+				return YaapDsaAllocate(ctx.dsa, sz);
 			});
+		};
+		if (plan.matched_word_count > 0)
+			batch->matched_bitmap_dp = alloc_dsa(
+				static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
+		std::memcpy(batch->partition_offsets, plan.offsets, sizeof(plan.offsets));
+		std::memcpy(batch->bucket_offsets, plan.bucket_offsets, sizeof(plan.bucket_offsets));
+		std::memcpy(batch->bucket_masks, plan.bucket_masks, sizeof(plan.bucket_masks));
+		pg_atomic_init_u32(&batch->next_pin, 0);
+		pg_atomic_init_u32(&batch->next_partition, 0);
+		pg_atomic_init_u32(&batch->unmatched_cursor, 0);
+		pg_atomic_init_u32(&batch->matched_build_rows, 0);
+		if (plan.matched_word_count > 0) {
+			auto *matched_words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa,
+				batch->matched_bitmap_dp));
+			for (uint32_t i = 0; i < plan.matched_word_count; ++i)
+				pg_atomic_init_u32(&matched_words[i], 0);
+		}
+		const size_t entries = std::max<uint32_t>(1, batch->row_count);
+		batch->hash_table_dp = alloc_dsa(static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
+		batch->hash_links_dp = alloc_dsa(entries * sizeof(uint32_t));
+		batch->hash_salts_dp = plan.perfect_hash
+			? InvalidDsaPointer
+			: alloc_dsa(entries * sizeof(uint16_t));
+		if (build->build_rows_use_keys) {
+			batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
+			batch->row_refs_dp = batch->key_refs_dp;
+		} else if (plan.perfect_hash) {
+			batch->key_refs_dp = InvalidDsaPointer;
+			batch->row_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
+		} else {
+			batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
+			batch->row_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
+		}
+		if (plan.segments)
+			batch->segments_dp = alloc_dsa(static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
+		if (plan.map_count)
+			batch->segment_map_dp = alloc_dsa(static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+		auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
+		for (uint32_t i = 0; i < plan.capacity; ++i)
+			pg_atomic_init_u32(&heads[i], UINT32_MAX);
+		auto *segments = plan.segments
+			? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
+			: nullptr;
+		auto *map = plan.map_count
+			? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp))
+			: nullptr;
+		if (map)
+			std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+		uint32_t index = 0;
+		for (uint32_t part = 0; part < build->build_partition_count; ++part) {
+			if (((mask >> part) & 1u) == 0)
+				continue;
+			ForEachBuildPartitionSegment(ctx, join, build, part, false,
+				[&](buffer::YaapSharedSegmentDesc *segment) {
+					if (index >= plan.segments || segment->segment_id >= plan.map_count ||
+						map[segment->segment_id] != UINT32_MAX)
+						YAAP_ERROR("pg_yaap: invalid or duplicate batch segment");
+					segments[index] = HashJoinBatchSegment{
+						segment->self_dp,
+						InvalidDsaPointer,
+						segment->arena_id,
+						segment->segment_id,
+						segment->generation,
+						segment->capacity
+					};
+					map[segment->segment_id] = index++;
+				});
+		}
+		if (index != plan.segments)
+			YAAP_ERROR("pg_yaap: batch segment count changed");
+		ValidateHashJoinBatch(batch);
+	} catch (...) {
+		DestroyBatch(ctx, build->segment_arena_dp, dp);
+		throw;
 	}
-	if (index != plan.segments)
-		YAAP_ERROR("pg_yaap: batch segment count changed");
-	ValidateHashJoinBatch(batch);
 	return dp;
 }
 
