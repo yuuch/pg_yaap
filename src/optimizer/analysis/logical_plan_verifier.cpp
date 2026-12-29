@@ -1026,147 +1026,22 @@ VerifyLogicalPlan(const LogicalOperator &root,
 	(void) VerifyNode(root, ctx, empty_outer);
 }
 
-namespace {
-
-bool
-TryCollectRootOutputs(const LogicalOperator *op,
-					  std::vector<core::LogicalType> &out_types,
-					  std::vector<std::string> &out_names)
-{
-	if (op == nullptr)
-		return false;
-
-	switch (op->type)
-	{
-		case LogicalOperatorType::LOGICAL_PROJECTION: {
-			const auto *proj = static_cast<const LogicalProjection *>(op);
-			out_types.reserve(out_types.size() + proj->expressions.size());
-			out_names.reserve(out_names.size() + proj->expressions.size());
-			for (size_t i = 0; i < proj->expressions.size(); ++i)
-			{
-				out_types.push_back(proj->expressions[i]
-										? proj->expressions[i]->return_type
-										: core::LogicalType::Invalid());
-				out_names.push_back(i < proj->output_names.size() ? proj->output_names[i] : std::string{});
-			}
-			return true;
-		}
-		case LogicalOperatorType::LOGICAL_GET: {
-			const auto *get = static_cast<const LogicalGet *>(op);
-			if (!get->projected_columns.empty())
-			{
-				out_types.reserve(out_types.size() + get->projected_columns.size());
-				out_names.reserve(out_names.size() + get->projected_columns.size());
-				for (const auto &pc : get->projected_columns)
-				{
-					out_types.push_back(pc.index < get->output_types.size()
-											? get->output_types[pc.index].logical_type
-											: core::LogicalType::Invalid());
-					out_names.push_back(pc.index < get->output_names.size()
-											? get->output_names[pc.index]
-											: std::string{});
-				}
-				return true;
-			}
-			const size_t ncols = std::max(get->output_names.size(), get->output_types.size());
-			out_types.reserve(out_types.size() + ncols);
-			out_names.reserve(out_names.size() + ncols);
-			for (size_t i = 0; i < ncols; ++i)
-			{
-				out_types.push_back(i < get->output_types.size()
-										? get->output_types[i].logical_type
-										: core::LogicalType::Invalid());
-				out_names.push_back(i < get->output_names.size() ? get->output_names[i] : std::string{});
-			}
-			return true;
-		}
-		case LogicalOperatorType::LOGICAL_VALUES: {
-			const auto *vals = static_cast<const LogicalValues *>(op);
-			if (!vals->projected_columns.empty())
-			{
-				out_types.reserve(out_types.size() + vals->projected_columns.size());
-				out_names.reserve(out_names.size() + vals->projected_columns.size());
-				for (const auto &pc : vals->projected_columns)
-				{
-					out_types.push_back(pc.index < vals->output_types.size()
-											? vals->output_types[pc.index].logical_type
-											: core::LogicalType::Invalid());
-					out_names.push_back(pc.index < vals->output_names.size()
-											? vals->output_names[pc.index]
-											: std::string{});
-				}
-				return true;
-			}
-			const size_t ncols = std::max(vals->output_names.size(), vals->output_types.size());
-			out_types.reserve(out_types.size() + ncols);
-			out_names.reserve(out_names.size() + ncols);
-			for (size_t i = 0; i < ncols; ++i)
-			{
-				out_types.push_back(i < vals->output_types.size()
-										? vals->output_types[i].logical_type
-										: core::LogicalType::Invalid());
-				out_names.push_back(i < vals->output_names.size() ? vals->output_names[i] : std::string{});
-			}
-			return true;
-		}
-		case LogicalOperatorType::LOGICAL_WINDOW: {
-			const auto *win = static_cast<const LogicalWindow *>(op);
-			if (win->children.size() != 1 ||
-				!TryCollectRootOutputs(win->children[0].get(), out_types, out_names))
-			{
-				return false;
-			}
-			const size_t wcols = std::max(win->function_names.size(), win->window_exprs.size());
-			for (size_t i = 0; i < wcols; ++i)
-			{
-				out_types.push_back(i < win->window_exprs.size()
-										? win->window_exprs[i].return_type
-										: core::LogicalType::Invalid());
-				out_names.push_back(i < win->output_names.size() ? win->output_names[i] : std::string{});
-			}
-			return true;
-		}
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_ORDER:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			return op->children.size() == 1 &&
-				   TryCollectRootOutputs(op->children[0].get(), out_types, out_names);
-		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-			return op->children.size() == 2 &&
-				   TryCollectRootOutputs(op->children[1].get(), out_types, out_names);
-		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-			return op->children.size() == 3 &&
-				   TryCollectRootOutputs(op->children[2].get(), out_types, out_names);
-		default: {
-			std::vector<LogicalOutputColumn> cols;
-			if (!TryCollectLogicalOutputs(op, cols))
-				return false;
-			out_types.reserve(out_types.size() + cols.size());
-			out_names.reserve(out_names.size() + cols.size());
-			for (const auto &c : cols)
-			{
-				out_types.push_back(c.type);
-				out_names.push_back(c.name);
-			}
-			return true;
-		}
-	}
-}
-
-}  // namespace
-
 LogicalRootSchema
 CaptureLogicalRootSchema(const LogicalOperator &root)
 {
 	LogicalRootSchema schema;
-	if (!TryCollectRootOutputs(&root, schema.types, schema.names))
+	std::vector<LogicalOutputColumn> cols;
+	if (!TryCollectLogicalOutputs(&root, cols, /*respect_projected_columns=*/true))
 	{
-		schema.types.clear();
-		schema.names.clear();
 		schema.status = SchemaCaptureStatus::Unsupported;
 		return schema;
+	}
+	schema.types.reserve(cols.size());
+	schema.names.reserve(cols.size());
+	for (auto &c : cols)
+	{
+		schema.types.push_back(std::move(c.type));
+		schema.names.push_back(std::move(c.name));
 	}
 	schema.status = schema.types.empty()
 		? SchemaCaptureStatus::KnownEmpty
