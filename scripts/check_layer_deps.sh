@@ -846,7 +846,6 @@ NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "utils/resowner.h",
     "utils/wait_event.h",
     "storage/buffile.h",
-    "storage/dsm_registry.h",
     "storage/fd.h",
     "storage/fileset.h",
     "storage/ipc.h",

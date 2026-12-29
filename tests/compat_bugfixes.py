@@ -6835,22 +6835,26 @@ def test_storage_bridge_review_fixes():
 SET search_path TO {SCHEMA}, public;
 CREATE DOMAIN sb_dom_c1 AS char(1);
 CREATE DOMAIN sb_dom_c5 AS char(5);
+CREATE DOMAIN sb_dom_c5_nested AS sb_dom_c5;
 CREATE DOMAIN sb_dom_num_fixed AS numeric(10, 2);
 CREATE DOMAIN sb_dom_num_unbounded AS numeric;
+CREATE DOMAIN sb_dom_iv AS interval;
 
 CREATE TABLE sb_dom_t (
   id int,
   c1 sb_dom_c1,
   c5 sb_dom_c5,
+  c5n sb_dom_c5_nested,
   nf sb_dom_num_fixed,
-  nu sb_dom_num_unbounded
+  nu sb_dom_num_unbounded,
+  iv sb_dom_iv
 );
 INSERT INTO sb_dom_t VALUES
-  (1, 'a', 'hi', 12.34, 123456789.123),
-  (2, '', '', -0.50, 0.000),
-  (3, ' ', 'abcde', 99999999.99, -987654321.500),
-  (4, NULL, NULL, NULL, NULL),
-  (5, 'a', 'hi', 1.00, 42.250);
+  (1, 'a', 'hi', 'hi', 12.34, 123456789.123, INTERVAL '1 day 02:03:04'),
+  (2, '', '', '', -0.50, 0.000, INTERVAL '0 seconds'),
+  (3, ' ', 'abcde', 'abcde', 99999999.99, -987654321.500, INTERVAL '-3 hours'),
+  (4, NULL, NULL, NULL, NULL, NULL, NULL),
+  (5, 'a', 'hi', 'hi', 1.00, 42.250, INTERVAL '2 mons 5 days');
 
 CREATE TABLE sb_dom_exact_t (
   id int,
@@ -6873,7 +6877,9 @@ INSERT INTO sb_bp1_t VALUES
 
 CREATE TABLE sb_bp_stats (
   id int,
-  bp char(5)
+  bp char(5),
+  bp_dom sb_dom_c5,
+  nf_dom sb_dom_num_fixed
 );
 INSERT INTO sb_bp_stats
 SELECT g,
@@ -6882,6 +6888,17 @@ SELECT g,
          WHEN g <= 350 THEN 'ab'::char(5)
          WHEN g <= 450 THEN 'abcde'::char(5)
          ELSE ('b' || (g % 20)::text)::char(5)
+       END,
+       CASE
+         WHEN g <= 200 THEN 'a'::char(5)
+         WHEN g <= 350 THEN 'ab'::char(5)
+         WHEN g <= 450 THEN 'abcde'::char(5)
+         ELSE ('b' || (g % 20)::text)::char(5)
+       END,
+       CASE
+         WHEN g <= 150 THEN 10.00
+         WHEN g >= 850 THEN 100.00
+         ELSE (10 + (g % 90))::numeric(10, 2)
        END
 FROM generate_series(1, 1000) AS g;
 ANALYZE sb_bp_stats;
@@ -6892,13 +6909,14 @@ CREATE TABLE sb_err_t (
 INSERT INTO sb_err_t SELECT g FROM generate_series(1, 100) AS g;
 """)
 
-    # 1. Domain output codec: direct scan + ORDER BY row-store + GROUP BY output
+    # 1. Domain output codec: direct scan + ORDER BY row-store + GROUP BY + ARRAY_AGG output
     assert_parity(
         'sb_domain_scan_and_order',
         """
-SELECT id, c1, c5, nf, nu,
+SELECT id, c1, c5, c5n, nf, nu, iv,
        octet_length(c1::bpchar) AS c1_len,
-       octet_length(c5::bpchar) AS c5_len
+       octet_length(c5::bpchar) AS c5_len,
+       octet_length(c5n::bpchar) AS c5n_len
 FROM sb_dom_t
 ORDER BY id;
 """,
@@ -6912,6 +6930,22 @@ SELECT c1, c5, COUNT(*) AS cnt, SUM(nf::numeric) AS s_nf
 FROM sb_dom_t
 GROUP BY c1, c5
 ORDER BY c1 NULLS LAST, c5 NULLS LAST;
+""",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'sb_domain_array_agg',
+        """
+SELECT array_agg(c1 ORDER BY id) AS a_c1,
+       array_agg(c5 ORDER BY id) AS a_c5,
+       array_agg(c5n ORDER BY id) AS a_c5n,
+       array_agg(nf ORDER BY id) AS a_nf,
+       array_agg(nu ORDER BY id) AS a_nu,
+       array_agg(iv ORDER BY id) AS a_iv,
+       pg_typeof(array_agg(c1 ORDER BY id))::text AS t_c1,
+       pg_typeof(array_agg(c5n ORDER BY id))::text AS t_c5n,
+       pg_typeof(array_agg(iv ORDER BY id))::text AS t_iv
+FROM sb_dom_t;
 """,
         expect_yaap=True,
     )
@@ -6938,7 +6972,7 @@ ORDER BY id;
         test_jit_modes=True,
     )
 
-    # 3. EstimateRangeSel DatumEqualsForColumn on analyzed bpchar MCV + histogram
+    # 3. EstimateRangeSel & EstimateHistogramCdf DatumEqualsForColumn on bpchar/domain/numeric
     assert_parity(
         'sb_bpchar_range_sel_mcv_hist',
         """
@@ -6954,6 +6988,18 @@ WHERE bp >= 'a'::char(5) AND bp <= 'ab'::char(5);
 SELECT COUNT(*) AS cnt
 FROM sb_bp_stats
 WHERE bp > 'a'::char(5) AND bp < 'b5'::char(5);
+""",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'sb_domain_stats_range_sel_cdf',
+        """
+SELECT COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id
+FROM sb_bp_stats
+WHERE bp_dom >= 'a'::char(5)
+  AND bp_dom <= 'abcde'::char(5)
+  AND nf_dom >= 10
+  AND nf_dom <= 100;
 """,
         expect_yaap=True,
     )

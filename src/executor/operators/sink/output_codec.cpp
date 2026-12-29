@@ -80,12 +80,18 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 	    spec.host_type_mod == out_typmod)
 		return spec;
 
+	int32 peeled_typmod = -1;
+	Oid eff_oid = yaap::postgres::InvokePgKernelCall([&]() {
+		return getBaseTypeAndTypmod(out_oid, &peeled_typmod);
+	});
 	int32 eff_typmod = out_typmod;
-	Oid eff_oid = getBaseTypeAndTypmod(out_oid, &eff_typmod);
 	if (!OidIsValid(eff_oid))
 	{
 		eff_oid = out_oid;
-		eff_typmod = out_typmod;
+	}
+	else if (eff_oid != out_oid)
+	{
+		eff_typmod = peeled_typmod;
 	}
 
 	spec.host_type_tag = static_cast<uint32_t>(eff_oid);
