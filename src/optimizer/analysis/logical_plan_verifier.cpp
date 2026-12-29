@@ -1615,4 +1615,239 @@ ComputeLogicalPlanSignature(const LogicalOperator &root) noexcept
 	return sig;
 }
 
+namespace {
+
+const char *
+LogicalOpTypeLabel(LogicalOperatorType type) noexcept
+{
+	switch (type)
+	{
+		case LogicalOperatorType::LOGICAL_GET:
+			return "LogicalGet";
+		case LogicalOperatorType::LOGICAL_DUMMY:
+			return "LogicalDummyScan";
+		case LogicalOperatorType::LOGICAL_VALUES:
+			return "LogicalValues";
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			return "LogicalProjection";
+		case LogicalOperatorType::LOGICAL_FILTER:
+			return "LogicalFilter";
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			return "LogicalComparisonJoin";
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+			return "LogicalDependentJoin";
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			return "LogicalDelimJoin";
+		case LogicalOperatorType::LOGICAL_DELIM_GET:
+			return "LogicalDelimGet";
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			return "LogicalCrossProduct";
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			return "LogicalAggregate";
+		case LogicalOperatorType::LOGICAL_ORDER:
+			return "LogicalOrder";
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			return "LogicalLimit";
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			return "LogicalDistinct";
+		case LogicalOperatorType::LOGICAL_SET_OPERATION:
+			return "LogicalSetOperation";
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			return "LogicalWindow";
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			return "LogicalMaterializedCTE";
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+			return "LogicalRecursiveCTE";
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+			return "LogicalCTERef";
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			return "LogicalExpandRows";
+	}
+	return "LogicalUnknown";
+}
+
+const char *
+JoinTypeLabel(int jt) noexcept
+{
+	switch (jt)
+	{
+		case JOIN_INNER:
+			return "INNER";
+		case JOIN_LEFT:
+			return "LEFT";
+		case JOIN_FULL:
+			return "FULL";
+		case JOIN_RIGHT:
+			return "RIGHT";
+		case JOIN_SEMI:
+			return "SEMI";
+		case JOIN_ANTI:
+			return "ANTI";
+		case JOIN_SINGLE:
+			return "SINGLE";
+		case JOIN_MARK:
+			return "MARK";
+		default:
+			return "OTHER";
+	}
+}
+
+void
+FormatLogicalNode(const LogicalOperator &op, size_t depth, std::string &out)
+{
+	out.append(depth * 2, ' ');
+	out += LogicalOpTypeLabel(op.type);
+
+	switch (op.type)
+	{
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto &g = static_cast<const LogicalGet &>(op);
+			out += " [tbl=" + std::to_string(g.table_index.index);
+			if (!g.table_name.empty())
+				out += " rel=" + g.table_name;
+			else if (g.relid != 0)
+				out += " relid=" + std::to_string(g.relid);
+			if (!g.projected_columns.empty())
+				out += " proj=" + std::to_string(g.projected_columns.size());
+			if (!g.filters.empty())
+				out += " filters=" + std::to_string(g.filters.size());
+			if (g.is_partitioned)
+				out += " parts=" + std::to_string(g.partitions.size());
+			out += "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DUMMY: {
+			const auto &d = static_cast<const LogicalDummyScan &>(op);
+			out += " [tbl=" + std::to_string(d.table_index.index) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto &v = static_cast<const LogicalValues &>(op);
+			out += " [tbl=" + std::to_string(v.table_index.index) +
+				   " rows=" + std::to_string(v.rows.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto &p = static_cast<const LogicalProjection &>(op);
+			out += " [tbl=" + std::to_string(p.table_index.index) +
+				   " exprs=" + std::to_string(p.expressions.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER: {
+			const auto &f = static_cast<const LogicalFilter &>(op);
+			out += " [exprs=" + std::to_string(f.expressions.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto &j = static_cast<const LogicalComparisonJoin &>(op);
+			out += " [type=";
+			out += JoinTypeLabel(j.join_type);
+			out += " conds=" + std::to_string(j.conditions.size());
+			if (j.mark_index.has_value())
+				out += " mark=" + std::to_string(j.mark_index->index);
+			if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+				op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+			{
+				const auto &dj = static_cast<const LogicalDependentJoin &>(op);
+				out += " corr=" + std::to_string(dj.correlated_columns.size());
+			}
+			out += "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DELIM_GET: {
+			const auto &d = static_cast<const LogicalDelimGet &>(op);
+			out += " [tbl=" + std::to_string(d.table_index.index) +
+				   " corr=" + std::to_string(d.correlated_columns.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto &a = static_cast<const LogicalAggregate &>(op);
+			out += " [grp_tbl=" + std::to_string(a.group_index.index) +
+				   " agg_tbl=" + std::to_string(a.aggregate_index.index) +
+				   " groups=" + std::to_string(a.groups.size()) +
+				   " aggs=" + std::to_string(a.expressions.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER: {
+			const auto &o = static_cast<const LogicalOrder &>(op);
+			out += " [keys=" + std::to_string(o.orders.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto &l = static_cast<const LogicalLimit &>(op);
+			out += " [has_count=" + std::string(l.limit_count ? "1" : "0") +
+				   " has_offset=" + std::string(l.limit_offset ? "1" : "0") +
+				   (l.limit_with_ties ? " ties=1]" : "]");
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto &d = static_cast<const LogicalDistinct &>(op);
+			out += " [exprs=" + std::to_string(d.expressions.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+			const auto &s = static_cast<const LogicalSetOperation &>(op);
+			out += " [tbl=" + std::to_string(s.table_index.index) +
+				   " all=" + std::string(s.all ? "1" : "0") + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto &w = static_cast<const LogicalWindow &>(op);
+			out += " [tbl=" + std::to_string(w.table_index.index) +
+				   " exprs=" + std::to_string(w.window_exprs.size());
+			if (w.rank_limit > 0)
+				out += " rank_limit=" + std::to_string(w.rank_limit);
+			out += "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			const auto &m = static_cast<const LogicalMaterializedCTE &>(op);
+			out += " [cte=" + std::to_string(m.table_index.index) +
+				   " cols=" + std::to_string(m.output_bindings.size()) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+			const auto &rc = static_cast<const LogicalRecursiveCTE &>(op);
+			out += " [cte=" + std::to_string(rc.table_index.index) +
+				   " work=" + std::to_string(rc.working_table_index.index) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			const auto &r = static_cast<const LogicalCTERef &>(op);
+			out += " [tbl=" + std::to_string(r.table_index.index) +
+				   " cte=" + std::to_string(r.cte_index.index) + "]";
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			break;
+	}
+	out += "\n";
+
+	for (const auto &ch : op.children)
+	{
+		if (ch)
+		{
+			FormatLogicalNode(*ch, depth + 1, out);
+		}
+		else
+		{
+			out.append((depth + 1) * 2, ' ');
+			out += "<null>\n";
+		}
+	}
+}
+
+}  // namespace
+
+std::string
+FormatLogicalPlanTree(const LogicalOperator &root)
+{
+	std::string out;
+	FormatLogicalNode(root, 0, out);
+	return out;
+}
+
 }  // namespace yaap

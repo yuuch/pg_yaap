@@ -26,6 +26,7 @@
 #include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
+#include "optimizer/trace_logger.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -290,9 +291,27 @@ LogicalOptimizer::RunOptimizer(OptimizerPass pass,
 	if ((disabled_passes_ & OptimizerPassBit(pass)) != 0) {
 		return;
 	}
+	const bool trace_enabled = OptimizerTraceEnabled();
+	LogicalPlanSignature before_sig{};
+	std::string before_tree;
+	if (trace_enabled) {
+		before_sig = ComputeLogicalPlanSignature(*plan);
+		before_tree = FormatLogicalPlanTree(*plan);
+	}
 	const LogicalRootSchema before_schema = CaptureLogicalRootSchema(*plan);
 	plan = rule.Optimize(std::move(plan));
 	if (plan) {
+		if (trace_enabled) {
+			const LogicalPlanSignature after_sig = ComputeLogicalPlanSignature(*plan);
+			if (!(after_sig == before_sig)) {
+				OptimizerTraceLog(std::string("yaap: optimizer pass [") +
+								  OptimizerPassName(pass) + "] changed plan (nodes " +
+								  std::to_string(before_sig.node_count) + " -> " +
+								  std::to_string(after_sig.node_count) + ")\n--- before ---\n" +
+								  before_tree + "--- after ---\n" +
+								  FormatLogicalPlanTree(*plan));
+			}
+		}
 		AssertLogicalRootSchemaCompatible(
 			before_schema, CaptureLogicalRootSchema(*plan), OptimizerPassName(pass));
 		if (ShouldVerify()) {

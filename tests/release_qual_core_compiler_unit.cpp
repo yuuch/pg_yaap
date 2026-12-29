@@ -90,6 +90,7 @@
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
+#include "optimizer/trace_logger.hpp"
 #include "compiler/pipeline_compiler.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
@@ -10171,6 +10172,75 @@ TestOptimizerAuditM3Invariants()
 	}
 }
 
+static void
+TestOptimizerAuditM4TraceDiff()
+{
+	using namespace yaap;
+
+	// 1. FormatLogicalPlanTree produces deterministic indented representation.
+	auto get = std::make_unique<LogicalGet>(TableIndex{1}, 1001, "orders");
+	get->output_names = {"id", "amt"};
+	get->output_types = {ColumnTypeInfo{LogicalType::Integer()}, ColumnTypeInfo{LogicalType::Bigint()}};
+	get->projected_columns = {ProjectionIndex{0}};
+	auto filt = std::make_unique<LogicalFilter>();
+	filt->expressions.push_back(MakeBoundComparison(
+		"=",
+		std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "orders", "id", LogicalType::Integer()),
+		std::make_unique<BoundConstantExpression>(Value::Integer(42))));
+	filt->children.push_back(std::move(get));
+	auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+	proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+		ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "orders", "id", LogicalType::Integer()));
+	proj->children.push_back(std::move(filt));
+
+	const std::string formatted = FormatLogicalPlanTree(*proj);
+	assert(formatted.find("LogicalProjection") != std::string::npos);
+	assert(formatted.find("LogicalFilter") != std::string::npos);
+	assert(formatted.find("LogicalGet") != std::string::npos);
+	assert(formatted.find("orders") != std::string::npos);
+	assert(formatted == FormatLogicalPlanTree(*proj));
+
+	// 2. LogicalOptimizer logs before/after tree diff when OptimizerTraceEnabled().
+	static std::vector<std::string> captured_logs;
+	captured_logs.clear();
+	SetOptimizerTraceLogger(
+		[](const char *msg) {
+			if (msg != nullptr)
+				captured_logs.emplace_back(msg);
+		},
+		[]() { return true; });
+
+	// Build a plan that FilterPushdown / ConstantSimplification mutates.
+	auto get2 = std::make_unique<LogicalGet>(TableIndex{10}, 1002, "items");
+	get2->output_names = {"k"};
+	get2->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+	auto filt2 = std::make_unique<LogicalFilter>();
+	filt2->expressions.push_back(std::make_unique<BoundConstantExpression>(Value::Boolean(true)));
+	filt2->children.push_back(std::move(get2));
+	auto proj2 = std::make_unique<LogicalProjection>(TableIndex{11});
+	proj2->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+		ColumnBinding{TableIndex{10}, ProjectionIndex{0}}, "items", "k", LogicalType::Integer()));
+	proj2->children.push_back(std::move(filt2));
+
+	LogicalOptimizer opt;
+	auto optimized = opt.Optimize(std::move(proj2));
+	SetOptimizerTraceLogger(nullptr, nullptr);
+	assert(optimized != nullptr);
+
+	bool saw_diff_log = false;
+	for (const auto &line : captured_logs)
+	{
+		if (line.find("--- before ---") != std::string::npos &&
+			line.find("--- after ---") != std::string::npos)
+		{
+			saw_diff_log = true;
+			break;
+		}
+	}
+	assert(saw_diff_log);
+}
+
 }  // namespace
 
 int
@@ -10207,6 +10277,7 @@ main()
 	TestOptimizerAuditReviews1And2Remediation();
 	TestOptimizerVerificationAndPassControls();
 	TestOptimizerAuditM3Invariants();
+	TestOptimizerAuditM4TraceDiff();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }
