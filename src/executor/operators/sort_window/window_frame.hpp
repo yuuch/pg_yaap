@@ -548,10 +548,16 @@ struct StreamingWinFuncState {
 	PgVector<StreamingSavedVal> lag_ring;
 };
 
+/* Shared streaming aggregate accumulator/finalizer used by both
+ * ExecStreamingWindow and ExecWindow's O(1) unordered 2-pass fallback. */
 void AccumulateStreamingAggRow(const TupleDataLayout *layout,
                                const WindowFuncDesc &wf,
                                const PipelineChunk &chunk,
                                uint16_t r,
                                StreamingWinFuncState &fs);
+
+void FinalizeStreamingAggToOutputCol(const WindowFuncDesc &wf,
+                                     const StreamingWinFuncState &fs,
+                                     WindowFuncOutputCol &fo);
 
 }  // namespace pg_yaap::pipeline::window_detail

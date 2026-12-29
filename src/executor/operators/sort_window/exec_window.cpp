@@ -12,7 +12,9 @@ extern "C" {
 
 #include "common/dsa_allocation.hpp"
 #include "row_store/prefix_sort.hpp"
+#include "row_store/row_copy.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
@@ -71,6 +73,44 @@ void
 WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget)
 {
 	buffer::YaapBufferSharedState *eff_budget = budget != nullptr ? budget : budget_;
+	if (stream_seg.leased)
+	{
+		buffer::YaapSharedSegmentReleaseRead(dsa_, stream_seg.arena_dp, &stream_seg.lease);
+		stream_seg.leased = false;
+		if (retire_segments && eff_budget != nullptr && DsaPointerIsValid(stream_seg.arena_dp))
+			(void) buffer::YaapSharedSegmentRetire(dsa_, eff_budget, stream_seg.arena_dp, stream_seg.handle, true);
+	}
+	if (retire_segments && eff_budget != nullptr && dsa_ != nullptr && stream_active)
+	{
+		auto retire_from = [&](dsa_pointer arena_dp, dsa_pointer seg_dp) {
+			for (; DsaPointerIsValid(seg_dp);)
+			{
+				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(dsa_, seg_dp));
+				const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+				if (seg != nullptr)
+				{
+					const buffer::YaapSegmentHandle h{seg->arena_id, seg->segment_id, seg->generation};
+					(void) buffer::YaapSharedSegmentRetire(dsa_, eff_budget, arena_dp, h, true);
+				}
+				seg_dp = next_seg;
+			}
+		};
+		size_t next_chain = stream_chain_idx;
+		if (DsaPointerIsValid(stream_seg_dp) && stream_chain_idx < stream_chains.size())
+		{
+			retire_from(stream_chains[stream_chain_idx].first, stream_seg_dp);
+			next_chain = stream_chain_idx + 1;
+		}
+		for (size_t c = next_chain; c < stream_chains.size(); ++c)
+			retire_from(stream_chains[c].first, stream_chains[c].second);
+	}
+	stream_chains.clear();
+	stream_chain_idx = 0;
+	stream_seg_dp = InvalidDsaPointer;
+	stream_seg = WindowPinnedSeg{};
+	stream_row_idx = 0;
+	stream_active = false;
 	for (auto &seg : pinned_segs)
 	{
 		if (seg.leased)
@@ -589,6 +629,189 @@ WriteWindowFuncOutputs(PipelineChunk &out,
 	}
 }
 
+enum class UnorderedStreamResult : uint8_t {
+	kIneligible,
+	kEmpty,
+	kStarted,
+	kCanceled,
+};
+
+/*
+ * 2-pass O(1)-memory streaming evaluator for an oversized unordered
+ * full-partition aggregate (e.g. MAX(x) OVER () or MAX(x) OVER (PARTITION BY p)
+ * with a single huge partition exceeding memory_limit).
+ *
+ * Pass 1 scans `input_chains` one leased segment at a time, verifies all rows
+ * share row 0's partition key (when `n_partition_keys > 0`), gathers batches
+ * into a scratch chunk, and reuses `AccumulateStreamingAggRow` /
+ * `FinalizeStreamingAggToOutputCol` to compute each window function's scalar
+ * result into `local.func_outputs` (size 1 per function).
+ */
+static UnorderedStreamResult
+TryStartUnorderedFullPartStream(
+	ExecCtx &ctx,
+	const WindowGlobalSourceState &global,
+	WindowLocalSourceState &local,
+	const PgVector<std::pair<dsa_pointer, dsa_pointer>> &input_chains)
+{
+	if (global.n_order_keys != 0 || global.layout == nullptr)
+		return UnorderedStreamResult::kIneligible;
+
+	for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+	{
+		const WindowFuncDesc &wf = global.window_funcs[w];
+		if (wf.frame_exclude != WindowFrameExcludeDesc::NO_OTHERS ||
+		    wf.frame_start != WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
+		    (wf.frame_end != WindowFrameBoundDesc::UNBOUNDED_FOLLOWING &&
+		     wf.frame_end != WindowFrameBoundDesc::CURRENT_ROW))
+			return UnorderedStreamResult::kIneligible;
+		const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+		switch (wf.kind)
+		{
+			case WindowFuncKind::COUNT:
+			case WindowFuncKind::MIN:
+			case WindowFuncKind::MAX:
+				break;
+			case WindowFuncKind::SUM:
+			case WindowFuncKind::AVG:
+				/* VarNumeric SUM/AVG (STRING bank) requires EvalVarNumericStatAgg */
+				if (out_bank == yaap::core::PhysicalType::STRING)
+					return UnorderedStreamResult::kIneligible;
+				break;
+			default:
+				return UnorderedStreamResult::kIneligible;
+		}
+	}
+
+	const TupleDataLayout *layout = global.layout;
+	PgVector<StreamingWinFuncState> accs{PgMemoryContextAllocator<StreamingWinFuncState>(ctx.mcxt)};
+	accs.reserve(global.n_window_funcs);
+	for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+		accs.emplace_back(ctx.mcxt);
+
+	auto scratch = MakePgDataChunk(ctx.mcxt);
+	auto flush_scratch = [&]() {
+		for (uint16_t r = 0; r < scratch->count; ++r)
+		{
+			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+				AccumulateStreamingAggRow(layout, global.window_funcs[w], *scratch, r, accs[w]);
+		}
+		scratch->reset();
+	};
+
+	/* Saved copy of row 0 for partition-key homogeneity verification when n_partition_keys > 0. */
+	PgVector<uint64_t> first_row_buf{PgMemoryContextAllocator<uint64_t>(ctx.mcxt)};
+	const TupleDataCollection *first_row_tdc = nullptr;
+	const uint8_t *first_row_ptr = nullptr;
+	uint64_t total_rows = 0;
+
+	auto *spill_ptr = EnsureWindowSpillStore(ctx, local.spill_store);
+	for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
+	{
+		for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+		{
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				return UnorderedStreamResult::kCanceled;
+
+			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, seg_dp));
+			const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+			if (seg != nullptr)
+			{
+				buffer::YaapSharedSegmentReadLease lease{};
+				AcquireWindowSegmentRead(ctx, in_arena_dp, seg, &lease, spill_ptr);
+				struct LeaseGuard {
+					dsa_area *dsa;
+					dsa_pointer arena_dp;
+					buffer::YaapSharedSegmentReadLease *lease;
+					~LeaseGuard() { buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, lease); }
+				} guard{ctx.dsa, in_arena_dp, &lease};
+
+				const auto *store = static_cast<const TupleDataCollection *>(lease.data);
+				const uint32_t seg_rows = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				const char *seg_heap = reinterpret_cast<const char *>(
+					TupleDataCollectionHeapConst(store));
+
+				for (uint32_t r = 0; r < seg_rows; ++r)
+				{
+					const uint8_t *row_ptr = TupleDataCollectionGetRowConst(store, r);
+					if (global.n_partition_keys > 0)
+					{
+						if (first_row_ptr == nullptr)
+						{
+							uint32_t heap_need = 0;
+							for (uint16_t c = 0; c < layout->column_count; ++c)
+							{
+								if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
+								    TupleDataLayoutColumnIsNull(layout, row_ptr, c))
+									continue;
+								TdcStringRef ref{};
+								std::memcpy(&ref, row_ptr + layout->columns[c].offset, sizeof(ref));
+								if (!TdcStringRefIsInline(ref))
+									heap_need += ref.len;
+							}
+							const uint32_t heap_cap = heap_need + 64u;
+							const size_t alloc_bytes =
+								TupleDataCollectionAllocSize(1u, layout->row_width, heap_cap);
+							first_row_buf.assign((alloc_bytes + 7u) / 8u, 0u);
+							auto *dst_tdc = reinterpret_cast<TupleDataCollection *>(first_row_buf.data());
+							TupleDataCollectionInit(dst_tdc, 1u, layout->row_width,
+							                        global.layout_dp, heap_cap);
+							uint8_t *dst_row = TupleDataCollectionGetRow(dst_tdc, 0u);
+							CopyRowWithHeap(layout, seg_heap, row_ptr, dst_tdc, dst_row,
+							                "window stream first-row");
+							pg_atomic_write_u32(&dst_tdc->row_count, 1u);
+							first_row_tdc = dst_tdc;
+							first_row_ptr = dst_row;
+						}
+						else if (!SameKeyColumns(layout, global.partition_keys, global.n_partition_keys,
+						                         WindowRowPtr{first_row_tdc, first_row_ptr, 0u},
+						                         WindowRowPtr{store, row_ptr, 0u}))
+						{
+							/* Multiple distinct partition keys collided in this bucket. */
+							return UnorderedStreamResult::kIneligible;
+						}
+					}
+
+					if (scratch->count >= PIPELINE_DEFAULT_CHUNK_SIZE ||
+					    (scratch->count > 0 && scratch->string_budget_reached()))
+						flush_scratch();
+					const uint16_t dst_row = scratch->count++;
+					Gather(layout, store, row_ptr, *scratch, dst_row);
+					++total_rows;
+				}
+			}
+			seg_dp = next_seg;
+		}
+	}
+	if (scratch->count > 0)
+		flush_scratch();
+
+	if (total_rows == 0)
+		return UnorderedStreamResult::kEmpty;
+
+	/* Finalize the single scalar result per window function into local.func_outputs[w][0]. */
+	while (local.func_outputs.size() > global.n_window_funcs)
+		local.func_outputs.pop_back();
+	local.func_outputs.reserve(global.n_window_funcs);
+	while (local.func_outputs.size() < global.n_window_funcs)
+		local.func_outputs.emplace_back(ctx.mcxt);
+
+	for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+		FinalizeStreamingAggToOutputCol(global.window_funcs[w], accs[w], local.func_outputs[w]);
+
+	local.stream_chains.assign(input_chains.begin(), input_chains.end());
+	local.stream_chain_idx = 0;
+	local.stream_seg_dp = InvalidDsaPointer;
+	local.stream_seg = WindowPinnedSeg{};
+	local.stream_row_idx = 0;
+	local.stream_active = true;
+	local.active = true;
+	return UnorderedStreamResult::kStarted;
+}
+
 SourceResultType
 ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 {
@@ -747,10 +970,38 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				final_est_bytes = part_bytes + exact_rows * per_row_working_bytes;
 			}
 
-			/* Fail fast with ERRCODE_OUT_OF_MEMORY instead of spinning on reload
-			 * if a single unsplittable partition exceeds the hard memory limit. */
+			/* Oversized single partition exceeding hard memory_limit: try the
+			 * 2-pass O(1)-memory streaming path for unordered full-partition
+			 * aggregates (e.g. MAX(x) OVER () or MAX(x) OVER (PARTITION BY p))
+			 * before failing fast with ERRCODE_OUT_OF_MEMORY. */
 			if (budget != nullptr && final_est_bytes > budget->hard_limit)
 			{
+				const UnorderedStreamResult stream_res =
+					TryStartUnorderedFullPartStream(ctx, global, local, input_chains);
+				if (stream_res == UnorderedStreamResult::kCanceled)
+					return SourceResultType::FINISHED;
+				if (stream_res == UnorderedStreamResult::kStarted)
+					continue;
+				if (stream_res == UnorderedStreamResult::kEmpty)
+				{
+					for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
+					{
+						for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+						{
+							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+								dsa_get_address(ctx.dsa, seg_dp));
+							const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+							if (seg != nullptr)
+							{
+								const buffer::YaapSegmentHandle handle{
+									seg->arena_id, seg->segment_id, seg->generation};
+								(void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, in_arena_dp, handle, true);
+							}
+							seg_dp = next_seg;
+						}
+					}
+					continue;
+				}
 				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 				{
 					for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
@@ -949,6 +1200,69 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 
 			local.emit_cursor = 0;
 			local.active = true;
+		}
+
+		if (local.stream_active)
+		{
+			auto *spill_ptr = EnsureWindowSpillStore(ctx, local.spill_store);
+			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+			       (out.count == 0 || !out.string_budget_reached()))
+			{
+				if (!local.stream_seg.leased)
+				{
+					while (!DsaPointerIsValid(local.stream_seg_dp) &&
+					       local.stream_chain_idx < local.stream_chains.size())
+					{
+						local.stream_seg_dp = local.stream_chains[local.stream_chain_idx].second;
+						if (!DsaPointerIsValid(local.stream_seg_dp))
+							++local.stream_chain_idx;
+					}
+					if (local.stream_chain_idx >= local.stream_chains.size())
+						break;
+					const dsa_pointer arena_dp = local.stream_chains[local.stream_chain_idx].first;
+					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(ctx.dsa, local.stream_seg_dp));
+					local.stream_seg_dp = segment->chain_next_dp;
+					if (!DsaPointerIsValid(local.stream_seg_dp))
+						++local.stream_chain_idx;
+					local.stream_seg = WindowPinnedSeg{};
+					local.stream_seg.arena_dp = arena_dp;
+					local.stream_seg.handle = buffer::YaapSegmentHandle{
+						segment->arena_id, segment->segment_id, segment->generation};
+					AcquireWindowSegmentRead(ctx, arena_dp, segment, &local.stream_seg.lease, spill_ptr);
+					local.stream_seg.leased = true;
+					local.stream_row_idx = 0;
+				}
+				const auto *store = static_cast<const TupleDataCollection *>(local.stream_seg.lease.data);
+				const uint32_t seg_rows = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				while (local.stream_row_idx < seg_rows &&
+				       out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+				       (out.count == 0 || !out.string_budget_reached()))
+				{
+					const uint8_t *row_ptr = TupleDataCollectionGetRowConst(store, local.stream_row_idx++);
+					const uint16_t dst_row = out.count++;
+					Gather(layout, store, row_ptr, out, dst_row);
+					WriteWindowFuncOutputs(out, dst_row, global, local.func_outputs, 0u);
+				}
+				if (local.stream_row_idx >= seg_rows)
+				{
+					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, local.stream_seg.arena_dp, &local.stream_seg.lease);
+					local.stream_seg.leased = false;
+					if (budget != nullptr && DsaPointerIsValid(local.stream_seg.arena_dp))
+						(void) buffer::YaapSharedSegmentRetire(
+							ctx.dsa, budget, local.stream_seg.arena_dp, local.stream_seg.handle, true);
+				}
+			}
+			if (!local.stream_seg.leased &&
+			    !DsaPointerIsValid(local.stream_seg_dp) &&
+			    local.stream_chain_idx >= local.stream_chains.size())
+			{
+				local.ReleaseCurrentPartition(true, budget);
+			}
+			if (out.count > 0 && out.string_budget_reached())
+				break;
+			continue;
 		}
 
 		/* Stream pass-through columns + window output columns */

@@ -421,6 +421,13 @@ ChoosePhysicalWindowExecMode(const PhysicalWindow &window) noexcept
 		return false;
 	};
 
+	/* Keep in sync with ExecStreamingWindow::ComputeNeedsPeerBuffer() in
+	 * src/executor/operators/sort_window/exec_streaming_window.cpp: any RANGE
+	 * running agg that needs peer-group buffering cannot be mixed with
+	 * row-specific streaming functions (LAG / ROWS-mode aggs) in one operator. */
+	bool has_range_peer_agg = false;
+	bool has_row_specific_func = false;
+
 	for (size_t w = 0; w < n_wfuncs; ++w) {
 		if (w >= window.window_exprs.size()) {
 			const WindowFunctionKind k = ResolveCanonicalWindowKind(
@@ -473,6 +480,7 @@ ChoosePhysicalWindowExecMode(const PhysicalWindow &window) noexcept
 						return PhysicalWindowExecMode::PARTITIONED;
 					}
 				}
+				has_row_specific_func = true;
 				break;
 			}
 			case WindowFunctionKind::MIN:
@@ -489,10 +497,15 @@ ChoosePhysicalWindowExecMode(const PhysicalWindow &window) noexcept
 						eff_arg_lt = col_lt;
 					}
 				}
-				if (we.frame_mode != WindowFrameMode::ROWS &&
-				    !(we.frame_mode == WindowFrameMode::RANGE &&
-				      !eff_arg_lt.IsFloatingPoint() &&
-				      arg_matches_order_key(we.args[0]))) {
+				if (we.frame_mode == WindowFrameMode::ROWS) {
+					has_row_specific_func = true;
+				} else if (we.frame_mode == WindowFrameMode::RANGE) {
+					if (eff_arg_lt.IsFloatingPoint() ||
+					    we.filter_expr != nullptr ||
+					    !arg_matches_order_key(we.args[0])) {
+						has_range_peer_agg = true;
+					}
+				} else {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
 				break;
@@ -514,24 +527,39 @@ ChoosePhysicalWindowExecMode(const PhysicalWindow &window) noexcept
 				    core::CanonicalBankType(we.return_type.StoragePhysicalType()) == core::PhysicalType::STRING) {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
-				if (we.frame_mode != WindowFrameMode::ROWS ||
-				    we.frame_start != WindowFrameBound::UNBOUNDED_PRECEDING ||
+				if (we.frame_start != WindowFrameBound::UNBOUNDED_PRECEDING ||
 				    we.frame_end != WindowFrameBound::CURRENT_ROW) {
+					return PhysicalWindowExecMode::PARTITIONED;
+				}
+				if (we.frame_mode == WindowFrameMode::ROWS) {
+					has_row_specific_func = true;
+				} else if (we.frame_mode == WindowFrameMode::RANGE) {
+					has_range_peer_agg = true;
+				} else {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
 				break;
 			}
 			case WindowFunctionKind::COUNT:
 			case WindowFunctionKind::COUNT_STAR:
-				if (we.frame_mode != WindowFrameMode::ROWS ||
-				    we.frame_start != WindowFrameBound::UNBOUNDED_PRECEDING ||
+				if (we.frame_start != WindowFrameBound::UNBOUNDED_PRECEDING ||
 				    we.frame_end != WindowFrameBound::CURRENT_ROW) {
+					return PhysicalWindowExecMode::PARTITIONED;
+				}
+				if (we.frame_mode == WindowFrameMode::ROWS) {
+					has_row_specific_func = true;
+				} else if (we.frame_mode == WindowFrameMode::RANGE) {
+					has_range_peer_agg = true;
+				} else {
 					return PhysicalWindowExecMode::PARTITIONED;
 				}
 				break;
 			default:
 				return PhysicalWindowExecMode::PARTITIONED;
 		}
+	}
+	if (has_range_peer_agg && has_row_specific_func) {
+		return PhysicalWindowExecMode::PARTITIONED;
 	}
 	return PhysicalWindowExecMode::STREAMING;
 }
