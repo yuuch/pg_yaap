@@ -12376,6 +12376,175 @@ TestCompiledPlanVerifierAndGraphInvariants()
 	}
 }
 
+static void
+TestSqlsmithRun52729176724Remediation()
+{
+	using namespace yaap;
+	using namespace yaap::core;
+
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	auto make_str_get = [](size_t tid, const char *name, size_t est, size_t ncols = 1) {
+		auto g = std::make_unique<LogicalGet>(
+			TableIndex{tid}, static_cast<unsigned int>(9980u + tid), name);
+		g->estimated_cardinality = est;
+		g->SetBaseCardinality(est);
+		for (size_t i = 0; i < ncols; ++i)
+		{
+			g->output_names.push_back("c" + std::to_string(i));
+			g->output_types.push_back(ColumnTypeInfo{LogicalType::Varchar()});
+			g->projected_columns.push_back(ProjectionIndex{i});
+		}
+		return g;
+	};
+
+	auto make_host_bool_fn = [](const char *name, bool can_throw, bool validates_const_on_null, bool leakproof = false) {
+		BoundFunction bf{};
+		bf.provider = FunctionProviderKind::HOST_ADAPTER;
+		bf.native_kernel_id = NativeKernelId::kNone;
+		bf.canonical_name = name;
+		bf.signature.name = name;
+		bf.signature.return_type = LogicalType::Boolean();
+		bf.signature.arg_types = {LogicalType::Varchar(), LogicalType::Varchar()};
+		bf.properties.deterministic = true;
+		bf.properties.default_null_behavior = true;
+		bf.properties.can_throw_on_active_row = can_throw;
+		bf.properties.leakproof = leakproof;
+		bf.properties.validates_const_args_on_null = validates_const_on_null;
+		return bf;
+	};
+
+	/* 1. IsGuaranteedNonThrowingExpr respects explicitly leakproof non-throwing
+	 *    HOST_ADAPTER functions (e.g. PG *_cmp_timestamptz) while failing closed on
+	 *    default-initialized, throwing, or prosupport-validated host functions. */
+	{
+		auto mk_call = [&](bool can_throw, bool validates_null, bool leakproof) {
+			auto fn = std::make_unique<BoundFunctionExpression>(
+				"host_cmp", make_host_bool_fn("host_cmp", can_throw, validates_null, leakproof), LogicalType::Boolean());
+			fn->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "c0", LogicalType::Varchar()));
+			fn->children.push_back(std::make_unique<BoundConstantExpression>(Value::Varchar("x")));
+			return fn;
+		};
+		auto safe_call = mk_call(false, false, true);
+		auto default_non_leakproof = mk_call(false, false, false);
+		auto throwing_call = mk_call(true, false, true);
+		auto prosupport_call = mk_call(false, true, true);
+		assert(IsGuaranteedNonThrowingExpr(safe_call.get(), true, false));
+		assert(!IsGuaranteedNonThrowingExpr(default_non_leakproof.get(), true, false));
+		assert(!IsGuaranteedNonThrowingExpr(throwing_call.get(), true, false));
+		assert(!IsGuaranteedNonThrowingExpr(prosupport_call.get(), true, false));
+
+		auto case_expr = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+		case_expr->case_checks.push_back(CaseCheck{
+			std::move(safe_call),
+			std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+		case_expr->else_expr =
+			std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer()));
+		auto scan = make_str_get(1, "t", 64, 1);
+		auto proj = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj->expressions.push_back(std::move(case_expr));
+		proj->output_names.push_back("v");
+		proj->children.push_back(std::move(scan));
+		FoldConstantNullExpressionsInPlan(proj.get());
+		assert(proj->expressions.size() == 1);
+		assert(proj->expressions[0]->type == ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const BoundConstantExpression *>(proj->expressions[0].get())->IsNull());
+	}
+
+	/* 2. #302: Branch-guarded JOIN_MARK over nested correlated JOIN_SEMI + LIMIT +
+	 *    throwing host regex unwraps the outer guard into a CROSS_PRODUCT build-side
+	 *    empty-build gate (build_left=true) instead of pushing outer delim keys into
+	 *    the inner SEMI join, AND ChooseCrossProductBuildLeft sees throwing HASH_JOIN
+	 *    conditions across the nested LEFT_DELIM_HASH_JOIN. */
+	{
+		auto ref0 = make_str_get(1, "ref_0", 128, 1);
+		auto ref1 = make_str_get(2, "ref_1", 2047, 1);
+		auto ref3 = make_str_get(3, "ref_3", 80, 1);
+
+		auto make_outer_guard = [&]() {
+			auto fn = std::make_unique<BoundFunctionExpression>("is_not_null");
+			fn->return_type = LogicalType::Boolean();
+			fn->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Varchar()}, LogicalType::Boolean());
+			fn->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "ref_0", "c0", LogicalType::Varchar()));
+			return fn;
+		};
+
+		/* ref_3 with guarded throwing regex pred + LIMIT 39 */
+		auto regex_pred = std::make_unique<BoundFunctionExpression>(
+			"!~*", make_host_bool_fn("texticregexne", true, false), LogicalType::Boolean());
+		regex_pred->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{3}, ProjectionIndex{0}}, "ref_3", "c0", LogicalType::Varchar()));
+		regex_pred->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{2}, ProjectionIndex{0}}, "ref_1", "c0", LogicalType::Varchar()));
+
+		auto guarded_regex = std::make_unique<BoundCaseExpression>(LogicalType::Boolean());
+		guarded_regex->case_checks.push_back(CaseCheck{make_outer_guard(), std::move(regex_pred)});
+		guarded_regex->else_expr = std::make_unique<BoundConstantExpression>(Value::Boolean(false));
+
+		auto ref3_flt = std::make_unique<LogicalFilter>();
+		ref3_flt->expressions.push_back(std::move(guarded_regex));
+		ref3_flt->expressions.push_back(make_outer_guard());
+		ref3_flt->children.push_back(std::move(ref3));
+
+		auto ref3_lim = std::make_unique<LogicalLimit>();
+		ref3_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(39, "39"));
+		ref3_lim->children.push_back(std::move(ref3_flt));
+
+		auto ref1_flt = std::make_unique<LogicalFilter>();
+		ref1_flt->expressions.push_back(make_outer_guard());
+		ref1_flt->children.push_back(std::move(ref1));
+
+		/* Inner correlated JOIN_SEMI on ref_1 -> ref_3 (LIMIT 39) */
+		auto inner_semi = std::make_unique<LogicalComparisonJoin>(JOIN_SEMI, CorrelationMode::DEPENDENT);
+		inner_semi->correlated_columns.push_back(ColumnBinding{TableIndex{2}, ProjectionIndex{0}});
+		inner_semi->children.push_back(std::move(ref1_flt));
+		inner_semi->children.push_back(std::move(ref3_lim));
+
+		/* Outer branch-guarded JOIN_MARK on ref_0 -> inner_semi */
+		auto outer_mark = std::make_unique<LogicalComparisonJoin>(JOIN_MARK, CorrelationMode::DEPENDENT);
+		outer_mark->mark_index = TableIndex{4};
+		outer_mark->has_branch_guard = true;
+		outer_mark->correlated_columns.push_back(ColumnBinding{TableIndex{1}, ProjectionIndex{0}});
+		outer_mark->children.push_back(std::move(ref0));
+		outer_mark->children.push_back(std::move(inner_semi));
+
+		LogicalPlanner planner;
+		std::unique_ptr<LogicalOperator> normalized = planner.Normalize(std::move(outer_mark));
+		assert(normalized != nullptr);
+
+		/* Outer MARK join's RHS must be CROSS_PRODUCT(FILTER(DELIM_GET), LIMIT 1(inner))
+		 * and the inner JOIN_SEMI must only correlate on 1 column (ref_1.c0), NOT 2! */
+		assert(normalized->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *norm_mark = static_cast<const LogicalComparisonJoin *>(normalized.get());
+		assert(norm_mark->IsDelim());
+		assert(norm_mark->correlated_columns.size() == 1);
+		assert(norm_mark->children[1]->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+
+		PhysicalPlanner pp;
+		PhysicalPlan phys_plan = pp.CreatePlan(std::move(normalized), nullptr);
+		assert(phys_plan.root != nullptr);
+		assert(phys_plan.root->type == PhysicalOperatorType::HASH_JOIN);
+		const auto *phys_mark = static_cast<const PhysicalHashJoin *>(phys_plan.root.get());
+		assert(phys_mark->children[1]->type == PhysicalOperatorType::CROSS_PRODUCT);
+		const auto *phys_cp = static_cast<const PhysicalCrossProduct *>(phys_mark->children[1].get());
+		/* Build side MUST be left (the non-throwing delim gate) so empty guard short-circuits
+		 * the throwing regex inside the nested LEFT_DELIM_HASH_JOIN! */
+		assert(phys_cp->build_left);
+
+		/* Verify inner LEFT_DELIM_HASH_JOIN only has 1 correlated column (not multiplied by ref_0). */
+		const PhysicalOperator *inner_cur = phys_cp->children[1].get();
+		while (inner_cur && inner_cur->type != PhysicalOperatorType::HASH_JOIN && !inner_cur->children.empty())
+			inner_cur = inner_cur->children[0].get();
+		assert(inner_cur && inner_cur->type == PhysicalOperatorType::HASH_JOIN);
+		const auto *inner_hj = static_cast<const PhysicalHashJoin *>(inner_cur);
+		assert(inner_hj->delim_join);
+		assert(inner_hj->correlated_columns.size() == 1);
+	}
+}
+
 }  // namespace
 
 int
@@ -12419,6 +12588,7 @@ main()
 	TestPr274To276ReviewFixRegressions();
 	TestSqlsmithRun52499328693Remediation();
 	TestSqlsmithRun52562551095Remediation();
+	TestSqlsmithRun52729176724Remediation();
 	TestCompiledPlanVerifierAndGraphInvariants();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;

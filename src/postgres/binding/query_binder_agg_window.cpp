@@ -788,6 +788,15 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			const Oid tle_type = InvokePgKernelCall([&]() {
 				return exprType(reinterpret_cast<const ::Node *>(tle->expr));
 			});
+			const bool indeterminate_order_coll = InvokePgKernelCall([&]() {
+				return type_is_collatable(tle_type) &&
+					   !OidIsValid(exprCollation(reinterpret_cast<const ::Node *>(tle->expr)));
+			});
+			if (indeterminate_order_coll)
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported indeterminate collation in window ORDER BY");
+			}
 			if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
 				throw yaap::UnsupportedQueryException("Unsupported window ORDER BY sort operator");
 			order_node.ascending = asc;

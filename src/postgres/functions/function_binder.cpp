@@ -167,10 +167,45 @@ MakeNativeCall(const std::string &name,
 inline bool
 IsDeterministicCollation(uint32_t collid)
 {
-	return !OidIsValid(static_cast<Oid>(collid)) ||
+	return OidIsValid(static_cast<Oid>(collid)) &&
 		   InvokePgKernelCall([&]() {
 			   return get_collation_isdeterministic(static_cast<Oid>(collid));
 		   });
+}
+
+inline bool
+IsPgNonThrowingTemporalCmp(Oid func_oid) noexcept
+{
+	switch (func_oid)
+	{
+		case F_TIMESTAMP_LT_TIMESTAMPTZ:
+		case F_TIMESTAMP_LE_TIMESTAMPTZ:
+		case F_TIMESTAMP_EQ_TIMESTAMPTZ:
+		case F_TIMESTAMP_GT_TIMESTAMPTZ:
+		case F_TIMESTAMP_GE_TIMESTAMPTZ:
+		case F_TIMESTAMP_NE_TIMESTAMPTZ:
+		case F_TIMESTAMPTZ_LT_TIMESTAMP:
+		case F_TIMESTAMPTZ_LE_TIMESTAMP:
+		case F_TIMESTAMPTZ_EQ_TIMESTAMP:
+		case F_TIMESTAMPTZ_GT_TIMESTAMP:
+		case F_TIMESTAMPTZ_GE_TIMESTAMP:
+		case F_TIMESTAMPTZ_NE_TIMESTAMP:
+		case F_DATE_LT_TIMESTAMPTZ:
+		case F_DATE_LE_TIMESTAMPTZ:
+		case F_DATE_EQ_TIMESTAMPTZ:
+		case F_DATE_GT_TIMESTAMPTZ:
+		case F_DATE_GE_TIMESTAMPTZ:
+		case F_DATE_NE_TIMESTAMPTZ:
+		case F_TIMESTAMPTZ_LT_DATE:
+		case F_TIMESTAMPTZ_LE_DATE:
+		case F_TIMESTAMPTZ_EQ_DATE:
+		case F_TIMESTAMPTZ_GT_DATE:
+		case F_TIMESTAMPTZ_GE_DATE:
+		case F_TIMESTAMPTZ_NE_DATE:
+			return true;
+		default:
+			return false;
+	}
 }
 
 inline bool
@@ -980,7 +1015,8 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.signature.return_type = ret_bind.logical_type;
 	bf.properties.deterministic = (provol == PROVOLATILE_IMMUTABLE);
 	bf.properties.default_null_behavior = is_strict;
-	bf.properties.can_throw_on_active_row = true;
+	bf.properties.can_throw_on_active_row =
+		!(is_strict && !has_support && IsPgNonThrowingTemporalCmp(static_cast<Oid>(func_oid)));
 	bf.properties.leakproof = is_leakproof;
 	bf.properties.validates_const_args_on_null = has_support;
 	/* PostgreSQL parallel workers inherit the session execution environment. */

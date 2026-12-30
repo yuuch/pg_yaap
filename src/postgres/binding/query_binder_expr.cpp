@@ -795,6 +795,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			coal_typmod,
 			static_cast<uint32_t>(coalesce_expr->coalescecollid),
 			type_registry_).logical_type;
+		ClearIndeterminateCollationCaps(coalesce_expr->coalescetype, coalesce_expr->coalescecollid, ret_lt);
 
 		std::vector<std::unique_ptr<yaap::Expression>> raw_children;
 		std::vector<std::unique_ptr<yaap::Expression>> dropped_null_branches;
@@ -862,6 +863,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			case_typmod,
 			static_cast<uint32_t>(case_expr->casecollid),
 			type_registry_).logical_type;
+		ClearIndeterminateCollationCaps(case_expr->casetype, case_expr->casecollid, ret_lt);
 
 		struct CaseArgGuard {
 			std::vector<::Node *> &stack;
@@ -982,6 +984,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		for (char &ch : fname_lower)
 			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 		const Oid eff_coll = OidIsValid(agg->inputcollid) ? agg->inputcollid : agg->aggcollid;
+		if ((fname_lower == "min" || fname_lower == "max") &&
+			IsIndeterminateCollatableType(agg->aggtype, agg->inputcollid))
+			throw yaap::UnsupportedQueryException("Unsupported indeterminate collation in MIN/MAX aggregate");
 		const LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(agg->aggtype),
 			-1,
@@ -1063,6 +1068,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (!ok_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind Aggref ORDER BY expression");
 				Oid key_coll = SafeExprCollation(reinterpret_cast<const ::Node *>(it->second->expr));
+				if (IsIndeterminateCollatableType(key_type, key_coll))
+					throw yaap::UnsupportedQueryException("Unsupported indeterminate collation in Aggref ORDER BY");
 				if (!OidIsValid(key_coll))
 					key_coll = DEFAULT_COLLATION_OID;
 				const bool is_c_coll = InvokePgKernelCall([&]() {
@@ -1428,6 +1435,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported empty MinMaxExpr");
 
 		const Oid eff_coll = OidIsValid(mm->inputcollid) ? mm->inputcollid : mm->minmaxcollid;
+		if (IsIndeterminateCollatableType(mm->minmaxtype, mm->inputcollid))
+			throw yaap::UnsupportedQueryException("Unsupported indeterminate collation in MinMaxExpr");
 		const int32 mm_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(mm->minmaxtype),

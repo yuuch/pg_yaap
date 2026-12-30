@@ -1724,6 +1724,115 @@ def main() -> int:
             require_yaap=True,
         )
 
+        # R10: SQLsmith run 52729176724 (#302-#306) regressions.
+        # R10-1 (#303): Indeterminate collation conflict (InvalidOid) must raise PG 42P22
+        #       instead of routing through native byte kernels, while non-comparing
+        #       COALESCE/CASE pass-through continues to execute in YAAP.
+        coll_probe = cluster.exec_sql(
+            "SELECT collname FROM pg_collation "
+            "WHERE collname IN ('en_US.utf8', 'en_US.UTF-8', 'en_US', 'POSIX') "
+            "AND collname <> 'C' "
+            "ORDER BY CASE collname WHEN 'en_US.utf8' THEN 1 WHEN 'en_US.UTF-8' THEN 2 "
+            "WHEN 'en_US' THEN 3 ELSE 4 END LIMIT 1;"
+        )
+        alt_coll = coll_probe.stdout.strip().splitlines()[0] if coll_probe.ok and coll_probe.stdout.strip() else ""
+        if alt_coll:
+            cluster.exec_sql(
+                f'CREATE TABLE reg_r10_coll (id int, grp int, '
+                f's_c text COLLATE "C", s_alt text COLLATE "{alt_coll}"); '
+                f"INSERT INTO reg_r10_coll VALUES "
+                f"(1, 1, 'Alpha', 'Alpha'), (2, 1, 'alpha', 'alpha'), (3, 2, NULL, NULL); "
+                f"ANALYZE reg_r10_coll;"
+            )
+            for tag, q in (
+                ("nullif", "SELECT NULLIF(s_c, s_alt) FROM reg_r10_coll;"),
+                ("eq", "SELECT id FROM reg_r10_coll WHERE s_c = s_alt;"),
+                ("ne", "SELECT id FROM reg_r10_coll WHERE s_c <> s_alt;"),
+                ("like", "SELECT id FROM reg_r10_coll WHERE s_c ~~ s_alt;"),
+                ("nlike", "SELECT id FROM reg_r10_coll WHERE s_c !~~ s_alt;"),
+                ("replace", "SELECT replace(s_c, s_alt, 'x') FROM reg_r10_coll;"),
+                ("join_eq", "SELECT a.id FROM reg_r10_coll a JOIN reg_r10_coll b ON a.s_c = b.s_alt;"),
+                ("greatest", "SELECT GREATEST(s_c, s_alt) FROM reg_r10_coll;"),
+                ("coalesce_groupby", "SELECT COALESCE(s_c, s_alt) FROM reg_r10_coll GROUP BY 1;"),
+                ("coalesce_distinct", "SELECT DISTINCT COALESCE(s_c, s_alt) FROM reg_r10_coll;"),
+                ("coalesce_orderby", "SELECT COALESCE(s_c, s_alt) FROM reg_r10_coll ORDER BY 1;"),
+                ("min_coalesce", "SELECT MIN(COALESCE(s_c, s_alt)) FROM reg_r10_coll;"),
+                ("agg_orderby", "SELECT array_agg(id ORDER BY COALESCE(s_c, s_alt)) FROM reg_r10_coll;"),
+                ("win_orderby", "SELECT row_number() OVER (ORDER BY COALESCE(s_c, s_alt)) FROM reg_r10_coll;"),
+            ):
+                assert_diff_equal(cluster, f"R10-1_{tag}_42P22", q, require_yaap=False)
+            assert_diff_equal(
+                cluster,
+                "R10-1_coalesce_passthrough",
+                "SELECT id, COALESCE(s_c, s_alt) FROM reg_r10_coll ORDER BY id;",
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                "R10-1_case_passthrough",
+                "SELECT id, CASE WHEN id = 1 THEN s_c ELSE s_alt END FROM reg_r10_coll ORDER BY id;",
+                require_yaap=True,
+            )
+
+        # R10-2 (#302): Branch-guarded nested EXISTS + LATERAL LIMIT with non-throwing
+        #       timestamptz <> timestamp dead CASE unwraps cleanly into a build-left
+        #       delim gate and preserves CASE short-circuiting for throwing regexes.
+        cluster.exec_sql(
+            "CREATE TABLE reg_r10_ts (id int, ts timestamp, tstz timestamptz); "
+            "INSERT INTO reg_r10_ts SELECT g, "
+            "TIMESTAMP '2026-01-01 00:00:00' + (g || ' hours')::interval, "
+            "TIMESTAMPTZ '2026-01-01 00:00:00+00' + (g || ' hours')::interval "
+            "FROM generate_series(1, 64) g; "
+            "ANALYZE reg_r10_ts;"
+        )
+        assert_diff_equal(
+            cluster,
+            "R10-2A_guarded_nested_exists_lateral_limit_fast",
+            "SELECT count(*) FROM reg_r10_ts AS ref_0 "
+            "WHERE CASE WHEN ref_0.tstz IS NOT NULL THEN COALESCE("
+            "  CASE WHEN ref_0.tstz <> (SELECT ts FROM reg_r10_ts LIMIT 1 OFFSET 1) "
+            "       THEN NULL::int2 ELSE NULL::int2 END, "
+            "  CASE WHEN EXISTS ("
+            "    SELECT ref_0.id, ref_1.id FROM reg_r8_chunk AS ref_1 "
+            "    WHERE EXISTS ("
+            "      SELECT ref_0.tstz FROM reg_r8_region AS ref_2, "
+            "      LATERAL (SELECT ref_0.id, ref_2.r_name FROM reg_r8_region AS ref_3 "
+            "               WHERE ref_3.r_name !~* ref_1.val::text LIMIT 39) AS subq_0"
+            "    ) LIMIT 101"
+            "  ) THEN 1::int2 ELSE 0::int2 END"
+            ") ELSE 0::int2 END = 1;",
+            extra_gucs="SET statement_timeout = '5000';",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R10-2B_guarded_nested_exists_short_circuit_false",
+            "SELECT count(*) FROM reg_r10_ts AS ref_0 "
+            "WHERE CASE WHEN ref_0.id < 0 THEN EXISTS ("
+            "  SELECT 1 FROM reg_r8_chunk AS ref_1 "
+            "  WHERE EXISTS ("
+            "    SELECT 1 FROM reg_r8_region AS ref_2, "
+            "    LATERAL (SELECT 1 FROM reg_r8_region AS ref_3 "
+            "             WHERE ref_3.r_name !~* ('[' || ref_1.val::text) LIMIT 5) AS subq_0"
+            "  )"
+            ") ELSE true END;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R10-2C_guarded_nested_exists_throw_when_true",
+            "SELECT count(*) FROM reg_r10_ts AS ref_0 "
+            "WHERE CASE WHEN ref_0.id > 0 THEN EXISTS ("
+            "  SELECT 1 FROM reg_r8_chunk AS ref_1 "
+            "  WHERE EXISTS ("
+            "    SELECT 1 FROM reg_r8_region AS ref_2, "
+            "    LATERAL (SELECT 1 FROM reg_r8_region AS ref_3 "
+            "             WHERE ref_3.r_name !~* ('[' || ref_1.val::text) LIMIT 5) AS subq_0"
+            "  )"
+            ") ELSE false END;",
+            require_yaap=False,
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

@@ -541,8 +541,75 @@ class SqlProperties:
     has_join: bool = False
     has_or: bool = False
     has_case_or_coalesce: bool = False
+    has_case_guarding_nondet_op: bool = False
     has_nullif_self_eq: bool = False
     has_regex_op: bool = False
+
+
+_NONDET_COLLATION_OP_WORDS = frozenset({
+    "ilike",
+    "like",
+    "starts_with",
+    "text_starts_with",
+    "strpos",
+    "position",
+    "replace",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "regexp_like",
+    "regexp_count",
+    "regexp_instr",
+    "regexp_substr",
+    "texticlike",
+    "texticnlike",
+    "bpchariclike",
+    "bpcharicnlike",
+    "nameiclike",
+    "nameicnlike",
+})
+
+
+def _has_case_guarding_nondet_op(tokens: list[tuple[str, str]]) -> bool:
+    """Return True if a CASE/COALESCE/NULLIF construct spans an operator or
+    function that can raise PG 0A000 on nondeterministic collations
+    (ILIKE, regex, starts_with/^@, substring search).
+    """
+    ntok = len(tokens)
+    # Stack entries: ("case", paren_depth) or ("call", paren_depth)
+    guard_stack: list[tuple[str, int]] = []
+    paren_depth = 0
+    for i, tok in enumerate(tokens):
+        kind, val = tok
+        if kind == "PUNCT" and val == "(":
+            paren_depth += 1
+            continue
+        if kind == "PUNCT" and val == ")":
+            if guard_stack and guard_stack[-1] == ("call", paren_depth):
+                guard_stack.pop()
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if kind == "WORD":
+            if val == "case":
+                guard_stack.append(("case", paren_depth))
+                continue
+            if val == "end":
+                if guard_stack and guard_stack[-1] == ("case", paren_depth):
+                    guard_stack.pop()
+                continue
+            if val in ("coalesce", "nullif") and i + 1 < ntok and tokens[i + 1] == ("PUNCT", "("):
+                guard_stack.append(("call", paren_depth + 1))
+                continue
+        if not guard_stack:
+            continue
+        if kind == "OP":
+            if val == "~":
+                return True
+            if val == "^" and i + 1 < ntok and tokens[i + 1] == ("OP", "@"):
+                return True
+        elif kind == "WORD" and val in _NONDET_COLLATION_OP_WORDS:
+            return True
+    return False
 
 
 def _has_nullif_self_arg(tokens: list[tuple[str, str]]) -> bool:
@@ -600,6 +667,7 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
     if first_word in ("select", "with", "insert", "update", "delete", "merge"):
         props.stmt_kind = first_word
     props.has_nullif_self_eq = _has_nullif_self_arg(tokens)
+    props.has_case_guarding_nondet_op = _has_case_guarding_nondet_op(tokens)
     props.has_regex_op = any(kind == "OP" and val == "~" for kind, val in tokens)
 
     scopes: list[_ScopeState] = [_ScopeState()]
@@ -1416,9 +1484,27 @@ def _is_valid_eval_order_error_sqlstate(sqlstate: str) -> bool:
     )
 
 
+def _is_pg_nondet_collation_error(sqlstate: str, error_msg: str) -> bool:
+    """Return True for PG runtime operator-level 0A000 errors on nondeterministic
+    collations (ILIKE, regular expressions, substring searches).
+    """
+    if sqlstate != "0A000" or _has_yaap_engine_error_marker(error_msg):
+        return False
+    return "nondeterministic collations are not supported" in (error_msg or "").lower()
+
+
+def _is_pg_indeterminate_collation_error(sqlstate: str, error_msg: str) -> bool:
+    """Return True for PG 42P22 indeterminate collation comparison/hashing errors."""
+    if sqlstate != "42P22" or _has_yaap_engine_error_marker(error_msg):
+        return False
+    return "could not determine which collation to use" in (error_msg or "").lower()
+
+
 def _is_valid_eval_order_error(sqlstate: str, error_msg: str) -> bool:
     if _is_valid_eval_order_error_sqlstate(sqlstate):
         return not _has_yaap_engine_error_marker(error_msg)
+    if _is_pg_nondet_collation_error(sqlstate, error_msg):
+        return True
     if sqlstate == "42883":
         low = (error_msg or "").lower()
         return (
@@ -2967,13 +3053,20 @@ class SqlsmithHarness:
                     )
                 )
                 # Both engines rejected the query with non-YAAP-internal data, cardinality,
-                # or syntax/cast/datatype mismatch errors; vectorized column/batch evaluation
-                # order legitimately surfaces a different first error (e.g. 22008 make_date vs
-                # 42601 daterange flags) on multi-error inputs, while OOM/cancel/feature/catalog
-                # errors MUST still surface as mismatches.
+                # syntax/cast/datatype mismatch, or collation-operator errors; vectorized
+                # column/batch evaluation order legitimately surfaces a different first error
+                # (e.g. 22008 make_date vs 42601 daterange flags, or 42P22 vs 0A000/22000)
+                # on multi-error inputs, while OOM/cancel/privilege/catalog errors MUST still
+                # surface as mismatches.
                 both_valid_data_errors = (
-                    _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)
-                    and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    (
+                        _is_valid_eval_order_error(pg_res.sqlstate, pg_res.error_msg)
+                        or _is_pg_indeterminate_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                    )
+                    and (
+                        _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                        or _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    )
                 )
                 if same_state or both_valid_data_errors:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
@@ -3105,13 +3198,40 @@ class SqlsmithHarness:
                     actual_path=actual_path,
                 )
 
+            # PostgreSQL plan-time selectivity estimation (scalarineqsel / eqsel)
+            # eagerly evaluates a column-vs-pseudoconstant comparison (e.g.
+            # `session_user() > ref_0.s_icu`) during EXPLAIN with 42P22, while YAAP
+            # short-circuits an empty subquery/join conjunct to 0 rows cleanly.
+            # Probe PG EXPLAIN so genuine runtime 42P22 bypasses (where PG EXPLAIN
+            # succeeds, e.g. `s_c <> s_icu`, `NULLIF(s_c, s_icu)`) still fail.
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and _is_pg_indeterminate_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                and yaap_res.ok
+                and len(yaap_res.rows) == 0
+                and props.stmt_kind in ("select", "with")
+                and (props.has_subquery_or_window or props.has_join)
+            ):
+                pg_exp = self.pg_session.execute(
+                    sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
+                )
+                if (not pg_exp.ok) and _is_pg_indeterminate_collation_error(
+                    pg_exp.sqlstate, pg_exp.error_msg
+                ):
+                    return EvalOutcome(
+                        category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                        actual_path=actual_path,
+                    )
+
             # Join-side / conjunction evaluation order on empty-result JOIN queries
-            # without CASE/COALESCE/NULLIF: PG's Nested Loop may skip evaluating a
-            # throwing predicate on a runtime-empty join partner or later conjunct
-            # while YAAP's vectorized Hash Join / scan evaluates it eagerly.
-            # Never excuses CASE/COALESCE/NULLIF short-circuit bugs, JOIN_SINGLE
-            # cardinality violations (21*), ACL bypasses (42501), resource/cancel
-            # errors (53*/57*), XX*, or YAAP engine errors.
+            # without CASE/COALESCE/NULLIF (or with unrelated CASE/COALESCE not
+            # wrapping a nondeterministic-collation 0A000 op): PG's Nested Loop may
+            # skip evaluating a throwing predicate on a runtime-empty join partner
+            # or later conjunct while YAAP's vectorized Hash Join / scan evaluates
+            # it eagerly. Never excuses CASE/COALESCE/NULLIF short-circuit bugs,
+            # JOIN_SINGLE cardinality violations (21*), ACL bypasses (42501),
+            # resource/cancel errors (53*/57*), XX*, or YAAP engine errors.
             if (
                 actual_path == "yaap"
                 and pg_res.ok
@@ -3119,12 +3239,20 @@ class SqlsmithHarness:
                 and (not yaap_res.ok)
                 and props.stmt_kind in ("select", "with")
                 and props.has_join
-                and (not props.has_case_or_coalesce)
                 and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
                 and (not yaap_res.sqlstate.startswith("21"))
                 and (
-                    _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
-                    or yaap_res.sqlstate in {"42602", "42P01", "42704"}
+                    (
+                        (not props.has_case_or_coalesce)
+                        and (
+                            _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                            or yaap_res.sqlstate in {"42602", "42P01", "42704"}
+                        )
+                    )
+                    or (
+                        (not props.has_case_guarding_nondet_op)
+                        and _is_pg_nondet_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    )
                 )
             ):
                 return EvalOutcome(
@@ -3150,6 +3278,25 @@ class SqlsmithHarness:
                 and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
                 and (not yaap_res.sqlstate.startswith("21"))
                 and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Undefined OR evaluation order (reverse direction for PG runtime
+            # nondeterministic-collation 0A000): YAAP evaluates a TRUE disjunct
+            # first and short-circuits OR while PG evaluates the ILIKE/regex/
+            # starts_with disjunct first and raises 0A000. Standalone queries
+            # without OR still fail as BUG_ERROR_MISMATCH.
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and _is_pg_nondet_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                and yaap_res.ok
+                and len(yaap_res.rows) > 0
+                and props.stmt_kind in ("select", "with")
+                and props.has_or
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,

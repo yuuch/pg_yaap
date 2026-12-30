@@ -669,6 +669,16 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 		if (!tle)
 			throw yaap::UnsupportedQueryException("Distinct reference not found in targetList");
+		const bool indeterminate_dist_coll = InvokePgKernelCall([&]() {
+			const Oid t = exprType(reinterpret_cast<const ::Node *>(tle->expr));
+			return type_is_collatable(t) &&
+				   !OidIsValid(exprCollation(reinterpret_cast<const ::Node *>(tle->expr)));
+		});
+		if (indeterminate_dist_coll)
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported indeterminate collation in DISTINCT");
+		}
 
 		std::unique_ptr<yaap::Expression> distinct_expr;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), distinct_expr))
@@ -710,6 +720,15 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		const Oid tle_type = InvokePgKernelCall([&]() {
 			return exprType(reinterpret_cast<const ::Node *>(tle->expr));
 		});
+		const bool indeterminate_order_coll = InvokePgKernelCall([&]() {
+			return type_is_collatable(tle_type) &&
+				   !OidIsValid(exprCollation(reinterpret_cast<const ::Node *>(tle->expr)));
+		});
+		if (indeterminate_order_coll)
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported indeterminate collation in ORDER BY");
+		}
 		if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
 			throw yaap::UnsupportedQueryException("Unsupported ORDER BY sort operator");
 		order_node.ascending = asc;

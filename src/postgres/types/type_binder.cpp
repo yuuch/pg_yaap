@@ -30,7 +30,7 @@ inline uint8_t
 ComputeStringCapabilities(Oid coll_oid)
 {
 	uint8_t caps = kCapPassThroughSafe;
-	const bool is_det = !OidIsValid(coll_oid) ||
+	const bool is_det = OidIsValid(coll_oid) &&
 		InvokePgKernelCall([&]() { return get_collation_isdeterministic(coll_oid); });
 	if (is_det)
 		caps |= kCapByteHashEq;
