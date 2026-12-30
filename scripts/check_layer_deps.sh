@@ -170,14 +170,20 @@ check_zero_matches \
   src/ tests/
 
 check_zero_matches \
-  "PG_VERSION_NUM and fmgroids.h are restricted to lower src/postgres/ (excluding extension/)" \
-  "(PG_VERSION_NUM|fmgroids\.h)" \
+  "PG_VERSION_NUM is restricted strictly to src/postgres/compat/" \
+  "PG_VERSION_NUM" \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/compat/**' src/
+
+check_zero_matches \
+  "fmgroids.h is restricted to lower src/postgres/ (excluding extension/)" \
+  "fmgroids\.h" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/**' src/
 
 check_zero_matches \
-  "PG_VERSION_NUM and fmgroids.h are not allowed in src/postgres/extension/" \
-  "(PG_VERSION_NUM|fmgroids\.h)" \
+  "fmgroids.h is not allowed in src/postgres/extension/" \
+  "fmgroids\.h" \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/extension/
 

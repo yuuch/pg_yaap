@@ -10,6 +10,9 @@ extern "C" {
 #include "nodes/miscnodes.h"
 #include "varatt.h"
 #endif
+#if PG_VERSION_NUM >= 180000
+#include "rewrite/rewriteHandler.h"
+#endif
 #include "catalog/pg_collation_d.h"
 #include "fmgr.h"
 #include "nodes/parsenodes.h"
@@ -19,6 +22,7 @@ extern "C" {
 #include "storage/lwlock.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/relcache.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "postgres/compat/pg_dsm_compat.h"
@@ -150,6 +154,16 @@ pg_yaap_compat_runtime_dsa_tranche_id(void)
 	if (cached_tranche_id > 0)
 		return cached_tranche_id;
 
+	/* Without a cross-backend named DSM/shmem registry (PG 15-16 loaded
+	 * without shared_preload_libraries), calling LWLockNewTrancheId() per
+	 * backend would leak global LWLockCounter IDs. Reuse the built-in
+	 * parallel query DSA tranche instead. */
+	if (!pg_yaap_compat_has_shared_named_dsm_registry())
+	{
+		cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
+		return cached_tranche_id;
+	}
+
 	tranche_id = (int *) pg_yaap_compat_get_named_dsm_segment(
 		"pg_yaap_runtime_dsa_tranche_id",
 		sizeof(int),
@@ -164,7 +178,7 @@ pg_yaap_compat_runtime_dsa_tranche_id(void)
 	}
 	else
 	{
-		cached_tranche_id = pg_yaap_compat_new_tranche_id("pg_yaap_runtime_dsa");
+		cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
 	}
 	return cached_tranche_id;
 }
@@ -191,6 +205,12 @@ pg_yaap_compat_jit_shm_cache_tranche_id(void)
 	if (cached_tranche_id > 0)
 		return cached_tranche_id;
 
+	if (!pg_yaap_compat_has_shared_named_dsm_registry())
+	{
+		cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
+		return cached_tranche_id;
+	}
+
 	tranche_id = (int *) pg_yaap_compat_get_named_dsm_segment(
 		"pg_yaap_jit_obj_cache_tranche_id",
 		sizeof(int),
@@ -205,7 +225,7 @@ pg_yaap_compat_jit_shm_cache_tranche_id(void)
 	}
 	else
 	{
-		cached_tranche_id = pg_yaap_compat_new_tranche_id("pg_yaap_jit_obj_cache");
+		cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
 	}
 	return cached_tranche_id;
 }
@@ -333,6 +353,18 @@ pg_yaap_compat_att_is_generated_virtual(const FormData_pg_attribute *attr)
 #else
 	(void) attr;
 	return false;
+#endif
+}
+
+static inline Node *
+pg_yaap_compat_build_generation_expression(Relation rel, int attno)
+{
+#if PG_VERSION_NUM >= 180000
+	return build_generation_expression(rel, attno);
+#else
+	(void) rel;
+	(void) attno;
+	return NULL;
 #endif
 }
 
@@ -534,43 +566,6 @@ pg_yaap_compat_append_flat_rte_perm(List **rtable,
 		flat_rte->securityQuals = NIL;
 		*rtable = lappend(*rtable, flat_rte);
 	}
-#endif
-}
-
-static inline bool
-pg_yaap_compat_input_function_call_safe(FmgrInfo *flinfo,
-										char *str,
-										Oid typioparam,
-										int32 typmod,
-										Datum *result)
-{
-#if PG_VERSION_NUM >= 160000
-	ErrorSaveContext escontext;
-
-	memset(&escontext, 0, sizeof(escontext));
-	escontext.type = T_ErrorSaveContext;
-	return InputFunctionCallSafe(flinfo, str, typioparam, typmod,
-								 (Node *) &escontext, result);
-#else
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	volatile bool ok = false;
-	volatile Datum converted = (Datum) 0;
-
-	PG_TRY();
-	{
-		converted = InputFunctionCall(flinfo, str, typioparam, typmod);
-		ok = true;
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		ok = false;
-	}
-	PG_END_TRY();
-	if (ok)
-		*result = converted;
-	return ok;
 #endif
 }
 

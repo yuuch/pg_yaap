@@ -81,6 +81,12 @@ pg_yaap_compat_register_shmem_hooks(void)
 	shmem_startup_hook = yaap_legacy_shmem_startup;
 }
 
+bool
+pg_yaap_compat_has_shared_named_dsm_registry(void)
+{
+	return g_shmem_registry != NULL;
+}
+
 static void *
 lookup_or_create_slot(YaapLegacyShmemRegistry *reg,
 					  const char *name,
@@ -91,16 +97,22 @@ lookup_or_create_slot(YaapLegacyShmemRegistry *reg,
 	int			i;
 	int			free_idx = -1;
 
+	if (strlen(name) >= PG_YAAP_LEGACY_SLOT_NAME_LEN)
+		return NULL;
+
 	for (i = 0; i < PG_YAAP_LEGACY_MAX_SLOTS; i++)
 	{
 		if (reg->slots[i].in_use)
 		{
 			if (strncmp(reg->slots[i].name, name, PG_YAAP_LEGACY_SLOT_NAME_LEN) == 0)
 			{
+				if (reg->slots[i].size < size)
+					return NULL;
 				if (found != NULL)
 					*found = reg->slots[i].initialized;
 				if (!reg->slots[i].initialized)
 				{
+					memset(reg->slots[i].data, 0, sizeof(reg->slots[i].data));
 					if (init_callback != NULL)
 						init_callback(reg->slots[i].data);
 					reg->slots[i].initialized = true;
@@ -119,12 +131,13 @@ lookup_or_create_slot(YaapLegacyShmemRegistry *reg,
 
 	strlcpy(reg->slots[free_idx].name, name, PG_YAAP_LEGACY_SLOT_NAME_LEN);
 	reg->slots[free_idx].size = size;
-	reg->slots[free_idx].in_use = true;
+	reg->slots[free_idx].initialized = false;
 	memset(reg->slots[free_idx].data, 0, sizeof(reg->slots[free_idx].data));
 	if (found != NULL)
 		*found = false;
 	if (init_callback != NULL)
 		init_callback(reg->slots[free_idx].data);
+	reg->slots[free_idx].in_use = true;
 	reg->slots[free_idx].initialized = true;
 	return reg->slots[free_idx].data;
 }

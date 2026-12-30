@@ -19,6 +19,12 @@ extern "C" {
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
+/*
+ * Allocate `size` bytes aligned to `alignto` (must be a power of two).
+ * Pointers returned by pg_yaap_compat_alloc_aligned() MUST be released only
+ * via pg_yaap_compat_free_aligned() (never raw pfree/repalloc/GetMemoryChunkContext),
+ * because PostgreSQL 15 lacks native MemoryContextAllocAligned().
+ */
 static inline void *
 pg_yaap_compat_alloc_aligned(MemoryContext mcxt, Size size, Size alignto, int flags)
 {
@@ -26,14 +32,18 @@ pg_yaap_compat_alloc_aligned(MemoryContext mcxt, Size size, Size alignto, int fl
 	return MemoryContextAllocAligned(mcxt, size, alignto, flags);
 #else
 	Size align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
-	Size total = size + align + sizeof(void *);
+	Size total;
 	int alloc_flags = flags;
 	void *raw;
 	uintptr_t aligned_addr;
 	void **slot;
 
-	if (total < size)
+	Assert((align & (align - 1)) == 0);
+	if ((align & (align - 1)) != 0 ||
+		align > (Size) (128 * 1024 * 1024) ||
+		size > ((Size) -1) - align - sizeof(void *))
 		return NULL;
+	total = size + align + sizeof(void *);
 	if (total > MaxAllocSize)
 		alloc_flags |= MCXT_ALLOC_HUGE;
 	raw = MemoryContextAllocExtended(mcxt, total, alloc_flags);

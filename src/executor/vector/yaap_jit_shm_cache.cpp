@@ -141,6 +141,11 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 		return g_shm_seg;
 	if (!allow_create || g_shm_attach_failed)
 		return nullptr;
+	if (!pg_yaap_compat_named_dsm_supports_large_segments())
+	{
+		g_shm_attach_failed = true;
+		return nullptr;
+	}
 	if ((!IsUnderPostmaster && MyProc == nullptr) || MyProc == nullptr)
 		return nullptr;
 	/*
@@ -182,7 +187,10 @@ ensure_shm_segment_attached(bool allow_create) noexcept
 	PG_END_TRY();
 
 	if (raw == nullptr)
+	{
+		g_shm_attach_failed = true;
 		return nullptr;
+	}
 
 	auto *seg = static_cast<YaapJitShmSegment *>(raw);
 	if (seg->magic != kShmCacheMagic ||

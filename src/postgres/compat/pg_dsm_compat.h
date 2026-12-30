@@ -15,6 +15,28 @@ typedef void (*PgYaapNamedDsmInitFn)(void *ptr);
 
 void pg_yaap_compat_register_shmem_hooks(void);
 
+#if PG_VERSION_NUM >= 170000
+static inline bool
+pg_yaap_compat_has_shared_named_dsm_registry(void)
+{
+	return true;
+}
+
+static inline bool
+pg_yaap_compat_named_dsm_supports_large_segments(void)
+{
+	return true;
+}
+#else
+bool pg_yaap_compat_has_shared_named_dsm_registry(void);
+
+static inline bool
+pg_yaap_compat_named_dsm_supports_large_segments(void)
+{
+	return false;
+}
+#endif
+
 #if PG_VERSION_NUM >= 190000
 static inline void
 pg_yaap_compat_named_dsm_trampoline(void *ptr, void *arg)

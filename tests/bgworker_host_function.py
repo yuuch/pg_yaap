@@ -6,6 +6,7 @@ Environment: PG_CONFIG, PSQL, YAAP_LIBRARY and standard PG connection variables.
 """
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -26,12 +27,23 @@ def sql(query):
                           text=True, capture_output=True, check=True, timeout=60).stdout.strip()
 
 
+def detect_dlsuffix(include_dir):
+    pg_config_h = Path(include_dir) / 'pg_config.h'
+    if pg_config_h.is_file():
+        m = re.search(r'^#define\s+DLSUFFIX\s+"([^"]+)"',
+                      pg_config_h.read_text(encoding='utf-8', errors='replace'),
+                      re.MULTILINE)
+        if m:
+            return m.group(1)
+    return '.dylib' if sys.platform == 'darwin' else '.so'
+
+
 def main():
     include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
     cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     schema = f'yaap_bgworker_test_{os.getpid()}'
     with tempfile.TemporaryDirectory(prefix='yaap-bgworker-') as directory:
-        suffix = '.dylib' if sys.platform == 'darwin' else '.so'
+        suffix = detect_dlsuffix(include)
         module = str(Path(directory) / ('probe' + suffix))
         command = [os.environ.get('CC', 'cc'), '-I' + include] + cppflags + ['-fPIC']
         command += ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared']

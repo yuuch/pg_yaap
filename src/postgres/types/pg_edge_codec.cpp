@@ -19,7 +19,6 @@ extern "C" {
 #include "postgres/compat/pg_compat.h"
 }
 
-#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -614,32 +613,6 @@ PgEdgeCodec::WindowKeyInRangeInterval(Oid key_type_oid,
 				"pg_yaap: unsupported interval RANGE window key type OID " + std::to_string(key_type_oid),
 				ERRCODE_FEATURE_NOT_SUPPORTED);
 	}
-}
-
-bool
-PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
-								   Oid target_type,
-								   int32 typmod,
-								   Datum &out)
-{
-	if (cstr == nullptr || !OidIsValid(target_type))
-		return false;
-	Datum converted = 0;
-	const bool ok = InvokePgKernelCall([&]() {
-		Oid input_func = InvalidOid;
-		Oid ioparam = InvalidOid;
-		getTypeInputInfo(target_type, &input_func, &ioparam);
-		FmgrInfo flinfo;
-		fmgr_info(input_func, &flinfo);
-		return pg_yaap_compat_input_function_call_safe(&flinfo,
-													   const_cast<char *>(cstr),
-													   ioparam,
-													   typmod,
-													   &converted);
-	});
-	if (ok)
-		out = converted;
-	return ok;
 }
 
 bool

@@ -107,6 +107,19 @@ YaapBufferPreattachGlobalBudget(void)
 		return;
 	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
 		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
+	if (!pg_yaap_compat_has_shared_named_dsm_registry())
+	{
+		static bool warned_local_fallback = false;
+		if (!warned_local_fallback)
+		{
+			warned_local_fallback = true;
+			yaap::postgres::InvokePgKernelCall([]() {
+				ereport(WARNING,
+						(errmsg("pg_yaap.global_memory_limit_mb is session-local on PostgreSQL 15-16 without shared_preload_libraries = 'pg_yaap'"),
+						 errhint("Add pg_yaap to shared_preload_libraries and restart PostgreSQL to enforce the memory limit across sessions.")));
+			});
+		}
+	}
 	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
 		bool found = false;
 		return pg_yaap_compat_get_named_dsm_segment(kYaapGlobalBudgetSegName,

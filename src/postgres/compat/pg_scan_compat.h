@@ -264,7 +264,17 @@ pg_yaap_compat_seq_reader_attach_default(PgYaapSeqReader *reader,
 #else
 	reader->active = (scan != NULL);
 	reader->serial_next_block = (scan != NULL) ? scan->rs_startblock : 0;
-	reader->serial_remaining = (scan != NULL) ? scan->rs_nblocks : 0;
+	if (scan != NULL)
+	{
+		BlockNumber remaining = scan->rs_nblocks;
+		if (scan->rs_numblocks != InvalidBlockNumber && scan->rs_numblocks < remaining)
+			remaining = scan->rs_numblocks;
+		reader->serial_remaining = remaining;
+	}
+	else
+	{
+		reader->serial_remaining = 0;
+	}
 #endif
 }
 

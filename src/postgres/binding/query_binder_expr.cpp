@@ -408,24 +408,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
 					if (!attr->attisdropped && pg_yaap_compat_att_is_generated_virtual(attr))
 					{
-#if PG_VERSION_NUM >= 180000
 						if (nullable_by_outer_join)
 							throw yaap::UnsupportedQueryException(
 								"Unsupported query shape: outer-joined virtual generated column");
 						Node *gen_expr = InvokePgKernelCall([&]() {
-							return build_generation_expression(relation.get(), var->varattno);
+							return pg_yaap_compat_build_generation_expression(relation.get(), var->varattno);
 						});
 						relation.Close();
 						if (gen_expr == nullptr)
 							throw yaap::UnsupportedQueryException(
 								"Failed to build virtual generated column expression");
-#else
-						Node *gen_expr = nullptr;
-						(void) nullable_by_outer_join;
-						relation.Close();
-						throw yaap::UnsupportedQueryException(
-							"Virtual generated columns require PostgreSQL 18 or newer");
-#endif
 						InvokePgKernelCall([&]() {
 							ChangeVarNodes(gen_expr, 1, var->varno, 0);
 							if (var->varlevelsup > 0)
