@@ -775,6 +775,76 @@ size_t EstimateDelimCardinality(LogicalOperator& left_child,
     return delim_cardinality;
 }
 
+void WrapWithPureOuterDelimGate(
+    std::unique_ptr<LogicalOperator>& inner_rhs,
+    const std::vector<OuterColDesc>& outer_descs,
+    std::vector<std::unique_ptr<Expression>> outer_only_preds,
+    size_t delim_cardinality,
+    TableIndex delim_ti,
+    std::vector<ColumnBinding>& out_delim_bindings) {
+    auto dg = std::make_unique<LogicalDelimGet>(delim_ti);
+    dg->estimated_cardinality = delim_cardinality;
+    out_delim_bindings.clear();
+    out_delim_bindings.reserve(outer_descs.size());
+    std::map<std::pair<size_t, size_t>, ColumnBinding> replacements;
+    for (size_t i = 0; i < outer_descs.size(); ++i) {
+        ColumnBinding b{delim_ti, ProjectionIndex{i}};
+        dg->correlated_columns.push_back(b);
+        dg->outer_bindings.push_back(outer_descs[i].binding);
+        dg->output_names.push_back(outer_descs[i].name);
+        dg->output_types.push_back(outer_descs[i].type);
+        out_delim_bindings.push_back(b);
+        replacements[{outer_descs[i].binding.table_index.index,
+                      outer_descs[i].binding.column_index.index}] = b;
+    }
+
+    std::unique_ptr<LogicalOperator> dg_side = std::move(dg);
+    if (!outer_only_preds.empty()) {
+        for (auto& p : outer_only_preds) {
+            RewriteExprBindingsInPlace(p.get(), replacements);
+        }
+        auto dg_flt = std::make_unique<LogicalFilter>();
+        dg_flt->estimated_cardinality = delim_cardinality;
+        dg_flt->expressions = std::move(outer_only_preds);
+        dg_flt->children.push_back(std::move(dg_side));
+        dg_side = std::move(dg_flt);
+    }
+
+    CapUncorrelatedCrossArmsUnderLimit(inner_rhs, 1);
+    auto one_lim = std::make_unique<LogicalLimit>();
+    one_lim->estimated_cardinality = 1;
+    one_lim->limit_count =
+        std::make_unique<BoundConstantExpression>(core::Value::Bigint(1));
+    one_lim->children.push_back(std::move(inner_rhs));
+
+    auto cp = std::make_unique<LogicalCrossProduct>();
+    cp->estimated_cardinality = delim_cardinality;
+    cp->children.push_back(std::move(dg_side));
+    cp->children.push_back(std::move(one_lim));
+    inner_rhs = std::move(cp);
+}
+
+void FinalizeDelimJoinEqualities(
+    LogicalComparisonJoin* join,
+    const std::vector<OuterColDesc>& outer_descs,
+    const std::vector<ColumnBinding>& right_delim_bindings) {
+    join->correlated_columns.clear();
+    join->correlated_columns.reserve(outer_descs.size());
+    join->conditions.clear();
+    join->conditions.reserve(outer_descs.size());
+    for (size_t i = 0; i < outer_descs.size(); ++i) {
+        join->correlated_columns.push_back(outer_descs[i].binding);
+        auto lref = std::make_unique<BoundColumnRefExpression>(
+            outer_descs[i].binding, "outer", outer_descs[i].name, outer_descs[i].type);
+        auto rref = std::make_unique<BoundColumnRefExpression>(
+            right_delim_bindings[i], "delim", outer_descs[i].name, outer_descs[i].type);
+        join->conditions.push_back(
+            MakeBoundComparison("=", std::move(lref), std::move(rref)));
+    }
+    join->correlation_mode = CorrelationMode::DELIM;
+    join->null_keys_match = true;
+}
+
 } // namespace decorrelate_detail
 
 bool DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin(
@@ -836,67 +906,23 @@ bool DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin(
         }
     }
 
-    const size_t delim_cardinality = EstimateDelimCardinality(
-        *join->children[0], outer_descs, stats_provider_);
-    const TableIndex delim_ti = AllocateTableIndex();
-    auto dg = std::make_unique<LogicalDelimGet>(delim_ti);
-    dg->estimated_cardinality = delim_cardinality;
-    std::vector<ColumnBinding> right_delim_bindings;
-    right_delim_bindings.reserve(outer_descs.size());
-    std::map<std::pair<size_t, size_t>, ColumnBinding> replacements;
-    for (size_t i = 0; i < outer_descs.size(); ++i) {
-        ColumnBinding b{delim_ti, ProjectionIndex{i}};
-        dg->correlated_columns.push_back(b);
-        dg->outer_bindings.push_back(outer_descs[i].binding);
-        dg->output_names.push_back(outer_descs[i].name);
-        dg->output_types.push_back(outer_descs[i].type);
-        right_delim_bindings.push_back(b);
-        replacements[{outer_descs[i].binding.table_index.index,
-                      outer_descs[i].binding.column_index.index}] = b;
-    }
-
     std::vector<std::unique_ptr<Expression>> deduped_preds;
     for (auto& f : lifted_filters) {
         AppendUniqueFilter(deduped_preds, std::move(f));
     }
-    for (auto& p : deduped_preds) {
-        RewriteExprBindingsInPlace(p.get(), replacements);
-    }
 
-    auto dg_flt = std::make_unique<LogicalFilter>();
-    dg_flt->estimated_cardinality = delim_cardinality;
-    dg_flt->expressions = std::move(deduped_preds);
-    dg_flt->children.push_back(std::move(dg));
-
-    CapUncorrelatedCrossArmsUnderLimit(candidate_right, 1);
-    auto one_lim = std::make_unique<LogicalLimit>();
-    one_lim->estimated_cardinality = candidate_right->estimated_cardinality > 0 ? 1 : 0;
-    one_lim->limit_count =
-        std::make_unique<BoundConstantExpression>(core::Value::Bigint(1));
-    one_lim->children.push_back(std::move(candidate_right));
-
-    auto cp = std::make_unique<LogicalCrossProduct>();
-    cp->estimated_cardinality =
-        (one_lim->estimated_cardinality == 0) ? 0 : delim_cardinality;
-    cp->children.push_back(std::move(dg_flt));
-    cp->children.push_back(std::move(one_lim));
-    join->children[1] = std::move(cp);
-
-    join->correlated_columns.clear();
-    join->correlated_columns.reserve(outer_descs.size());
-    join->conditions.clear();
-    join->conditions.reserve(outer_descs.size());
-    for (size_t i = 0; i < outer_descs.size(); ++i) {
-        join->correlated_columns.push_back(outer_descs[i].binding);
-        auto lref = std::make_unique<BoundColumnRefExpression>(
-            outer_descs[i].binding, "outer", outer_descs[i].name, outer_descs[i].type);
-        auto rref = std::make_unique<BoundColumnRefExpression>(
-            right_delim_bindings[i], "delim", outer_descs[i].name, outer_descs[i].type);
-        join->conditions.push_back(
-            MakeBoundComparison("=", std::move(lref), std::move(rref)));
-    }
-    join->correlation_mode = CorrelationMode::DELIM;
-    join->null_keys_match = true;
+    const size_t delim_cardinality = EstimateDelimCardinality(
+        *join->children[0], outer_descs, stats_provider_);
+    std::vector<ColumnBinding> right_delim_bindings;
+    WrapWithPureOuterDelimGate(
+        candidate_right,
+        outer_descs,
+        std::move(deduped_preds),
+        delim_cardinality,
+        AllocateTableIndex(),
+        right_delim_bindings);
+    join->children[1] = std::move(candidate_right);
+    FinalizeDelimJoinEqualities(join, outer_descs, right_delim_bindings);
     return true;
 }
 

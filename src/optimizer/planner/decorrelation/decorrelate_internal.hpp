@@ -39,6 +39,19 @@ size_t EstimateDelimCardinality(LogicalOperator &left_child,
 								const std::vector<OuterColDesc> &outer_descs,
 								const StatsProvider *stats_provider);
 
+void WrapWithPureOuterDelimGate(
+	std::unique_ptr<LogicalOperator> &inner_rhs,
+	const std::vector<OuterColDesc> &outer_descs,
+	std::vector<std::unique_ptr<Expression>> outer_only_preds,
+	size_t delim_cardinality,
+	TableIndex delim_ti,
+	std::vector<ColumnBinding> &out_delim_bindings);
+
+void FinalizeDelimJoinEqualities(
+	LogicalComparisonJoin *join,
+	const std::vector<OuterColDesc> &outer_descs,
+	const std::vector<ColumnBinding> &right_delim_bindings);
+
 bool ValidateDecorrelatedLimitSpecs(const LogicalLimit *limit,
 									Expression *&out_effective_count,
 									Expression *&out_effective_offset);

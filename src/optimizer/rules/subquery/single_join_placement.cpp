@@ -210,6 +210,15 @@ IsBranchGuardedSingleBodySafe(const LogicalComparisonJoin *sj)
 	return IsSubplanGuaranteedNonThrowing(body_arm, /*allow_single_join_if_at_most_one=*/true);
 }
 
+enum class SingleChainSafety {
+	FULLY_SAFE,             /* Every link is <= 1 row and guaranteed non-throwing. */
+	FILTER_GUARD_BODY_SAFE, /* At least one link has a throwing branch guard, but every
+	                         * such link has a provably <= 1 row non-throwing body and
+	                         * is not referenced by outer ancestors. */
+	UNSAFE,                 /* At least one link may throw in its body, exceed 1 row, or
+	                         * has a throwing guard referenced by outer ancestors. */
+};
+
 }  // namespace
 
 OptimizerPass
@@ -229,8 +238,8 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 
 	std::vector<LogicalOperator *> single_chain;
 	std::set<size_t> chain_single_tables;
-	bool chain_all_safe = true;
-	bool chain_all_body_safe = true;
+	std::set<size_t> guard_only_single_tables;
+	SingleChainSafety chain_safety = SingleChainSafety::FULLY_SAFE;
 	bool chain_has_correlated = false;
 	LogicalOperator *cursor = join_plan.get();
 	while (IsSingleJoinChainLink(cursor))
@@ -239,19 +248,39 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		if (sj->IsCorrelated())
 			chain_has_correlated = true;
 		single_chain.push_back(cursor);
-		CollectOutputTables(cursor->children[1].get(), chain_single_tables);
+		std::set<size_t> link_rhs_tables;
+		CollectOutputTables(cursor->children[1].get(), link_rhs_tables);
+		chain_single_tables.insert(link_rhs_tables.begin(), link_rhs_tables.end());
 		const bool link_safe =
 			IsSubplanProvablyAtMostOneRow(cursor->children[1].get()) &&
 			IsSubplanGuaranteedNonThrowing(cursor->children[1].get(),
 										   /*allow_single_join_if_at_most_one=*/true);
 		if (!link_safe)
 		{
-			chain_all_safe = false;
-			if (!IsBranchGuardedSingleBodySafe(sj))
-				chain_all_body_safe = false;
+			bool rhs_ref_by_ancestor = false;
+			for (size_t t : link_rhs_tables)
+			{
+				if (ancestor_tables.count(t) != 0)
+				{
+					rhs_ref_by_ancestor = true;
+					break;
+				}
+			}
+			if (!rhs_ref_by_ancestor && IsBranchGuardedSingleBodySafe(sj))
+			{
+				if (chain_safety == SingleChainSafety::FULLY_SAFE)
+					chain_safety = SingleChainSafety::FILTER_GUARD_BODY_SAFE;
+				guard_only_single_tables.insert(link_rhs_tables.begin(), link_rhs_tables.end());
+			}
+			else
+			{
+				chain_safety = SingleChainSafety::UNSAFE;
+			}
 		}
 		cursor = cursor->children[0].get();
 	}
+	const bool chain_all_safe = (chain_safety == SingleChainSafety::FULLY_SAFE);
+	const bool chain_all_body_safe = (chain_safety != SingleChainSafety::UNSAFE);
 	LogicalOperator *bottom_single = single_chain.empty() ? nullptr : single_chain.back();
 	LogicalOperator *inner_op = bottom_single ? bottom_single->children[0].get() : nullptr;
 	if (!inner_op)
@@ -821,6 +850,39 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 				else
 				{
 					remaining_filters.push_back(std::move(f));
+				}
+			}
+			/* When pushing a throwing-guard JOIN_SINGLE link below a filtering
+			 * join/cross-product (FILTER_GUARD_BODY_SAFE), every such link must
+			 * belong exclusively to pushed_filters (never unpushed remaining_filters
+			 * or outer projections). */
+			if (other_side_can_filter_rows &&
+				chain_safety == SingleChainSafety::FILTER_GUARD_BODY_SAFE)
+			{
+				std::set<size_t> pushed_refs;
+				for (const auto &pf : pushed_filters)
+					CollectReferencedTables(pf.get(), pushed_refs);
+				std::set<size_t> remaining_refs;
+				for (const auto &rf : remaining_filters)
+					CollectReferencedTables(rf.get(), remaining_refs);
+				bool guard_links_exclusive_to_pushed = !guard_only_single_tables.empty();
+				for (size_t t : guard_only_single_tables)
+				{
+					if (pushed_refs.count(t) == 0 || remaining_refs.count(t) != 0)
+					{
+						guard_links_exclusive_to_pushed = false;
+						break;
+					}
+				}
+				if (!guard_links_exclusive_to_pushed)
+				{
+					std::vector<std::unique_ptr<Expression>> restored;
+					restored.reserve(pushed_filters.size() + remaining_filters.size());
+					for (auto &pf : pushed_filters)
+						restored.push_back(std::move(pf));
+					for (auto &rf : remaining_filters)
+						restored.push_back(std::move(rf));
+					return MakeFilterNode(std::move(join_plan), std::move(restored));
 				}
 			}
 			auto inner_plan = std::move(bottom_single->children[0]);

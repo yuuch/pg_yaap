@@ -8146,7 +8146,6 @@ TestStandaloneExecutorCompilerWithoutPgHeaders()
 	std::vector<RuntimeParamSpec> param_specs;
 	FrozenCompiledPlan frozen = pg_yaap::CompileOptimizerPlan(
 		bundle,
-		/*force_leader_only=*/false,
 		/*runtime_resolver=*/nullptr,
 		param_specs,
 		&fail_reason);
@@ -11898,7 +11897,7 @@ TestSqlsmithRun52562551095Remediation()
 		std::vector<RuntimeParamSpec> param_specs;
 		std::string reason;
 		auto frozen = pg_yaap::CompileOptimizerPlan(
-			bundle, /*force_leader_only=*/true, nullptr, param_specs, &reason);
+			bundle, nullptr, param_specs, &reason);
 		assert(!frozen.empty());
 		const void *base = frozen.data();
 		const uint32_t total_bytes = frozen.size();
@@ -11980,6 +11979,112 @@ TestSqlsmithRun52562551095Remediation()
 		auto phys = pp.CreatePlan(std::move(out), nullptr, {}, /*verify_plan=*/true);
 		assert(phys && phys.root != nullptr);
 		assert(PhysicalCapabilityValidator::Validate(phys).supported);
+	}
+
+	/* 6. SingleJoinPlacement P2 guard: a throwing-guard correlated JOIN_SINGLE
+	 *    (FILTER_GUARD_BODY_SAFE) whose RHS is referenced by an outer projection
+	 *    (ancestor_tables) must NOT be pushed below an INNER JOIN / CROSS_PRODUCT
+	 *    when a sibling safe JOIN_SINGLE filter triggers arm pushdown. */
+	{
+		auto ref_a = make_int_get(50, "a", 10, 2);
+		auto ref_b = make_int_get(51, "b", 100, 1);
+		auto inner_join = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+		inner_join->estimated_cardinality = 10;
+		inner_join->conditions.push_back(MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{50}, ProjectionIndex{0}}, "a", "c0", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{51}, ProjectionIndex{0}}, "b", "c0", LogicalType::Integer())));
+		inner_join->children.push_back(std::move(ref_a));
+		inner_join->children.push_back(std::move(ref_b));
+
+		/* Correlated branch-guarded JOIN_SINGLE with throwing guard (100 / a.c0 > 0)
+		 * and safe body (LIMIT 1 scan), referenced by the outer projection (SELECT). */
+		auto dg = std::make_unique<LogicalDelimGet>(TableIndex{52});
+		dg->output_names = {"c0"};
+		dg->output_types = {LogicalType::Integer()};
+		dg->correlated_columns = {ColumnBinding{TableIndex{50}, ProjectionIndex{0}}};
+		dg->outer_bindings = {ColumnBinding{TableIndex{50}, ProjectionIndex{0}}};
+		dg->estimated_cardinality = 10;
+
+		auto div_expr = std::make_unique<BoundFunctionExpression>("/");
+		div_expr->return_type = LogicalType::Integer();
+		div_expr->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_expr->children.push_back(
+			std::make_unique<BoundConstantExpression>(Value::Integer(100, "100")));
+		div_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{52}, ProjectionIndex{0}}, "delim", "c0", LogicalType::Integer()));
+		auto guard_flt = std::make_unique<LogicalFilter>();
+		guard_flt->expressions.push_back(MakeBoundComparison(
+			">", std::move(div_expr),
+			std::make_unique<BoundConstantExpression>(Value::Integer(0, "0"))));
+		guard_flt->children.push_back(std::move(dg));
+		auto guard_lim = std::make_unique<LogicalLimit>();
+		guard_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+		guard_lim->children.push_back(std::move(guard_flt));
+
+		auto body_scan = make_int_get(53, "part", 20, 1);
+		auto body_lim = std::make_unique<LogicalLimit>();
+		body_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+		body_lim->children.push_back(std::move(body_scan));
+
+		auto rhs_cp = std::make_unique<LogicalCrossProduct>();
+		rhs_cp->estimated_cardinality = 1;
+		rhs_cp->children.push_back(std::move(guard_lim));
+		rhs_cp->children.push_back(std::move(body_lim));
+
+		auto sj_select = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE, CorrelationMode::DELIM);
+		sj_select->has_branch_guard = true;
+		sj_select->correlated_columns = {ColumnBinding{TableIndex{50}, ProjectionIndex{0}}};
+		sj_select->conditions.push_back(MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{50}, ProjectionIndex{0}}, "a", "c0", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{52}, ProjectionIndex{0}}, "delim", "c0", LogicalType::Integer())));
+		sj_select->children.push_back(std::move(inner_join));
+		sj_select->children.push_back(std::move(rhs_cp));
+
+		/* Safe uncorrelated JOIN_SINGLE referenced by WHERE filter on a.c1. */
+		auto safe_scan = make_int_get(54, "dim", 5, 1);
+		auto safe_lim = std::make_unique<LogicalLimit>();
+		safe_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+		safe_lim->children.push_back(std::move(safe_scan));
+		auto sj_where = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
+		sj_where->children.push_back(std::move(sj_select));
+		sj_where->children.push_back(std::move(safe_lim));
+
+		auto flt = std::make_unique<LogicalFilter>();
+		flt->expressions.push_back(MakeBoundComparison(
+			">",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{50}, ProjectionIndex{1}}, "a", "c1", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{54}, ProjectionIndex{0}}, "dim", "c0", LogicalType::Integer())));
+		flt->children.push_back(std::move(sj_where));
+
+		auto top_proj = std::make_unique<LogicalProjection>(TableIndex{55});
+		top_proj->output_names = {"sel_val"};
+		top_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{53}, ProjectionIndex{0}}, "part", "c0", LogicalType::Integer()));
+		top_proj->children.push_back(std::move(flt));
+
+		SingleJoinPlacement sjp;
+		auto out = sjp.Optimize(std::move(top_proj));
+		assert(out != nullptr && out->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		/* INNER JOIN must remain BELOW sj_select (not lifted above it). */
+		assert(out->children[0]->type == LogicalOperatorType::LOGICAL_FILTER);
+		assert(out->children[0]->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *top_sj = static_cast<const LogicalComparisonJoin *>(out->children[0]->children[0].get());
+		assert(top_sj->join_type == JOIN_SINGLE);
+		assert(top_sj->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *inner_sj = static_cast<const LogicalComparisonJoin *>(top_sj->children[0].get());
+		assert(inner_sj->join_type == JOIN_SINGLE && inner_sj->has_branch_guard);
+		assert(inner_sj->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const LogicalComparisonJoin *>(inner_sj->children[0].get())->join_type == JOIN_INNER);
 	}
 }
 

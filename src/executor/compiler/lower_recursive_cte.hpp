@@ -39,7 +39,6 @@ yaap::core::FrozenCompiledPlan CompileRecursiveBranchEpochPlan(
     const std::vector<pipeline::ColumnSchema> &target_schema,
     const pipeline::TupleDataLayoutSpec &scan_layout,
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
@@ -49,7 +48,6 @@ yaap::core::FrozenCompiledPlan CompileRecursiveBranchEpochPlan(
 yaap::core::FrozenCompiledPlan CompileExternalMaterializedCteEpochPlan(
     const yaap::PhysicalMaterializedCTE &cte,
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,

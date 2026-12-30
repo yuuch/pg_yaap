@@ -24,10 +24,8 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 }
 
 bool
-CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle,
-                        bool force_leader_only) noexcept
+CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle) noexcept
 {
-	(void) force_leader_only;
 	return bundle.precompiled_cache != nullptr &&
 	       !bundle.precompiled_cache->cached_plan.empty();
 }
@@ -128,7 +126,6 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
 
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
-                     bool force_leader_only,
                      const yaap::core::RuntimeValueResolver *runtime_resolver,
                      std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
                      std::string *out_failure_reason,
@@ -136,7 +133,6 @@ CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
 {
 	return CompileOptimizerPlanWithExternalCtes(
 		bundle,
-		force_leader_only,
 		runtime_resolver,
 		nullptr,
 		out_param_specs,
@@ -147,7 +143,6 @@ CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlanWithExternalCtes(
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     const std::map<size_t, ExternalCteSpool> *external_ctes,
     std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
@@ -167,7 +162,7 @@ CompileOptimizerPlanWithExternalCtes(
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
 
-	if (external_ctes == nullptr && CanReusePrecompiledPlan(bundle, force_leader_only))
+	if (external_ctes == nullptr && CanReusePrecompiledPlan(bundle))
 	{
 		out_param_specs = bundle.precompiled_cache->param_specs;
 		return bundle.precompiled_cache->cached_plan.Clone();
