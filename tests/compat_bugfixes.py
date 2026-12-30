@@ -4225,21 +4225,62 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
             'invalid range bound flags',
             True,
         ),
-        (
-            'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
-            'SELECT NULL AS c0 FROM r49589_nn '
-            'WHERE id IS NULL AND EXISTS ('
-            '  SELECT 1 FROM r49589_one '
-            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
-            ');',
-            'invalid interval typmod',
-            None,
-        ),
     ):
         pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
         if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
         assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    nn_subquery_typmod_sql = (
+        'SELECT NULL AS c0 FROM r49589_nn '
+        'WHERE id IS NULL AND EXISTS ('
+        '  SELECT 1 FROM r49589_one '
+        '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+        ');'
+    )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on PRIMARY KEY id to FALSE in eval_const_expressions(),
+        # pruning the trailing EXISTS subquery before its prosupport typmod check runs.
+        assert_parity(
+            'r49589_not_null_is_null_folds_subquery_on_pg19',
+            nn_subquery_typmod_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        # Non-const-folded contradiction (id < id) still preserves subquery prosupport typmod error on PG 19.
+        rt_subquery_typmod_sql = (
+            'SELECT NULL AS c0 FROM r49589_nn '
+            'WHERE id < id AND EXISTS ('
+            '  SELECT 1 FROM r49589_one '
+            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+            ');'
+        )
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + rt_subquery_typmod_sql)
+        if pg_err.returncode == 0 or 'invalid interval typmod' not in pg_err.stderr.lower():
+            raise AssertionError(
+                f'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error PG baseline mismatch:\n{pg_err.stderr}'
+            )
+        assert_error(
+            'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error',
+            rt_subquery_typmod_sql,
+            'invalid interval typmod',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+    else:
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + nn_subquery_typmod_sql)
+        if pg_err.returncode == 0 or 'invalid interval typmod' not in pg_err.stderr.lower():
+            raise AssertionError(
+                f'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error PG baseline did not raise invalid interval typmod:\n{pg_err.stderr}'
+            )
+        assert_error(
+            'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
+            nn_subquery_typmod_sql,
+            'invalid interval typmod',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
     # Unreferenced non-throwing LOGICAL_WINDOW over statically-empty FROM prunes cleanly
     # without emulating PG 18 WindowAgg pull-up barrier quirks.
     for w in (1, 2):
