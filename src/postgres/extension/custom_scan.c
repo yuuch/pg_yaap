@@ -537,7 +537,6 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->unprunableRelids = NULL;
 	result->permInfos = copyObject(parse->rteperminfos);
 	pg_yaap_flatten_subquery_permissions(parse, result);
-	result->resultRelations = NIL;
 	result->appendRelations = NIL;
 	result->subplans = NIL;
 	result->rewindPlanIDs = NULL;
@@ -560,7 +559,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 							 ExecutorRun_hook_type prev_exec_run)
 {
 	DestReceiver *original = queryDesc->dest;
-	Instrumentation *instrument = queryDesc->planstate->instrument;
+	PG_YAAP_NODE_INSTRUMENTATION *instrument = queryDesc->planstate->instrument;
 	YaapScanState *scan;
 	YaapCountingReceiver receiver = {{0}, original, 0};
 	MemoryContext oldcontext;
@@ -603,8 +602,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 	queryDesc->estate->es_processed = 0;
 	PG_TRY();
 	{
-		if (queryDesc->totaltime != NULL)
-			InstrStartNode(queryDesc->totaltime);
+		PG_YAAP_QUERY_INSTR_START(queryDesc);
 		if (instrument != NULL && direction != NoMovementScanDirection)
 			InstrStartNode(instrument);
 
@@ -651,8 +649,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 			InstrStopNode(instrument, (double) receiver.rows);
 		queryDesc->estate->es_processed = receiver.rows;
 		queryDesc->estate->es_total_processed += receiver.rows;
-		if (queryDesc->totaltime != NULL)
-			InstrStopNode(queryDesc->totaltime, (double) receiver.rows);
+		PG_YAAP_QUERY_INSTR_STOP(queryDesc, (double) receiver.rows);
 	}
 	PG_CATCH();
 	{

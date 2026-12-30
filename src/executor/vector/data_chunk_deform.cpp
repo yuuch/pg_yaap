@@ -453,7 +453,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		return;
 	}
 
-	const bits8	   *bp = tuphdr->t_bits;
+	const uint8	   *bp = tuphdr->t_bits;
 	uint32			off = 0;
 	int				next_target = 0;
 
@@ -646,8 +646,8 @@ DataChunkDeformer::deform_index_tuple(const IndexTupleData *itup,
 		return;
 	}
 
-	const bits8 *bp = hasnulls
-		? reinterpret_cast<const bits8 *>(reinterpret_cast<const char *>(itup) + sizeof(IndexTupleData))
+	const uint8 *bp = hasnulls
+		? reinterpret_cast<const uint8 *>(reinterpret_cast<const char *>(itup) + sizeof(IndexTupleData))
 		: nullptr;
 	uint32 off = 0;
 	int next_target = 0;

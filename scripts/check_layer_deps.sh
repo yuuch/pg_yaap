@@ -935,6 +935,7 @@ EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres/compat/pg_chunk_allocator.hpp",
     "postgres/compat/pg_compat.h",
     "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/compat/pg_scan_compat.h",
     "postgres/types/pg_edge_codec.hpp",
     "postgres/types/pg_numeric_layout.h",
     "stdbool.h",

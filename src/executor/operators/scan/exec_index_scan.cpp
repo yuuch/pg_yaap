@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "access/amapi.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -239,24 +240,19 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 						leaf_idx = index_open(partitions_[i].index_oid, AccessShareLock);
 						if (leaf_idx->rd_indam != nullptr && leaf_idx->rd_indam->amcanparallel)
 						{
-							const Size pscan_len = index_parallelscan_estimate(
+							const Size pscan_len = pg_yaap_compat_index_parallelscan_estimate(
 								leaf_idx,
 								static_cast<int>(n_index_keys_),
 								0,
 								snap,
-								/*instrument=*/false,
-								/*parallel_aware=*/true,
 								static_cast<int>(payload->max_workers));
 							const dsa_pointer p_dp = dsa_allocate0(ctx.dsa, pscan_len);
 							auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, p_dp));
-							index_parallelscan_initialize(
+							pg_yaap_compat_index_parallelscan_initialize(
 								leaf_rel,
 								leaf_idx,
 								snap,
-								/*instrument=*/false,
-								/*parallel_aware=*/true,
 								static_cast<int>(payload->max_workers),
-								nullptr,
 								pscan);
 							states[i].pscan_dp = p_dp;
 						}
@@ -316,24 +312,19 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 
 			if (max_workers > 1 && total_blocks > 0)
 			{
-				const Size pscan_len = index_parallelscan_estimate(
+				const Size pscan_len = pg_yaap_compat_index_parallelscan_estimate(
 					idx_rel,
 					static_cast<int>(n_index_keys_),
 					0,
 					snap,
-					/*instrument=*/false,
-					/*parallel_aware=*/true,
 					static_cast<int>(max_workers));
 				pscan_dp = dsa_allocate0(ctx.dsa, pscan_len);
 				auto *pscan = static_cast<ParallelIndexScanDesc>(dsa_get_address(ctx.dsa, pscan_dp));
-				index_parallelscan_initialize(
+				pg_yaap_compat_index_parallelscan_initialize(
 					heap_rel,
 					idx_rel,
 					snap,
-					/*instrument=*/false,
-					/*parallel_aware=*/true,
 					static_cast<int>(max_workers),
-					nullptr,
 					pscan);
 			}
 
@@ -431,21 +422,19 @@ ExecIndexScan::OpenScanRelationPair(IndexScanLocalState &local,
 		{
 			auto *pscan = static_cast<ParallelIndexScanDesc>(
 				dsa_get_address(global.dsa, pscan_dp));
-			local.iscan = index_beginscan_parallel(
+			local.iscan = pg_yaap_compat_index_beginscan_parallel(
 				local.heap_rel,
 				local.index_rel,
-				nullptr,
 				nkeys,
 				0,
 				pscan);
 		}
 		else
 		{
-			local.iscan = index_beginscan(
+			local.iscan = pg_yaap_compat_index_beginscan(
 				local.heap_rel,
 				local.index_rel,
 				snap,
-				nullptr,
 				nkeys,
 				0);
 		}

@@ -46,12 +46,21 @@ static bool is_probe(QueryDesc *qd)
 static void probe_executor_start(QueryDesc *qd, int eflags)
 {
     if (previous_start) previous_start(qd, eflags); else standard_ExecutorStart(qd, eflags);
+#if PG_VERSION_NUM >= 190000
+    if (is_probe(qd) && qd->query_instr == NULL)
+    {
+        MemoryContext old = MemoryContextSwitchTo(qd->estate->es_query_cxt);
+        qd->query_instr = InstrAlloc(INSTRUMENT_TIMER);
+        MemoryContextSwitchTo(old);
+    }
+#else
     if (is_probe(qd) && qd->totaltime == NULL)
     {
         MemoryContext old = MemoryContextSwitchTo(qd->estate->es_query_cxt);
         qd->totaltime = InstrAlloc(1, INSTRUMENT_TIMER, false);
         MemoryContextSwitchTo(old);
     }
+#endif
 }
 static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 count)
 {
@@ -66,8 +75,14 @@ static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 co
         qd->dest = &probe.receiver;
         PG_TRY();
         {
+            double elapsed;
             if (previous_run) previous_run(qd, direction, count); else standard_ExecutorRun(qd, direction, count);
-            elog(NOTICE, "yaap_instrument_probe elapsed=%.9f processed=" UINT64_FORMAT " total=" UINT64_FORMAT " context=%d", INSTR_TIME_GET_DOUBLE(qd->totaltime->counter), qd->estate->es_processed, qd->estate->es_total_processed, (int) probe.query_context_seen);
+#if PG_VERSION_NUM >= 190000
+            elapsed = INSTR_TIME_GET_DOUBLE(qd->query_instr->total);
+#else
+            elapsed = INSTR_TIME_GET_DOUBLE(qd->totaltime->counter);
+#endif
+            elog(NOTICE, "yaap_instrument_probe elapsed=%.9f processed=" UINT64_FORMAT " total=" UINT64_FORMAT " context=%d", elapsed, qd->estate->es_processed, qd->estate->es_total_processed, (int) probe.query_context_seen);
         }
         PG_FINALLY();
         {

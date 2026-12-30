@@ -6,6 +6,7 @@ Environment: PG_CONFIG, PSQL, YAAP_LIBRARY and standard PG connection variables.
 """
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -27,11 +28,12 @@ def sql(query):
 
 def main():
     include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
+    cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     schema = f'yaap_bgworker_test_{os.getpid()}'
     with tempfile.TemporaryDirectory(prefix='yaap-bgworker-') as directory:
         suffix = '.dylib' if sys.platform == 'darwin' else '.so'
         module = str(Path(directory) / ('probe' + suffix))
-        command = [os.environ.get('CC', 'cc'), '-I' + include, '-fPIC']
+        command = [os.environ.get('CC', 'cc'), '-I' + include] + cppflags + ['-fPIC']
         command += ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared']
         subprocess.run(command + [str(ROOT / 'tests/bgworker_host_probe.c'), '-o', module], check=True)
         try:

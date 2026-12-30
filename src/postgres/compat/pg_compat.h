@@ -9,17 +9,104 @@ extern "C" {
 #include "catalog/pg_collation_d.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/primnodes.h"
 #include "optimizer/planner.h"
 #include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "postgres/compat/pg_dsm_compat.h"
 
 #if PG_VERSION_NUM < 180000
 #error "pg_yaap requires PostgreSQL 18 or newer"
 #endif
+
+#if PG_VERSION_NUM >= 190000
+static inline Datum
+Int8GetDatum(int8 X)
+{
+	return (Datum) X;
+}
+#endif
+
+#if PG_VERSION_NUM >= 190000
+static inline SysCacheIdentifier
+pg_yaap_compat_syscache_id(int cache_id)
+{
+	return (SysCacheIdentifier) cache_id;
+}
+#else
+static inline int
+pg_yaap_compat_syscache_id(int cache_id)
+{
+	return cache_id;
+}
+#endif
+
+static inline bool
+pg_yaap_compat_domain_has_constraints(Oid type_id)
+{
+#if PG_VERSION_NUM >= 190000
+	return DomainHasConstraints(type_id, NULL);
+#else
+	return DomainHasConstraints(type_id);
+#endif
+}
+
+static inline bool
+pg_yaap_compat_windowfunc_has_ignore_nulls(const WindowFunc *wfunc)
+{
+#if PG_VERSION_NUM >= 190000
+	return wfunc != NULL &&
+		(wfunc->ignore_nulls == IGNORE_NULLS ||
+		 wfunc->ignore_nulls == PARSER_IGNORE_NULLS);
+#else
+	(void) wfunc;
+	return false;
+#endif
+}
+
+#if PG_VERSION_NUM >= 190000
+#define PG_YAAP_NODE_INSTRUMENTATION NodeInstrumentation
+#define PG_YAAP_QUERY_INSTR_START(qd) \
+	do { \
+		if ((qd)->query_instr != NULL) \
+			InstrStart((qd)->query_instr); \
+	} while (0)
+#define PG_YAAP_QUERY_INSTR_STOP(qd, ntuples) \
+	do { \
+		(void) (ntuples); \
+		if ((qd)->query_instr != NULL) \
+			InstrStop((qd)->query_instr); \
+	} while (0)
+#else
+#define PG_YAAP_NODE_INSTRUMENTATION Instrumentation
+#define PG_YAAP_QUERY_INSTR_START(qd) \
+	do { \
+		if ((qd)->totaltime != NULL) \
+			InstrStartNode((qd)->totaltime); \
+	} while (0)
+#define PG_YAAP_QUERY_INSTR_STOP(qd, ntuples) \
+	do { \
+		if ((qd)->totaltime != NULL) \
+			InstrStopNode((qd)->totaltime, (ntuples)); \
+	} while (0)
+#endif
+
+static inline int
+pg_yaap_compat_new_tranche_id(const char *name)
+{
+#if PG_VERSION_NUM >= 190000
+	return LWLockNewTrancheId(name);
+#else
+	int tranche_id = LWLockNewTrancheId();
+
+	LWLockRegisterTranche(tranche_id, name);
+	return tranche_id;
+#endif
+}
 
 #if PG_VERSION_NUM >= 190000
 #define PG_YAAP_PLANNER_HOOK_PARAMS \
@@ -135,8 +222,9 @@ pg_yaap_compat_init_plannedstmt_fields(PlannedStmt *stmt)
 #if PG_VERSION_NUM >= 190000
 	stmt->planOrigin = PLAN_STMT_INTERNAL;
 	stmt->extension_state = NIL;
+	stmt->resultRelationRelids = NULL;
 #else
-	(void) stmt;
+	stmt->resultRelations = NIL;
 #endif
 }
 

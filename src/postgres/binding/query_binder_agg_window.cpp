@@ -830,6 +830,11 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.end_range_offset = end_range_offset;
 			WindowSemanticKeys wsem;
 			std::unique_ptr<yaap::Expression> win_arg_guard;
+			if (pg_yaap_compat_windowfunc_has_ignore_nulls(window_func))
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: window function with IGNORE NULLS: " + function_name);
+			}
 			if (window_func->aggfilter != nullptr)
 			{
 				if (kind != yaap::WindowFunctionKind::SUM &&

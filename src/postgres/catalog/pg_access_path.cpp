@@ -118,7 +118,7 @@ ExtractSingleIndexCandidate(Relation idx_rel,
 	if (has_pred_or_expr)
 		return false;
 
-	IndexAmRoutine *am = idx_rel->rd_indam;
+	const IndexAmRoutine *am = idx_rel->rd_indam;
 	if (am == nullptr || (am->amgettuple == nullptr && am->amgetbitmap == nullptr))
 		return false;
 

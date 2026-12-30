@@ -107,7 +107,7 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
-		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
+		return !InvokePgKernelCall([dt = ctd->resulttype]() { return pg_yaap_compat_domain_has_constraints(dt); }) &&
 			   PgNodeIsImmutableConstTree(
 				   reinterpret_cast<const ::Node *>(ctd->arg),
 				   allow_builtin_stable,
@@ -675,7 +675,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
-		return !DomainHasConstraints(ctd->resulttype) &&
+		return !pg_yaap_compat_domain_has_constraints(ctd->resulttype) &&
 			   IsPgNodeGuaranteedPlanTimeNullRaw(
 				   reinterpret_cast<const ::Node *>(ctd->arg), depth + 1);
 	}

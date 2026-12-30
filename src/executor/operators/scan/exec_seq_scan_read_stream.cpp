@@ -4,8 +4,8 @@ extern "C" {
 #include "access/tableam.h"
 #include "common/hashfn.h"
 #include "port/pg_bitutils.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "storage/bufmgr.h"
-#include "storage/io_worker.h"
 #include "utils/elog.h"
 #include "utils/rel.h"
 }
@@ -98,7 +98,9 @@ SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *p
 
 	if (unlikely(!scan->rs_inited))
 	{
-		table_block_parallelscan_startblock_init(scan->rs_base.rs_rd, pbscanwork, pbscan);
+		pg_yaap_compat_parallelscan_startblock_init(
+			scan->rs_base.rs_rd, pbscanwork, pbscan,
+			scan->rs_startblock, scan->rs_numblocks);
 		pbscanwork->phsw_chunk_size = ComputeParallelChunkSize(
 			scan_nblocks, pbscanwork->phsw_chunk_size, state->worker_count);
 		scan->rs_inited = true;
@@ -113,7 +115,7 @@ SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *p
 				 GetAccessStrategyBufferCount(scan->rs_strategy),
 				 io_combine_limit,
 				 effective_io_concurrency,
-				 io_workers);
+				 pg_yaap_compat_io_workers());
 	}
 
 	BlockNumber nextblk = InvalidBlockNumber;

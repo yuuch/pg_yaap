@@ -129,13 +129,25 @@ public:
 	static ScopedSysCacheTuple Search1(int cacheId, Datum key1)
 	{
 		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache1(cacheId, key1); }));
+			InvokePgKernelCall([&]() {
+#if PG_VERSION_NUM >= 190000
+				return SearchSysCache1(static_cast<SysCacheIdentifier>(cacheId), key1);
+#else
+				return SearchSysCache1(cacheId, key1);
+#endif
+			}));
 	}
 
 	static ScopedSysCacheTuple Search3(int cacheId, Datum key1, Datum key2, Datum key3)
 	{
 		return ScopedSysCacheTuple(
-			InvokePgKernelCall([&]() { return SearchSysCache3(cacheId, key1, key2, key3); }));
+			InvokePgKernelCall([&]() {
+#if PG_VERSION_NUM >= 190000
+				return SearchSysCache3(static_cast<SysCacheIdentifier>(cacheId), key1, key2, key3);
+#else
+				return SearchSysCache3(cacheId, key1, key2, key3);
+#endif
+			}));
 	}
 
 	ScopedSysCacheTuple(const ScopedSysCacheTuple &) = delete;

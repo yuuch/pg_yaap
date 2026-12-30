@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -20,9 +21,10 @@ def sql(statement):
 
 def compile_helper(output):
     include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
+    cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     cc = os.environ.get('CC', 'cc')
     flags = ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared', '-fPIC']
-    subprocess.run([cc, *flags, '-I' + include, '-o', str(output),
+    subprocess.run([cc, *flags, '-I' + include, *cppflags, '-o', str(output),
                     str(ROOT / 'tests/snapshot_mismatch_helper.c')], check=True)
 
 def main():

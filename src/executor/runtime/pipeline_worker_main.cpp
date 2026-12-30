@@ -10,7 +10,8 @@ extern "C" {
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "tcop/tcopprot.h"
-#include "pgstat.h"  // IWYU pragma: keep
+#include "pgstat.h"
+#include "utils/wait_event.h"  // IWYU pragma: keep
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm.h"

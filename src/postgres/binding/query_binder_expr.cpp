@@ -742,7 +742,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoerceToDomain))
 	{
 		CoerceToDomain *ctd = reinterpret_cast<CoerceToDomain *>(pg_expr);
-		if (InvokePgKernelCall([&]() { return DomainHasConstraints(ctd->resulttype); }))
+		if (InvokePgKernelCall([&]() { return pg_yaap_compat_domain_has_constraints(ctd->resulttype); }))
 			throw yaap::UnsupportedQueryException("Unsupported query shape: CoerceToDomain with constraints");
 		auto inner = BindExpression(reinterpret_cast<::Node *>(ctd->arg));
 		if (!inner)

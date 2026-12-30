@@ -820,7 +820,7 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 			bool result = !use_or;
 			bool resultnull = false;
 			char *s = reinterpret_cast<char *>(ARR_DATA_PTR(arr));
-			bits8 *bitmap = ARR_NULLBITMAP(arr);
+			uint8 *bitmap = ARR_NULLBITMAP(arr);
 			int bitmask = 1;
 
 			for (int j = 0; j < nitems; ++j)

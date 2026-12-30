@@ -4,6 +4,7 @@ extern "C" {
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "access/tableam.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
@@ -299,7 +300,7 @@ ExecBitmapHeapScan::OpenNextPartition(BitmapHeapScanLocalState &local,
 					partitions_[idx].attno_map_byte_delta)
 				: nullptr;
 			local.scan_desc = reinterpret_cast<HeapScanDesc>(
-				table_beginscan_bm(local.rel, snap, 0, nullptr));
+				pg_yaap_compat_table_beginscan_bm(local.rel, snap, 0, nullptr));
 			local.scan_desc->rs_base.st.rs_tbmiterator =
 				tbm_begin_iterate(nullptr, global.dsa, states[idx].shared_tbm_dp);
 			local.check_serializable =
@@ -907,7 +908,7 @@ ExecBitmapHeapScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 		local->rel = relation_open(relid_, AccessShareLock);
 		local->scan_tupdesc = RelationGetDescr(local->rel);
 		local->scan_desc = reinterpret_cast<HeapScanDesc>(
-			table_beginscan_bm(local->rel, snap, 0, nullptr));
+			pg_yaap_compat_table_beginscan_bm(local->rel, snap, 0, nullptr));
 		local->scan_desc->rs_base.st.rs_tbmiterator =
 			tbm_begin_iterate(nullptr, global.dsa, global.shared->shared_tbm_dp);
 		local->check_serializable =

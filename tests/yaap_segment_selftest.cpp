@@ -1,6 +1,7 @@
 extern "C" {
 #include "postgres.h"
 #include "fmgr.h"
+#include "postgres/compat/pg_compat.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 }
@@ -86,10 +87,7 @@ GetSelftestDsaTrancheId()
 {
 	static int selftest_dsa_tranche_id = 0;
 	if (selftest_dsa_tranche_id == 0)
-	{
-		selftest_dsa_tranche_id = LWLockNewTrancheId();
-		LWLockRegisterTranche(selftest_dsa_tranche_id, "pg_yaap_segment_selftest");
-	}
+		selftest_dsa_tranche_id = pg_yaap_compat_new_tranche_id("pg_yaap_segment_selftest");
 	return selftest_dsa_tranche_id;
 }
 

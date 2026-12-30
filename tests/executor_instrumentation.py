@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,10 +20,11 @@ def run(sql):
 
 def main():
     include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
+    cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     with tempfile.TemporaryDirectory(prefix='yaap-instrument-') as directory:
         module = str(Path(directory) / ('probe.dylib' if sys.platform == 'darwin' else 'probe.so'))
         flags = ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared', '-fPIC']
-        subprocess.run([os.environ.get('CC', 'cc'), *flags, '-I' + include,
+        subprocess.run([os.environ.get('CC', 'cc'), *flags, '-I' + include, *cppflags,
                         str(ROOT / 'tests/executor_instrument_probe.c'), '-o', module], check=True)
         try:
             run(f'CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.items AS SELECT generate_series(1,20000)::int AS id; ANALYZE {SCHEMA}.items;')

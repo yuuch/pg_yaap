@@ -21,6 +21,7 @@ extern "C" {
 #include "postgres/compat/pg_compat.h"
 }
 
+#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -1892,7 +1893,7 @@ DecodeStringPayload(const PgColumnCodecSpec &spec,
 		}
 		case PgCodecKind::kFixedPassThrough:
 		{
-			out_ptr = DatumGetPointer(datum);
+			out_ptr = static_cast<const char *>(DatumGetPointer(datum));
 			out_len = spec.fixed_len;
 			return;
 		}
@@ -2529,7 +2530,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		{
 			const uint16_t flen = (codec.fixed_len > 0) ? codec.fixed_len : lt.fixed_byte_len;
 			if (flen > 0)
-				out_val.SetRawBytes(std::string(DatumGetPointer(value), flen));
+				out_val.SetRawBytes(std::string(static_cast<const char *>(DatumGetPointer(value)), flen));
 			return true;
 		}
 		case LogicalTypeId::EXTERNAL:
@@ -2554,7 +2555,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 			}
 			else if (codec.kind == PgCodecKind::kFixedPassThrough)
 			{
-				out_val.SetRawBytes(std::string(DatumGetPointer(value), codec.fixed_len));
+				out_val.SetRawBytes(std::string(static_cast<const char *>(DatumGetPointer(value)), codec.fixed_len));
 			}
 			else if (codec.kind == PgCodecKind::kVarlenaPassThrough)
 			{
