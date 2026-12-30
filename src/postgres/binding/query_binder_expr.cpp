@@ -346,6 +346,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (!pg_expr)
 		return nullptr;
 
+	struct ExprDepthGuard {
+		int &depth;
+		explicit ExprDepthGuard(int &d) : depth(d) { ++depth; }
+		~ExprDepthGuard() { --depth; }
+	} expr_depth_guard(shared_state_->expr_depth);
+	if (shared_state_->expr_depth > 256)
+		throw yaap::UnsupportedQueryException("Expression nesting depth exceeds YAAP binder limit");
+
 	const bool in_filter_truth_ctx = in_filter_truth_context_;
 	struct FilterTruthResetGuard {
 		bool &flag;
@@ -512,7 +520,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (!slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
 				bool cn = false, cv = false;
-				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv))
+				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) ||
+					TryEvalStaticPgBool3Val(raw_args[i], cn, cv))
 				{
 					const bool short_circuited_from_filter_null = (in_filter_truth_ctx && cn);
 					if (short_circuited_from_filter_null)
@@ -746,6 +755,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_);
 		if (cio_res && yaap::ExprUsesHostAdapterFunction(cio_res.get()))
 			NoteHostAdapterBound();
+		VerifyImmutableConstExprNode(pg_expr, static_cast<uint32_t>(coercion->resulttype));
 		return cio_res;
 	}
 
@@ -802,7 +812,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		ListCell *lc;
 		foreach(lc, coalesce_expr->args)
 		{
-			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
+			::Node *raw_arg = static_cast<::Node *>(lfirst(lc));
+			auto arg = BindExpression(raw_arg);
 			if (!arg)
 				throw yaap::UnsupportedQueryException("Failed to bind CoalesceExpr argument");
 			branch_ptrs.push_back(arg.get());
@@ -812,8 +823,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				continue;
 			}
 			const bool stop_after_const =
-				arg->type == yaap::ExpressionType::BOUND_CONSTANT &&
-				!static_cast<const yaap::BoundConstantExpression *>(arg.get())->IsNull();
+				(arg->type == yaap::ExpressionType::BOUND_CONSTANT &&
+				 !static_cast<const yaap::BoundConstantExpression *>(arg.get())->IsNull()) ||
+				TryEvalStaticPgNonNullConst(raw_arg);
 			raw_children.push_back(std::move(arg));
 			if (stop_after_const)
 				break;
@@ -892,7 +904,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			CaseWhen *when = static_cast<CaseWhen *>(lfirst(lc));
 			bool pre_static_truth = false;
-			if (TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(when->expr), pre_static_truth))
+			if (TryEvalStaticPgBoolWhen(
+					reinterpret_cast<const ::Node *>(when->expr),
+					pre_static_truth,
+					reinterpret_cast<const ::Node *>(case_expr->arg)))
 			{
 				if (!pre_static_truth)
 					continue;
@@ -1148,7 +1163,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			const LogicalType ct = aggregate->children[0]->return_type;
 			if (aggregate->bound_agg.IsSum() &&
-				(ct.id == LogicalTypeId::DECIMAL || ct.id == LogicalTypeId::BIGINT))
+				(ct.id == LogicalTypeId::BIGINT ||
+				 (ct.id == LogicalTypeId::DECIMAL && ct.precision > 0 && ct.precision <= 18)))
 			{
 				const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);

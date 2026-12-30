@@ -440,6 +440,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	}
 	catch (yaap::postgres::PgKernelErrorException &e)
 	{
+		if (e.sqlerrcode() == ERRCODE_STATEMENT_TOO_COMPLEX)
+			return BuildPlanOutcome::UNSUPPORTED;
 		if (out_pg_edata != nullptr)
 			*out_pg_edata = e.Detach();
 		return BuildPlanOutcome::PG_KERNEL_ERROR;

@@ -64,8 +64,9 @@ struct YaapSharedSegmentArena
 	uint32_t segment_size;
 	uint32_t segment_count;
 	uint32_t free_segment_count;
-	/* Count of free-list segments with a valid payload_dp. All writes must hold
-	 * arena->mutex; lock-free reads are advisory fast-path hints only. */
+	/* Count of segments on free_payload_segment_dp (each guaranteed to hold a
+	 * valid payload_dp). All writes must hold arena->mutex; lock-free reads are
+	 * advisory fast-path hints only. */
 	pg_atomic_uint32 free_payload_count;
 	uint32_t next_segment_id;
 	uint64_t segment_index_bytes;
@@ -74,7 +75,10 @@ struct YaapSharedSegmentArena
 	dsa_pointer first_segment_dp;
 	dsa_pointer last_segment_dp;
 	dsa_pointer eviction_cursor_dp;
+	/* Payload-less FREE descriptors (payload_dp == InvalidDsaPointer). */
 	dsa_pointer free_segment_dp;
+	/* Payload-bearing FREE descriptors (DsaPointerIsValid(payload_dp)). */
+	dsa_pointer free_payload_segment_dp;
 };
 
 struct YaapSharedSegmentReadLease

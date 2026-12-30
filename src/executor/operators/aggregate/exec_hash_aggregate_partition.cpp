@@ -3341,9 +3341,11 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	/* Once combine has sealed all global segments, pressure can evict them as
 	 * direct page images.  The row-reference directory and logical segment
 	 * handles remain unchanged; source reloads the same segment on demand. */
-	if (auto *buffer_state = ResolveBufferState(ctx);
-		buffer_state != nullptr &&
-		buffer::YaapBufferResidentBytes(buffer_state) > HashAggCombineResidentTarget(buffer_state))
+	auto *buffer_state = ResolveBufferState(ctx);
+	const uint64_t combine_target = buffer_state != nullptr
+		? HashAggCombineResidentTarget(buffer_state) : 0;
+	if (buffer_state != nullptr &&
+		buffer::YaapBufferResidentBytes(buffer_state) > combine_target)
 	{
 		if (ctx.control != nullptr)
 		{
@@ -3354,7 +3356,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				buffer::YaapSharedSegmentArenaReleaseFreePayloads(global.dsa, buffer_state,
 					ctx.control->large_shared_segment_arena_root);
 		}
-		if (buffer::YaapBufferResidentBytes(buffer_state) > HashAggCombineResidentTarget(buffer_state))
+		if (buffer::YaapBufferResidentBytes(buffer_state) > combine_target)
 		{
 			const uint64_t finalize_target = 0;
 			if (ctx.control == nullptr)

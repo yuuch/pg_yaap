@@ -524,6 +524,31 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 		unified_names.push_back(unique_gfuncs[f].name);
 		unified_keys.push_back(unique_gfuncs[f].raw_key);
 	}
+	const bool need_dummy_col = unified_names.empty();
+	if (need_dummy_col)
+	{
+		unified_names.push_back("__dummy");
+		unified_keys.push_back("");
+	}
+
+	auto record_grouping_set_ref_bindings = [&](const yaap::LogicalOperator *out_op) {
+		if (out_op == nullptr || group_refs.empty())
+			return;
+		yaap::TableIndex out_ti{};
+		if (out_op->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+			out_ti = static_cast<const yaap::LogicalSetOperation *>(out_op)->table_index;
+		else if (out_op->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+			out_ti = static_cast<const yaap::LogicalProjection *>(out_op)->table_index;
+		else
+			return;
+		for (size_t g = 0; g < group_refs.size(); ++g)
+		{
+			grouping_set_ref_bindings_[group_refs[g]] = GroupingSetRefBinding{
+				yaap::ColumnBinding{out_ti, yaap::ProjectionIndex{g}},
+				group_names[g],
+				group_types[g]};
+		}
+	};
 
 	if (can_chain_rollup())
 	{
@@ -863,6 +888,8 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 					mask_val = (mask_val << 1) | (gset.find(r) != gset.end() ? 0 : 1);
 				proj_s->expressions.push_back(MakeTypedInt32Const(mask_val));
 			}
+			if (need_dummy_col)
+				proj_s->expressions.push_back(MakeTypedInt32Const(1));
 			proj_s->output_names = unified_names;
 			proj_s->children.push_back(std::move(branch_in));
 
@@ -885,6 +912,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 			shared_state_->output_semantic_keys[static_cast<yaap::LogicalSetOperation *>(union_tree.get())->table_index.index] = unified_keys;
 		else if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
 			shared_state_->output_semantic_keys[static_cast<yaap::LogicalProjection *>(union_tree.get())->table_index.index] = unified_keys;
+		record_grouping_set_ref_bindings(union_tree.get());
 
 		std::unique_ptr<yaap::LogicalOperator> wrapped = std::move(union_tree);
 		for (size_t i = ctes.size(); i > 0; --i)
@@ -996,6 +1024,8 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 				mask_val = (mask_val << 1) | (gset.find(r) != gset.end() ? 0 : 1);
 			proj_s->expressions.push_back(MakeTypedInt32Const(mask_val));
 		}
+		if (need_dummy_col)
+			proj_s->expressions.push_back(MakeTypedInt32Const(1));
 		proj_s->output_names = unified_names;
 		proj_s->children.push_back(std::move(agg_s));
 
@@ -1018,6 +1048,7 @@ QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
 		shared_state_->output_semantic_keys[static_cast<yaap::LogicalSetOperation *>(union_tree.get())->table_index.index] = unified_keys;
 	else if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
 		shared_state_->output_semantic_keys[static_cast<yaap::LogicalProjection *>(union_tree.get())->table_index.index] = unified_keys;
+	record_grouping_set_ref_bindings(union_tree.get());
 	cte->children.push_back(std::move(union_tree));
 	return cte;
 }

@@ -562,6 +562,12 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (n_cols == 0)
 				throw yaap::UnsupportedQueryException("Unsupported zero-column VALUES RTE");
 
+			struct ValuesExprDepthGuard {
+				int &depth;
+				explicit ValuesExprDepthGuard(int &d) noexcept : depth(d) { ++depth; }
+				~ValuesExprDepthGuard() noexcept { --depth; }
+			} values_guard(in_values_expr_depth_);
+
 			std::vector<std::vector<std::unique_ptr<yaap::Expression>>> bound_rows;
 			bound_rows.reserve(static_cast<size_t>(list_length(rte->values_lists)));
 			ListCell *rlc;

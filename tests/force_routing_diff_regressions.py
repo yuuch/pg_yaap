@@ -1519,6 +1519,211 @@ def main() -> int:
             require_yaap=True,
         )
 
+        # R9: Release Qualification run 52723607142 SLT differential regressions.
+        r9_guc = "SET pg_yaap.verify_optimizer = on; SET pg_yaap.numeric_mode = 'strict';"
+        # R9-1: Constant HAVING onetime-gate cross product and window-over-aggregate rewriting.
+        assert_diff_equal(
+            cluster,
+            "R9-1A_having_const_true_onetime_gate_over_agg",
+            "SELECT DISTINCT -grp * grp + COUNT(val + val) "
+            "FROM reg_t1 GROUP BY grp HAVING NULL IS NULL ORDER BY 1;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-1B_window_over_aggregate_sum_sum",
+            "SELECT grp, SUM(SUM(val)) OVER (PARTITION BY grp ORDER BY id) "
+            "FROM reg_t1 GROUP BY grp, id ORDER BY grp, id;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-1C_window_over_aggregate_ratio",
+            "SELECT grp, SUM(val) * 100.0000 / SUM(SUM(val)) OVER (PARTITION BY grp ORDER BY id) AS ratio "
+            "FROM reg_t1 WHERE val IS NOT NULL GROUP BY grp, id ORDER BY grp, ratio;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-1D_rollup_grouping_func_in_window_partition_order",
+            "SELECT grp, c1, COUNT(grp) AS cnt, GROUPING(grp) + GROUPING(c1) AS g0, "
+            "       RANK() OVER ("
+            "         PARTITION BY GROUPING(grp) + GROUPING(c1), CASE WHEN GROUPING(c1) = 0 THEN grp END "
+            "         ORDER BY COUNT(grp) DESC"
+            "       ) AS rnk "
+            "FROM reg_t1 GROUP BY ROLLUP(grp, c1) "
+            "ORDER BY grp NULLS LAST, c1 NULLS LAST, cnt, g0 DESC, rnk;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        # R9-2: Plan-time immutable const errors in reachable CASE/COALESCE branches and
+        #       dead-tail COALESCE aggregate skipping.
+        for cname, csql in [
+            ("R9-2A_case_then_const_div0", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1), (2)) t(v);"),
+            ("R9-2B_case_else_const_div0", "SELECT v, CASE WHEN v > 0 THEN 1 ELSE 10 / 0 END FROM (VALUES (1), (2)) t(v);"),
+            ("R9-2C_case_when_const_div0", "SELECT CASE a WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' ELSE 'd' END FROM (VALUES (1), (2)) t(a);"),
+            ("R9-2D_coalesce_const_div0", "SELECT COALESCE(COUNT(*), -92 / 0 + 43);"),
+        ]:
+            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=False)
+        assert_diff_equal(
+            cluster,
+            "R9-2E_coalesce_dead_tail_agg_div0_skipped",
+            "SELECT COALESCE(bigint '22', COUNT(CASE WHEN 45 / COALESCE(54 / 88, 1) > 0 THEN 1 END)), MAX(val) "
+            "FROM reg_t1;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-2F_coalesce_dead_tail_cast_const_agg_div0_parity",
+            "SELECT COALESCE(-22, COUNT(CASE WHEN 45 / COALESCE(54 / 88, 1) > 0 THEN 1 END)), MAX(val) "
+            "FROM reg_t1;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-2G_coalesce_cast_const_dead_tail_agg_div0",
+            "SELECT COALESCE(-22, SUM(1 / val)) FROM (VALUES (0)) t(val);",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-2H_coalesce_foldable_const_dead_tail_agg_div0",
+            "SELECT COALESCE(1 + 1, SUM(1 / val)), MAX(val) FROM (VALUES (0)) t(val);",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-2I_case_static_true_dead_else_agg_div0",
+            "SELECT CASE WHEN true THEN -22 ELSE SUM(1 / val) END, MAX(val) FROM (VALUES (0)) t(val);",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        for cname, csql in [
+            ("R9-2J_greatest_const_div0_empty_filter", "SELECT v, GREATEST(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;"),
+            ("R9-2K_nullif_const_div0_empty_filter", "SELECT v, NULLIF(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;"),
+            ("R9-2L_proj_const_div0_empty_filter", "SELECT v, 10 / 0 FROM (VALUES (1)) t(v) WHERE v < 0;"),
+            ("R9-2M_where_and_const_div0_values_pullup", "SELECT v FROM (VALUES (1)) t(v) WHERE v < 0 AND 10 / 0 = 1;"),
+            ("R9-2W_coerce_via_io_const_err_empty_filter", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v < 0;"),
+        ]:
+            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=False)
+        for cname, csql in [
+            ("R9-2N_simple_case_const_dead_branch_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END, MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2O_simple_case_const_dead_branch_only_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END FROM (VALUES (0)) t(val);"),
+            ("R9-2P_boolexpr_false_and_dead_agg_div0", "SELECT false AND (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2Q_boolexpr_true_or_dead_agg_div0", "SELECT true OR (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2R_boolexpr_foldable_const_and_dead_agg_div0", "SELECT (1 + 1 = 3) AND (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2S_dead_window_in_coalesce_with_live_window", "SELECT COALESCE(-22, FIRST_VALUE(1 / val) OVER ()), COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2T_dead_window_in_searched_case_with_live_window", "SELECT CASE WHEN true THEN -22 ELSE FIRST_VALUE(1 / val) OVER () END, COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2U_dead_window_in_simple_case", "SELECT CASE 1 WHEN 1 THEN -22 ELSE FIRST_VALUE(1 / val) OVER () END, COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2V_dead_window_in_false_and_with_live_window", "SELECT false AND (FIRST_VALUE(1 / val) OVER () > 0), COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+        ]:
+            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=True)
+        # R9-3: Deep expression nesting cleanly delegates to PG instead of throwing 54001.
+        deep_abs = "abs(" * 300 + "-1" + ")" * 300
+        assert_diff_equal(
+            cluster,
+            "R9-3_deep_expression_nesting_fallback",
+            f"SELECT {deep_abs};",
+            extra_gucs=r9_guc,
+            require_yaap=False,
+        )
+        # R9-4: Window ROWS BETWEEN CURRENT ROW AND INT64_MAX FOLLOWING uses clamped end (PG 18.7+).
+        r9_4_sql = (
+            "SELECT a, last_value(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING) "
+            "FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3) t ORDER BY a;"
+        )
+        r9_4_res = cluster.exec_sql(
+            f"SET pg_yaap.enabled = on;\nSET pg_yaap.routing_mode = 'force';\n{r9_guc}\n{r9_4_sql}"
+        )
+        if not r9_4_res.ok or r9_4_res.stdout.strip() != "1|3\n2|3\n3|3":
+            raise AssertionError(
+                f"[R9-4_window_rows_int64_max_following] unexpected YAAP output: "
+                f"ok={r9_4_res.ok} stdout={r9_4_res.stdout!r} stderr={r9_4_res.stderr!r}"
+            )
+        # R9-5: Multiple empty GROUPING SETS ((), ()) preserves non-empty SetOperation schema.
+        assert_diff_equal(
+            cluster,
+            "R9-5_multiple_empty_grouping_sets",
+            "SELECT 42 GROUP BY GROUPING SETS ((), ());",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        # R9-6: Constant literal grouped in GROUPING SETS ((k), ()) becomes NULL in () while
+        #       unrelated identical literal stays non-NULL.
+        assert_diff_equal(
+            cluster,
+            "R9-6A_grouping_sets_constant_literal_nullified",
+            "SELECT COUNT(k), SUM(k) FROM ("
+            "  SELECT 7 k FROM (VALUES (1), (2)) t(i) GROUP BY GROUPING SETS ((k), ())"
+            ") s;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-6B_grouping_sets_constant_literal_vs_ungrouped_literal",
+            "SELECT 7 k, 7 other FROM (VALUES (1), (2)) t(i) "
+            "GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS FIRST;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-6C_grouping_sets_constant_literal_in_window_partition",
+            "SELECT 7 AS k, COUNT(*) OVER (PARTITION BY 7) "
+            "FROM (VALUES (1), (2)) t(i) "
+            "GROUP BY GROUPING SETS ((1), ()) ORDER BY 1 NULLS FIRST;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-6D_grouping_sets_constant_expr_in_window_partition",
+            "SELECT (7 + 0) AS k, COUNT(*) OVER (PARTITION BY (7 + 0)) "
+            "FROM (VALUES (1), (2)) t(i) "
+            "GROUP BY GROUPING SETS (((7 + 0)), ()) ORDER BY 1 NULLS FIRST;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        # R9-7: Strict-mode SUM(DECIMAL(38, 0)) uses exact VARNUMERIC_SUM without 128-bit overflow.
+        assert_diff_equal(
+            cluster,
+            "R9-7_strict_sum_decimal_38_0_no_128bit_overflow",
+            "SELECT SUM(d) FROM (VALUES "
+            "  ('99999999999999999999999999999999999999'::DECIMAL(38, 0)), "
+            "  ('99999999999999999999999999999999999999'::DECIMAL(38, 0))"
+            ") t(d);",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-7B_strict_window_sum_decimal_38_0_no_128bit_overflow",
+            "SELECT SUM(d) OVER () FROM (VALUES "
+            "  ('99999999999999999999999999999999999999'::DECIMAL(38, 0)), "
+            "  ('99999999999999999999999999999999999999'::DECIMAL(38, 0))"
+            ") t(d);",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R9-7C_strict_sum_decimal_32_0_2m_rows_no_128bit_overflow",
+            "WITH s(x) AS (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15),(16)), "
+            "     r AS (SELECT '99999999999999999999999999999999'::DECIMAL(32, 0) AS d "
+            "           FROM s a, s b, s c, s d, s e, (VALUES (1),(2)) f) "
+            "SELECT SUM(d) FROM r;",
+            extra_gucs=r9_guc,
+            require_yaap=True,
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 
