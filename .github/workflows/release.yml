@@ -157,28 +157,27 @@ jobs:
             fi
           fi
 
+          if [[ -z "$LLVM_CONFIG" ]]; then
+            echo "Failed to detect llvm-config matching postgresql-server-dev-${PG_MAJOR}" >&2
+            exit 1
+          fi
+
           echo "pg_config=${PG_CONFIG}" >> "$GITHUB_OUTPUT"
           echo "llvm_config=${LLVM_CONFIG}" >> "$GITHUB_OUTPUT"
           echo "Using PG_CONFIG=${PG_CONFIG} LLVM_CONFIG=${LLVM_CONFIG}"
-          [[ -z "$LLVM_CONFIG" ]] || "$LLVM_CONFIG" --version
+          "$LLVM_CONFIG" --version
           gcc --version | head -n1
           g++ --version | head -n1
 
       - name: Configure and build pg_yaap
         run: |
           set -euo pipefail
-          MESON_ARGS=(
-            -Dbuildtype=release
-            "-Dpg_config=${{ steps.toolchain.outputs.pg_config }}"
+          meson setup build \
+            -Dbuildtype=release \
+            -Djit=enabled \
+            "-Dpg_config=${{ steps.toolchain.outputs.pg_config }}" \
+            "-Dllvm_config=${{ steps.toolchain.outputs.llvm_config }}" \
             "-Dmarch=${{ matrix.target.march }}"
-          )
-          if [[ -n "${{ steps.toolchain.outputs.llvm_config }}" ]]; then
-            MESON_ARGS+=("-Djit=enabled" "-Dllvm_config=${{ steps.toolchain.outputs.llvm_config }}")
-          else
-            MESON_ARGS+=("-Djit=disabled")
-          fi
-
-          meson setup build "${MESON_ARGS[@]}"
           meson compile -C build
 
       - name: Run C++ unit tests
@@ -199,16 +198,12 @@ jobs:
         run: |
           set -euo pipefail
           DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap_*.deb)
-          JIT_DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap-jit_*.deb)
           TAR_FILE=$(ls dist/pg_yaap-*.tar.gz)
 
           dpkg-deb --info "$DEB_FILE"
           dpkg-deb --contents "$DEB_FILE"
-          dpkg-deb --info "$JIT_DEB_FILE"
-          dpkg-deb --contents "$JIT_DEB_FILE"
           tar -tzf "$TAR_FILE"
 
-          echo "=== Phase 1: Core .deb without JIT ==="
           sudo apt-get install -y "./${DEB_FILE}"
           ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
           if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then
@@ -217,6 +212,12 @@ jobs:
           fi
           if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -qi "libLLVM"; then
             echo "pg_yaap.so must not depend directly on libLLVM!" >&2
+            exit 1
+          fi
+
+          ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"
+          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then
+            echo "Found unresolved shared libraries in yaap_llvmjit.so!" >&2
             exit 1
           fi
 
@@ -248,16 +249,6 @@ jobs:
 
           psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
           psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_yaap;"
-          python3 tests/jit_provider.py --expect-unavailable
-
-          echo "=== Phase 2: Optional -jit .deb and postgresql-${PG_MAJOR}-jit ==="
-          sudo apt-get install -y "./${JIT_DEB_FILE}" "postgresql-${PG_MAJOR}-jit"
-          ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"
-          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then
-            echo "Found unresolved shared libraries in yaap_llvmjit.so!" >&2
-            exit 1
-          fi
-
           python3 tests/jit_provider.py
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE release_smoke (k int, v bigint); INSERT INTO release_smoke SELECT g % 10, g FROM generate_series(1, 10000) g;"
           RESULT=$(psql -q -v ON_ERROR_STOP=1 -At \
@@ -635,13 +626,8 @@ jobs:
             sudo apt-get update
             PG_MAJOR=19   # Set to 15, 16, 17, 18, or 19
             ARCH=$(dpkg --print-architecture)
-            # Core engine + optional LLVM deform JIT provider:
             sudo apt-get install -y \
-              ./postgresql-${PG_MAJOR}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb \
-              ./postgresql-${PG_MAJOR}-pg-yaap-jit_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
-
-            # Or install the LLVM-free core package only:
-            # sudo apt-get install -y ./postgresql-${PG_MAJOR}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
+              ./postgresql-${PG_MAJOR}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
             ```
 
             ### Install via `.tar.gz`

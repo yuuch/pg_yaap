@@ -6,10 +6,56 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: pg-yaap-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   PG_MAJOR: '19'
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run_compat: ${{ steps.filter.outputs.run_compat }}
+      compat_majors: ${{ steps.filter.outputs.compat_majors }}
+    steps:
+    - name: Checkout repository (PR diff)
+      if: github.event_name == 'pull_request'
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Classify changed paths for PG compatibility matrix
+      id: filter
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        set -euo pipefail
+        if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+          echo "run_compat=true" >> "$GITHUB_OUTPUT"
+          echo 'compat_majors=["15","16","17","18"]' >> "$GITHUB_OUTPUT"
+          echo "Non-PR event (${EVENT_NAME}): running full PG 15-18 compatibility matrix."
+          exit 0
+        fi
+
+        CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+        echo "Changed files vs origin/${BASE_REF}:"
+        echo "${CHANGED_FILES}"
+
+        COMPAT_REGEX='^(src/postgres/|src/executor/vector/|src/executor/runtime/|src/executor/operators/scan/|src/executor/operators/sink/|meson\.build$|meson_options\.txt$|src/meson\.build$|src/postgres/meson\.build$|src/executor/meson\.build$|scripts/check_layer_deps\.sh$|\.github/workflows/pg_yaap-ci\.yml$)'
+
+        if printf '%s\n' "${CHANGED_FILES}" | grep -qE "${COMPAT_REGEX}"; then
+          echo "Matched PG-host/build/CI paths:"
+          printf '%s\n' "${CHANGED_FILES}" | grep -E "${COMPAT_REGEX}"
+          echo "run_compat=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "No PG-host/build/CI paths changed; skipping PG compatibility matrix on PR."
+          echo "run_compat=false" >> "$GITHUB_OUTPUT"
+        fi
+        echo 'compat_majors=["15","18"]' >> "$GITHUB_OUTPUT"
+
   build-llvm:
     runs-on: ubuntu-24.04
 
@@ -154,122 +200,14 @@ jobs:
 
         python3 scripts/run_integration_tests.py --suite full
 
-  build-no-llvm:
-    runs-on: ubuntu-24.04
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Install PGDG PostgreSQL ${{ env.PG_MAJOR }} (no JIT) and build dependencies
-      run: |
-        set -euo pipefail
-        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
-        apt_update() {
-          for attempt in 1 2 3; do
-            if sudo apt-get update; then
-              return 0
-            fi
-            echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
-            sleep 5
-          done
-          return 1
-        }
-        apt_update
-        sudo apt-get install -y \
-          build-essential \
-          meson \
-          ninja-build \
-          pkg-config \
-          ca-certificates \
-          curl \
-          gnupg \
-          lsb-release \
-          postgresql-common \
-          zlib1g-dev \
-          libxml2-dev \
-          libzstd-dev \
-          libedit-dev \
-          ripgrep \
-          gdb \
-          python3
-
-        sudo install -d /usr/share/postgresql-common/pgdg
-        sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-          https://www.postgresql.org/media/keys/ACCC4CF8.asc
-        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
-          sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
-
-        apt_update
-        sudo apt-get install -y \
-          "postgresql-${PG_MAJOR}" \
-          "postgresql-server-dev-${PG_MAJOR}"
-
-        sudo systemctl stop postgresql || true
-
-    - name: Build and Install pg_yaap (-Djit=disabled)
-      run: |
-        set -euo pipefail
-        PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
-        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
-        meson setup build \
-          -Dbuildtype=release \
-          -Ddebug=true \
-          -Djit=disabled \
-          "-Dpg_config=${PG_CONFIG}"
-        ninja -C build
-        sudo ninja -C build install
-        test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
-
-    - name: Run C++ unit tests
-      run: |
-        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
-        meson test -C build --print-errorlogs
-
-    - name: Run no-LLVM JIT fallback and correctness tests
-      run: |
-        set -euo pipefail
-        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
-        export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
-        export YAAP_LIBRARY="$(pg_config --pkglibdir)/pg_yaap.so"
-        export PGHOST=/tmp
-        export PGPORT=55433
-        export PGUSER=postgres
-        export PGDATABASE=postgres
-
-        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p.%t || true
-        ulimit -c unlimited
-        rm -rf test_db log /tmp/core.*
-        initdb -D test_db -U postgres
-
-        cleanup() {
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            if [ -f log ]; then
-              echo "=== PostgreSQL log tail ==="
-              tail -n 100 log || true
-            fi
-            for core in /tmp/core.* test_db/core* core*; do
-              if [ -f "$core" ]; then
-                echo "=== GDB backtrace: $core ==="
-                gdb -batch -ex "set pagination off" -ex "thread apply all bt full" "$(which postgres)" "$core" || true
-              fi
-            done
-          fi
-          pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
-        }
-        trap cleanup EXIT
-
-        pg_ctl -D test_db -l log -w start -o \
-          "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
-
-        python3 scripts/run_integration_tests.py --suite no-llvm
-
   pg-compat-matrix:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_compat == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        pg_major: ['15', '16', '17', '18']
+        pg_major: ${{ fromJson(needs.detect-changes.outputs.compat_majors) }}
 
     steps:
     - uses: actions/checkout@v4
