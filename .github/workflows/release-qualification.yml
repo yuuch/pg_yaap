@@ -1,6 +1,10 @@
 name: Release Qualification
 
 on:
+  schedule:
+    # Daily at 00:15 UTC (08:15 UTC+8), offset :15 to avoid GitHub's :00 cron spike
+    # and well clear of nightly-sqlsmith (10:15 / 16:15 UTC).
+    - cron: '15 0 * * *'
   workflow_call:
     inputs:
       profile:
@@ -9,10 +13,15 @@ on:
         default: 'release'
         type: string
       seed:
-        description: 'Deterministic seed for randomized SQL suite'
+        description: 'Deterministic seed for randomized SQL suite (empty uses UTC YYYYMMDD)'
         required: false
-        default: '20261209'
+        default: ''
         type: string
+      create_issues:
+        description: 'Create deduplicated GitHub issues on failures'
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       profile:
@@ -26,10 +35,15 @@ on:
           - nightly
           - release
       seed:
-        description: 'Deterministic seed for randomized SQL suite'
+        description: 'Integer seed for randomized SQL suite (empty uses UTC YYYYMMDD)'
         required: false
-        default: '20261209'
+        default: ''
         type: string
+      create_issues:
+        description: 'Create real deduplicated GitHub issues on manual run (scheduled runs always create issues)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-qual-${{ github.workflow }}-${{ github.ref }}
@@ -38,10 +52,45 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PG_MAJOR: '19'
+
 jobs:
-  # 1. Build & Compatibility Matrix (Release/Manual)
+  # 0. Resolve profile, daily date-based seed, and issue-filing flag
+  resolve-config:
+    name: Resolve Qualification Config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      profile: ${{ steps.cfg.outputs.profile }}
+      seed: ${{ steps.cfg.outputs.seed }}
+      create_issues: ${{ steps.cfg.outputs.create_issues }}
+    steps:
+      - name: Resolve profile, seed and issue-filing mode
+        id: cfg
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            PROFILE="nightly"
+            SEED="$(date -u +%Y%m%d)"
+            CREATE_ISSUES="true"
+          else
+            PROFILE="${{ inputs.profile || 'release' }}"
+            SEED="${{ inputs.seed || '' }}"
+            if [[ -z "$SEED" ]]; then
+              SEED="$(date -u +%Y%m%d)"
+            fi
+            CREATE_ISSUES="${{ inputs.create_issues == true && 'true' || 'false' }}"
+          fi
+          echo "profile=${PROFILE}" >> "$GITHUB_OUTPUT"
+          echo "seed=${SEED}" >> "$GITHUB_OUTPUT"
+          echo "create_issues=${CREATE_ISSUES}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: profile=${PROFILE} seed=${SEED} create_issues=${CREATE_ISSUES} pg_major=${PG_MAJOR}"
+
+  # 1. Build & Compatibility Matrix (Release/Manual/Daily)
   build-compatibility-matrix:
     name: Build Matrix (${{ matrix.compiler }} / ${{ matrix.buildtype }} / jit=${{ matrix.jit }})
+    needs: resolve-config
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -71,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 18 & build toolchain
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} & build toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
@@ -82,24 +131,41 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit"
 
       - name: Configure, Build & Run C++ Unit Tests + Smoke Check
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
         run: |
-          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          set -euo pipefail
+          PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
+          export PATH="${PG_BIN}:$PATH"
+          EXTRA_ARGS=()
+          if [[ "${{ matrix.jit }}" == "enabled" ]]; then
+            LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+              | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+            LLVM_CONFIG=""
+            if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+              LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+            else
+              LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+            fi
+            if [[ -n "$LLVM_CONFIG" ]]; then
+              EXTRA_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
+            fi
+          fi
           meson setup build-mat \
             -Dbuildtype=${{ matrix.buildtype }} \
             -Djit=${{ matrix.jit }} \
-            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+            -Dpg_config="${PG_BIN}/pg_config" \
+            "${EXTRA_ARGS[@]}"
           ninja -C build-mat
           meson test -C build-mat --print-errorlogs
           python3 -m tests.release_qualification.run_qualification \
             --profile smoke \
             --modules corpus \
-            --pg-bin /usr/lib/postgresql/18/bin \
+            --pg-bin "${PG_BIN}" \
             --yaap-lib build-mat/pg_yaap.so \
             --build-dir build-mat \
             --output-dir build-mat/rq_smoke
@@ -115,12 +181,13 @@ jobs:
   # 2. Core Functional, Differential, Randomized, MVCC, Spill & Fault Injection Qualification
   qualification-suite:
     name: Qualification Suite
+    needs: resolve-config
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 18 & build toolchain
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} & build toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
@@ -131,7 +198,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit"
           sudo systemctl stop postgresql || true
 
       - name: Build pg_yaap (Release + Debug Symbols + JIT)
@@ -139,34 +206,43 @@ jobs:
           CC: clang
           CXX: clang++
         run: |
-          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          set -euo pipefail
+          PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
+          export PATH="${PG_BIN}:$PATH"
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          LLVM_CONFIG=""
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          EXTRA_ARGS=()
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            EXTRA_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
+          fi
           meson setup build \
             -Dbuildtype=release \
             -Ddebug=true \
             -Djit=enabled \
-            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+            -Dpg_config="${PG_BIN}/pg_config" \
+            "${EXTRA_ARGS[@]}"
           ninja -C build
 
       - name: Run Release Qualification Profile
         run: |
-          export PATH="/usr/lib/postgresql/18/bin:$PATH"
-          if [ "${{ github.event_name }}" = "workflow_call" ]; then
-            PROFILE="${{ inputs.profile || 'release' }}"
-            SEED="${{ inputs.seed || '20261209' }}"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            PROFILE="${{ github.event.inputs.profile }}"
-            SEED="${{ github.event.inputs.seed }}"
-          else
-            PROFILE="release"
-            SEED="20261209"
-          fi
+          set -euo pipefail
+          PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
+          export PATH="${PG_BIN}:$PATH"
+          PROFILE="${{ needs.resolve-config.outputs.profile }}"
+          SEED="${{ needs.resolve-config.outputs.seed }}"
           # Run PG-backed & unit modules here; Sanitizers run in dedicated job below
           MODULES="unit,corpus,random,mvcc,parallel_spill,fault_injection,extension_stability"
           python3 -m tests.release_qualification.run_qualification \
             --profile "$PROFILE" \
             --modules "$MODULES" \
             --seed "$SEED" \
-            --pg-bin /usr/lib/postgresql/18/bin \
+            --pg-bin "${PG_BIN}" \
             --yaap-lib build/pg_yaap.so \
             --build-dir build \
             --output-dir build/rq_results \
@@ -180,15 +256,16 @@ jobs:
           path: build/rq_results
           retention-days: 30
 
-  # 3. ASan + UBSan Sanitizer Verification (Release, Manual)
+  # 3. ASan + UBSan Sanitizer Verification (Release, Manual, Daily)
   sanitizer-check:
     name: ASan + UBSan C++ Unit Tests
+    needs: resolve-config
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 18 headers & Clang
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} headers & Clang
         run: |
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
@@ -199,15 +276,17 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit"
 
       - name: Run ASan + UBSan Sanitizer Suite
         run: |
-          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          set -euo pipefail
+          PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
+          export PATH="${PG_BIN}:$PATH"
           python3 -m tests.release_qualification.run_qualification \
-            --profile release \
+            --profile "${{ needs.resolve-config.outputs.profile }}" \
             --modules sanitizers \
-            --pg-bin /usr/lib/postgresql/18/bin \
+            --pg-bin "${PG_BIN}" \
             --yaap-lib /dev/null \
             --output-dir build/rq_sanitizers
 
@@ -221,8 +300,84 @@ jobs:
 
   # 4. External Corpus Differential Testing (RisingWave + DataFusion + DuckDB + SQLite)
   slt-differential:
-    if: inputs.profile != 'smoke'
+    needs: resolve-config
+    if: needs.resolve-config.outputs.profile != 'smoke'
     uses: ./.github/workflows/slt-differential.yml
     with:
-      profile: ${{ inputs.profile == 'pr' && 'core' || 'full' }}
+      profile: ${{ needs.resolve-config.outputs.profile == 'pr' && 'core' || 'full' }}
+
+  # 5. Aggregate Results & File Deduplicated GitHub Issues
+  report-and-issue:
+    name: Aggregate Results & File Deduplicated Issues
+    needs:
+      - resolve-config
+      - build-compatibility-matrix
+      - qualification-suite
+      - sanitizer-check
+      - slt-differential
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download qualification & sanitizer reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pg-yaap-*
+          path: all-rq-results
+
+      - name: Download matrix failure artifacts (if any)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: rq-matrix-*
+          path: all-rq-results
+
+      - name: Aggregate & report deduplicated GitHub issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p all-rq-results
+          FAILED_JOBS=()
+          if [[ "${{ needs.build-compatibility-matrix.result }}" == "failure" ]]; then
+            FAILED_JOBS+=("build-compatibility-matrix")
+          fi
+          if [[ "${{ needs.qualification-suite.result }}" == "failure" ]]; then
+            FAILED_JOBS+=("qualification-suite")
+          fi
+          if [[ "${{ needs.sanitizer-check.result }}" == "failure" ]]; then
+            FAILED_JOBS+=("sanitizer-check")
+          fi
+          if [[ "${{ needs.slt-differential.result }}" == "failure" ]]; then
+            FAILED_JOBS+=("slt-differential")
+          fi
+          FAILED_JOBS_CSV=""
+          if [[ ${#FAILED_JOBS[@]} -gt 0 ]]; then
+            FAILED_JOBS_CSV=$(IFS=,; echo "${FAILED_JOBS[*]}")
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          ISSUE_FLAGS=(--create-issues --max-new-issues 5)
+          if [[ "${{ needs.resolve-config.outputs.create_issues }}" != "true" ]]; then
+            ISSUE_FLAGS+=(--dry-run)
+          fi
+
+          python3 scripts/report_rq_issues.py \
+            --results-dir all-rq-results \
+            --failed-jobs "${FAILED_JOBS_CSV}" \
+            --summary-out "$GITHUB_STEP_SUMMARY" \
+            --profile "${{ needs.resolve-config.outputs.profile }}" \
+            --seed "${{ needs.resolve-config.outputs.seed }}" \
+            --pg-major "${PG_MAJOR}" \
+            --commit "${GITHUB_SHA}" \
+            --run-url "$RUN_URL" \
+            --fail-on-failures \
+            "${ISSUE_FLAGS[@]}"
+
 
