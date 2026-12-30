@@ -622,16 +622,38 @@ def compare_results(
         return True, ""
 
     # Fallback for float rounding bucket-boundary splits in _canonical_sort_key
-    # (e.g., 1.00000049 -> +1.000000e+00 vs 1.00000051 -> +1.000001e+00).
-    used = [False] * len(s2)
-    window = len(s2) if len(s2) <= 2048 else 64
-    for i, r1 in enumerate(s1):
-        lo = 0 if len(s2) <= 2048 else max(0, i - window)
-        hi = len(s2) if len(s2) <= 2048 else min(len(s2), i + window + 1)
+    # (e.g., 1.00000049 -> +1.000000e+00 vs 1.00000051 -> +1.000001e+00):
+    # group exact non-numeric cells first so float bucket splits on earlier columns
+    # never displace matching exact payload keys across hundreds of rows.
+    def _exact_first_key(row: tuple[str, ...]) -> tuple[tuple[tuple[int, int, str], ...], tuple[tuple[int, float], ...]]:
+        exact_part: list[tuple[int, int, str]] = []
+        fuzzy_part: list[tuple[int, float]] = []
+        for idx, cell in enumerate(row):
+            if cell == NULL_SENTINEL:
+                exact_part.append((idx, 2, ""))
+                continue
+            f = _try_parse_float(cell)
+            if f is not None:
+                if math.isnan(f):
+                    exact_part.append((idx, 1, "nan"))
+                else:
+                    fuzzy_part.append((idx, 0.0 if f == 0.0 else f))
+            else:
+                exact_part.append((idx, 0, cell))
+        return (tuple(exact_part), tuple(fuzzy_part))
+
+    n1 = sorted(pg_rows, key=_exact_first_key)
+    n2 = sorted(yaap_rows, key=_exact_first_key)
+    used = [False] * len(n2)
+    full_scan = len(n2) <= 2048
+    window = len(n2) if full_scan else 512
+    for i, r1 in enumerate(n1):
+        lo = 0 if full_scan else max(0, i - window)
+        hi = len(n2) if full_scan else min(len(n2), i + window + 1)
         matched = False
         for j in range(lo, hi):
-            if not used[j] and len(r1) == len(s2[j]) and all(
-                values_equal(c1, c2, float_rtol, float_atol) for c1, c2 in zip(r1, s2[j])
+            if not used[j] and len(r1) == len(n2[j]) and all(
+                values_equal(c1, c2, float_rtol, float_atol) for c1, c2 in zip(r1, n2[j])
             ):
                 used[j] = True
                 matched = True

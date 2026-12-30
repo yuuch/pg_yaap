@@ -168,7 +168,9 @@ CompileOptimizerPlanWithExternalCtes(
 	{
 		out_param_specs = bundle.precompiled_cache->param_specs;
 		auto cloned = bundle.precompiled_cache->cached_plan.Clone();
-		VerifyCompiledPlanInvariants(cloned, 0, /*require_output_sink=*/true);
+		const size_t expected_cols =
+			bundle.physical_plan.root != nullptr ? bundle.physical_plan.root->outputs.size() : 0;
+		VerifyCompiledPlanInvariants(cloned, expected_cols, /*require_output_sink=*/true);
 		return cloned;
 	}
 
@@ -403,7 +405,66 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 		}
 	};
 
-	/* 1. Pipeline partition & dependency bounds */
+	auto is_valid_source_kind = [](pipeline::OpKind kind) noexcept -> bool {
+		switch (kind)
+		{
+			case pipeline::OpKind::SEQ_SCAN:
+			case pipeline::OpKind::BITMAP_HEAP_SCAN:
+			case pipeline::OpKind::INDEX_SCAN:
+			case pipeline::OpKind::INDEX_ONLY_SCAN:
+			case pipeline::OpKind::DELIM_SCAN:
+			case pipeline::OpKind::DUMMY_SCAN:
+			case pipeline::OpKind::VALUES_SCAN:
+			case pipeline::OpKind::MATERIALIZE:
+			case pipeline::OpKind::HASH_AGGREGATE:
+			case pipeline::OpKind::PERFECT_HASH_AGGREGATE:
+			case pipeline::OpKind::ORDER:
+			case pipeline::OpKind::TOP_N:
+			case pipeline::OpKind::WINDOW:
+			case pipeline::OpKind::HASH_JOIN_SOURCE:
+				return true;
+			default:
+				return false;
+		}
+	};
+	auto is_valid_mid_kind = [](pipeline::OpKind kind) noexcept -> bool {
+		switch (kind)
+		{
+			case pipeline::OpKind::FILTER:
+			case pipeline::OpKind::PROJECTION:
+			case pipeline::OpKind::LIMIT:
+			case pipeline::OpKind::EXPAND_ROWS:
+			case pipeline::OpKind::HEAP_FETCH:
+			case pipeline::OpKind::STREAMING_WINDOW:
+			case pipeline::OpKind::HASH_JOIN:
+			case pipeline::OpKind::HASH_JOIN_PROBE:
+			case pipeline::OpKind::CROSS_PRODUCT:
+			case pipeline::OpKind::RANGE_JOIN:
+				return true;
+			default:
+				return false;
+		}
+	};
+	auto is_valid_sink_kind = [](pipeline::OpKind kind) noexcept -> bool {
+		switch (kind)
+		{
+			case pipeline::OpKind::OUTPUT:
+			case pipeline::OpKind::MATERIALIZE:
+			case pipeline::OpKind::HASH_AGGREGATE:
+			case pipeline::OpKind::PERFECT_HASH_AGGREGATE:
+			case pipeline::OpKind::HASH_JOIN:
+			case pipeline::OpKind::CROSS_PRODUCT:
+			case pipeline::OpKind::RANGE_JOIN:
+			case pipeline::OpKind::ORDER:
+			case pipeline::OpKind::TOP_N:
+			case pipeline::OpKind::WINDOW:
+				return true;
+			default:
+				return false;
+		}
+	};
+
+	/* 1. Pipeline partition, stage-role placement & dependency bounds */
 	uint32_t expected_stage_off = 0;
 	for (uint32_t p = 0; p < hdr->num_pipelines; ++p)
 	{
@@ -413,6 +474,15 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 		require_inv(ps.stage_count >= 2u && ps.stage_offset == expected_stage_off &&
 		            expected_stage_off + ps.stage_count <= hdr->num_stages,
 		            "VerifyCompiledPlanInvariants: non-contiguous PipelineSpec stage range");
+		require_inv(is_valid_source_kind(stages[ps.stage_offset].kind),
+		            "VerifyCompiledPlanInvariants: invalid source OpKind at pipeline start");
+		for (uint32_t mid = ps.stage_offset + 1u; mid + 1u < ps.stage_offset + ps.stage_count; ++mid)
+		{
+			require_inv(is_valid_mid_kind(stages[mid].kind),
+			            "VerifyCompiledPlanInvariants: invalid middle OpKind inside pipeline");
+		}
+		require_inv(is_valid_sink_kind(stages[ps.stage_offset + ps.stage_count - 1u].kind),
+		            "VerifyCompiledPlanInvariants: invalid sink OpKind at pipeline end");
 		expected_stage_off += ps.stage_count;
 		require_inv(ps.meta_pipeline_id < hdr->num_meta_pipelines,
 		            "VerifyCompiledPlanInvariants: PipelineSpec meta_pipeline_id out of range");
@@ -640,6 +710,20 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 		}
 		require_inv(ms.sink_pipeline_id == static_cast<int32_t>(members.back()),
 		            "VerifyCompiledPlanInvariants: MetaPipelineSpec sink_pipeline_id mismatch");
+		const auto &anchor_ps = pipelines[static_cast<uint32_t>(ms.sink_pipeline_id)];
+		const auto &anchor_sink = stages[anchor_ps.stage_offset + anchor_ps.stage_count - 1u];
+		require_inv(ms.sink_operator_id == anchor_sink.operator_id &&
+		            ms.sink_channel_id == anchor_sink.shared_channel_id,
+		            "VerifyCompiledPlanInvariants: MetaPipelineSpec sink operator/channel mismatch");
+		for (uint32_t pid : members)
+		{
+			const auto &mps = pipelines[pid];
+			const auto &msink = stages[mps.stage_offset + mps.stage_count - 1u];
+			require_inv(msink.kind == anchor_sink.kind &&
+			            (msink.operator_id == anchor_sink.operator_id ||
+			             msink.shared_channel_id == anchor_sink.shared_channel_id),
+			            "VerifyCompiledPlanInvariants: MetaPipeline member pipelines do not share sink");
+		}
 		require_inv(ms.completion_event_id < hdr->num_events,
 		            "VerifyCompiledPlanInvariants: MetaPipelineSpec completion_event_id out of range");
 	}
@@ -704,12 +788,14 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 		            "VerifyCompiledPlanInvariants: EventSpec event_id mismatch");
 		require_inv(ev.pipeline_id >= 0 && static_cast<uint32_t>(ev.pipeline_id) < hdr->num_pipelines,
 		            "VerifyCompiledPlanInvariants: EventSpec pipeline_id out of range");
-		require_inv(ev.meta_pipeline_id < hdr->num_meta_pipelines,
-		            "VerifyCompiledPlanInvariants: EventSpec meta_pipeline_id out of range");
-		require_inv(ev.target_stage_id < hdr->num_stages,
-		            "VerifyCompiledPlanInvariants: EventSpec target_stage_id out of range");
-		require_inv(ev.operator_id < hdr->num_operators,
-		            "VerifyCompiledPlanInvariants: EventSpec operator_id out of range");
+		const auto &ev_ps = pipelines[static_cast<uint32_t>(ev.pipeline_id)];
+		require_inv(ev.meta_pipeline_id == ev_ps.meta_pipeline_id,
+		            "VerifyCompiledPlanInvariants: EventSpec meta_pipeline_id mismatch");
+		require_inv(ev.target_stage_id >= ev_ps.stage_offset &&
+		            ev.target_stage_id < ev_ps.stage_offset + ev_ps.stage_count,
+		            "VerifyCompiledPlanInvariants: EventSpec target_stage_id outside owning pipeline");
+		require_inv(ev.operator_id == stages[ev.target_stage_id].operator_id,
+		            "VerifyCompiledPlanInvariants: EventSpec operator_id mismatch");
 		const auto succs = resolve_span(ev.successors,
 			"VerifyCompiledPlanInvariants: EventSpec successors slice out of bounds");
 		for (size_t i = 0; i < succs.size(); ++i)

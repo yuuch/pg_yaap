@@ -28,7 +28,7 @@ def _run_live_ubsan_pg_smoke(
     env: dict[str, str],
     extra_c_args: list[str],
     extra_link_args: list[str],
-    ubsan_build_dir_name: str = "build-ubsan-pg",
+    ubsan_build_dir_name: str = "build/sanitizer-ubsan-pg",
 ) -> CaseResult:
     """Build a UBSan-instrumented pg_yaap shared library and run the multi-process smoke corpus inside PostgreSQL."""
     t0 = time.monotonic()
@@ -137,7 +137,10 @@ def _run_live_ubsan_pg_smoke(
             cluster,
             smoke_cases,
             suite="sanitizers",
-            extra_yaap_gucs={"pg_yaap.parallel_max_workers": "2"},
+            extra_yaap_gucs={
+                "pg_yaap.routing_mode": "'force'",
+                "pg_yaap.parallel_max_workers": "2",
+            },
         )
         pg_log = cluster.read_log_tail(200)
         failed = [r for r in diff_results if not r.passed]
@@ -172,7 +175,7 @@ def _run_live_ubsan_pg_smoke(
 def run_sanitizer_suite(
     repo_root: Optional[Path] = None,
     pg_bin: Optional[Path] = None,
-    build_dir_name: str = "build-asan-ubsan",
+    build_dir_name: str = "build/sanitizer-asan-ubsan",
 ) -> list[CaseResult]:
     """Configure an ASan+UBSan Meson build, compile C++ unit tests, and run them."""
     root = repo_root or default_repo_root()

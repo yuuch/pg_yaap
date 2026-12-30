@@ -12264,6 +12264,56 @@ TestCompiledPlanVerifierAndGraphInvariants()
 				pg_yaap::VerifyCompiledPlanInvariants(bad_slot, 2, true);
 			});
 		}
+
+		/* Invalid source OpKind (FILTER placed at pipeline source offset) */
+		{
+			auto bad_src_kind = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				const auto *pipes = reinterpret_cast<const pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				auto *stages = reinterpret_cast<pg_yaap::pipeline::OpDescriptor *>(
+					raw + hdr->stages.byte_offset);
+				stages[pipes[0].stage_offset].kind = pg_yaap::pipeline::OpKind::FILTER;
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_src_kind, 2, true);
+			});
+		}
+
+		/* Invalid sink OpKind (PROJECTION placed at pipeline sink offset) */
+		{
+			auto bad_sink_kind = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				const auto *pipes = reinterpret_cast<const pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				auto *stages = reinterpret_cast<pg_yaap::pipeline::OpDescriptor *>(
+					raw + hdr->stages.byte_offset);
+				stages[pipes[0].stage_offset + pipes[0].stage_count - 1u].kind =
+					pg_yaap::pipeline::OpKind::PROJECTION;
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_sink_kind, 2, true);
+			});
+		}
+
+		/* EventSpec target_stage_id outside owning pipeline's stage range */
+		{
+			auto bad_ev_stage = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				const auto *pipes = reinterpret_cast<const pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				auto *evs = reinterpret_cast<pg_yaap::pipeline::EventSpec *>(
+					raw + hdr->events.byte_offset);
+				if (hdr->num_pipelines >= 2u)
+				{
+					const uint32_t other_pid = evs[0].pipeline_id == 0 ? 1u : 0u;
+					evs[0].target_stage_id = pipes[other_pid].stage_offset;
+				}
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_ev_stage, 2, true);
+			});
+		}
 	}
 }
 

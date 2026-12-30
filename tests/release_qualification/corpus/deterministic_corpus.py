@@ -655,7 +655,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY id
             """,
             ordered=True,
-            expected_mode="either",
+            expected_mode="yaap",
         ),
         DiffCase(
             "tz_america_los_angeles_dst_extract",
@@ -669,7 +669,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY region_id
             """,
             ordered=True,
-            expected_mode="either",
+            expected_mode="yaap",
             gucs={"TimeZone": "'America/Los_Angeles'"},
         ),
         DiffCase(
@@ -684,7 +684,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             LIMIT 20
             """,
             ordered=True,
-            expected_mode="either",
+            expected_mode="yaap",
             gucs={"TimeZone": "'Asia/Tokyo'"},
         ),
         DiffCase(
@@ -710,7 +710,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY s_icu ASC, id ASC
             """,
             ordered=True,
-            expected_mode="either",
+            expected_mode="yaap",
         ),
         DiffCase(
             "collation_icu_nondet_group_parity",

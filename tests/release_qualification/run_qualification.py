@@ -313,13 +313,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 executed_modules.append("extension_stability")
                 print(f"  -> extension_stability: {sum(1 for r in res if r.passed)}/{len(res)} passed")
 
-    # 3. ASan + UBSan Sanitizer build & unit tests
+    # 3. ASan + UBSan Sanitizer build, unit tests & live-PG UBSan smoke
     if "sanitizers" in modules:
-        print("[pg_yaap RQ] Running ASan + UBSan sanitizer build & C++ unit tests...")
+        print("[pg_yaap RQ] Running ASan + UBSan sanitizer build, unit tests & live-PG UBSan smoke...")
         res = run_sanitizer_suite(repo_root=repo_root, pg_bin=pg_bin)
         all_results.extend(res)
         executed_modules.append("sanitizers")
-        print(f"  -> sanitizers: {res[0].status} ({res[0].elapsed_ms:.0f} ms)")
+        s_ok = sum(1 for r in res if r.passed)
+        s_ms = sum(r.elapsed_ms for r in res)
+        print(f"  -> sanitizers: {s_ok}/{len(res)} passed ({s_ms:.0f} ms)")
 
     verdict, reasons = compute_release_gate(all_results, modules, executed_modules)
     meta = {

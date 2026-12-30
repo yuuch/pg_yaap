@@ -87,7 +87,7 @@ def generate_random_query(rng: random.Random, idx: int) -> DiffCase:
         )
         if "id % 3" in gclause:
             sql = sql.replace("(id % 4)", "(id % 3)")
-        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False, expected_mode="either")
+        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False, expected_mode="yaap")
 
     if shape == "set_ops":
         set_op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])

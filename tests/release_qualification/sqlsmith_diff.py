@@ -983,37 +983,53 @@ def _canonical_sort_key(
 def _numeric_aware_sort_key(
     row: tuple[Optional[str], ...],
     col_type_oids: tuple[int, ...] = (),
-) -> tuple[tuple[int, float, str], ...]:
-    """Monotonic numeric sort key used by unordered tolerance fallback so close floats/decimals stay adjacent."""
-    out: list[tuple[int, float, str]] = []
+    numeric_mode: str = "strict",
+) -> tuple[tuple[tuple[int, int, str], ...], tuple[tuple[int, float], ...]]:
+    """Partition exact cells ahead of fuzzy float/bounded-decimal cells so bucket splits never drift across rows."""
+    exact_part: list[tuple[int, int, str]] = []
+    fuzzy_part: list[tuple[int, float]] = []
     for idx, cell in enumerate(row):
         if cell is None:
-            out.append((3, 0.0, ""))
+            exact_part.append((idx, 3, ""))
             continue
         oid = col_type_oids[idx] if idx < len(col_type_oids) else None
-        if oid in (NUMERICOID, FLOAT4OID, FLOAT8OID) or oid is None:
-            d = _parse_decimal(cell)
-            if d is not None:
-                if d.is_nan():
-                    out.append((2, 0.0, "nan"))
-                elif d.is_infinite():
-                    out.append((0, float("inf") if d > 0 else float("-inf"), ""))
-                else:
-                    try:
-                        fv = float(d)
-                    except OverflowError:
-                        fv = float("inf") if d > 0 else float("-inf")
-                    out.append((0, 0.0 if fv == 0.0 else fv, ""))
-                continue
+        is_float_col = oid in (FLOAT4OID, FLOAT8OID)
+        is_bounded_num_col = (oid == NUMERICOID and numeric_mode == "bounded")
+        if is_float_col or is_bounded_num_col or oid is None:
+            if is_bounded_num_col or (oid is None and numeric_mode == "bounded"):
+                d = _parse_decimal(cell)
+                if d is not None:
+                    if d.is_nan():
+                        exact_part.append((idx, 2, "nan"))
+                    elif d.is_infinite():
+                        fuzzy_part.append((idx, float("inf") if d > 0 else float("-inf")))
+                    else:
+                        try:
+                            fv = float(d)
+                        except OverflowError:
+                            fv = float("inf") if d > 0 else float("-inf")
+                        fuzzy_part.append((idx, 0.0 if fv == 0.0 else fv))
+                    continue
             f = _parse_float(cell)
-            if f is not None:
+            if f is not None and (is_float_col or (oid is None and ("." in cell or "e" in cell.lower() or cell.lower() in ("nan", "inf", "infinity", "-inf", "-infinity", "+inf", "+infinity")))):
                 if math.isnan(f):
-                    out.append((2, 0.0, "nan"))
+                    exact_part.append((idx, 2, "nan"))
                 else:
-                    out.append((0, 0.0 if f == 0.0 else f, ""))
+                    fuzzy_part.append((idx, 0.0 if f == 0.0 else f))
                 continue
-        out.append((1, 0.0, cell))
-    return tuple(out)
+        if oid == NUMERICOID:
+            d_strict = _parse_decimal(cell)
+            if d_strict is not None:
+                if d_strict.is_nan():
+                    exact_part.append((idx, 2, "nan"))
+                elif d_strict.is_infinite():
+                    exact_part.append((idx, 1, "+inf" if d_strict > 0 else "-inf"))
+                else:
+                    norm = Decimal(0) if d_strict == 0 else d_strict.normalize()
+                    exact_part.append((idx, 0, f"{norm:f}"))
+                continue
+        exact_part.append((idx, 0, cell))
+    return (tuple(exact_part), tuple(fuzzy_part))
 
 
 def _strip_outer_parens_tokens(toks: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -1075,8 +1091,22 @@ def _extract_leading_projected_order_cols(sql: str, num_cols: int) -> tuple[list
     if last_order_by_idx == -1:
         return [], 0
 
+    has_top_level_setop = False
+    if select_idx != -1 and select_idx < last_order_by_idx:
+        d_set = 0
+        for pos in range(select_idx, last_order_by_idx):
+            tk = tokens[pos]
+            if tk == ("PUNCT", "("):
+                d_set += 1
+            elif tk == ("PUNCT", ")"):
+                d_set = max(0, d_set - 1)
+            elif d_set == 0 and tk[0] == "WORD" and tk[1] in ("union", "intersect", "except"):
+                has_top_level_setop = True
+                break
+
     # Parse target list of the main top-level SELECT (if found)
     target_items: list[tuple[list[tuple[str, str]], str]] = []
+    has_star_target = False
     if select_idx != -1 and select_idx < last_order_by_idx:
         p = select_idx + 1
         if p < ntok and tokens[p] == ("WORD", "all"):
@@ -1126,6 +1156,8 @@ def _extract_leading_projected_order_cols(sql: str, num_cols: int) -> tuple[list
             if not item:
                 target_items.append(([], ""))
                 continue
+            if item == [("OP", "*")] or (len(item) >= 2 and item[-2] == ("OP", ".") and item[-1] == ("OP", "*")):
+                has_star_target = True
             expr_toks = item
             alias = ""
             if len(item) >= 3 and item[-2] == ("WORD", "as") and item[-1][0] in ("WORD", "QIDENT"):
@@ -1172,7 +1204,7 @@ def _extract_leading_projected_order_cols(sql: str, num_cols: int) -> tuple[list
         raw_orders.append(cur_ord)
 
     leading_cols: list[int] = []
-    has_full_projection = len(target_items) == num_cols
+    has_full_projection = (not has_star_target) and (len(target_items) == num_cols)
     for ord_toks in raw_orders:
         trimmed = list(ord_toks)
         if (
@@ -1205,20 +1237,47 @@ def _extract_leading_projected_order_cols(sql: str, num_cols: int) -> tuple[list
             if 1 <= ord_num <= num_cols:
                 resolved_col = ord_num - 1
         elif has_full_projection:
-            expr_matches = [idx for idx, (etoks, _al) in enumerate(target_items) if etoks == ord_expr]
-            if len(expr_matches) == 1:
-                resolved_col = expr_matches[0]
-            elif len(ord_expr) == 1 and ord_expr[0][0] in ("WORD", "QIDENT"):
+            # PostgreSQL SQL92 rule (findTargetlistEntrySQL92): a bare identifier in
+            # ORDER BY binds to an output column alias/name FIRST, and only falls back
+            # to matching a raw target-list expression on non-set-operation queries.
+            if len(ord_expr) == 1 and ord_expr[0][0] in ("WORD", "QIDENT"):
                 ident = _normalize_ident_tok(ord_expr[0])
                 alias_matches = [idx for idx, (_etoks, al) in enumerate(target_items) if al == ident]
                 if len(alias_matches) == 1:
                     resolved_col = alias_matches[0]
+                elif len(alias_matches) == 0 and not has_top_level_setop:
+                    expr_matches = [idx for idx, (etoks, _al) in enumerate(target_items) if etoks == ord_expr]
+                    if len(expr_matches) == 1:
+                        resolved_col = expr_matches[0]
+            elif not has_top_level_setop:
+                expr_matches = [idx for idx, (etoks, _al) in enumerate(target_items) if etoks == ord_expr]
+                if len(expr_matches) == 1:
+                    resolved_col = expr_matches[0]
 
         if resolved_col is None:
             break
         leading_cols.append(resolved_col)
 
     return leading_cols, len(raw_orders)
+
+
+def _has_nondet_or_custom_collation_hint(sql: str) -> bool:
+    low_sql = sql.lower()
+    if "collation_nondet" in low_sql or "icu_ci_nondet" in low_sql:
+        return True
+    toks = _tokenize_sql(sql)
+    det_collations = {"c", "posix", "default", "icu_det_und", "ucs_basic"}
+    for idx, tk in enumerate(toks):
+        if tk == ("WORD", "collate") and idx + 1 < len(toks):
+            nxt = toks[idx + 1]
+            # Handle optional schema qualification e.g. COLLATE rq.icu_det_und
+            if idx + 3 < len(toks) and toks[idx + 2] == ("OP", "."):
+                cname = _normalize_ident_tok(toks[idx + 3]).lower()
+            else:
+                cname = _normalize_ident_tok(nxt).lower()
+            if cname not in det_collations:
+                return True
+    return False
 
 
 def _verify_order_by_tie_keys(
@@ -1240,8 +1299,7 @@ def _verify_order_by_tie_keys(
     if not leading_cols:
         return True, ""
 
-    low_sql = sql.lower()
-    allow_ci_tie = ("collation_nondet" in low_sql) or ("icu_ci_nondet" in low_sql) or ("collate" in low_sql)
+    allow_ci_tie = _has_nondet_or_custom_collation_hint(sql)
     for row_idx, (r1, r2) in enumerate(zip(pg_rows, yaap_rows)):
         for col_idx in leading_cols:
             if col_idx >= len(r1) or col_idx >= len(r2):
@@ -1301,14 +1359,14 @@ def compare_sqlsmith_results(
     if first_mismatch is None:
         return True, ""
 
-    # Fallback: sort by monotonic numeric value and match within tolerance window so
-    # rounded float/decimal sort-bucket boundaries (e.g. 1.00000049 vs 1.00000051 or
-    # bounded-mode 9.9999 vs 10.0001) never trigger false unordered mismatches.
-    n1 = sorted(pg_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids))
-    n2 = sorted(yaap_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids))
+    # Fallback: group exact columns first and sort fuzzy float/bounded-decimal columns
+    # monotonically within each exact group so bucket boundaries (e.g. 1.00000049 vs
+    # 1.00000051 or bounded-mode 9.9999 vs 10.0001) never drift across payload keys.
+    n1 = sorted(pg_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids, numeric_mode))
+    n2 = sorted(yaap_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids, numeric_mode))
     used = [False] * len(n2)
     full_scan = len(n2) <= 2048
-    window = len(n2) if full_scan else 128
+    window = len(n2) if full_scan else 512
     for i, r1 in enumerate(n1):
         lo = 0 if full_scan else max(0, i - window)
         hi = len(n2) if full_scan else min(len(n2), i + window + 1)
@@ -3150,7 +3208,7 @@ class SqlsmithHarness:
                     )
                     is None
                 ):
-                    cnt_sql = f"SELECT COUNT(*) FROM ({sql.strip().rstrip(';')}) AS _yaap_trunc_cnt"
+                    cnt_sql = f"SELECT COUNT(*) FROM (\n{sql.strip().rstrip(';')}\n) AS _yaap_trunc_cnt"
                     pg_cnt = self.pg_session.execute(cnt_sql, timeout_ms=self.timeout_ms, explain=False)
                     yaap_cnt = self.yaap_session.execute(cnt_sql, timeout_ms=self.timeout_ms, explain=False)
                     if yaap_cnt.crashed or not self.cluster.is_alive():
@@ -3169,6 +3227,23 @@ class SqlsmithHarness:
                             explain_text=explain_text[:2000],
                             backtrace=bt,
                             pg_log_tail=log_tail,
+                        )
+                    if (
+                        not yaap_cnt.ok
+                        and yaap_cnt.sqlstate.startswith("XX")
+                        and (pg_cnt.ok or pg_cnt.sqlstate != yaap_cnt.sqlstate)
+                        and not _is_known_pg_data_dependent_xx000(yaap_cnt.error_msg)
+                    ):
+                        return EvalOutcome(
+                            category=BUG_INTERNAL_ERROR,
+                            bug_status=BUG_INTERNAL_ERROR,
+                            actual_path=actual_path,
+                            detail=f"YAAP raised internal error during truncated COUNT(*): SQLSTATE={yaap_cnt.sqlstate}",
+                            pg_sqlstate=pg_cnt.sqlstate,
+                            yaap_sqlstate=yaap_cnt.sqlstate,
+                            pg_error=pg_cnt.error_msg[:500],
+                            yaap_error=yaap_cnt.error_msg[:500],
+                            explain_text=explain_text[:2000],
                         )
                     if (
                         pg_cnt.ok
@@ -3392,7 +3467,10 @@ class SqlsmithHarness:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         journal = self.out_dir / "in_flight.sql"
         tmp_journal = self.out_dir / ".in_flight.sql.tmp"
-        guc_lines = "\n".join(f"SET {k} = '{v}';" for k, v in sorted(self.yaap_session_gucs.items()))
+        guc_lines = "\n".join(
+            f"SET {k} = '{str(v).replace(chr(39), chr(39) * 2)}';"
+            for k, v in sorted(self.yaap_session_gucs.items())
+        )
         payload = (
             f"-- IN-FLIGHT SQLSMITH STATEMENT (shard={self.shard_name} seed={self.seed} query_index={query_index})\n"
             f"{guc_lines}\n"
@@ -3589,7 +3667,7 @@ def persist_single_bug_artifact(out_dir: Path, bug: BugRecord) -> Path:
     bdir.mkdir(parents=True, exist_ok=True)
     write_json_report(bdir / "bug.json", asdict(bug))
     guc_lines = "\n".join(
-        f"SET {k} = '{v}';"
+        f"SET {k} = '{str(v).replace(chr(39), chr(39) * 2)}';"
         for k, v in bug.gucs.items()
         if k not in ("pg_yaap.enabled", "pg_yaap.verify_optimizer")
     )

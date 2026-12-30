@@ -32,6 +32,7 @@ from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     STATUS_PASS,
     STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
     STATUS_SKIP_NON_DETERMINISTIC,
+    STATUS_SKIP_ORDER_TIE,
     STATUS_SKIP_STRICT_ACL,
     STATUS_SKIP_UNORDERED_LIMIT,
     STATUS_TIMEOUT_ORACLE,
@@ -1843,6 +1844,75 @@ class TestFrameworkAuditRemediation(unittest.TestCase):
             self.assertEqual(rc_fail, 1)
             rc_ok = rsi.main(["--results-dir", str(results_dir), "--min-yaap-claim-pct", "0.2"])
             self.assertEqual(rc_ok, 0)
+
+    def test_self_review_alias_precedence_collate_c_large_float_buckets_and_trunc_xx000(self) -> None:
+        # 1. SQL92 ORDER BY alias precedence: SELECT b AS a, a AS b FROM t ORDER BY a
+        # binds ORDER BY a to output col 0 (alias 'a'), NOT col 1 (raw expr 'a').
+        # Genuine tie on col 0 ('1', '1') with permuted col 1 ('10' vs '20') MUST pass as SKIP_ORDER_TIE!
+        sql_alias_shadow = "SELECT b AS a, a AS b FROM rq.two_t ORDER BY a"
+        h_tie = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1", "10"), ("1", "20")]),
+            yaap_res=SessionResult(ok=True, rows=[("1", "20"), ("1", "10")]),
+        )
+        out_tie = h_tie.evaluate_statement(
+            sql_alias_shadow, analyze_sql_determinism(sql_alias_shadow), recover_on_crash=False
+        )
+        self.assertEqual(out_tie.category, STATUS_SKIP_ORDER_TIE)
+        self.assertIsNone(out_tie.bug_status)
+
+        # 2. Deterministic COLLATE "C" in WHERE must NOT excuse ASCII case inversions on ORDER BY s_c!
+        sql_collate_c = 'SELECT s_c, id FROM rq.collation_matrix WHERE s_c COLLATE "C" > \'\' ORDER BY s_c'
+        h_case_bug = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("Alpha", "1"), ("alpha", "2")]),
+            yaap_res=SessionResult(ok=True, rows=[("alpha", "2"), ("Alpha", "1")]),
+        )
+        out_case_bug = h_case_bug.evaluate_statement(
+            sql_collate_c, analyze_sql_determinism(sql_collate_c), recover_on_crash=False
+        )
+        self.assertEqual(out_case_bug.bug_status, BUG_WRONG_RESULT)
+
+        # 3. >2,048 rows straddling .6e float bucket boundary on col 0 with distinct exact col 1 keys
+        pg_large_flt = [("1.00000049", f"k_{i:04d}") for i in range(2500)]
+        yaap_large_flt = [("1.00000051", f"k_{i:04d}") for i in reversed(range(2500))]
+        eq_lf, msg_lf = compare_sqlsmith_results(
+            pg_large_flt, yaap_large_flt, col_type_oids=(FLOAT8OID, 25), ordered=False, numeric_mode="strict"
+        )
+        self.assertTrue(eq_lf, msg_lf)
+
+        # 4. Truncated COUNT(*) subquery with trailing '-- comment' and YAAP XX000 internal error
+        observed_cnt_queries: list[str] = []
+        trunc_rows = [(str(i),) for i in range(10)]
+        h_trunc_xx = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True),
+        )
+
+        def _pg_cnt_ok(stmt: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+            if "COUNT(*)" in stmt:
+                observed_cnt_queries.append(stmt)
+                return SessionResult(ok=True, rows=[("60000",)], rowcount=1)
+            return SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True)
+
+        def _yaap_cnt_xx000(stmt: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+            if explain:
+                return SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+            if "COUNT(*)" in stmt:
+                return SessionResult(
+                    ok=False,
+                    sqlstate="XX000",
+                    error_msg="ERROR: pg_yaap: internal plan invariant violation",
+                )
+            return SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True)
+
+        h_trunc_xx.pg_session.execute = _pg_cnt_ok  # type: ignore[method-assign]
+        h_trunc_xx.yaap_session.execute = _yaap_cnt_xx000  # type: ignore[method-assign]
+        sql_comment = "SELECT id FROM rq.big_t -- trailing sqlsmith comment"
+        out_txx = h_trunc_xx.evaluate_statement(
+            sql_comment, analyze_sql_determinism(sql_comment), recover_on_crash=False
+        )
+        self.assertEqual(out_txx.bug_status, BUG_INTERNAL_ERROR)
+        self.assertEqual(len(observed_cnt_queries), 1)
+        self.assertIn("\n) AS _yaap_trunc_cnt", observed_cnt_queries[0])
 
 
 if __name__ == "__main__":
