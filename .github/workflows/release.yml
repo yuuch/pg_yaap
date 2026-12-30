@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DOCKER_PG_MAJOR: '18'
+  DOCKER_PG_MAJOR: '19'
   CNB_IMAGE: docker.cnb.cool/yuuchlab/pg_yaap
 
 jobs:
@@ -315,6 +315,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           provenance: false
           build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -332,6 +333,7 @@ jobs:
           load: true
           tags: pg_yaap:ci-${{ matrix.arch }}
           build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -367,6 +369,8 @@ jobs:
           target: runtime
           platforms: ${{ matrix.platform }}
           provenance: false
+          build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
           outputs: type=image,name=${{ needs.meta.outputs.docker_image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
@@ -381,6 +385,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           load: true
           tags: pg_yaap:ci-slim-${{ matrix.arch }}
+          build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
@@ -396,7 +402,7 @@ jobs:
 
           docker run --rm "$SLIM_REF" bash -euo pipefail -c '
             ! command -v tpcgen-cli
-            ! test -e /usr/share/postgresql/18/extension/pg_duckdb.control
+            ! test -e /usr/share/postgresql/${{ env.DOCKER_PG_MAJOR }}/extension/pg_duckdb.control
             ! test -e /opt/pg_yaap/tpch
             ! test -e /opt/pg_yaap/tpcds
           '
@@ -627,7 +633,7 @@ jobs:
 
             ```bash
             sudo apt-get update
-            PG_MAJOR=18   # Set to 15, 16, 17, 18, or 19
+            PG_MAJOR=19   # Set to 15, 16, 17, 18, or 19
             ARCH=$(dpkg --print-architecture)
             # Core engine + optional LLVM deform JIT provider:
             sudo apt-get install -y \
@@ -641,7 +647,7 @@ jobs:
             ### Install via `.tar.gz`
 
             ```bash
-            PG_MAJOR=18   # Set to 15, 16, 17, 18, or 19
+            PG_MAJOR=19   # Set to 15, 16, 17, 18, or 19
             tar -xzf pg_yaap-${{ needs.meta.outputs.version }}-pg${PG_MAJOR}-ubuntu24.04-$(dpkg --print-architecture).tar.gz
             cd pg_yaap-${{ needs.meta.outputs.version }}-pg${PG_MAJOR}-ubuntu24.04-$(dpkg --print-architecture)
             ./install.sh --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config

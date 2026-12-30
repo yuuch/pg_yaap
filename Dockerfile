@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG UBUNTU_VERSION=24.04
-ARG PG_MAJOR=18
+ARG PG_MAJOR=19
 ARG TPCGEN_VERSION=4.0.0
 ARG PG_DUCKDB_VERSION=latest
 # Optional benchmark & comparison components (0 or 1; default: all enabled)
@@ -10,7 +10,7 @@ ARG WITH_TPCDS=1
 ARG WITH_PG_DUCKDB=1
 
 # ==============================================================================
-# Stage 1: Build pg_yaap against latest PGDG PostgreSQL 18 on Ubuntu 24.04
+# Stage 1: Build pg_yaap against PGDG PostgreSQL (PG_MAJOR) on Ubuntu 24.04
 # ==============================================================================
 FROM ubuntu:${UBUNTU_VERSION} AS builder
 
@@ -173,7 +173,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/pg_duckdb.tar.gz "/tmp/${PKG_DIR}" /var/lib/apt/lists/*
 
 # ==============================================================================
-# Stage 3: Pure PG 18 + pg_yaap runtime target (`docker build --target runtime`)
+# Stage 3: Pure PG + pg_yaap runtime target (`docker build --target runtime`)
 # ==============================================================================
 FROM ubuntu:${UBUNTU_VERSION} AS runtime
 
@@ -243,7 +243,7 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /opt/pg_yaap/bin/write_pg_con
 EXPOSE 5432
 
 LABEL org.opencontainers.image.title="pg_yaap" \
-      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap analytical execution engine on Ubuntu 24.04" \
+      org.opencontainers.image.description="PostgreSQL ${PG_MAJOR} with pg_yaap analytical execution engine on Ubuntu 24.04" \
       org.opencontainers.image.source="https://github.com/yuuch/pg_yaap" \
       org.opencontainers.image.licenses="Apache-2.0"
 
