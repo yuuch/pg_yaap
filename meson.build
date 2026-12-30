@@ -125,7 +125,8 @@ if jit_opt != 'disabled'
       llvm_ldflags = llvm_ldflags_raw.split()
     endif
 
-    llvm_libs_raw = run_command(llvm_config, '--libs', '--system-libs', 'core', 'analysis', 'orcjit', 'native', check: true).stdout().strip()
+    llvm_link_mode_args = get_option('llvm_link_static') ? ['--link-static'] : []
+    llvm_libs_raw = run_command(llvm_config, llvm_link_mode_args + ['--libs', '--system-libs', 'core', 'analysis', 'orcjit', 'native'], check: true).stdout().strip()
     if llvm_libs_raw != ''
       llvm_libs = llvm_libs_raw.split()
     endif
@@ -326,6 +327,9 @@ pg_yaap = shared_module(
 if yaap_jit_enabled
   yaap_llvmjit_cpp_args = visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags_sys
   yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
+  if get_option('llvm_link_static') and host_machine.system() == 'linux'
+    yaap_llvmjit_link_args += ['-Wl,--exclude-libs,ALL']
+  endif
   yaap_llvmjit = shared_module(
     'yaap_llvmjit',
     yaap_llvmjit_sources,
