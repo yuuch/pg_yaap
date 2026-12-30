@@ -5,7 +5,7 @@
 extern "C" {
 #include "postgres.h"
 #include "access/heapam.h"
-#include "storage/read_stream.h"
+#include "postgres/compat/pg_scan_compat.h"
 }
 
 namespace pg_yaap {
@@ -22,7 +22,8 @@ struct SeqScanReadStreamState {
 	uint32_t sample_seed = 0;
 };
 
-void InstallParallelSeqScanReadStream(HeapScanDesc scan,
+void InstallParallelSeqScanReadStream(PgYaapSeqReader &reader,
+										HeapScanDesc scan,
 										Relation rel,
 										SeqScanReadStreamState &state,
 										int worker_index,

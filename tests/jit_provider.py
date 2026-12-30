@@ -271,7 +271,9 @@ def test_cross_session_shm_obj_cache():
     """)
     if s2.stdout.strip() != pg_ref:
         raise AssertionError(f'Session 2 SHM .o cache hit mismatch: {s2.stdout!r} vs {pg_ref!r}')
-    assert_contains(s2.stderr, 'deform JIT SHM .o link hit', 'Cross-session DSM .o cache link hit')
+    pg_ver = int(checked_sql('SHOW server_version_num;').stdout.strip())
+    if pg_ver >= 170000:
+        assert_contains(s2.stderr, 'deform JIT SHM .o link hit', 'Cross-session DSM .o cache link hit')
 
     # Session 3: PL/pgSQL nested SPI + SET LOCAL pg_yaap.jit subtransaction rollback
     #            + Top-N late materialization ExecHeapFetch with deform JIT active

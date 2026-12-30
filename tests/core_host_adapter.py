@@ -668,20 +668,22 @@ def main():
         off = "SET pg_yaap.enabled = off;\n"
 
         # PostgreSQL 18 VIRTUAL generated columns are inlined by QueryBinder.
-        gv = f'{SCHEMA}.audit_gen'
-        checked_sql(
-            f"{off}DROP TABLE IF EXISTS {gv};\n"
-            f"CREATE TABLE {gv}(a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) VIRTUAL,"
-            f" c int GENERATED ALWAYS AS (a * 3) STORED);\n"
-            f"INSERT INTO {gv}(a) SELECT s FROM generate_series(1, 2000) s;\nANALYZE {gv};\n"
-        )
-        assert_parity('virtual_generated_column_select_star', f"SELECT * FROM {gv} ORDER BY a LIMIT 5;")
-        assert_parity('virtual_generated_column_in_where', f"SELECT a FROM {gv} WHERE b > 2000 ORDER BY a LIMIT 3;")
-        assert_parity(
-            'virtual_generated_column_in_subquery',
-            f"SELECT count(*) FROM (SELECT b AS x FROM {gv}) s WHERE x = 4;",
-        )
-        assert_parity('stored_generated_column_unreferenced_virtual', f"SELECT count(*), sum(a), min(c) FROM {gv};")
+        pg_ver = int(checked_sql("SHOW server_version_num;").strip())
+        if pg_ver >= 180000:
+            gv = f'{SCHEMA}.audit_gen'
+            checked_sql(
+                f"{off}DROP TABLE IF EXISTS {gv};\n"
+                f"CREATE TABLE {gv}(a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) VIRTUAL,"
+                f" c int GENERATED ALWAYS AS (a * 3) STORED);\n"
+                f"INSERT INTO {gv}(a) SELECT s FROM generate_series(1, 2000) s;\nANALYZE {gv};\n"
+            )
+            assert_parity('virtual_generated_column_select_star', f"SELECT * FROM {gv} ORDER BY a LIMIT 5;")
+            assert_parity('virtual_generated_column_in_where', f"SELECT a FROM {gv} WHERE b > 2000 ORDER BY a LIMIT 3;")
+            assert_parity(
+                'virtual_generated_column_in_subquery',
+                f"SELECT count(*) FROM (SELECT b AS x FROM {gv}) s WHERE x = 4;",
+            )
+            assert_parity('stored_generated_column_unreferenced_virtual', f"SELECT count(*), sum(a), min(c) FROM {gv};")
 
         # A domain over NUMERIC(p, s) was decoded at the default scale and
         # reinterpreted at the domain's scale: values off by a power of ten.

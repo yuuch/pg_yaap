@@ -305,7 +305,10 @@ INSERT INTO t_coll VALUES (1, 'ab  ', 'ab'), (2, NULL, NULL), (3, '  ab', '  ab'
 """, dbname=utf8_db)
         assert_parity('item03_utf8_db_default', 'SELECT MIN(s), MAX(s) FROM t_coll;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_explicit_c', 'SELECT MIN(s COLLATE "C"), MAX(s COLLATE "C") FROM t_coll;', expect_yaap=True, dbname=utf8_db)
-        assert_parity('item03_utf8_db_explicit_posix_pg_c_utf8', 'SELECT grp % 4 AS k, MIN(s COLLATE "POSIX"), MAX(s COLLATE "pg_c_utf8") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
+        if checked_sql("SELECT count(*) FROM pg_collation WHERE collname = 'pg_c_utf8';", dbname=utf8_db).strip() == '1':
+            assert_parity('item03_utf8_db_explicit_posix_pg_c_utf8', 'SELECT grp % 4 AS k, MIN(s COLLATE "POSIX"), MAX(s COLLATE "pg_c_utf8") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
+        else:
+            assert_parity('item03_utf8_db_explicit_posix', 'SELECT grp % 4 AS k, MIN(s COLLATE "POSIX"), MAX(s COLLATE "POSIX") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_explicit_icu_grouped', 'SELECT grp % 4 AS k, MIN(s COLLATE "en-US-x-icu"), MAX(s COLLATE "en-US-x-icu") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_bpchar_c', 'SELECT MIN(bp COLLATE "C"), MAX(bp COLLATE "C") FROM t_coll;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_bpchar_c_grouped', 'SELECT grp % 4 AS k, MIN(bp COLLATE "C"), MAX(bp COLLATE "C") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
@@ -1313,8 +1316,10 @@ def test_item11():
 
 
 def test_item12():
-    # 1. Virtual generated columns (expressions, constants with 0 stored cols, correlation, SELECT *, outer join & unsupported fallbacks)
-    checked_sql(f"""
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    # 1. Virtual generated columns (PG 18+: expressions, constants with 0 stored cols, correlation, SELECT *, outer join & unsupported fallbacks)
+    if server_version_num >= 180000:
+        checked_sql(f"""
 CREATE TABLE {SCHEMA}.t_virt (
     id int,
     a int,
@@ -1347,67 +1352,68 @@ INSERT INTO {SCHEMA}.t_virt_only DEFAULT VALUES;
 INSERT INTO {SCHEMA}.t_virt_only DEFAULT VALUES;
 """)
 
-    assert_parity(
-        'item12_virtual_basic_and_unreferenced_unsupported',
-        'SELECT id, a, v_expr, v_const, v_dec, v_text FROM t_virt ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_zero_stored_cols',
-        'SELECT v_const FROM t_virt;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_where_groupby_agg',
-        'SELECT v_expr, SUM(v_dec), COUNT(*) FROM t_virt WHERE v_expr > 15 GROUP BY v_expr ORDER BY v_expr;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_correlated_subquery_and_exists',
-        'SELECT o.id, o.v_expr, '
-        '(SELECT MAX(i.a) FROM t_virt i WHERE i.id = o.id AND i.v_expr = o.v_expr) AS m '
-        'FROM t_virt o '
-        'WHERE EXISTS (SELECT 1 FROM t_virt j WHERE j.a = o.a AND j.v_expr >= o.v_expr AND o.v_expr >= 11) '
-        'ORDER BY o.id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_correlated_compound_multiplicity',
-        'SELECT o.id, o.v_expr, '
-        '(SELECT COUNT(*) FROM t_virt i WHERE i.v_expr = o.v_expr) AS cnt, '
-        '(SELECT SUM(i.a) FROM t_virt i WHERE i.v_expr = o.v_expr) AS sm '
-        'FROM t_virt o ORDER BY o.id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_select_star',
-        'SELECT * FROM t_virt_clean ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'item12_virtual_outer_join_fallback',
-        'SELECT l.id, r.v_const, r.v_expr FROM t_base l LEFT JOIN t_virt r ON l.id = r.id ORDER BY l.id;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'item12_virtual_only_table_fallback',
-        'SELECT v FROM t_virt_only;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'item12_virtual_referenced_unsupported_fallback',
-        'SELECT id, v_unsup FROM t_virt ORDER BY id;',
-        expect_yaap=False,
-    )
+        assert_parity(
+            'item12_virtual_basic_and_unreferenced_unsupported',
+            'SELECT id, a, v_expr, v_const, v_dec, v_text FROM t_virt ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_zero_stored_cols',
+            'SELECT v_const FROM t_virt;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_where_groupby_agg',
+            'SELECT v_expr, SUM(v_dec), COUNT(*) FROM t_virt WHERE v_expr > 15 GROUP BY v_expr ORDER BY v_expr;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_correlated_subquery_and_exists',
+            'SELECT o.id, o.v_expr, '
+            '(SELECT MAX(i.a) FROM t_virt i WHERE i.id = o.id AND i.v_expr = o.v_expr) AS m '
+            'FROM t_virt o '
+            'WHERE EXISTS (SELECT 1 FROM t_virt j WHERE j.a = o.a AND j.v_expr >= o.v_expr AND o.v_expr >= 11) '
+            'ORDER BY o.id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_correlated_compound_multiplicity',
+            'SELECT o.id, o.v_expr, '
+            '(SELECT COUNT(*) FROM t_virt i WHERE i.v_expr = o.v_expr) AS cnt, '
+            '(SELECT SUM(i.a) FROM t_virt i WHERE i.v_expr = o.v_expr) AS sm '
+            'FROM t_virt o ORDER BY o.id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_select_star',
+            'SELECT * FROM t_virt_clean ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'item12_virtual_outer_join_fallback',
+            'SELECT l.id, r.v_const, r.v_expr FROM t_base l LEFT JOIN t_virt r ON l.id = r.id ORDER BY l.id;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'item12_virtual_only_table_fallback',
+            'SELECT v FROM t_virt_only;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'item12_virtual_referenced_unsupported_fallback',
+            'SELECT id, v_unsup FROM t_virt ORDER BY id;',
+            expect_yaap=False,
+        )
 
     # 2. TEMP TABLE execution under parallel_max_workers=4 with leader_participation=off and on,
-    #    combining virtual generated columns, permanent table joins, temp-temp joins, CTEs, and EXPLAIN ANALYZE
-    temp_ddl = """
+    #    combining generated columns (VIRTUAL on PG 18+, STORED on PG < 18), permanent table joins, temp-temp joins, CTEs, and EXPLAIN ANALYZE
+    gen_kind = 'VIRTUAL' if server_version_num >= 180000 else 'STORED'
+    temp_ddl = f"""
 CREATE TEMP TABLE t_tmp (
     id int,
     grp int,
     val bigint,
-    v_dbl bigint GENERATED ALWAYS AS (val * 2) VIRTUAL
+    v_dbl bigint GENERATED ALWAYS AS (val * 2) {gen_kind}
 );
 INSERT INTO t_tmp (id, grp, val) VALUES
     (1, 1, 100),
@@ -1772,7 +1778,11 @@ INSERT INTO {SCHEMA}.t_part_reord_dim VALUES (10, 'd10'), (500, 'd500'), (1010, 
     # 6. Empty partitioned table (0 partitions) + partitioned table with VIRTUAL generated column (PG 18)
     checked_sql(f"""
 CREATE TABLE {SCHEMA}.t_part_empty (id int, v text) PARTITION BY RANGE (id);
-
+""")
+    check_explain_parts('item13_empty_partitioned_explain', 'SELECT id, v FROM t_part_empty;', 0)
+    assert_parity('item13_empty_partitioned_scan', 'SELECT id, v FROM t_part_empty;', expect_yaap=True)
+    if int(checked_sql('SHOW server_version_num;').strip()) >= 180000:
+        checked_sql(f"""
 CREATE TABLE {SCHEMA}.t_part_virt (
     id int,
     k int,
@@ -1782,13 +1792,11 @@ CREATE TABLE {SCHEMA}.t_part_virt_1 PARTITION OF {SCHEMA}.t_part_virt FOR VALUES
 CREATE TABLE {SCHEMA}.t_part_virt_2 PARTITION OF {SCHEMA}.t_part_virt FOR VALUES IN (2);
 INSERT INTO {SCHEMA}.t_part_virt (id, k) VALUES (1, 1), (2, 1), (3, 2), (4, 2);
 """)
-    check_explain_parts('item13_empty_partitioned_explain', 'SELECT id, v FROM t_part_empty;', 0)
-    assert_parity('item13_empty_partitioned_scan', 'SELECT id, v FROM t_part_empty;', expect_yaap=True)
-    assert_parity(
-        'item13_virtual_col_partitioned',
-        'SELECT id, k, v FROM t_part_virt WHERE v > 15 ORDER BY id;',
-        expect_yaap=True,
-    )
+        assert_parity(
+            'item13_virtual_col_partitioned',
+            'SELECT id, k, v FROM t_part_virt WHERE v > 15 ORDER BY id;',
+            expect_yaap=True,
+        )
 
     # 7. PREPARE/EXECUTE generic plan dynamic pruning + ATTACH PARTITION invalidation
     def make_dyn_sql(suffix):
@@ -4189,7 +4197,8 @@ def test_pr38_review_regressions():
     print('\n--- PR #38 Review Regressions (P0-1, P0-2, P0-3, P1-1, P1-2) ---', flush=True)
 
     # P0-1: PG 18 VIRTUAL generated columns under outer joins
-    checked_sql(f"""
+    if int(checked_sql('SHOW server_version_num;').strip()) >= 180000:
+        checked_sql(f"""
     SET search_path TO {SCHEMA}, public;
     CREATE TABLE t_p01_outer (id int);
     CREATE TABLE t_p01_virt (
@@ -4200,41 +4209,41 @@ def test_pr38_review_regressions():
     INSERT INTO t_p01_outer VALUES (1), (2);
     INSERT INTO t_p01_virt (id, a) VALUES (2, 5);
     """)
-    assert_parity(
-        'pr38_p01_virtual_left_join',
-        'SELECT o.id, r.v FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'pr38_p01_virtual_right_join',
-        'SELECT o.id, r.v FROM t_p01_virt r RIGHT JOIN t_p01_outer o ON o.id = r.id ORDER BY o.id;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'pr38_p01_virtual_full_join',
-        'SELECT o.id, r.v FROM t_p01_outer o FULL JOIN t_p01_virt r ON o.id = r.id ORDER BY COALESCE(o.id, r.id);',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'pr38_p01_virtual_corr_subquery',
-        'SELECT o.id, (SELECT r.v + 1) AS pv FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'pr38_p01_virtual_lateral_ref',
-        'SELECT o.id, lat.x FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id LEFT JOIN LATERAL (SELECT r.v AS x) lat ON true ORDER BY o.id;',
-        expect_yaap=False,
-    )
-    assert_parity(
-        'pr38_p01_virtual_on_clause_stays_yaap',
-        'SELECT o.id, r.id AS rid FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id AND r.v = 15 ORDER BY o.id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'pr38_p01_virtual_subquery_stays_yaap',
-        'SELECT o.id, s.v FROM t_p01_outer o LEFT JOIN (SELECT id, v FROM t_p01_virt) s ON o.id = s.id ORDER BY o.id;',
-        expect_yaap=True,
-    )
+        assert_parity(
+            'pr38_p01_virtual_left_join',
+            'SELECT o.id, r.v FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'pr38_p01_virtual_right_join',
+            'SELECT o.id, r.v FROM t_p01_virt r RIGHT JOIN t_p01_outer o ON o.id = r.id ORDER BY o.id;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'pr38_p01_virtual_full_join',
+            'SELECT o.id, r.v FROM t_p01_outer o FULL JOIN t_p01_virt r ON o.id = r.id ORDER BY COALESCE(o.id, r.id);',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'pr38_p01_virtual_corr_subquery',
+            'SELECT o.id, (SELECT r.v + 1) AS pv FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'pr38_p01_virtual_lateral_ref',
+            'SELECT o.id, lat.x FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id LEFT JOIN LATERAL (SELECT r.v AS x) lat ON true ORDER BY o.id;',
+            expect_yaap=False,
+        )
+        assert_parity(
+            'pr38_p01_virtual_on_clause_stays_yaap',
+            'SELECT o.id, r.id AS rid FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id AND r.v = 15 ORDER BY o.id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'pr38_p01_virtual_subquery_stays_yaap',
+            'SELECT o.id, s.v FROM t_p01_outer o LEFT JOIN (SELECT id, v FROM t_p01_virt) s ON o.id = s.id ORDER BY o.id;',
+            expect_yaap=True,
+        )
 
     # P0-2: PhysicalExpandRows with constant projection + filtered SelectionVector
     checked_sql(f"""

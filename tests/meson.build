@@ -98,11 +98,13 @@ test('pg_yaap_executor_infra_unit', executor_infra_unit_test, timeout: 30)
 yaap_segment_selftest = shared_module(
   'yaap_segment_selftest',
   [files('yaap_segment_selftest.cpp'),
+   files('../src/postgres/compat/pg_dsm_compat.c'),
    yaap_test_buffer_manager_srcs,
    yaap_test_row_store_tdc_srcs],
   include_directories: pg_yaap_inc,
   dependencies: pg_icu_dep,
   link_with: yaap_core,
+  c_args: common_c_args,
   cpp_args: common_cpp_args + ['-UNDEBUG'],
   link_args: pg_yaap_link_args,
   name_prefix: '',

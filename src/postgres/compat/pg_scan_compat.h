@@ -28,6 +28,37 @@ extern "C" {
 #define PG_YAAP_TBM_MAX_TUPLES_PER_PAGE MaxHeapTuplesPerPage
 #endif
 
+static inline void
+pg_yaap_compat_heapscan_set_forward(HeapScanDesc scan)
+{
+#if PG_VERSION_NUM >= 170000
+	scan->rs_dir = ForwardScanDirection;
+#else
+	(void) scan;
+#endif
+}
+
+static inline bool
+pg_yaap_compat_heapscan_is_forward(const HeapScanDesc scan)
+{
+#if PG_VERSION_NUM >= 170000
+	return ScanDirectionIsForward(scan->rs_dir);
+#else
+	(void) scan;
+	return true;
+#endif
+}
+
+static inline int
+pg_yaap_compat_io_combine_limit(void)
+{
+#if PG_VERSION_NUM >= 170000
+	return io_combine_limit;
+#else
+	return 16;
+#endif
+}
+
 static inline TableScanDesc
 pg_yaap_compat_table_beginscan(Relation rel, Snapshot snapshot,
 							   int nkeys, ScanKeyData *key)
@@ -47,8 +78,10 @@ pg_yaap_compat_table_beginscan_bm(Relation rel, Snapshot snapshot,
 	return table_beginscan_bm(rel, snapshot, nkeys, key, 0);
 #elif PG_VERSION_NUM >= 180000
 	return table_beginscan_bm(rel, snapshot, nkeys, key);
-#else
+#elif PG_VERSION_NUM >= 170000
 	return table_beginscan_bm(rel, snapshot, nkeys, key, true);
+#else
+	return table_beginscan_bm(rel, snapshot, nkeys, key);
 #endif
 }
 
@@ -88,12 +121,20 @@ pg_yaap_compat_index_parallelscan_estimate(Relation indexRelation,
 										   Snapshot snapshot,
 										   int max_workers)
 {
-#if PG_VERSION_NUM >= 180000 && PG_VERSION_NUM < 190000
-	return index_parallelscan_estimate(indexRelation, nkeys, norderbys, snapshot,
-									   false, true, max_workers);
-#else
+#if PG_VERSION_NUM >= 190000
 	(void) max_workers;
 	return index_parallelscan_estimate(indexRelation, nkeys, norderbys, snapshot);
+#elif PG_VERSION_NUM >= 180000
+	return index_parallelscan_estimate(indexRelation, nkeys, norderbys, snapshot,
+									   false, true, max_workers);
+#elif PG_VERSION_NUM >= 170000
+	(void) max_workers;
+	return index_parallelscan_estimate(indexRelation, nkeys, norderbys, snapshot);
+#else
+	(void) nkeys;
+	(void) norderbys;
+	(void) max_workers;
+	return index_parallelscan_estimate(indexRelation, snapshot);
 #endif
 }
 
@@ -161,6 +202,166 @@ pg_yaap_compat_index_beginscan_bitmap(Relation indexrel,
 #else
 	return index_beginscan_bitmap(indexrel, snapshot, nkeys);
 #endif
+}
+
+typedef BlockNumber (*PgYaapSeqNextBlockFn)(void *private_data);
+
+typedef struct PgYaapSeqReader
+{
+	HeapScanDesc scan;
+	Relation	rel;
+	PgYaapSeqNextBlockFn next_block_fn;
+	void	   *private_data;
+#if PG_VERSION_NUM >= 170000
+	ReadStream *stream;
+#else
+	bool		active;
+	BlockNumber serial_next_block;
+	BlockNumber serial_remaining;
+#endif
+} PgYaapSeqReader;
+
+#if PG_VERSION_NUM >= 170000
+static inline BlockNumber
+pg_yaap_compat_seq_read_stream_cb(ReadStream *stream,
+								  void *callback_private_data,
+								  void *per_buffer_data)
+{
+	PgYaapSeqReader *reader = (PgYaapSeqReader *) callback_private_data;
+	BlockNumber nextblk;
+
+	(void) stream;
+	(void) per_buffer_data;
+	nextblk = reader->next_block_fn(reader->private_data);
+	if (reader->scan != NULL)
+		reader->scan->rs_prefetch_block = nextblk;
+	return nextblk;
+}
+#endif
+
+static inline void
+pg_yaap_compat_seq_reader_attach_default(PgYaapSeqReader *reader,
+										 HeapScanDesc scan,
+										 Relation rel)
+{
+	reader->scan = scan;
+	reader->rel = rel;
+	reader->next_block_fn = NULL;
+	reader->private_data = NULL;
+#if PG_VERSION_NUM >= 170000
+	reader->stream = (scan != NULL) ? scan->rs_read_stream : NULL;
+#else
+	reader->active = (scan != NULL);
+	reader->serial_next_block = (scan != NULL) ? scan->rs_startblock : 0;
+	reader->serial_remaining = (scan != NULL) ? scan->rs_nblocks : 0;
+#endif
+}
+
+static inline void
+pg_yaap_compat_seq_reader_begin_parallel(PgYaapSeqReader *reader,
+										 HeapScanDesc scan,
+										 Relation rel,
+										 PgYaapSeqNextBlockFn next_block_fn,
+										 void *private_data)
+{
+#if PG_VERSION_NUM >= 170000
+	if (scan->rs_read_stream != NULL)
+	{
+		read_stream_end(scan->rs_read_stream);
+		scan->rs_read_stream = NULL;
+	}
+	scan->rs_inited = false;
+	scan->rs_prefetch_block = InvalidBlockNumber;
+
+	reader->scan = scan;
+	reader->rel = rel;
+	reader->next_block_fn = next_block_fn;
+	reader->private_data = private_data;
+	scan->rs_read_stream = read_stream_begin_relation(
+		PG_YAAP_READ_STREAM_SEQ_FLAGS,
+		scan->rs_strategy,
+		rel,
+		MAIN_FORKNUM,
+		pg_yaap_compat_seq_read_stream_cb,
+		reader,
+		0);
+	reader->stream = scan->rs_read_stream;
+#else
+	scan->rs_inited = false;
+	reader->scan = scan;
+	reader->rel = rel;
+	reader->next_block_fn = next_block_fn;
+	reader->private_data = private_data;
+	reader->active = true;
+	reader->serial_next_block = 0;
+	reader->serial_remaining = 0;
+#endif
+}
+
+static inline bool
+pg_yaap_compat_seq_reader_is_active(const PgYaapSeqReader *reader)
+{
+#if PG_VERSION_NUM >= 170000
+	return reader != NULL && reader->stream != NULL;
+#else
+	return reader != NULL && reader->active;
+#endif
+}
+
+static inline Buffer
+pg_yaap_compat_seq_reader_next_buffer(PgYaapSeqReader *reader)
+{
+#if PG_VERSION_NUM >= 170000
+	return read_stream_next_buffer(reader->stream, NULL);
+#else
+	BlockNumber blkno;
+
+	if (!reader->active || reader->scan == NULL || reader->rel == NULL)
+		return InvalidBuffer;
+
+	if (reader->next_block_fn != NULL)
+	{
+		blkno = reader->next_block_fn(reader->private_data);
+	}
+	else
+	{
+		if (reader->serial_remaining == 0 || reader->scan->rs_nblocks == 0)
+			return InvalidBuffer;
+		blkno = reader->serial_next_block;
+		reader->serial_next_block++;
+		if (reader->serial_next_block >= reader->scan->rs_nblocks)
+			reader->serial_next_block = 0;
+		reader->serial_remaining--;
+	}
+
+	if (blkno == InvalidBlockNumber)
+		return InvalidBuffer;
+
+	return ReadBufferExtended(reader->rel, MAIN_FORKNUM, blkno,
+							  RBM_NORMAL, reader->scan->rs_strategy);
+#endif
+}
+
+static inline void
+pg_yaap_compat_seq_reader_end(PgYaapSeqReader *reader)
+{
+	if (reader == NULL)
+		return;
+#if PG_VERSION_NUM >= 170000
+	if (reader->stream != NULL)
+	{
+		read_stream_end(reader->stream);
+		if (reader->scan != NULL)
+			reader->scan->rs_read_stream = NULL;
+		reader->stream = NULL;
+	}
+#else
+	reader->active = false;
+#endif
+	reader->scan = NULL;
+	reader->rel = NULL;
+	reader->next_block_fn = NULL;
+	reader->private_data = NULL;
 }
 
 typedef struct PgYaapBitmapIter

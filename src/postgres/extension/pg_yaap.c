@@ -174,7 +174,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 		if (prev_ExplainOneQuery)
 			prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 		else
-			standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
+			pg_yaap_compat_standard_explain_one_query(query, cursorOptions, into, es, queryString, params, queryEnv);
 		return;
 	}
 
@@ -219,7 +219,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 			if (prev_ExplainOneQuery)
 				prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 			else
-				standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
+				pg_yaap_compat_standard_explain_one_query(query, cursorOptions, into, es, queryString, params, queryEnv);
 		}
 		PG_CATCH();
 		{
@@ -233,7 +233,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 	if (prev_ExplainOneQuery)
 		prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 	else
-		standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
+		pg_yaap_compat_standard_explain_one_query(query, cursorOptions, into, es, queryString, params, queryEnv);
 }
 
 static void
@@ -438,6 +438,7 @@ pg_yaap_ExecutorEnd(QueryDesc *queryDesc)
 void
 _PG_init(void)
 {
+	pg_yaap_compat_register_shmem_hooks();
 	pg_yaap_init_host_adapter();
 	pg_yaap_resolve_bgworker_library_path();
 	pg_yaap_register_custom_scan_nodes();

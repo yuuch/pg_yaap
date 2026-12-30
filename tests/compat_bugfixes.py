@@ -3431,10 +3431,16 @@ ANALYZE r49517_big;
     # 3. Cluster 3 & 4 (#86 49120f7dd418, 1eafe9088c66):
     #    - Plan-time eval_const_expressions error over empty table delegates cleanly to PG;
     #    - runtime_derived NULL (from CASE / NOT NULL Var) and NULLIF equality must NOT erase throwing args.
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    const_bad_flags = (
+        'CAST(pg_catalog.icu_unicode_version() AS text)'
+        if server_version_num >= 170000
+        else "pg_catalog.repeat('x', 2)"
+    )
     assert_error(
         'run49517828515_plan_time_const_eval_error_on_empty_table',
         'SELECT 1 FROM r49517_empty '
-        'WHERE pg_catalog.numrange(NULL, NULL, CAST(pg_catalog.icu_unicode_version() AS text)) '
+        f'WHERE pg_catalog.numrange(NULL, NULL, {const_bad_flags}) '
         '      <@ pg_catalog.nummultirange();',
         'invalid range bound flags',
         expect_yaap=None,

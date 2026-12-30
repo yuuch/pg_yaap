@@ -23,6 +23,7 @@ extern "C" {
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 #include "common/exec_runtime_config.hpp"
 #include "common/memory.hpp"
@@ -526,7 +527,8 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	PgString chosen_path = MakeJitCacheString();
 	for (const auto &cand : candidates)
 	{
-		if (pg_file_exists(cand.c_str()))
+		struct stat st;
+		if (stat(cand.c_str(), &st) == 0)
 		{
 			chosen_path = cand;
 			break;

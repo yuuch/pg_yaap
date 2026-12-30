@@ -181,7 +181,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	                                                 ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(worker_mcxt);
 	if (wait_event_extension == 0)
-		wait_event_extension = WaitEventExtensionNew("pg_yaap worker");
+		wait_event_extension = pg_yaap_compat_wait_event_extension_new("pg_yaap worker");
 
 	{
 		/* This thread reports and reads the query's special NUMERIC values

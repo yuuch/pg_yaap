@@ -6,6 +6,7 @@ extern "C" {
 #include "storage/lwlock.h"
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
+#include "postgres/compat/pg_dsm_compat.h"
 }
 
 #include <cstring>
@@ -308,7 +309,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->allocation_count),
 						(unsigned long long) pg_atomic_read_u64(&buffer_state->pressure_epoch),
-						dsa_get_total_size(state->runtime_dsa),
+						pg_yaap_compat_dsa_get_total_size(state->runtime_dsa),
 						(unsigned long long) buffer_state->hard_limit,
 						(unsigned long long) control->dsa_limit_bytes,
 						small_arena ? small_arena->segment_count : 0u,

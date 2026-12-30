@@ -312,7 +312,7 @@ pg_yaap_mark_cte_visited(YaapQueryTreeProfile *profile, const CommonTableExpr *c
 		profile->inline_visited_ctes[profile->num_inline_visited_ctes++] = cte;
 	else
 		profile->extra_visited_ctes = lappend(profile->extra_visited_ctes,
-											  unconstify(CommonTableExpr *, cte));
+											  const_cast<CommonTableExpr *>(cte));
 	return false;
 }
 
@@ -614,7 +614,7 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 		{
 			yaap::postgres::ScopedPgListRef extra_ctes_guard(profile.extra_visited_ctes);
 			yaap::postgres::InvokePgKernelCall([&]() {
-				(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
+				(void) pg_yaap_profile_query_tree_walker((Node *) const_cast<Query *>(parse), &profile);
 			});
 		}
 
