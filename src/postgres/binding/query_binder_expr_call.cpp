@@ -228,37 +228,48 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   const ::List *args,
 												   bool delegate_eval_error)
 {
-	const bool check_128 = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
-	const bool check_short_circuit_immutable =
-		!delegate_eval_error && short_circuit_branch_depth_ > 0;
+	const bool check_128 =
+		(pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT) &&
+		(static_cast<Oid>(result_type_oid) == NUMERICOID);
+	const bool check_immutable_eval = (in_values_expr_depth_ == 0);
 	if (pg_expr == nullptr ||
-		(!delegate_eval_error && !check_short_circuit_immutable &&
-		 (!check_128 || static_cast<Oid>(result_type_oid) != NUMERICOID)) ||
-		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
-		!PgArgListIsAllConsts(args, /*allow_builtin_stable=*/!check_short_circuit_immutable))
+		(!delegate_eval_error && !check_128 && !check_immutable_eval) ||
+		verified_const_numeric_nodes_.count(pg_expr) > 0)
 	{
 		return;
 	}
 	const char provol = InvokePgKernelCall([&]() {
 		return func_volatile(static_cast<Oid>(func_oid));
 	});
-	if (check_short_circuit_immutable)
+	const bool is_immutable = (provol == PROVOLATILE_IMMUTABLE);
+	const bool is_builtin_stable =
+		(provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId);
+
+	bool allow_builtin_stable = false;
+	bool should_delegate_eval_err = false;
+	if (is_immutable && PgArgListIsAllConsts(args, /*allow_builtin_stable=*/false))
 	{
-		if (provol != PROVOLATILE_IMMUTABLE)
-			return;
+		allow_builtin_stable = false;
+		should_delegate_eval_err = delegate_eval_error || check_immutable_eval;
 	}
-	else if (!(provol == PROVOLATILE_IMMUTABLE ||
-			   (provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId)))
+	else if ((delegate_eval_error || check_128) &&
+			 (is_immutable || is_builtin_stable) &&
+			 PgArgListIsAllConsts(args, /*allow_builtin_stable=*/true))
+	{
+		allow_builtin_stable = true;
+		should_delegate_eval_err = delegate_eval_error;
+	}
+	else
 	{
 		return;
 	}
 
 	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
-		pg_expr, check_128, /*allow_builtin_stable=*/!check_short_circuit_immutable, check_128);
+		pg_expr, check_128, allow_builtin_stable, check_128);
 	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
 	if (!folded.eval_ok)
 	{
-		if (delegate_eval_error || check_short_circuit_immutable)
+		if (should_delegate_eval_err)
 		{
 			throw yaap::UnsupportedQueryException(
 				"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");

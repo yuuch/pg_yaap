@@ -129,6 +129,7 @@ private:
 	void CollectPulledUpSubqueryConsts(int rtindex, ::Query *subq, const QueryBinder &child_binder);
 	void PruneNullablePulledUpConsts();
 
+	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
 		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> &input);
 	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
@@ -183,7 +184,7 @@ private:
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
-	int short_circuit_branch_depth_ = 0;
+	int in_values_expr_depth_ = 0;
 };
 
 }  // namespace yaap::postgres

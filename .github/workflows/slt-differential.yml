@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       profile:
-        description: 'Corpus profile: core (7 shards: RW+DF+DuckDB+SQLite Core) or full (20 shards: adds SQLite index/random)'
+        description: 'Corpus profile: core (7 shards: RW+DF+DuckDB+SQLite Core) or full (24 shards: adds SQLite index/random)'
         required: false
         default: 'full'
         type: string

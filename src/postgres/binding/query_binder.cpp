@@ -415,6 +415,19 @@ QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::Log
 
 
 
+std::unique_ptr<yaap::Expression>
+QueryBinder::TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const
+{
+	if (sortgroupref == 0 || grouping_set_ref_bindings_.empty())
+		return nullptr;
+	auto gsit = grouping_set_ref_bindings_.find(static_cast<Index>(sortgroupref));
+	if (gsit == grouping_set_ref_bindings_.end())
+		return nullptr;
+	const auto &gsb = gsit->second;
+	return std::make_unique<yaap::BoundColumnRefExpression>(
+		gsb.binding, "setop", gsb.name, gsb.type);
+}
+
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
@@ -428,19 +441,11 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		if (te->resjunk)
 			continue;
 
-		auto proj_expr = BindExpression(reinterpret_cast<::Node *>(te->expr));
+		auto proj_expr = TryBindGroupingSetSortGroupRef(te->ressortgroupref);
+		if (!proj_expr)
+			proj_expr = BindExpression(reinterpret_cast<::Node *>(te->expr));
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
-		if (te->ressortgroupref != 0 && !grouping_set_ref_bindings_.empty())
-		{
-			auto gsit = grouping_set_ref_bindings_.find(te->ressortgroupref);
-			if (gsit != grouping_set_ref_bindings_.end())
-			{
-				const auto &gsb = gsit->second;
-				proj_expr = std::make_unique<yaap::BoundColumnRefExpression>(
-					gsb.binding, "setop", gsb.name, gsb.type);
-			}
-		}
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
 		const yaap::LogicalOperator *prev_input = input.get();
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
@@ -499,19 +504,11 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 	const auto extra_junk = CollectExtraProjJunkTargetEntries(pg_query);
 	for (TargetEntry *tle : extra_junk)
 	{
-		auto proj_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+		auto proj_expr = TryBindGroupingSetSortGroupRef(tle->ressortgroupref);
+		if (!proj_expr)
+			proj_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind sort-junk projection expression");
-		if (tle->ressortgroupref != 0 && !grouping_set_ref_bindings_.empty())
-		{
-			auto gsit = grouping_set_ref_bindings_.find(tle->ressortgroupref);
-			if (gsit != grouping_set_ref_bindings_.end())
-			{
-				const auto &gsb = gsit->second;
-				proj_expr = std::make_unique<yaap::BoundColumnRefExpression>(
-					gsb.binding, "setop", gsb.name, gsb.type);
-			}
-		}
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
 			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
@@ -560,7 +557,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 			std::unique_ptr<yaap::Expression> part_expr;
 			if (!TryResolveTargetListBinding(pg_query, tle, input.get(), part_expr))
 			{
-				part_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+				part_expr = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+				if (!part_expr)
+					part_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 				if (!part_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON partition expression");
 				part_expr = RewriteToProducedBinding(input.get(), std::move(part_expr), shared_state_.get());
@@ -593,7 +592,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 				order_node.nulls_first = sgc->nulls_first;
 				if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
 				{
-					order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+					order_node.expression = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+					if (!order_node.expression)
+						order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 					if (!order_node.expression)
 						throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON order expression");
 					order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
@@ -672,7 +673,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		std::unique_ptr<yaap::Expression> distinct_expr;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), distinct_expr))
 		{
-			distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			distinct_expr = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+			if (!distinct_expr)
+				distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!distinct_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
 			distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr), shared_state_.get());
@@ -712,7 +715,9 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		order_node.ascending = asc;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
 		{
-			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			order_node.expression = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+			if (!order_node.expression)
+				order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind order by expression");
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());

@@ -843,4 +843,32 @@ TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
 	return true;
 }
 
+bool
+TryEvalStaticPgNonNullConst(const ::Node *n)
+{
+	if (n == nullptr)
+		return false;
+	const ::Node *unwrapped = n;
+	while (unwrapped != nullptr && IsA(unwrapped, RelabelType))
+		unwrapped = reinterpret_cast<const ::Node *>(
+			reinterpret_cast<const RelabelType *>(unwrapped)->arg);
+	if (unwrapped != nullptr && IsA(unwrapped, Const))
+		return !reinterpret_cast<const Const *>(unwrapped)->constisnull;
+
+	const bool has_runtime_or_sublink = InvokePgKernelCall([n]() {
+		return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), nullptr) ||
+			   contain_volatile_functions(const_cast<::Node *>(n));
+	});
+	if (has_runtime_or_sublink)
+		return false;
+
+	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
+		const_cast<::Node *>(n),
+		/*allow_scale_round=*/false,
+		/*allow_builtin_stable=*/false,
+		/*check_numeric_128=*/false);
+	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+	return folded.eval_ok && folded.got_const && !folded.isnull;
+}
+
 }  // namespace yaap::postgres::binder_detail

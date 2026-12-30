@@ -107,6 +107,8 @@ bool PgArgListHasVolatile(const ::List *args);
 
 bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
 
+bool TryEvalStaticPgNonNullConst(const ::Node *n);
+
 using yaap::TryEvalStaticBool3Val;
 using yaap::TryEvalStaticBoolWhen;
 
