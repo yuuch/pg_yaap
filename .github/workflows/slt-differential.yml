@@ -36,6 +36,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PG_MAJOR: '19'
+
 jobs:
   slt-prepare:
     name: Prepare pg_yaap & SLT Runner
@@ -56,7 +59,7 @@ jobs:
             echo 'shards=["risingwave","datafusion","duckdb_0","duckdb_1","duckdb_2","duckdb_3","sqlite_core","sqlite_index_0","sqlite_index_1","sqlite_index_2","sqlite_index_3","sqlite_index_4","sqlite_random_0","sqlite_random_1","sqlite_random_2","sqlite_random_3","sqlite_random_4","sqlite_random_5","sqlite_random_6","sqlite_random_7","sqlite_random_8","sqlite_random_9","sqlite_random_10","sqlite_random_11"]' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install PostgreSQL 18 & build toolchain
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} & build toolchain
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list
           sudo apt-get update
@@ -68,22 +71,40 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit"
 
       - name: Build pg_yaap (Release + Debug Symbols + JIT)
         env:
           CC: clang
           CXX: clang++
         run: |
-          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          set -euo pipefail
+          PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
+          export PATH="${PG_BIN}:$PATH"
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          LLVM_CONFIG=""
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          EXTRA_ARGS=()
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            EXTRA_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
+          fi
           meson setup build-slt \
             -Dbuildtype=release \
             -Ddebug=true \
             -Djit=enabled \
-            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+            -Dpg_config="${PG_BIN}/pg_config" \
+            "${EXTRA_ARGS[@]}"
           ninja -C build-slt
           mkdir -p slt-bundle
           cp build-slt/pg_yaap.so slt-bundle/pg_yaap.so
+          if [[ -f build-slt/yaap_llvmjit.so ]]; then
+            cp build-slt/yaap_llvmjit.so slt-bundle/yaap_llvmjit.so
+          fi
 
       - name: Fetch prebuilt sqllogictest runner (with source-build fallback)
         env:
@@ -129,7 +150,7 @@ jobs:
           name: slt-diff-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: slt-bundle
 
-      - name: Install PostgreSQL 18 runtime
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} runtime
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list
           sudo apt-get update
@@ -140,7 +161,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-18
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit"
           sudo systemctl stop postgresql || true
 
       - name: Execute SLT Differential Shard
@@ -148,7 +169,7 @@ jobs:
           chmod +x slt-bundle/sqllogictest scripts/run_slt_diff_shard.sh
           ./scripts/run_slt_diff_shard.sh \
             --shard "${{ matrix.shard }}" \
-            --pg-bin /usr/lib/postgresql/18/bin \
+            --pg-bin "/usr/lib/postgresql/${PG_MAJOR}/bin" \
             --yaap-lib "$PWD/slt-bundle/pg_yaap.so" \
             --runner-bin "$PWD/slt-bundle/sqllogictest" \
             --work-dir /tmp/slt_diff_work \

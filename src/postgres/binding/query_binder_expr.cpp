@@ -1,6 +1,7 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
 #include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
@@ -400,7 +401,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			owner = owner->parent_;
 		}
 		const bool nullable_by_outer_join =
-			!bms_is_empty(var->varnullingrels) ||
+			pg_yaap_compat_var_has_nullingrels(var) ||
 			(owner != nullptr && owner->IsNullableRtIndex(var->varno));
 
 		bool attr_not_null = false;
@@ -413,13 +414,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (var->varattno <= desc->natts)
 				{
 					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
-					if (!attr->attisdropped && attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+					if (!attr->attisdropped && pg_yaap_compat_att_is_generated_virtual(attr))
 					{
 						if (nullable_by_outer_join)
 							throw yaap::UnsupportedQueryException(
 								"Unsupported query shape: outer-joined virtual generated column");
 						Node *gen_expr = InvokePgKernelCall([&]() {
-							return build_generation_expression(relation.get(), var->varattno);
+							return pg_yaap_compat_build_generation_expression(relation.get(), var->varattno);
 						});
 						relation.Close();
 						if (gen_expr == nullptr)
@@ -642,6 +643,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const bool want_not_null = (test->nulltesttype != IS_NULL);
 			return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
 		}
+		if (pg_yaap_compat_eval_const_folds_notnull_nulltest() &&
+			test->arg != nullptr &&
+			IsA(test->arg, Var) &&
+			reinterpret_cast<const Var *>(test->arg)->varlevelsup == 0 &&
+			child_expr->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+			static_cast<const yaap::BoundColumnRefExpression *>(child_expr.get())->not_null &&
+			!InvokePgKernelCall([arg = test->arg]() {
+				return type_is_rowtype(exprType(reinterpret_cast<::Node *>(arg)));
+			}))
+		{
+			return MakeTypedBoolConst(test->nulltesttype != IS_NULL);
+		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}
 
@@ -752,7 +765,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoerceToDomain))
 	{
 		CoerceToDomain *ctd = reinterpret_cast<CoerceToDomain *>(pg_expr);
-		if (InvokePgKernelCall([&]() { return DomainHasConstraints(ctd->resulttype); }))
+		if (InvokePgKernelCall([&]() { return pg_yaap_compat_domain_has_constraints(ctd->resulttype); }))
 			throw yaap::UnsupportedQueryException("Unsupported query shape: CoerceToDomain with constraints");
 		auto inner = BindExpression(reinterpret_cast<::Node *>(ctd->arg));
 		if (!inner)
@@ -1293,7 +1306,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				sub_q->havingQual == nullptr &&
 				sub_q->limitOffset == nullptr &&
 				sub_q->rowMarks == NIL &&
-				!sub_q->hasGroupRTE)
+				!pg_yaap_compat_query_has_group_rte(sub_q))
 			{
 				bool limit_simplifiable = true;
 				if (sub_q->limitCount != nullptr)

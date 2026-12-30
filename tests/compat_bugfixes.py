@@ -505,9 +505,12 @@ def test_bug3():
 
 
 def test_bug4():
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Underscore digit separators in numeric strings were introduced in PostgreSQL 16.
+    num_12_2_ids = '(1, 2, 3, 4, 5, 6, 10)' if pg_ver >= 160000 else '(1, 2, 4, 5, 6, 10)'
     assert_parity(
         'bug4_scientific_and_underscores_num_12_2',
-        'SELECT id, txt::numeric(12, 2) FROM t_num_parse WHERE id IN (1, 2, 3, 4, 5, 6, 10) ORDER BY id;',
+        f'SELECT id, txt::numeric(12, 2) FROM t_num_parse WHERE id IN {num_12_2_ids} ORDER BY id;',
         expect_yaap=True,
     )
     assert_parity(
@@ -529,11 +532,12 @@ def test_bug4():
         if actual != expected_18_3:
             raise AssertionError(f'bug4_unconstrained_numeric mismatch:\n{actual}\nvs\n{expected_18_3}')
     print('[PASS] bug4_unconstrained_numeric_scale_18_3', flush=True)
-    assert_parity(
-        'bug4_exponent_underscores_num_20_2',
-        'SELECT id, txt::numeric(20, 2) FROM t_num_parse WHERE id = 9;',
-        expect_yaap=True,
-    )
+    if pg_ver >= 160000:
+        assert_parity(
+            'bug4_exponent_underscores_num_20_2',
+            'SELECT id, txt::numeric(20, 2) FROM t_num_parse WHERE id = 9;',
+            expect_yaap=True,
+        )
     assert_error(
         'bug4_exponent_overflow_error',
         "SELECT (CASE WHEN id > 0 THEN '0e99999999999' END)::numeric FROM t_num_parse WHERE id = 1;",
@@ -1128,22 +1132,36 @@ INSERT INTO t_int_bool_cast VALUES
   (10, '+_1', 'yesno'),
   (11, '1_0', NULL);
 """)
-    assert_parity(
-        'bug18_valid_int_underscores_and_bool_prefixes',
-        'SELECT id, s_int::int4, s_int::int8, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'bug18_valid_int2_underscores',
-        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id IN (1, 3, 4, 5, 6) ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_error(
-        'bug18_int2_underscore_overflow',
-        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id = 2;',
-        'out of range',
-        expect_yaap=True,
-    )
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Underscore digit separators in integer strings were introduced in PostgreSQL 16.
+    if pg_ver >= 160000:
+        assert_parity(
+            'bug18_valid_int_underscores_and_bool_prefixes',
+            'SELECT id, s_int::int4, s_int::int8, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'bug18_valid_int2_underscores',
+            'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id IN (1, 3, 4, 5, 6) ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_error(
+            'bug18_int2_underscore_overflow',
+            'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id = 2;',
+            'out of range',
+            expect_yaap=True,
+        )
+    else:
+        assert_parity(
+            'bug18_valid_int_and_bool_prefixes_pg15',
+            'SELECT id, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'bug18_valid_int_no_underscore_pg15',
+            'SELECT id, s_int::int4, s_int::int8, s_int::int2 FROM t_int_bool_cast WHERE id = 6;',
+            expect_yaap=True,
+        )
     for bad_id in (7, 8, 9, 10):
         assert_error(
             f'bug18_invalid_int_underscore_{bad_id}',
@@ -1960,16 +1978,19 @@ ANALYZE rv_r2_inf;
     )
 
     # Finding 6: 0x/0o/0b integer text literals, IntTargetTypeName errors, extract whitespace trim
-    assert_parity(
-        'rv6_non_decimal_int4_literals',
-        'SELECT id, s::int4 FROM rv_int_txt WHERE id BETWEEN 1 AND 5 ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'rv6_non_decimal_int2_min_literal',
-        'SELECT id, s::int2 FROM rv_int_txt WHERE id = 5;',
-        expect_yaap=True,
-    )
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Non-decimal integer literals (0x/0o/0b) in int input functions were introduced in PostgreSQL 16.
+    if pg_ver >= 160000:
+        assert_parity(
+            'rv6_non_decimal_int4_literals',
+            'SELECT id, s::int4 FROM rv_int_txt WHERE id BETWEEN 1 AND 5 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'rv6_non_decimal_int2_min_literal',
+            'SELECT id, s::int2 FROM rv_int_txt WHERE id = 5;',
+            expect_yaap=True,
+        )
     assert_error(
         'rv6_int2_hex_overflow_err',
         'SELECT s::int2 FROM rv_int_txt WHERE id = 6;',
@@ -3431,25 +3452,55 @@ ANALYZE r49517_big;
     # 3. Cluster 3 & 4 (#86 49120f7dd418, 1eafe9088c66):
     #    - Plan-time eval_const_expressions error over empty table delegates cleanly to PG;
     #    - runtime_derived NULL (from CASE / NOT NULL Var) and NULLIF equality must NOT erase throwing args.
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    const_bad_flags = (
+        'CAST(pg_catalog.icu_unicode_version() AS text)'
+        if server_version_num >= 170000
+        else "pg_catalog.repeat('x', 2)"
+    )
     assert_error(
         'run49517828515_plan_time_const_eval_error_on_empty_table',
         'SELECT 1 FROM r49517_empty '
-        'WHERE pg_catalog.numrange(NULL, NULL, CAST(pg_catalog.icu_unicode_version() AS text)) '
+        f'WHERE pg_catalog.numrange(NULL, NULL, {const_bad_flags}) '
         '      <@ pg_catalog.nummultirange();',
         'invalid range bound flags',
         expect_yaap=None,
         workers_list=(1, 2),
     )
-    assert_error(
-        'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
+    nullif_not_null_sql = (
         'SELECT NULLIF('
         '  CASE WHEN r.id IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
         '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
-        ') FROM r49517_base r;',
-        'invalid range bound flags',
-        expect_yaap=True,
-        workers_list=(1, 2),
+        ') FROM r49517_base r;'
     )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on NOT NULL r.id inside eval_const_expressions(),
+        # simplifying CASE -> Const(NULL) and NULLIF(Const(NULL), non-volatile rhs) -> Const(NULL).
+        assert_parity(
+            'run49517828515_nullif_not_null_case_folds_on_pg19',
+            nullif_not_null_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        # Runtime-derived NULL (nullable r.grp) must still preserve throwing rhs on PG 19.
+        assert_error(
+            'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
+            'SELECT NULLIF('
+            '  CASE WHEN r.grp IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
+            '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
+            ') FROM r49517_base r;',
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    else:
+        assert_error(
+            'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
+            nullif_not_null_sql,
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
     assert_error(
         'run49517828515_runtime_case_null_preserves_throwing_lhs',
         'SELECT NULL FROM r49517_base r '
@@ -3646,7 +3697,7 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    for qname, qsql in (
+    const_err_cases = [
         (
             'run49517828515_rv_plan_time_const_error_before_and_false',
             "SELECT 1 FROM r49517_empty WHERE (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
@@ -3661,11 +3712,27 @@ ANALYZE r49517_big;
             'run49517828515_rv_plan_time_const_error_behind_self_contradiction',
             "SELECT 1 FROM r49517_empty r WHERE (r.id < r.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
         ),
-        (
+    ]
+    not_null_is_null_sql = (
+        "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);"
+    )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on NOT NULL columns inside eval_const_expressions(),
+        # short-circuiting the trailing constant range error to 0 rows.
+        assert_parity(
             'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
-            "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
-        ),
-    ):
+            not_null_is_null_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    else:
+        const_err_cases.append(
+            (
+                'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
+                not_null_is_null_sql,
+            )
+        )
+    for qname, qsql in const_err_cases:
         pg_c_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
         if pg_c_err.returncode == 0 or 'range lower bound' not in pg_c_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_c_err.stderr}')
@@ -3708,9 +3775,12 @@ ANALYZE r49517_big;
             f'  AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
         ),
     ):
-        pg_nn_acl = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
-        if pg_nn_acl.returncode == 0 or 'permission denied for function' not in pg_nn_acl.stderr.lower():
-            raise AssertionError(f'{qname} PG baseline ACL check failed:\n{pg_nn_acl.stderr}')
+        # On PG 19+, eval_const_expressions() folds (CASE WHEN r.id IS NOT NULL THEN FALSE ELSE TRUE END)
+        # to FALSE and drops the sibling qual before ExecInitExpr; YAAP still enforces ACL uniformly (Invariant #8).
+        if server_version_num < 190000 or qname != 'run49517828515_rv_case_folded_not_null_false_preserves_no_exec_acl':
+            pg_nn_acl = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+            if pg_nn_acl.returncode == 0 or 'permission denied for function' not in pg_nn_acl.stderr.lower():
+                raise AssertionError(f'{qname} PG baseline ACL check failed:\n{pg_nn_acl.stderr}')
         assert_error(
             qname,
             qsql,
@@ -4155,21 +4225,62 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
             'invalid range bound flags',
             True,
         ),
-        (
-            'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
-            'SELECT NULL AS c0 FROM r49589_nn '
-            'WHERE id IS NULL AND EXISTS ('
-            '  SELECT 1 FROM r49589_one '
-            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
-            ');',
-            'invalid interval typmod',
-            None,
-        ),
     ):
         pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
         if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
         assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    nn_subquery_typmod_sql = (
+        'SELECT NULL AS c0 FROM r49589_nn '
+        'WHERE id IS NULL AND EXISTS ('
+        '  SELECT 1 FROM r49589_one '
+        '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+        ');'
+    )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on PRIMARY KEY id to FALSE in eval_const_expressions(),
+        # pruning the trailing EXISTS subquery before its prosupport typmod check runs.
+        assert_parity(
+            'r49589_not_null_is_null_folds_subquery_on_pg19',
+            nn_subquery_typmod_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        # Non-const-folded contradiction (id < id) still preserves subquery prosupport typmod error on PG 19.
+        rt_subquery_typmod_sql = (
+            'SELECT NULL AS c0 FROM r49589_nn '
+            'WHERE id < id AND EXISTS ('
+            '  SELECT 1 FROM r49589_one '
+            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+            ');'
+        )
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + rt_subquery_typmod_sql)
+        if pg_err.returncode == 0 or 'invalid interval typmod' not in pg_err.stderr.lower():
+            raise AssertionError(
+                f'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error PG baseline mismatch:\n{pg_err.stderr}'
+            )
+        assert_error(
+            'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error',
+            rt_subquery_typmod_sql,
+            'invalid interval typmod',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+    else:
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + nn_subquery_typmod_sql)
+        if pg_err.returncode == 0 or 'invalid interval typmod' not in pg_err.stderr.lower():
+            raise AssertionError(
+                f'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error PG baseline did not raise invalid interval typmod:\n{pg_err.stderr}'
+            )
+        assert_error(
+            'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
+            nn_subquery_typmod_sql,
+            'invalid interval typmod',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
     # Unreferenced non-throwing LOGICAL_WINDOW over statically-empty FROM prunes cleanly
     # without emulating PG 18 WindowAgg pull-up barrier quirks.
     for w in (1, 2):

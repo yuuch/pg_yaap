@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_postgres.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -64,49 +65,39 @@ public:
 
 	static void operator delete(void *ptr) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 	static void operator delete(void *ptr, std::size_t) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 	static void operator delete(void *ptr, std::align_val_t) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 	static void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 	static void operator delete(void *ptr, MemoryContext) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 	static void operator delete(void *ptr, std::align_val_t, MemoryContext) noexcept
 	{
-		if (ptr != nullptr)
-			pfree(ptr);
+		pg_yaap_compat_free_aligned(ptr);
 	}
 
 private:
 	static void *AllocInContext(MemoryContext mcxt, std::size_t size, std::size_t align)
 	{
 		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
-		void *ptr = nullptr;
-		if (align > MAXIMUM_ALIGNOF)
-			ptr = MemoryContextAllocAligned(mcxt, size, align, flags);
-		else
-			ptr = MemoryContextAllocExtended(mcxt, size, flags);
+		void *ptr = pg_yaap_compat_alloc_aligned(mcxt, size, align, flags);
 		if (ptr == nullptr)
 			throw std::bad_alloc();
 		return ptr;
@@ -149,7 +140,7 @@ public:
 		const int flags = MCXT_ALLOC_NO_OOM | ((bytes > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
 		void *ptr = nullptr;
 		if constexpr (alignof(T) > MAXIMUM_ALIGNOF)
-			ptr = MemoryContextAllocAligned(mcxt, bytes, alignof(T), flags);
+			ptr = pg_yaap_compat_alloc_aligned(mcxt, bytes, alignof(T), flags);
 		else
 			ptr = MemoryContextAllocExtended(mcxt, bytes, flags);
 		if (ptr == nullptr)
@@ -160,7 +151,12 @@ public:
 	void deallocate(T *ptr, std::size_t) noexcept
 	{
 		if (ptr != nullptr)
-			pfree(ptr);
+		{
+			if constexpr (alignof(T) > MAXIMUM_ALIGNOF)
+				pg_yaap_compat_free_aligned(ptr);
+			else
+				pfree(ptr);
+		}
 	}
 
 	MemoryContext context() const noexcept { return context_; }

@@ -2,6 +2,7 @@
 
 #include "core/vector/data_chunk.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_postgres.h"
 
 #include <new>
 
@@ -26,14 +27,13 @@ PgChunkAllocatorOps() noexcept
 			int flags = MCXT_ALLOC_NO_OOM | (zero ? MCXT_ALLOC_ZERO : 0);
 			if (bytes > MaxAllocSize)
 				flags |= MCXT_ALLOC_HUGE;
-			void *ptr = MemoryContextAllocAligned(mcxt, bytes, alignment, flags);
+			void *ptr = pg_yaap_compat_alloc_aligned(mcxt, bytes, alignment, flags);
 			if (ptr == nullptr)
 				throw std::bad_alloc();
 			return ptr;
 		},
 		[](void *, void *ptr) noexcept {
-			if (ptr != nullptr)
-				pfree(ptr);
+			pg_yaap_compat_free_aligned(ptr);
 		},
 	};
 	return kOps;

@@ -5,7 +5,6 @@ extern "C" {
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
-#include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -17,7 +16,6 @@ extern "C" {
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
 #include "utils/varlena.h"
-#include "varatt.h"
 #include "postgres/compat/pg_compat.h"
 }
 
@@ -615,35 +613,6 @@ PgEdgeCodec::WindowKeyInRangeInterval(Oid key_type_oid,
 				"pg_yaap: unsupported interval RANGE window key type OID " + std::to_string(key_type_oid),
 				ERRCODE_FEATURE_NOT_SUPPORTED);
 	}
-}
-
-bool
-PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
-								   Oid target_type,
-								   int32 typmod,
-								   Datum &out)
-{
-	if (cstr == nullptr || !OidIsValid(target_type))
-		return false;
-	Datum converted = 0;
-	const bool ok = InvokePgKernelCall([&]() {
-		Oid input_func = InvalidOid;
-		Oid ioparam = InvalidOid;
-		getTypeInputInfo(target_type, &input_func, &ioparam);
-		FmgrInfo flinfo;
-		fmgr_info(input_func, &flinfo);
-		ErrorSaveContext escontext{};
-		escontext.type = T_ErrorSaveContext;
-		return InputFunctionCallSafe(&flinfo,
-									 const_cast<char *>(cstr),
-									 ioparam,
-									 typmod,
-									 reinterpret_cast<Node *>(&escontext),
-									 &converted);
-	});
-	if (ok)
-		out = converted;
-	return ok;
 }
 
 bool
@@ -1892,7 +1861,7 @@ DecodeStringPayload(const PgColumnCodecSpec &spec,
 		}
 		case PgCodecKind::kFixedPassThrough:
 		{
-			out_ptr = DatumGetPointer(datum);
+			out_ptr = static_cast<const char *>(DatumGetPointer(datum));
 			out_len = spec.fixed_len;
 			return;
 		}
@@ -2529,7 +2498,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		{
 			const uint16_t flen = (codec.fixed_len > 0) ? codec.fixed_len : lt.fixed_byte_len;
 			if (flen > 0)
-				out_val.SetRawBytes(std::string(DatumGetPointer(value), flen));
+				out_val.SetRawBytes(std::string(static_cast<const char *>(DatumGetPointer(value)), flen));
 			return true;
 		}
 		case LogicalTypeId::EXTERNAL:
@@ -2554,7 +2523,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 			}
 			else if (codec.kind == PgCodecKind::kFixedPassThrough)
 			{
-				out_val.SetRawBytes(std::string(DatumGetPointer(value), codec.fixed_len));
+				out_val.SetRawBytes(std::string(static_cast<const char *>(DatumGetPointer(value)), codec.fixed_len));
 			}
 			else if (codec.kind == PgCodecKind::kVarlenaPassThrough)
 			{

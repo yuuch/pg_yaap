@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,18 +19,29 @@ BASE = [PSQL, '-X', '-qAt', '-v', 'ON_ERROR_STOP=1']
 def sql(statement):
     return subprocess.run(BASE, input=statement, text=True, capture_output=True, check=True).stdout.strip()
 
-def compile_helper(output):
-    include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
+def detect_dlsuffix(include_dir):
+    pg_config_h = Path(include_dir) / 'pg_config.h'
+    if pg_config_h.is_file():
+        m = re.search(r'^#define\s+DLSUFFIX\s+"([^"]+)"',
+                      pg_config_h.read_text(encoding='utf-8', errors='replace'),
+                      re.MULTILINE)
+        if m:
+            return m.group(1)
+    return '.dylib' if sys.platform == 'darwin' else '.so'
+
+def compile_helper(output, include):
+    cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     cc = os.environ.get('CC', 'cc')
     flags = ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared', '-fPIC']
-    subprocess.run([cc, *flags, '-I' + include, '-o', str(output),
+    subprocess.run([cc, *flags, '-I' + include, *cppflags, '-o', str(output),
                     str(ROOT / 'tests/snapshot_mismatch_helper.c')], check=True)
 
 def main():
+    include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
     with tempfile.TemporaryDirectory(prefix='yaap-snapshot-') as tempdir:
         tmp = Path(tempdir)
-        helper = tmp / ('helper.dylib' if sys.platform == 'darwin' else 'helper.so')
-        compile_helper(helper)
+        helper = tmp / ('helper' + detect_dlsuffix(include))
+        compile_helper(helper, include)
         sql(f"CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.items (id int); "
             f"INSERT INTO {SCHEMA}.items SELECT generate_series(1,10000); "
             f"CREATE FUNCTION {SCHEMA}.run(text, boolean, text, text) RETURNS bigint AS '{helper}', "

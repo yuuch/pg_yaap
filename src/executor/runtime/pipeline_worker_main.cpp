@@ -10,7 +10,8 @@ extern "C" {
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "tcop/tcopprot.h"
-#include "pgstat.h"  // IWYU pragma: keep
+#include "pgstat.h"
+#include "utils/wait_event.h"  // IWYU pragma: keep
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm.h"
@@ -180,7 +181,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	                                                 ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(worker_mcxt);
 	if (wait_event_extension == 0)
-		wait_event_extension = WaitEventExtensionNew("pg_yaap worker");
+		wait_event_extension = pg_yaap_compat_wait_event_extension_new("pg_yaap worker");
 
 	{
 		/* This thread reports and reads the query's special NUMERIC values

@@ -35,6 +35,7 @@ extern "C" {
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_chunk_allocator.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
@@ -595,7 +596,8 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64
 				if (!OidIsValid(obj_oid) || obj_oid < static_cast<Oid>(FirstUnpinnedObjectId))
 					return;
 				yaap::postgres::InvokePgKernelCall([&]() {
-					const uint32 hash_val = GetSysCacheHashValue1(cache_id, ObjectIdGetDatum(obj_oid));
+					const uint32 hash_val = GetSysCacheHashValue1(
+						pg_yaap_compat_syscache_id(cache_id), ObjectIdGetDatum(obj_oid));
 					ListCell *ic = nullptr;
 					foreach(ic, plannedstmt->invalItems)
 					{
@@ -676,10 +678,10 @@ pg_yaap_check_explain_table_permissions(Query *parse)
 		MemoryContextSwitchTo(tmp_mcxt);
 		PlannedStmt *dummy = makeNode(PlannedStmt);
 		dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
-		dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
+		pg_yaap_compat_copy_query_perminfos(dummy, parse);
 		pg_yaap_flatten_subquery_permissions(parse, dummy);
 		MemoryContextSwitchTo(old_mcxt);
-		(void) ExecCheckPermissions(dummy->rtable, dummy->permInfos, true);
+		(void) PG_YAAP_EXEC_CHECK_PERMISSIONS(dummy, true);
 	}
 	PG_CATCH();
 	{

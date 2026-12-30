@@ -4,6 +4,7 @@ extern "C" {
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "access/tableam.h"
 #include "catalog/pg_am_d.h"
 #include "storage/bufmgr.h"
@@ -985,7 +986,7 @@ PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(
 		}
 
 		TupleDesc tupdesc = RelationGetDescr(rel);
-		TableScanDesc sdesc = table_beginscan(rel, SnapshotAny, 0, nullptr);
+		TableScanDesc sdesc = pg_yaap_compat_table_beginscan(rel, SnapshotAny, 0, nullptr);
 		bool exceeds = false;
 		uint32_t seen = 0;
 		HeapTuple htup = nullptr;

@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 /*
  * Unit tests for Execution Trace & Cross-Platform Profiling (BASIC + DETAIL):
  *   - Struct size/alignment contracts (64B YaapTraceEvent, cache-line header)
@@ -81,7 +82,9 @@ AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
 {
 	return nullptr;
 }
+#if PG_VERSION_NUM >= 160000
 MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
+#endif
 void MemoryContextSetParent(MemoryContext, MemoryContext) {}
 void MemoryContextDelete(MemoryContext) {}
 void FreeErrorData(ErrorData *edata) { std::free(edata); }
@@ -112,7 +115,7 @@ dsa_allocate_extended(dsa_area *, size_t size, int flags)
 				return InvalidDsaPointer;
 			std::abort();
 		}
-		if (pg_atomic_compare_exchange_u64(&hdr->offset, &cur, cur + aligned))
+		if (pg_yaap_atomic_compare_exchange_u64(&hdr->offset, &cur, cur + aligned))
 			break;
 	}
 	if (flags & DSA_ALLOC_ZERO)
@@ -189,8 +192,15 @@ pg_snprintf(char *str, size_t count, const char *fmt, ...)
 }
 
 void
+#if PG_VERSION_NUM >= 160000
 ExceptionalCondition(const char *cond, const char *file, int line)
+#else
+ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line)
+#endif
 {
+#if PG_VERSION_NUM < 160000
+	(void) errorType;
+#endif
 	::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
 	std::abort();
 }

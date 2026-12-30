@@ -170,14 +170,20 @@ check_zero_matches \
   src/ tests/
 
 check_zero_matches \
-  "PG_VERSION_NUM and fmgroids.h are restricted to lower src/postgres/ (excluding extension/)" \
-  "(PG_VERSION_NUM|fmgroids\.h)" \
+  "PG_VERSION_NUM is restricted strictly to src/postgres/compat/" \
+  "PG_VERSION_NUM" \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/compat/**' src/
+
+check_zero_matches \
+  "fmgroids.h is restricted to lower src/postgres/ (excluding extension/)" \
+  "fmgroids\.h" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/**' src/
 
 check_zero_matches \
-  "PG_VERSION_NUM and fmgroids.h are not allowed in src/postgres/extension/" \
-  "(PG_VERSION_NUM|fmgroids\.h)" \
+  "fmgroids.h is not allowed in src/postgres/extension/" \
+  "fmgroids\.h" \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/extension/
 
@@ -207,11 +213,12 @@ check_zero_matches \
   src/postgres/extension/
 
 check_zero_matches \
-  "HeapScanDesc internal rs_* fields are restricted to physical heap scan operators (exec_seq_scan* / exec_bitmap_heap_scan.cpp)" \
+  "HeapScanDesc internal rs_* fields are restricted to physical heap scan operators (exec_seq_scan* / exec_bitmap_heap_scan.cpp / pg_scan_compat.h)" \
   "\brs_(cbuf|vistuples|read_stream)\b" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/operators/scan/exec_seq_scan*' \
   --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
+  --glob '!src/postgres/compat/pg_scan_compat.h' \
   src/
 
 check_zero_matches \
@@ -868,6 +875,7 @@ RUNTIME_ALLOWED_PG_HEADERS = {
     "postgres.h",
     "postgres/compat/pg_chunk_allocator.hpp",
     "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/compat/pg_dsm_compat.h",
     "postgres/compat/pg_yaap_postgres.h",
     "postmaster/bgworker.h",
     "storage/dsm.h",
@@ -935,6 +943,8 @@ EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres/compat/pg_chunk_allocator.hpp",
     "postgres/compat/pg_compat.h",
     "postgres/compat/pg_cpp_guard.hpp",
+    "postgres/compat/pg_scan_compat.h",
+    "postgres/compat/pg_tupdesc_compat.h",
     "postgres/types/pg_edge_codec.hpp",
     "postgres/types/pg_numeric_layout.h",
     "stdbool.h",

@@ -312,7 +312,7 @@ pg_yaap_mark_cte_visited(YaapQueryTreeProfile *profile, const CommonTableExpr *c
 		profile->inline_visited_ctes[profile->num_inline_visited_ctes++] = cte;
 	else
 		profile->extra_visited_ctes = lappend(profile->extra_visited_ctes,
-											  unconstify(CommonTableExpr *, cte));
+											  const_cast<CommonTableExpr *>(cte));
 	return false;
 }
 
@@ -453,7 +453,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 			q->groupClause != NIL ||
 			q->groupingSets != NIL ||
 			q->havingQual != NULL ||
-			q->hasGroupRTE ||
+			pg_yaap_compat_query_has_group_rte(q) ||
 			q->hasWindowFuncs ||
 			q->windowClause != NIL ||
 			q->distinctClause != NIL ||
@@ -473,12 +473,12 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 		this_scope.query = q;
 		this_scope.parent = saved_scope;
 		profile->current_scope = &this_scope;
-		stop = query_tree_walker((Query *) q,
-								 pg_yaap_profile_query_tree_walker,
-								 context,
-								 QTW_IGNORE_RANGE_TABLE |
-								 QTW_IGNORE_CTE_SUBQUERIES |
-								 QTW_IGNORE_JOINALIASES);
+		stop = PG_YAAP_QUERY_TREE_WALKER((Query *) q,
+										 pg_yaap_profile_query_tree_walker,
+										 context,
+										 QTW_IGNORE_RANGE_TABLE |
+										 QTW_IGNORE_CTE_SUBQUERIES |
+										 QTW_IGNORE_JOINALIASES);
 		profile->current_scope = saved_scope;
 		return stop;
 	}
@@ -574,7 +574,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 	if (IsA(node, JoinExpr))
 	{
 		profile->has_olap_feature = true;
-		return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+		return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_profile_query_tree_walker, context);
 	}
 
 	if (IsA(node, SubLink))
@@ -594,7 +594,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 	if (IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, GroupingFunc))
 		profile->has_olap_feature = true;
 
-	return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_profile_query_tree_walker, context);
 }
 
 extern "C" bool
@@ -614,7 +614,7 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 		{
 			yaap::postgres::ScopedPgListRef extra_ctes_guard(profile.extra_visited_ctes);
 			yaap::postgres::InvokePgKernelCall([&]() {
-				(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
+				(void) pg_yaap_profile_query_tree_walker((Node *) const_cast<Query *>(parse), &profile);
 			});
 		}
 

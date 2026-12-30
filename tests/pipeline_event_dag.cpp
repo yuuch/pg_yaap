@@ -88,7 +88,9 @@ char *pstrdup(const char *in) {
 }
 void pfree(void *ptr) { std::free(ptr); }
 MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size) { return nullptr; }
+#if PG_VERSION_NUM >= 160000
 MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
+#endif
 void MemoryContextSetParent(MemoryContext, MemoryContext) {}
 void MemoryContextDelete(MemoryContext) {}
 ErrorData *CopyErrorData(void) { return nullptr; }
@@ -162,7 +164,12 @@ void SetLatch(Latch *latch) {
 #undef vfprintf
 #undef vsnprintf
 
+#if PG_VERSION_NUM >= 160000
 void ExceptionalCondition(const char *cond, const char *file, int line) {
+#else
+void ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line) {
+    (void) errorType;
+#endif
     ::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
     std::abort();
 }

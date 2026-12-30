@@ -62,13 +62,21 @@ yaap_test_snapshot_mismatch(PG_FUNCTION_ARGS)
         elog(ERROR, "snapshot test failed to create distinct snapshots");
     raw = pg_parse_query(sql);
     queries = pg_analyze_and_rewrite_fixedparams(linitial_node(RawStmt, raw), sql, NULL, 0, NULL);
+#if PG_VERSION_NUM >= 190000
+    plan = pg_plan_query(linitial_node(Query, queries), sql, CURSOR_OPT_PARALLEL_OK, NULL, NULL);
+#else
     plan = pg_plan_query(linitial_node(Query, queries), sql, CURSOR_OPT_PARALLEL_OK, NULL);
+#endif
     if (PG_GETARG_BOOL(1) && (!IsA(plan->planTree, CustomScan) ||
         strcmp(((CustomScan *) plan->planTree)->methods->CustomName, "YaapPlan") != 0))
         elog(ERROR, "snapshot test expected YAAP CustomScan");
     query_desc = CreateQueryDesc(plan, sql, old_snapshot, InvalidSnapshot, &receiver.pub, NULL, NULL, 0);
     ExecutorStart(query_desc, 0);
+#if PG_VERSION_NUM >= 180000
     ExecutorRun(query_desc, ForwardScanDirection, 0);
+#else
+    ExecutorRun(query_desc, ForwardScanDirection, 0, true);
+#endif
     ExecutorFinish(query_desc);
     ExecutorEnd(query_desc);
     FreeQueryDesc(query_desc);

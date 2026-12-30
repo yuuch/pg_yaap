@@ -31,7 +31,11 @@ extern "C" void SetLatch(Latch *latch) {
         }
     }
 }
+#if PG_VERSION_NUM >= 160000
 extern "C" void ExceptionalCondition(const char *, const char *, int) { abort(); }
+#else
+extern "C" void ExceptionalCondition(const char *, const char *, const char *, int) { abort(); }
+#endif
 extern "C" bool errstart_cold(int, const char *) { abort(); }
 extern "C" int errmsg_internal(const char *, ...) { abort(); }
 extern "C" void errfinish(const char *, int, const char *) { abort(); }

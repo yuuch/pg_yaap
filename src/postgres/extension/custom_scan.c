@@ -1,8 +1,7 @@
 #include "postgres.h"
 
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
+#include "postgres/compat/pg_explain_compat.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "executor/tstoreReceiver.h"
@@ -532,12 +531,9 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	plan->custom_relids = NULL;
 	plan->methods = &yaap_plan_scan_methods;
 	result->planTree = &plan->scan.plan;
-	result->partPruneInfos = NIL;
 	result->rtable = copyObject(parse->rtable);
-	result->unprunableRelids = NULL;
-	result->permInfos = copyObject(parse->rteperminfos);
+	pg_yaap_compat_copy_query_perminfos(result, parse);
 	pg_yaap_flatten_subquery_permissions(parse, result);
-	result->resultRelations = NIL;
 	result->appendRelations = NIL;
 	result->subplans = NIL;
 	result->rewindPlanIDs = NULL;
@@ -557,10 +553,11 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 							 PgYaapQueryState *state,
 							 ScanDirection direction,
 							 uint64 count,
+							 bool execute_once,
 							 ExecutorRun_hook_type prev_exec_run)
 {
 	DestReceiver *original = queryDesc->dest;
-	Instrumentation *instrument = queryDesc->planstate->instrument;
+	PG_YAAP_NODE_INSTRUMENTATION *instrument = queryDesc->planstate->instrument;
 	YaapScanState *scan;
 	YaapCountingReceiver receiver = {{0}, original, 0};
 	MemoryContext oldcontext;
@@ -577,7 +574,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 		scan->stream_direct = (count == 0 && direction == ForwardScanDirection);
 		PG_TRY();
 		{
-			prev_exec_run(queryDesc, direction, count);
+			PG_YAAP_CALL_EXECUTOR_RUN(prev_exec_run, queryDesc, direction, count, execute_once);
 		}
 		PG_CATCH();
 		{
@@ -603,8 +600,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 	queryDesc->estate->es_processed = 0;
 	PG_TRY();
 	{
-		if (queryDesc->totaltime != NULL)
-			InstrStartNode(queryDesc->totaltime);
+		PG_YAAP_QUERY_INSTR_START(queryDesc);
 		if (instrument != NULL && direction != NoMovementScanDirection)
 			InstrStartNode(instrument);
 
@@ -650,9 +646,8 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 		if (instrument != NULL && direction != NoMovementScanDirection)
 			InstrStopNode(instrument, (double) receiver.rows);
 		queryDesc->estate->es_processed = receiver.rows;
-		queryDesc->estate->es_total_processed += receiver.rows;
-		if (queryDesc->totaltime != NULL)
-			InstrStopNode(queryDesc->totaltime, (double) receiver.rows);
+		PG_YAAP_ESTATE_ADD_TOTAL_PROCESSED(queryDesc->estate, receiver.rows);
+		PG_YAAP_QUERY_INSTR_STOP(queryDesc, (double) receiver.rows);
 	}
 	PG_CATCH();
 	{

@@ -3,13 +3,13 @@ extern "C" {
 
 #include "access/htup_details.h"
 #include "access/tupdesc_details.h"
-#include "access/tupmacs.h"
+#include "postgres/compat/pg_tupdesc_compat.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "vector/llvmjit_deform_datachunk.h"
@@ -23,6 +23,7 @@ extern "C" {
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 #include "common/exec_runtime_config.hpp"
 #include "common/memory.hpp"
@@ -526,7 +527,8 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	PgString chosen_path = MakeJitCacheString();
 	for (const auto &cand : candidates)
 	{
-		if (pg_file_exists(cand.c_str()))
+		struct stat st;
+		if (stat(cand.c_str(), &st) == 0)
 		{
 			chosen_path = cand;
 			break;
@@ -663,7 +665,7 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 	}
 	for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
 	{
-		CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc, att_index);
 		if (att->attlen == -2 || att->attlen < -1 || att->attlen == 0)
 		{
 			if (failure_reason != nullptr)
@@ -674,7 +676,7 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 	for (int i = 0; i < program->ntargets; i++)
 	{
 		const DeformTarget &target = program->targets[i];
-		CompactAttribute *att = TupleDescCompactAttr(desc, target.att_index);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc, target.att_index);
 
 		if (i > 0 && program->targets[i - 1].att_index > target.att_index)
 		{
@@ -722,11 +724,11 @@ build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
 		key.atts.reserve(static_cast<size_t>(program->last_att_index + 1));
 		for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
 		{
-			CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+			PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc, att_index);
 			key.atts.push_back(YaapJitAttMeta{
 				static_cast<int16_t>(att->attlen),
-				static_cast<uint8_t>(att->attalignby),
-				static_cast<uint8_t>(att->attnullability != ATTNULLABLE_VALID ? 1 : 0),
+				static_cast<uint8_t>(pg_yaap_attr_alignby(att)),
+				static_cast<uint8_t>(!pg_yaap_attr_is_notnull(att) ? 1 : 0),
 				static_cast<uint8_t>(att->attisdropped ? 1 : 0)
 			});
 		}

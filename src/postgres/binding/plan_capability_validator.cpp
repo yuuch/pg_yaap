@@ -189,7 +189,7 @@ ValidatePgTableScanCatalog(const yaap::PhysicalTableScan &scan)
 		for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
 		{
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
-			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			if (attr->attisdropped || pg_yaap_compat_att_is_generated_virtual(attr))
 				continue;
 			++non_dropped;
 			if (static_cast<size_t>(attidx) >= scan.column_types.size())
@@ -217,7 +217,7 @@ ValidatePgTableScanCatalog(const yaap::PhysicalTableScan &scan)
 			if (proj.index >= static_cast<size_t>(tupdesc->natts))
 				return Reject("table scan projected column index out of range");
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(proj.index));
-			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			if (attr->attisdropped || pg_yaap_compat_att_is_generated_virtual(attr))
 				return Reject("table scan projected column index dropped or virtual generated");
 		}
 	}

@@ -107,7 +107,7 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
-		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
+		return !InvokePgKernelCall([dt = ctd->resulttype]() { return pg_yaap_compat_domain_has_constraints(dt); }) &&
 			   PgNodeIsImmutableConstTree(
 				   reinterpret_cast<const ::Node *>(ctd->arg),
 				   allow_builtin_stable,
@@ -409,7 +409,7 @@ EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 		return folded;
 	if (fn_oid >= FirstNormalObjectId)
 		return folded;
-	if (object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+	if (PG_YAAP_PROC_ACLCHECK(fn_oid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
 		return folded;
 
 	{
@@ -526,7 +526,7 @@ FoldConstTreeWithPgMutator(::Node *node, void *context)
 		}
 		node = pre;
 	}
-	::Node *mutated = expression_tree_mutator(node, FoldConstTreeWithPgMutator, context);
+	::Node *mutated = PG_YAAP_EXPR_TREE_MUTATOR(node, FoldConstTreeWithPgMutator, context);
 	if (!ctx->fits_128 || mutated == nullptr)
 		return nullptr;
 	::Node *folded = EvalShallowConstOrStableNode(mutated, ctx->allow_builtin_stable);
@@ -567,7 +567,7 @@ ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
 		(!allow_case_test && IsA(node, CaseTestExpr)) ||
 		IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, GroupingFunc))
 		return true;
-	return expression_tree_walker(node, ContainsPgRuntimeOrSublinkWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, ContainsPgRuntimeOrSublinkWalker, context);
 }
 
 bool
@@ -577,7 +577,7 @@ ContainsPgSubLinkOnlyWalker(::Node *node, void *context)
 		return false;
 	if (IsA(node, SubLink))
 		return true;
-	return expression_tree_walker(node, ContainsPgSubLinkOnlyWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, ContainsPgSubLinkOnlyWalker, context);
 }
 
 
@@ -646,7 +646,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
-		return !DomainHasConstraints(ctd->resulttype) &&
+		return !pg_yaap_compat_domain_has_constraints(ctd->resulttype) &&
 			   IsPgNodeGuaranteedPlanTimeNullRaw(
 				   reinterpret_cast<const ::Node *>(ctd->arg), depth + 1);
 	}
@@ -803,7 +803,7 @@ SubstTopCaseTestMutator(::Node *node, void *ctx)
 			SubstTopCaseTestMutator(reinterpret_cast<::Node *>(ce->arg), ctx));
 		return reinterpret_cast<::Node *>(ce);
 	}
-	return expression_tree_mutator(node, SubstTopCaseTestMutator, ctx);
+	return PG_YAAP_EXPR_TREE_MUTATOR(node, SubstTopCaseTestMutator, ctx);
 }
 
 bool

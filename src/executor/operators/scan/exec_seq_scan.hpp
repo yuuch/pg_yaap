@@ -6,7 +6,6 @@ extern "C" {
 #include "access/relscan.h"
 #include "executor/execdesc.h"
 #include "storage/block.h"
-#include "storage/read_stream.h"
 #include "utils/dsa.h"
 #include "utils/rel.h"
 }
@@ -89,7 +88,7 @@ public:
 
 	Relation        rel = nullptr;
 	HeapScanDesc    scan_desc = nullptr;
-	ReadStream     *read_stream = nullptr;
+	PgYaapSeqReader seq_reader{};
 	TupleDesc       scan_tupdesc = nullptr;
 	uint32          page_visible_index = 0;
 	bool            check_serializable = false;

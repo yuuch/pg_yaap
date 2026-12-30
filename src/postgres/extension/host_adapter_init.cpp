@@ -2,7 +2,7 @@ extern "C" {
 #include "postgres.h"
 #include "fmgr.h"
 #include "utils/elog.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "common/exec_host_ops.hpp"

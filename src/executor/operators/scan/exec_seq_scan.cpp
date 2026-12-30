@@ -11,7 +11,7 @@ extern "C" {
 #include "common/exec_runtime_config.hpp"
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
-#include "storage/read_stream.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "utils/elog.h"
 #include "utils/snapmgr.h"
 }
@@ -74,15 +74,15 @@ static bool
 LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 {
 	Assert(local.scan_desc != nullptr);
-	Assert(local.read_stream != nullptr);
+	Assert(pg_yaap_compat_seq_reader_is_active(&local.seq_reader));
 
 	ReleaseSeqScanPage(local);
 	if (PipelineCancelRequested(ctx))
 		return false;
-	local.scan_desc->rs_dir = ForwardScanDirection;
+	pg_yaap_compat_heapscan_set_forward(local.scan_desc);
 
 	local.scan_desc->rs_cbuf = yaap::postgres::InvokePgKernelCall([&]() {
-		return read_stream_next_buffer(local.read_stream, NULL);
+		return pg_yaap_compat_seq_reader_next_buffer(&local.seq_reader);
 	});
 
 	if (!BufferIsValid(local.scan_desc->rs_cbuf))
@@ -174,7 +174,7 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 				hashinput[0] = scan->rs_cblock;
 				hashinput[2] = local.sample_seed;
 				int kept = 0;
-				for (uint32 idx = 0; idx < scan->rs_ntuples; ++idx)
+				for (uint32 idx = 0; idx < static_cast<uint32>(scan->rs_ntuples); ++idx)
 				{
 					const OffsetNumber offnum = scan->rs_vistuples[idx];
 					hashinput[1] = offnum;
@@ -198,7 +198,7 @@ EnsureSeqScanPageLoaded(SeqScanLocalState &local, ExecCtx &ctx)
 	while (true)
 	{
 		if (BufferIsValid(local.scan_desc->rs_cbuf) &&
-			local.page_visible_index < local.scan_desc->rs_ntuples)
+			local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples))
 			return true;
 
 		if (!LoadNextSeqScanPage(local, ctx))
@@ -287,15 +287,11 @@ SeqScanLocalState::ResetPartitionState() noexcept
 	if (scan_desc != nullptr)
 	{
 		HeapScanDesc scan = scan_desc;
-		ReadStream *rs = read_stream;
+		PgYaapSeqReader reader = seq_reader;
 		scan_desc = nullptr;
-		read_stream = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([scan, rs]() {
-			if (rs != nullptr)
-			{
-				read_stream_end(rs);
-				scan->rs_read_stream = nullptr;
-			}
+		seq_reader = PgYaapSeqReader{};
+		yaap::postgres::InvokePgCleanupNoThrow([scan, reader]() mutable {
+			pg_yaap_compat_seq_reader_end(&reader);
 			heap_endscan((TableScanDesc) scan);
 		});
 	}
@@ -366,14 +362,15 @@ ExecSeqScan::OpenNextPartition(SeqScanLocalState &local,
 				(ParallelTableScanDesc) &states[idx].pbscan,
 				SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
 			if (local.scan_desc->rs_base.rs_parallel != nullptr)
-				InstallParallelSeqScanReadStream(local.scan_desc, local.rel,
+				InstallParallelSeqScanReadStream(local.seq_reader, local.scan_desc, local.rel,
 					local.read_stream_state, ctx.worker_index,
 					ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
-			local.read_stream = local.scan_desc->rs_read_stream;
+			else
+				pg_yaap_compat_seq_reader_attach_default(&local.seq_reader, local.scan_desc, local.rel);
 			local.check_serializable =
 				CheckForSerializableConflictOutNeeded(local.rel, GetActiveSnapshot());
 		});
-		if (local.read_stream == nullptr)
+		if (!pg_yaap_compat_seq_reader_is_active(&local.seq_reader))
 			YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream for partition");
 		local.page_visible_index = 0;
 		local.deform_programs_built = false;
@@ -544,14 +541,15 @@ ExecSeqScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 			global.shared != nullptr ? (ParallelTableScanDesc) &global.shared->pbscan : nullptr,
 			SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE | SO_ALLOW_STRAT);
 		if (local->scan_desc->rs_base.rs_parallel != nullptr)
-			InstallParallelSeqScanReadStream(local->scan_desc, local->rel,
+			InstallParallelSeqScanReadStream(local->seq_reader, local->scan_desc, local->rel,
 				local->read_stream_state, ctx.worker_index,
 				ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
-		local->read_stream = local->scan_desc->rs_read_stream;
+		else
+			pg_yaap_compat_seq_reader_attach_default(&local->seq_reader, local->scan_desc, local->rel);
 		local->check_serializable =
 			CheckForSerializableConflictOutNeeded(local->rel, GetActiveSnapshot());
 	});
-	if (local->read_stream == nullptr)
+	if (!pg_yaap_compat_seq_reader_is_active(&local->seq_reader))
 		YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream");
 	local->exhausted = (global.shared == nullptr || global.shared->total_blocks == 0);
 
@@ -1022,7 +1020,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			!local.exhausted &&
 			local.scan_desc != nullptr &&
 			BufferIsValid(local.scan_desc->rs_cbuf) &&
-			local.page_visible_index < local.scan_desc->rs_ntuples;
+			local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples);
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE || (out.count > 0 && has_unread_on_page))
 		{
 			if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)

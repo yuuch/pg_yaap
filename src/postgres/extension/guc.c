@@ -2,8 +2,7 @@
 
 #include "access/xact.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
+#include "postgres/compat/pg_explain_compat.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/guc.h"
@@ -309,7 +308,7 @@ pg_yaap_jit_warn_once_if_unavailable(void)
 
 PG_FUNCTION_INFO_V1(pg_yaap_jit_available);
 
-Datum
+PGDLLEXPORT Datum
 pg_yaap_jit_available(PG_FUNCTION_ARGS)
 {
 	const char *reason = NULL;

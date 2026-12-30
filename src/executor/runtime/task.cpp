@@ -302,7 +302,7 @@ RecordOpStatsShared(ExecCtx &ctx,
 		INSTR_TIME_SET_CURRENT(end);
 		INSTR_TIME_SUBTRACT(end, start);
 		pg_atomic_fetch_add_u64(&stats.elapsed_ns,
-		                        static_cast<uint64_t>(INSTR_TIME_GET_NANOSEC(end)));
+		                        static_cast<uint64_t>(PG_YAAP_INSTR_TIME_GET_NANOSEC(end)));
 	}
 }
 
@@ -326,7 +326,7 @@ RecordOpStatsLocal(ExecCtx &ctx,
 		instr_time end;
 		INSTR_TIME_SET_CURRENT(end);
 		INSTR_TIME_SUBTRACT(end, start);
-		delta.elapsed_ns += static_cast<uint64_t>(INSTR_TIME_GET_NANOSEC(end));
+		delta.elapsed_ns += static_cast<uint64_t>(PG_YAAP_INSTR_TIME_GET_NANOSEC(end));
 	}
 }
 

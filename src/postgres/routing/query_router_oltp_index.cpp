@@ -456,7 +456,7 @@ IsSelectiveIndexedOltpQuery(const Query *parse)
 	    parse->groupClause != NIL ||
 	    parse->groupingSets != NIL ||
 	    parse->havingQual != NULL ||
-	    parse->hasGroupRTE ||
+	    pg_yaap_compat_query_has_group_rte(parse) ||
 	    parse->hasWindowFuncs ||
 	    parse->windowClause != NIL ||
 	    parse->distinctClause != NIL ||

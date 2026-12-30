@@ -11982,6 +11982,61 @@ TestSqlsmithRun52562551095Remediation()
 		assert(PhysicalCapabilityValidator::Validate(phys).supported);
 	}
 
+	/* 5b. PG 19 r5197_issue228 shape: when bind-time NOT NULL NullTest folding
+	 *     eliminates the outer branch guard (has_branch_guard = false) and
+	 *     ConstantNullFolding folds away all remaining outer predicates inside
+	 *     a conditionless dependent JOIN_MARK, PushDownCorrelatedNode succeeds
+	 *     with lifted_filters.empty().  TryBuildPureOuterDelimMarkJoin must
+	 *     anchor the MARK hash join on a hashable exposed outer column via
+	 *     DELIM_GET (null_keys_match = true, LIMIT 1 on inner body) so
+	 *     PhysicalCapabilityValidator does not reject it for lacking an
+	 *     equi-join key. */
+	{
+		auto outer_a = make_int_get(46, "outer_a", 8, 1);
+		auto outer_r = make_int_get(47, "outer_r", 4, 1);
+		auto outer_cp = std::make_unique<LogicalCrossProduct>();
+		outer_cp->estimated_cardinality = 32;
+		outer_cp->children.push_back(std::move(outer_a));
+		outer_cp->children.push_back(std::move(outer_r));
+
+		auto inner_c = make_int_get(48, "inner_c", 200, 1);
+		auto inner_lim = std::make_unique<LogicalLimit>();
+		inner_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(20, "20"));
+		inner_lim->children.push_back(std::move(inner_c));
+
+		auto mj = std::make_unique<LogicalComparisonJoin>(JOIN_MARK, CorrelationMode::DEPENDENT);
+		mj->mark_index = TableIndex{49};
+		mj->correlated_columns = {ColumnBinding{TableIndex{46}, ProjectionIndex{0}}};
+		mj->any_join = true;
+		mj->children.push_back(std::move(outer_cp));
+		mj->children.push_back(std::move(inner_lim));
+
+		DecorrelateDependentJoin decorr;
+		bool changed = false;
+		auto out = decorr.Optimize(std::move(mj), &changed);
+		assert(changed);
+		assert(out != nullptr && out->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *res_mj = static_cast<const LogicalComparisonJoin *>(out.get());
+		assert(res_mj->join_type == JOIN_MARK);
+		assert(res_mj->IsDelim());
+		assert(res_mj->null_keys_match);
+		assert(res_mj->correlated_columns.size() == 1);
+		assert(res_mj->correlated_columns[0].table_index.index == 46);
+		assert(res_mj->conditions.size() == 1);
+		assert(res_mj->conditions[0]->type == ExpressionType::BOUND_FUNCTION);
+		assert(static_cast<const BoundFunctionExpression *>(res_mj->conditions[0].get())->function_name == "=");
+		assert(SubtreeContainsDelimGet(res_mj->children[1].get()));
+
+		LogicalPlanVerifyOptions vopts{};
+		vopts.level = InvariantLevel::Executable;
+		VerifyLogicalPlan(*out, "uncorrelated_folded_delim_mark_join", vopts);
+
+		PhysicalPlanner pp;
+		auto phys = pp.CreatePlan(std::move(out), nullptr, {}, /*verify_plan=*/true);
+		assert(phys && phys.root != nullptr);
+		assert(PhysicalCapabilityValidator::Validate(phys).supported);
+	}
+
 	/* 6. SingleJoinPlacement P2 guard: a throwing-guard correlated JOIN_SINGLE
 	 *    (FILTER_GUARD_BODY_SAFE) whose RHS is referenced by an outer projection
 	 *    (ancestor_tables) must NOT be pushed below an INNER JOIN / CROSS_PRODUCT

@@ -13,6 +13,7 @@ extern "C" {
 #include <cstring>
 #include <unordered_set>
 
+#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/binding/plan_time_validator.h"
@@ -44,10 +45,10 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		int			saved_level = ctx->query_level;
 		bool		stop = false;
 
-		ctx->current_rteperminfos = query->rteperminfos;
+		ctx->current_rteperminfos = pg_yaap_compat_query_rteperminfos(query);
 		ctx->query_level++;
-		stop = query_tree_walker(query, pg_yaap_flatten_permissions_walker,
-								 context, QTW_EXAMINE_RTES_BEFORE);
+		stop = PG_YAAP_QUERY_TREE_WALKER(query, pg_yaap_flatten_permissions_walker,
+										 context, QTW_EXAMINE_RTES_BEFORE);
 		ctx->current_rteperminfos = saved_rteperminfos;
 		ctx->query_level = saved_level;
 		return stop;
@@ -56,35 +57,14 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	{
 		RangeTblEntry *rte = (RangeTblEntry *) node;
 
-		if (ctx->rtable != NULL && ctx->permInfos != NULL &&
-			ctx->query_level > 1 && rte->perminfoindex > 0 &&
-			rte->perminfoindex <= (Index) list_length(ctx->current_rteperminfos))
-		{
-			RTEPermissionInfo *perminfo = list_nth_node(
-				RTEPermissionInfo, ctx->current_rteperminfos, rte->perminfoindex - 1);
-			RangeTblEntry *flat_rte = static_cast<RangeTblEntry *>(copyObjectImpl(rte));
-			RTEPermissionInfo *flat_perminfo =
-				static_cast<RTEPermissionInfo *>(copyObjectImpl(perminfo));
-
-			flat_rte->subquery = NULL;
-			flat_rte->joinaliasvars = NIL;
-			flat_rte->joinleftcols = NIL;
-			flat_rte->joinrightcols = NIL;
-			flat_rte->join_using_alias = NULL;
-			flat_rte->functions = NIL;
-			flat_rte->tablefunc = NULL;
-			flat_rte->values_lists = NIL;
-			flat_rte->coltypes = NIL;
-			flat_rte->coltypmods = NIL;
-			flat_rte->colcollations = NIL;
-			flat_rte->securityQuals = NIL;
-			*ctx->rtable = lappend(*ctx->rtable, flat_rte);
-			flat_rte->perminfoindex = list_length(*ctx->permInfos) + 1;
-			*ctx->permInfos = lappend(*ctx->permInfos, flat_perminfo);
-		}
+		if (ctx->query_level > 1)
+			pg_yaap_compat_append_flat_rte_perm(ctx->rtable,
+												ctx->permInfos,
+												ctx->current_rteperminfos,
+												rte);
 		return false;
 	}
-	return expression_tree_walker(node, pg_yaap_flatten_permissions_walker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_flatten_permissions_walker, context);
 }
 
 typedef struct YaapConstEvalVerifyContext
@@ -95,7 +75,7 @@ typedef struct YaapConstEvalVerifyContext
 } YaapConstEvalVerifyContext;
 
 static void
-pg_yaap_eval_const_jointree_quals(Node *jtnode)
+pg_yaap_eval_const_jointree_quals(Query *query, Node *jtnode)
 {
 	if (jtnode == NULL)
 		return;
@@ -105,18 +85,18 @@ pg_yaap_eval_const_jointree_quals(Node *jtnode)
 		ListCell   *lc;
 
 		if (fe->quals != NULL)
-			fe->quals = eval_const_expressions(NULL, fe->quals);
+			fe->quals = pg_yaap_compat_eval_const_for_query(query, fe->quals);
 		foreach(lc, fe->fromlist)
-			pg_yaap_eval_const_jointree_quals((Node *) lfirst(lc));
+			pg_yaap_eval_const_jointree_quals(query, (Node *) lfirst(lc));
 	}
 	else if (IsA(jtnode, JoinExpr))
 	{
 		JoinExpr   *je = (JoinExpr *) jtnode;
 
 		if (je->quals != NULL)
-			je->quals = eval_const_expressions(NULL, je->quals);
-		pg_yaap_eval_const_jointree_quals(je->larg);
-		pg_yaap_eval_const_jointree_quals(je->rarg);
+			je->quals = pg_yaap_compat_eval_const_for_query(query, je->quals);
+		pg_yaap_eval_const_jointree_quals(query, je->larg);
+		pg_yaap_eval_const_jointree_quals(query, je->rarg);
 	}
 }
 
@@ -152,15 +132,15 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 			"yaap_plan_const_eval",
 			[query, &qcopy](MemoryContext /*saved_mcxt*/) {
 				qcopy = static_cast<Query *>(copyObjectImpl(query));
-				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
+				qcopy->targetList = (List *) pg_yaap_compat_eval_const_for_query(qcopy, (Node *) qcopy->targetList);
 				if (qcopy->jointree != NULL)
-					pg_yaap_eval_const_jointree_quals((Node *) qcopy->jointree);
+					pg_yaap_eval_const_jointree_quals(qcopy, (Node *) qcopy->jointree);
 				if (qcopy->havingQual != NULL)
-					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
+					qcopy->havingQual = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->havingQual);
 				if (qcopy->limitOffset != NULL)
-					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
+					qcopy->limitOffset = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->limitOffset);
 				if (qcopy->limitCount != NULL)
-					qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
+					qcopy->limitCount = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->limitCount);
 			},
 			&rethrow_edata,
 			const_cast<MemoryContext *>(&tmp_cxt));
@@ -176,7 +156,7 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 		MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 		PG_TRY();
 		{
-			stop = query_tree_walker(qcopy, pg_yaap_verify_const_eval_walker, context, 0);
+			stop = PG_YAAP_QUERY_TREE_WALKER(qcopy, pg_yaap_verify_const_eval_walker, context, 0);
 		}
 		PG_CATCH();
 		{
@@ -197,7 +177,7 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 			MemoryContextDelete(tmp_cxt);
 		return stop;
 	}
-	return expression_tree_walker(node, pg_yaap_verify_const_eval_walker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_verify_const_eval_walker, context);
 }
 
 extern "C" void
@@ -205,7 +185,7 @@ pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
 {
 	YaapPermissionFlattenContext ctx{};
 	ctx.rtable = &result->rtable;
-	ctx.permInfos = &result->permInfos;
+	ctx.permInfos = pg_yaap_compat_plannedstmt_perminfos_ptr(result);
 	ctx.current_rteperminfos = NIL;
 	pg_yaap_flatten_permissions_walker((Node *) parse, &ctx);
 }
@@ -282,7 +262,7 @@ CollectParseFuncAclsWalker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Query:
-			return query_tree_walker(reinterpret_cast<Query *>(node), CollectParseFuncAclsWalker, context, 0);
+			return PG_YAAP_QUERY_TREE_WALKER(reinterpret_cast<Query *>(node), CollectParseFuncAclsWalker, context, 0);
 		case T_FuncExpr:
 			if (RecordParseFuncOid(ctx, reinterpret_cast<const FuncExpr *>(node)->funcid)) return true;
 			break;
@@ -313,7 +293,7 @@ CollectParseFuncAclsWalker(Node *node, void *context)
 		default:
 			break;
 	}
-	return expression_tree_walker(node, CollectParseFuncAclsWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, CollectParseFuncAclsWalker, context);
 }
 
 }  // namespace

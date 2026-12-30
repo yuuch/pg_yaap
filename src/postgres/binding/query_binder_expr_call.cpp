@@ -394,7 +394,7 @@ WalkPgLiveExprChildren(::Node *node,
 				return false;
 		}
 	}
-	return expression_tree_walker(node, walker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, walker, context);
 }
 
 }  // namespace binder_detail

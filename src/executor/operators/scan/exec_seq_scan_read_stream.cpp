@@ -4,8 +4,8 @@ extern "C" {
 #include "access/tableam.h"
 #include "common/hashfn.h"
 #include "port/pg_bitutils.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "storage/bufmgr.h"
-#include "storage/io_worker.h"
 #include "utils/elog.h"
 #include "utils/rel.h"
 }
@@ -31,17 +31,18 @@ ComputeParallelChunkSize(BlockNumber scan_nblocks,
 						 uint32_t default_chunk_size,
 						 uint32_t workers)
 {
+	const uint32_t combine_limit = static_cast<uint32_t>(std::max(1, pg_yaap_compat_io_combine_limit()));
 	uint32_t chunk_size = pg_nextpower2_32(std::max<uint32_t>(scan_nblocks / kParallelSeqScanChunkDivisor, 1u));
 	chunk_size = std::max(chunk_size, default_chunk_size);
-	chunk_size = std::max(chunk_size, static_cast<uint32_t>(io_combine_limit) * 64u);
+	chunk_size = std::max(chunk_size, combine_limit * 64u);
 	chunk_size = std::max(chunk_size, kParallelSeqScanMinChunkSize);
 	chunk_size = std::min(chunk_size, kParallelSeqScanMaxChunkSize);
 
 	/* Keep at least four chunks per worker on relations large enough to do so. */
 	const uint32_t balanced = pg_prevpower2_32(static_cast<uint32_t>(
 		std::max<uint64_t>(1, scan_nblocks / (4ull * std::max(1u, workers)))));
-	const uint32_t balance_limit = std::max(balanced, static_cast<uint32_t>(io_combine_limit));
-	if (scan_nblocks / (4ull * std::max(1u, workers)) >= static_cast<uint32_t>(io_combine_limit))
+	const uint32_t balance_limit = std::max(balanced, combine_limit);
+	if (scan_nblocks / (4ull * std::max(1u, workers)) >= combine_limit)
 		chunk_size = std::min(chunk_size, balance_limit);
 
 	return std::min(chunk_size, static_cast<uint32_t>(std::max<BlockNumber>(scan_nblocks, 1)));
@@ -80,25 +81,24 @@ LogAssignedChunk(const SeqScanReadStreamState &state,
 }
 
 static BlockNumber
-SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *per_buffer_data)
+SeqScanReadNextParallel(void *private_data)
 {
-	SeqScanReadStreamState *state = static_cast<SeqScanReadStreamState *>(callback_private_data);
+	SeqScanReadStreamState *state = static_cast<SeqScanReadStreamState *>(private_data);
 	HeapScanDesc scan = state->scan;
 	ParallelBlockTableScanDesc pbscan =
 		(ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
 	ParallelBlockTableScanWorker pbscanwork = scan->rs_parallelworkerdata;
 	const BlockNumber scan_nblocks = ParallelScanBlockCount(pbscan);
 
-	(void) stream;
-	(void) per_buffer_data;
-
-	Assert(ScanDirectionIsForward(scan->rs_dir));
+	Assert(pg_yaap_compat_heapscan_is_forward(scan));
 	Assert(scan->rs_base.rs_parallel != nullptr);
 	Assert(pbscanwork != nullptr);
 
 	if (unlikely(!scan->rs_inited))
 	{
-		table_block_parallelscan_startblock_init(scan->rs_base.rs_rd, pbscanwork, pbscan);
+		pg_yaap_compat_parallelscan_startblock_init(
+			scan->rs_base.rs_rd, pbscanwork, pbscan,
+			scan->rs_startblock, scan->rs_numblocks);
 		pbscanwork->phsw_chunk_size = ComputeParallelChunkSize(
 			scan_nblocks, pbscanwork->phsw_chunk_size, state->worker_count);
 		scan->rs_inited = true;
@@ -110,10 +110,10 @@ SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *p
 				 pbscan->phs_startblock,
 				 scan_nblocks,
 				 pbscanwork->phsw_chunk_size,
-				 GetAccessStrategyBufferCount(scan->rs_strategy),
-				 io_combine_limit,
+				 pg_yaap_compat_access_strategy_buffer_count(scan->rs_strategy),
+				 pg_yaap_compat_io_combine_limit(),
 				 effective_io_concurrency,
-				 io_workers);
+				 pg_yaap_compat_io_workers());
 	}
 
 	BlockNumber nextblk = InvalidBlockNumber;
@@ -140,14 +140,14 @@ SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *p
 		if (static_cast<uint64_t>(hash) < state->sample_cutoff)
 			break;
 	}
-	scan->rs_prefetch_block = nextblk;
 	return nextblk;
 }
 
 } /* namespace */
 
 void
-InstallParallelSeqScanReadStream(HeapScanDesc scan,
+InstallParallelSeqScanReadStream(PgYaapSeqReader &reader,
+								 HeapScanDesc scan,
 								 Relation rel,
 								 SeqScanReadStreamState &state,
 								 int worker_index,
@@ -157,29 +157,14 @@ InstallParallelSeqScanReadStream(HeapScanDesc scan,
 	Assert(scan != nullptr);
 	Assert(scan->rs_base.rs_parallel != nullptr);
 
-	if (scan->rs_read_stream != nullptr)
-	{
-		read_stream_end(scan->rs_read_stream);
-		scan->rs_read_stream = nullptr;
-	}
-
-	scan->rs_inited = false;
-	scan->rs_prefetch_block = InvalidBlockNumber;
-
 	state.scan = scan;
 	state.worker_index = worker_index;
 	state.worker_count = std::max(1u, worker_count);
 	state.trace_enabled = trace_enabled;
 	state.chunk_sequence = 0;
 
-	scan->rs_read_stream = read_stream_begin_relation(
-		READ_STREAM_SEQUENTIAL | READ_STREAM_USE_BATCHING,
-		scan->rs_strategy,
-		rel,
-		MAIN_FORKNUM,
-		SeqScanReadNextParallel,
-		&state,
-		0);
+	pg_yaap_compat_seq_reader_begin_parallel(
+		&reader, scan, rel, SeqScanReadNextParallel, &state);
 }
 
 } /* namespace pipeline */

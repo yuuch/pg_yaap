@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PG_MAJOR: '18'
+  DOCKER_PG_MAJOR: '19'
   CNB_IMAGE: docker.cnb.cool/yuuchlab/pg_yaap
 
 jobs:
@@ -84,151 +84,167 @@ jobs:
           echo "event=${GITHUB_EVENT_NAME} version=${VERSION} tag=${RAW_TAG} stable=${IS_STABLE} publish=${SHOULD_PUBLISH} image=${DOCKER_IMAGE}"
 
   build-packages:
-    name: Build packages (${{ matrix.arch }})
+    name: Build packages (PG ${{ matrix.pg_major }} / ${{ matrix.arch }})
     needs: meta
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
+        pg_major: ['15', '16', '17', '18', '19']
+        arch: ['x86_64', 'aarch64']
         include:
-          - runner: ubuntu-24.04
-            arch: amd64
+          - arch: x86_64
+            runner: ubuntu-24.04
             march: x86-64-v2
-          - runner: ubuntu-24.04-arm
-            arch: arm64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
             march: armv8-a
+          # manylinux_2_28 is AlmaLinux 8 (glibc 2.28), matching DuckDB's Linux baseline
+          - manylinux: '2_28'
+            el: '8'
+            max_glibc: '2.28'
+          # PGDG has no PostgreSQL 19 packages for EL 8, so PG 19 uses AlmaLinux 9 (glibc 2.34)
+          - pg_major: '19'
+            manylinux: '2_34'
+            el: '9'
+            max_glibc: '2.34'
+    env:
+      DOCKER_IMAGE: quay.io/pypa/manylinux_${{ matrix.manylinux }}_${{ matrix.arch }}
+      CONTAINER: pg_yaap_build
+      PG_MAJOR: ${{ matrix.pg_major }}
+      EL_MAJOR: ${{ matrix.el }}
+      ARCH: ${{ matrix.arch }}
+      MARCH: ${{ matrix.march }}
+      MAX_GLIBC: ${{ matrix.max_glibc }}
+      VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PGDG PostgreSQL 18 and build dependencies
+      - name: Start manylinux build container
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y \
-            ca-certificates \
-            curl \
-            gnupg \
-            lsb-release \
-            postgresql-common \
-            build-essential \
-            meson \
-            ninja-build \
-            pkg-config \
-            dpkg-dev \
-            zlib1g-dev \
-            libxml2-dev \
-            libzstd-dev \
-            libedit-dev \
-            ripgrep
+          echo "Building pg_yaap for PostgreSQL ${PG_MAJOR} (${ARCH}) in ${DOCKER_IMAGE}"
+          for attempt in 1 2 3; do
+            docker pull "$DOCKER_IMAGE" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 30
+          done
+          docker run --detach --name "$CONTAINER" \
+            --shm-size=1g \
+            -v "$PWD":/pg_yaap \
+            -w /pg_yaap \
+            -e PG_MAJOR \
+            -e EL_MAJOR \
+            -e ARCH \
+            -e MARCH \
+            -e MAX_GLIBC \
+            -e VERSION \
+            "$DOCKER_IMAGE" sleep infinity
 
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-            https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | \
-            sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
-
-          sudo apt-get update
-          sudo apt-get install -y \
-            "postgresql-${PG_MAJOR}" \
-            "postgresql-server-dev-${PG_MAJOR}"
-
-          sudo systemctl stop postgresql || true
-
-      - name: Detect PostgreSQL and matching LLVM toolchain
-        id: toolchain
+      - name: Install PGDG PostgreSQL ${{ matrix.pg_major }} and build dependencies
         run: |
-          set -euo pipefail
-          PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
-          "$PG_CONFIG" --version
+          docker exec -i "$CONTAINER" bash -s <<'EOF'
+          set -euxo pipefail
+          cat /etc/os-release
+          git config --global --add safe.directory '*'
 
-          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
-            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
-
-          LLVM_CONFIG=""
-          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
-            LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          dnf install -y epel-release dnf-plugins-core
+          if [ "$EL_MAJOR" = "8" ]; then
+            dnf config-manager --set-enabled powertools
           else
-            LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
-            if [[ -z "$LLVM_CONFIG" ]]; then
-              LLVM_CONFIG=$(command -v llvm-config || true)
-            fi
+            dnf config-manager --set-enabled crb
           fi
+          dnf install -y "https://download.postgresql.org/pub/repos/yum/reporpms/EL-${EL_MAJOR}-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm"
+          dnf -qy module disable postgresql
 
-          echo "pg_config=${PG_CONFIG}" >> "$GITHUB_OUTPUT"
-          echo "llvm_config=${LLVM_CONFIG}" >> "$GITHUB_OUTPUT"
-          echo "Using PG_CONFIG=${PG_CONFIG} LLVM_CONFIG=${LLVM_CONFIG}"
-          [[ -z "$LLVM_CONFIG" ]] || "$LLVM_CONFIG" --version
+          dnf install -y \
+            "postgresql${PG_MAJOR}-server" \
+            "postgresql${PG_MAJOR}-devel" \
+            llvm-devel \
+            llvm-static \
+            libicu-devel \
+            zlib-devel \
+            libzstd-devel \
+            ncurses-devel \
+            libxml2-devel \
+            libffi-devel \
+            ninja-build \
+            pkgconfig \
+            redhat-rpm-config
+
+          # PGDG's compiler flags use the Red Hat compiler specs, which load the annobin plugin of gcc-toolset
+          GCC_TOOLSET="gcc-toolset-$(gcc -dumpversion | cut -d. -f1)"
+          dnf install -y "${GCC_TOOLSET}-annobin-plugin-gcc"
+
+          # Install modern Meson via manylinux's bundled Python
+          PYBIN="$(ls -d /opt/python/cp3*-cp3*/bin | grep -v 't/bin$' | sort -V | tail -n1)"
+          "${PYBIN}/pip" install --no-cache-dir meson
+          ln -sf "${PYBIN}/meson" /usr/local/bin/meson
+          ln -sf "${PYBIN}/python3" /usr/local/bin/python3-manylinux
+
+          "/usr/pgsql-${PG_MAJOR}/bin/pg_config" --version
+          llvm-config --version
           gcc --version | head -n1
           g++ --version | head -n1
+          meson --version
+          EOF
 
-      - name: Configure and build pg_yaap
+      - name: Configure, build, and run C++ unit tests
         run: |
-          set -euo pipefail
-          MESON_ARGS=(
-            -Dbuildtype=release
-            "-Dpg_config=${{ steps.toolchain.outputs.pg_config }}"
-            "-Dmarch=${{ matrix.march }}"
-          )
-          if [[ -n "${{ steps.toolchain.outputs.llvm_config }}" ]]; then
-            MESON_ARGS+=("-Djit=enabled" "-Dllvm_config=${{ steps.toolchain.outputs.llvm_config }}")
-          else
-            MESON_ARGS+=("-Djit=disabled")
-          fi
+          docker exec -i "$CONTAINER" bash -s <<'EOF'
+          set -euxo pipefail
+          PG_CONFIG="/usr/pgsql-${PG_MAJOR}/bin/pg_config"
+          LLVM_CONFIG="$(command -v llvm-config)"
 
-          meson setup build "${MESON_ARGS[@]}"
+          meson setup build \
+            -Dbuildtype=release \
+            -Djit=enabled \
+            -Dllvm_link_static=true \
+            "-Dpg_config=${PG_CONFIG}" \
+            "-Dllvm_config=${LLVM_CONFIG}" \
+            "-Dmarch=${MARCH}"
           meson compile -C build
+          meson test -C build --print-errorlogs
+          EOF
 
-      - name: Run C++ unit tests
-        run: meson test -C build --print-errorlogs
-
-      - name: Package .deb and .tar.gz artifacts
+      - name: Package portable Linux .tar.gz artifact
         run: |
-          chmod +x scripts/package_ubuntu_release.sh
-          ./scripts/package_ubuntu_release.sh \
-            --version "${{ needs.meta.outputs.version }}" \
+          docker exec -i "$CONTAINER" bash -s <<'EOF'
+          set -euxo pipefail
+          chmod +x scripts/package_linux_release.sh
+          ./scripts/package_linux_release.sh \
+            --version "${VERSION}" \
             --pg-major "${PG_MAJOR}" \
-            --arch "${{ matrix.arch }}" \
-            --pg-config "${{ steps.toolchain.outputs.pg_config }}" \
+            --arch "${ARCH}" \
+            --pg-config "/usr/pgsql-${PG_MAJOR}/bin/pg_config" \
             --build-dir build \
-            --output-dir dist
+            --output-dir dist \
+            --max-glibc "${MAX_GLIBC}" \
+            --expect-static-llvm
+          EOF
 
-      - name: Verify .deb installation and PostgreSQL 18 smoke test
+      - name: Verify tarball installation and PostgreSQL ${{ matrix.pg_major }} smoke test
         run: |
-          set -euo pipefail
-          DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap_*.deb)
-          JIT_DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap-jit_*.deb)
+          docker exec -i "$CONTAINER" bash -s <<'EOF'
+          set -euxo pipefail
+          PGBIN="/usr/pgsql-${PG_MAJOR}/bin"
+          PG_CONFIG="${PGBIN}/pg_config"
           TAR_FILE=$(ls dist/pg_yaap-*.tar.gz)
 
-          dpkg-deb --info "$DEB_FILE"
-          dpkg-deb --contents "$DEB_FILE"
-          dpkg-deb --info "$JIT_DEB_FILE"
-          dpkg-deb --contents "$JIT_DEB_FILE"
           tar -tzf "$TAR_FILE"
+          rm -rf /tmp/pkg_verify
+          mkdir -p /tmp/pkg_verify
+          tar -xzf "$TAR_FILE" -C /tmp/pkg_verify
+          PKG_DIR=$(find /tmp/pkg_verify -mindepth 1 -maxdepth 1 -type d)
+          "${PKG_DIR}/install.sh" --pg-config "${PG_CONFIG}"
 
-          echo "=== Phase 1: Core .deb without JIT ==="
-          sudo apt-get install -y "./${DEB_FILE}"
-          ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
-          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then
-            echo "Found unresolved shared libraries in pg_yaap.so!" >&2
-            exit 1
-          fi
-          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -qi "libLLVM"; then
-            echo "pg_yaap.so must not depend directly on libLLVM!" >&2
-            exit 1
-          fi
+          PKGLIBDIR=$("${PG_CONFIG}" --pkglibdir)
+          useradd --create-home pgtest || true
 
-          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
-          export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
-          export YAAP_LIBRARY="/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
-          export PGHOST=/tmp
-          export PGPORT=55432
-          export PGUSER=postgres
-          export PGDATABASE=postgres
-
-          PGDATA="/tmp/pg_yaap_release_test_db"
-          PGLOG="/tmp/pg_yaap_release_test.log"
+          PGDATA="/home/pgtest/data"
+          PGLOG="/home/pgtest/postgres.log"
           rm -rf "$PGDATA" "$PGLOG"
-          initdb -D "$PGDATA" -U postgres
+          runuser -u pgtest -- "${PGBIN}/initdb" -D "$PGDATA" -U postgres -A trust -E UTF8 --no-locale
 
           cleanup() {
             status=$?
@@ -236,26 +252,24 @@ jobs:
               echo "=== PostgreSQL log tail ==="
               tail -n 100 "$PGLOG" || true
             fi
-            pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+            runuser -u pgtest -- "${PGBIN}/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
-          pg_ctl -D "$PGDATA" -l "$PGLOG" -w start -o \
+          runuser -u pgtest -- "${PGBIN}/pg_ctl" -D "$PGDATA" -l "$PGLOG" -w start -o \
             "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4"
+
+          export PATH="${PGBIN}:${PATH}"
+          export PSQL="${PGBIN}/psql"
+          export YAAP_LIBRARY="${PKGLIBDIR}/pg_yaap.so"
+          export PGHOST=/tmp
+          export PGPORT=55432
+          export PGUSER=postgres
+          export PGDATABASE=postgres
 
           psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
           psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_yaap;"
-          python3 tests/jit_provider.py --expect-unavailable
-
-          echo "=== Phase 2: Optional -jit .deb and postgresql-${PG_MAJOR}-jit ==="
-          sudo apt-get install -y "./${JIT_DEB_FILE}" "postgresql-${PG_MAJOR}-jit"
-          ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"
-          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then
-            echo "Found unresolved shared libraries in yaap_llvmjit.so!" >&2
-            exit 1
-          fi
-
-          python3 tests/jit_provider.py
+          /usr/local/bin/python3-manylinux tests/jit_provider.py
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE release_smoke (k int, v bigint); INSERT INTO release_smoke SELECT g % 10, g FROM generate_series(1, 10000) g;"
           RESULT=$(psql -q -v ON_ERROR_STOP=1 -At \
             -c "LOAD 'pg_yaap';" \
@@ -263,13 +277,18 @@ jobs:
             -c "SELECT count(*), sum(v) FROM release_smoke WHERE k < 5;")
           echo "Smoke query result: ${RESULT}"
           test "$RESULT" = "5000|24995000"
+          EOF
 
-      - name: Upload architecture artifacts
+      - name: Upload architecture artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-ubuntu24.04-pg${{ env.PG_MAJOR }}-${{ matrix.arch }}
-          path: dist/*
+          name: release-linux-pg${{ matrix.pg_major }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
           if-no-files-found: error
+
+      - name: Stop build container
+        if: always()
+        run: docker rm -f "$CONTAINER" || true
 
   build-docker:
     name: Build Docker images (${{ matrix.arch }})
@@ -312,6 +331,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           provenance: false
           build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -329,6 +349,7 @@ jobs:
           load: true
           tags: pg_yaap:ci-${{ matrix.arch }}
           build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -364,6 +385,8 @@ jobs:
           target: runtime
           platforms: ${{ matrix.platform }}
           provenance: false
+          build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
           outputs: type=image,name=${{ needs.meta.outputs.docker_image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
@@ -378,6 +401,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           load: true
           tags: pg_yaap:ci-slim-${{ matrix.arch }}
+          build-args: |
+            PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
@@ -393,7 +418,7 @@ jobs:
 
           docker run --rm "$SLIM_REF" bash -euo pipefail -c '
             ! command -v tpcgen-cli
-            ! test -e /usr/share/postgresql/18/extension/pg_duckdb.control
+            ! test -e /usr/share/postgresql/${{ env.DOCKER_PG_MAJOR }}/extension/pg_duckdb.control
             ! test -e /opt/pg_yaap/tpch
             ! test -e /opt/pg_yaap/tpcds
           '
@@ -587,7 +612,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: release-ubuntu24.04-pg*
+          pattern: release-linux-pg*
           path: release-assets
           merge-multiple: true
 
@@ -595,13 +620,15 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum *.deb *.tar.gz | sort -k2 > SHA256SUMS
+          PKG_COUNT=$(ls -1 *.tar.gz | wc -l)
+          test "$PKG_COUNT" -eq 10
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pg_yaap-${{ needs.meta.outputs.version }}-ubuntu24.04-pg${{ env.PG_MAJOR }}
+          name: pg_yaap-${{ needs.meta.outputs.version }}-linux-pg15-19
           path: release-assets/*
           if-no-files-found: error
 
@@ -614,31 +641,22 @@ jobs:
           generate_release_notes: true
           files: release-assets/*
           body: |
-            ## Prebuilt Packages (Ubuntu 24.04 LTS / PostgreSQL ${{ env.PG_MAJOR }})
+            ## Prebuilt Linux Packages (PostgreSQL 15–19)
 
-            Supported architectures: **x86_64 (`amd64`, `-march=x86-64-v2`)** and **aarch64 (`arm64`, `-march=armv8-a`)**.
-            Built against official PGDG `postgresql-${{ env.PG_MAJOR }}` on Ubuntu 24.04 (Noble).
+            10 portable Linux tarballs covering PostgreSQL **15, 16, 17, 18, 19** × **`x86_64`** (`-march=x86-64-v2`) and **`aarch64`** (`-march=armv8-a`):
 
-            ### Install via `.deb` (Recommended)
-
-            ```bash
-            sudo apt-get update
-            ARCH=$(dpkg --print-architecture)
-            # Core engine + optional LLVM deform JIT provider:
-            sudo apt-get install -y \
-              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb \
-              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap-jit_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
-
-            # Or install the LLVM-free core package only:
-            # sudo apt-get install -y ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ needs.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
-            ```
+            - **PostgreSQL 15–18**: built in `manylinux_2_28` (AlmaLinux 8, `glibc >= 2.28`).
+            - **PostgreSQL 19**: built in `manylinux_2_34` (AlmaLinux 9, `glibc >= 2.34`; PGDG does not provide PG 19 packages for EL 8).
+            - Includes both `pg_yaap.so` and statically-linked LLVM JIT provider `yaap_llvmjit.so`.
 
             ### Install via `.tar.gz`
 
             ```bash
-            tar -xzf pg_yaap-${{ needs.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture).tar.gz
-            cd pg_yaap-${{ needs.meta.outputs.version }}-pg${{ env.PG_MAJOR }}-ubuntu24.04-$(dpkg --print-architecture)
-            ./install.sh --pg-config /usr/lib/postgresql/${{ env.PG_MAJOR }}/bin/pg_config
+            PG_MAJOR=19   # Set to 15, 16, 17, 18, or 19
+            ARCH=$(uname -m)  # x86_64 or aarch64
+            tar -xzf pg_yaap-${{ needs.meta.outputs.version }}-pg${PG_MAJOR}-linux-${ARCH}.tar.gz
+            cd pg_yaap-${{ needs.meta.outputs.version }}-pg${PG_MAJOR}-linux-${ARCH}
+            ./install.sh --pg-config "$(command -v pg_config)"
             ```
 
             ### Verify in PostgreSQL
@@ -652,14 +670,14 @@ jobs:
 
             To enable automatically for all sessions, add `shared_preload_libraries = 'pg_yaap'` to `postgresql.conf` and restart PostgreSQL.
 
-            ### Docker Images (GHCR, Multi-Arch `amd64` / `arm64`)
+            ### Docker Images (GHCR, Multi-Arch `amd64` / `arm64`, PostgreSQL ${{ env.DOCKER_PG_MAJOR }})
 
             ```bash
-            # Full image (PostgreSQL ${{ env.PG_MAJOR }} + pg_yaap + pg_duckdb + TPC-H / TPC-DS)
+            # Full image (PostgreSQL ${{ env.DOCKER_PG_MAJOR }} + pg_yaap + pg_duckdb + TPC-H / TPC-DS)
             docker pull ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }}
             docker run --rm --shm-size=2g ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }} tpch --sf 1
 
-            # Slim runtime image (PostgreSQL ${{ env.PG_MAJOR }} + pg_yaap only)
+            # Slim runtime image (PostgreSQL ${{ env.DOCKER_PG_MAJOR }} + pg_yaap only)
             docker pull ${{ needs.meta.outputs.docker_image }}:${{ needs.meta.outputs.version }}-slim
             ```
 

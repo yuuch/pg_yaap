@@ -23,8 +23,8 @@ extern "C" {
 #include "access/relscan.h"
 #include "nodes/tidbitmap.h"
 #include "port/atomics.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "storage/block.h"
-#include "storage/read_stream.h"
 #include "utils/dsa.h"
 #include "utils/rel.h"
 struct HeapScanDescData;
@@ -122,6 +122,7 @@ public:
 
 	Relation          rel = nullptr;
 	HeapScanDescData *scan_desc = nullptr;
+	PgYaapBitmapIter  bitmap_iter{};
 	TupleDesc         scan_tupdesc = nullptr;
 	uint32            page_visible_index = 0;
 	bool              page_requires_recheck = false;

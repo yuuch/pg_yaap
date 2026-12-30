@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "operators/sort_window/exec_order.hpp"
 
 extern "C" {
@@ -549,7 +550,7 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 		node->run = run;
 		uint64_t head = pg_atomic_read_u64(&shared->runs_head);
 		do { node->next = static_cast<dsa_pointer>(head); }
-		while (!pg_atomic_compare_exchange_u64(&shared->runs_head, &head, node_dp));
+		while (!pg_yaap_atomic_compare_exchange_u64(&shared->runs_head, &head, node_dp));
 		writer_guard.committed = true;
 	}
 

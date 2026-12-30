@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,23 @@ BASE = [PSQL, '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-P', 'pager=off']
 def run(sql):
     return subprocess.run(BASE, input=sql, text=True, capture_output=True, check=True, timeout=60)
 
+def detect_dlsuffix(include_dir):
+    pg_config_h = Path(include_dir) / 'pg_config.h'
+    if pg_config_h.is_file():
+        m = re.search(r'^#define\s+DLSUFFIX\s+"([^"]+)"',
+                      pg_config_h.read_text(encoding='utf-8', errors='replace'),
+                      re.MULTILINE)
+        if m:
+            return m.group(1)
+    return '.dylib' if sys.platform == 'darwin' else '.so'
+
 def main():
     include = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
+    cppflags = shlex.split(subprocess.check_output([PG_CONFIG, '--cppflags'], text=True).strip())
     with tempfile.TemporaryDirectory(prefix='yaap-instrument-') as directory:
-        module = str(Path(directory) / ('probe.dylib' if sys.platform == 'darwin' else 'probe.so'))
+        module = str(Path(directory) / ('probe' + detect_dlsuffix(include)))
         flags = ['-bundle', '-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else ['-shared', '-fPIC']
-        subprocess.run([os.environ.get('CC', 'cc'), *flags, '-I' + include,
+        subprocess.run([os.environ.get('CC', 'cc'), *flags, '-I' + include, *cppflags,
                         str(ROOT / 'tests/executor_instrument_probe.c'), '-o', module], check=True)
         try:
             run(f'CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.items AS SELECT generate_series(1,20000)::int AS id; ANALYZE {SCHEMA}.items;')
@@ -62,7 +74,9 @@ def main():
                 raise AssertionError(f'expected 2 cursor FETCH probe notices, got {len(c_matches)}: ' + c_res.stderr)
             if (c_matches[0][1], c_matches[0][2], c_matches[0][3]) != ('125', '125', '1'):
                 raise AssertionError('unexpected first cursor FETCH probe: ' + str(c_matches[0]))
-            if (c_matches[1][1], c_matches[1][2], c_matches[1][3]) != ('75', '200', '1'):
+            server_version_num = int(run('SHOW server_version_num;').stdout.strip())
+            expected_second_total = '200' if server_version_num >= 160000 else '75'
+            if (c_matches[1][1], c_matches[1][2], c_matches[1][3]) != ('75', expected_second_total, '1'):
                 raise AssertionError('unexpected second cursor FETCH probe: ' + str(c_matches[1]))
             print('PASS: executor timer, row totals, per-query memory context, and prev_ExecutorRun hook chaining')
         finally:

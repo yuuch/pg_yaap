@@ -5,13 +5,13 @@ extern "C" {
 #include "postgres.h"
 #include "access/htup_details.h"
 #include "access/tupdesc_details.h"
-#include "access/tupmacs.h"
+#include "postgres/compat/pg_tupdesc_compat.h"
 #include "fmgr.h"
 #include "utils/builtins.h"
 #include "utils/elog.h"
 #include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -66,13 +66,13 @@ DataChunkDeformer::DataChunkDeformer(MemoryContext mcxt, TupleDesc desc, const D
 	bool fixed = true;
 	for (int a = 0; a <= program_.last_att_index; ++a)
 	{
-		CompactAttribute *att = TupleDescCompactAttr(desc_, a);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc_, a);
 		if (att->attlen <= 0)
 		{
 			fixed = false;
 			break;
 		}
-		off = att_nominal_alignby(off, att->attalignby);
+		off = pg_yaap_att_align_nominal(off, att);
 		while (next_t < program_.ntargets && program_.targets[next_t].att_index == a)
 		{
 			target_cacheoff_[next_t] = static_cast<int32_t>(off);
@@ -375,7 +375,7 @@ DecodeDeformTarget(TupleDesc desc,
 			uint32_t len = t.fixed_byte_len;
 			if (len == 0)
 			{
-				CompactAttribute *att = TupleDescCompactAttr(desc, attnum);
+				PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc, attnum);
 				len = (att->attlen > 0) ? static_cast<uint32_t>(att->attlen) : 0;
 			}
 			VecStringRef ref = (t.chunk_slot < kDataChunkMaxSlots)
@@ -453,13 +453,13 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		return;
 	}
 
-	const bits8	   *bp = tuphdr->t_bits;
+	const uint8	   *bp = tuphdr->t_bits;
 	uint32			off = 0;
 	int				next_target = 0;
 
 	for (int attnum = 0; attnum <= walk_to && attnum < limit_att; attnum++)
 	{
-		CompactAttribute *att = TupleDescCompactAttr(desc_, attnum);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc_, attnum);
 		bool		isnull = hasnulls && att_isnull(attnum, bp);
 
 		if (isnull)
@@ -475,9 +475,9 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		}
 
 		if (att->attlen == -1)
-			off = att_pointer_alignby(off, att->attalignby, -1, tp + off);
+			off = pg_yaap_att_align_pointer(off, att, -1, tp + off);
 		else if (att->attlen != 0)
-			off = att_nominal_alignby(off, att->attalignby);
+			off = pg_yaap_att_align_nominal(off, att);
 
 		const char *attptr = tp + off;
 
@@ -502,7 +502,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 	while (next_target < program_.ntargets)
 	{
 		const DeformTarget &t = program_.targets[next_target];
-		CompactAttribute *att = TupleDescCompactAttr(desc_, t.att_index);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc_, t.att_index);
 		bool isnull = true;
 		Datum missing = (Datum) 0;
 		if (att->atthasmissing)
@@ -646,15 +646,15 @@ DataChunkDeformer::deform_index_tuple(const IndexTupleData *itup,
 		return;
 	}
 
-	const bits8 *bp = hasnulls
-		? reinterpret_cast<const bits8 *>(reinterpret_cast<const char *>(itup) + sizeof(IndexTupleData))
+	const uint8 *bp = hasnulls
+		? reinterpret_cast<const uint8 *>(reinterpret_cast<const char *>(itup) + sizeof(IndexTupleData))
 		: nullptr;
 	uint32 off = 0;
 	int next_target = 0;
 
 	for (int attnum = 0; attnum <= walk_to && attnum < natts; ++attnum)
 	{
-		CompactAttribute *att = TupleDescCompactAttr(desc_, attnum);
+		PgYaapTupleAttr *att = pg_yaap_tupdesc_attr(desc_, attnum);
 		const bool isnull = hasnulls && att_isnull(attnum, bp);
 
 		if (isnull)
@@ -670,9 +670,9 @@ DataChunkDeformer::deform_index_tuple(const IndexTupleData *itup,
 		}
 
 		if (att->attlen == -1)
-			off = att_pointer_alignby(off, att->attalignby, -1, tp + off);
+			off = pg_yaap_att_align_pointer(off, att, -1, tp + off);
 		else if (att->attlen != 0)
-			off = att_nominal_alignby(off, att->attalignby);
+			off = pg_yaap_att_align_nominal(off, att);
 
 		const char *attptr = tp + off;
 

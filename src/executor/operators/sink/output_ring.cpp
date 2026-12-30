@@ -133,7 +133,7 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
                           OutputLocalState &local)
 {
 	if (wait_event_output == 0)
-		wait_event_output = WaitEventExtensionNew("pg_yaap output");
+		wait_event_output = pg_yaap_compat_wait_event_extension_new("pg_yaap output");
 
 	for (;;)
 	{

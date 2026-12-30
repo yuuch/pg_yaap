@@ -229,10 +229,9 @@ IsAsciiCaseCollation(uint32_t collid)
 {
 	if (!OidIsValid(static_cast<Oid>(collid)))
 		return false;
-	const pg_locale_t loc = InvokePgKernelCall([&]() {
-		return pg_newlocale_from_collation(static_cast<Oid>(collid));
+	return InvokePgKernelCall([&]() {
+		return pg_yaap_compat_collation_ctype_is_c(static_cast<Oid>(collid));
 	});
-	return loc != nullptr && loc->ctype_is_c;
 }
 
 inline int

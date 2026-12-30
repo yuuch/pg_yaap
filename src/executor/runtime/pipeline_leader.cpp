@@ -425,7 +425,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		success = yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
 		if (wait_event_id == 0)
 			wait_event_id = yaap::postgres::InvokePgKernelCall([]() {
-				return WaitEventExtensionNew("pg_yaap leader");
+				return pg_yaap_compat_wait_event_extension_new("pg_yaap leader");
 			});
 		cleanup.wait_event_id = wait_event_id;
 

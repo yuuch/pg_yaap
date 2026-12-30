@@ -4,11 +4,11 @@ extern "C" {
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "postgres/compat/pg_scan_compat.h"
 #include "access/tableam.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
-#include "storage/read_stream.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -69,37 +69,42 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
                        ExecCtx &ctx)
 {
 	Assert(local.scan_desc != nullptr);
-	Assert(local.scan_desc->rs_read_stream != nullptr);
 
 	ReleaseBitmapScanPage(local);
 	if (PipelineCancelRequested(ctx))
 		return false;
 
-	void *per_buffer_data = nullptr;
-	local.scan_desc->rs_cbuf = yaap::postgres::InvokePgKernelCall([&]() {
-		return read_stream_next_buffer(
-			local.scan_desc->rs_read_stream, &per_buffer_data);
+	BlockNumber blockno = InvalidBlockNumber;
+	bool is_lossy = false;
+	bool needs_recheck = false;
+	OffsetNumber offsets[PG_YAAP_TBM_MAX_TUPLES_PER_PAGE];
+	int noffsets = 0;
+
+	const bool got_page = yaap::postgres::InvokePgKernelCall([&]() {
+		return pg_yaap_compat_bitmap_next_page(
+			local.scan_desc,
+			&local.bitmap_iter,
+			local.rel,
+			&blockno,
+			&is_lossy,
+			&needs_recheck,
+			offsets,
+			PG_YAAP_TBM_MAX_TUPLES_PER_PAGE,
+			&noffsets);
 	});
-	if (!BufferIsValid(local.scan_desc->rs_cbuf))
+	if (!got_page || !BufferIsValid(local.scan_desc->rs_cbuf))
 		return false;
 
-	Assert(per_buffer_data != nullptr);
-	auto *tbmres = static_cast<TBMIterateResult *>(per_buffer_data);
 	if (shared != nullptr)
 	{
-		if (tbmres->lossy)
+		if (is_lossy)
 			pg_atomic_fetch_add_u64(&shared->lossy_pages, 1);
 		else
 			pg_atomic_fetch_add_u64(&shared->exact_pages, 1);
 	}
 
-	OffsetNumber offsets[TBM_MAX_TUPLES_PER_PAGE];
-	int noffsets = 0;
-	if (!tbmres->lossy)
-		noffsets = tbm_extract_page_tuple(tbmres, offsets, TBM_MAX_TUPLES_PER_PAGE);
-
-	local.page_requires_recheck = tbmres->recheck;
-	const BlockNumber block = local.scan_desc->rs_cblock = tbmres->blockno;
+	local.page_requires_recheck = needs_recheck;
+	const BlockNumber block = local.scan_desc->rs_cblock = blockno;
 	const Buffer buffer = local.scan_desc->rs_cbuf;
 	const Snapshot snapshot = local.scan_desc->rs_base.rs_snapshot;
 	uint32 ntup = 0;
@@ -110,7 +115,7 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
 			LockBuffer(buffer, BUFFER_LOCK_SHARE);
 			content_locked = true;
 
-			if (!tbmres->lossy)
+			if (!is_lossy)
 			{
 				for (int cur = 0; cur < noffsets; ++cur)
 				{
@@ -185,7 +190,7 @@ EnsureBitmapScanPageLoaded(BitmapHeapScanLocalState &local,
 	{
 		if (local.scan_desc != nullptr &&
 		    BufferIsValid(local.scan_desc->rs_cbuf) &&
-		    local.page_visible_index < local.scan_desc->rs_ntuples)
+		    local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples))
 			return true;
 
 		if (!LoadNextBitmapScanPage(local, shared, ctx))
@@ -236,9 +241,9 @@ BitmapHeapScanLocalState::ResetPartitionState() noexcept
 	{
 		HeapScanDescData *scan = scan_desc;
 		scan_desc = nullptr;
-		yaap::postgres::InvokePgCleanupNoThrow([scan]() {
-			if (!tbm_exhausted(&scan->rs_base.st.rs_tbmiterator))
-				tbm_end_iterate(&scan->rs_base.st.rs_tbmiterator);
+		PgYaapBitmapIter *iter = &bitmap_iter;
+		yaap::postgres::InvokePgCleanupNoThrow([scan, iter]() {
+			pg_yaap_compat_bitmap_iter_end(scan, iter);
 			table_endscan(reinterpret_cast<TableScanDesc>(scan));
 		});
 	}
@@ -299,9 +304,9 @@ ExecBitmapHeapScan::OpenNextPartition(BitmapHeapScanLocalState &local,
 					partitions_[idx].attno_map_byte_delta)
 				: nullptr;
 			local.scan_desc = reinterpret_cast<HeapScanDesc>(
-				table_beginscan_bm(local.rel, snap, 0, nullptr));
-			local.scan_desc->rs_base.st.rs_tbmiterator =
-				tbm_begin_iterate(nullptr, global.dsa, states[idx].shared_tbm_dp);
+				pg_yaap_compat_table_beginscan_bm(local.rel, snap, 0, nullptr));
+			pg_yaap_compat_bitmap_iter_begin(
+				local.scan_desc, &local.bitmap_iter, global.dsa, states[idx].shared_tbm_dp);
 			local.check_serializable =
 				CheckForSerializableConflictOutNeeded(local.rel, snap);
 		});
@@ -655,10 +660,9 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 			ScopedBitmapIndexScan scan_guard;
 			yaap::postgres::InvokePgKernelCall([&]() {
 				scan_guard.rel = index_open(idx_oid, AccessShareLock);
-				scan_guard.iscan = index_beginscan_bitmap(
+				scan_guard.iscan = pg_yaap_compat_index_beginscan_bitmap(
 					scan_guard.rel,
 					GetActiveSnapshot(),
-					nullptr,
 					static_cast<int>(keys.size()));
 				index_rescan(scan_guard.iscan,
 				             keys.empty() ? nullptr : keys.data(),
@@ -907,9 +911,9 @@ ExecBitmapHeapScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 		local->rel = relation_open(relid_, AccessShareLock);
 		local->scan_tupdesc = RelationGetDescr(local->rel);
 		local->scan_desc = reinterpret_cast<HeapScanDesc>(
-			table_beginscan_bm(local->rel, snap, 0, nullptr));
-		local->scan_desc->rs_base.st.rs_tbmiterator =
-			tbm_begin_iterate(nullptr, global.dsa, global.shared->shared_tbm_dp);
+			pg_yaap_compat_table_beginscan_bm(local->rel, snap, 0, nullptr));
+		pg_yaap_compat_bitmap_iter_begin(
+			local->scan_desc, &local->bitmap_iter, global.dsa, global.shared->shared_tbm_dp);
 		local->check_serializable =
 			CheckForSerializableConflictOutNeeded(local->rel, snap);
 	});
@@ -1227,7 +1231,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 			!local.exhausted &&
 			local.scan_desc != nullptr &&
 			BufferIsValid(local.scan_desc->rs_cbuf) &&
-			local.page_visible_index < local.scan_desc->rs_ntuples;
+			local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples);
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE || (out.count > 0 && has_unread_on_page))
 			return SourceResultType::HAVE_MORE_OUTPUT;
 

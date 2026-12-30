@@ -21,6 +21,13 @@ option(
 )
 
 option(
+  'llvm_link_static',
+  type: 'boolean',
+  value: false,
+  description: 'Statically link LLVM libraries into yaap_llvmjit for portable Linux releases',
+)
+
+option(
   'march',
   type: 'string',
   value: '',

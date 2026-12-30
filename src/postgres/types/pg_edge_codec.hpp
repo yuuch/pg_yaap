@@ -64,11 +64,6 @@ public:
 										 bool sub,
 										 bool less);
 
-	static bool ConvertTextToDatumOid(const char *cstr,
-									  Oid target_type,
-									  int32 typmod,
-									  Datum &out);
-
 	static bool ValueToDatum(const yaap::core::Value &val,
 							 Oid target_oid,
 							 int32 target_typmod,

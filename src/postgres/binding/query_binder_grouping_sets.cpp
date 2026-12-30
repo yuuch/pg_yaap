@@ -37,7 +37,7 @@ CollectGroupingFuncNodesWalker(::Node *node, void *context)
 		auto *sublink = reinterpret_cast<SubLink *>(node);
 		return CollectGroupingFuncNodesWalker(sublink->testexpr, context);
 	}
-	return expression_tree_walker(node, CollectGroupingFuncNodesWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, CollectGroupingFuncNodesWalker, context);
 }
 
 std::vector<GroupingFunc *>

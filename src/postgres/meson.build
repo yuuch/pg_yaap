@@ -1,3 +1,4 @@
+subdir('compat')
 subdir('catalog')
 subdir('types')
 subdir('functions')

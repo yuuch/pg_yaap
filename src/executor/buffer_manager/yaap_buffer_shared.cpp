@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 extern "C" {
 #include "postgres.h"
 #include "miscadmin.h"
@@ -42,7 +43,7 @@ UpdateAtomicPeak(pg_atomic_uint64 *peak_cell, uint64_t val)
 {
 	uint64_t peak = pg_atomic_read_u64(peak_cell);
 	while (val > peak &&
-		   !pg_atomic_compare_exchange_u64(peak_cell, &peak, val))
+		   !pg_yaap_atomic_compare_exchange_u64(peak_cell, &peak, val))
 		;
 }
 
@@ -68,7 +69,7 @@ TryChargeGlobalBytes(uint64_t global_limit, uint64_t bytes)
 		if (cur > global_limit - bytes)
 			return false;
 		uint64_t expected = cur;
-		if (pg_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
+		if (pg_yaap_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
 										   &expected,
 										   cur + bytes))
 		{
@@ -89,7 +90,7 @@ SubtractGlobalBytesSaturating(uint64_t bytes)
 	{
 		const uint64_t next = (cur >= bytes) ? (cur - bytes) : 0;
 		uint64_t expected = cur;
-		if (pg_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
+		if (pg_yaap_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
 										   &expected,
 										   next))
 			return;
@@ -106,6 +107,19 @@ YaapBufferPreattachGlobalBudget(void)
 		return;
 	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
 		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
+	if (!pg_yaap_compat_has_shared_named_dsm_registry())
+	{
+		static bool warned_local_fallback = false;
+		if (!warned_local_fallback)
+		{
+			warned_local_fallback = true;
+			yaap::postgres::InvokePgKernelCall([]() {
+				ereport(WARNING,
+						(errmsg("pg_yaap.global_memory_limit_mb is session-local on PostgreSQL 15-16 without shared_preload_libraries = 'pg_yaap'"),
+						 errhint("Add pg_yaap to shared_preload_libraries and restart PostgreSQL to enforce the memory limit across sessions.")));
+			});
+		}
+	}
 	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
 		bool found = false;
 		return pg_yaap_compat_get_named_dsm_segment(kYaapGlobalBudgetSegName,
@@ -221,7 +235,7 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 			return false;
 		}
 		uint64_t expected = resident;
-		if (pg_atomic_compare_exchange_u64(&state->resident_bytes,
+		if (pg_yaap_atomic_compare_exchange_u64(&state->resident_bytes,
 											   &expected,
 											   resident + bytes))
 		{
@@ -269,7 +283,7 @@ YaapBufferReleaseExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 		if (resident < bytes)
 			YAAP_ERROR("pg_yaap: shared buffer accounting underflow");
 		uint64_t expected = resident;
-		if (pg_atomic_compare_exchange_u64(&state->resident_bytes,
+		if (pg_yaap_atomic_compare_exchange_u64(&state->resident_bytes,
 											   &expected,
 											   resident - bytes))
 			break;
@@ -284,7 +298,7 @@ YaapBufferReleaseExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 				break;
 			const uint64_t dec = (charged >= bytes) ? bytes : charged;
 			uint64_t expected = charged;
-			if (pg_atomic_compare_exchange_u64(&state->global_charged_bytes,
+			if (pg_yaap_atomic_compare_exchange_u64(&state->global_charged_bytes,
 											   &expected,
 											   charged - dec))
 			{

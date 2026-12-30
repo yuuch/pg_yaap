@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #include "optimizer/physical/access_path_cost_model.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
@@ -118,7 +119,7 @@ ExtractSingleIndexCandidate(Relation idx_rel,
 	if (has_pred_or_expr)
 		return false;
 
-	IndexAmRoutine *am = idx_rel->rd_indam;
+	const IndexAmRoutine *am = idx_rel->rd_indam;
 	if (am == nullptr || (am->amgettuple == nullptr && am->amgetbitmap == nullptr))
 		return false;
 
@@ -495,7 +496,7 @@ PgAccessPathProvider::SelectTableAccessPath(
 		for (int a = 0; a < max_att; ++a)
 		{
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
-			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			if (attr->attisdropped || pg_yaap_compat_att_is_generated_virtual(attr))
 			{
 				snapshot.columns[static_cast<size_t>(a)].dropped_or_virtual = true;
 				continue;
