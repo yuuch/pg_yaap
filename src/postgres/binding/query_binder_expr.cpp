@@ -1149,7 +1149,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const LogicalType ct = aggregate->children[0]->return_type;
 			if (aggregate->bound_agg.IsSum() &&
 				(ct.id == LogicalTypeId::BIGINT ||
-				 (ct.id == LogicalTypeId::DECIMAL && ct.precision > 0 && ct.precision <= 28)))
+				 (ct.id == LogicalTypeId::DECIMAL && ct.precision > 0 && ct.precision <= 18)))
 			{
 				const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);

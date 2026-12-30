@@ -511,7 +511,7 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
 				{
 					if (pg_bound_ret.id == LogicalTypeId::VARNUMERIC &&
-						(arg_lt.precision == 0 || arg_lt.precision > 28))
+						(arg_lt.precision == 0 || arg_lt.precision > 18))
 						return LogicalType::VarNumeric();
 					return LogicalType::Decimal(38, arg_lt.scale);
 				}
