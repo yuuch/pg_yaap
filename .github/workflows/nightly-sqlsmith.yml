@@ -38,7 +38,7 @@ permissions:
   contents: read
 
 env:
-  PG_MAJOR: '18'
+  PG_MAJOR: '19'
 
 jobs:
   build:
@@ -63,7 +63,7 @@ jobs:
           echo "base_seed=${RAW_SEED}" >> "$GITHUB_OUTPUT"
           echo "Resolved base_seed=${RAW_SEED}"
 
-      - name: Install PostgreSQL 18, LLVM/Clang & SQLsmith build deps
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }}, LLVM/Clang & SQLsmith build deps
         run: |
           set -euo pipefail
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
@@ -341,7 +341,7 @@ jobs:
           name: sqlsmith-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: sqlsmith-bundle
 
-      - name: Install PostgreSQL 18 runtime, gdb, psycopg2 & sqlreduce
+      - name: Install PostgreSQL ${{ env.PG_MAJOR }} runtime, gdb, psycopg2 & sqlreduce
         run: |
           set -euo pipefail
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
