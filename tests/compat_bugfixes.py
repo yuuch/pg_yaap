@@ -3467,16 +3467,40 @@ ANALYZE r49517_big;
         expect_yaap=None,
         workers_list=(1, 2),
     )
-    assert_error(
-        'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
+    nullif_not_null_sql = (
         'SELECT NULLIF('
         '  CASE WHEN r.id IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
         '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
-        ') FROM r49517_base r;',
-        'invalid range bound flags',
-        expect_yaap=True,
-        workers_list=(1, 2),
+        ') FROM r49517_base r;'
     )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on NOT NULL r.id inside eval_const_expressions(),
+        # simplifying CASE -> Const(NULL) and NULLIF(Const(NULL), non-volatile rhs) -> Const(NULL).
+        assert_parity(
+            'run49517828515_nullif_not_null_case_folds_on_pg19',
+            nullif_not_null_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        # Runtime-derived NULL (nullable r.grp) must still preserve throwing rhs on PG 19.
+        assert_error(
+            'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
+            'SELECT NULLIF('
+            '  CASE WHEN r.grp IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
+            '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
+            ') FROM r49517_base r;',
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    else:
+        assert_error(
+            'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
+            nullif_not_null_sql,
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
     assert_error(
         'run49517828515_runtime_case_null_preserves_throwing_lhs',
         'SELECT NULL FROM r49517_base r '
@@ -3751,9 +3775,12 @@ ANALYZE r49517_big;
             f'  AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
         ),
     ):
-        pg_nn_acl = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
-        if pg_nn_acl.returncode == 0 or 'permission denied for function' not in pg_nn_acl.stderr.lower():
-            raise AssertionError(f'{qname} PG baseline ACL check failed:\n{pg_nn_acl.stderr}')
+        # On PG 19+, eval_const_expressions() folds (CASE WHEN r.id IS NOT NULL THEN FALSE ELSE TRUE END)
+        # to FALSE and drops the sibling qual before ExecInitExpr; YAAP still enforces ACL uniformly (Invariant #8).
+        if server_version_num < 190000 or qname != 'run49517828515_rv_case_folded_not_null_false_preserves_no_exec_acl':
+            pg_nn_acl = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+            if pg_nn_acl.returncode == 0 or 'permission denied for function' not in pg_nn_acl.stderr.lower():
+                raise AssertionError(f'{qname} PG baseline ACL check failed:\n{pg_nn_acl.stderr}')
         assert_error(
             qname,
             qsql,
