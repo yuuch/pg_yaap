@@ -35,7 +35,8 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 									  context->producer_pipeline_id == kInvalidDraftPipeline))
 			context = context->previous;
 		if (context == nullptr)
-			return lctx.Fail("DELIM_SCAN has no materialized outer input");
+			throw yaap::InternalPlanInvariantException(
+				"DELIM_SCAN has no materialized outer input");
 		CompiledStream candidate;
 		candidate.cols = context->stream->cols;
 		candidate.schema = context->stream->schema;
@@ -326,7 +327,8 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 				return true;
 			}
 		}
-		return lctx.Fail("CTE_SCAN '" + scan.cte_name + "' has no materialized producer");
+		throw yaap::InternalPlanInvariantException(
+			"CTE_SCAN '" + scan.cte_name + "' has no materialized producer");
 	}
 
 	if (context->output_schema.size() != scan.outputs.size())

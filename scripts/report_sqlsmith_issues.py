@@ -254,6 +254,7 @@ def render_markdown_summary(
     commit: str,
     run_url: str,
     issue_actions: list[dict[str, Any]],
+    claim_gate_failures: Optional[list[str]] = None,
 ) -> str:
     lines = [
         "# Nightly SQLsmith Differential Fuzzing Summary",
@@ -262,14 +263,16 @@ def render_markdown_summary(
         f"- **Shards Reported**: `{len(shards)}`",
         f"- **Unique Bugs**: `{len(bugs)}`",
     ]
+    if claim_gate_failures:
+        lines.append(f"- **Claim-Rate Gate Failures**: `{len(claim_gate_failures)}`")
     if run_url:
         lines.append(f"- **Run URL**: {run_url}")
     lines += [
         "",
         "## Per-Shard Metrics",
         "",
-        "| Shard | Driver | Queries | YAAP Claimed | Fallback | Unordered/ND Skips | Crashes | Unique Bugs | Elapsed |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Shard | Driver | Queries | YAAP Claimed | Claim % | Fallback | Unordered/ND Skips | Crashes | Unique Bugs | Elapsed |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in shards:
         m = s["meta"]
@@ -282,13 +285,20 @@ def render_markdown_summary(
             + st.get("cat:SKIP_STRICT_ACL", 0)
             + st.get("cat:SKIP_EMPTY_SHORT_CIRCUIT", 0)
         )
+        total_q = int(st.get("total_queries", 0))
+        claimed_q = int(st.get("yaap_claimed", 0))
+        claim_pct = (100.0 * claimed_q / total_q) if total_q > 0 else 0.0
         shard_bugs = sum(1 for b in bugs if m.get("shard") in b.shards)
         lines.append(
             f"| `{m.get('shard', '?')}` | `{m.get('driver', '?')}` | "
-            f"{st.get('total_queries', 0)} | {st.get('yaap_claimed', 0)} | "
+            f"{total_q} | {claimed_q} | {claim_pct:.2f}% | "
             f"{st.get('pg_fallback', 0)} | {skips} | {st.get('crashes', 0)} | "
             f"{shard_bugs} | {m.get('elapsed_seconds', 0)}s |"
         )
+    if claim_gate_failures:
+        lines += ["", "## YAAP Claim-Rate Gate Failures", ""]
+        for msg in claim_gate_failures:
+            lines.append(f"- {msg}")
 
     if bugs:
         lines += [
@@ -448,6 +458,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--max-new-issues", type=int, default=5)
     parser.add_argument("--label", default="sqlsmith")
     parser.add_argument("--fail-on-bugs", action="store_true")
+    parser.add_argument(
+        "--min-yaap-claim-pct",
+        type=float,
+        default=0.0,
+        help="Minimum required YAAP claim percentage on force-routing non-catalog shards",
+    )
     args = parser.parse_args(argv)
 
     results_dir = Path(args.results_dir)
@@ -456,6 +472,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         merged.values(),
         key=lambda b: (STATUS_PRIORITY.get(b.status, 99), -b.total_count, b.fingerprint),
     )
+
+    claim_gate_failures: list[str] = []
+    for s in shards:
+        m = s["meta"]
+        st = s["stats"]
+        shard_name = str(m.get("shard", "?"))
+        total_q = int(st.get("total_queries", 0))
+        claimed_q = int(st.get("yaap_claimed", 0))
+        claim_pct = (100.0 * claimed_q / total_q) if total_q > 0 else 0.0
+        if bool(m.get("claim_rate_gate_failed", False)):
+            req = float(m.get("min_yaap_claim_pct", 0.0))
+            claim_gate_failures.append(
+                f"Shard `{shard_name}` YAAP claim rate {claim_pct:.2f}% ({claimed_q}/{total_q}) < shard gate {req:.2f}%"
+            )
+        elif (
+            args.min_yaap_claim_pct > 0.0
+            and str(m.get("routing_mode", "")) == "force"
+            and bool(m.get("exclude_catalog", True))
+        ):
+            if total_q == 0 or claim_pct < args.min_yaap_claim_pct:
+                claim_gate_failures.append(
+                    f"Shard `{shard_name}` YAAP claim rate {claim_pct:.2f}% ({claimed_q}/{total_q}) < --min-yaap-claim-pct {args.min_yaap_claim_pct:.2f}%"
+                )
 
     actions: list[dict[str, Any]] = []
     if args.create_issues and ordered_bugs:
@@ -476,6 +515,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         commit=args.commit,
         run_url=args.run_url,
         issue_actions=actions,
+        claim_gate_failures=claim_gate_failures,
     )
     print(md)
     if args.summary_out:
@@ -487,6 +527,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(json.dumps(actions, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    if claim_gate_failures:
+        return 1
     if args.fail_on_bugs and (len(ordered_bugs) > 0 or len(shards) == 0):
         return 1
     return 0

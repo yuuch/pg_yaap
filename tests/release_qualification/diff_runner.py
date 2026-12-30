@@ -56,8 +56,8 @@ def run_diff_case(
         yaap_gucs.update(extra_yaap_gucs)
 
     pg_gucs = {"pg_yaap.enabled": "off"}
-    # Keep non-yaap GUCs identical across oracle and YAAP
-    for k, v in case.gucs.items():
+    # Keep all non-pg_yaap.* GUCs (from both case.gucs and extra_yaap_gucs) identical across oracle and YAAP
+    for k, v in yaap_gucs.items():
         if not k.startswith("pg_yaap."):
             pg_gucs[k] = v
 
@@ -163,15 +163,23 @@ def run_diff_case(
     # 4. Error parity check
     if not pg_out.ok or not yaap_out.ok:
         if (not pg_out.ok) and (not yaap_out.ok):
-            # Both errored: check SQLSTATE (exact match or same 2-char class when exact unavailable)
-            same_state = (
-                (pg_out.sqlstate == yaap_out.sqlstate)
-                or (
-                    len(pg_out.sqlstate) >= 2
-                    and len(yaap_out.sqlstate) >= 2
-                    and pg_out.sqlstate[:2] == yaap_out.sqlstate[:2]
+            # Both errored: check SQLSTATE (exact match, or same 2-char class except privilege 42501 / internal XXxxx)
+            if (
+                pg_out.sqlstate == "42501"
+                or yaap_out.sqlstate == "42501"
+                or pg_out.sqlstate.startswith("XX")
+                or yaap_out.sqlstate.startswith("XX")
+            ):
+                same_state = bool(pg_out.sqlstate) and (pg_out.sqlstate == yaap_out.sqlstate)
+            else:
+                same_state = (
+                    (bool(pg_out.sqlstate) and pg_out.sqlstate == yaap_out.sqlstate)
+                    or (
+                        len(pg_out.sqlstate) >= 2
+                        and len(yaap_out.sqlstate) >= 2
+                        and pg_out.sqlstate[:2] == yaap_out.sqlstate[:2]
+                    )
                 )
-            )
             if same_state:
                 status = (
                     STATUS_EXPECTED_FALLBACK

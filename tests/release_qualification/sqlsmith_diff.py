@@ -118,14 +118,20 @@ CREATE INDEX rq_chunk_4097_grp_idx ON rq.chunk_4097 (grp);
 CREATE INDEX rq_orders_custkey_idx ON rq.orders (o_custkey);
 CREATE INDEX rq_lineitem_partkey_idx ON rq.lineitem (l_partkey);
 CREATE INDEX rq_lineitem_suppkey_idx ON rq.lineitem (l_suppkey);
+ALTER TABLE rq.type_matrix ADD CONSTRAINT rq_type_matrix_pk PRIMARY KEY (id);
+ALTER TABLE rq.collation_matrix ADD CONSTRAINT rq_collation_matrix_pk PRIMARY KEY (id);
+ALTER TABLE rq.collation_nondet_t ADD CONSTRAINT rq_collation_nondet_pk PRIMARY KEY (id);
 
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yaap_fuzz') THEN
     CREATE ROLE yaap_fuzz LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
   END IF;
+  EXECUTE format('REVOKE TEMP ON DATABASE %I FROM PUBLIC', current_database());
+  EXECUTE format('REVOKE TEMP ON DATABASE %I FROM yaap_fuzz', current_database());
 END $$;
 GRANT USAGE ON SCHEMA rq TO yaap_fuzz;
+GRANT USAGE ON TYPE rq.order_stage_enum, rq.pos_amount_dom TO yaap_fuzz;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA rq TO yaap_fuzz;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA rq TO yaap_fuzz;
 
@@ -213,6 +219,7 @@ VOLATILE_IDENTIFIERS = {
     "nextval",
     "currval",
     "lastval",
+    "setval",
     # Large object catalog-mutating / session-state volatile functions
     "lo_creat",
     "lo_create",
@@ -973,6 +980,344 @@ def _canonical_sort_key(
     return tuple(out)
 
 
+def _numeric_aware_sort_key(
+    row: tuple[Optional[str], ...],
+    col_type_oids: tuple[int, ...] = (),
+    numeric_mode: str = "strict",
+) -> tuple[tuple[tuple[int, int, str], ...], tuple[tuple[int, float], ...]]:
+    """Partition exact cells ahead of fuzzy float/bounded-decimal cells so bucket splits never drift across rows."""
+    exact_part: list[tuple[int, int, str]] = []
+    fuzzy_part: list[tuple[int, float]] = []
+    for idx, cell in enumerate(row):
+        if cell is None:
+            exact_part.append((idx, 3, ""))
+            continue
+        oid = col_type_oids[idx] if idx < len(col_type_oids) else None
+        is_float_col = oid in (FLOAT4OID, FLOAT8OID)
+        is_bounded_num_col = (oid == NUMERICOID and numeric_mode == "bounded")
+        if is_float_col or is_bounded_num_col or oid is None:
+            if is_bounded_num_col or (oid is None and numeric_mode == "bounded"):
+                d = _parse_decimal(cell)
+                if d is not None:
+                    if d.is_nan():
+                        exact_part.append((idx, 2, "nan"))
+                    elif d.is_infinite():
+                        fuzzy_part.append((idx, float("inf") if d > 0 else float("-inf")))
+                    else:
+                        try:
+                            fv = float(d)
+                        except OverflowError:
+                            fv = float("inf") if d > 0 else float("-inf")
+                        fuzzy_part.append((idx, 0.0 if fv == 0.0 else fv))
+                    continue
+            f = _parse_float(cell)
+            if f is not None and (is_float_col or (oid is None and ("." in cell or "e" in cell.lower() or cell.lower() in ("nan", "inf", "infinity", "-inf", "-infinity", "+inf", "+infinity")))):
+                if math.isnan(f):
+                    exact_part.append((idx, 2, "nan"))
+                else:
+                    fuzzy_part.append((idx, 0.0 if f == 0.0 else f))
+                continue
+        if oid == NUMERICOID:
+            d_strict = _parse_decimal(cell)
+            if d_strict is not None:
+                if d_strict.is_nan():
+                    exact_part.append((idx, 2, "nan"))
+                elif d_strict.is_infinite():
+                    exact_part.append((idx, 1, "+inf" if d_strict > 0 else "-inf"))
+                else:
+                    norm = Decimal(0) if d_strict == 0 else d_strict.normalize()
+                    exact_part.append((idx, 0, f"{norm:f}"))
+                continue
+        exact_part.append((idx, 0, cell))
+    return (tuple(exact_part), tuple(fuzzy_part))
+
+
+def _strip_outer_parens_tokens(toks: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    res = list(toks)
+    while len(res) >= 2 and res[0] == ("PUNCT", "(") and res[-1] == ("PUNCT", ")"):
+        depth = 0
+        wraps_all = True
+        for idx, t in enumerate(res):
+            if t == ("PUNCT", "("):
+                depth += 1
+            elif t == ("PUNCT", ")"):
+                depth -= 1
+                if depth == 0 and idx < len(res) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            res = res[1:-1]
+        else:
+            break
+    return res
+
+
+def _normalize_ident_tok(tok: tuple[str, str]) -> str:
+    kind, val = tok
+    if kind == "QIDENT" and len(val) >= 2:
+        return val[1:-1].replace('""', '"')
+    return val.lower()
+
+
+def _extract_leading_projected_order_cols(sql: str, num_cols: int) -> tuple[list[int], int]:
+    """Resolve the longest prefix of top-level ORDER BY keys that map to projected SELECT columns.
+
+    Returns (resolved_leading_col_indices, total_order_by_items).
+    """
+    if num_cols <= 0:
+        return [], 0
+    tokens = _tokenize_sql(sql)
+    if not tokens:
+        return [], 0
+
+    ntok = len(tokens)
+    depth = 0
+    select_idx = -1
+    last_order_by_idx = -1
+    i = 0
+    while i < ntok:
+        tk = tokens[i]
+        if tk == ("PUNCT", "("):
+            depth += 1
+        elif tk == ("PUNCT", ")"):
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if select_idx == -1 and tk == ("WORD", "select"):
+                select_idx = i
+            elif tk == ("WORD", "order") and i + 1 < ntok and tokens[i + 1] == ("WORD", "by"):
+                last_order_by_idx = i + 2
+        i += 1
+
+    if last_order_by_idx == -1:
+        return [], 0
+
+    has_top_level_setop = False
+    if select_idx != -1 and select_idx < last_order_by_idx:
+        d_set = 0
+        for pos in range(select_idx, last_order_by_idx):
+            tk = tokens[pos]
+            if tk == ("PUNCT", "("):
+                d_set += 1
+            elif tk == ("PUNCT", ")"):
+                d_set = max(0, d_set - 1)
+            elif d_set == 0 and tk[0] == "WORD" and tk[1] in ("union", "intersect", "except"):
+                has_top_level_setop = True
+                break
+
+    # Parse target list of the main top-level SELECT (if found)
+    target_items: list[tuple[list[tuple[str, str]], str]] = []
+    has_star_target = False
+    if select_idx != -1 and select_idx < last_order_by_idx:
+        p = select_idx + 1
+        if p < ntok and tokens[p] == ("WORD", "all"):
+            p += 1
+        elif p < ntok and tokens[p] == ("WORD", "distinct"):
+            p += 1
+            if p + 1 < ntok and tokens[p] == ("WORD", "on") and tokens[p + 1] == ("PUNCT", "("):
+                d2 = 1
+                p += 2
+                while p < ntok and d2 > 0:
+                    if tokens[p] == ("PUNCT", "("):
+                        d2 += 1
+                    elif tokens[p] == ("PUNCT", ")"):
+                        d2 -= 1
+                    p += 1
+
+        stop_words = {
+            "from", "where", "group", "having", "window",
+            "union", "intersect", "except", "order", "limit", "offset", "fetch", "for",
+        }
+        cur_item: list[tuple[str, str]] = []
+        raw_targets: list[list[tuple[str, str]]] = []
+        d2 = 0
+        while p < ntok:
+            tk = tokens[p]
+            if tk == ("PUNCT", "("):
+                d2 += 1
+                cur_item.append(tk)
+            elif tk == ("PUNCT", ")"):
+                d2 = max(0, d2 - 1)
+                cur_item.append(tk)
+            elif d2 == 0 and tk == ("PUNCT", ","):
+                raw_targets.append(cur_item)
+                cur_item = []
+            elif d2 == 0 and (tk == ("PUNCT", ";") or (tk[0] == "WORD" and tk[1] in stop_words)):
+                break
+            else:
+                cur_item.append(tk)
+            p += 1
+        if cur_item:
+            raw_targets.append(cur_item)
+
+        non_alias_prev_words = {
+            "and", "or", "not", "is", "in", "like", "ilike", "similar", "collate", "at", "zone", "from", "as",
+        }
+        for item in raw_targets:
+            if not item:
+                target_items.append(([], ""))
+                continue
+            if item == [("OP", "*")] or (len(item) >= 2 and item[-2] == ("OP", ".") and item[-1] == ("OP", "*")):
+                has_star_target = True
+            expr_toks = item
+            alias = ""
+            if len(item) >= 3 and item[-2] == ("WORD", "as") and item[-1][0] in ("WORD", "QIDENT"):
+                expr_toks = item[:-2]
+                alias = _normalize_ident_tok(item[-1])
+            elif (
+                len(item) >= 2
+                and item[-1][0] in ("WORD", "QIDENT")
+                and item[-1][1] not in ("null", "true", "false", "end")
+                and item[-2][0] != "OP"
+                and not (item[-2][0] == "WORD" and item[-2][1] in non_alias_prev_words)
+            ):
+                expr_toks = item[:-1]
+                alias = _normalize_ident_tok(item[-1])
+            elif len(item) == 1 and item[0][0] in ("WORD", "QIDENT"):
+                alias = _normalize_ident_tok(item[0])
+            elif len(item) == 3 and item[1] == ("OP", ".") and item[2][0] in ("WORD", "QIDENT"):
+                alias = _normalize_ident_tok(item[2])
+            target_items.append((_strip_outer_parens_tokens(expr_toks), alias))
+
+    # Parse top-level ORDER BY items
+    order_stop_words = {"limit", "offset", "fetch", "for", "union", "intersect", "except"}
+    raw_orders: list[list[tuple[str, str]]] = []
+    cur_ord: list[tuple[str, str]] = []
+    p = last_order_by_idx
+    d2 = 0
+    while p < ntok:
+        tk = tokens[p]
+        if tk == ("PUNCT", "("):
+            d2 += 1
+            cur_ord.append(tk)
+        elif tk == ("PUNCT", ")"):
+            d2 = max(0, d2 - 1)
+            cur_ord.append(tk)
+        elif d2 == 0 and tk == ("PUNCT", ","):
+            raw_orders.append(cur_ord)
+            cur_ord = []
+        elif d2 == 0 and (tk == ("PUNCT", ";") or (tk[0] == "WORD" and tk[1] in order_stop_words)):
+            break
+        else:
+            cur_ord.append(tk)
+        p += 1
+    if cur_ord:
+        raw_orders.append(cur_ord)
+
+    leading_cols: list[int] = []
+    has_full_projection = (not has_star_target) and (len(target_items) == num_cols)
+    for ord_toks in raw_orders:
+        trimmed = list(ord_toks)
+        if (
+            len(trimmed) >= 3
+            and trimmed[-2] == ("WORD", "nulls")
+            and trimmed[-1] in (("WORD", "first"), ("WORD", "last"))
+        ):
+            trimmed = trimmed[:-2]
+        if len(trimmed) >= 2 and trimmed[-1] in (("WORD", "asc"), ("WORD", "desc")):
+            trimmed = trimmed[:-1]
+
+        # Bail out of prefix matching on custom USING operator or explicit COLLATE
+        d3 = 0
+        unsupported_mod = False
+        for tk in trimmed:
+            if tk == ("PUNCT", "("):
+                d3 += 1
+            elif tk == ("PUNCT", ")"):
+                d3 = max(0, d3 - 1)
+            elif d3 == 0 and tk in (("WORD", "using"), ("WORD", "collate")):
+                unsupported_mod = True
+                break
+        if unsupported_mod or not trimmed:
+            break
+
+        ord_expr = _strip_outer_parens_tokens(trimmed)
+        resolved_col: Optional[int] = None
+        if len(ord_expr) == 1 and ord_expr[0][0] == "INT":
+            ord_num = int(ord_expr[0][1])
+            if 1 <= ord_num <= num_cols:
+                resolved_col = ord_num - 1
+        elif has_full_projection:
+            # PostgreSQL SQL92 rule (findTargetlistEntrySQL92): a bare identifier in
+            # ORDER BY binds to an output column alias/name FIRST, and only falls back
+            # to matching a raw target-list expression on non-set-operation queries.
+            if len(ord_expr) == 1 and ord_expr[0][0] in ("WORD", "QIDENT"):
+                ident = _normalize_ident_tok(ord_expr[0])
+                alias_matches = [idx for idx, (_etoks, al) in enumerate(target_items) if al == ident]
+                if len(alias_matches) == 1:
+                    resolved_col = alias_matches[0]
+                elif len(alias_matches) == 0 and not has_top_level_setop:
+                    expr_matches = [idx for idx, (etoks, _al) in enumerate(target_items) if etoks == ord_expr]
+                    if len(expr_matches) == 1:
+                        resolved_col = expr_matches[0]
+            elif not has_top_level_setop:
+                expr_matches = [idx for idx, (etoks, _al) in enumerate(target_items) if etoks == ord_expr]
+                if len(expr_matches) == 1:
+                    resolved_col = expr_matches[0]
+
+        if resolved_col is None:
+            break
+        leading_cols.append(resolved_col)
+
+    return leading_cols, len(raw_orders)
+
+
+def _has_nondet_or_custom_collation_hint(sql: str) -> bool:
+    low_sql = sql.lower()
+    if "collation_nondet" in low_sql or "icu_ci_nondet" in low_sql:
+        return True
+    toks = _tokenize_sql(sql)
+    det_collations = {"c", "posix", "default", "icu_det_und", "ucs_basic"}
+    for idx, tk in enumerate(toks):
+        if tk == ("WORD", "collate") and idx + 1 < len(toks):
+            nxt = toks[idx + 1]
+            # Handle optional schema qualification e.g. COLLATE rq.icu_det_und
+            if idx + 3 < len(toks) and toks[idx + 2] == ("OP", "."):
+                cname = _normalize_ident_tok(toks[idx + 3]).lower()
+            else:
+                cname = _normalize_ident_tok(nxt).lower()
+            if cname not in det_collations:
+                return True
+    return False
+
+
+def _verify_order_by_tie_keys(
+    sql: str,
+    pg_rows: Sequence[tuple[Optional[str], ...]],
+    yaap_rows: Sequence[tuple[Optional[str], ...]],
+    col_type_oids: tuple[int, ...] = (),
+    numeric_mode: str = "strict",
+) -> tuple[bool, str]:
+    """Verify that resolved leading ORDER BY key columns match row-by-row.
+
+    Any difference in a projected leading ORDER BY key proves the row permutation
+    is NOT a tie-break difference, catching inverted/misordered sorts as WRONG_RESULT.
+    """
+    if not pg_rows or not yaap_rows:
+        return True, ""
+    num_cols = len(pg_rows[0])
+    leading_cols, _total_keys = _extract_leading_projected_order_cols(sql, num_cols)
+    if not leading_cols:
+        return True, ""
+
+    allow_ci_tie = _has_nondet_or_custom_collation_hint(sql)
+    for row_idx, (r1, r2) in enumerate(zip(pg_rows, yaap_rows)):
+        for col_idx in leading_cols:
+            if col_idx >= len(r1) or col_idx >= len(r2):
+                continue
+            oid = col_type_oids[col_idx] if col_idx < len(col_type_oids) else None
+            c1, c2 = r1[col_idx], r2[col_idx]
+            if cell_values_equal(c1, c2, type_oid=oid, numeric_mode=numeric_mode):
+                continue
+            if allow_ci_tie and c1 is not None and c2 is not None and c1.strip().casefold() == c2.strip().casefold():
+                continue
+            return (
+                False,
+                f"ORDER BY sort-key mismatch at row {row_idx}, col {col_idx}: "
+                f"pg={c1!r} vs yaap={c2!r} (pg_row={r1}, yaap_row={r2})",
+            )
+    return True, ""
+
+
 def compare_sqlsmith_results(
     pg_rows: Sequence[tuple[Optional[str], ...]],
     yaap_rows: Sequence[tuple[Optional[str], ...]],
@@ -1006,9 +1351,34 @@ def compare_sqlsmith_results(
 
     s1 = sorted(pg_rows, key=lambda r: _canonical_sort_key(r, col_type_oids))
     s2 = sorted(yaap_rows, key=lambda r: _canonical_sort_key(r, col_type_oids))
+    first_mismatch: Optional[tuple[int, tuple[Optional[str], ...], tuple[Optional[str], ...]]] = None
     for i, (r1, r2) in enumerate(zip(s1, s2)):
         if not rows_equal(r1, r2):
-            return False, f"unordered mismatch at sorted row {i}: pg={r1} vs yaap={r2}"
+            first_mismatch = (i, r1, r2)
+            break
+    if first_mismatch is None:
+        return True, ""
+
+    # Fallback: group exact columns first and sort fuzzy float/bounded-decimal columns
+    # monotonically within each exact group so bucket boundaries (e.g. 1.00000049 vs
+    # 1.00000051 or bounded-mode 9.9999 vs 10.0001) never drift across payload keys.
+    n1 = sorted(pg_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids, numeric_mode))
+    n2 = sorted(yaap_rows, key=lambda r: _numeric_aware_sort_key(r, col_type_oids, numeric_mode))
+    used = [False] * len(n2)
+    full_scan = len(n2) <= 2048
+    window = len(n2) if full_scan else 512
+    for i, r1 in enumerate(n1):
+        lo = 0 if full_scan else max(0, i - window)
+        hi = len(n2) if full_scan else min(len(n2), i + window + 1)
+        matched = False
+        for j in range(lo, hi):
+            if not used[j] and rows_equal(r1, n2[j]):
+                used[j] = True
+                matched = True
+                break
+        if not matched:
+            mi, mr1, mr2 = first_mismatch
+            return False, f"unordered mismatch at sorted row {mi}: pg={mr1} vs yaap={mr2}"
     return True, ""
 
 
@@ -1469,6 +1839,21 @@ class PsycopgSession:
                 elapsed_ms=elapsed,
             )
         assert res is not None
+        if (
+            not explain
+            and "advisory" in sql.lower()
+            and self.conn is not None
+            and not self.conn.closed
+        ):
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT pg_catalog.pg_advisory_unlock_all()")
+                self.conn.commit()
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
         return res
 
 
@@ -1506,7 +1891,6 @@ class PsqlSession:
             "\\pset format unaligned",
             "\\pset footer off",
             "SET datestyle = 'ISO, MDY';",
-            "SET datestyle = 'ISO, MDY';",
             "SET intervalstyle = 'postgres';",
             "SET TimeZone = 'UTC';",
             "SET extra_float_digits = 0;",
@@ -1514,7 +1898,8 @@ class PsqlSession:
         if not self.cluster.shared_preload:
             lines.append(f"LOAD '{self.cluster.yaap_lib}';")
         for k, v in self.session_gucs.items():
-            lines.append(f"SET {k} = {v};")
+            escaped_v = str(v).replace("'", "''")
+            lines.append(f"SET {k} = '{escaped_v}';")
         lines.extend(
             [
                 "BEGIN;",
@@ -1614,9 +1999,9 @@ def capture_crash_artifacts(
     """Extract gdb backtrace from any newly dumped core file and read PG log tail."""
     backtrace = ""
     if core_dir and core_dir.is_dir():
-        # Briefly allow the kernel a moment to finish writing the core dump
+        # Wait up to 3.0s for the kernel to create the core dump, then verify size stability
         new_cores: list[Path] = []
-        for _ in range(5):
+        for _ in range(30):
             candidates = sorted(
                 (p for p in core_dir.iterdir() if p.is_file() and p not in seen_cores),
                 key=lambda p: p.stat().st_mtime,
@@ -1631,6 +2016,16 @@ def capture_crash_artifacts(
         for core_path in new_cores:
             seen_cores.add(core_path)
             if not backtrace:
+                prev_size = -1
+                for _ in range(30):
+                    try:
+                        cur_size = core_path.stat().st_size
+                    except OSError:
+                        break
+                    if cur_size > 0 and cur_size == prev_size:
+                        break
+                    prev_size = cur_size
+                    time.sleep(0.15)
                 try:
                     gdb = subprocess.run(
                         [
@@ -2779,6 +3174,166 @@ class SqlsmithHarness:
         # 8. Truncation check (> MAX_COMPARE_ROWS)
         if pg_res.truncated or yaap_res.truncated:
             if pg_res.truncated and yaap_res.truncated:
+                if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+                if (
+                    pg_res.rows
+                    and yaap_res.rows
+                    and len(pg_res.rows[0]) != len(yaap_res.rows[0])
+                ):
+                    if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
+                        return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+                    return EvalOutcome(
+                        category=BUG_WRONG_RESULT,
+                        bug_status=BUG_WRONG_RESULT,
+                        actual_path=actual_path,
+                        detail=(
+                            f"Truncated column-arity mismatch: pg_cols={len(pg_res.rows[0])} "
+                            f"vs yaap_cols={len(yaap_res.rows[0])}"
+                        ),
+                        explain_text=explain_text[:2000],
+                    )
+
+                pg_total: Optional[int] = (
+                    pg_res.rowcount if pg_res.rowcount > MAX_COMPARE_ROWS else None
+                )
+                yaap_total: Optional[int] = (
+                    yaap_res.rowcount if yaap_res.rowcount > MAX_COMPARE_ROWS else None
+                )
+                if (
+                    (pg_total is None or yaap_total is None)
+                    and props.stmt_kind in ("select", "with")
+                    and _find_top_level_keyword(
+                        sql, r"\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b"
+                    )
+                    is None
+                ):
+                    cnt_sql = f"SELECT COUNT(*) FROM (\n{sql.strip().rstrip(';')}\n) AS _yaap_trunc_cnt"
+                    pg_cnt = self.pg_session.execute(cnt_sql, timeout_ms=self.timeout_ms, explain=False)
+                    yaap_cnt = self.yaap_session.execute(cnt_sql, timeout_ms=self.timeout_ms, explain=False)
+                    if yaap_cnt.crashed or not self.cluster.is_alive():
+                        bt, log_tail = (
+                            self._recover_from_crash()
+                            if recover_on_crash
+                            else ("", self.cluster.read_log_tail(80))
+                        )
+                        return EvalOutcome(
+                            category=BUG_CRASH,
+                            bug_status=BUG_CRASH,
+                            actual_path=actual_path,
+                            detail="PostgreSQL backend crashed during truncated COUNT(*) verification under pg_yaap",
+                            yaap_sqlstate=yaap_cnt.sqlstate,
+                            yaap_error=yaap_cnt.error_msg[:500],
+                            explain_text=explain_text[:2000],
+                            backtrace=bt,
+                            pg_log_tail=log_tail,
+                        )
+                    if (
+                        not yaap_cnt.ok
+                        and yaap_cnt.sqlstate.startswith("XX")
+                        and (pg_cnt.ok or pg_cnt.sqlstate != yaap_cnt.sqlstate)
+                        and not _is_known_pg_data_dependent_xx000(yaap_cnt.error_msg)
+                    ):
+                        return EvalOutcome(
+                            category=BUG_INTERNAL_ERROR,
+                            bug_status=BUG_INTERNAL_ERROR,
+                            actual_path=actual_path,
+                            detail=f"YAAP raised internal error during truncated COUNT(*): SQLSTATE={yaap_cnt.sqlstate}",
+                            pg_sqlstate=pg_cnt.sqlstate,
+                            yaap_sqlstate=yaap_cnt.sqlstate,
+                            pg_error=pg_cnt.error_msg[:500],
+                            yaap_error=yaap_cnt.error_msg[:500],
+                            explain_text=explain_text[:2000],
+                        )
+                    if (
+                        pg_cnt.ok
+                        and yaap_cnt.ok
+                        and not pg_cnt.truncated
+                        and not yaap_cnt.truncated
+                        and len(pg_cnt.rows) == 1
+                        and len(yaap_cnt.rows) == 1
+                        and len(pg_cnt.rows[0]) == 1
+                        and len(yaap_cnt.rows[0]) == 1
+                        and pg_cnt.rows[0][0] is not None
+                        and yaap_cnt.rows[0][0] is not None
+                    ):
+                        try:
+                            pg_total = int(pg_cnt.rows[0][0])
+                            yaap_total = int(yaap_cnt.rows[0][0])
+                        except ValueError:
+                            pass
+
+                if pg_total is not None and yaap_total is not None and pg_total != yaap_total:
+                    if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
+                        return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+                    return EvalOutcome(
+                        category=BUG_WRONG_RESULT,
+                        bug_status=BUG_WRONG_RESULT,
+                        actual_path=actual_path,
+                        detail=f"Truncated total row-count mismatch: pg_total={pg_total} vs yaap_total={yaap_total}",
+                        explain_text=explain_text[:2000],
+                    )
+
+                if props.has_top_level_order_by:
+                    eq_pref, pref_diff = compare_sqlsmith_results(
+                        pg_res.rows,
+                        yaap_res.rows,
+                        col_type_oids=pg_res.col_type_oids,
+                        ordered=True,
+                        numeric_mode=self.numeric_mode,
+                    )
+                    if not eq_pref:
+                        ties_ok, tie_err = _verify_order_by_tie_keys(
+                            sql,
+                            pg_res.rows,
+                            yaap_res.rows,
+                            col_type_oids=pg_res.col_type_oids,
+                            numeric_mode=self.numeric_mode,
+                        )
+                        if not ties_ok:
+                            if not self._recheck_pg_deterministic(sql, pg_res, ordered=True):
+                                return EvalOutcome(
+                                    category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path
+                                )
+                            return EvalOutcome(
+                                category=BUG_WRONG_RESULT,
+                                bug_status=BUG_WRONG_RESULT,
+                                actual_path=actual_path,
+                                detail=f"Truncated ORDER BY prefix mismatch: {tie_err or pref_diff}",
+                                explain_text=explain_text[:2000],
+                            )
+                elif (
+                    pg_total is not None
+                    and yaap_total == pg_total
+                    and len(pg_res.rows) == len(yaap_res.rows)
+                    and len(pg_res.rows) > 0
+                    and pg_total < 2 * len(pg_res.rows)
+                    and self.numeric_mode == "strict"
+                    and FLOAT4OID not in pg_res.col_type_oids
+                    and FLOAT8OID not in pg_res.col_type_oids
+                ):
+                    fetched_n = len(pg_res.rows)
+                    min_overlap = 2 * fetched_n - pg_total
+                    c_pg = Counter(_canonical_sort_key(r, pg_res.col_type_oids) for r in pg_res.rows)
+                    c_yaap = Counter(_canonical_sort_key(r, pg_res.col_type_oids) for r in yaap_res.rows)
+                    overlap = sum((c_pg & c_yaap).values())
+                    if overlap < min_overlap:
+                        if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
+                            return EvalOutcome(
+                                category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path
+                            )
+                        return EvalOutcome(
+                            category=BUG_WRONG_RESULT,
+                            bug_status=BUG_WRONG_RESULT,
+                            actual_path=actual_path,
+                            detail=(
+                                f"Truncated multiset pigeonhole overlap violation: "
+                                f"overlap={overlap} < required_min={min_overlap} "
+                                f"(fetched={fetched_n}, total={pg_total})"
+                            ),
+                            explain_text=explain_text[:2000],
+                        )
+
                 return EvalOutcome(category=STATUS_PASS_LARGE_TRUNCATED, actual_path=actual_path)
             if props.has_non_repeatable_tablesample or props.has_volatile_hint:
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
@@ -2838,7 +3393,7 @@ class SqlsmithHarness:
                     detail=diff_unordered,
                     explain_text=explain_text[:2000],
                 )
-            eq_ordered, _ = compare_sqlsmith_results(
+            eq_ordered, diff_ordered = compare_sqlsmith_results(
                 pg_res.rows,
                 yaap_res.rows,
                 col_type_oids=pg_res.col_type_oids,
@@ -2847,8 +3402,25 @@ class SqlsmithHarness:
             )
             if eq_ordered:
                 return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+            if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=True):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+            ties_ok, tie_err = _verify_order_by_tie_keys(
+                sql,
+                pg_res.rows,
+                yaap_res.rows,
+                col_type_oids=pg_res.col_type_oids,
+                numeric_mode=self.numeric_mode,
+            )
+            if not ties_ok:
+                return EvalOutcome(
+                    category=BUG_WRONG_RESULT,
+                    bug_status=BUG_WRONG_RESULT,
+                    actual_path=actual_path,
+                    detail=tie_err or diff_ordered,
+                    explain_text=explain_text[:2000],
+                )
             return EvalOutcome(category=STATUS_SKIP_ORDER_TIE, actual_path=actual_path)
 
         if eq_unordered:
@@ -2889,12 +3461,42 @@ class SqlsmithHarness:
             intermittent=intermittent,
         )
 
+    def _write_in_flight_journal(self, sql: str, query_index: int) -> None:
+        if not self.out_dir:
+            return
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        journal = self.out_dir / "in_flight.sql"
+        tmp_journal = self.out_dir / ".in_flight.sql.tmp"
+        guc_lines = "\n".join(
+            f"SET {k} = '{str(v).replace(chr(39), chr(39) * 2)}';"
+            for k, v in sorted(self.yaap_session_gucs.items())
+        )
+        payload = (
+            f"-- IN-FLIGHT SQLSMITH STATEMENT (shard={self.shard_name} seed={self.seed} query_index={query_index})\n"
+            f"{guc_lines}\n"
+            f"BEGIN;\n"
+            f"{sql.rstrip(';')};\n"
+            f"ROLLBACK;\n"
+        )
+        with tmp_journal.open("w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_journal.replace(journal)
+
+    def _clear_in_flight_journal(self) -> None:
+        if not self.out_dir:
+            return
+        journal = self.out_dir / "in_flight.sql"
+        journal.unlink(missing_ok=True)
+
     def process_query(self, sql: str, query_index: int) -> bool:
         """Process one SQL statement; returns False if crash cap exceeded."""
         props = analyze_sql_determinism(sql)
         self.stats["total_queries"] += 1
         self.stmt_kinds[props.stmt_kind] += 1
 
+        self._write_in_flight_journal(sql, query_index)
         outcome = self.evaluate_statement(sql, props, recover_on_crash=True)
         self.stats[f"cat:{outcome.category}"] += 1
         if outcome.actual_path == "yaap":
@@ -2920,6 +3522,7 @@ class SqlsmithHarness:
                 pg_log_tail=outcome.pg_log_tail,
             )
             existing = self.bugs_by_fp.get(fp)
+            should_persist = False
             if existing is None:
                 self.bugs_by_fp[fp] = BugRecord(
                     fingerprint=fp,
@@ -2944,15 +3547,22 @@ class SqlsmithHarness:
                     gucs=dict(self.yaap_gucs),
                     intermittent=outcome.intermittent,
                 )
+                should_persist = True
             else:
                 existing.count += 1
                 if len(sql) < len(existing.original_sql):
                     existing.original_sql = sql
                     existing.minimized_sql = sql
                     existing.query_index = query_index
+                    should_persist = True
+
+            if should_persist and self.out_dir:
+                persist_single_bug_artifact(self.out_dir, self.bugs_by_fp[fp])
 
             if self.stats["crashes"] >= self.max_crashes or self.consecutive_restart_failures >= 5:
+                self._clear_in_flight_journal()
                 return False
+        self._clear_in_flight_journal()
         return True
 
     def minimize_bugs(self, top_k: int = 10) -> None:
@@ -3051,6 +3661,44 @@ class SqlsmithHarness:
         return "multiple"
 
 
+def persist_single_bug_artifact(out_dir: Path, bug: BugRecord) -> Path:
+    """Persist one discovered bug directory immediately so runner aborts never lose repros."""
+    bdir = out_dir / "bugs" / bug.fingerprint
+    bdir.mkdir(parents=True, exist_ok=True)
+    write_json_report(bdir / "bug.json", asdict(bug))
+    guc_lines = "\n".join(
+        f"SET {k} = '{str(v).replace(chr(39), chr(39) * 2)}';"
+        for k, v in bug.gucs.items()
+        if k not in ("pg_yaap.enabled", "pg_yaap.verify_optimizer")
+    )
+    culprit_comment = (
+        f"-- Culprit optimizer pass: {bug.culprit_optimizer_pass}\n"
+        if bug.culprit_optimizer_pass
+        else ""
+    )
+    (bdir / "repro.sql").write_text(
+        f"-- SQLsmith fingerprint: {bug.fingerprint}\n"
+        f"-- Status: {bug.status} ({bug.actual_path})\n"
+        f"-- Summary: {bug.summary}\n"
+        f"{culprit_comment}"
+        f"-- Shard: {bug.shard} | Seed: {bug.seed} | QueryIndex: {bug.query_index} | Count: {bug.count}\n\n"
+        f"SET pg_yaap.enabled = on;\n"
+        f"SET pg_yaap.verify_optimizer = on;\n"
+        f"{guc_lines}\n"
+        f"BEGIN;\n"
+        f"{bug.minimized_sql.rstrip(';')};\n"
+        f"ROLLBACK;\n"
+    )
+    (bdir / "original.sql").write_text(bug.original_sql.rstrip(";") + ";\n")
+    if bug.explain_text:
+        (bdir / "explain.txt").write_text(bug.explain_text + "\n")
+    if bug.backtrace:
+        (bdir / "backtrace.txt").write_text(bug.backtrace + "\n")
+    if bug.pg_log_tail:
+        (bdir / "postgres_log_tail.txt").write_text(bug.pg_log_tail + "\n")
+    return bdir
+
+
 def write_sqlsmith_artifacts(
     out_dir: Path,
     harness: SqlsmithHarness,
@@ -3067,41 +3715,8 @@ def write_sqlsmith_artifacts(
     }
     write_json_report(out_dir / "summary.json", summary_payload)
 
-    bugs_dir = out_dir / "bugs"
     for bug in harness.bugs_by_fp.values():
-        bdir = bugs_dir / bug.fingerprint
-        bdir.mkdir(parents=True, exist_ok=True)
-        write_json_report(bdir / "bug.json", asdict(bug))
-        guc_lines = "\n".join(
-            f"SET {k} = '{v}';"
-            for k, v in bug.gucs.items()
-            if k not in ("pg_yaap.enabled", "pg_yaap.verify_optimizer")
-        )
-        culprit_comment = (
-            f"-- Culprit optimizer pass: {bug.culprit_optimizer_pass}\n"
-            if bug.culprit_optimizer_pass
-            else ""
-        )
-        (bdir / "repro.sql").write_text(
-            f"-- SQLsmith fingerprint: {bug.fingerprint}\n"
-            f"-- Status: {bug.status} ({bug.actual_path})\n"
-            f"-- Summary: {bug.summary}\n"
-            f"{culprit_comment}"
-            f"-- Shard: {bug.shard} | Seed: {bug.seed} | QueryIndex: {bug.query_index} | Count: {bug.count}\n\n"
-            f"SET pg_yaap.enabled = on;\n"
-            f"SET pg_yaap.verify_optimizer = on;\n"
-            f"{guc_lines}\n"
-            f"BEGIN;\n"
-            f"{bug.minimized_sql.rstrip(';')};\n"
-            f"ROLLBACK;\n"
-        )
-        (bdir / "original.sql").write_text(bug.original_sql.rstrip(";") + ";\n")
-        if bug.explain_text:
-            (bdir / "explain.txt").write_text(bug.explain_text + "\n")
-        if bug.backtrace:
-            (bdir / "backtrace.txt").write_text(bug.backtrace + "\n")
-        if bug.pg_log_tail:
-            (bdir / "postgres_log_tail.txt").write_text(bug.pg_log_tail + "\n")
+        persist_single_bug_artifact(out_dir, bug)
 
     lines = [
         f"# SQLsmith Differential Fuzz Report (`{harness.shard_name}`)",
@@ -3254,6 +3869,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--max-crashes", type=int, default=200)
     parser.add_argument("--output-dir", default="build/sqlsmith_diff")
     parser.add_argument("--fail-on-bugs", action="store_true")
+    parser.add_argument(
+        "--min-yaap-claim-pct",
+        type=float,
+        default=0.0,
+        help="Fail non-zero if yaap_claimed / total_queries percentage falls below threshold",
+    )
     args = parser.parse_args(argv)
 
     repo_root = default_repo_root()
@@ -3331,6 +3952,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         finally:
             harness.close()
             elapsed_s = time.monotonic() - t_start
+            total_q = int(harness.stats["total_queries"])
+            claimed_q = int(harness.stats["yaap_claimed"])
+            claim_pct = (100.0 * claimed_q / total_q) if total_q > 0 else 0.0
+            claim_gate_failed = bool(
+                args.min_yaap_claim_pct > 0.0
+                and (total_q == 0 or claim_pct < args.min_yaap_claim_pct)
+            )
             meta = {
                 "shard": args.shard,
                 "seed": args.seed,
@@ -3339,19 +3967,30 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "yaap_lib": str(yaap_lib),
                 "driver": "psycopg2" if HAS_PSYCOPG2 else "psql",
                 "sqlreduce_available": HAS_SQLREDUCE,
+                "routing_mode": args.routing_mode,
                 "exclude_catalog": args.exclude_catalog,
                 "duration_budget_seconds": args.duration_seconds,
                 "elapsed_seconds": round(elapsed_s, 2),
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "yaap_claim_pct": round(claim_pct, 4),
+                "min_yaap_claim_pct": args.min_yaap_claim_pct,
+                "claim_rate_gate_failed": claim_gate_failed,
                 "gucs": yaap_gucs,
             }
             report_path = write_sqlsmith_artifacts(out_dir, harness, meta)
 
     print(
         f"[sqlsmith-diff] Done shard={args.shard}: total={harness.stats['total_queries']} "
-        f"yaap={harness.stats['yaap_claimed']} fallback={harness.stats['pg_fallback']} "
+        f"yaap={harness.stats['yaap_claimed']} ({claim_pct:.2f}%) fallback={harness.stats['pg_fallback']} "
         f"unique_bugs={len(harness.bugs_by_fp)} report={report_path}"
     )
+    if claim_gate_failed:
+        print(
+            f"[sqlsmith-diff] ERROR: YAAP claim rate {claim_pct:.2f}% ({claimed_q}/{total_q}) "
+            f"is below --min-yaap-claim-pct {args.min_yaap_claim_pct:.2f}%",
+            file=sys.stderr,
+        )
+        return 2
     if args.fail_on_bugs and harness.bugs_by_fp:
         return 1
     return 0

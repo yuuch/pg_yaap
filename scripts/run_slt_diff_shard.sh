@@ -109,6 +109,11 @@ fsync = off
 synchronous_commit = off
 full_page_writes = off
 log_min_messages = warning
+lc_messages = 'C'
+timezone = 'UTC'
+datestyle = 'ISO, MDY'
+intervalstyle = 'postgres'
+extra_float_digits = 0
 ${extra_conf}
 EOF
 
@@ -137,9 +142,23 @@ echo "[SLT-DIFF] Booting Vanilla PG 18 (port ${BASE_PORT}) and pg_yaap (port ${Y
 init_and_start_pg "$BASE_PGDATA" "$BASE_PORT" "" "$OUT_DIR/pg_base.log"
 init_and_start_pg "$YAAP_PGDATA" "$YAAP_PORT" "shared_preload_libraries = '${YAAP_LIB}'
 pg_yaap.enabled = on
-pg_yaap.routing_mode = 'yaap_first'
+pg_yaap.routing_mode = 'force'
+pg_yaap.verify_optimizer = on
 max_worker_processes = 40
 max_parallel_workers = 32" "$OUT_DIR/pg_yaap.log"
+
+if grep -Eq 'invalid value for parameter "pg_yaap\.|unrecognized configuration parameter "pg_yaap\.' "$OUT_DIR/pg_yaap.log"; then
+  echo "Error: pg_yaap startup logged invalid/unrecognized GUC parameter:" >&2
+  grep -E 'pg_yaap\.' "$OUT_DIR/pg_yaap.log" >&2 || true
+  exit 1
+fi
+
+ACTUAL_ROUTING="$("$PG_BIN/psql" -h 127.0.0.1 -p "$YAAP_PORT" -U postgres -d postgres -Atqc "SHOW pg_yaap.routing_mode;")"
+ACTUAL_VERIFY="$("$PG_BIN/psql" -h 127.0.0.1 -p "$YAAP_PORT" -U postgres -d postgres -Atqc "SHOW pg_yaap.verify_optimizer;")"
+if [[ "$ACTUAL_ROUTING" != "force" || "$ACTUAL_VERIFY" != "on" ]]; then
+  echo "Error: unexpected pg_yaap GUC state (routing_mode='${ACTUAL_ROUTING}', verify_optimizer='${ACTUAL_VERIFY}')" >&2
+  exit 1
+fi
 
 DIALECT="standard"
 PART_ARGS=()
