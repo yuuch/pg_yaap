@@ -3246,6 +3246,27 @@ class SqlsmithHarness:
                             explain_text=explain_text[:2000],
                         )
                     if (
+                        pg_cnt.ok != yaap_cnt.ok
+                        and not pg_cnt.crashed
+                        and pg_cnt.sqlstate != "57014"
+                        and yaap_cnt.sqlstate != "57014"
+                    ):
+                        return EvalOutcome(
+                            category=BUG_ERROR_MISMATCH,
+                            bug_status=BUG_ERROR_MISMATCH,
+                            actual_path=actual_path,
+                            detail=(
+                                f"Truncated COUNT(*) error parity mismatch: "
+                                f"pg_ok={pg_cnt.ok}({pg_cnt.sqlstate}) vs "
+                                f"yaap_ok={yaap_cnt.ok}({yaap_cnt.sqlstate})"
+                            ),
+                            pg_sqlstate=pg_cnt.sqlstate,
+                            yaap_sqlstate=yaap_cnt.sqlstate,
+                            pg_error=pg_cnt.error_msg[:500],
+                            yaap_error=yaap_cnt.error_msg[:500],
+                            explain_text=explain_text[:2000],
+                        )
+                    if (
                         pg_cnt.ok
                         and yaap_cnt.ok
                         and not pg_cnt.truncated

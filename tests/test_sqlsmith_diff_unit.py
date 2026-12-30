@@ -1914,6 +1914,30 @@ class TestFrameworkAuditRemediation(unittest.TestCase):
         self.assertEqual(len(observed_cnt_queries), 1)
         self.assertIn("\n) AS _yaap_trunc_cnt", observed_cnt_queries[0])
 
+        # 5. Truncated COUNT(*) one-sided non-XX*, non-timeout error must report ERROR_MISMATCH
+        h_trunc_err = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True),
+        )
+
+        def _yaap_cnt_err(stmt: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+            if explain:
+                return SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+            if "COUNT(*)" in stmt:
+                return SessionResult(
+                    ok=False,
+                    sqlstate="42P01",
+                    error_msg="ERROR: missing FROM-clause entry",
+                )
+            return SessionResult(ok=True, rows=trunc_rows, rowcount=-1, truncated=True)
+
+        h_trunc_err.pg_session.execute = _pg_cnt_ok  # type: ignore[method-assign]
+        h_trunc_err.yaap_session.execute = _yaap_cnt_err  # type: ignore[method-assign]
+        out_terr = h_trunc_err.evaluate_statement(
+            sql_comment, analyze_sql_determinism(sql_comment), recover_on_crash=False
+        )
+        self.assertEqual(out_terr.bug_status, BUG_ERROR_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -472,11 +472,12 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 		require_inv(ps.pipeline_id == static_cast<int32_t>(p),
 		            "VerifyCompiledPlanInvariants: PipelineSpec pipeline_id mismatch");
 		require_inv(ps.stage_count >= 2u && ps.stage_offset == expected_stage_off &&
-		            expected_stage_off + ps.stage_count <= hdr->num_stages,
+		            ps.stage_count <= hdr->num_stages - expected_stage_off,
 		            "VerifyCompiledPlanInvariants: non-contiguous PipelineSpec stage range");
+		const uint32_t stage_end = ps.stage_offset + ps.stage_count;
 		require_inv(is_valid_source_kind(stages[ps.stage_offset].kind),
 		            "VerifyCompiledPlanInvariants: invalid source OpKind at pipeline start");
-		for (uint32_t mid = ps.stage_offset + 1u; mid + 1u < ps.stage_offset + ps.stage_count; ++mid)
+		for (uint32_t mid = ps.stage_offset + 1u; mid + 1u < stage_end; ++mid)
 		{
 			require_inv(is_valid_mid_kind(stages[mid].kind),
 			            "VerifyCompiledPlanInvariants: invalid middle OpKind inside pipeline");
@@ -721,7 +722,8 @@ VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
 			const auto &msink = stages[mps.stage_offset + mps.stage_count - 1u];
 			require_inv(msink.kind == anchor_sink.kind &&
 			            (msink.operator_id == anchor_sink.operator_id ||
-			             msink.shared_channel_id == anchor_sink.shared_channel_id),
+			             (msink.shared_channel_id != pipeline::kInvalidRuntimeId &&
+			              msink.shared_channel_id == anchor_sink.shared_channel_id)),
 			            "VerifyCompiledPlanInvariants: MetaPipeline member pipelines do not share sink");
 		}
 		require_inv(ms.completion_event_id < hdr->num_events,
