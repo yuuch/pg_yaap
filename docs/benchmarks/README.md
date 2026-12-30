@@ -13,6 +13,14 @@ Project-run results on unindexed, analyzed PostgreSQL UTF-8 heap tables. These a
 
 Both engines completed all 22 queries in each run on the same dataset and PostgreSQL server configuration, using independently selected engine parameters with different memory-limit semantics. All eight tables were prewarmed for warm runs; cold-start runs cleared PostgreSQL and host caches before the sequence. See the [full report](tpch-sf100-aliyun-ecs.md) for per-query results.
 
+### Aliyun ECS — TPC-DS SF100
+
+| Engine | Completed | Total (DB / Wall) | Excl. `Q67` (102 stmts) | Details |
+|---|---:|---:|---:|---|
+| **`pg_yaap v0.0.7`** | **103 / 103** | **373.06 s** / 374.23 s | **273.04 s** | [Results](tpcds-sf100-aliyun-ecs.md) |
+
+Measured on an AMD EPYC 9T34 (64 physical cores, 256 GB RAM, PostgreSQL `18.7`, `io_method=worker`, `io_workers=8`, `pg_yaap.parallel_max_workers=56`, `pg_yaap.memory_limit='64GB'`, `pg_yaap.numeric_mode='bounded'`, `runs=1` with no warmup pass). All 25 tables (`107 GB` main relations, `108 GB` `PGDATA`) were prewarmed into `136GB shared_buffers`. `pg_duckdb` was not run on TPC-DS SF100.
+
 ### Apple M4 Pro — TPC-H SF10 and TPC-DS SF10
 
 | Suite | `pg_yaap` | `pg_duckdb` | Native PostgreSQL | Speedup vs `pg_duckdb` | Details |
@@ -36,6 +44,18 @@ Both Apple M4 Pro suites use independently tuned warm-cache configurations (Post
 | Storage | Native unindexed PostgreSQL heap; approximately 129 GiB PGDATA |
 | Shared buffers / I/O method | 136 GB / `sync` |
 | Dataset | TPC-H SF100, a logical scale factor |
+
+### Aliyun ECS — TPC-DS SF100
+
+| Component | Configuration |
+|---|---|
+| CPU | AMD EPYC 9T34, 64 physical cores (2 × 32, no SMT) |
+| Memory | 256 GB |
+| PostgreSQL | 18.7 |
+| YAAP | Image `v0.0.7` (`sha256:e806ea6a6f61fe08d3d7b12b9217c565bbc922744cefb3b60f30a9c760a99b8a`, `yaap_jit=true`) |
+| Storage | Native unindexed PostgreSQL heap; `107 GB` main relations / `108 GB` `PGDATA` |
+| Shared buffers / I/O method | 136 GB / `worker` (`io_workers=8`) |
+| Dataset | TPC-DS SF100, 99 queries / 103 SQL statements (`tpcgen-cli 4.0.0`) |
 
 ## Notes
 

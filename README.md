@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <strong>15.88×</strong> on TPC-H SF100 (warm) vs pg_duckdb · <strong>22/22</strong> queries completed
+  <strong>15.88×</strong> on TPC-H SF100 (warm) vs pg_duckdb (22/22) · <strong>373.06 s</strong> on TPC-DS SF100 (103/103, pg_yaap v0.0.7)
 </p>
 <p align="center">
   <sub>No ETL · No columnar replicas · No storage changes · No separate database · No PostgreSQL fork</sub>
@@ -66,6 +66,16 @@ These are project-run results on native PostgreSQL heap tables. They are not aud
 AMD EPYC 9T34, 64 guest-visible CPUs, 243 GiB RAM, PostgreSQL 18.7, and approximately 129 GiB of PGDATA. SF100 denotes the TPC-H scale factor, not the heap size. Both engines completed all 22 queries in both conditions on the same dataset and server configuration with independently selected engine parameters; their memory limits have different semantics. All eight tables were explicitly prewarmed for warm runs. For cold-start runs PostgreSQL and OS caches were cleared before the sequence; later queries can benefit from earlier reads.
 
 [Full SF100 report](docs/benchmarks/tpch-sf100-aliyun-ecs.md) · [All results](docs/benchmarks/README.md)
+
+### TPC-DS SF100 — Aliyun ECS
+
+| Engine | Completed | Total (DB / Wall) | Excl. `Q67` (102 stmts) |
+|---|---:|---:|---:|
+| **pg_yaap `v0.0.7`** | **103 / 103** | **373.06 s** / 374.23 s | **273.04 s** |
+
+AMD EPYC 9T34, 64 physical cores, 256 GB RAM, PostgreSQL 18.7, `io_method=worker` (`io_workers=8`), `pg_yaap.parallel_max_workers=56`, `memory_limit='64GB'`, `numeric_mode='bounded'`, and 107 GB of main heap tables (108 GB PGDATA) explicitly prewarmed into `136GB shared_buffers` (`runs=1`, no warmup pass; `pg_yaap` only, no `pg_duckdb` comparison).
+
+[Full TPC-DS SF100 report](docs/benchmarks/tpcds-sf100-aliyun-ecs.md) · [All results](docs/benchmarks/README.md)
 
 <details>
 <summary><strong>More results — Apple M4 Pro</strong></summary>
@@ -194,7 +204,7 @@ The full support matrix, execution notes, and admission semantics: [docs/compati
 | Configuration | [Configuration reference](docs/configuration.md) |
 | Compatibility | [SQL support matrix & limitations](docs/compatibility.md) |
 | Architecture | [Pipeline runtime](docs/pipeline_runtime.md) |
-| Performance | [Benchmarks](docs/benchmarks/README.md), [TPC-H SF100](docs/benchmarks/tpch-sf100-aliyun-ecs.md) |
+| Performance | [Benchmarks](docs/benchmarks/README.md), [TPC-H SF100](docs/benchmarks/tpch-sf100-aliyun-ecs.md), [TPC-DS SF100](docs/benchmarks/tpcds-sf100-aliyun-ecs.md) |
 | Observability | [Execution tracing](docs/execution_trace.md) |
 | Development | [Testing](docs/testing.md), [Release qualification](docs/release_qualification.md) |
 
