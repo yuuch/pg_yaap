@@ -847,6 +847,131 @@ void FinalizeDelimJoinEqualities(
 
 } // namespace decorrelate_detail
 
+namespace {
+
+void CollectExposedHashableOuterColumns(
+    const LogicalOperator* op,
+    std::vector<decorrelate_detail::OuterColDesc>& out) {
+    if (!op) {
+        return;
+    }
+    auto append_if_hashable = [&](decorrelate_detail::OuterColDesc col) {
+        if (col.type.IsValid() && col.type.SupportsHashEq()) {
+            if (col.name.empty()) {
+                col.name = "outer" + std::to_string(out.size() + 1);
+            }
+            out.push_back(std::move(col));
+        }
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_FILTER:
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            if (!op->children.empty()) {
+                CollectExposedHashableOuterColumns(op->children[0].get(), out);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+            if (op->children.size() == 2) {
+                CollectExposedHashableOuterColumns(op->children[1].get(), out);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+            if (op->children.size() == 3) {
+                CollectExposedHashableOuterColumns(op->children[2].get(), out);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (const auto& ch : op->children) {
+                CollectExposedHashableOuterColumns(ch.get(), out);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (!j->children.empty()) {
+                CollectExposedHashableOuterColumns(j->children[0].get(), out);
+            }
+            if (j->mark_index.has_value()) {
+                decorrelate_detail::OuterColDesc mark_col;
+                mark_col.binding = ColumnBinding{*j->mark_index, ProjectionIndex{0}};
+                mark_col.name = "mark";
+                mark_col.type = core::LogicalType::Boolean();
+                append_if_hashable(std::move(mark_col));
+            }
+            if (j->join_type != JOIN_SEMI && j->join_type != JOIN_ANTI &&
+                j->join_type != JOIN_MARK && j->children.size() >= 2) {
+                CollectExposedHashableOuterColumns(j->children[1].get(), out);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            const auto* win = static_cast<const LogicalWindow*>(op);
+            if (!win->children.empty()) {
+                CollectExposedHashableOuterColumns(win->children[0].get(), out);
+            }
+            const size_t wcols = std::max(win->function_names.size(), win->window_exprs.size());
+            for (size_t i = 0; i < wcols; ++i) {
+                decorrelate_detail::OuterColDesc col;
+                col.binding = ColumnBinding{win->table_index, ProjectionIndex{i}};
+                col.name = i < win->output_names.size() ? win->output_names[i] : "";
+                col.type = i < win->window_exprs.size()
+                    ? win->window_exprs[i].return_type
+                    : core::LogicalType::Invalid();
+                append_if_hashable(std::move(col));
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            const auto* dg = static_cast<const LogicalDelimGet*>(op);
+            for (size_t i = 0; i < dg->correlated_columns.size(); ++i) {
+                decorrelate_detail::OuterColDesc col;
+                col.binding = dg->correlated_columns[i];
+                col.name = i < dg->output_names.size() ? dg->output_names[i] : "";
+                col.type = i < dg->output_types.size()
+                    ? dg->output_types[i]
+                    : core::LogicalType::Invalid();
+                append_if_hashable(std::move(col));
+            }
+            return;
+        }
+        default: {
+            std::vector<LogicalOutputColumn> cols;
+            if (TryCollectLogicalOutputs(op, cols, /*respect_projected_columns=*/true)) {
+                for (auto& col : cols) {
+                    append_if_hashable(std::move(col));
+                }
+            }
+            return;
+        }
+    }
+}
+
+bool TryPickHashableOuterColumn(
+    const LogicalOperator* left_child,
+    const std::vector<ColumnBinding>& preferred_bindings,
+    decorrelate_detail::OuterColDesc& out) {
+    std::vector<decorrelate_detail::OuterColDesc> candidates;
+    CollectExposedHashableOuterColumns(left_child, candidates);
+    if (candidates.empty()) {
+        return false;
+    }
+    for (const auto& pref : preferred_bindings) {
+        for (const auto& cand : candidates) {
+            if (cand.binding.table_index.index == pref.table_index.index &&
+                cand.binding.column_index.index == pref.column_index.index) {
+                out = cand;
+                return true;
+            }
+        }
+    }
+    out = candidates.front();
+    return true;
+}
+
+} // namespace
+
 bool DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin(
     LogicalComparisonJoin* join,
     std::unique_ptr<LogicalOperator>& candidate_right,
@@ -856,7 +981,7 @@ bool DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin(
         return false;
     }
     if (join->join_type != JOIN_MARK || join->null_aware_mark ||
-        !join->conditions.empty() || lifted_filters.empty()) {
+        !join->conditions.empty()) {
         return false;
     }
     if (!IsSubplanGuaranteedNonThrowing(candidate_right.get(), true)) {
@@ -871,44 +996,59 @@ bool DecorrelateDependentJoin::TryBuildPureOuterDelimMarkJoin(
     }
 
     std::vector<OuterColDesc> outer_descs;
-    std::map<std::pair<size_t, size_t>, size_t> index_by_key;
-    for (const auto& f : lifted_filters) {
-        if (!f || !ExpressionReferencesOnlyAllowedTables(f.get(), exposed_left_tables)) {
-            return false;
-        }
-        VisitColumnRefsInExpression(f.get(), [&](BoundColumnRefExpression* cr) {
-            if (exposed_left_tables.count(cr->binding.table_index.index) == 0) {
-                return;
-            }
-            const std::pair<size_t, size_t> key{
-                cr->binding.table_index.index, cr->binding.column_index.index};
-            auto it = index_by_key.find(key);
-            if (it == index_by_key.end()) {
-                index_by_key.emplace(key, outer_descs.size());
-                OuterColDesc desc;
-                desc.binding = cr->binding;
-                desc.name = cr->column_name.empty()
-                    ? ("outer" + std::to_string(outer_descs.size() + 1))
-                    : cr->column_name;
-                desc.type = cr->return_type;
-                outer_descs.push_back(std::move(desc));
-            } else if (!outer_descs[it->second].type.IsValid() && cr->return_type.IsValid()) {
-                outer_descs[it->second].type = cr->return_type;
-            }
-        });
-    }
-    if (outer_descs.empty()) {
-        return false;
-    }
-    for (const auto& od : outer_descs) {
-        if (!od.type.IsValid() || !od.type.SupportsHashEq()) {
-            return false;
-        }
-    }
-
     std::vector<std::unique_ptr<Expression>> deduped_preds;
-    for (auto& f : lifted_filters) {
-        AppendUniqueFilter(deduped_preds, std::move(f));
+    if (lifted_filters.empty()) {
+        /*
+         * All outer predicates inside this conditionless JOIN_MARK were folded
+         * away (e.g. NOT NULL NullTest folding), leaving an uncorrelated inner
+         * body.  Anchor the MARK hash join on one hashable exposed outer column
+         * via DELIM_GET (with null_keys_match = true and LIMIT 1 on the inner
+         * body) so PhysicalCapabilityValidator has a valid equi-join key.
+         */
+        OuterColDesc picked;
+        if (!TryPickHashableOuterColumn(
+                join->children[0].get(), join->correlated_columns, picked)) {
+            return false;
+        }
+        outer_descs.push_back(std::move(picked));
+    } else {
+        std::map<std::pair<size_t, size_t>, size_t> index_by_key;
+        for (const auto& f : lifted_filters) {
+            if (!f || !ExpressionReferencesOnlyAllowedTables(f.get(), exposed_left_tables)) {
+                return false;
+            }
+            VisitColumnRefsInExpression(f.get(), [&](BoundColumnRefExpression* cr) {
+                if (exposed_left_tables.count(cr->binding.table_index.index) == 0) {
+                    return;
+                }
+                const std::pair<size_t, size_t> key{
+                    cr->binding.table_index.index, cr->binding.column_index.index};
+                auto it = index_by_key.find(key);
+                if (it == index_by_key.end()) {
+                    index_by_key.emplace(key, outer_descs.size());
+                    OuterColDesc desc;
+                    desc.binding = cr->binding;
+                    desc.name = cr->column_name.empty()
+                        ? ("outer" + std::to_string(outer_descs.size() + 1))
+                        : cr->column_name;
+                    desc.type = cr->return_type;
+                    outer_descs.push_back(std::move(desc));
+                } else if (!outer_descs[it->second].type.IsValid() && cr->return_type.IsValid()) {
+                    outer_descs[it->second].type = cr->return_type;
+                }
+            });
+        }
+        if (outer_descs.empty()) {
+            return false;
+        }
+        for (const auto& od : outer_descs) {
+            if (!od.type.IsValid() || !od.type.SupportsHashEq()) {
+                return false;
+            }
+        }
+        for (auto& f : lifted_filters) {
+            AppendUniqueFilter(deduped_preds, std::move(f));
+        }
     }
 
     const size_t delim_cardinality = EstimateDelimCardinality(
