@@ -676,10 +676,10 @@ pg_yaap_check_explain_table_permissions(Query *parse)
 		MemoryContextSwitchTo(tmp_mcxt);
 		PlannedStmt *dummy = makeNode(PlannedStmt);
 		dummy->rtable = static_cast<List *>(copyObjectImpl(parse->rtable));
-		dummy->permInfos = static_cast<List *>(copyObjectImpl(parse->rteperminfos));
+		pg_yaap_compat_copy_query_perminfos(dummy, parse);
 		pg_yaap_flatten_subquery_permissions(parse, dummy);
 		MemoryContextSwitchTo(old_mcxt);
-		(void) ExecCheckPermissions(dummy->rtable, dummy->permInfos, true);
+		(void) PG_YAAP_EXEC_CHECK_PERMISSIONS(dummy, true);
 	}
 	PG_CATCH();
 	{

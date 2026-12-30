@@ -308,7 +308,7 @@ pg_yaap_jit_warn_once_if_unavailable(void)
 
 PG_FUNCTION_INFO_V1(pg_yaap_jit_available);
 
-Datum
+PGDLLEXPORT Datum
 pg_yaap_jit_available(PG_FUNCTION_ARGS)
 {
 	const char *reason = NULL;

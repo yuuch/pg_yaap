@@ -77,10 +77,12 @@ MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, S
 {
 	return &g_fake_edata_mcxt;
 }
+#if PG_VERSION_NUM >= 160000
 MemoryContext GetMemoryChunkContext(void *ptr)
 {
 	return ptr != nullptr ? &g_fake_edata_mcxt : nullptr;
 }
+#endif
 void MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
 {
 	g_stub_reparented_mcxt = context;
@@ -97,7 +99,20 @@ ErrorData *CopyErrorData(void)
 		CurrentMemoryContext = ErrorContext;
 		siglongjmp(*PG_exception_stack, 1);
 	}
-	auto *ed = static_cast<ErrorData *>(std::calloc(1, sizeof(ErrorData)));
+	ErrorData *ed = nullptr;
+#if PG_VERSION_NUM >= 160000
+	ed = static_cast<ErrorData *>(std::calloc(1, sizeof(ErrorData)));
+#else
+	g_fake_edata_mcxt.type = T_AllocSetContext;
+	{
+		char *raw = static_cast<char *>(std::calloc(1, MAXALIGN(sizeof(MemoryContext)) + sizeof(ErrorData)));
+		if (raw != nullptr)
+		{
+			ed = reinterpret_cast<ErrorData *>(raw + MAXALIGN(sizeof(MemoryContext)));
+			*(reinterpret_cast<MemoryContext *>(reinterpret_cast<char *>(ed) - sizeof(void *))) = &g_fake_edata_mcxt;
+		}
+	}
+#endif
 	if (ed != nullptr)
 	{
 		ed->elevel = ERROR;
@@ -110,7 +125,16 @@ ErrorData *CopyErrorData(void)
 }
 int geterrcode(void) { return g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_INTERNAL_ERROR; }
 void FlushErrorState(void) { ++g_stub_flush_count; }
-void FreeErrorData(ErrorData *edata) { std::free(edata); }
+void FreeErrorData(ErrorData *edata)
+{
+	if (edata == nullptr)
+		return;
+#if PG_VERSION_NUM >= 160000
+	std::free(edata);
+#else
+	std::free(reinterpret_cast<char *>(edata) - MAXALIGN(sizeof(MemoryContext)));
+#endif
+}
 void ReThrowError(ErrorData *edata)
 {
 	g_stub_rethrown_edata = edata;
@@ -203,10 +227,20 @@ errmsg_internal(const char *fmt, ...)
 }
 
 void
+#if PG_VERSION_NUM >= 160000
 ExceptionalCondition(const char *conditionName,
                      const char *fileName,
                      int lineNumber)
+#else
+ExceptionalCondition(const char *conditionName,
+                     const char *errorType,
+                     const char *fileName,
+                     int lineNumber)
+#endif
 {
+#if PG_VERSION_NUM < 160000
+	(void) errorType;
+#endif
 	(void) conditionName;
 	(void) fileName;
 	(void) lineNumber;
@@ -690,7 +724,7 @@ TestErrorCaptureAndBridgeInvariants()
 	assert(g_stub_reparented_parent == ErrorContext);
 	assert(g_stub_rethrown_edata == ed);
 	assert(g_stub_last_sqlstate == ERRCODE_DIVISION_BY_ZERO);
-	std::free(ed);
+	FreeErrorData(ed);
 
 	/* OOM inside CaptureErrorDataInOwnContext() returns nullptr, deletes its
 	 * child context, flushes error state, and restores caller context. */

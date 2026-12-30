@@ -50,6 +50,9 @@ void *
 MemoryContextAllocExtended(MemoryContext mcxt, Size size, int flags)
 {
 	g_last_mock_alloc_mcxt = mcxt;
+#if PG_VERSION_NUM < 160000
+	++g_mock_aligned_alloc_calls;
+#endif
 	if (flags & MCXT_ALLOC_ZERO)
 		return std::calloc(1, size ? size : 1);
 	return std::malloc(size ? size : 1);
@@ -70,7 +73,9 @@ pstrdup(const char *in)
 	return out;
 }
 
+#if PG_VERSION_NUM >= 160000
 MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
+#endif
 void MemoryContextSetParent(MemoryContext, MemoryContext) {}
 ErrorData *CopyErrorData(void) { return nullptr; }
 int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
@@ -136,8 +141,15 @@ pg_snprintf(char *str, size_t count, const char *fmt, ...)
 }
 
 void
+#if PG_VERSION_NUM >= 160000
 ExceptionalCondition(const char *cond, const char *file, int line)
+#else
+ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line)
+#endif
 {
+#if PG_VERSION_NUM < 160000
+	(void) errorType;
+#endif
 	::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
 	std::abort();
 }

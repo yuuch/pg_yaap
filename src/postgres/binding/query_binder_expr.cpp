@@ -393,7 +393,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			owner = owner->parent_;
 		}
 		const bool nullable_by_outer_join =
-			!bms_is_empty(var->varnullingrels) ||
+			pg_yaap_compat_var_has_nullingrels(var) ||
 			(owner != nullptr && owner->IsNullableRtIndex(var->varno));
 
 		bool attr_not_null = false;

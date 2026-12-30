@@ -9,7 +9,7 @@ extern "C" {
 #include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "vector/llvmjit_deform_datachunk.h"

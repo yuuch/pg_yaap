@@ -49,7 +49,7 @@ extern "C" {
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "postgres/binding/query_binder.hpp"

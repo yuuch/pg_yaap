@@ -12,6 +12,7 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
@@ -338,7 +339,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	{
 		if (payload_.skip_acl_check == 0)
 		{
-			AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+			AclResult aclresult = PG_YAAP_PROC_ACLCHECK(fn_oid, GetUserId(), ACL_EXECUTE);
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		}
@@ -693,7 +694,7 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	{
 		if (payload_.skip_acl_check == 0)
 		{
-			AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+			AclResult aclresult = PG_YAAP_PROC_ACLCHECK(fn_oid, GetUserId(), ACL_EXECUTE);
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		}
@@ -967,7 +968,7 @@ CheckHostFunctionExecuteAcls(const std::vector<uint32_t> &func_oids)
 			if (!OidIsValid(fn_oid))
 				continue;
 			const AclResult aclresult =
-				object_aclcheck(ProcedureRelationId, fn_oid, uid, ACL_EXECUTE);
+				PG_YAAP_PROC_ACLCHECK(fn_oid, uid, ACL_EXECUTE);
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		}

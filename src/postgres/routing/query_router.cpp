@@ -473,12 +473,12 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 		this_scope.query = q;
 		this_scope.parent = saved_scope;
 		profile->current_scope = &this_scope;
-		stop = query_tree_walker((Query *) q,
-								 pg_yaap_profile_query_tree_walker,
-								 context,
-								 QTW_IGNORE_RANGE_TABLE |
-								 QTW_IGNORE_CTE_SUBQUERIES |
-								 QTW_IGNORE_JOINALIASES);
+		stop = PG_YAAP_QUERY_TREE_WALKER((Query *) q,
+										 pg_yaap_profile_query_tree_walker,
+										 context,
+										 QTW_IGNORE_RANGE_TABLE |
+										 QTW_IGNORE_CTE_SUBQUERIES |
+										 QTW_IGNORE_JOINALIASES);
 		profile->current_scope = saved_scope;
 		return stop;
 	}
@@ -574,7 +574,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 	if (IsA(node, JoinExpr))
 	{
 		profile->has_olap_feature = true;
-		return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+		return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_profile_query_tree_walker, context);
 	}
 
 	if (IsA(node, SubLink))
@@ -594,7 +594,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 	if (IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, GroupingFunc))
 		profile->has_olap_feature = true;
 
-	return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_profile_query_tree_walker, context);
 }
 
 extern "C" bool

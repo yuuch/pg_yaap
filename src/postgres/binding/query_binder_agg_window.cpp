@@ -38,7 +38,7 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 		auto *sublink = reinterpret_cast<SubLink *>(node);
 		return CollectAggrefNodesWalker(sublink->testexpr, context);
 	}
-	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, CollectAggrefNodesWalker, context);
 }
 
 struct UngroupedVarWalkContext {
@@ -74,7 +74,7 @@ CollectUngroupedVarsWalker(::Node *node, void *context)
 			return true;
 		}
 	}
-	return expression_tree_walker(node, CollectUngroupedVarsWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, CollectUngroupedVarsWalker, context);
 }
 
 }  // namespace
@@ -220,7 +220,7 @@ pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
 	}
 	const bool saved_at_top = ctx->at_top;
 	ctx->at_top = saved_at_top && IsA(node, RelabelType);
-	const bool stop = expression_tree_walker(node, pg_yaap_collect_window_funcs_walker, cptr);
+	const bool stop = PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_collect_window_funcs_walker, cptr);
 	ctx->at_top = saved_at_top;
 	return stop;
 }

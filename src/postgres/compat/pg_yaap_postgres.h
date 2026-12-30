@@ -12,8 +12,89 @@ extern "C" {
 #endif
 
 #include "postgres.h"
+#if PG_VERSION_NUM >= 160000
+#include "varatt.h"
+#endif
 #include "port/atomics.h"
+#include "utils/memutils.h"
 #include "utils/wait_event.h"
+
+static inline void *
+pg_yaap_compat_alloc_aligned(MemoryContext mcxt, Size size, Size alignto, int flags)
+{
+#if PG_VERSION_NUM >= 160000
+	return MemoryContextAllocAligned(mcxt, size, alignto, flags);
+#else
+	Size align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
+	Size total = size + align + sizeof(void *);
+	int alloc_flags = flags;
+	void *raw;
+	uintptr_t aligned_addr;
+	void **slot;
+
+	if (total < size)
+		return NULL;
+	if (total > MaxAllocSize)
+		alloc_flags |= MCXT_ALLOC_HUGE;
+	raw = MemoryContextAllocExtended(mcxt, total, alloc_flags);
+	if (raw == NULL)
+		return NULL;
+	aligned_addr = ((uintptr_t) raw + sizeof(void *) + align - 1) &
+		~(uintptr_t) (align - 1);
+	slot = (void **) aligned_addr;
+	slot[-1] = raw;
+	return (void *) aligned_addr;
+#endif
+}
+
+static inline void
+pg_yaap_compat_free_aligned(void *ptr)
+{
+#if PG_VERSION_NUM >= 160000
+	if (ptr != NULL)
+		pfree(ptr);
+#else
+	if (ptr != NULL)
+	{
+		void *raw = ((void **) ptr)[-1];
+		pfree(raw);
+	}
+#endif
+}
+
+#if PG_VERSION_NUM >= 160000
+#define PG_YAAP_INSTR_TIME_GET_NANOSEC(t) INSTR_TIME_GET_NANOSEC(t)
+#elif !defined(WIN32) && defined(HAVE_CLOCK_GETTIME)
+#define PG_YAAP_INSTR_TIME_GET_NANOSEC(t) \
+	(((uint64) (t).tv_sec * (uint64) 1000000000) + (uint64) (t).tv_nsec)
+#else
+#define PG_YAAP_INSTR_TIME_GET_NANOSEC(t) \
+	((uint64) (INSTR_TIME_GET_MICROSEC(t) * (uint64) 1000))
+#endif
+
+#if PG_VERSION_NUM >= 160000
+#define PG_YAAP_FILE_WRITE(file, data, amount, offset, wait_event) \
+	FileWrite((file), (data), (amount), (offset), (wait_event))
+#define PG_YAAP_BUFFILE_WRITE(file, ptr, size) \
+	BufFileWrite((file), (ptr), (size))
+#define PG_YAAP_BUFFILE_READ_EXACT(file, ptr, size) \
+	BufFileReadExact((file), (ptr), (size))
+#else
+#define PG_YAAP_FILE_WRITE(file, data, amount, offset, wait_event) \
+	FileWrite((file), (char *) (data), (int) (amount), (offset), (wait_event))
+#define PG_YAAP_BUFFILE_WRITE(file, ptr, size) \
+	BufFileWrite((file), (void *) (ptr), (size))
+#define PG_YAAP_BUFFILE_READ_EXACT(file, ptr, size) \
+	do { \
+		size_t _yaap_req = (size); \
+		size_t _yaap_got = BufFileRead((file), (ptr), _yaap_req); \
+		if (_yaap_got != _yaap_req) \
+			ereport(ERROR, \
+					(errcode_for_file_access(), \
+					 errmsg("could not read temporary file: read only %zu of %zu bytes", \
+							_yaap_got, _yaap_req))); \
+	} while (0)
+#endif
 
 /*
  * Bridge uint64_t* (unsigned long long* on macOS LP64) to PostgreSQL's

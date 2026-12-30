@@ -279,20 +279,13 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 			if (rte->eref && rte->eref->colnames)
 			{
-				const RTEPermissionInfo *perminfo = nullptr;
-				if (rte->perminfoindex > 0 &&
-					rteperminfos_ != nullptr &&
-					static_cast<int>(rte->perminfoindex) <= list_length(rteperminfos_))
-				{
-					perminfo = list_nth_node(
-						RTEPermissionInfo,
-						rteperminfos_,
-						static_cast<int>(rte->perminfoindex) - 1);
-				}
+				bool has_perminfo = false;
+				const Bitmapset *selected_cols = pg_yaap_compat_rte_selected_cols(
+					rte, rteperminfos_, &has_perminfo);
 				const bool check_all_cols =
-					(perminfo == nullptr) ||
+					(!has_perminfo) ||
 					bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber,
-								  perminfo->selectedCols);
+								  selected_cols);
 
 				const size_t column_count = list_length(rte->eref->colnames);
 				get->output_names.reserve(column_count);
@@ -320,7 +313,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 								const bool col_selected =
 									check_all_cols ||
 									bms_is_member(attr->attnum - FirstLowInvalidHeapAttributeNumber,
-												  perminfo->selectedCols);
+												  selected_cols);
 								if (col_selected &&
 									type_info.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
 									type_info.logical_type.IsUnconstrainedDecimal())
@@ -1221,7 +1214,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 
 	QueryBinder nr_binder = MakeUncorrelatedSubBinder();
 	nr_binder.rtable_ = cte_q->rtable;
-	nr_binder.rteperminfos_ = cte_q->rteperminfos;
+	nr_binder.rteperminfos_ = pg_yaap_compat_query_rteperminfos(cte_q);
 	nr_binder.cte_scopes_.emplace_back();
 	auto non_rec = nr_binder.BindSetOperation(cte_q, sos->larg);
 	if (!non_rec)
@@ -1399,7 +1392,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	auto bind_recursive_term = [&]() {
 		QueryBinder rec_binder = MakeUncorrelatedSubBinder();
 		rec_binder.rtable_ = cte_q->rtable;
-		rec_binder.rteperminfos_ = cte_q->rteperminfos;
+		rec_binder.rteperminfos_ = pg_yaap_compat_query_rteperminfos(cte_q);
 		rec_binder.cte_scopes_.emplace_back();
 		rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
 			cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});

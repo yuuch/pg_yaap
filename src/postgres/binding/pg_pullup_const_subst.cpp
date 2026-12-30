@@ -142,7 +142,7 @@ QueryBinder::SubstitutePulledUpConsts(::Node *pg_expr) const
 		const ::Const *
 		Lookup(const ::Var *v) const
 		{
-			if (v == nullptr || v->varattno <= 0 || !bms_is_empty(v->varnullingrels))
+			if (v == nullptr || v->varattno <= 0 || pg_yaap_compat_var_has_nullingrels(v))
 				return nullptr;
 			const QueryBinder *owner = binder;
 			for (Index sup = 0; sup < v->varlevelsup; ++sup)
@@ -164,7 +164,7 @@ QueryBinder::SubstitutePulledUpConsts(::Node *pg_expr) const
 			const auto *ctx = static_cast<const SubstCtx *>(context);
 			if (IsA(node, Var))
 				return ctx->Lookup(reinterpret_cast<const ::Var *>(node)) != nullptr;
-			return expression_tree_walker(node, HasMatchWalker, context);
+			return PG_YAAP_EXPR_TREE_WALKER(node, HasMatchWalker, context);
 		}
 		static ::Node *
 		Mutator(::Node *node, void *context)
@@ -193,7 +193,7 @@ QueryBinder::SubstitutePulledUpConsts(::Node *pg_expr) const
 				}
 				return node;
 			}
-			return expression_tree_mutator(node, Mutator, context);
+			return PG_YAAP_EXPR_TREE_MUTATOR(node, Mutator, context);
 		}
 	} ctx{this};
 

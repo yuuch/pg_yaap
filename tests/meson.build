@@ -108,6 +108,7 @@ yaap_segment_selftest = shared_module(
   cpp_args: common_cpp_args + ['-UNDEBUG'],
   link_args: pg_yaap_link_args,
   name_prefix: '',
+  name_suffix: pg_mod_name_suffix,
   install: false,
 )
 

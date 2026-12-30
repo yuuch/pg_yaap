@@ -65,6 +65,9 @@ endif
 
 pg_has_llvm = run_command(grep, '-q', 'USE_LLVM 1', pg_config_header, check: false).returncode() == 0
 pg_has_icu = run_command(grep, '-q', 'USE_ICU 1', pg_config_header, check: false).returncode() == 0
+pg_has_visibility_attr = run_command(grep, '-q', 'HAVE_VISIBILITY_ATTRIBUTE 1', pg_config_header, check: false).returncode() == 0
+pg_has_so_dlsuffix = run_command(grep, '-q', '#define DLSUFFIX "\\.so"', pg_config_header, check: false).returncode() == 0
+pg_mod_name_suffix = pg_has_so_dlsuffix ? 'so' : []
 pg_icu_dep = []
 pg_icu_inc_args = []
 if pg_has_icu
@@ -271,6 +274,9 @@ endforeach
 
 pg_sys_inc_args = ['-isystem', pg_includedir_server] + pg_icu_inc_args
 visibility_args = ['-fvisibility=hidden']
+if not pg_has_visibility_attr
+  visibility_args += ['-DPGDLLEXPORT=__attribute__((visibility("default")))']
+endif
 common_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + pg_sys_inc_args
 hot_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_hot_optimize_args + pg_sys_inc_args
 # Keep `-include postgres/compat/pg_yaap_postgres.h` for targets without cpp_pch (e.g. tests)
@@ -312,6 +318,7 @@ pg_yaap = shared_module(
   cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',
   link_args: pg_yaap_link_args,
   name_prefix: '',
+  name_suffix: pg_mod_name_suffix,
   install: true,
   install_dir: pg_pkglibdir,
 )
@@ -326,6 +333,7 @@ if yaap_jit_enabled
     cpp_args: yaap_llvmjit_cpp_args,
     link_args: yaap_llvmjit_link_args,
     name_prefix: '',
+    name_suffix: pg_mod_name_suffix,
     install: true,
     install_dir: pg_pkglibdir,
   )

@@ -33,8 +33,8 @@ static int pg_yaap_utility_nesting = 0;
 static int pg_yaap_explain_nesting = -1;
 static int pg_yaap_executor_nesting = 0;
 
-void _PG_init(void);
-void _PG_fini(void);
+PGDLLEXPORT void _PG_init(void);
+PGDLLEXPORT void _PG_fini(void);
 
 static void
 pg_yaap_xact_callback(XactEvent event, void *arg)

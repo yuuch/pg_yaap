@@ -6,7 +6,12 @@ extern "C" {
 #endif
 
 #include "postgres.h"
+#if PG_VERSION_NUM >= 160000
+#include "nodes/miscnodes.h"
+#include "varatt.h"
+#endif
 #include "catalog/pg_collation_d.h"
+#include "fmgr.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
@@ -18,8 +23,8 @@ extern "C" {
 #include "utils/typcache.h"
 #include "postgres/compat/pg_dsm_compat.h"
 
-#if PG_VERSION_NUM < 160000
-#error "pg_yaap requires PostgreSQL 16 or newer"
+#if PG_VERSION_NUM < 150000
+#error "pg_yaap requires PostgreSQL 15 or newer"
 #endif
 
 #if PG_VERSION_NUM >= 190000
@@ -364,6 +369,210 @@ pg_yaap_compat_rowcompare_type(const RowCompareExpr *rc)
 	return (int) rc->rctype;
 }
 #endif
+
+#if PG_VERSION_NUM >= 160000
+#define PG_YAAP_QUERY_TREE_WALKER(query, walker, context, flags) \
+	query_tree_walker((query), (walker), (context), (flags))
+#define PG_YAAP_EXPR_TREE_WALKER(node, walker, context) \
+	expression_tree_walker((node), (walker), (context))
+#define PG_YAAP_EXPR_TREE_MUTATOR(node, mutator, context) \
+	expression_tree_mutator((node), (mutator), (context))
+#define PG_YAAP_EXEC_CHECK_PERMISSIONS(stmt, ereport_on_violation) \
+	ExecCheckPermissions((stmt)->rtable, (stmt)->permInfos, (ereport_on_violation))
+#define PG_YAAP_ESTATE_ADD_TOTAL_PROCESSED(estate, rows) \
+	((estate)->es_total_processed += (rows))
+#define PG_YAAP_PROC_ACLCHECK(fn_oid, roleid, mode) \
+	object_aclcheck(ProcedureRelationId, (fn_oid), (roleid), (mode))
+#else
+#ifdef __cplusplus
+#define PG_YAAP_QUERY_TREE_WALKER(query, walker, context, flags) \
+	query_tree_walker((query), reinterpret_cast<bool (*)()>(reinterpret_cast<void *>(walker)), (context), (flags))
+#define PG_YAAP_EXPR_TREE_WALKER(node, walker, context) \
+	expression_tree_walker((node), reinterpret_cast<bool (*)()>(reinterpret_cast<void *>(walker)), (context))
+#define PG_YAAP_EXPR_TREE_MUTATOR(node, mutator, context) \
+	expression_tree_mutator((node), reinterpret_cast<Node *(*)()>(reinterpret_cast<void *>(mutator)), (context))
+#else
+#define PG_YAAP_QUERY_TREE_WALKER(query, walker, context, flags) \
+	query_tree_walker((query), (bool (*)()) (void *) (walker), (context), (flags))
+#define PG_YAAP_EXPR_TREE_WALKER(node, walker, context) \
+	expression_tree_walker((node), (bool (*)()) (void *) (walker), (context))
+#define PG_YAAP_EXPR_TREE_MUTATOR(node, mutator, context) \
+	expression_tree_mutator((node), (Node *(*)()) (void *) (mutator), (context))
+#endif
+#define PG_YAAP_EXEC_CHECK_PERMISSIONS(stmt, ereport_on_violation) \
+	ExecCheckRTPerms((stmt)->rtable, (ereport_on_violation))
+#define PG_YAAP_ESTATE_ADD_TOTAL_PROCESSED(estate, rows) ((void) 0)
+#define PG_YAAP_PROC_ACLCHECK(fn_oid, roleid, mode) \
+	pg_proc_aclcheck((fn_oid), (roleid), (mode))
+#endif
+
+static inline bool
+pg_yaap_compat_var_has_nullingrels(const Var *v)
+{
+#if PG_VERSION_NUM >= 160000
+	return v != NULL && !bms_is_empty(v->varnullingrels);
+#else
+	(void) v;
+	return false;
+#endif
+}
+
+static inline const Bitmapset *
+pg_yaap_compat_rte_selected_cols(const RangeTblEntry *rte, List *rteperminfos, bool *out_has_perminfo)
+{
+#if PG_VERSION_NUM >= 160000
+	if (rte != NULL && rte->perminfoindex > 0 && rteperminfos != NULL &&
+		(int) rte->perminfoindex <= list_length(rteperminfos))
+	{
+		const RTEPermissionInfo *perminfo = list_nth_node(
+			RTEPermissionInfo, rteperminfos, (int) rte->perminfoindex - 1);
+		if (out_has_perminfo != NULL)
+			*out_has_perminfo = true;
+		return perminfo->selectedCols;
+	}
+	if (out_has_perminfo != NULL)
+		*out_has_perminfo = false;
+	return NULL;
+#else
+	(void) rteperminfos;
+	if (rte != NULL && rte->requiredPerms != 0)
+	{
+		if (out_has_perminfo != NULL)
+			*out_has_perminfo = true;
+		return rte->selectedCols;
+	}
+	if (out_has_perminfo != NULL)
+		*out_has_perminfo = false;
+	return NULL;
+#endif
+}
+
+static inline void
+pg_yaap_compat_copy_query_perminfos(PlannedStmt *stmt, const Query *parse)
+{
+#if PG_VERSION_NUM >= 160000
+	stmt->permInfos = (List *) copyObjectImpl(parse->rteperminfos);
+#else
+	(void) stmt;
+	(void) parse;
+#endif
+}
+
+static inline List **
+pg_yaap_compat_plannedstmt_perminfos_ptr(PlannedStmt *stmt)
+{
+#if PG_VERSION_NUM >= 160000
+	return &stmt->permInfos;
+#else
+	(void) stmt;
+	return NULL;
+#endif
+}
+
+static inline List *
+pg_yaap_compat_query_rteperminfos(const Query *query)
+{
+#if PG_VERSION_NUM >= 160000
+	return query != NULL ? query->rteperminfos : NIL;
+#else
+	(void) query;
+	return NIL;
+#endif
+}
+
+static inline void
+pg_yaap_compat_append_flat_rte_perm(List **rtable,
+									List **permInfos,
+									List *current_rteperminfos,
+									const RangeTblEntry *rte)
+{
+#if PG_VERSION_NUM >= 160000
+	if (rtable != NULL && permInfos != NULL &&
+		rte->perminfoindex > 0 &&
+		rte->perminfoindex <= (Index) list_length(current_rteperminfos))
+	{
+		RTEPermissionInfo *perminfo = list_nth_node(
+			RTEPermissionInfo, current_rteperminfos, rte->perminfoindex - 1);
+		RangeTblEntry *flat_rte = (RangeTblEntry *) copyObjectImpl(rte);
+		RTEPermissionInfo *flat_perminfo =
+			(RTEPermissionInfo *) copyObjectImpl(perminfo);
+
+		flat_rte->subquery = NULL;
+		flat_rte->joinaliasvars = NIL;
+		flat_rte->joinleftcols = NIL;
+		flat_rte->joinrightcols = NIL;
+		flat_rte->join_using_alias = NULL;
+		flat_rte->functions = NIL;
+		flat_rte->tablefunc = NULL;
+		flat_rte->values_lists = NIL;
+		flat_rte->coltypes = NIL;
+		flat_rte->coltypmods = NIL;
+		flat_rte->colcollations = NIL;
+		flat_rte->securityQuals = NIL;
+		*rtable = lappend(*rtable, flat_rte);
+		flat_rte->perminfoindex = list_length(*permInfos) + 1;
+		*permInfos = lappend(*permInfos, flat_perminfo);
+	}
+#else
+	(void) permInfos;
+	(void) current_rteperminfos;
+	if (rtable != NULL && rte->requiredPerms != 0)
+	{
+		RangeTblEntry *flat_rte = (RangeTblEntry *) copyObjectImpl(rte);
+
+		flat_rte->subquery = NULL;
+		flat_rte->joinaliasvars = NIL;
+		flat_rte->joinleftcols = NIL;
+		flat_rte->joinrightcols = NIL;
+		flat_rte->join_using_alias = NULL;
+		flat_rte->functions = NIL;
+		flat_rte->tablefunc = NULL;
+		flat_rte->values_lists = NIL;
+		flat_rte->coltypes = NIL;
+		flat_rte->coltypmods = NIL;
+		flat_rte->colcollations = NIL;
+		flat_rte->securityQuals = NIL;
+		*rtable = lappend(*rtable, flat_rte);
+	}
+#endif
+}
+
+static inline bool
+pg_yaap_compat_input_function_call_safe(FmgrInfo *flinfo,
+										char *str,
+										Oid typioparam,
+										int32 typmod,
+										Datum *result)
+{
+#if PG_VERSION_NUM >= 160000
+	ErrorSaveContext escontext;
+
+	memset(&escontext, 0, sizeof(escontext));
+	escontext.type = T_ErrorSaveContext;
+	return InputFunctionCallSafe(flinfo, str, typioparam, typmod,
+								 (Node *) &escontext, result);
+#else
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	volatile bool ok = false;
+	volatile Datum converted = (Datum) 0;
+
+	PG_TRY();
+	{
+		converted = InputFunctionCall(flinfo, str, typioparam, typmod);
+		ok = true;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		ok = false;
+	}
+	PG_END_TRY();
+	if (ok)
+		*result = converted;
+	return ok;
+#endif
+}
 
 #ifdef __cplusplus
 }

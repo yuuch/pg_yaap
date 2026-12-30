@@ -59,6 +59,17 @@ pg_yaap_compat_io_combine_limit(void)
 #endif
 }
 
+static inline int
+pg_yaap_compat_access_strategy_buffer_count(BufferAccessStrategy strategy)
+{
+#if PG_VERSION_NUM >= 160000
+	return GetAccessStrategyBufferCount(strategy);
+#else
+	(void) strategy;
+	return 0;
+#endif
+}
+
 static inline TableScanDesc
 pg_yaap_compat_table_beginscan(Relation rel, Snapshot snapshot,
 							   int nkeys, ScanKeyData *key)

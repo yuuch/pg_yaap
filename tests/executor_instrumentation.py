@@ -64,7 +64,9 @@ def main():
                 raise AssertionError(f'expected 2 cursor FETCH probe notices, got {len(c_matches)}: ' + c_res.stderr)
             if (c_matches[0][1], c_matches[0][2], c_matches[0][3]) != ('125', '125', '1'):
                 raise AssertionError('unexpected first cursor FETCH probe: ' + str(c_matches[0]))
-            if (c_matches[1][1], c_matches[1][2], c_matches[1][3]) != ('75', '200', '1'):
+            server_version_num = int(run('SHOW server_version_num;').stdout.strip())
+            expected_second_total = '200' if server_version_num >= 160000 else '75'
+            if (c_matches[1][1], c_matches[1][2], c_matches[1][3]) != ('75', expected_second_total, '1'):
                 raise AssertionError('unexpected second cursor FETCH probe: ' + str(c_matches[1]))
             print('PASS: executor timer, row totals, per-query memory context, and prev_ExecutorRun hook chaining')
         finally:

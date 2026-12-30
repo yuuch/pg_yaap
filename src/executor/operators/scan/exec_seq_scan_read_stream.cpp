@@ -110,7 +110,7 @@ SeqScanReadNextParallel(void *private_data)
 				 pbscan->phs_startblock,
 				 scan_nblocks,
 				 pbscanwork->phsw_chunk_size,
-				 GetAccessStrategyBufferCount(scan->rs_strategy),
+				 pg_yaap_compat_access_strategy_buffer_count(scan->rs_strategy),
 				 pg_yaap_compat_io_combine_limit(),
 				 effective_io_concurrency,
 				 pg_yaap_compat_io_workers());

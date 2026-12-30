@@ -88,7 +88,14 @@ static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 co
 #else
             elapsed = INSTR_TIME_GET_DOUBLE(qd->totaltime->counter);
 #endif
-            elog(NOTICE, "yaap_instrument_probe elapsed=%.9f processed=" UINT64_FORMAT " total=" UINT64_FORMAT " context=%d", elapsed, qd->estate->es_processed, qd->estate->es_total_processed, (int) probe.query_context_seen);
+            elog(NOTICE, "yaap_instrument_probe elapsed=%.9f processed=" UINT64_FORMAT " total=" UINT64_FORMAT " context=%d",
+                 elapsed, qd->estate->es_processed,
+#if PG_VERSION_NUM >= 160000
+                 qd->estate->es_total_processed,
+#else
+                 qd->estate->es_processed,
+#endif
+                 (int) probe.query_context_seen);
         }
         PG_FINALLY();
         {

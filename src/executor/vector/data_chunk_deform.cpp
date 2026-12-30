@@ -11,7 +11,7 @@ extern "C" {
 #include "utils/elog.h"
 #include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
-#include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"

@@ -505,9 +505,12 @@ def test_bug3():
 
 
 def test_bug4():
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Underscore digit separators in numeric strings were introduced in PostgreSQL 16.
+    num_12_2_ids = '(1, 2, 3, 4, 5, 6, 10)' if pg_ver >= 160000 else '(1, 2, 4, 5, 6, 10)'
     assert_parity(
         'bug4_scientific_and_underscores_num_12_2',
-        'SELECT id, txt::numeric(12, 2) FROM t_num_parse WHERE id IN (1, 2, 3, 4, 5, 6, 10) ORDER BY id;',
+        f'SELECT id, txt::numeric(12, 2) FROM t_num_parse WHERE id IN {num_12_2_ids} ORDER BY id;',
         expect_yaap=True,
     )
     assert_parity(
@@ -529,11 +532,12 @@ def test_bug4():
         if actual != expected_18_3:
             raise AssertionError(f'bug4_unconstrained_numeric mismatch:\n{actual}\nvs\n{expected_18_3}')
     print('[PASS] bug4_unconstrained_numeric_scale_18_3', flush=True)
-    assert_parity(
-        'bug4_exponent_underscores_num_20_2',
-        'SELECT id, txt::numeric(20, 2) FROM t_num_parse WHERE id = 9;',
-        expect_yaap=True,
-    )
+    if pg_ver >= 160000:
+        assert_parity(
+            'bug4_exponent_underscores_num_20_2',
+            'SELECT id, txt::numeric(20, 2) FROM t_num_parse WHERE id = 9;',
+            expect_yaap=True,
+        )
     assert_error(
         'bug4_exponent_overflow_error',
         "SELECT ('0e99999999999' || '')::numeric FROM t_num_parse LIMIT 1;",
@@ -1128,22 +1132,36 @@ INSERT INTO t_int_bool_cast VALUES
   (10, '+_1', 'yesno'),
   (11, '1_0', NULL);
 """)
-    assert_parity(
-        'bug18_valid_int_underscores_and_bool_prefixes',
-        'SELECT id, s_int::int4, s_int::int8, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'bug18_valid_int2_underscores',
-        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id IN (1, 3, 4, 5, 6) ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_error(
-        'bug18_int2_underscore_overflow',
-        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id = 2;',
-        'out of range',
-        expect_yaap=True,
-    )
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Underscore digit separators in integer strings were introduced in PostgreSQL 16.
+    if pg_ver >= 160000:
+        assert_parity(
+            'bug18_valid_int_underscores_and_bool_prefixes',
+            'SELECT id, s_int::int4, s_int::int8, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'bug18_valid_int2_underscores',
+            'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id IN (1, 3, 4, 5, 6) ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_error(
+            'bug18_int2_underscore_overflow',
+            'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id = 2;',
+            'out of range',
+            expect_yaap=True,
+        )
+    else:
+        assert_parity(
+            'bug18_valid_int_and_bool_prefixes_pg15',
+            'SELECT id, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'bug18_valid_int_no_underscore_pg15',
+            'SELECT id, s_int::int4, s_int::int8, s_int::int2 FROM t_int_bool_cast WHERE id = 6;',
+            expect_yaap=True,
+        )
     for bad_id in (7, 8, 9, 10):
         assert_error(
             f'bug18_invalid_int_underscore_{bad_id}',
@@ -1960,16 +1978,19 @@ ANALYZE rv_r2_inf;
     )
 
     # Finding 6: 0x/0o/0b integer text literals, IntTargetTypeName errors, extract whitespace trim
-    assert_parity(
-        'rv6_non_decimal_int4_literals',
-        'SELECT id, s::int4 FROM rv_int_txt WHERE id BETWEEN 1 AND 5 ORDER BY id;',
-        expect_yaap=True,
-    )
-    assert_parity(
-        'rv6_non_decimal_int2_min_literal',
-        'SELECT id, s::int2 FROM rv_int_txt WHERE id = 5;',
-        expect_yaap=True,
-    )
+    pg_ver = int(checked_sql('SHOW server_version_num;').strip())
+    # Non-decimal integer literals (0x/0o/0b) in int input functions were introduced in PostgreSQL 16.
+    if pg_ver >= 160000:
+        assert_parity(
+            'rv6_non_decimal_int4_literals',
+            'SELECT id, s::int4 FROM rv_int_txt WHERE id BETWEEN 1 AND 5 ORDER BY id;',
+            expect_yaap=True,
+        )
+        assert_parity(
+            'rv6_non_decimal_int2_min_literal',
+            'SELECT id, s::int2 FROM rv_int_txt WHERE id = 5;',
+            expect_yaap=True,
+        )
     assert_error(
         'rv6_int2_hex_overflow_err',
         'SELECT s::int2 FROM rv_int_txt WHERE id = 6;',

@@ -439,7 +439,7 @@ EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 		return folded;
 	if (fn_oid >= FirstNormalObjectId)
 		return folded;
-	if (object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+	if (PG_YAAP_PROC_ACLCHECK(fn_oid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
 		return folded;
 
 	{
@@ -556,7 +556,7 @@ FoldConstTreeWithPgMutator(::Node *node, void *context)
 		}
 		node = pre;
 	}
-	::Node *mutated = expression_tree_mutator(node, FoldConstTreeWithPgMutator, context);
+	::Node *mutated = PG_YAAP_EXPR_TREE_MUTATOR(node, FoldConstTreeWithPgMutator, context);
 	if (!ctx->fits_128 || mutated == nullptr)
 		return nullptr;
 	::Node *folded = EvalShallowConstOrStableNode(mutated, ctx->allow_builtin_stable);
@@ -596,7 +596,7 @@ ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
 		IsA(node, CaseTestExpr) || IsA(node, Aggref) || IsA(node, WindowFunc) ||
 		IsA(node, GroupingFunc))
 		return true;
-	return expression_tree_walker(node, ContainsPgRuntimeOrSublinkWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, ContainsPgRuntimeOrSublinkWalker, context);
 }
 
 bool
@@ -606,7 +606,7 @@ ContainsPgSubLinkOnlyWalker(::Node *node, void *context)
 		return false;
 	if (IsA(node, SubLink))
 		return true;
-	return expression_tree_walker(node, ContainsPgSubLinkOnlyWalker, context);
+	return PG_YAAP_EXPR_TREE_WALKER(node, ContainsPgSubLinkOnlyWalker, context);
 }
 
 

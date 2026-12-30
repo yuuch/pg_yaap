@@ -532,7 +532,7 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	plan->methods = &yaap_plan_scan_methods;
 	result->planTree = &plan->scan.plan;
 	result->rtable = copyObject(parse->rtable);
-	result->permInfos = copyObject(parse->rteperminfos);
+	pg_yaap_compat_copy_query_perminfos(result, parse);
 	pg_yaap_flatten_subquery_permissions(parse, result);
 	result->appendRelations = NIL;
 	result->subplans = NIL;
@@ -646,7 +646,7 @@ pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 		if (instrument != NULL && direction != NoMovementScanDirection)
 			InstrStopNode(instrument, (double) receiver.rows);
 		queryDesc->estate->es_processed = receiver.rows;
-		queryDesc->estate->es_total_processed += receiver.rows;
+		PG_YAAP_ESTATE_ADD_TOTAL_PROCESSED(queryDesc->estate, receiver.rows);
 		PG_YAAP_QUERY_INSTR_STOP(queryDesc, (double) receiver.rows);
 	}
 	PG_CATCH();

@@ -1,5 +1,5 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 extern "C" {
-#include "postgres.h"
 #include "storage/buffile.h"
 #include "storage/fd.h"
 #include "storage/fileset.h"
@@ -7,7 +7,9 @@ extern "C" {
 #include "utils/wait_event.h"
 }
 
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -213,11 +215,12 @@ YaapSpillStore::WriteFileExact(File file, const void *data, size_t size, off_t o
 	while (remaining > 0)
 	{
 		int saved_errno = 0;
+		const size_t chunk = std::min<size_t>(remaining, static_cast<size_t>(INT_MAX));
 		const ssize_t written = yaap::postgres::InvokePgKernelCall([&]() {
 			errno = 0;
-			const ssize_t rc = FileWrite(file,
+			const ssize_t rc = PG_YAAP_FILE_WRITE(file,
 				cursor,
-				remaining,
+				chunk,
 				write_offset,
 				WAIT_EVENT_BUFFILE_WRITE);
 			if (rc <= 0)
@@ -312,9 +315,9 @@ YaapSpillStore::WriteBlock(const void *header,
 	off_t offset = 0;
 	yaap::postgres::InvokePgKernelCall([&]() {
 		BufFileTell(local_file_, &fileno, &offset);
-		BufFileWrite(local_file_, header, header_size);
+		PG_YAAP_BUFFILE_WRITE(local_file_, header, header_size);
 		if (payload_size > 0)
-			BufFileWrite(local_file_, payload, static_cast<size_t>(payload_size));
+			PG_YAAP_BUFFILE_WRITE(local_file_, payload, static_cast<size_t>(payload_size));
 	});
 	extent->fileno = fileno;
 	extent->offset = static_cast<uint64_t>(offset);
@@ -384,9 +387,9 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 	if (seek_rc != 0)
 		YAAP_ERROR("pg_yaap: failed to seek local spill file");
 	yaap::postgres::InvokePgKernelCall([&]() {
-		BufFileReadExact(local_file_, header, header_size);
+		PG_YAAP_BUFFILE_READ_EXACT(local_file_, header, header_size);
 		if (payload_size > 0)
-			BufFileReadExact(local_file_, payload, static_cast<size_t>(payload_size));
+			PG_YAAP_BUFFILE_READ_EXACT(local_file_, payload, static_cast<size_t>(payload_size));
 	});
 	pipeline::YaapTraceWaitEnd(&wait_scope);
 }

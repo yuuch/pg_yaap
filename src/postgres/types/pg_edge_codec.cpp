@@ -5,7 +5,6 @@ extern "C" {
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
-#include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -17,7 +16,6 @@ extern "C" {
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
 #include "utils/varlena.h"
-#include "varatt.h"
 #include "postgres/compat/pg_compat.h"
 }
 
@@ -633,14 +631,11 @@ PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
 		getTypeInputInfo(target_type, &input_func, &ioparam);
 		FmgrInfo flinfo;
 		fmgr_info(input_func, &flinfo);
-		ErrorSaveContext escontext{};
-		escontext.type = T_ErrorSaveContext;
-		return InputFunctionCallSafe(&flinfo,
-									 const_cast<char *>(cstr),
-									 ioparam,
-									 typmod,
-									 reinterpret_cast<Node *>(&escontext),
-									 &converted);
+		return pg_yaap_compat_input_function_call_safe(&flinfo,
+													   const_cast<char *>(cstr),
+													   ioparam,
+													   typmod,
+													   &converted);
 	});
 	if (ok)
 		out = converted;
