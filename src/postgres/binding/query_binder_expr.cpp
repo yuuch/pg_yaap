@@ -345,6 +345,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (!pg_expr)
 		return nullptr;
 
+	struct ExprDepthGuard {
+		int &depth;
+		explicit ExprDepthGuard(int &d) : depth(d) { ++depth; }
+		~ExprDepthGuard() { --depth; }
+	} expr_depth_guard(shared_state_->expr_depth);
+	if (shared_state_->expr_depth > 256)
+		throw yaap::UnsupportedQueryException("Expression nesting depth exceeds YAAP binder limit");
+
 	const bool in_filter_truth_ctx = in_filter_truth_context_;
 	struct FilterTruthResetGuard {
 		bool &flag;
@@ -778,6 +786,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 	if (IsA(pg_expr, CoalesceExpr))
 	{
+		struct ShortCircuitGuard {
+			int &depth;
+			explicit ShortCircuitGuard(int &d) : depth(d) { ++depth; }
+			~ShortCircuitGuard() { --depth; }
+		} sc_guard(short_circuit_branch_depth_);
 		CoalesceExpr *coalesce_expr = reinterpret_cast<CoalesceExpr *>(pg_expr);
 		const int32 coal_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
@@ -843,6 +856,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 	if (IsA(pg_expr, CaseExpr))
 	{
+		struct ShortCircuitGuard {
+			int &depth;
+			explicit ShortCircuitGuard(int &d) : depth(d) { ++depth; }
+			~ShortCircuitGuard() { --depth; }
+		} sc_guard(short_circuit_branch_depth_);
 		CaseExpr *case_expr = reinterpret_cast<CaseExpr *>(pg_expr);
 		const int32 case_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
@@ -1138,7 +1156,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			const LogicalType ct = aggregate->children[0]->return_type;
 			if (aggregate->bound_agg.IsSum() &&
-				(ct.id == LogicalTypeId::DECIMAL || ct.id == LogicalTypeId::BIGINT))
+				(ct.id == LogicalTypeId::BIGINT ||
+				 (ct.id == LogicalTypeId::DECIMAL && ct.precision <= 32)))
 			{
 				const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);

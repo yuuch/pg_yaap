@@ -229,26 +229,36 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   bool delegate_eval_error)
 {
 	const bool check_128 = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+	const bool check_short_circuit_immutable =
+		!delegate_eval_error && short_circuit_branch_depth_ > 0;
 	if (pg_expr == nullptr ||
-		(!delegate_eval_error && (!check_128 || static_cast<Oid>(result_type_oid) != NUMERICOID)) ||
+		(!delegate_eval_error && !check_short_circuit_immutable &&
+		 (!check_128 || static_cast<Oid>(result_type_oid) != NUMERICOID)) ||
 		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
-		!PgArgListIsAllConsts(args))
+		!PgArgListIsAllConsts(args, /*allow_builtin_stable=*/!check_short_circuit_immutable))
 	{
 		return;
 	}
 	const char provol = InvokePgKernelCall([&]() {
 		return func_volatile(static_cast<Oid>(func_oid));
 	});
-	if (!(provol == PROVOLATILE_IMMUTABLE ||
-		  (provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId)))
+	if (check_short_circuit_immutable)
+	{
+		if (provol != PROVOLATILE_IMMUTABLE)
+			return;
+	}
+	else if (!(provol == PROVOLATILE_IMMUTABLE ||
+			   (provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId)))
+	{
 		return;
+	}
 
 	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
-		pg_expr, check_128, /*allow_builtin_stable=*/true, check_128);
+		pg_expr, check_128, /*allow_builtin_stable=*/!check_short_circuit_immutable, check_128);
 	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
 	if (!folded.eval_ok)
 	{
-		if (delegate_eval_error)
+		if (delegate_eval_error || check_short_circuit_immutable)
 		{
 			throw yaap::UnsupportedQueryException(
 				"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");

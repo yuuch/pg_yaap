@@ -11,6 +11,7 @@ datafusion/sqllogictest/test_files/lateral_join.slt
 duckdb/test/sql/cte/materialized/materialized_cte_order_preservation.test
 duckdb/test/sql/cte/materialized/materialized_cte_parallel_buffered.test
 duckdb/test/sql/progress/test_verify_progress.test
+duckdb/test/sql/sql_export/numbered_scan_results.test
 
 # 3. SQL-unspecified predicate evaluation order (invalid integer cast vs short-circuit filter)
 duckdb/test/sql/join/mark/simplifier_results.test

@@ -1340,32 +1340,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				e_incl = run_end - 1;
 				break;
 		}
-		/* PostgreSQL's WinGetFuncArgInFrame / update_frametailpos compute ROWS
-		 * offsets in two's-complement int64: when currentpos + end_offset + 1
-		 * wraps negative (e.g. INT64_MAX FOLLOWING), LAST_VALUE sees
-		 * frametailpos <= 0 (NULL), and when currentpos + end_offset wraps
-		 * negative (currentpos >= 1 with INT64_MAX FOLLOWING), FIRST_VALUE and
-		 * NTH_VALUE reject abs_pos > currentpos + end_offset (NULL). */
-		if (YAAP_UNLIKELY(is_value_func &&
-		                  wf.frame_end == WindowFrameBoundDesc::OFFSET_FOLLOWING &&
-		                  static_cast<uint64_t>(rel_before) >=
-		                      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
-		                          static_cast<uint64_t>(wf.end_offset)))
-		{
-			const int64_t wrapped_end = static_cast<int64_t>(
-				static_cast<uint64_t>(rel_before) + static_cast<uint64_t>(wf.end_offset));
-			if (wf.kind == WindowFuncKind::LAST_VALUE || wrapped_end < 0)
-				empty = true;
-		}
-		if (YAAP_UNLIKELY(is_value_func &&
-		                  wf.frame_start == WindowFrameBoundDesc::OFFSET_FOLLOWING &&
-		                  static_cast<uint64_t>(rel_before) >
-		                      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
-		                          static_cast<uint64_t>(wf.start_offset)))
-		{
-			s = run_start;
-			empty = false;
-		}
 		if (empty || s > e_incl)
 			eval_range(run_start, run_start, i);
 		else

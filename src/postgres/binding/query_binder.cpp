@@ -431,6 +431,16 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		auto proj_expr = BindExpression(reinterpret_cast<::Node *>(te->expr));
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
+		if (te->ressortgroupref != 0 && !grouping_set_ref_bindings_.empty())
+		{
+			auto gsit = grouping_set_ref_bindings_.find(te->ressortgroupref);
+			if (gsit != grouping_set_ref_bindings_.end())
+			{
+				const auto &gsb = gsit->second;
+				proj_expr = std::make_unique<yaap::BoundColumnRefExpression>(
+					gsb.binding, "setop", gsb.name, gsb.type);
+			}
+		}
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
 		const yaap::LogicalOperator *prev_input = input.get();
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
@@ -492,6 +502,16 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		auto proj_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind sort-junk projection expression");
+		if (tle->ressortgroupref != 0 && !grouping_set_ref_bindings_.empty())
+		{
+			auto gsit = grouping_set_ref_bindings_.find(tle->ressortgroupref);
+			if (gsit != grouping_set_ref_bindings_.end())
+			{
+				const auto &gsb = gsit->second;
+				proj_expr = std::make_unique<yaap::BoundColumnRefExpression>(
+					gsb.binding, "setop", gsb.name, gsb.type);
+			}
+		}
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
 			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
@@ -738,6 +758,14 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_exprs)
 {
+	struct QueryDepthGuard {
+		int &depth;
+		explicit QueryDepthGuard(int &d) : depth(d) { ++depth; }
+		~QueryDepthGuard() { --depth; }
+	} query_depth_guard(shared_state_->query_depth);
+	if (shared_state_->query_depth > 48)
+		throw yaap::UnsupportedQueryException("Query nesting depth exceeds YAAP binder limit");
+
 	struct PreserveTargetlistGuard {
 		bool &preserve_flag;
 		bool &setop_leaf_flag;
@@ -776,6 +804,7 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 	nullable_rtis_.clear();
 	pulled_up_rte_consts_.clear();
 	has_grouping_sets_ = (pg_query->groupingSets != NIL || pg_query->setOperations != nullptr);
+	grouping_set_ref_bindings_.clear();
 	std::vector<::CommonTableExpr *> current_cte_scope;
 	ListCell *cte_lc;
 	foreach(cte_lc, pg_query->cteList)

@@ -38,6 +38,27 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 		auto *sublink = reinterpret_cast<SubLink *>(node);
 		return CollectAggrefNodesWalker(sublink->testexpr, context);
 	}
+	if (IsA(node, CoalesceExpr))
+	{
+		auto *ce = reinterpret_cast<CoalesceExpr *>(node);
+		ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			::Node *arg = static_cast<::Node *>(lfirst(lc));
+			if (CollectAggrefNodesWalker(arg, context))
+				return true;
+			const ::Node *unwrapped = arg;
+			while (unwrapped != nullptr && IsA(unwrapped, RelabelType))
+				unwrapped = reinterpret_cast<const ::Node *>(
+					reinterpret_cast<const RelabelType *>(unwrapped)->arg);
+			if (unwrapped != nullptr && IsA(unwrapped, Const) &&
+				!reinterpret_cast<const Const *>(unwrapped)->constisnull)
+			{
+				break;
+			}
+		}
+		return false;
+	}
 	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
 }
 

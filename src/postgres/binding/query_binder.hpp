@@ -58,6 +58,8 @@ struct BinderSharedState {
 	std::vector<uint32_t> extra_func_acls;
 	bool uses_temp_table = false;
 	bool saw_host_adapter = false;
+	int expr_depth = 0;
+	int query_depth = 0;
 	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
 	std::unordered_map<size_t, std::vector<std::string>> raw_group_keys;
 	std::unordered_map<size_t, std::vector<std::string>> raw_aggregate_keys;
@@ -172,9 +174,16 @@ private:
 	bool substituting_pulled_up_consts_ = false;
 	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
+	struct GroupingSetRefBinding {
+		yaap::ColumnBinding binding;
+		std::string name;
+		yaap::core::LogicalType type;
+	};
+	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
+	int short_circuit_branch_depth_ = 0;
 };
 
 }  // namespace yaap::postgres
