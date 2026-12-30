@@ -26,7 +26,7 @@ from .diff_runner import DiffCase, run_diff_case
 
 
 def _gen_predicate(rng: random.Random, col_i: str, col_v: str, allow_null_ops: bool = True) -> str:
-    kind = rng.choice(["cmp", "between", "in", "null", "compound", "case"])
+    kind = rng.choice(["cmp", "between", "in", "null", "distinct_from", "compound", "case"])
     cval = rng.choice([-100, 0, 1, 5, 10, 20, 50, 100, 500])
     if kind == "cmp":
         op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
@@ -45,6 +45,10 @@ def _gen_predicate(rng: random.Random, col_i: str, col_v: str, allow_null_ops: b
     if kind == "null" and allow_null_ops:
         op = rng.choice(["IS NULL", "IS NOT NULL"])
         return f"({col_v} {op})"
+    if kind == "distinct_from" and allow_null_ops:
+        op = rng.choice(["IS DISTINCT FROM", "IS NOT DISTINCT FROM"])
+        rhs = "NULL" if rng.random() < 0.35 else str(cval)
+        return f"({col_v} {op} {rhs})"
     if kind == "case":
         return f"(CASE WHEN {col_v} IS NULL THEN -1 WHEN {col_v} > {cval} THEN 1 ELSE 0 END >= 0)"
     # compound
@@ -58,13 +62,56 @@ def generate_random_query(rng: random.Random, idx: int) -> DiffCase:
     """Generate a deterministic, valid SELECT query targeting YAAP execution paths."""
     shape = rng.choice([
         "single_agg",
+        "grouping_sets_rollup",
         "join_2way",
         "join_3way",
         "semi_anti",
+        "set_ops",
+        "recursive_cte",
         "topn_sort",
         "window_agg",
         "tpch_join_agg",
     ])
+
+    if shape == "grouping_sets_rollup":
+        tbl = rng.choice(["rq.chunk_2047", "rq.chunk_2049"])
+        pred = _gen_predicate(rng, "grp", "val")
+        gclause = rng.choice([
+            "ROLLUP (grp, (id % 4))",
+            "GROUPING SETS ((grp), ((id % 4)), ())",
+            "CUBE (grp, (id % 3))",
+        ])
+        sql = (
+            f"SELECT grp, (id % 4) AS bucket, GROUPING(grp) AS g_flag, COUNT(*), SUM(COALESCE(val, 0)) "
+            f"FROM {tbl} WHERE {pred} GROUP BY {gclause}"
+        )
+        if "id % 3" in gclause:
+            sql = sql.replace("(id % 4)", "(id % 3)")
+        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False, expected_mode="either")
+
+    if shape == "set_ops":
+        set_op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])
+        p1 = _gen_predicate(rng, "grp", "v1")
+        p2 = _gen_predicate(rng, "grp", "v2")
+        sql = (
+            f"SELECT k, grp FROM rq.j_left WHERE {p1} "
+            f"{set_op} "
+            f"SELECT k, grp FROM rq.j_right WHERE {p2}"
+        )
+        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False)
+
+    if shape == "recursive_cte":
+        max_depth = rng.choice([4, 6, 8])
+        step = rng.choice([1, 2, 3])
+        union_kw = rng.choice(["UNION ALL", "UNION"])
+        sql = (
+            f"WITH RECURSIVE r(n, acc) AS ("
+            f"SELECT k, COALESCE(v1, 0) FROM rq.j_left WHERE k BETWEEN 1 AND 5 "
+            f"{union_kw} "
+            f"SELECT r.n + {step}, r.acc + 1 FROM r WHERE r.n < {max_depth}"
+            f") SELECT n, COUNT(*), SUM(acc) FROM r GROUP BY n"
+        )
+        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False)
 
     if shape == "single_agg":
         tbl = rng.choice(["rq.chunk_2047", "rq.chunk_2049", "rq.chunk_4097"])
@@ -183,11 +230,20 @@ def run_tlp_metamorphic_checks(
             f"(SELECT COUNT(*) FROM {tbl} WHERE NOT ({pred})) + "
             f"(SELECT COUNT(*) FROM {tbl} WHERE ({pred}) IS NULL)"
         )
-        yaap_gucs = {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "2"}
+        yaap_gucs = {
+            "pg_yaap.enabled": "on",
+            "pg_yaap.routing_mode": "force",
+            "pg_yaap.verify_optimizer": "on",
+            "pg_yaap.parallel_max_workers": "2",
+        }
+        exp_tot_ok, _, used_tot = cluster.explain_query(sql_total, gucs=yaap_gucs)
+        exp_sum_ok, exp_sum_txt, used_sum = cluster.explain_query(sql_parts, gucs=yaap_gucs)
         r_tot = cluster.fetch_query(sql_total, gucs=yaap_gucs)
         r_sum = cluster.fetch_query(sql_parts, gucs=yaap_gucs)
         cid = f"meta_tlp_{i:03d}"
-        if r_tot.ok and r_sum.ok and r_tot.rows == r_sum.rows:
+        both_yaap = exp_tot_ok and exp_sum_ok and used_tot and used_sum
+        actual_path = "yaap" if both_yaap else "pg_fallback"
+        if r_tot.ok and r_sum.ok and r_tot.rows == r_sum.rows and both_yaap:
             results.append(
                 CaseResult(
                     case_id=cid,
@@ -195,20 +251,26 @@ def run_tlp_metamorphic_checks(
                     category="metamorphic_tlp",
                     sql=sql_parts,
                     status=STATUS_YAAP_PASS,
-                    actual_path="yaap",
+                    actual_path=actual_path,
                     elapsed_ms=r_tot.elapsed_ms + r_sum.elapsed_ms,
                 )
             )
         else:
+            detail_msg = (
+                f"TLP query unexpectedly fell back to PG (used_tot={used_tot}, used_sum={used_sum})"
+                if (r_tot.ok and r_sum.ok and r_tot.rows == r_sum.rows and not both_yaap)
+                else f"TLP violated: total={r_tot.rows} (ok={r_tot.ok}) vs partitioned={r_sum.rows} (ok={r_sum.ok})"
+            )
             res = CaseResult(
                 case_id=cid,
                 suite="random_sql",
                 category="metamorphic_tlp",
                 sql=sql_parts,
                 status=STATUS_YAAP_WRONG_RESULT,
-                actual_path="yaap",
-                detail=f"TLP violated: total={r_tot.rows} (ok={r_tot.ok}) vs partitioned={r_sum.rows} (ok={r_sum.ok})",
+                actual_path=actual_path,
+                detail=detail_msg,
                 elapsed_ms=r_tot.elapsed_ms + r_sum.elapsed_ms,
+                explain_snippet=exp_sum_txt[:400],
             )
             if out_dir:
                 export_failure_bundle(out_dir, res, extra={"seed": seed, "tlp_predicate": pred})
@@ -220,10 +282,13 @@ def run_mode_invariance_checks(
     cluster: DisposablePGCluster,
     out_dir: Optional[Path] = None,
 ) -> list[CaseResult]:
-    """Verify YAAP produces identical results across execution modes:
+    """Verify YAAP produces identical results across execution & optimizer modes:
     - parallel_max_workers = 1 vs 4
     - jit = off vs auto
     - hash_join_partition_probe = off vs on
+    - tight memory_limit = 16MB spill vs 256MB
+    - pg_yaap.disabled_optimizers pass toggles
+    - non-UTC TimeZone invariance against PG oracle
     """
     queries = [
         (
@@ -249,10 +314,39 @@ def run_mode_invariance_checks(
             True,
         ),
     ]
+    base_yaap = {
+        "pg_yaap.enabled": "on",
+        "pg_yaap.routing_mode": "force",
+        "pg_yaap.verify_optimizer": "on",
+    }
     configs = [
-        ("w1_jit_off", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "1", "pg_yaap.jit": "off"}),
-        ("w4_jit_auto", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "4", "pg_yaap.jit": "auto"}),
-        ("w2_jit_off", {"pg_yaap.enabled": "on", "pg_yaap.parallel_max_workers": "2", "pg_yaap.jit": "off"}),
+        ("w1_jit_off", {**base_yaap, "pg_yaap.parallel_max_workers": "1", "pg_yaap.jit": "off"}),
+        ("w4_jit_auto", {**base_yaap, "pg_yaap.parallel_max_workers": "4", "pg_yaap.jit": "auto"}),
+        (
+            "w2_no_part_probe",
+            {
+                **base_yaap,
+                "pg_yaap.parallel_max_workers": "2",
+                "pg_yaap.jit": "off",
+                "pg_yaap.hash_join_partition_probe": "off",
+            },
+        ),
+        (
+            "w2_tight_spill",
+            {
+                **base_yaap,
+                "pg_yaap.parallel_max_workers": "2",
+                "pg_yaap.memory_limit": "'16MB'",
+            },
+        ),
+        (
+            "w2_opt_passes_toggled",
+            {
+                **base_yaap,
+                "pg_yaap.parallel_max_workers": "2",
+                "pg_yaap.disabled_optimizers": "'eager_aggregation,common_subplan_elimination,predicate_propagation'",
+            },
+        ),
     ]
     results: list[CaseResult] = []
     for qid, sql, ordered in queries:
@@ -260,7 +354,13 @@ def run_mode_invariance_checks(
         baseline_name = ""
         total_ms = 0.0
         mismatch = ""
+        actual_path = "yaap"
         for cname, gucs in configs:
+            exp_ok, _, used_yaap = cluster.explain_query(sql, gucs=gucs)
+            if not exp_ok or not used_yaap:
+                actual_path = "pg_fallback" if exp_ok else "error"
+                mismatch = f"config {cname} did not execute on YAAP (exp_ok={exp_ok}, used_yaap={used_yaap})"
+                break
             out = cluster.fetch_query(sql, gucs=gucs)
             total_ms += out.elapsed_ms
             if not out.ok:
@@ -281,7 +381,7 @@ def run_mode_invariance_checks(
             category="metamorphic_mode_invariance",
             sql=sql.strip(),
             status=status,
-            actual_path="yaap",
+            actual_path=actual_path,
             detail=mismatch,
             elapsed_ms=total_ms,
         )

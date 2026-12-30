@@ -393,7 +393,7 @@ jobs:
           chmod +x sqlsmith-bundle/sqlsmith
           ./sqlsmith-bundle/sqlsmith --version
           mkdir -p /tmp/sqlsmith_cores
-          sudo sysctl -w kernel.core_pattern="/tmp/sqlsmith_cores/core.%e.%p" || true
+          sudo sysctl -w kernel.core_pattern="/tmp/sqlsmith_cores/core.%e.%p.%t" || true
           ulimit -c unlimited
 
           DURATION_MIN="${{ inputs.duration_minutes || '270' }}"
@@ -406,6 +406,9 @@ jobs:
           EXTRA_ARGS=()
           if [[ "${{ matrix.exclude_catalog }}" == "true" ]]; then
             EXTRA_ARGS+=(--exclude-catalog)
+          fi
+          if [[ "${{ matrix.routing_mode }}" == "force" && "${{ matrix.exclude_catalog }}" == "true" ]]; then
+            EXTRA_ARGS+=(--min-yaap-claim-pct 2.0)
           fi
 
           python3 -m tests.release_qualification.sqlsmith_diff \

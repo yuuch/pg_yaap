@@ -180,6 +180,7 @@ class DisposablePGCluster:
             "-c max_parallel_workers_per_gather=4",
             "-c log_min_messages=warning",
             "-c logging_collector=off",
+            "-c pg_yaap.verify_optimizer=on",
             f"-c dynamic_library_path='{self.yaap_lib.parent}:$libdir'",
         ]
         if platform.system() == "Darwin":
@@ -190,7 +191,7 @@ class DisposablePGCluster:
         opts.extend(self.extra_pg_opts)
         return opts
 
-    def start_server(self) -> None:
+    def start_server(self, extra_env: Optional[dict[str, str]] = None) -> None:
         pg_ctl = str(self.pg_bin / "pg_ctl")
         opts = self._pg_start_opts()
         start_cmd = [
@@ -206,7 +207,10 @@ class DisposablePGCluster:
             "-o",
             " ".join(opts),
         ]
-        res = subprocess.run(start_cmd, capture_output=True, text=True)
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(start_cmd, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             log_tail = self.read_log_tail(80)
             raise RuntimeError(
@@ -393,6 +397,7 @@ class DisposablePGCluster:
             "\\pset format unaligned",
             "\\pset footer off",
             "SET lc_messages = 'C';",
+            "SET TimeZone = 'UTC';",
             "SET datestyle = 'ISO, MDY';",
             "SET intervalstyle = 'postgres';",
             "SET extra_float_digits = 0;",
@@ -606,13 +611,36 @@ def compare_results(
 
     s1 = sorted(pg_rows, key=_canonical_sort_key)
     s2 = sorted(yaap_rows, key=_canonical_sort_key)
+    first_mismatch: Optional[tuple[int, tuple[str, ...], tuple[str, ...]]] = None
     for i, (r1, r2) in enumerate(zip(s1, s2)):
         if len(r1) != len(r2) or not all(
             values_equal(c1, c2, float_rtol, float_atol) for c1, c2 in zip(r1, r2)
         ):
+            first_mismatch = (i, r1, r2)
+            break
+    if first_mismatch is None:
+        return True, ""
+
+    # Fallback for float rounding bucket-boundary splits in _canonical_sort_key
+    # (e.g., 1.00000049 -> +1.000000e+00 vs 1.00000051 -> +1.000001e+00).
+    used = [False] * len(s2)
+    window = len(s2) if len(s2) <= 2048 else 64
+    for i, r1 in enumerate(s1):
+        lo = 0 if len(s2) <= 2048 else max(0, i - window)
+        hi = len(s2) if len(s2) <= 2048 else min(len(s2), i + window + 1)
+        matched = False
+        for j in range(lo, hi):
+            if not used[j] and len(r1) == len(s2[j]) and all(
+                values_equal(c1, c2, float_rtol, float_atol) for c1, c2 in zip(r1, s2[j])
+            ):
+                used[j] = True
+                matched = True
+                break
+        if not matched:
+            mi, mr1, mr2 = first_mismatch
             return (
                 False,
-                f"unordered mismatch at sorted row {i}: pg={r1} vs yaap={r2}",
+                f"unordered mismatch at sorted row {mi}: pg={mr1} vs yaap={mr2}",
             )
     return True, ""
 

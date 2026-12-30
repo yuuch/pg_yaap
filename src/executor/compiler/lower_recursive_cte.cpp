@@ -317,6 +317,7 @@ CompileRecursiveBranchEpochPlan(
 	auto ep_plan = builder.Finalize(br.pipeline_id);
 	if (ep_plan.empty())
 		return yaap::core::FrozenCompiledPlan{};
+	VerifyCompiledPlanInvariants(ep_plan, target_schema.size(), /*require_output_sink=*/false);
 	inout_param_specs = std::move(param_collector.specs);
 	return ep_plan;
 }
@@ -408,6 +409,7 @@ CompileExternalMaterializedCteEpochPlan(
 	auto ep_plan = builder.Finalize(producer_out.pipeline_id);
 	if (ep_plan.empty())
 		return yaap::core::FrozenCompiledPlan{};
+	VerifyCompiledPlanInvariants(ep_plan, materialize_cols.size(), /*require_output_sink=*/false);
 	out_estimated_groups = producer_out.estimated_groups;
 	inout_param_specs = std::move(param_collector.specs);
 	return ep_plan;
@@ -454,7 +456,11 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			return false;
 		if (!WrapBranchAsMaterializeSink(br, builder, expected_bindings, target_schema, scan_layout))
 			return false;
-		return !builder.Finalize(br.pipeline_id).empty();
+		auto ep_plan = builder.Finalize(br.pipeline_id);
+		if (ep_plan.empty())
+			return false;
+		VerifyCompiledPlanInvariants(ep_plan, target_schema.size(), /*require_output_sink=*/false);
+		return true;
 	};
 
 	auto dry_compile_external_mat_cte = [&](const PhysicalMaterializedCTE &cte) -> bool {
@@ -513,8 +519,11 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		mat_sink.secondary_channel_id = pipeline::kInvalidRuntimeId;
 		mat_sink.body.materialize.layout = layout_off;
 		builder.SetSinkPrebuilt(producer_out.pipeline_id, mat_sink);
-		if (builder.Finalize(producer_out.pipeline_id).empty())
+		auto ep_plan = builder.Finalize(producer_out.pipeline_id);
+		if (ep_plan.empty())
 			return false;
+		VerifyCompiledPlanInvariants(
+			ep_plan, materialize_cols.size(), /*require_output_sink=*/false);
 
 		dry_external_ctes[cte.table_index.index] = ExternalCteSpool{
 			layout,
@@ -614,10 +623,14 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		nullptr,
 		&compile_err,
 		nullptr};
-	if (!CompileOptimizerNode(*bundle.physical_plan.root, root_lctx, root_stream) ||
-	    !root_stream.valid() ||
-	    !AttachOutputSink(root_stream, root_lctx) ||
-	    root_builder.Finalize(root_stream.pipeline_id).empty())
+	yaap::core::FrozenCompiledPlan root_plan;
+	if (CompileOptimizerNode(*bundle.physical_plan.root, root_lctx, root_stream) &&
+	    root_stream.valid() &&
+	    AttachOutputSink(root_stream, root_lctx))
+	{
+		root_plan = root_builder.Finalize(root_stream.pipeline_id);
+	}
+	if (root_plan.empty())
 	{
 		if (out_failure_reason != nullptr)
 		{
@@ -627,6 +640,7 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		}
 		return false;
 	}
+	VerifyCompiledPlanInvariants(root_plan, root_stream.schema.size(), /*require_output_sink=*/true);
 	return true;
 }
 

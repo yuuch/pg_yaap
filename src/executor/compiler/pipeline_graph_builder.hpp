@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "expression/expression.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 
@@ -411,7 +412,8 @@ public:
 	yaap::core::FrozenCompiledPlan Finalize(uint32_t root_pipeline_id)
 	{
 		if (root_pipeline_id >= pipelines_.size())
-			return yaap::core::FrozenCompiledPlan{};
+			throw yaap::InternalPlanInvariantException(
+				"PipelineGraphBuilder::Finalize: root_pipeline_id out of range");
 
 		/* Coalesce any DraftMetaPipelines whose sinks share the same channel or
 		 * operator_id so hand-crafted multi-producer pipelines also form one
@@ -483,14 +485,16 @@ public:
 		const size_t pipeline_count = final_pipe_order.size();
 		const size_t meta_count = final_meta_order.size();
 		if (pipeline_count == 0 || meta_count == 0)
-			return yaap::core::FrozenCompiledPlan{};
+			throw yaap::InternalPlanInvariantException(
+				"PipelineGraphBuilder::Finalize: empty pipeline or meta-pipeline graph");
 
 		uint32_t total_stages = 0;
 		for (uint32_t draft_id : final_pipe_order)
 		{
 			const DraftPipeline &dp = pipelines_[draft_id];
 			if (!dp.has_source || !dp.has_sink)
-				return yaap::core::FrozenCompiledPlan{};
+				throw yaap::InternalPlanInvariantException(
+					"PipelineGraphBuilder::Finalize: pipeline missing source or sink");
 			total_stages += static_cast<uint32_t>(2u + dp.ops.size());
 		}
 
@@ -579,10 +583,12 @@ public:
 			for (uint32_t dep : dp.depends_on)
 			{
 				if (dep >= draft_to_final_pipe.size() || draft_to_final_pipe[dep] < 0)
-					return yaap::core::FrozenCompiledPlan{};
+					throw yaap::InternalPlanInvariantException(
+						"PipelineGraphBuilder::Finalize: unreachable or out-of-range pipeline dependency");
 				const uint32_t rdep = static_cast<uint32_t>(draft_to_final_pipe[dep]);
 				if (rdep == fp_idx)
-					return yaap::core::FrozenCompiledPlan{};
+					throw yaap::InternalPlanInvariantException(
+						"PipelineGraphBuilder::Finalize: self-dependency on pipeline");
 				if (std::find(rdeps.begin(), rdeps.end(), rdep) == rdeps.end())
 					rdeps.push_back(rdep);
 			}
@@ -739,7 +745,8 @@ public:
 		for (const auto &[from, to] : event_edges)
 		{
 			if (from == to || from >= draft_events.size() || to >= draft_events.size())
-				return yaap::core::FrozenCompiledPlan{};
+				throw yaap::InternalPlanInvariantException(
+					"PipelineGraphBuilder::Finalize: invalid or self-referential event DAG edge");
 			draft_events[from].succs.push_back(to);
 			draft_events[to].spec.initial_deps += 1;
 		}
@@ -763,7 +770,8 @@ public:
 			}
 		}
 		if (ready.size() != draft_events.size())
-			return yaap::core::FrozenCompiledPlan{};
+			throw yaap::InternalPlanInvariantException(
+				"PipelineGraphBuilder::Finalize: cycle detected in compiled Event DAG");
 
 		const auto events_slice =
 			arena_.AllocateSlice<pipeline::EventSpec>(draft_events.size());

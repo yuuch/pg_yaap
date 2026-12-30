@@ -1613,5 +1613,237 @@ class TestClientSideHangWatchdog(unittest.TestCase):
         self.assertIsNone(sess.conn)
 
 
+class TestFrameworkAuditRemediation(unittest.TestCase):
+    """Unit tests covering the 2026-12-29 testing-framework audit fixes."""
+
+    def _make_harness(
+        self,
+        pg_res: SessionResult,
+        yaap_res: SessionResult,
+        extra_pg_map: Optional[dict[str, SessionResult]] = None,
+        extra_yaap_map: Optional[dict[str, SessionResult]] = None,
+        out_dir: Optional[Path] = None,
+    ) -> SqlsmithHarness:
+        from collections import Counter
+
+        class FakeCluster:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+            @staticmethod
+            def read_log_tail(_n: int = 80) -> str:
+                return ""
+
+        class FakeSession:
+            def __init__(
+                self,
+                exec_res: SessionResult,
+                exp_res: Optional[SessionResult] = None,
+                override_map: Optional[dict[str, SessionResult]] = None,
+            ) -> None:
+                self.exec_res = exec_res
+                self.exp_res = exp_res
+                self.override_map = override_map or {}
+
+            def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+                if explain and self.exp_res is not None:
+                    return self.exp_res
+                for needle, custom_res in self.override_map.items():
+                    if needle in sql:
+                        return custom_res
+                return self.exec_res
+
+        exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        h = SqlsmithHarness.__new__(SqlsmithHarness)
+        h.cluster = FakeCluster()
+        h.pg_session = FakeSession(pg_res, override_map=extra_pg_map)
+        h.yaap_session = FakeSession(yaap_res, exp, override_map=extra_yaap_map)
+        h.timeout_ms = 5000
+        h.numeric_mode = "strict"
+        h.shard_name = "audit_unit"
+        h.seed = 42
+        h.out_dir = out_dir
+        h.max_crashes = 10
+        h.consecutive_restart_failures = 0
+        h.yaap_gucs = {"pg_yaap.routing_mode": "force"}
+        h.yaap_session_gucs = {
+            "pg_yaap.enabled": "on",
+            "pg_yaap.verify_optimizer": "on",
+            "pg_yaap.routing_mode": "force",
+        }
+        h.stats = Counter()
+        h.stmt_kinds = Counter()
+        h.bugs_by_fp = {}
+        return h
+
+    def test_order_by_tie_vs_inverted_sort_bug(self) -> None:
+        from tests.release_qualification.sqlsmith_diff import STATUS_SKIP_ORDER_TIE
+
+        # 1. Inverted ORDER BY sort keys (same multiset!) MUST be caught as BUG_WRONG_RESULT.
+        for sql_inv in (
+            "SELECT id, val FROM rq.chunk_2048 ORDER BY id ASC",
+            "SELECT id, val FROM rq.chunk_2048 ORDER BY 1 ASC",
+            "WITH c AS (SELECT id, val FROM rq.chunk_2048) SELECT id AS k, val FROM c ORDER BY k DESC",
+        ):
+            pg_rows = [("1", "10"), ("2", "20"), ("3", "30")]
+            yaap_rows = [("3", "30"), ("2", "20"), ("1", "10")]
+            h_inv = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=pg_rows),
+                yaap_res=SessionResult(ok=True, rows=yaap_rows),
+            )
+            out_inv = h_inv.evaluate_statement(
+                sql_inv, analyze_sql_determinism(sql_inv), recover_on_crash=False
+            )
+            self.assertEqual(out_inv.bug_status, BUG_WRONG_RESULT, sql_inv)
+            self.assertIn("ORDER BY sort-key mismatch", out_inv.detail)
+
+        # 2. Genuine tie on projected ORDER BY key (grp=1 tied across id=10 vs id=20)
+        #    MUST still skip cleanly as STATUS_SKIP_ORDER_TIE.
+        sql_tie = "SELECT grp, id FROM rq.chunk_2048 ORDER BY grp ASC"
+        h_tie = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1", "10"), ("1", "20"), ("2", "30")]),
+            yaap_res=SessionResult(ok=True, rows=[("1", "20"), ("1", "10"), ("2", "30")]),
+        )
+        out_tie = h_tie.evaluate_statement(
+            sql_tie, analyze_sql_determinism(sql_tie), recover_on_crash=False
+        )
+        self.assertEqual(out_tie.category, STATUS_SKIP_ORDER_TIE)
+        self.assertIsNone(out_tie.bug_status)
+
+    def test_large_truncated_verifies_count_order_and_pigeonhole_overlap(self) -> None:
+        from tests.release_qualification.sqlsmith_diff import (
+            MAX_COMPARE_ROWS,
+            STATUS_PASS_LARGE_TRUNCATED,
+        )
+
+        # 1. Dual truncation (>50,000 rows) with different total rowcount -> BUG_WRONG_RESULT.
+        sql_big = "SELECT a.id FROM rq.chunk_4097 a CROSS JOIN rq.chunk_2048 b"
+        prefix_same = [("1",)] * MAX_COMPARE_ROWS
+        h_cnt_diff = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=prefix_same, rowcount=60000, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=prefix_same, rowcount=65000, truncated=True),
+        )
+        out_cnt = h_cnt_diff.evaluate_statement(
+            sql_big, analyze_sql_determinism(sql_big), recover_on_crash=False
+        )
+        self.assertEqual(out_cnt.bug_status, BUG_WRONG_RESULT)
+        self.assertIn("total row-count mismatch", out_cnt.detail)
+
+        # 2. Dual truncation via fallback COUNT(*) query when SessionResult.rowcount == -1.
+        h_cnt_subq = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=prefix_same, rowcount=-1, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=prefix_same, rowcount=-1, truncated=True),
+            extra_pg_map={"_yaap_trunc_cnt": SessionResult(ok=True, rows=[("55000",)])},
+            extra_yaap_map={"_yaap_trunc_cnt": SessionResult(ok=True, rows=[("54999",)])},
+        )
+        out_subq = h_cnt_subq.evaluate_statement(
+            sql_big, analyze_sql_determinism(sql_big), recover_on_crash=False
+        )
+        self.assertEqual(out_subq.bug_status, BUG_WRONG_RESULT)
+
+        # 3. Dual truncation with identical total rowcount (60,000) but disjoint 50,000-row
+        #    content ([("1",)]*50k vs [("999",)]*50k) violates pigeonhole overlap >= 40,000!
+        h_disjoint = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)] * MAX_COMPARE_ROWS, rowcount=60000, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=[("999",)] * MAX_COMPARE_ROWS, rowcount=60000, truncated=True),
+        )
+        out_disj = h_disjoint.evaluate_statement(
+            sql_big, analyze_sql_determinism(sql_big), recover_on_crash=False
+        )
+        self.assertEqual(out_disj.bug_status, BUG_WRONG_RESULT)
+        self.assertIn("pigeonhole overlap", out_disj.detail)
+
+        # 4. Dual truncation with matching count & matching content passes as STATUS_PASS_LARGE_TRUNCATED.
+        h_ok = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=prefix_same, rowcount=60000, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=prefix_same, rowcount=60000, truncated=True),
+        )
+        out_ok = h_ok.evaluate_statement(
+            sql_big, analyze_sql_determinism(sql_big), recover_on_crash=False
+        )
+        self.assertEqual(out_ok.category, STATUS_PASS_LARGE_TRUNCATED)
+        self.assertIsNone(out_ok.bug_status)
+
+    def test_float_and_bounded_numeric_bucket_boundary_no_false_positive(self) -> None:
+        from tests.release_qualification.common import compare_results
+
+        # 1.00000049 (+1.000000e+00) and 1.00000051 (+1.000001e+00) straddle the
+        # .6e rounding boundary while differing by 2e-8 (< rtol=1e-5).
+        pg_rows = [("1.00000049", "b"), ("1.00000050", "a")]
+        yaap_rows = [("1.00000050", "a"), ("1.00000051", "b")]
+        eq_smith, msg_smith = compare_sqlsmith_results(
+            pg_rows, yaap_rows, col_type_oids=(FLOAT8OID, 25), ordered=False
+        )
+        self.assertTrue(eq_smith, msg_smith)
+
+        eq_common, msg_common = compare_results(pg_rows, yaap_rows, ordered=False)
+        self.assertTrue(eq_common, msg_common)
+
+        # Bounded-mode NUMERIC straddling 9.9999 vs 10.0001 (lexicographically "10.0001" < "9.9999"!)
+        pg_num = [("9.9999", "x"), ("9.5000", "y")]
+        yaap_num = [("9.5000", "y"), ("10.0001", "x")]
+        eq_num, msg_num = compare_sqlsmith_results(
+            pg_num, yaap_num, col_type_oids=(NUMERICOID, 25), ordered=False, numeric_mode="bounded"
+        )
+        self.assertTrue(eq_num, msg_num)
+
+    def test_setval_volatility_in_flight_journal_and_claim_rate_gate(self) -> None:
+        self.assertTrue(analyze_sql_determinism("SELECT pg_catalog.setval('s', 10)").has_volatile_hint)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            observed_journal: list[str] = []
+
+            h = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=[("1",)]),
+                yaap_res=SessionResult(ok=True, rows=[("2",)]),
+                out_dir=out_dir,
+            )
+            orig_eval = h.evaluate_statement
+
+            def _spy_eval(sql: str, props, recover_on_crash: bool = True):
+                jf = out_dir / "in_flight.sql"
+                if jf.is_file():
+                    observed_journal.append(jf.read_text(encoding="utf-8"))
+                return orig_eval(sql, props, recover_on_crash=recover_on_crash)
+
+            h.evaluate_statement = _spy_eval  # type: ignore[method-assign]
+            h.process_query("SELECT id FROM rq.one_t", query_index=7)
+
+            # in_flight.sql existed DURING execution with exact query_index & SQL, cleared on completion,
+            # and bugs/<fp>/bug.json + repro.sql were persisted INCREMENTALLY before write_sqlsmith_artifacts!
+            self.assertEqual(len(observed_journal), 1)
+            self.assertIn("query_index=7", observed_journal[0])
+            self.assertIn("SELECT id FROM rq.one_t;", observed_journal[0])
+            self.assertFalse((out_dir / "in_flight.sql").exists())
+            self.assertEqual(len(h.bugs_by_fp), 1)
+            fp = next(iter(h.bugs_by_fp))
+            self.assertTrue((out_dir / "bugs" / fp / "repro.sql").is_file())
+
+            # Verify report_sqlsmith_issues.py --min-yaap-claim-pct gate fails on 0% force shard
+            results_dir = out_dir / "all_res"
+            (results_dir / "s0").mkdir(parents=True)
+            (results_dir / "s0" / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "meta": {
+                            "shard": "force_strict_w2",
+                            "driver": "psycopg2",
+                            "routing_mode": "force",
+                            "exclude_catalog": True,
+                            "elapsed_seconds": 5.0,
+                        },
+                        "stats": {"total_queries": 200, "yaap_claimed": 1, "pg_fallback": 199, "crashes": 0},
+                        "bugs": [],
+                    }
+                )
+            )
+            rc_fail = rsi.main(["--results-dir", str(results_dir), "--min-yaap-claim-pct", "5.0"])
+            self.assertEqual(rc_fail, 1)
+            rc_ok = rsi.main(["--results-dir", str(results_dir), "--min-yaap-claim-pct", "0.2"])
+            self.assertEqual(rc_ok, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

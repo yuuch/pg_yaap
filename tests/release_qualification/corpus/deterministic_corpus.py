@@ -188,6 +188,95 @@ INSERT INTO rq.fanout_j2 SELECT g % 10, g FROM generate_series(1, 300) AS g;
 CREATE TABLE rq.fanout_j3 (k3 int, v3 int);
 INSERT INTO rq.fanout_j3 SELECT g, g * 100 FROM generate_series(0, 24) AS g;
 
+-- 10. Expanded type matrix (float4, timestamptz, time, timetz, interval, uuid, bytea,
+--     "char", varchar(n), ENUM, DOMAIN, arrays, ranges), partitioned table with dropped
+--     & physically reordered columns, and ICU deterministic / non-deterministic collations.
+CREATE TYPE rq.order_stage_enum AS ENUM ('draft', 'queued', 'shipped', 'cancelled');
+CREATE DOMAIN rq.pos_amount_dom AS numeric(12, 2) CHECK (VALUE >= 0);
+
+CREATE TABLE rq.type_matrix (
+    id int,
+    f4 real,
+    tstz timestamptz,
+    tm time,
+    tmtz timetz,
+    iv interval,
+    u uuid,
+    ba bytea,
+    ch1 "char",
+    vc20 varchar(20),
+    st rq.order_stage_enum,
+    dom_amt rq.pos_amount_dom,
+    ia int[],
+    ir int4range,
+    nr numrange
+);
+INSERT INTO rq.type_matrix VALUES
+(1, -0.0::real,       '2026-03-08 09:30:00+00'::timestamptz, '00:00:00'::time, '01:15:00+02'::timetz, '-1 year 2 days 03:04:05'::interval, '00000000-0000-0000-0000-000000000000'::uuid, '\x0001ff'::bytea, 'A', 'alpha',      'draft',     0.00,    ARRAY[1, 2, 3],    '[1,10)'::int4range,  '[0.5,9.25]'::numrange),
+(2,  1.25::real,      '2026-03-08 10:30:00+00'::timestamptz, '12:34:56'::time, '14:00:00-05'::timetz, '00:00:00'::interval,                'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '\x'::bytea,       'z', 'trim_space  ', 'queued',  19.95,   ARRAY[]::int[],    'empty'::int4range,   'empty'::numrange),
+(3, 'Infinity'::real, '2026-11-01 08:30:00+00'::timestamptz, '23:59:59'::time, '23:59:59+00'::timetz, '45 days 12:30:00'::interval,        'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, '\xdeadbeef'::bytea, '0', 'unicode_礼', 'shipped', 9999.99, ARRAY[10, NULL, 30], '(,100]'::int4range, '(-10.5,)'::numrange),
+(4, 'NaN'::real,      '1970-01-01 00:00:00+00'::timestamptz, '06:05:04'::time, '06:05:04-08'::timetz, '-00:30:00'::interval,               '123e4567-e89b-12d3-a456-426614174000'::uuid, '\x414243'::bytea, '!', '',            'cancelled', 42.50,  NULL,              '[5,5]'::int4range,   '[1.25,1.25]'::numrange),
+(5,  NULL,            NULL,                                  NULL,             NULL,                  NULL,                                NULL,                                         NULL,              NULL, NULL,         NULL,        NULL,   NULL,              NULL,                 NULL);
+
+CREATE TABLE rq.part_sales (
+    sale_id int NOT NULL,
+    dead_root_col text,
+    region_id int NOT NULL,
+    amount numeric(12, 2),
+    sale_ts timestamptz
+) PARTITION BY LIST (region_id);
+ALTER TABLE rq.part_sales DROP COLUMN dead_root_col;
+
+CREATE TABLE rq.part_sales_p0 PARTITION OF rq.part_sales FOR VALUES IN (0, 1);
+CREATE TABLE rq.part_sales_p1 (
+    region_id int NOT NULL,
+    extra_dropped bigint,
+    sale_id int NOT NULL,
+    amount numeric(12, 2),
+    sale_ts timestamptz
+);
+ALTER TABLE rq.part_sales_p1 DROP COLUMN extra_dropped;
+ALTER TABLE rq.part_sales ATTACH PARTITION rq.part_sales_p1 FOR VALUES IN (2, 3);
+CREATE TABLE rq.part_sales_def PARTITION OF rq.part_sales DEFAULT;
+CREATE INDEX rq_part_sales_region_amt_idx ON rq.part_sales (region_id, amount);
+
+INSERT INTO rq.part_sales (sale_id, region_id, amount, sale_ts)
+SELECT g,
+       g % 5,
+       CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 3.25)::numeric(12, 2) END,
+       TIMESTAMPTZ '2026-03-08 06:00:00+00' + (g || ' hours')::interval
+FROM generate_series(1, 160) AS g;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_collation WHERE collprovider = 'i') THEN
+    EXECUTE 'CREATE COLLATION rq.icu_det_und (provider = icu, locale = ''und-x-icu'', deterministic = true)';
+    EXECUTE 'CREATE COLLATION rq.icu_ci_nondet (provider = icu, locale = ''und-u-ks-level2'', deterministic = false)';
+    EXECUTE 'CREATE TABLE rq.collation_matrix (id int, grp int, s_c text COLLATE "C", s_icu text COLLATE rq.icu_det_und)';
+    EXECUTE 'CREATE TABLE rq.collation_nondet_t (id int, s_ci text COLLATE rq.icu_ci_nondet, val int)';
+  ELSE
+    EXECUTE 'CREATE TABLE rq.collation_matrix (id int, grp int, s_c text COLLATE "C", s_icu text COLLATE "C")';
+    EXECUTE 'CREATE TABLE rq.collation_nondet_t (id int, s_ci text COLLATE "C", val int)';
+  END IF;
+END $$;
+
+INSERT INTO rq.collation_matrix VALUES
+(1, 1, 'Alpha', 'Alpha'),
+(2, 1, 'alpha', 'alpha'),
+(3, 1, 'ström', 'ström'),
+(4, 2, 'strom', 'strom'),
+(5, 2, 'Zebra', 'Zebra'),
+(6, 2, 'äpfel', 'äpfel'),
+(7, 3, '',      ''),
+(8, 3, NULL,    NULL);
+
+INSERT INTO rq.collation_nondet_t VALUES
+(1, ' Cafe ', 10),
+(2, ' cafe ', 20),
+(3, 'CAFE',   30),
+(4, 'cafe',   40),
+(5, NULL,     50);
+
 ANALYZE;
 """
 
@@ -554,6 +643,86 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             """,
             ordered=True,
             gucs={"pg_yaap.parallel_max_workers": "1"},
+        ),
+
+        # --- Expanded type matrix, TimeZone sensitivity, dropped-column partitions & ICU collations ---
+        DiffCase(
+            "types_matrix_scalar_and_specials",
+            "type_system",
+            """
+            SELECT id, f4, f4 = 0.0::real AS is_zero, tm, ch1, vc20, length(vc20)
+            FROM rq.type_matrix
+            ORDER BY id
+            """,
+            ordered=True,
+            expected_mode="either",
+        ),
+        DiffCase(
+            "tz_america_los_angeles_dst_extract",
+            "session_env",
+            """
+            SELECT region_id,
+                   COUNT(*),
+                   SUM(CASE WHEN EXTRACT(HOUR FROM sale_ts) BETWEEN 0 AND 11 THEN 1 ELSE 0 END) AS am_cnt
+            FROM rq.part_sales
+            GROUP BY region_id
+            ORDER BY region_id
+            """,
+            ordered=True,
+            expected_mode="either",
+            gucs={"TimeZone": "'America/Los_Angeles'"},
+        ),
+        DiffCase(
+            "tz_asia_tokyo_timestamptz_filter",
+            "session_env",
+            """
+            SELECT sale_id, region_id, amount
+            FROM rq.part_sales
+            WHERE sale_ts >= '2026-03-09 00:00:00+09'::timestamptz
+              AND amount IS NOT NULL
+            ORDER BY sale_id
+            LIMIT 20
+            """,
+            ordered=True,
+            expected_mode="either",
+            gucs={"TimeZone": "'Asia/Tokyo'"},
+        ),
+        DiffCase(
+            "part_dropped_reordered_cols_agg_join",
+            "partitioning",
+            """
+            SELECT p.region_id, COUNT(*), COUNT(p.amount), SUM(COALESCE(p.amount, 0)), MAX(r.r_name)
+            FROM rq.part_sales p
+            JOIN rq.region r ON p.region_id = r.r_regionkey
+            WHERE p.sale_id <= 140
+            GROUP BY p.region_id
+            ORDER BY p.region_id
+            """,
+            ordered=True,
+        ),
+        DiffCase(
+            "collation_icu_det_sort_and_group",
+            "collation",
+            """
+            SELECT s_icu, s_c, grp
+            FROM rq.collation_matrix
+            WHERE s_icu IS NOT NULL
+            ORDER BY s_icu ASC, id ASC
+            """,
+            ordered=True,
+            expected_mode="either",
+        ),
+        DiffCase(
+            "collation_icu_nondet_group_parity",
+            "collation",
+            """
+            SELECT s_ci, COUNT(*), SUM(val)
+            FROM rq.collation_nondet_t
+            WHERE s_ci IS NOT NULL
+            GROUP BY s_ci
+            """,
+            ordered=False,
+            expected_mode="either",
         ),
     ]
 

@@ -96,6 +96,7 @@
 #include "optimizer/statistics/relation_statistics.hpp"
 #include "optimizer/trace_logger.hpp"
 #include "compiler/pipeline_compiler.hpp"
+#include "compiler/pipeline_graph_builder.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 #include "types/decimal.hpp"
@@ -12088,6 +12089,184 @@ TestSqlsmithRun52562551095Remediation()
 	}
 }
 
+static void
+TestCompiledPlanVerifierAndGraphInvariants()
+{
+	auto expect_invariant_throw = [](auto &&fn) {
+		bool threw = false;
+		try {
+			fn();
+		} catch (const yaap::InternalPlanInvariantException &) {
+			threw = true;
+		}
+		assert(threw);
+	};
+
+	/* 1. PipelineGraphBuilder::Finalize structural violations must throw InternalPlanInvariantException. */
+	{
+		pg_yaap::compiler_detail::PipelineGraphBuilder b_empty;
+		expect_invariant_throw([&]() { (void) b_empty.Finalize(0u); });
+
+		pg_yaap::compiler_detail::PipelineGraphBuilder b_nosink;
+		pg_yaap::pipeline::OpDescriptor src_desc{};
+		src_desc.kind = pg_yaap::pipeline::OpKind::DUMMY_SCAN;
+		const uint32_t pid = b_nosink.EmitLeafSource(src_desc);
+		expect_invariant_throw([&]() { (void) b_nosink.Finalize(pid); });
+
+		pg_yaap::compiler_detail::PipelineGraphBuilder b_cycle;
+		pg_yaap::pipeline::OpDescriptor sink_desc{};
+		sink_desc.kind = pg_yaap::pipeline::OpKind::OUTPUT;
+		const uint32_t p0 = b_cycle.EmitLeafSource(src_desc);
+		b_cycle.SetSink(p0, sink_desc);
+		const uint32_t p1 = b_cycle.EmitLeafSource(src_desc);
+		b_cycle.SetSink(p1, sink_desc);
+		b_cycle.AddDependency(p0, p1);
+		b_cycle.AddDependency(p1, p0);
+		expect_invariant_throw([&]() { (void) b_cycle.Finalize(p0); });
+	}
+
+	/* 2. Orphan PhysicalDelimScan and PhysicalCTEScan must throw InternalPlanInvariantException. */
+	{
+		auto orphan_delim = std::make_unique<yaap::PhysicalDelimScan>(yaap::TableIndex{77}, 16);
+		orphan_delim->delim_index = yaap::TableIndex{999};
+		orphan_delim->correlated_columns.push_back(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
+		orphan_delim->outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			yaap::ColumnBinding{yaap::TableIndex{77}, yaap::ProjectionIndex{0}},
+			"delim", "c0", LogicalType::Integer()});
+		pg_yaap::OptimizerPlanBundle delim_bundle;
+		delim_bundle.physical_plan.root = std::move(orphan_delim);
+		std::vector<RuntimeParamSpec> pspecs;
+		expect_invariant_throw([&]() {
+			(void) pg_yaap::CompileOptimizerPlan(delim_bundle, nullptr, pspecs);
+		});
+
+		auto orphan_cte = std::make_unique<yaap::PhysicalCTEScan>(
+			yaap::TableIndex{78}, yaap::TableIndex{998}, "missing_cte", 16);
+		orphan_cte->outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			yaap::ColumnBinding{yaap::TableIndex{78}, yaap::ProjectionIndex{0}},
+			"missing_cte", "c0", LogicalType::Integer()});
+		pg_yaap::OptimizerPlanBundle cte_bundle;
+		cte_bundle.physical_plan.root = std::move(orphan_cte);
+		expect_invariant_throw([&]() {
+			(void) pg_yaap::CompileOptimizerPlan(cte_bundle, nullptr, pspecs);
+		});
+	}
+
+	/* 3. VerifyCompiledPlanInvariants positive check & negative binary mutations. */
+	{
+		auto left_scan = std::make_unique<yaap::PhysicalTableScan>(
+			yaap::TableIndex{1}, 9991u, "l_v",
+			std::vector<yaap::ColumnTypeInfo>{yaap::ColumnTypeInfo{LogicalType::Integer()}},
+			std::vector<yaap::ProjectionIndex>{yaap::ProjectionIndex{0}},
+			std::vector<yaap::Expression *>{}, 64);
+		left_scan->outputs = {yaap::PhysicalOperator::OutputColumn{
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"l_v", "k", LogicalType::Integer()}};
+
+		auto right_scan = std::make_unique<yaap::PhysicalTableScan>(
+			yaap::TableIndex{2}, 9992u, "r_v",
+			std::vector<yaap::ColumnTypeInfo>{yaap::ColumnTypeInfo{LogicalType::Integer()}},
+			std::vector<yaap::ProjectionIndex>{yaap::ProjectionIndex{0}},
+			std::vector<yaap::Expression *>{}, 64);
+		right_scan->outputs = {yaap::PhysicalOperator::OutputColumn{
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"r_v", "k", LogicalType::Integer()}};
+
+		auto eq = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"l_v", "k", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"r_v", "k", LogicalType::Integer()));
+		auto hj = std::make_unique<yaap::PhysicalHashJoin>(
+			yaap::JoinType::INNER,
+			std::vector<yaap::Expression *>{eq.get()},
+			64);
+		hj->expression_storage.push_back(std::move(eq));
+		hj->outputs = {
+			yaap::PhysicalOperator::OutputColumn{
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"l_v", "k", LogicalType::Integer()},
+			yaap::PhysicalOperator::OutputColumn{
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"r_v", "k", LogicalType::Integer()},
+		};
+		hj->children.push_back(std::move(left_scan));
+		hj->children.push_back(std::move(right_scan));
+
+		pg_yaap::OptimizerPlanBundle bundle;
+		bundle.physical_plan.root = std::move(hj);
+		std::vector<RuntimeParamSpec> param_specs;
+		auto frozen = pg_yaap::CompileOptimizerPlan(bundle, nullptr, param_specs);
+		assert(!frozen.empty());
+		pg_yaap::VerifyCompiledPlanInvariants(frozen, 2, /*require_output_sink=*/true);
+
+		/* Wrong expected_output_cols or require_output_sink=false on OUTPUT plan must throw */
+		expect_invariant_throw([&]() {
+			pg_yaap::VerifyCompiledPlanInvariants(frozen, 3, /*require_output_sink=*/true);
+		});
+		expect_invariant_throw([&]() {
+			pg_yaap::VerifyCompiledPlanInvariants(frozen, 2, /*require_output_sink=*/false);
+		});
+
+		auto make_mutated = [&](auto &&mutator) {
+			AlignedByteBuffer buf;
+			buf.ResizeZero(frozen.size());
+			std::memcpy(buf.data(), frozen.data(), frozen.size());
+			mutator(buf.data(), frozen.size());
+			return FrozenCompiledPlan(std::move(buf));
+		};
+
+		/* Bad header magic */
+		{
+			auto bad_magic = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				hdr->magic = 0xDEADBEEFu;
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_magic, 2, true);
+			});
+		}
+
+		/* EventSpec initial_deps mismatch */
+		{
+			auto bad_indeg = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				auto *evs = reinterpret_cast<pg_yaap::pipeline::EventSpec *>(
+					raw + hdr->events.byte_offset);
+				evs[0].initial_deps += 1u;
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_indeg, 2, true);
+			});
+		}
+
+		/* SchemaDescriptor chunk_slot out of range */
+		{
+			auto bad_slot = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				const auto *metas = reinterpret_cast<const pg_yaap::pipeline::MetaPipelineSpec *>(
+					raw + hdr->meta_pipelines.byte_offset);
+				const auto *pipes = reinterpret_cast<const pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				const auto *stages = reinterpret_cast<const pg_yaap::pipeline::OpDescriptor *>(
+					raw + hdr->stages.byte_offset);
+				const auto &root_ps = pipes[metas[0].sink_pipeline_id];
+				const auto &root_sink = stages[root_ps.stage_offset + root_ps.stage_count - 1u];
+				auto *sc = reinterpret_cast<pg_yaap::pipeline::SchemaDescriptor *>(
+					raw + root_sink.body.output.input_schema.byte_offset);
+				sc->columns[0].chunk_slot = kDataChunkMaxSlots;
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_slot, 2, true);
+			});
+		}
+	}
+}
+
 }  // namespace
 
 int
@@ -12131,6 +12310,7 @@ main()
 	TestPr274To276ReviewFixRegressions();
 	TestSqlsmithRun52499328693Remediation();
 	TestSqlsmithRun52562551095Remediation();
+	TestCompiledPlanVerifierAndGraphInvariants();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -68,4 +68,9 @@ PreCompileOptimizerPlan(
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);
 
+void
+VerifyCompiledPlanInvariants(const yaap::core::FrozenCompiledPlan &plan,
+                             size_t expected_output_cols = 0,
+                             bool require_output_sink = true);
+
 }  // namespace pg_yaap

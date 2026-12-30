@@ -123,7 +123,7 @@ jobs:
         export PGUSER=postgres
         export PGDATABASE=postgres
 
-        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
+        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p.%t || true
         ulimit -c unlimited
         rm -rf test_db log "$YAAP_TEST_OUTPUT" /tmp/core.*
         initdb -D test_db -U postgres
@@ -147,7 +147,7 @@ jobs:
         trap cleanup EXIT
 
         pg_ctl -D test_db -l log -w start -o \
-          "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12"
+          "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
 
         # Verify extension loads cleanly
         psql -d postgres -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
@@ -236,7 +236,7 @@ jobs:
         export PGUSER=postgres
         export PGDATABASE=postgres
 
-        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
+        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p.%t || true
         ulimit -c unlimited
         rm -rf test_db log /tmp/core.*
         initdb -D test_db -U postgres
@@ -260,6 +260,6 @@ jobs:
         trap cleanup EXIT
 
         pg_ctl -D test_db -l log -w start -o \
-          "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12"
+          "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
 
         python3 scripts/run_integration_tests.py --suite no-llvm
