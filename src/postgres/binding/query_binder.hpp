@@ -58,6 +58,8 @@ struct BinderSharedState {
 	std::vector<uint32_t> extra_func_acls;
 	bool uses_temp_table = false;
 	bool saw_host_adapter = false;
+	int expr_depth = 0;
+	int query_depth = 0;
 	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
 	std::unordered_map<size_t, std::vector<std::string>> raw_group_keys;
 	std::unordered_map<size_t, std::vector<std::string>> raw_aggregate_keys;
@@ -120,6 +122,7 @@ private:
 		uint32_t result_type_oid,
 		const ::List *args,
 		bool delegate_eval_error);
+	void VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
@@ -127,6 +130,7 @@ private:
 	void CollectPulledUpSubqueryConsts(int rtindex, ::Query *subq, const QueryBinder &child_binder);
 	void PruneNullablePulledUpConsts();
 
+	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
 		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> &input);
 	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
@@ -172,9 +176,16 @@ private:
 	bool substituting_pulled_up_consts_ = false;
 	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
+	struct GroupingSetRefBinding {
+		yaap::ColumnBinding binding;
+		std::string name;
+		yaap::core::LogicalType type;
+	};
+	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
+	int in_values_expr_depth_ = 0;
 };
 
 }  // namespace yaap::postgres

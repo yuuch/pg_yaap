@@ -133,70 +133,58 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
 		if (fe->funcretset)
 			return false;
-		const char provol = InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); });
-		if (!(provol == PROVOLATILE_IMMUTABLE ||
-			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && fe->funcid < FirstNormalObjectId)))
-			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, fe->args)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)),
-					allow_builtin_stable,
-					depth + 1,
-					node_budget))
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1, node_budget))
 				return false;
 		}
-		return true;
+		const char provol = InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); });
+		return provol == PROVOLATILE_IMMUTABLE ||
+			   (allow_builtin_stable && provol == PROVOLATILE_STABLE && fe->funcid < FirstNormalObjectId);
 	}
 	if (IsA(n, OpExpr) || IsA(n, DistinctExpr))
 	{
 		const auto *oe = reinterpret_cast<const OpExpr *>(n);
 		if (oe->opretset)
 			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, oe->args)
+		{
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1, node_budget))
+				return false;
+		}
 		Oid opfid = oe->opfuncid;
 		if (!OidIsValid(opfid))
 			opfid = InvokePgKernelCall([opno = oe->opno]() { return get_opcode(opno); });
 		if (!OidIsValid(opfid))
 			return false;
 		const char provol = InvokePgKernelCall([opfid]() { return func_volatile(opfid); });
-		if (!(provol == PROVOLATILE_IMMUTABLE ||
-			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
-			return false;
-		const ListCell *lc = nullptr;
-		foreach(lc, oe->args)
-		{
-			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)),
-					allow_builtin_stable,
-					depth + 1,
-					node_budget))
-				return false;
-		}
-		return true;
+		return provol == PROVOLATILE_IMMUTABLE ||
+			   (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId);
 	}
 	if (IsA(n, NullIfExpr))
 	{
 		const auto *nie = reinterpret_cast<const NullIfExpr *>(n);
 		if (nie->opretset)
 			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, nie->args)
+		{
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1, node_budget))
+				return false;
+		}
 		Oid opfid = nie->opfuncid;
 		if (!OidIsValid(opfid))
 			opfid = InvokePgKernelCall([opno = nie->opno]() { return get_opcode(opno); });
 		if (!OidIsValid(opfid))
 			return false;
 		const char provol = InvokePgKernelCall([opfid]() { return func_volatile(opfid); });
-		if (!(provol == PROVOLATILE_IMMUTABLE ||
-			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
-			return false;
-		const ListCell *lc = nullptr;
-		foreach(lc, nie->args)
-		{
-			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
-				return false;
-		}
-		return true;
+		return provol == PROVOLATILE_IMMUTABLE ||
+			   (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId);
 	}
 	if (IsA(n, CaseExpr))
 	{
@@ -218,26 +206,16 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 			   PgNodeIsImmutableConstTree(
 				   reinterpret_cast<const ::Node *>(ce->defresult), allow_builtin_stable, depth + 1);
 	}
-	if (IsA(n, CoalesceExpr))
+	if (IsA(n, CoalesceExpr) || IsA(n, BoolExpr))
 	{
-		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
+		const ::List *lst = IsA(n, CoalesceExpr)
+			? reinterpret_cast<const CoalesceExpr *>(n)->args
+			: reinterpret_cast<const BoolExpr *>(n)->args;
 		const ListCell *lc = nullptr;
-		foreach(lc, ce->args)
+		foreach(lc, lst)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
-				return false;
-		}
-		return true;
-	}
-	if (IsA(n, BoolExpr))
-	{
-		const auto *be = reinterpret_cast<const BoolExpr *>(n);
-		const ListCell *lc = nullptr;
-		foreach(lc, be->args)
-		{
-			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1, node_budget))
 				return false;
 		}
 		return true;
@@ -245,23 +223,18 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 	if (IsA(n, NullTest))
 	{
 		const auto *nt = reinterpret_cast<const NullTest *>(n);
-		return !nt->argisrow &&
-			   PgNodeIsImmutableConstTree(
-				   reinterpret_cast<const ::Node *>(nt->arg), allow_builtin_stable, depth + 1);
+		return !nt->argisrow && PgNodeIsImmutableConstTree(
+			reinterpret_cast<const ::Node *>(nt->arg), allow_builtin_stable, depth + 1, node_budget);
 	}
 	if (IsA(n, BooleanTest))
-	{
-		const auto *bt = reinterpret_cast<const BooleanTest *>(n);
 		return PgNodeIsImmutableConstTree(
-			reinterpret_cast<const ::Node *>(bt->arg), allow_builtin_stable, depth + 1);
-	}
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const BooleanTest *>(n)->arg),
+			allow_builtin_stable, depth + 1, node_budget);
 	return false;
 }
 
 bool
-PgArgListIsAllConsts(const ::List *args,
-					 bool allow_builtin_stable,
-					 int max_nodes)
+PgArgListIsAllConsts(const ::List *args, bool allow_builtin_stable, int max_nodes)
 {
 	if (args == nullptr)
 		return true;
@@ -271,10 +244,7 @@ PgArgListIsAllConsts(const ::List *args,
 	foreach(lc, args)
 	{
 		if (!PgNodeIsImmutableConstTree(
-				static_cast<const ::Node *>(lfirst(lc)),
-				allow_builtin_stable,
-				0,
-				budget_ptr))
+				static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, 0, budget_ptr))
 			return false;
 	}
 	return true;
@@ -592,9 +562,10 @@ ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
 {
 	if (node == nullptr)
 		return false;
+	const bool allow_case_test = (context != nullptr && *static_cast<const bool *>(context));
 	if (IsA(node, Var) || IsA(node, SubLink) || IsA(node, Param) ||
-		IsA(node, CaseTestExpr) || IsA(node, Aggref) || IsA(node, WindowFunc) ||
-		IsA(node, GroupingFunc))
+		(!allow_case_test && IsA(node, CaseTestExpr)) ||
+		IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, GroupingFunc))
 		return true;
 	return expression_tree_walker(node, ContainsPgRuntimeOrSublinkWalker, context);
 }
@@ -764,7 +735,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 	return false;
 }
 
-bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
+bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth, const ::Node *case_arg);
 
 static bool
 PgNodeHasLiveVolatile(const ::Node *n, int depth = 0)
@@ -818,29 +789,112 @@ PgArgListHasVolatile(const ::List *args)
 	return false;
 }
 
-bool
-TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
+static ::Node *
+SubstTopCaseTestMutator(::Node *node, void *ctx)
 {
+	if (node == nullptr)
+		return nullptr;
+	if (IsA(node, CaseTestExpr))
+		return static_cast<::Node *>(copyObjectImpl(ctx));
+	if (IsA(node, CaseExpr) && reinterpret_cast<CaseExpr *>(node)->arg != nullptr)
+	{
+		auto *ce = static_cast<CaseExpr *>(copyObjectImpl(node));
+		ce->arg = reinterpret_cast<Expr *>(
+			SubstTopCaseTestMutator(reinterpret_cast<::Node *>(ce->arg), ctx));
+		return reinterpret_cast<::Node *>(ce);
+	}
+	return expression_tree_mutator(node, SubstTopCaseTestMutator, ctx);
+}
+
+bool
+TryEvalStaticPgBool3Val(const ::Node *n,
+						bool &out_isnull,
+						bool &out_truth,
+						const ::Node *case_arg)
+{
+	out_isnull = false;
 	out_truth = false;
 	if (n == nullptr)
 		return false;
-	const bool has_runtime_or_sublink = InvokePgKernelCall([n]() {
-		return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), nullptr) ||
-			   contain_volatile_functions(const_cast<::Node *>(n));
+	bool allow_ct = (case_arg != nullptr);
+	const bool blocked = InvokePgKernelCall([n, case_arg, &allow_ct]() {
+		if (ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), &allow_ct) ||
+			contain_volatile_functions(const_cast<::Node *>(n)))
+			return true;
+		return case_arg != nullptr &&
+			   (ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(case_arg), nullptr) ||
+				contain_volatile_functions(const_cast<::Node *>(case_arg)));
 	});
-	if (has_runtime_or_sublink)
+	if (blocked)
 		return false;
 
-	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
-		const_cast<::Node *>(n),
-		/*allow_scale_round=*/false,
-		/*allow_builtin_stable=*/false,
-		/*check_numeric_128=*/false);
-	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
-	if (!folded.eval_ok || !folded.got_const || folded.type != BOOLOID)
+	bool got_bool = false;
+	ErrorData *rethrow_edata = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		"yaap_bool_when_probe",
+		[&](MemoryContext /*saved_mcxt*/) {
+			::Node *target = const_cast<::Node *>(n);
+			if (case_arg != nullptr)
+			{
+				::Node *farg = eval_const_expressions(nullptr, const_cast<::Node *>(case_arg));
+				if (farg == nullptr || !IsA(farg, Const))
+					return;
+				target = SubstTopCaseTestMutator(target, farg);
+			}
+			::Node *folded = eval_const_expressions(nullptr, target);
+			if (folded != nullptr && IsA(folded, Const) &&
+				reinterpret_cast<const Const *>(folded)->consttype == BOOLOID)
+			{
+				const auto *con = reinterpret_cast<const Const *>(folded);
+				out_isnull = con->constisnull;
+				out_truth = (!con->constisnull && DatumGetBool(con->constvalue));
+				got_bool = true;
+			}
+		},
+		&rethrow_edata);
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+	return ok && got_bool;
+}
+
+bool
+TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth, const ::Node *case_arg)
+{
+	bool is_null = false;
+	if (!TryEvalStaticPgBool3Val(n, is_null, out_truth, case_arg))
 		return false;
-	out_truth = (!folded.isnull && DatumGetBool(folded.datum));
+	if (is_null)
+		out_truth = false;
 	return true;
+}
+
+bool
+TryEvalStaticPgNonNullConst(const ::Node *n)
+{
+	if (n == nullptr)
+		return false;
+	const ::Node *unwrapped = n;
+	while (unwrapped != nullptr && IsA(unwrapped, RelabelType))
+		unwrapped = reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(unwrapped)->arg);
+	if (unwrapped != nullptr && IsA(unwrapped, Const))
+		return !reinterpret_cast<const Const *>(unwrapped)->constisnull;
+	if (InvokePgKernelCall([n]() {
+			return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), nullptr) ||
+				   contain_volatile_functions(const_cast<::Node *>(n));
+		}))
+		return false;
+	bool non_null = false;
+	ErrorData *rethrow_edata = nullptr;
+	const bool ok = RunInPgPlannerSandbox(
+		"yaap_nonnull_const_probe",
+		[&](MemoryContext /*saved_mcxt*/) {
+			::Node *f = eval_const_expressions(nullptr, const_cast<::Node *>(n));
+			non_null = (f != nullptr && IsA(f, Const) && !reinterpret_cast<const Const *>(f)->constisnull);
+		},
+		&rethrow_edata);
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+	return ok && non_null;
 }
 
 }  // namespace yaap::postgres::binder_detail

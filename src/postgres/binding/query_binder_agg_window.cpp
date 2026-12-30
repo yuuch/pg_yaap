@@ -1,3 +1,4 @@
+#include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 
 namespace yaap::postgres {
@@ -27,18 +28,11 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 				ctx->aggrefs->push_back(aggref);
 			return false;
 		}
-		catch (...)
-		{
-			ctx->cpp_exc = std::current_exception();
-			return true;
-		}
+		catch (...) { ctx->cpp_exc = std::current_exception(); return true; }
 	}
 	if (IsA(node, SubLink))
-	{
-		auto *sublink = reinterpret_cast<SubLink *>(node);
-		return CollectAggrefNodesWalker(sublink->testexpr, context);
-	}
-	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
+		return CollectAggrefNodesWalker(reinterpret_cast<SubLink *>(node)->testexpr, context);
+	return WalkPgLiveExprChildren(node, CollectAggrefNodesWalker, context, ctx->cpp_exc);
 }
 
 struct UngroupedVarWalkContext {
@@ -220,7 +214,7 @@ pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
 	}
 	const bool saved_at_top = ctx->at_top;
 	ctx->at_top = saved_at_top && IsA(node, RelabelType);
-	const bool stop = expression_tree_walker(node, pg_yaap_collect_window_funcs_walker, cptr);
+	const bool stop = WalkPgLiveExprChildren(node, pg_yaap_collect_window_funcs_walker, cptr, ctx->cpp_exc);
 	ctx->at_top = saved_at_top;
 	return stop;
 }
@@ -465,7 +459,12 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 				if (arg_lt.id == LogicalTypeId::VARNUMERIC)
 					return LogicalType::VarNumeric();
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
+				{
+					if (pg_bound_ret.id == LogicalTypeId::VARNUMERIC &&
+						(arg_lt.precision == 0 || arg_lt.precision > 18))
+						return LogicalType::VarNumeric();
 					return LogicalType::Decimal(38, arg_lt.scale);
+				}
 				if (arg_lt.id == LogicalTypeId::BIGINT)
 					return LogicalType::Decimal(38, 0);
 			}
@@ -766,7 +765,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 			if (!tle)
 				throw yaap::UnsupportedQueryException("Window partition ref not found in targetList");
-			auto pexpr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			auto pexpr = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+			if (!pexpr)
+				pexpr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!pexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind window partition expression");
 			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr), shared_state_.get());
@@ -790,7 +791,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
 				throw yaap::UnsupportedQueryException("Unsupported window ORDER BY sort operator");
 			order_node.ascending = asc;
-			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			order_node.expression = TryBindGroupingSetSortGroupRef(sgc->tleSortGroupRef);
+			if (!order_node.expression)
+				order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
