@@ -13,11 +13,19 @@ extern "C" {
 #if PG_VERSION_NUM >= 180000
 #include "rewrite/rewriteHandler.h"
 #endif
+#if PG_VERSION_NUM >= 190000
+#include "access/table.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "parser/parsetree.h"
+#include "utils/rel.h"
+#endif
 #include "catalog/pg_collation_d.h"
 #include "fmgr.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
 #include "storage/lwlock.h"
 #include "utils/lsyscache.h"
@@ -437,6 +445,83 @@ pg_yaap_compat_rowcompare_type(const RowCompareExpr *rc)
 #define PG_YAAP_PROC_ACLCHECK(fn_oid, roleid, mode) \
 	pg_proc_aclcheck((fn_oid), (roleid), (mode))
 #endif
+
+static inline bool
+pg_yaap_compat_eval_const_folds_notnull_nulltest(void)
+{
+#if PG_VERSION_NUM >= 190000
+	return true;
+#else
+	return false;
+#endif
+}
+
+#if PG_VERSION_NUM >= 190000
+/*
+ * PostgreSQL 19+'s eval_const_expressions(root, node) folds NullTest on NOT NULL
+ * base-table columns before simplifying enclosing BoolExprs. Mirror that
+ * reduction when invoking eval_const_expressions(NULL, ...) on a Query copy.
+ */
+static inline Node *
+pg_yaap_compat_fold_notnull_nulltests(Node *node, void *context)
+{
+	Query *query = (Query *) context;
+
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, SubLink) || IsA(node, Query))
+		return node;
+	if (IsA(node, NullTest))
+	{
+		NullTest *nt = (NullTest *) node;
+
+		if (!nt->argisrow && nt->arg != NULL && IsA(nt->arg, Var))
+		{
+			Var *var = (Var *) nt->arg;
+
+			if (var->varlevelsup == 0 &&
+				var->varattno > 0 &&
+				bms_is_empty(var->varnullingrels) &&
+				var->varno >= 1 &&
+				var->varno <= list_length(query->rtable) &&
+				!type_is_rowtype(var->vartype))
+			{
+				RangeTblEntry *rte = rt_fetch(var->varno, query->rtable);
+
+				if (rte != NULL && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+				{
+					Relation rel = table_open(rte->relid, NoLock);
+					TupleDesc desc = RelationGetDescr(rel);
+					bool is_not_null = false;
+
+					if (var->varattno <= desc->natts)
+					{
+						Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
+						is_not_null = (!attr->attisdropped && attr->attnotnull);
+					}
+					table_close(rel, NoLock);
+					if (is_not_null)
+						return makeBoolConst(nt->nulltesttype == IS_NOT_NULL, false);
+				}
+			}
+		}
+	}
+	return expression_tree_mutator(node, pg_yaap_compat_fold_notnull_nulltests, context);
+}
+#endif
+
+static inline Node *
+pg_yaap_compat_eval_const_for_query(Query *query, Node *node)
+{
+	if (node == NULL)
+		return NULL;
+#if PG_VERSION_NUM >= 190000
+	node = pg_yaap_compat_fold_notnull_nulltests(node, query);
+#else
+	(void) query;
+#endif
+	return eval_const_expressions(NULL, node);
+}
 
 static inline bool
 pg_yaap_compat_var_has_nullingrels(const Var *v)

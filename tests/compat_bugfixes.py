@@ -3673,7 +3673,7 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    for qname, qsql in (
+    const_err_cases = [
         (
             'run49517828515_rv_plan_time_const_error_before_and_false',
             "SELECT 1 FROM r49517_empty WHERE (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
@@ -3688,11 +3688,27 @@ ANALYZE r49517_big;
             'run49517828515_rv_plan_time_const_error_behind_self_contradiction',
             "SELECT 1 FROM r49517_empty r WHERE (r.id < r.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
         ),
-        (
+    ]
+    not_null_is_null_sql = (
+        "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);"
+    )
+    if server_version_num >= 190000:
+        # PG 19 folds NullTest on NOT NULL columns inside eval_const_expressions(),
+        # short-circuiting the trailing constant range error to 0 rows.
+        assert_parity(
             'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
-            "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
-        ),
-    ):
+            not_null_is_null_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    else:
+        const_err_cases.append(
+            (
+                'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
+                not_null_is_null_sql,
+            )
+        )
+    for qname, qsql in const_err_cases:
         pg_c_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
         if pg_c_err.returncode == 0 or 'range lower bound' not in pg_c_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_c_err.stderr}')

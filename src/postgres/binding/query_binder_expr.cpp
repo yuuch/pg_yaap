@@ -634,6 +634,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const bool want_not_null = (test->nulltesttype != IS_NULL);
 			return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
 		}
+		if (pg_yaap_compat_eval_const_folds_notnull_nulltest() &&
+			child_expr->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+			static_cast<const yaap::BoundColumnRefExpression *>(child_expr.get())->not_null &&
+			!InvokePgKernelCall([arg = test->arg]() {
+				return type_is_rowtype(exprType(reinterpret_cast<::Node *>(arg)));
+			}))
+		{
+			return MakeTypedBoolConst(test->nulltesttype != IS_NULL);
+		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}
 
