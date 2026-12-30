@@ -122,6 +122,7 @@ private:
 		uint32_t result_type_oid,
 		const ::List *args,
 		bool delegate_eval_error);
+	void VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);

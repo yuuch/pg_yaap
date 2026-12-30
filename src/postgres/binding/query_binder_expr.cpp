@@ -519,7 +519,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (!slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
 				bool cn = false, cv = false;
-				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv))
+				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) ||
+					TryEvalStaticPgBool3Val(raw_args[i], cn, cv))
 				{
 					const bool short_circuited_from_filter_null = (in_filter_truth_ctx && cn);
 					if (short_circuited_from_filter_null)
@@ -744,6 +745,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_);
 		if (cio_res && yaap::ExprUsesHostAdapterFunction(cio_res.get()))
 			NoteHostAdapterBound();
+		VerifyImmutableConstExprNode(pg_expr, static_cast<uint32_t>(coercion->resulttype));
 		return cio_res;
 	}
 
@@ -892,7 +894,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			CaseWhen *when = static_cast<CaseWhen *>(lfirst(lc));
 			bool pre_static_truth = false;
-			if (TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(when->expr), pre_static_truth))
+			if (TryEvalStaticPgBoolWhen(
+					reinterpret_cast<const ::Node *>(when->expr),
+					pre_static_truth,
+					reinterpret_cast<const ::Node *>(case_expr->arg)))
 			{
 				if (!pre_static_truth)
 					continue;

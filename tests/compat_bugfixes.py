@@ -536,19 +536,19 @@ def test_bug4():
     )
     assert_error(
         'bug4_exponent_overflow_error',
-        "SELECT ('0e99999999999' || '')::numeric FROM t_num_parse LIMIT 1;",
+        "SELECT (CASE WHEN id > 0 THEN '0e99999999999' END)::numeric FROM t_num_parse WHERE id = 1;",
         'overflows numeric format',
         expect_yaap=True,
     )
     assert_error(
         'bug4_invalid_underscore_syntax',
-        "SELECT ('1_.5' || '')::numeric FROM t_num_parse LIMIT 1;",
+        "SELECT (CASE WHEN id > 0 THEN '1_.5' END)::numeric FROM t_num_parse WHERE id = 1;",
         'invalid input syntax',
         expect_yaap=True,
     )
     assert_error(
         'bug4_trailing_garbage_syntax',
-        "SELECT ('0e99999999999abc' || '')::numeric FROM t_num_parse LIMIT 1;",
+        "SELECT (CASE WHEN id > 0 THEN '0e99999999999abc' END)::numeric FROM t_num_parse WHERE id = 1;",
         'invalid input syntax',
         expect_yaap=True,
     )

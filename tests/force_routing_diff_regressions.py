@@ -1610,8 +1610,21 @@ def main() -> int:
             ("R9-2K_nullif_const_div0_empty_filter", "SELECT v, NULLIF(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;"),
             ("R9-2L_proj_const_div0_empty_filter", "SELECT v, 10 / 0 FROM (VALUES (1)) t(v) WHERE v < 0;"),
             ("R9-2M_where_and_const_div0_values_pullup", "SELECT v FROM (VALUES (1)) t(v) WHERE v < 0 AND 10 / 0 = 1;"),
+            ("R9-2W_coerce_via_io_const_err_empty_filter", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v < 0;"),
         ]:
             assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=False)
+        for cname, csql in [
+            ("R9-2N_simple_case_const_dead_branch_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END, MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2O_simple_case_const_dead_branch_only_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END FROM (VALUES (0)) t(val);"),
+            ("R9-2P_boolexpr_false_and_dead_agg_div0", "SELECT false AND (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2Q_boolexpr_true_or_dead_agg_div0", "SELECT true OR (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2R_boolexpr_foldable_const_and_dead_agg_div0", "SELECT (1 + 1 = 3) AND (SUM(1 / val) > 0), MAX(val) FROM (VALUES (0)) t(val);"),
+            ("R9-2S_dead_window_in_coalesce_with_live_window", "SELECT COALESCE(-22, FIRST_VALUE(1 / val) OVER ()), COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2T_dead_window_in_searched_case_with_live_window", "SELECT CASE WHEN true THEN -22 ELSE FIRST_VALUE(1 / val) OVER () END, COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2U_dead_window_in_simple_case", "SELECT CASE 1 WHEN 1 THEN -22 ELSE FIRST_VALUE(1 / val) OVER () END, COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+            ("R9-2V_dead_window_in_false_and_with_live_window", "SELECT false AND (FIRST_VALUE(1 / val) OVER () > 0), COUNT(*) OVER () FROM (VALUES (0)) t(val);"),
+        ]:
+            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=True)
         # R9-3: Deep expression nesting cleanly delegates to PG instead of throwing 54001.
         deep_abs = "abs(" * 300 + "-1" + ")" * 300
         assert_diff_equal(

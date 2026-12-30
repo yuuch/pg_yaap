@@ -234,7 +234,8 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	const bool check_immutable_eval = (in_values_expr_depth_ == 0);
 	if (pg_expr == nullptr ||
 		(!delegate_eval_error && !check_128 && !check_immutable_eval) ||
-		verified_const_numeric_nodes_.count(pg_expr) > 0)
+		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
+		!PgArgListIsAllConsts(args, /*allow_builtin_stable=*/(delegate_eval_error || check_128)))
 	{
 		return;
 	}
@@ -285,6 +286,118 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
 	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
 }
+
+void
+QueryBinder::VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid)
+{
+	if (pg_expr == nullptr ||
+		in_values_expr_depth_ > 0 ||
+		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
+		!PgNodeIsImmutableConstTree(pg_expr, /*allow_builtin_stable=*/false))
+	{
+		return;
+	}
+	const bool check_128 =
+		(pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT) &&
+		(static_cast<Oid>(result_type_oid) == NUMERICOID);
+	const FoldedPgConstCopy folded =
+		FoldAndCopyConstNodeInPgTry(pg_expr, check_128, /*allow_builtin_stable=*/false, check_128);
+	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+	if (!folded.eval_ok)
+		throw yaap::UnsupportedQueryException(
+			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
+	if (!folded.fits_128)
+		throw yaap::UnsupportedQueryException(
+			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+	std::vector<const ::Node *> subtree_nodes;
+	CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+}
+
+namespace binder_detail {
+
+bool
+WalkPgLiveExprChildren(::Node *node,
+					   bool (*walker)(::Node *, void *),
+					   void *context,
+					   std::exception_ptr &cpp_exc)
+{
+	if (IsA(node, CoalesceExpr))
+	{
+		auto *ce = reinterpret_cast<CoalesceExpr *>(node);
+		ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			::Node *arg = static_cast<::Node *>(lfirst(lc));
+			if (walker(arg, context))
+				return true;
+			try { if (TryEvalStaticPgNonNullConst(arg)) break; }
+			catch (...) { cpp_exc = std::current_exception(); return true; }
+		}
+		return false;
+	}
+	if (IsA(node, CaseExpr))
+	{
+		auto *ce = reinterpret_cast<CaseExpr *>(node);
+		if (ce->arg != nullptr && walker(reinterpret_cast<::Node *>(ce->arg), context))
+			return true;
+		const auto *case_arg = reinterpret_cast<const ::Node *>(ce->arg);
+		ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			auto *cw = static_cast<CaseWhen *>(lfirst(lc));
+			if (cw == nullptr)
+				continue;
+			if (walker(reinterpret_cast<::Node *>(cw->expr), context))
+				return true;
+			bool is_static = false, truth = false;
+			try { is_static = TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(cw->expr), truth, case_arg); }
+			catch (...) { cpp_exc = std::current_exception(); return true; }
+			if (is_static)
+			{
+				if (!truth)
+					continue;
+				return walker(reinterpret_cast<::Node *>(cw->result), context);
+			}
+			if (walker(reinterpret_cast<::Node *>(cw->result), context))
+				return true;
+		}
+		return ce->defresult != nullptr &&
+			   walker(reinterpret_cast<::Node *>(ce->defresult), context);
+	}
+	if (IsA(node, BoolExpr))
+	{
+		auto *be = reinterpret_cast<BoolExpr *>(node);
+		if (be->boolop == AND_EXPR || be->boolop == OR_EXPR)
+		{
+			const bool is_or = (be->boolop == OR_EXPR);
+			bool fold_const = false;
+			try
+			{
+				if (!contain_volatile_functions(node))
+				{
+					ListCell *lc = nullptr;
+					foreach(lc, be->args)
+					{
+						bool is_null = false, truth = false;
+						if (TryEvalStaticPgBool3Val(static_cast<const ::Node *>(lfirst(lc)), is_null, truth) &&
+							!is_null && truth == is_or)
+						{
+							fold_const = true;
+							break;
+						}
+					}
+				}
+			}
+			catch (...) { cpp_exc = std::current_exception(); return true; }
+			if (fold_const)
+				return false;
+		}
+	}
+	return expression_tree_walker(node, walker, context);
+}
+
+}  // namespace binder_detail
 
 
 static thread_local int tls_prosupport_simplify_depth = 0;

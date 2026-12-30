@@ -28,61 +28,11 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 				ctx->aggrefs->push_back(aggref);
 			return false;
 		}
-		catch (...)
-		{
-			ctx->cpp_exc = std::current_exception();
-			return true;
-		}
+		catch (...) { ctx->cpp_exc = std::current_exception(); return true; }
 	}
 	if (IsA(node, SubLink))
-	{
-		auto *sublink = reinterpret_cast<SubLink *>(node);
-		return CollectAggrefNodesWalker(sublink->testexpr, context);
-	}
-	if (IsA(node, CoalesceExpr))
-	{
-		auto *ce = reinterpret_cast<CoalesceExpr *>(node);
-		ListCell *lc = nullptr;
-		foreach(lc, ce->args)
-		{
-			::Node *arg = static_cast<::Node *>(lfirst(lc));
-			if (CollectAggrefNodesWalker(arg, context))
-				return true;
-			try { if (TryEvalStaticPgNonNullConst(arg)) break; }
-			catch (...) { ctx->cpp_exc = std::current_exception(); return true; }
-		}
-		return false;
-	}
-	if (IsA(node, CaseExpr))
-	{
-		auto *ce = reinterpret_cast<CaseExpr *>(node);
-		if (ce->arg == nullptr)
-		{
-			ListCell *lc = nullptr;
-			foreach(lc, ce->args)
-			{
-				auto *cw = static_cast<CaseWhen *>(lfirst(lc));
-				if (cw == nullptr)
-					continue;
-				if (CollectAggrefNodesWalker(reinterpret_cast<::Node *>(cw->expr), context))
-					return true;
-				bool is_static = false, truth = false;
-				try { is_static = TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(cw->expr), truth); }
-				catch (...) { ctx->cpp_exc = std::current_exception(); return true; }
-				if (is_static)
-				{
-					if (!truth)
-						continue;
-					return CollectAggrefNodesWalker(reinterpret_cast<::Node *>(cw->result), context);
-				}
-				if (CollectAggrefNodesWalker(reinterpret_cast<::Node *>(cw->result), context))
-					return true;
-			}
-			return ce->defresult != nullptr &&
-				   CollectAggrefNodesWalker(reinterpret_cast<::Node *>(ce->defresult), context);
-		}
-	}
-	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
+		return CollectAggrefNodesWalker(reinterpret_cast<SubLink *>(node)->testexpr, context);
+	return WalkPgLiveExprChildren(node, CollectAggrefNodesWalker, context, ctx->cpp_exc);
 }
 
 struct UngroupedVarWalkContext {
@@ -264,7 +214,7 @@ pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
 	}
 	const bool saved_at_top = ctx->at_top;
 	ctx->at_top = saved_at_top && IsA(node, RelabelType);
-	const bool stop = expression_tree_walker(node, pg_yaap_collect_window_funcs_walker, cptr);
+	const bool stop = WalkPgLiveExprChildren(node, pg_yaap_collect_window_funcs_walker, cptr, ctx->cpp_exc);
 	ctx->at_top = saved_at_top;
 	return stop;
 }

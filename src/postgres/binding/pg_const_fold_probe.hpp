@@ -105,9 +105,24 @@ bool IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0);
 
 bool PgArgListHasVolatile(const ::List *args);
 
-bool TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth);
+bool TryEvalStaticPgBool3Val(
+	const ::Node *n,
+	bool &out_isnull,
+	bool &out_truth,
+	const ::Node *case_arg = nullptr);
+
+bool TryEvalStaticPgBoolWhen(
+	const ::Node *n,
+	bool &out_truth,
+	const ::Node *case_arg = nullptr);
 
 bool TryEvalStaticPgNonNullConst(const ::Node *n);
+
+bool WalkPgLiveExprChildren(
+	::Node *node,
+	bool (*walker)(::Node *, void *),
+	void *context,
+	std::exception_ptr &cpp_exc);
 
 using yaap::TryEvalStaticBool3Val;
 using yaap::TryEvalStaticBoolWhen;
