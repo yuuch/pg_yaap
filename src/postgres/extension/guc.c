@@ -2,8 +2,7 @@
 
 #include "access/xact.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
+#include "postgres/compat/pg_explain_compat.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/guc.h"

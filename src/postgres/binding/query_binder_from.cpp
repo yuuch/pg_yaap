@@ -1,4 +1,5 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 
@@ -191,8 +192,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				}
 				else
 				{
-					if (rel->rd_att != nullptr && rel->rd_att->constr != nullptr &&
-						rel->rd_att->constr->has_generated_virtual)
+					if (pg_yaap_compat_tupdesc_has_generated_virtual(rel->rd_att))
 						throw yaap::UnsupportedQueryException(
 							"Unsupported inherited relation with virtual generated columns");
 					ScopedPgList inh_guard(InvokePgKernelCall([&]() {
@@ -235,7 +235,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 						for (int idx = 0; idx < parent_td->natts; ++idx)
 						{
 							Form_pg_attribute pattr = TupleDescAttr(parent_td, idx);
-							if (pattr->attisdropped || pattr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+							if (pattr->attisdropped || pg_yaap_compat_att_is_generated_virtual(pattr))
 								continue;
 							bool found_attr = false;
 							for (int lidx = 0; leaf_td != nullptr && lidx < leaf_td->natts; ++lidx)
@@ -245,7 +245,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 									continue;
 								if (std::strcmp(NameStr(lattr->attname), NameStr(pattr->attname)) == 0)
 								{
-									if (lattr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL ||
+									if (pg_yaap_compat_att_is_generated_virtual(lattr) ||
 										lattr->atttypid != pattr->atttypid ||
 										lattr->atttypmod != pattr->atttypmod ||
 										lattr->attcollation != pattr->attcollation)
@@ -306,7 +306,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					if (tupdesc != nullptr && idx < static_cast<size_t>(tupdesc->natts))
 					{
 						Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(idx));
-						if (!attr->attisdropped && attr->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL)
+						if (!attr->attisdropped && !pg_yaap_compat_att_is_generated_virtual(attr))
 						{
 							TypeBindResult res;
 							if (TypeBinder::TryBindType(

@@ -4,6 +4,7 @@
 
 extern "C" {
 #include "common/exec_runtime_config.hpp"
+#include "postgres/compat/pg_tupdesc_compat.h"
 #include "utils/elog.h"
 }
 
@@ -585,7 +586,7 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 	for (int a = 0; a < tupdesc->natts; ++a)
 	{
 		preceding_varlenas[static_cast<size_t>(a)] = varlena_seen;
-		CompactAttribute *cattr = TupleDescCompactAttr(tupdesc, a);
+		PgYaapTupleAttr *cattr = pg_yaap_tupdesc_attr(tupdesc, a);
 		if (cattr->attlen <= 0)
 			++varlena_seen;
 	}

@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_compat.h"
 #include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
@@ -51,7 +52,7 @@ QueryBinder::CollectPulledUpSubqueryConsts(int rtindex,
 		subq->hasModifyingCTE ||
 		subq->hasForUpdate ||
 		subq->hasRowSecurity ||
-		subq->hasGroupRTE ||
+		pg_yaap_compat_query_has_group_rte(subq) ||
 		subq->rowMarks != NIL ||
 		subq->groupClause != NIL ||
 		subq->groupingSets != NIL ||

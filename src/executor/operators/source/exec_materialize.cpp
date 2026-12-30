@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "operators/source/exec_materialize.hpp"
 
 extern "C" {
@@ -283,7 +284,7 @@ AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_point
 		{
 			new_node->next = static_cast<dsa_pointer>(head);
 		}
-		while (!pg_atomic_compare_exchange_u64(&dst->chains_head, &head, new_dp));
+		while (!pg_yaap_atomic_compare_exchange_u64(&dst->chains_head, &head, new_dp));
 		node_dp = next_dp;
 	}
 	const uint64_t added = pg_atomic_read_u64(&src->total_rows);
@@ -400,7 +401,7 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		{
 			node->next = static_cast<dsa_pointer>(head);
 		}
-		while (!pg_atomic_compare_exchange_u64(&shared->chains_head, &head, node_dp));
+		while (!pg_yaap_atomic_compare_exchange_u64(&shared->chains_head, &head, node_dp));
 	}
 	if (local.row_count > 0)
 		(void) pg_atomic_add_fetch_u64(&shared->total_rows, local.row_count);

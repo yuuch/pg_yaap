@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "runtime/execution_slots.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
 #include "common/trace_probe.hpp"
@@ -85,7 +86,7 @@ TightenGlobalWorstW0(pg_atomic_uint64 *global_bound, uint64_t new_w0, uint64_t &
 	uint64_t cur = pg_atomic_read_u64(global_bound);
 	while (new_w0 < cur)
 	{
-		if (pg_atomic_compare_exchange_u64(global_bound, &cur, new_w0))
+		if (pg_yaap_atomic_compare_exchange_u64(global_bound, &cur, new_w0))
 		{
 			cached = new_w0;
 			return;

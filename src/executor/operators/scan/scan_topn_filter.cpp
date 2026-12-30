@@ -4,7 +4,7 @@
 
 extern "C" {
 #include "access/htup_details.h"
-#include "access/tupmacs.h"
+#include "postgres/compat/pg_tupdesc_compat.h"
 }
 
 #include "operators/aggregate/hash_aggregate_shared_state.hpp"
@@ -39,7 +39,7 @@ InitSeqScanActiveTopNFilter(SeqScanLocalState &local,
 		case yaap::core::PhysicalType::INT8:    expected_len = 1; break;
 		default: expected_len = 0; break;
 	}
-	CompactAttribute *cattr = TupleDescCompactAttr(local.scan_tupdesc, leaf_attno - 1);
+	PgYaapTupleAttr *cattr = pg_yaap_tupdesc_attr(local.scan_tupdesc, leaf_attno - 1);
 	if (!attr->attisdropped && expected_len > 0 && cattr->attbyval && cattr->attlen == expected_len)
 	{
 		int32_t computed_off = -1;
@@ -53,16 +53,16 @@ InitSeqScanActiveTopNFilter(SeqScanLocalState &local,
 			bool ok = true;
 			for (int a = 0; a < leaf_attno - 1; ++a)
 			{
-				CompactAttribute *prev = TupleDescCompactAttr(local.scan_tupdesc, a);
+				PgYaapTupleAttr *prev = pg_yaap_tupdesc_attr(local.scan_tupdesc, a);
 				if (prev->attlen <= 0)
 				{
 					ok = false;
 					break;
 				}
-				off = att_nominal_alignby(off, prev->attalignby) + prev->attlen;
+				off = pg_yaap_att_align_nominal(off, prev) + prev->attlen;
 			}
 			if (ok)
-				computed_off = static_cast<int32_t>(att_nominal_alignby(off, cattr->attalignby));
+				computed_off = static_cast<int32_t>(pg_yaap_att_align_nominal(off, cattr));
 		}
 		auto &atf = local.active_topn_filter;
 		atf.attno = static_cast<uint16_t>(leaf_attno);

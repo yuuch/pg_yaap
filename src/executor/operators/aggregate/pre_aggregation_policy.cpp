@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "operators/aggregate/pre_aggregation_policy.hpp"
 
@@ -223,7 +224,7 @@ TightenHashAggTopNBound(pg_atomic_uint64 *global_bound,
 	uint64_t cur = pg_atomic_read_u64(global_bound);
 	while (new_w0 < cur)
 	{
-		if (pg_atomic_compare_exchange_u64(global_bound, &cur, new_w0))
+		if (pg_yaap_atomic_compare_exchange_u64(global_bound, &cur, new_w0))
 		{
 			cached = new_w0;
 			return;

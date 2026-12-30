@@ -1,6 +1,7 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
 #include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
@@ -405,8 +406,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (var->varattno <= desc->natts)
 				{
 					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
-					if (!attr->attisdropped && attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+					if (!attr->attisdropped && pg_yaap_compat_att_is_generated_virtual(attr))
 					{
+#if PG_VERSION_NUM >= 180000
 						if (nullable_by_outer_join)
 							throw yaap::UnsupportedQueryException(
 								"Unsupported query shape: outer-joined virtual generated column");
@@ -417,6 +419,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						if (gen_expr == nullptr)
 							throw yaap::UnsupportedQueryException(
 								"Failed to build virtual generated column expression");
+#else
+						Node *gen_expr = nullptr;
+						(void) nullable_by_outer_join;
+						relation.Close();
+						throw yaap::UnsupportedQueryException(
+							"Virtual generated columns require PostgreSQL 18 or newer");
+#endif
 						InvokePgKernelCall([&]() {
 							ChangeVarNodes(gen_expr, 1, var->varno, 0);
 							if (var->varlevelsup > 0)
@@ -1270,7 +1279,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				sub_q->havingQual == nullptr &&
 				sub_q->limitOffset == nullptr &&
 				sub_q->rowMarks == NIL &&
-				!sub_q->hasGroupRTE)
+				!pg_yaap_compat_query_has_group_rte(sub_q))
 			{
 				bool limit_simplifiable = true;
 				if (sub_q->limitCount != nullptr)

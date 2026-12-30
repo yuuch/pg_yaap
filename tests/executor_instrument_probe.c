@@ -62,7 +62,13 @@ static void probe_executor_start(QueryDesc *qd, int eflags)
     }
 #endif
 }
+#if PG_VERSION_NUM >= 180000
 static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 count)
+#define PROBE_CALL_RUN(fn) (fn)(qd, direction, count)
+#else
+static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 count, bool execute_once)
+#define PROBE_CALL_RUN(fn) (fn)(qd, direction, count, execute_once)
+#endif
 {
     if (is_probe(qd))
     {
@@ -76,7 +82,7 @@ static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 co
         PG_TRY();
         {
             double elapsed;
-            if (previous_run) previous_run(qd, direction, count); else standard_ExecutorRun(qd, direction, count);
+            if (previous_run) PROBE_CALL_RUN(previous_run); else PROBE_CALL_RUN(standard_ExecutorRun);
 #if PG_VERSION_NUM >= 190000
             elapsed = INSTR_TIME_GET_DOUBLE(qd->query_instr->total);
 #else
@@ -90,8 +96,8 @@ static void probe_executor_run(QueryDesc *qd, ScanDirection direction, uint64 co
         }
         PG_END_TRY();
     }
-    else if (previous_run) previous_run(qd, direction, count);
-    else standard_ExecutorRun(qd, direction, count);
+    else if (previous_run) PROBE_CALL_RUN(previous_run);
+    else PROBE_CALL_RUN(standard_ExecutorRun);
 }
 void _PG_init(void)
 {

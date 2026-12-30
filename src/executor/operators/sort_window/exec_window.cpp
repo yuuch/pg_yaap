@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "operators/sort_window/exec_window.hpp"
 #include "operators/sort_window/window_frame.hpp"
 #include "operators/sort_window/window_kernels.hpp"
@@ -496,7 +497,7 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		});
 		uint64_t head = pg_atomic_read_u64(&global.partitions[p].chains_head);
 		do { node->next = static_cast<dsa_pointer>(head); }
-		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
+		while (!pg_yaap_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
 	PgVector<WindowLocalTopKBuffer>(local.topk_bufs.get_allocator()).swap(local.topk_bufs);
@@ -1051,7 +1052,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				if (!under_pressure && cur_pinned + final_est_bytes <= pin_cap)
 				{
 					uint64_t expected_bytes = cur_pinned;
-					if (pg_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
+					if (pg_yaap_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
 						&expected_bytes, cur_pinned + final_est_bytes))
 					{
 						pg_atomic_add_fetch_u32(&global.payload->active_pinners, 1);

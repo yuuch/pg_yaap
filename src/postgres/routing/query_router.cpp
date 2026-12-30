@@ -453,7 +453,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 			q->groupClause != NIL ||
 			q->groupingSets != NIL ||
 			q->havingQual != NULL ||
-			q->hasGroupRTE ||
+			pg_yaap_compat_query_has_group_rte(q) ||
 			q->hasWindowFuncs ||
 			q->windowClause != NIL ||
 			q->distinctClause != NIL ||

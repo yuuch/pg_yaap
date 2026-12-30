@@ -17,6 +17,7 @@ extern "C" {
 #include "access/htup_details.h"
 #include "access/skey.h"
 #include "access/tupdesc.h"
+#include "postgres/compat/pg_tupdesc_compat.h"
 #include "fmgr.h"
 #include "storage/bufpage.h"
 #include "utils/array.h"
@@ -769,7 +770,7 @@ BindActiveRuntimeFilters(dsa_area *dsa,
 			case yaap::core::PhysicalType::INT8:   expected_len = 1; break;
 			default: continue;
 		}
-		CompactAttribute *cattr = TupleDescCompactAttr(scan_tupdesc, leaf_attno - 1);
+		PgYaapTupleAttr *cattr = pg_yaap_tupdesc_attr(scan_tupdesc, leaf_attno - 1);
 		int32_t computed_off = -1;
 		if (cattr->attbyval && cattr->attlen == expected_len)
 		{
@@ -783,16 +784,16 @@ BindActiveRuntimeFilters(dsa_area *dsa,
 				bool ok = true;
 				for (int a = 0; a < leaf_attno - 1; ++a)
 				{
-					CompactAttribute *prev = TupleDescCompactAttr(scan_tupdesc, a);
+					PgYaapTupleAttr *prev = pg_yaap_tupdesc_attr(scan_tupdesc, a);
 					if (prev->attlen <= 0)
 					{
 						ok = false;
 						break;
 					}
-					off = att_nominal_alignby(off, prev->attalignby) + prev->attlen;
+					off = pg_yaap_att_align_nominal(off, prev) + prev->attlen;
 				}
 				if (ok)
-					computed_off = static_cast<int32_t>(att_nominal_alignby(off, cattr->attalignby));
+					computed_off = static_cast<int32_t>(pg_yaap_att_align_nominal(off, cattr));
 			}
 		}
 

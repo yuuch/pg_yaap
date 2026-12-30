@@ -3,8 +3,7 @@
 #include "access/parallel.h"
 #include "access/xact.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
+#include "postgres/compat/pg_explain_compat.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "optimizer/planner.h"
@@ -318,7 +317,7 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 }
 
 static void
-pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+pg_yaap_ExecutorRun(PG_YAAP_EXECUTOR_RUN_HOOK_PARAMS)
 {
 	PgYaapQueryState *state = pg_yaap_lookup_state(queryDesc);
 	volatile bool block_nested_yaap;
@@ -326,9 +325,11 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	if (IsParallelWorker())
 	{
 		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count);
+			PG_YAAP_CALL_EXECUTOR_RUN(prev_ExecutorRun, queryDesc, direction, count,
+									  PG_YAAP_EXECUTOR_RUN_EXECUTE_ONCE);
 		else
-			standard_ExecutorRun(queryDesc, direction, count);
+			PG_YAAP_CALL_EXECUTOR_RUN(standard_ExecutorRun, queryDesc, direction, count,
+									  PG_YAAP_EXECUTOR_RUN_EXECUTE_ONCE);
 		return;
 	}
 
@@ -348,11 +349,15 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	PG_TRY();
 	{
 		if (state != NULL)
-			pg_yaap_exec_custom_scan_run(queryDesc, state, direction, count, prev_ExecutorRun);
+			pg_yaap_exec_custom_scan_run(queryDesc, state, direction, count,
+										 PG_YAAP_EXECUTOR_RUN_EXECUTE_ONCE,
+										 prev_ExecutorRun);
 		else if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count);
+			PG_YAAP_CALL_EXECUTOR_RUN(prev_ExecutorRun, queryDesc, direction, count,
+									  PG_YAAP_EXECUTOR_RUN_EXECUTE_ONCE);
 		else
-			standard_ExecutorRun(queryDesc, direction, count);
+			PG_YAAP_CALL_EXECUTOR_RUN(standard_ExecutorRun, queryDesc, direction, count,
+									  PG_YAAP_EXECUTOR_RUN_EXECUTE_ONCE);
 	}
 	PG_CATCH();
 	{

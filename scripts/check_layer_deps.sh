@@ -207,11 +207,12 @@ check_zero_matches \
   src/postgres/extension/
 
 check_zero_matches \
-  "HeapScanDesc internal rs_* fields are restricted to physical heap scan operators (exec_seq_scan* / exec_bitmap_heap_scan.cpp)" \
+  "HeapScanDesc internal rs_* fields are restricted to physical heap scan operators (exec_seq_scan* / exec_bitmap_heap_scan.cpp / pg_scan_compat.h)" \
   "\brs_(cbuf|vistuples|read_stream)\b" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/operators/scan/exec_seq_scan*' \
   --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
+  --glob '!src/postgres/compat/pg_scan_compat.h' \
   src/
 
 check_zero_matches \
@@ -936,6 +937,7 @@ EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres/compat/pg_compat.h",
     "postgres/compat/pg_cpp_guard.hpp",
     "postgres/compat/pg_scan_compat.h",
+    "postgres/compat/pg_tupdesc_compat.h",
     "postgres/types/pg_edge_codec.hpp",
     "postgres/types/pg_numeric_layout.h",
     "stdbool.h",

@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 #include "runtime/dsm_task_queue.hpp"
 
 extern "C" {
@@ -165,7 +166,7 @@ bool DsmTaskQueue::TryPush(const TaskDescriptor &desc, bool notify)
         const uint64_t sequence = pg_atomic_read_membarrier_u64(&cell.sequence);
         const int64_t difference = static_cast<int64_t>(sequence - pos);
         if (difference == 0) {
-            if (pg_atomic_compare_exchange_u64(&enqueue_pos_, &pos, pos + 1)) {
+            if (pg_yaap_atomic_compare_exchange_u64(&enqueue_pos_, &pos, pos + 1)) {
                 cell.desc = desc;
                 /* Publish only after the complete non-atomic descriptor.
                  * Ordinary pg_atomic_write_u64 has no release semantics. */
@@ -192,7 +193,7 @@ bool DsmTaskQueue::TryPop(TaskDescriptor *out)
         const uint64_t sequence = pg_atomic_read_membarrier_u64(&cell.sequence);
         const int64_t difference = static_cast<int64_t>(sequence - (pos + 1));
         if (difference == 0) {
-            if (pg_atomic_compare_exchange_u64(&dequeue_pos_, &pos, pos + 1)) {
+            if (pg_yaap_atomic_compare_exchange_u64(&dequeue_pos_, &pos, pos + 1)) {
                 *out = cell.desc;
                 /* Reclaim after every descriptor read, so a producer cannot
                  * overwrite a slot while its consumer still copies it. */

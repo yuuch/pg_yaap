@@ -174,7 +174,7 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 				hashinput[0] = scan->rs_cblock;
 				hashinput[2] = local.sample_seed;
 				int kept = 0;
-				for (uint32 idx = 0; idx < scan->rs_ntuples; ++idx)
+				for (uint32 idx = 0; idx < static_cast<uint32>(scan->rs_ntuples); ++idx)
 				{
 					const OffsetNumber offnum = scan->rs_vistuples[idx];
 					hashinput[1] = offnum;
@@ -198,7 +198,7 @@ EnsureSeqScanPageLoaded(SeqScanLocalState &local, ExecCtx &ctx)
 	while (true)
 	{
 		if (BufferIsValid(local.scan_desc->rs_cbuf) &&
-			local.page_visible_index < local.scan_desc->rs_ntuples)
+			local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples))
 			return true;
 
 		if (!LoadNextSeqScanPage(local, ctx))
@@ -1022,7 +1022,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			!local.exhausted &&
 			local.scan_desc != nullptr &&
 			BufferIsValid(local.scan_desc->rs_cbuf) &&
-			local.page_visible_index < local.scan_desc->rs_ntuples;
+			local.page_visible_index < static_cast<uint32>(local.scan_desc->rs_ntuples);
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE || (out.count > 0 && has_unread_on_page))
 		{
 			if (first_call && pg_yaap::GetExecRuntimeConfig().trace_execution_path)

@@ -30,6 +30,7 @@ void pg_yaap_exec_custom_scan_run(QueryDesc *queryDesc,
 								  PgYaapQueryState *state,
 								  ScanDirection direction,
 								  uint64 count,
+								  bool execute_once,
 								  ExecutorRun_hook_type prev_exec_run);
 
 #ifdef __cplusplus

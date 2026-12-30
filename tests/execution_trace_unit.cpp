@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_yaap_postgres.h"
 /*
  * Unit tests for Execution Trace & Cross-Platform Profiling (BASIC + DETAIL):
  *   - Struct size/alignment contracts (64B YaapTraceEvent, cache-line header)
@@ -112,7 +113,7 @@ dsa_allocate_extended(dsa_area *, size_t size, int flags)
 				return InvalidDsaPointer;
 			std::abort();
 		}
-		if (pg_atomic_compare_exchange_u64(&hdr->offset, &cur, cur + aligned))
+		if (pg_yaap_atomic_compare_exchange_u64(&hdr->offset, &cur, cur + aligned))
 			break;
 	}
 	if (flags & DSA_ALLOC_ZERO)

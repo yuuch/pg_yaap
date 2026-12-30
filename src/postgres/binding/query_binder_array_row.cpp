@@ -1,5 +1,6 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 
 extern "C" {
@@ -174,7 +175,7 @@ ExpandRowCompareExpr(int cmptype,
 		std::move(last_args),
 		reg);
 
-	const bool want_lt = (cmptype == COMPARE_LT || cmptype == COMPARE_LE);
+	const bool want_lt = (cmptype == PG_YAAP_COMPARE_LT || cmptype == PG_YAAP_COMPARE_LE);
 	for (int i = static_cast<int>(n) - 2; i >= 0; --i)
 	{
 		const size_t idx = static_cast<size_t>(i);
@@ -636,8 +637,9 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 	if (IsA(pg_expr, RowCompareExpr))
 	{
 		RowCompareExpr *rc = reinterpret_cast<RowCompareExpr *>(pg_expr);
-		if (rc->cmptype != COMPARE_LT && rc->cmptype != COMPARE_LE &&
-			rc->cmptype != COMPARE_GT && rc->cmptype != COMPARE_GE)
+		const int rc_cmptype = pg_yaap_compat_rowcompare_type(rc);
+		if (rc_cmptype != PG_YAAP_COMPARE_LT && rc_cmptype != PG_YAAP_COMPARE_LE &&
+			rc_cmptype != PG_YAAP_COMPARE_GT && rc_cmptype != PG_YAAP_COMPARE_GE)
 			throw yaap::UnsupportedQueryException("Unsupported RowCompareExpr comparison type");
 		const int n = list_length(rc->opnos);
 		if (n <= 0 ||
@@ -719,7 +721,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		{
 			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kCopySlot, "__deferred_row_compare", {}, LogicalType::Boolean());
-			const int32_t cmptype_i32 = static_cast<int32_t>(rc->cmptype);
+			const int32_t cmptype_i32 = static_cast<int32_t>(rc_cmptype);
 			const uint32_t n_u32 = static_cast<uint32_t>(n);
 			placeholder.host_payload.resize(
 				sizeof(cmptype_i32) + sizeof(n_u32) + pairs.size() * sizeof(RowComparePairMeta));
@@ -740,7 +742,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		}
 
 		return ExpandRowCompareExpr(
-			static_cast<int>(rc->cmptype), pairs, largs, rargs, type_registry_);
+			rc_cmptype, pairs, largs, rargs, type_registry_);
 	}
 
 	return nullptr;

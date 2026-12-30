@@ -175,7 +175,7 @@ InstallParallelSeqScanReadStream(HeapScanDesc scan,
 	state.chunk_sequence = 0;
 
 	scan->rs_read_stream = read_stream_begin_relation(
-		READ_STREAM_SEQUENTIAL | READ_STREAM_USE_BATCHING,
+		PG_YAAP_READ_STREAM_SEQ_FLAGS,
 		scan->rs_strategy,
 		rel,
 		MAIN_FORKNUM,
