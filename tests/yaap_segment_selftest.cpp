@@ -525,6 +525,86 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		if (!cleanup_restored || InterruptHoldoffCount != holdoff_before)
 			return fail("InvokePgCleanupNoThrow corrupted holdoff count or MemoryContext");
 	}
+
+	/* Regression (PR #298 follow-up): Dual free-lists (free_payload_segment_dp vs
+	 * free_segment_dp) must prefer warm payload reuse even when empty-payload
+	 * segments are retired on top, and ReleaseFreePayloads must drain all
+	 * payload-bearing free descriptors directly into free_segment_dp with exact
+	 * resident-byte accounting. */
+	{
+		pg_yaap::buffer::YaapBufferSharedState fl_budget{};
+		pg_yaap::buffer::YaapBufferSharedStateInit(&fl_budget,
+			64u * 1024u * 1024u, 48u * 1024u * 1024u);
+		constexpr uint32_t kSegSize = 64u * 1024u;
+		dsa_pointer fl_arena_dp = pg_yaap::buffer::YaapSharedSegmentArenaCreate(
+			dsa, &fl_budget, 198, kSegSize);
+		auto *fl_arena = pg_yaap::buffer::YaapSharedSegmentArenaResolve(dsa, fl_arena_dp);
+		if (fl_arena == nullptr)
+			return fail("dual freelist test arena resolve failed");
+
+		constexpr size_t kTotalSegs = 12;
+		pg_yaap::buffer::YaapSegmentHandle handles[kTotalSegs];
+		for (size_t i = 0; i < kTotalSegs; ++i)
+		{
+			handles[i] = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
+				dsa, &fl_budget, fl_arena_dp, 0, 0, false);
+			auto *seg = pg_yaap::buffer::YaapSharedSegmentResolve(dsa, fl_arena_dp, handles[i]);
+			if (seg == nullptr)
+				return fail("dual freelist test segment resolve failed");
+			pg_yaap::buffer::YaapSharedSegmentSeal(seg);
+			pg_yaap::buffer::YaapSharedSegmentPublish(seg);
+		}
+		/* Retire all 12: first 4 retain payloads on free_payload_segment_dp,
+		 * remaining 8 evict payloads onto free_segment_dp. */
+		for (size_t i = 0; i < kTotalSegs; ++i)
+		{
+			if (!pg_yaap::buffer::YaapSharedSegmentRetire(dsa, &fl_budget, fl_arena_dp, handles[i]))
+				return fail("dual freelist test retire failed");
+		}
+		if (fl_arena->free_segment_count != kTotalSegs ||
+		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 4u ||
+		    !DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
+		    !DsaPointerIsValid(fl_arena->free_segment_dp))
+			return fail("dual freelist counts/heads mismatch after retire");
+
+		/* Allocate 1: must pop from free_payload_segment_dp (warm reuse, no extra bytes). */
+		const uint64_t resident_before_warm = pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget);
+		const auto warm_h = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
+			dsa, &fl_budget, fl_arena_dp, 0, 0, false);
+		if (pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != resident_before_warm ||
+		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 3u ||
+		    fl_arena->free_segment_count != kTotalSegs - 1u)
+			return fail("dual freelist allocate did not prefer warm payload reuse");
+
+		/* ReleaseFreePayloads must drain the remaining 3 payload-bearing segments
+		 * directly into free_segment_dp and release 3 * kSegSize bytes. */
+		const uint64_t released = pg_yaap::buffer::YaapSharedSegmentArenaReleaseFreePayloads(
+			dsa, &fl_budget, fl_arena_dp);
+		if (released != 3ull * kSegSize ||
+		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 0u ||
+		    DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
+		    fl_arena->free_segment_count != kTotalSegs - 1u)
+			return fail("dual freelist ReleaseFreePayloads accounting mismatch");
+
+		/* Second call is an O(1) no-op. */
+		if (pg_yaap::buffer::YaapSharedSegmentArenaReleaseFreePayloads(
+			dsa, &fl_budget, fl_arena_dp) != 0)
+			return fail("dual freelist second ReleaseFreePayloads was not a no-op");
+
+		/* Allocate from empty free_segment_dp must reuse descriptor and charge kSegSize. */
+		const uint64_t resident_before_cold = pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget);
+		const auto cold_h = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
+			dsa, &fl_budget, fl_arena_dp, 0, 0, false);
+		if (!cold_h.IsValid() ||
+		    pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != resident_before_cold + kSegSize ||
+		    fl_arena->free_segment_count != kTotalSegs - 2u)
+			return fail("dual freelist cold reuse failed");
+
+		(void) warm_h;
+		pg_yaap::buffer::YaapSharedSegmentArenaDestroy(dsa, &fl_budget, fl_arena_dp);
+		if (pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != 0)
+			return fail("dual freelist arena destroy leaked resident bytes");
+	}
 	return true;
 }
 
