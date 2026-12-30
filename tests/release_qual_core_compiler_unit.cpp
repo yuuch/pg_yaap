@@ -12314,6 +12314,65 @@ TestCompiledPlanVerifierAndGraphInvariants()
 				pg_yaap::VerifyCompiledPlanInvariants(bad_ev_stage, 2, true);
 			});
 		}
+
+		/* PipelineSpec stage_count uint32_t wraparound must throw, not bypass bounds check */
+		{
+			auto bad_stage_wrap = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				auto *pipes = reinterpret_cast<pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				pipes[0].stage_count = std::numeric_limits<uint32_t>::max();
+			});
+			expect_invariant_throw([&]() {
+				pg_yaap::VerifyCompiledPlanInvariants(bad_stage_wrap, 2, true);
+			});
+		}
+
+		/* Two distinct sink operators sharing kInvalidRuntimeId must NOT pass MetaPipeline check */
+		{
+			auto bad_invalid_chan_sink = make_mutated([](uint8_t *raw, uint32_t) {
+				auto *hdr = reinterpret_cast<pg_yaap::pipeline::CompiledPlanHeader *>(raw);
+				const auto *pipes = reinterpret_cast<const pg_yaap::pipeline::PipelineSpec *>(
+					raw + hdr->pipelines.byte_offset);
+				auto *stages = reinterpret_cast<pg_yaap::pipeline::OpDescriptor *>(
+					raw + hdr->stages.byte_offset);
+				auto *metas = reinterpret_cast<pg_yaap::pipeline::MetaPipelineSpec *>(
+					raw + hdr->meta_pipelines.byte_offset);
+				if (hdr->num_pipelines >= 2u && hdr->num_operators >= 2u)
+				{
+					const uint32_t s0 = pipes[0].stage_offset + pipes[0].stage_count - 1u;
+					const uint32_t s1 = pipes[1].stage_offset + pipes[1].stage_count - 1u;
+					stages[s0].shared_channel_id = pg_yaap::pipeline::kInvalidRuntimeId;
+					stages[s1].shared_channel_id = pg_yaap::pipeline::kInvalidRuntimeId;
+					stages[s1].kind = stages[s0].kind;
+					stages[s1].operator_id = (stages[s0].operator_id + 1u) % hdr->num_operators;
+					metas[0].sink_channel_id = pg_yaap::pipeline::kInvalidRuntimeId;
+					/* Force pipeline 1 into meta 0 by reusing meta_pipeline_id and widening slice when contiguous */
+					if (metas[0].pipelines.count == 1u &&
+					    metas[0].pipelines.byte_offset + sizeof(uint32_t) == metas[1].pipelines.byte_offset)
+					{
+						metas[0].pipelines.count = 2u;
+						metas[0].sink_pipeline_id = static_cast<int32_t>(pipes[1].pipeline_id);
+						metas[0].sink_operator_id = stages[s1].operator_id;
+						auto *mp1 = reinterpret_cast<pg_yaap::pipeline::PipelineSpec *>(
+							raw + hdr->pipelines.byte_offset);
+						mp1[1].meta_pipeline_id = 0u;
+					}
+				}
+			});
+			if (bad_invalid_chan_sink.Header<pg_yaap::pipeline::CompiledPlanHeader>()->num_pipelines >= 2u)
+			{
+				const auto *hdr = bad_invalid_chan_sink.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+				const auto *metas = reinterpret_cast<const pg_yaap::pipeline::MetaPipelineSpec *>(
+					static_cast<const uint8_t *>(bad_invalid_chan_sink.data()) + hdr->meta_pipelines.byte_offset);
+				if (metas[0].pipelines.count == 2u)
+				{
+					expect_invariant_throw([&]() {
+						pg_yaap::VerifyCompiledPlanInvariants(bad_invalid_chan_sink, 2, true);
+					});
+				}
+			}
+		}
 	}
 }
 
