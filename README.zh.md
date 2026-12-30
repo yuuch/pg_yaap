@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/yuuch/pg_yaap/actions/workflows/pg_yaap-ci.yml"><img src="https://github.com/yuuch/pg_yaap/actions/workflows/pg_yaap-ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/PostgreSQL-18.x-336791" alt="PostgreSQL 18.x" />
+  <img src="https://img.shields.io/badge/PostgreSQL-15--19-336791" alt="PostgreSQL 15–19" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache License 2.0" /></a>
   <img src="https://img.shields.io/badge/Status-Experimental-orange" alt="Experimental" />
 </p>
@@ -94,14 +94,14 @@
 
 ### 使用 Docker 体验
 
-提供两个多架构（`amd64` / `arm64`）镜像：`:latest`（PostgreSQL 18、`pg_yaap`、`pg_duckdb`、`tpcgen-cli` 和 TPC-H / TPC-DS 运行工具）与 `:slim`（仅 PostgreSQL 18 + `pg_yaap`）：
+提供两个多架构（`amd64` / `arm64`）镜像：`:latest`（PostgreSQL 19、`pg_yaap`、`pg_duckdb`、`tpcgen-cli` 和 TPC-H / TPC-DS 运行工具）与 `:slim`（仅 PostgreSQL 19 + `pg_yaap`）：
 
 ```bash
 # 一键运行三引擎 TPC-H 对比（把 `tpch` 换成 `tpcds` 可跑 TPC-DS）
 docker run --rm --shm-size=2g \
   ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
 
-# 或者直接起一个轻量的 PostgreSQL 18 + pg_yaap 实例
+# 或者直接起一个轻量的 PostgreSQL 19 + pg_yaap 实例
 docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
   ghcr.io/yuuch/pg_yaap:slim
 ```
@@ -112,7 +112,7 @@ docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
 
 ### 从源码构建
 
-需要 PostgreSQL 18 开发头文件、`pg_config`、支持 C++20 的编译器、Meson 和 Ninja。显式开启可选的 LLVM JIT 模块时，还需要 LLVM 开发库。
+需要 PostgreSQL 15–19 开发头文件、`pg_config`、支持 C++20 的编译器、Meson 和 Ninja。显式开启可选的 LLVM JIT 模块时，还需要 LLVM 开发库。GitHub Releases 也提供面向 PostgreSQL 15–19 的便携式 Linux 预编译包（`x86_64` / `aarch64`，静态链接 LLVM JIT）。
 
 ```bash
 meson setup build \
@@ -183,7 +183,7 @@ pg_yaap 接管符合条件的分析查询的优化与执行：向量化 Pipeline
 
 ## 兼容性
 
-**pg_yaap 仍处于实验阶段**，专注原生 PostgreSQL 堆表上的分析型 `SELECT` 查询，不替代 PostgreSQL 的存储、事务或安全机制；目前已测版本为 PostgreSQL 18.3 和 18.7。不支持的查询会在接入前直接交给原生 PostgreSQL，已接入查询在执行中出错时会直接报错。
+**pg_yaap 仍处于实验阶段**，以单一源码树兼容 **PostgreSQL 15–19**，专注原生 PostgreSQL 堆表上的分析型 `SELECT` 查询，不替代 PostgreSQL 的存储、事务或安全机制。不支持的查询会在接入前直接交给原生 PostgreSQL，已接入查询在执行中出错时会直接报错。
 
 先说明三个常见限制：
 
@@ -193,7 +193,7 @@ pg_yaap 接管符合条件的分析查询的优化与执行：向量化 Pipeline
 
 | | 摘要 |
 |---|---|
-| ✅ **支持** | 全部 Join 类型（含 `SEMI`/`ANTI`/`MARK`/`SINGLE` 与范围连接）、`LATERAL` 与相关子查询、递归/非递归 CTE、`UNION`/`INTERSECT`/`EXCEPT`、`ROLLUP`/`CUBE`/`GROUPING SETS`、常规/`DISTINCT`/有序集聚合、带 `ROWS`/`RANGE`/`GROUPS` 帧的流式窗口函数、`DISTINCT ON`、`TABLESAMPLE`、预编译语句、`EXPLAIN ANALYZE`、堆表/索引/位图扫描、已填充物化视图、带分区裁剪的分区表与继承表、PostgreSQL 18 生成列、会话临时表，以及常见类型（numeric、确定性排序规则的文本、日期时间、`uuid`、`bytea`、枚举、一维数组） |
+| ✅ **支持** | 全部 Join 类型（含 `SEMI`/`ANTI`/`MARK`/`SINGLE` 与范围连接）、`LATERAL` 与相关子查询、递归/非递归 CTE、`UNION`/`INTERSECT`/`EXCEPT`、`ROLLUP`/`CUBE`/`GROUPING SETS`、常规/`DISTINCT`/有序集聚合、带 `ROWS`/`RANGE`/`GROUPS` 帧的流式窗口函数、`DISTINCT ON`、`TABLESAMPLE`、预编译语句、`EXPLAIN ANALYZE`、堆表/索引/位图扫描、已填充物化视图、带分区裁剪的分区表与继承表、PostgreSQL 18+ 虚拟生成列、会话临时表，以及常见类型（numeric、确定性排序规则的文本、日期时间、`uuid`、`bytea`、枚举、一维数组） |
 | ⚠️ **有限制** | `NUMERIC` 有上述精度限制（19–38 位仅走解释执行，无 JIT deform）、临时表仅单进程执行、精确 `DPhyp` Join 枚举上限 24 张表（超出后切为贪心）、`WITH RECURSIVE` 不支持 `SEARCH`/`CYCLE`、内存预算仅统计共享算子载荷 |
 | ❌ **走 PostgreSQL** | `INSERT`/`UPDATE`/`DELETE`/`MERGE`、含查询的 DDL/Utility 语句、数据修改型 CTE、`FOR UPDATE`/`FOR SHARE` 行锁、RLS 与 `security_barrier` 视图、FDW 与非堆表存储引擎、未填充物化视图、序列与 MVCC 系统列、`VOLATILE`/`PARALLEL UNSAFE` 函数及集合返回函数、`SCROLL`/`WITH HOLD` 游标、带约束域类型、嵌套二维 `ARRAY_AGG`，以及基于非确定性 ICU 排序规则的哈希、分组和排序 |
 

@@ -476,7 +476,11 @@ def test_spilled_segment_reload_cancel_safety() -> None:
 
 def _has_unexpected_warning(err: str) -> bool:
     for line in err.splitlines():
-        if "WARNING:" in line and "LLVM deform JIT is unavailable" not in line:
+        if (
+            "WARNING:" in line
+            and "LLVM deform JIT is unavailable" not in line
+            and "pg_yaap.global_memory_limit is query-local" not in line
+        ):
             return True
     return False
 
@@ -904,8 +908,10 @@ def test_parallel_coordination_and_subxact_recovery() -> None:
             "SELECT count(*) FROM err_t1 WHERE id <= 15;\n"
             "COMMIT;"
         )
+        local_fallback_warnings = 0
         for i in range(8):
             out_uc, err_uc = sess.send_and_sync(subxact_unfetched_cursor_sql)
+            local_fallback_warnings += err_uc.count("pg_yaap.global_memory_limit is query-local")
             if "22012:" not in err_uc or "XX000:" in err_uc or _has_unexpected_warning(err_uc):
                 raise AssertionError(
                     f"Subxact cursor rollback/fail iter {i} unexpected stderr:\n{err_uc}"
@@ -927,8 +933,14 @@ def test_parallel_coordination_and_subxact_recovery() -> None:
                 "SELECT sum(a.v / (b.id - 23500)) + sum(length(a.payload)) "
                 "FROM spill_t a JOIN spill_t b ON a.id = b.id;"
             )
+            local_fallback_warnings += g_err.count("pg_yaap.global_memory_limit is query-local")
             if "22012:" not in g_err or "XX000:" in g_err or _has_unexpected_warning(g_err):
                 raise AssertionError(f"Global budget worker error iter {i} failed:\n{g_err}")
+        if local_fallback_warnings > 1:
+            raise AssertionError(
+                f"Expected at most 1 query-local global_memory_limit warning per session "
+                f"(never repeated by parallel workers), got {local_fallback_warnings}"
+            )
 
         g_ok = sess.query_scalar(
             "SELECT count(*) FROM (SELECT k, sum(v), min(payload) FROM spill_t GROUP BY k) s;"

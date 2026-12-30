@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/yuuch/pg_yaap/actions/workflows/pg_yaap-ci.yml"><img src="https://github.com/yuuch/pg_yaap/actions/workflows/pg_yaap-ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/PostgreSQL-18.x-336791" alt="PostgreSQL 18.x" />
+  <img src="https://img.shields.io/badge/PostgreSQL-15--19-336791" alt="PostgreSQL 15–19" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache License 2.0" /></a>
   <img src="https://img.shields.io/badge/Status-Experimental-orange" alt="Experimental" />
 </p>
@@ -95,14 +95,14 @@ Both suites use independently tuned warm-cache configurations (PostgreSQL server
 
 ### Try with Docker
 
-Multi-architecture Docker images are available in two variants: `:latest` (PostgreSQL 18, `pg_yaap`, `pg_duckdb`, `tpcgen-cli`, and TPC-H / TPC-DS runners) and `:slim` (pure PostgreSQL 18 + `pg_yaap`):
+Multi-architecture Docker images are available in two variants: `:latest` (PostgreSQL 19, `pg_yaap`, `pg_duckdb`, `tpcgen-cli`, and TPC-H / TPC-DS runners) and `:slim` (pure PostgreSQL 19 + `pg_yaap`):
 
 ```bash
 # Run a one-shot 3-way TPC-H comparison (use `tpcds` for TPC-DS)
 docker run --rm --shm-size=2g \
   ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
 
-# Or run a lightweight PostgreSQL 18 + pg_yaap server
+# Or run a lightweight PostgreSQL 19 + pg_yaap server
 docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
   ghcr.io/yuuch/pg_yaap:slim
 ```
@@ -113,7 +113,7 @@ See the [Docker guide](docs/docker.md) for persistent data, configuration, and b
 
 ### Build from Source
 
-Requires PostgreSQL 18 development headers, `pg_config`, a C++20 compiler, Meson, and Ninja. LLVM is required to explicitly enable the optional JIT provider.
+Requires PostgreSQL 15–19 development headers, `pg_config`, a C++20 compiler, Meson, and Ninja. LLVM is required to explicitly enable the optional JIT provider. Portable prebuilt Linux tarballs (`x86_64` / `aarch64` for PostgreSQL 15–19, with statically linked LLVM JIT) are also published on GitHub Releases.
 
 ```bash
 meson setup build -Dpg_config="$(command -v pg_config)" \
@@ -180,7 +180,7 @@ See [Pipeline Runtime](docs/pipeline_runtime.md) for scheduler, operator, and sh
 
 ## Compatibility
 
-**pg_yaap is experimental software**, focused on analytical `SELECT` workloads over native PostgreSQL heap tables. It does not replace PostgreSQL's storage, transaction, or security infrastructure; documented tests cover PostgreSQL 18.3 and 18.7. Unsupported queries remain on native PostgreSQL before admission, and execution errors on admitted queries are raised directly.
+**pg_yaap is experimental software**, focused on analytical `SELECT` workloads over native PostgreSQL heap tables across **PostgreSQL 15–19** from a single source tree. It does not replace PostgreSQL's storage, transaction, or security infrastructure. Unsupported queries remain on native PostgreSQL before admission, and execution errors on admitted queries are raised directly.
 
 Three limits are worth knowing up front:
 
@@ -190,7 +190,7 @@ Three limits are worth knowing up front:
 
 | | Summary |
 |---|---|
-| ✅ **Supported** | All join types (incl. `SEMI`/`ANTI`/`MARK`/`SINGLE` and range joins), `LATERAL` and correlated subqueries, recursive and non-recursive CTEs, `UNION`/`INTERSECT`/`EXCEPT`, `ROLLUP`/`CUBE`/`GROUPING SETS`, general/`DISTINCT`/ordered-set aggregates, streaming window functions with `ROWS`/`RANGE`/`GROUPS` frames, `DISTINCT ON`, `TABLESAMPLE`, prepared statements, `EXPLAIN ANALYZE`, heap/index/bitmap scans, populated materialized views, partitioned and inherited tables with pruning, PostgreSQL 18 generated columns, session temp tables, and the core type set (numeric, text with deterministic collations, temporal, `uuid`, `bytea`, enums, 1D arrays) |
+| ✅ **Supported** | All join types (incl. `SEMI`/`ANTI`/`MARK`/`SINGLE` and range joins), `LATERAL` and correlated subqueries, recursive and non-recursive CTEs, `UNION`/`INTERSECT`/`EXCEPT`, `ROLLUP`/`CUBE`/`GROUPING SETS`, general/`DISTINCT`/ordered-set aggregates, streaming window functions with `ROWS`/`RANGE`/`GROUPS` frames, `DISTINCT ON`, `TABLESAMPLE`, prepared statements, `EXPLAIN ANALYZE`, heap/index/bitmap scans, populated materialized views, partitioned and inherited tables with pruning, PostgreSQL 18+ virtual generated columns, session temp tables, and the core type set (numeric, text with deterministic collations, temporal, `uuid`, `bytea`, enums, 1D arrays) |
 | ⚠️ **Limited** | `NUMERIC` bounded as above (precision 19–38 decimals run interpreter-only, without JIT deform), leader-only temp-table execution, exact `DPhyp` join enumeration up to 24 relations (greedy beyond), `WITH RECURSIVE` without `SEARCH`/`CYCLE`, memory accounting that covers shared operator payloads only |
 | ❌ **Stays on PostgreSQL** | `INSERT`/`UPDATE`/`DELETE`/`MERGE`, DDL and utility statements wrapping queries, data-modifying CTEs, `FOR UPDATE`/`FOR SHARE` locks, RLS and `security_barrier` views, FDWs and non-heap access methods, unpopulated materialized views, sequences and MVCC system columns, `VOLATILE`/`PARALLEL UNSAFE` functions and set-returning functions, `SCROLL`/`WITH HOLD` cursors, constrained domains, nested 2D `ARRAY_AGG`, and non-deterministic ICU collations for hashing/grouping/ordering |
 

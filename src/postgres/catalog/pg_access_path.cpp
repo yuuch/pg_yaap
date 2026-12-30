@@ -501,7 +501,8 @@ PgAccessPathProvider::SelectTableAccessPath(
 				snapshot.columns[static_cast<size_t>(a)].dropped_or_virtual = true;
 				continue;
 			}
-			snapshot.columns[static_cast<size_t>(a)].not_null = attr->attnotnull;
+			snapshot.columns[static_cast<size_t>(a)].not_null =
+				pg_yaap_attr_is_notnull(pg_yaap_tupdesc_attr(tupdesc, a));
 			snapshot.columns[static_cast<size_t>(a)].correlation = LookupColumnCorrelation(
 				static_cast<Oid>(req.relid),
 				static_cast<AttrNumber>(a + 1),

@@ -142,7 +142,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		bstate = static_cast<buffer::YaapBufferSharedState *>(
 			dsa_get_address(dsa, ctl->buffer_state_root));
 		if (bstate != nullptr && bstate->global_hard_limit > 0)
-			buffer::YaapBufferPreattachGlobalBudget();
+			buffer::YaapBufferPreattachGlobalBudget(/*warn_if_local=*/false);
 	}
 	PGPROC *leader_proc = BackendPidGetProc(ctl->leader_pid);
 	if (leader_proc == nullptr)

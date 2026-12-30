@@ -43,7 +43,7 @@ void YaapBufferRegisterArenas(YaapBufferSharedState *state,
 							  dsa_pointer small_arena_dp,
 							  dsa_pointer large_arena_dp);
 
-void YaapBufferPreattachGlobalBudget(void);
+void YaapBufferPreattachGlobalBudget(bool warn_if_local = true);
 void YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state);
 uint64_t YaapBufferGlobalResidentBytes(void);
 uint64_t YaapBufferEffectiveHardLimit(const YaapBufferSharedState *state);

@@ -385,12 +385,32 @@ pg_yaap_compat_seq_reader_end(PgYaapSeqReader *reader)
 	reader->private_data = NULL;
 }
 
+#if PG_VERSION_NUM < 180000
+#define PG_YAAP_BITMAP_PREFETCH_MAX 32
+
+typedef struct PgYaapBitmapPrefetchEntry
+{
+	BlockNumber		blockno;
+	bool			lossy;
+	bool			recheck;
+	int				noffsets;
+	OffsetNumber	offsets[PG_YAAP_TBM_MAX_TUPLES_PER_PAGE];
+} PgYaapBitmapPrefetchEntry;
+#endif
+
 typedef struct PgYaapBitmapIter
 {
 #if PG_VERSION_NUM >= 180000
 	bool active;
 #else
-	TBMSharedIterator *shared_iter;
+	TBMSharedIterator		   *shared_iter;
+	PgYaapBitmapPrefetchEntry  *prefetch_ring;
+	int							ring_cap;
+	int							ring_head;
+	int							ring_count;
+	int							prefetch_target;
+	int							prefetch_max;
+	bool						iter_exhausted;
 #endif
 } PgYaapBitmapIter;
 
@@ -401,6 +421,13 @@ pg_yaap_compat_bitmap_iter_init(PgYaapBitmapIter *iter)
 	iter->active = false;
 #else
 	iter->shared_iter = NULL;
+	iter->prefetch_ring = NULL;
+	iter->ring_cap = 0;
+	iter->ring_head = 0;
+	iter->ring_count = 0;
+	iter->prefetch_target = 0;
+	iter->prefetch_max = 0;
+	iter->iter_exhausted = false;
 #endif
 }
 
@@ -414,8 +441,27 @@ pg_yaap_compat_bitmap_iter_begin(HeapScanDesc scan,
 	scan->rs_base.st.rs_tbmiterator = tbm_begin_iterate(NULL, dsa, shared_tbm_dp);
 	iter->active = true;
 #else
+	int max_prefetch = effective_io_concurrency;
+
 	(void) scan;
 	iter->shared_iter = tbm_attach_shared_iterate(dsa, shared_tbm_dp);
+	iter->prefetch_ring = NULL;
+	iter->ring_cap = 0;
+	iter->ring_head = 0;
+	iter->ring_count = 0;
+	iter->prefetch_target = 0;
+	iter->iter_exhausted = false;
+	if (max_prefetch > PG_YAAP_BITMAP_PREFETCH_MAX)
+		max_prefetch = PG_YAAP_BITMAP_PREFETCH_MAX;
+	iter->prefetch_max = (max_prefetch > 0) ? max_prefetch : 0;
+	if (iter->prefetch_max > 0)
+	{
+		/* Ring holds the current head page plus up to prefetch_max lookahead pages. */
+		iter->ring_cap = iter->prefetch_max + 1;
+		iter->prefetch_ring = (PgYaapBitmapPrefetchEntry *)
+			palloc(sizeof(PgYaapBitmapPrefetchEntry) * (size_t) iter->ring_cap);
+		iter->prefetch_target = 1;
+	}
 #endif
 }
 
@@ -428,6 +474,17 @@ pg_yaap_compat_bitmap_iter_end(HeapScanDesc scan, PgYaapBitmapIter *iter)
 	iter->active = false;
 #else
 	(void) scan;
+	if (iter->prefetch_ring != NULL)
+	{
+		pfree(iter->prefetch_ring);
+		iter->prefetch_ring = NULL;
+	}
+	iter->ring_cap = 0;
+	iter->ring_head = 0;
+	iter->ring_count = 0;
+	iter->prefetch_target = 0;
+	iter->prefetch_max = 0;
+	iter->iter_exhausted = false;
 	if (iter->shared_iter != NULL)
 	{
 		tbm_end_shared_iterate(iter->shared_iter);
@@ -474,33 +531,122 @@ pg_yaap_compat_bitmap_next_page(HeapScanDesc scan,
 	if (iter->shared_iter == NULL)
 		return false;
 
-	for (;;)
+	if (iter->prefetch_ring == NULL || iter->ring_cap <= 0)
 	{
-		TBMIterateResult *tbmres = tbm_shared_iterate(iter->shared_iter);
+		for (;;)
+		{
+			TBMIterateResult *tbmres = tbm_shared_iterate(iter->shared_iter);
 
-		if (tbmres == NULL)
+			if (tbmres == NULL)
+				return false;
+			if (tbmres->blockno >= scan->rs_nblocks)
+				continue;
+
+			scan->rs_cbuf = ReadBufferExtended(rel, MAIN_FORKNUM, tbmres->blockno,
+											   RBM_NORMAL, scan->rs_strategy);
+			*out_blockno = tbmres->blockno;
+			*out_lossy = (tbmres->ntuples < 0);
+			*out_recheck = tbmres->recheck;
+			if (tbmres->ntuples >= 0)
+			{
+				int n = tbmres->ntuples < max_offsets ? tbmres->ntuples : max_offsets;
+				int i;
+
+				for (i = 0; i < n; i++)
+					offsets_buf[i] = tbmres->offsets[i];
+				*out_noffsets = n;
+			}
+			else
+			{
+				*out_noffsets = 0;
+			}
+			return true;
+		}
+	}
+
+	/*
+	 * Fill the worker-local prefetch ring up to (1 + prefetch_target) pages
+	 * and issue PrefetchBuffer() for lookahead pages, ramping prefetch_target
+	 * exponentially (1 -> 2 -> 4 -> ... -> prefetch_max) so LIMIT / small
+	 * scans do not over-claim pages from sibling parallel workers.
+	 */
+	{
+		int desired = 1 + iter->prefetch_target;
+		PgYaapBitmapPrefetchEntry *entry;
+		BlockNumber blockno;
+		bool is_lossy;
+		bool needs_recheck;
+		int n;
+		int i;
+
+		if (desired > iter->ring_cap)
+			desired = iter->ring_cap;
+
+		while (!iter->iter_exhausted && iter->ring_count < desired)
+		{
+			TBMIterateResult *tbmres = tbm_shared_iterate(iter->shared_iter);
+			int tail;
+			PgYaapBitmapPrefetchEntry *slot;
+
+			if (tbmres == NULL)
+			{
+				iter->iter_exhausted = true;
+				break;
+			}
+			if (tbmres->blockno >= scan->rs_nblocks)
+				continue;
+
+			tail = (iter->ring_head + iter->ring_count) % iter->ring_cap;
+			slot = &iter->prefetch_ring[tail];
+			slot->blockno = tbmres->blockno;
+			slot->lossy = (tbmres->ntuples < 0);
+			slot->recheck = tbmres->recheck;
+			if (tbmres->ntuples >= 0)
+			{
+				int cnt = tbmres->ntuples < PG_YAAP_TBM_MAX_TUPLES_PER_PAGE
+					? tbmres->ntuples : PG_YAAP_TBM_MAX_TUPLES_PER_PAGE;
+
+				for (i = 0; i < cnt; i++)
+					slot->offsets[i] = tbmres->offsets[i];
+				slot->noffsets = cnt;
+			}
+			else
+			{
+				slot->noffsets = 0;
+			}
+			iter->ring_count++;
+
+			if (iter->ring_count > 1)
+				(void) PrefetchBuffer(rel, MAIN_FORKNUM, slot->blockno);
+		}
+
+		if (iter->ring_count == 0)
 			return false;
-		if (tbmres->blockno >= scan->rs_nblocks)
-			continue;
 
-		scan->rs_cbuf = ReadBufferExtended(rel, MAIN_FORKNUM, tbmres->blockno,
+		if (iter->prefetch_target < iter->prefetch_max)
+		{
+			int next_target = iter->prefetch_target * 2;
+			if (next_target > iter->prefetch_max)
+				next_target = iter->prefetch_max;
+			iter->prefetch_target = next_target;
+		}
+
+		entry = &iter->prefetch_ring[iter->ring_head];
+		blockno = entry->blockno;
+		is_lossy = entry->lossy;
+		needs_recheck = entry->recheck;
+		n = entry->noffsets < max_offsets ? entry->noffsets : max_offsets;
+		for (i = 0; i < n; i++)
+			offsets_buf[i] = entry->offsets[i];
+		iter->ring_head = (iter->ring_head + 1) % iter->ring_cap;
+		iter->ring_count--;
+
+		scan->rs_cbuf = ReadBufferExtended(rel, MAIN_FORKNUM, blockno,
 										   RBM_NORMAL, scan->rs_strategy);
-		*out_blockno = tbmres->blockno;
-		*out_lossy = (tbmres->ntuples < 0);
-		*out_recheck = tbmres->recheck;
-		if (tbmres->ntuples >= 0)
-		{
-			int n = tbmres->ntuples < max_offsets ? tbmres->ntuples : max_offsets;
-			int i;
-
-			for (i = 0; i < n; i++)
-				offsets_buf[i] = tbmres->offsets[i];
-			*out_noffsets = n;
-		}
-		else
-		{
-			*out_noffsets = 0;
-		}
+		*out_blockno = blockno;
+		*out_lossy = is_lossy;
+		*out_recheck = needs_recheck;
+		*out_noffsets = n;
 		return true;
 	}
 #endif

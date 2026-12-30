@@ -25,7 +25,7 @@ Non-installed helper/bench targets: `yaap_segment_selftest` (loaded by `tests/me
 
 ## 2. Python Integration Suites
 
-Start PostgreSQL 18 with enough worker slots (several suites use 12 workers; `pipeline_scheduling.py --queue-pressure` needs `>= 65`):
+Start PostgreSQL (15–19) with enough worker slots (several suites use 12 workers; `pipeline_scheduling.py --queue-pressure` needs `>= 65`):
 
 ```bash
 pg_ctl -D /path/to/data -l server.log -w start -o \
@@ -51,6 +51,6 @@ Key suites under `tests/`:
 
 ## 3. CI & Extended Verification
 
-- **PR / Push ([`pg_yaap-ci.yml`](../.github/workflows/pg_yaap-ci.yml)):** Ubuntu 24.04 PGDG PG 18 — `build-llvm` (`-Dbuildtype=release -Ddebug=true -Djit=enabled`, 11 Meson + 27 integration suites) and `build-no-llvm` (`-Djit=disabled`, 10 Meson + 13 integration suites).
-- **Release Qualification & Nightly SQLsmith:** [`release-qualification.yml`](../.github/workflows/release-qualification.yml) (deterministic, TLP, MVCC, spill, fault injection, ASan+UBSan) and [`nightly-sqlsmith.yml`](../.github/workflows/nightly-sqlsmith.yml) (16-shard fuzzing).
-- **SQLLogicTest Differential ([`slt-differential.yml`](../.github/workflows/slt-differential.yml)):** Sharded differential runs against PG 18 across RisingWave, DataFusion, DuckDB, and SQLite corpora (`core` 7-shard / `full` 20-shard).
+- **PR / Push ([`pg_yaap-ci.yml`](../.github/workflows/pg_yaap-ci.yml)):** Ubuntu 24.04 PGDG PostgreSQL 19 — `build-llvm` (`-Dbuildtype=release -Ddebug=true -Djit=enabled`, 11 Meson + 27 integration suites), plus `pg-compat-matrix` (`-Djit=disabled -Dwerror=true`, 10 Meson + 13 `--suite no-llvm` integration suites + `shared_preload_libraries` smoke) across PG 15/18 on host/executor/test/build PRs and PG 15–18 on `main` pushes.
+- **Release Qualification & Nightly SQLsmith:** [`release-qualification.yml`](../.github/workflows/release-qualification.yml) (daily scheduled & manual on PG 19: deterministic, TLP, MVCC, spill, fault injection, ASan+UBSan, with deduplicated issue reporting) and [`nightly-sqlsmith.yml`](../.github/workflows/nightly-sqlsmith.yml) (16-shard fuzzing on PG 19).
+- **SQLLogicTest Differential ([`slt-differential.yml`](../.github/workflows/slt-differential.yml)):** Sharded differential runs against PG 19 across RisingWave, DataFusion, DuckDB, and SQLite corpora (`core` 7-shard / `full` 20-shard).

@@ -376,30 +376,23 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	{
 		Var *var = reinterpret_cast<Var *>(pg_expr);
 		RangeTblEntry *rte = GetRte(var);
+		QueryBinder *owner = this;
+		for (Index sup = 0; sup < var->varlevelsup && owner != nullptr; ++sup)
+			owner = owner->parent_;
 		if (Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))
 		{
-			QueryBinder *owner = this;
-			for (Index sup = 0; sup < var->varlevelsup; ++sup)
-			{
-				if (!owner)
-					break;
-				owner = owner->parent_;
-			}
 			if (!owner)
 				throw yaap::UnsupportedQueryException("Correlated RTE_GROUP Var missing parent binder");
-			return owner->BindExpression(owner->SubstitutePulledUpConsts(gexpr));
+			auto bound = owner->BindExpression(owner->SubstitutePulledUpConsts(gexpr));
+			if (bound && bound->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+				(pg_yaap_compat_var_has_nullingrels(var) || owner->has_grouping_sets_))
+				static_cast<yaap::BoundColumnRefExpression *>(bound.get())->not_null = false;
+			return bound;
 		}
 
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
 
-		QueryBinder *owner = this;
-		for (Index sup = 0; sup < var->varlevelsup; ++sup)
-		{
-			if (!owner)
-				break;
-			owner = owner->parent_;
-		}
 		const bool nullable_by_outer_join =
 			pg_yaap_compat_var_has_nullingrels(var) ||
 			(owner != nullptr && owner->IsNullableRtIndex(var->varno));
@@ -434,7 +427,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						CollectNodeFuncAcls(gen_expr, shared_state_->extra_func_acls);
 						return BindExpression(gen_expr);
 					}
-					attr_not_null = attr->attnotnull && !nullable_by_outer_join;
+					if (!nullable_by_outer_join)
+						attr_not_null = InvokePgKernelCall([&]() {
+							return pg_yaap_compat_rel_attr_is_guaranteed_notnull(
+								rte, relation.get(), var->varattno);
+						});
 				}
 			}
 		}
@@ -642,18 +639,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const auto *c = static_cast<const yaap::BoundConstantExpression *>(child_expr.get());
 			const bool want_not_null = (test->nulltesttype != IS_NULL);
 			return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
-		}
-		if (pg_yaap_compat_eval_const_folds_notnull_nulltest() &&
-			test->arg != nullptr &&
-			IsA(test->arg, Var) &&
-			reinterpret_cast<const Var *>(test->arg)->varlevelsup == 0 &&
-			child_expr->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
-			static_cast<const yaap::BoundColumnRefExpression *>(child_expr.get())->not_null &&
-			!InvokePgKernelCall([arg = test->arg]() {
-				return type_is_rowtype(exprType(reinterpret_cast<::Node *>(arg)));
-			}))
-		{
-			return MakeTypedBoolConst(test->nulltesttype != IS_NULL);
 		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}

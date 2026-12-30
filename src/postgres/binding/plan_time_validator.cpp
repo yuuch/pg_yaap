@@ -75,7 +75,7 @@ typedef struct YaapConstEvalVerifyContext
 } YaapConstEvalVerifyContext;
 
 static void
-pg_yaap_eval_const_jointree_quals(Query *query, Node *jtnode)
+pg_yaap_eval_const_jointree_quals(Node *jtnode)
 {
 	if (jtnode == NULL)
 		return;
@@ -85,18 +85,18 @@ pg_yaap_eval_const_jointree_quals(Query *query, Node *jtnode)
 		ListCell   *lc;
 
 		if (fe->quals != NULL)
-			fe->quals = pg_yaap_compat_eval_const_for_query(query, fe->quals);
+			fe->quals = eval_const_expressions(NULL, fe->quals);
 		foreach(lc, fe->fromlist)
-			pg_yaap_eval_const_jointree_quals(query, (Node *) lfirst(lc));
+			pg_yaap_eval_const_jointree_quals((Node *) lfirst(lc));
 	}
 	else if (IsA(jtnode, JoinExpr))
 	{
 		JoinExpr   *je = (JoinExpr *) jtnode;
 
 		if (je->quals != NULL)
-			je->quals = pg_yaap_compat_eval_const_for_query(query, je->quals);
-		pg_yaap_eval_const_jointree_quals(query, je->larg);
-		pg_yaap_eval_const_jointree_quals(query, je->rarg);
+			je->quals = eval_const_expressions(NULL, je->quals);
+		pg_yaap_eval_const_jointree_quals(je->larg);
+		pg_yaap_eval_const_jointree_quals(je->rarg);
 	}
 }
 
@@ -132,15 +132,15 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 			"yaap_plan_const_eval",
 			[query, &qcopy](MemoryContext /*saved_mcxt*/) {
 				qcopy = static_cast<Query *>(copyObjectImpl(query));
-				qcopy->targetList = (List *) pg_yaap_compat_eval_const_for_query(qcopy, (Node *) qcopy->targetList);
+				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
 				if (qcopy->jointree != NULL)
-					pg_yaap_eval_const_jointree_quals(qcopy, (Node *) qcopy->jointree);
+					pg_yaap_eval_const_jointree_quals((Node *) qcopy->jointree);
 				if (qcopy->havingQual != NULL)
-					qcopy->havingQual = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->havingQual);
+					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
 				if (qcopy->limitOffset != NULL)
-					qcopy->limitOffset = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->limitOffset);
+					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
 				if (qcopy->limitCount != NULL)
-					qcopy->limitCount = pg_yaap_compat_eval_const_for_query(qcopy, qcopy->limitCount);
+					qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
 			},
 			&rethrow_edata,
 			const_cast<MemoryContext *>(&tmp_cxt));
