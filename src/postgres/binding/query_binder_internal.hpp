@@ -238,6 +238,24 @@ struct ProducedOutput {
 };
 
 inline bool
+IsIndeterminateCollatableType(Oid type_oid, Oid coll_oid)
+{
+	return !OidIsValid(coll_oid) &&
+		   InvokePgKernelCall([&]() { return type_is_collatable(type_oid); });
+}
+
+inline void
+ClearIndeterminateCollationCaps(Oid type_oid, Oid coll_oid, LogicalType &lt)
+{
+	if (IsIndeterminateCollatableType(type_oid, coll_oid))
+	{
+		lt.capabilities &= static_cast<uint8_t>(
+			~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
+		lt.collation_tag = 0;
+	}
+}
+
+inline bool
 SameBinding(yaap::ColumnBinding left, yaap::ColumnBinding right)
 {
 	return left.table_index.index == right.table_index.index &&

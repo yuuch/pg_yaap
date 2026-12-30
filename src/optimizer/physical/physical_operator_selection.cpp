@@ -1904,6 +1904,130 @@ PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
 			}
 			break;
 		}
+		case PhysicalOperatorType::VALUES_SCAN: {
+			const auto *vals = static_cast<const PhysicalValuesScan *>(op);
+			for (const auto &row : vals->rows) {
+				for (const Expression *e : row) {
+					if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+						return true;
+					}
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto *hj = static_cast<const PhysicalHashJoin *>(op);
+			if (hj->join_type == JoinType::SINGLE) {
+				return true;
+			}
+			for (const Expression *e : hj->conditions) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const auto &kp : hj->left_key_projections) {
+				if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
+					return true;
+				}
+			}
+			for (const auto &kp : hj->right_key_projections) {
+				if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::RANGE_JOIN: {
+			const auto *rj = static_cast<const PhysicalRangeJoin *>(op);
+			for (const Expression *e : rj->residual_filters) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			const auto *agg = static_cast<const PhysicalHashAggregate *>(op);
+			for (const Expression *e : agg->groups) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const Expression *e : agg->expressions) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const auto &pp : agg->pre_projections) {
+				if (!core::IsGuaranteedNonThrowingExpr(pp.expr, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::WINDOW: {
+			const auto *win = static_cast<const PhysicalWindow *>(op);
+			for (const Expression *e : win->partitions) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const Expression *e : win->orders) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			for (const auto &pp : win->pre_projections) {
+				if (!core::IsGuaranteedNonThrowingExpr(pp.expr, true, false)) {
+					return true;
+				}
+			}
+			for (const auto &we : win->window_exprs) {
+				for (const Expression *a : we.args) {
+					if (!core::IsGuaranteedNonThrowingExpr(a, true, false)) {
+						return true;
+					}
+				}
+				if (we.filter_expr != nullptr &&
+				    !core::IsGuaranteedNonThrowingExpr(we.filter_expr, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::LIMIT: {
+			const auto *lim = static_cast<const PhysicalLimit *>(op);
+			if ((lim->limit_count != nullptr &&
+			     !core::IsGuaranteedNonThrowingExpr(lim->limit_count, true, false)) ||
+			    (lim->limit_offset != nullptr &&
+			     !core::IsGuaranteedNonThrowingExpr(lim->limit_offset, true, false))) {
+				return true;
+			}
+			break;
+		}
+		case PhysicalOperatorType::ORDER_BY: {
+			const auto *ord = static_cast<const PhysicalOrderBy *>(op);
+			for (const Expression *e : ord->orders) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			if ((ord->limit_count != nullptr &&
+			     !core::IsGuaranteedNonThrowingExpr(ord->limit_count, true, false)) ||
+			    (ord->limit_offset != nullptr &&
+			     !core::IsGuaranteedNonThrowingExpr(ord->limit_offset, true, false))) {
+				return true;
+			}
+			break;
+		}
+		case PhysicalOperatorType::TOP_N: {
+			for (const Expression *e : static_cast<const PhysicalTopN *>(op)->orders) {
+				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+					return true;
+				}
+			}
+			break;
+		}
 		default:
 			break;
 	}
@@ -1915,19 +2039,46 @@ PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
 	return false;
 }
 
+static bool
+IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
+{
+	const PhysicalOperator *cur = op;
+	while (cur != nullptr) {
+		switch (cur->type) {
+			case PhysicalOperatorType::DELIM_SCAN:
+				return true;
+			case PhysicalOperatorType::FILTER:
+			case PhysicalOperatorType::LIMIT:
+			case PhysicalOperatorType::PROJECTION:
+				if (cur->children.size() != 1 || cur->children[0] == nullptr) {
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
 bool
 ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) noexcept
 {
 	const bool left_has_delim = PhysicalSubtreeContainsDelimScan(&left);
 	const bool right_has_delim = PhysicalSubtreeContainsDelimScan(&right);
+	const bool left_delim_gate =
+		IsPhysicalDelimGateSubtree(&left) || (left_has_delim && !right_has_delim);
+	const bool right_delim_gate =
+		IsPhysicalDelimGateSubtree(&right) || (right_has_delim && !left_has_delim);
 	const bool left_is_gate =
 		IsPhysicalExplicitOnetimeGate(left) || IsPhysicalDummyGateSubtree(&left) ||
-		(left_has_delim && !right_has_delim &&
+		(left_delim_gate && !right_delim_gate &&
 		 (left.estimated_cardinality <= 1 ||
 		  (!PhysicalSubtreeMayThrow(&left) && PhysicalSubtreeMayThrow(&right))));
 	const bool right_is_gate =
 		IsPhysicalExplicitOnetimeGate(right) || IsPhysicalDummyGateSubtree(&right) ||
-		(right_has_delim && !left_has_delim &&
+		(right_delim_gate && !left_delim_gate &&
 		 (right.estimated_cardinality <= 1 ||
 		  (!PhysicalSubtreeMayThrow(&right) && PhysicalSubtreeMayThrow(&left))));
 	if (right_is_gate && !left_is_gate) {

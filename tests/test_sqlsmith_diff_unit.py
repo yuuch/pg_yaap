@@ -1111,7 +1111,12 @@ class TestSqlsmithRun50097And50099Fixes(unittest.TestCase):
 
 
 class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
-    def _make_harness(self, pg_res: SessionResult, yaap_res: SessionResult) -> SqlsmithHarness:
+    def _make_harness(
+        self,
+        pg_res: SessionResult,
+        yaap_res: SessionResult,
+        pg_exp_res: Optional[SessionResult] = None,
+    ) -> SqlsmithHarness:
         class FakeCluster:
             @staticmethod
             def is_alive() -> bool:
@@ -1128,9 +1133,14 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
                 return self.exec_res
 
         exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        pg_exp_default = (
+            pg_exp_res
+            if pg_exp_res is not None
+            else SessionResult(ok=True, rows=[("Seq Scan on t",)])
+        )
         h = SqlsmithHarness.__new__(SqlsmithHarness)
         h.cluster = FakeCluster()
-        h.pg_session = FakeSession(pg_res)
+        h.pg_session = FakeSession(pg_res, pg_exp_default)
         h.yaap_session = FakeSession(yaap_res, exp)
         h.timeout_ms = 5000
         h.numeric_mode = "strict"
@@ -1470,6 +1480,180 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
         )
         out_267_dir = h_267_dir.evaluate_statement(sql_267_direct, analyze_sql_determinism(sql_267_direct), recover_on_crash=False)
         self.assertEqual(out_267_dir.category, BUG_ERROR_MISMATCH)
+
+    def test_sqlsmith_run_52729176724_collation_oracle_parity(self) -> None:
+        err_42p22 = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        err_0a000_ilike = SessionResult(
+            ok=False,
+            sqlstate="0A000",
+            error_msg="nondeterministic collations are not supported for ILIKE",
+        )
+        err_0a000_regex = SessionResult(
+            ok=False,
+            sqlstate="0A000",
+            error_msg="nondeterministic collations are not supported for regular expressions",
+        )
+        err_0a000_substr = SessionResult(
+            ok=False,
+            sqlstate="0A000",
+            error_msg="nondeterministic collations are not supported for substring searches",
+        )
+
+        # 1. #303 runtime 42P22 bypass (PG EXPLAIN succeeds) MUST STILL FAIL as BUG_ERROR_MISMATCH,
+        #    even when YAAP returns 0 rows or query has subqueries!
+        for sql_303_bug in (
+            "SELECT NULLIF(ref_0.s_c, ref_0.s_icu) AS c0 FROM rq.collation_matrix AS ref_0",
+            "SELECT NULL AS c0 FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_c <> ref_0.s_icu",
+            'SELECT NULL AS c0 WHERE pg_catalog."session_user"() !~~ (SELECT s_ci FROM rq.collation_nondet_t LIMIT 1)',
+        ):
+            h_bug = self._make_harness(
+                pg_res=err_42p22,
+                yaap_res=SessionResult(ok=True, rows=[]),
+                pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan",)]),
+            )
+            out_bug = h_bug.evaluate_statement(
+                sql_303_bug, analyze_sql_determinism(sql_303_bug), recover_on_crash=False
+            )
+            self.assertEqual(out_bug.category, BUG_ERROR_MISMATCH, sql_303_bug)
+
+        # 2. #303 debug_strict_w2 / debug_bounded_w2: PG EXPLAIN itself fails with 42P22
+        #    (scalarineqsel plan-time selectivity estimation) on a subquery/join query where
+        #    YAAP returns 0 rows -> STATUS_SKIP_EMPTY_SHORT_CIRCUIT; standalone single-table
+        #    query without subquery/join still fails.
+        sql_303_plantime = (
+            'SELECT ref_0.grp FROM rq.collation_matrix AS ref_0 '
+            'WHERE (pg_catalog.session_user() > ref_0.s_icu) '
+            'AND ((SELECT ts FROM rq.type_extremes LIMIT 1 OFFSET 5) '
+            '< (SELECT sale_ts FROM rq.part_sales_p0 LIMIT 1 OFFSET 1))'
+        )
+        h_pt = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_42p22,
+        )
+        out_pt = h_pt.evaluate_statement(
+            sql_303_plantime, analyze_sql_determinism(sql_303_plantime), recover_on_crash=False
+        )
+        self.assertEqual(out_pt.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_pt.bug_status)
+
+        sql_303_plain = "SELECT ref_0.grp FROM rq.collation_matrix AS ref_0 WHERE pg_catalog.session_user() > ref_0.s_icu"
+        h_plain = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_42p22,
+        )
+        out_plain = h_plain.evaluate_statement(
+            sql_303_plain, analyze_sql_determinism(sql_303_plain), recover_on_crash=False
+        )
+        self.assertEqual(out_plain.category, BUG_ERROR_MISMATCH)
+
+        # 3. #304 empty-subquery 0A000 (nondet collation) -> SKIP_EMPTY_SHORT_CIRCUIT,
+        #    while generic 0A000 ("feature not supported") STILL fails.
+        sql_304_empty = (
+            "SELECT NULL FROM rq.collation_nondet_t AS ref_0, "
+            "LATERAL (SELECT WHERE NULL LIMIT ALL) AS subq_1 WHERE ref_0.s_ci ^@ ref_0.s_ci"
+        )
+        h_304e = self._make_harness(pg_res=err_0a000_substr, yaap_res=SessionResult(ok=True, rows=[]))
+        out_304e = h_304e.evaluate_statement(
+            sql_304_empty, analyze_sql_determinism(sql_304_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_304e.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        h_304_gen = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="0A000", error_msg="feature not supported"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_304_gen = h_304_gen.evaluate_statement(
+            sql_304_empty, analyze_sql_determinism(sql_304_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_304_gen.category, BUG_ERROR_MISMATCH)
+
+        # 4. #304 force_bounded_w4: reverse OR short-circuit (PG 0A000 nondet vs YAAP OK rows>0)
+        #    skips cleanly (with or without inner unordered LIMIT), while standalone query
+        #    without OR STILL fails.
+        sql_304_or_lim = (
+            "SELECT NULL FROM rq.fanout_j3 AS ref_0 "
+            "WHERE (SELECT o_orderstatus FROM rq.orders LIMIT 1) !~~* "
+            "CASE WHEN ref_0.v3 IS NOT NULL THEN (SELECT c17 FROM rq.wide_t LIMIT 1) "
+            "ELSE (SELECT s_ci FROM rq.collation_nondet_t LIMIT 1) END "
+            "OR (SELECT pg_catalog.min(l_shipdate) FROM rq.lineitem) <= (SELECT sale_ts FROM rq.part_sales LIMIT 1)"
+        )
+        h_304or_lim = self._make_harness(pg_res=err_0a000_ilike, yaap_res=SessionResult(ok=True, rows=[("",)] * 25))
+        out_304or_lim = h_304or_lim.evaluate_statement(
+            sql_304_or_lim, analyze_sql_determinism(sql_304_or_lim), recover_on_crash=False
+        )
+        self.assertEqual(out_304or_lim.category, STATUS_SKIP_UNORDERED_LIMIT)
+        self.assertIsNone(out_304or_lim.bug_status)
+
+        sql_304_or = (
+            "SELECT NULL FROM rq.collation_nondet_t AS ref_0 "
+            "WHERE ref_0.s_ci !~~* ref_0.s_ci OR ref_0.id > 0"
+        )
+        h_304or = self._make_harness(pg_res=err_0a000_ilike, yaap_res=SessionResult(ok=True, rows=[("",)] * 5))
+        out_304or = h_304or.evaluate_statement(
+            sql_304_or, analyze_sql_determinism(sql_304_or), recover_on_crash=False
+        )
+        self.assertEqual(out_304or.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_304or.bug_status)
+
+        sql_304_no_or = "SELECT NULL FROM rq.collation_nondet_t AS ref_0 WHERE ref_0.s_ci ~~* ref_0.s_ci"
+        h_304no = self._make_harness(pg_res=err_0a000_ilike, yaap_res=SessionResult(ok=True, rows=[("",)]))
+        out_304no = h_304no.evaluate_statement(
+            sql_304_no_or, analyze_sql_determinism(sql_304_no_or), recover_on_crash=False
+        )
+        self.assertEqual(out_304no.category, BUG_ERROR_MISMATCH)
+
+        # 5. #305 & 56cc9c40e099: empty-result JOIN with PG OK vs YAAP 0A000 nondet collation
+        #    and an UNRELATED CASE in SELECT skips cleanly, while CASE guarding ~~*/^@ STILL fails!
+        sql_305 = (
+            "SELECT CASE WHEN false THEN ref_1.id ELSE 1 END AS c0 "
+            "FROM rq.orders AS ref_0 INNER JOIN rq.collation_nondet_t AS ref_1 "
+            "ON (ref_1.s_ci ~~* ref_1.s_ci) WHERE ref_0.o_orderstatus IS NULL"
+        )
+        h_305 = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_0a000_ilike)
+        out_305 = h_305.evaluate_statement(sql_305, analyze_sql_determinism(sql_305), recover_on_crash=False)
+        self.assertEqual(out_305.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        sql_56cc = (
+            "SELECT CASE WHEN false THEN 1 ELSE 2 END FROM "
+            "(SELECT n_comment AS c2 FROM rq.nation WHERE n_comment >= pg_catalog.getpgusername()) subq_0 "
+            "RIGHT JOIN rq.collation_nondet_t AS ref_1 ON ref_1.s_ci ^@ ref_1.s_ci WHERE subq_0.c2 IS NOT NULL"
+        )
+        h_56cc = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_0a000_substr)
+        out_56cc = h_56cc.evaluate_statement(sql_56cc, analyze_sql_determinism(sql_56cc), recover_on_crash=False)
+        self.assertEqual(out_56cc.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        sql_case_bug_nondet = (
+            "SELECT NULL FROM rq.orders AS ref_0 INNER JOIN rq.collation_nondet_t AS ref_1 ON true "
+            "WHERE CASE WHEN false THEN ref_1.s_ci ~~* ref_1.s_ci ELSE false END"
+        )
+        h_cb = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_0a000_ilike)
+        out_cb = h_cb.evaluate_statement(
+            sql_case_bug_nondet, analyze_sql_determinism(sql_case_bug_nondet), recover_on_crash=False
+        )
+        self.assertEqual(out_cb.category, BUG_ERROR_MISMATCH)
+
+        # 6. Dual-sided divergent eval-order errors (#306, 7b7c78dec253, 9c41b9b6a8ff,
+        #    c5c0c7854dda, f8173af16a07) -> STATUS_PASS.
+        for pg_err, yaap_err in (
+            (SessionResult(ok=False, sqlstate="22003", error_msg="money out of range"), err_0a000_ilike),
+            (err_0a000_regex, SessionResult(ok=False, sqlstate="22023", error_msg='time zone " Cafe " not recognized')),
+            (err_42p22, err_0a000_substr),
+            (err_42p22, SessionResult(ok=False, sqlstate="22000", error_msg="range lower bound must be less than or equal to range upper bound")),
+            (err_42p22, err_0a000_regex),
+        ):
+            sql_dual = "SELECT NULL FROM rq.collation_nondet_t WHERE s_ci ~~* s_ci"
+            h_dual = self._make_harness(pg_res=pg_err, yaap_res=yaap_err)
+            out_dual = h_dual.evaluate_statement(
+                sql_dual, analyze_sql_determinism(sql_dual), recover_on_crash=False
+            )
+            self.assertEqual(out_dual.category, STATUS_PASS)
+            self.assertIsNone(out_dual.bug_status)
 
 
 class TestClientSideHangWatchdog(unittest.TestCase):

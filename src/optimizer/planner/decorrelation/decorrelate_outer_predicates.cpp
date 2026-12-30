@@ -461,26 +461,40 @@ bool CanUnwrapGuardedOuterPredicates(const LogicalOperator* op,
     if (!op) {
         return true;
     }
+    auto check_expr = [&](auto&& self, const Expression* e) -> bool {
+        if (!e) {
+            return true;
+        }
+        if (!ExpressionReferencesAnyAllowedTable(e, outer_tables)) {
+            return true;
+        }
+        if (e->type == ExpressionType::BOUND_CONJUNCTION &&
+            static_cast<const BoundConjunctionExpression*>(e)->conjunction_kind == ConjunctionKind::AND) {
+            for (const auto& ch : static_cast<const BoundConjunctionExpression*>(e)->children) {
+                if (!self(self, ch.get())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const Expression* g = nullptr;
+        if (IsPureOuterOnlyExpr(e, outer_tables) &&
+            IsGuaranteedNonThrowingOptimizerExpr(e)) {
+            saw_outer_guard = true;
+            return true;
+        }
+        if (MatchGuardedInnerCase(e, outer_tables, g)) {
+            saw_guarded_case = true;
+            saw_outer_guard = true;
+            return true;
+        }
+        return false;
+    };
     auto check_list = [&](const std::vector<std::unique_ptr<Expression>>& exprs) -> bool {
         for (const auto& e : exprs) {
-            if (!e) {
-                continue;
+            if (!check_expr(check_expr, e.get())) {
+                return false;
             }
-            if (!ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
-                continue;
-            }
-            const Expression* g = nullptr;
-            if (IsPureOuterOnlyExpr(e.get(), outer_tables) &&
-                IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
-                saw_outer_guard = true;
-                continue;
-            }
-            if (MatchGuardedInnerCase(e.get(), outer_tables, g)) {
-                saw_guarded_case = true;
-                saw_outer_guard = true;
-                continue;
-            }
-            return false;
         }
         return true;
     };
@@ -507,6 +521,50 @@ bool CanUnwrapGuardedOuterPredicates(const LogicalOperator* op,
             return CanUnwrapGuardedOuterPredicates(
                 proj->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard);
         }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (lim->children.size() != 1) {
+                return false;
+            }
+            if (ExpressionReferencesAnyAllowedTable(lim->limit_count.get(), outer_tables) ||
+                ExpressionReferencesAnyAllowedTable(lim->limit_offset.get(), outer_tables)) {
+                return false;
+            }
+            if (!IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get()) ||
+                !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get())) {
+                return false;
+            }
+            return CanUnwrapGuardedOuterPredicates(
+                lim->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        }
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            const auto* win = static_cast<const LogicalWindow*>(op);
+            if (win->children.size() != 1) {
+                return false;
+            }
+            for (const auto& p : win->partitions) {
+                if (ExpressionReferencesAnyAllowedTable(p.get(), outer_tables)) {
+                    return false;
+                }
+            }
+            for (const auto& o : win->orders) {
+                if (ExpressionReferencesAnyAllowedTable(o.expression.get(), outer_tables)) {
+                    return false;
+                }
+            }
+            for (const auto& w : win->window_exprs) {
+                for (const auto& a : w.args) {
+                    if (ExpressionReferencesAnyAllowedTable(a.get(), outer_tables)) {
+                        return false;
+                    }
+                }
+                if (ExpressionReferencesAnyAllowedTable(w.filter_expr.get(), outer_tables)) {
+                    return false;
+                }
+            }
+            return CanUnwrapGuardedOuterPredicates(
+                win->children[0].get(), outer_tables, saw_guarded_case, saw_outer_guard);
+        }
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
             return op->children.size() == 2 &&
                    CanUnwrapGuardedOuterPredicates(
@@ -515,8 +573,15 @@ bool CanUnwrapGuardedOuterPredicates(const LogicalOperator* op,
                        op->children[1].get(), outer_tables, saw_guarded_case, saw_outer_guard);
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             const auto* join = static_cast<const LogicalComparisonJoin*>(op);
-            if (join->IsCorrelated() || join->join_type != JOIN_INNER || join->children.size() != 2) {
+            if ((join->join_type != JOIN_INNER && join->join_type != JOIN_SEMI) ||
+                join->null_aware_mark ||
+                join->children.size() != 2) {
                 return false;
+            }
+            for (const auto& cb : join->correlated_columns) {
+                if (outer_tables.count(cb.table_index.index) > 0) {
+                    return false;
+                }
             }
             return check_list(join->conditions) &&
                    CanUnwrapGuardedOuterPredicates(
@@ -575,6 +640,8 @@ void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator>& op,
             return;
         }
         case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
             for (auto& ch : op->children) {
                 UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);
@@ -582,12 +649,28 @@ void UnwrapGuardedOuterPredicates(std::unique_ptr<LogicalOperator>& op,
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op.get());
-            if (join->IsCorrelated()) {
+            if ((join->join_type != JOIN_INNER && join->join_type != JOIN_SEMI) ||
+                join->null_aware_mark) {
                 return;
+            }
+            for (const auto& cb : join->correlated_columns) {
+                if (outer_tables.count(cb.table_index.index) > 0) {
+                    return;
+                }
             }
             rewrite_list(join->conditions);
             for (auto& ch : join->children) {
                 UnwrapGuardedOuterPredicates(ch, outer_tables, extracted);
+            }
+            if (join->join_type == JOIN_INNER && !join->IsCorrelated() &&
+                join->conditions.empty() && join->children.size() == 2) {
+                auto cp = std::make_unique<LogicalCrossProduct>();
+                cp->estimated_cardinality = SaturatingCardinalityMul(
+                    std::max<size_t>(1, join->children[0]->estimated_cardinality),
+                    std::max<size_t>(1, join->children[1]->estimated_cardinality));
+                cp->children.push_back(std::move(join->children[0]));
+                cp->children.push_back(std::move(join->children[1]));
+                op = std::move(cp);
             }
             return;
         }

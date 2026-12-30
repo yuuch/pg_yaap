@@ -1128,7 +1128,19 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 			if (!allow_window_ref && fn->winref != 0)
 				return false;
 			if (fn->bound_fn.provider != FunctionProviderKind::NATIVE)
+			{
+				if (fn->bound_fn.provider == FunctionProviderKind::HOST_ADAPTER &&
+					fn->bound_fn.properties.leakproof &&
+					!fn->bound_fn.properties.can_throw_on_active_row &&
+					!fn->bound_fn.properties.validates_const_args_on_null)
+				{
+					for (const auto &ch : fn->children)
+						if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+							return false;
+					return IsGuaranteedNonThrowingExpr(fn->filter_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64);
+				}
 				return false;
+			}
 			switch (fn->bound_fn.native_kernel_id)
 			{
 				case NativeKernelId::kCmpU8:

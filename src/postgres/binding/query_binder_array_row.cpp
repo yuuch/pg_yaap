@@ -375,7 +375,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 				const yaap::BoundColumnRefExpression *base = nullptr;
 				int prefix_len = 0;
 				const bool det_coll =
-					!OidIsValid(saop->inputcollid) ||
+					OidIsValid(saop->inputcollid) &&
 					InvokePgKernelCall([&]() { return get_collation_isdeterministic(saop->inputcollid); });
 				if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
 					GetDatabaseEncoding() == PG_UTF8 &&

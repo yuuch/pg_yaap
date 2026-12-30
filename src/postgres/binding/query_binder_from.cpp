@@ -858,11 +858,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				? list_nth_oid(setop_stmt->colCollations, static_cast<int>(idx))
 				: InvalidOid;
 			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
-			if (InvokePgKernelCall([&]() { return type_is_collatable(col_oid); }) && !OidIsValid(col_coll))
-			{
-				common.capabilities &= static_cast<uint8_t>(
-					~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
-			}
+			ClearIndeterminateCollationCaps(col_oid, col_coll, common);
 			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
 				left_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC &&
 				right_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC)
@@ -1280,11 +1276,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 			? list_nth_oid(col_colls_list, static_cast<int>(idx))
 			: InvalidOid;
 		LogicalType common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
-		if (InvokePgKernelCall([&]() { return type_is_collatable(col_oid); }) && !OidIsValid(col_coll))
-		{
-			common.capabilities &= static_cast<uint8_t>(
-				~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
-		}
+		ClearIndeterminateCollationCaps(col_oid, col_coll, common);
 		if (!common.IsValid() || !common.IsPassThroughSafe())
 			throw yaap::UnsupportedQueryException("Unsupported recursive CTE column type");
 		common_types.push_back(common);
