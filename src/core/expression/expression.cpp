@@ -1013,7 +1013,22 @@ IsBoundAggregateKernelNonThrowing(const yaap::BoundAggregateExpression &agg,
 		const auto &ret_lt = agg.return_type;
 		const int max_ret_digits =
 			(ret_lt.physical_type == PhysicalType::INT128) ? 38 : 18;
-		if ((agg.bound_agg.IsAvg() ||
+		if ((agg.bound_agg.IsSum() ||
+			 agg.bound_agg.IsAvg() ||
+			 agg.bound_agg.IsStddevSamp() ||
+			 agg.bound_agg.IsStddevPop() ||
+			 agg.bound_agg.IsVarSamp() ||
+			 agg.bound_agg.IsVarPop()) &&
+			ret_lt.id == LogicalTypeId::VARNUMERIC &&
+			(arg_lt.id == LogicalTypeId::SMALLINT ||
+			 arg_lt.id == LogicalTypeId::INTEGER ||
+			 arg_lt.id == LogicalTypeId::BIGINT))
+		{
+			/* Arbitrary-precision VARNUMERIC over signed integers never overflows
+			 * and has no NaN/Infinity inputs. */
+			agg_safe = true;
+		}
+		else if ((agg.bound_agg.IsAvg() ||
 			 agg.bound_agg.IsStddevSamp() ||
 			 agg.bound_agg.IsStddevPop()) &&
 			ret_lt.id == LogicalTypeId::DECIMAL &&

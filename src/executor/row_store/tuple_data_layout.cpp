@@ -98,11 +98,11 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MAX_INT128:              return 24;
 		case TdcAggKind::MIN_STRING:              return sizeof(yaap::core::YaapStringView);
 		case TdcAggKind::MAX_STRING:              return sizeof(yaap::core::YaapStringView);
-		case TdcAggKind::STDDEV_SAMP:             return 24;
+		case TdcAggKind::STDDEV_SAMP:             return static_cast<uint16_t>(yaap::core::agg_kernels::WelfordStddevStateOps::kStateSize);
 		case TdcAggKind::GENERIC_CALLBACK:        return 0;
-		case TdcAggKind::STDDEV_POP:              return 24;
-		case TdcAggKind::VAR_SAMP:                return 24;
-		case TdcAggKind::VAR_POP:                 return 24;
+		case TdcAggKind::STDDEV_POP:              return static_cast<uint16_t>(yaap::core::agg_kernels::WelfordStddevStateOps::kStateSize);
+		case TdcAggKind::VAR_SAMP:                return static_cast<uint16_t>(yaap::core::agg_kernels::WelfordStddevStateOps::kStateSize);
+		case TdcAggKind::VAR_POP:                 return static_cast<uint16_t>(yaap::core::agg_kernels::WelfordStddevStateOps::kStateSize);
 		case TdcAggKind::LIST_AGG:                return sizeof(AggListState);
 	}
 	throw yaap::core::CoreEvalError(

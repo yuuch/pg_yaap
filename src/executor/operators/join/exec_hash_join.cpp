@@ -906,7 +906,9 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	const uint16_t n_filter_inputs = n_filter_inputs_;
 	const bool payload_rows_unused =
 		(join_mode == HashJoinMatchMode::ANTI ||
-		 join_mode == HashJoinMatchMode::SEMI) &&
+		 join_mode == HashJoinMatchMode::SEMI ||
+		 join_mode == HashJoinMatchMode::MARK ||
+		 join_mode == HashJoinMatchMode::MARK_FILTER_NOT) &&
 		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
 		n_filter_inputs == 0 &&
 		filter_program_.Empty();

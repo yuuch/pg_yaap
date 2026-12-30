@@ -154,7 +154,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 				};
 			pg_yaap::PrunedScanPartitionMap runtime_pruned_parts;
 			const pg_yaap::PrunedScanPartitionMap *pruned_parts_ptr = nullptr;
-			if (!pg_yaap::CanReusePrecompiledPlan(optimizer_bundle, state->requires_leader_only) &&
+			if (!pg_yaap::CanReusePrecompiledPlan(optimizer_bundle) &&
 			    pg_yaap::PlanHasPartitionedTableScan(optimizer_bundle.physical_plan.root.get()))
 			{
 				runtime_pruned_parts = pg_yaap::BuildPrunedScanPartitionMap(
@@ -166,7 +166,6 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			std::vector<yaap::core::RuntimeParamSpec> param_specs;
 			compiled_plan = pg_yaap::CompileOptimizerPlan(
 				optimizer_bundle,
-				state->requires_leader_only,
 				&runtime_resolver,
 				param_specs,
 				&compile_error,

@@ -921,6 +921,21 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
 		return plan;
 	}
 
+	/*
+	 * Physical MARK hash joins require at least one equi-join key separating
+	 * left and right.  When PushDownCorrelatedNode lifts only pure-outer
+	 * predicates out of a conditionless JOIN_MARK (e.g. a branch guard or
+	 * outer-only WHERE filter after constant folding eliminates inner
+	 * correlations), build a DELIM_GET mark join over
+	 * CROSS_PRODUCT(FILTER(DELIM_GET, preds), LIMIT 1(inner)) so the join has
+	 * hash equi-keys (outer = delim, null_keys_match = true) and caps the
+	 * uncorrelated inner side at 1 row without Cartesian explosion.
+	 */
+	if (TryBuildPureOuterDelimMarkJoin(join, candidate_right, lifted_filters)) {
+		MarkChanged(changed);
+		return plan;
+	}
+
 	plan->children[1] = std::move(candidate_right);
 	if (!lifted_filters.empty()) {
 		for (auto &lifted : lifted_filters) {

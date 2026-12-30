@@ -11,6 +11,7 @@ namespace yaap {
 
 struct TableIndex;
 class Expression;
+class LogicalComparisonJoin;
 class LogicalOperator;
 class StatsProvider;
 
@@ -95,6 +96,10 @@ private:
 		std::unique_ptr<LogicalOperator> &plan,
 		std::set<std::pair<size_t, size_t>> &out_zero_counts,
 		std::map<std::pair<size_t, size_t>, EmptyGroupFallback> &out_empty_fallbacks);
+	bool TryBuildPureOuterDelimMarkJoin(
+		LogicalComparisonJoin *join,
+		std::unique_ptr<LogicalOperator> &candidate_right,
+		std::vector<std::unique_ptr<Expression>> &lifted_filters);
 
 	const StatsProvider *stats_provider_ = nullptr;
 	size_t next_table_index_ = 0;

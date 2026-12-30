@@ -1362,6 +1362,163 @@ def main() -> int:
                 require_yaap=False,
             )
 
+        # ------------------------------------------------------------------
+        # R8: SQLsmith run 52562551095 regressions (a9d81c3a60d4, cf3f028cdb79,
+        #     22952ab01ccc, 96da7600c3ab, 6e3f6eaa13bd).
+        # ------------------------------------------------------------------
+        setup_r8 = cluster.exec_sql(
+            """
+            CREATE TABLE reg_r8_i2 (i2 SMALLINT);
+            INSERT INTO reg_r8_i2 VALUES (-32768), (32767), (0), (1), (42), (NULL);
+
+            CREATE TABLE reg_r8_chunk (id INT, grp INT, val INT);
+            INSERT INTO reg_r8_chunk
+            SELECT g, g % 16, g * 2 FROM generate_series(1, 2049) g;
+
+            CREATE TABLE reg_r8_fanout (k1 INT);
+            INSERT INTO reg_r8_fanout SELECT g FROM generate_series(1, 200) g;
+
+            CREATE TABLE reg_r8_toast (id INT, big_txt TEXT);
+            INSERT INTO reg_r8_toast
+            SELECT g,
+                   CASE WHEN g % 3 = 0 THEN repeat('toast_payload_' || g || '_', 180)
+                        WHEN g % 3 = 1 THEN 'short_' || g
+                        ELSE NULL END
+            FROM generate_series(1, 120) g;
+
+            CREATE TABLE reg_r8_region (r_regionkey INT, r_name TEXT, r_comment TEXT);
+            INSERT INTO reg_r8_region VALUES
+              (0, 'AFRICA', 'a'), (1, 'AMERICA', 'b'), (2, 'ASIA', 'c'),
+              (3, 'EUROPE', 'd'), (4, 'MIDDLE EAST', 'e');
+            ANALYZE reg_r8_i2, reg_r8_chunk, reg_r8_fanout, reg_r8_toast, reg_r8_region;
+            """
+        )
+        assert setup_r8.ok, f"R8 setup failed: {setup_r8.stderr}"
+
+        for num_mode in ("strict", "bounded"):
+            r8_guc = f"SET pg_yaap.numeric_mode = '{num_mode}';"
+
+            # R8-1: Exact integer/DECIMAL var_pop/var_samp/stddev_pop/stddev_samp in bounded mode
+            #       and hash_numeric_extended parity (a9d81c3a60d4).
+            assert_diff_equal(
+                cluster,
+                f"R8-1A_var_pop_exact_eq_{num_mode}",
+                "SELECT pg_catalog.var_pop(i2) = 429483905.04 AS vp_eq, "
+                "       pg_catalog.var_samp(i2) = 536854881.30 AS vs_eq "
+                "FROM reg_r8_i2;",
+                extra_gucs=r8_guc,
+                require_yaap=True,
+            )
+            assert_diff_equal(
+                cluster,
+                f"R8-1B_hash_numeric_extended_var_pop_{num_mode}",
+                "SELECT count(*) FROM reg_r8_chunk AS ref_0 "
+                "WHERE ref_0.id > pg_catalog.hash_numeric_extended("
+                "  (SELECT pg_catalog.var_pop(i2) FROM reg_r8_i2), ref_0.val);",
+                extra_gucs=r8_guc,
+                require_yaap=(num_mode == "strict"),
+            )
+
+            # R8-2: ConstantNullFolding safe LIMIT 1 OFFSET k JOIN_SINGLE inside CASE WHEN -> NULL
+            #       eliminates dead correlation on EXISTS (22952ab01ccc).
+            assert_diff_equal(
+                cluster,
+                f"R8-2_case_null_limit1_single_exists_{num_mode}",
+                "SELECT ref_0.id FROM reg_r8_chunk AS ref_0 "
+                "WHERE EXISTS ("
+                "  SELECT 1 FROM reg_r8_chunk AS ref_1 "
+                "  WHERE (CAST(NULL AS timetz) <= pg_catalog.timetz_smaller("
+                "    CASE WHEN ((SELECT i2 FROM reg_r8_i2 LIMIT 1 OFFSET 2) IS NULL AND ref_0.grp >= 0) "
+                "           OR (ref_0.id IS NOT NULL) "
+                "         THEN CAST(NULL AS timetz) ELSE CAST(NULL AS timetz) END, "
+                "    CAST(NULL AS timetz))) "
+                "  OR ((SELECT i2 FROM reg_r8_i2 LIMIT 1 OFFSET 4) >= ref_1.id)"
+                ") ORDER BY ref_0.id LIMIT 50;",
+                extra_gucs=r8_guc,
+                require_yaap=True,
+            )
+
+            # R8-3: PredicateOrdering flattens & orders cheap IS NOT NULL ahead of expensive
+            #       host regex inside SEMI join condition (96da7600c3ab).
+            assert_diff_equal(
+                cluster,
+                f"R8-3_predicate_order_semi_join_or_regex_{num_mode}",
+                "SELECT count(*) FROM reg_r8_chunk AS ref_0 "
+                "WHERE EXISTS ("
+                "  SELECT 1 FROM reg_r8_toast AS ref_1 "
+                "  WHERE ((ref_1.big_txt ~* ref_1.big_txt) OR (ref_1.id < 0)) "
+                "     OR (ref_0.grp IS NOT NULL)"
+                ");",
+                extra_gucs=r8_guc,
+                require_yaap=True,
+            )
+
+            # R8-4: SingleJoinPlacement pushes correlated branch-guarded JOIN_SINGLE chain +
+            #       filter onto owning small arm below large cross product (6e3f6eaa13bd).
+            #       Only the correlated SINGLE-join filter eliminates all 5 rows of ref_1;
+            #       without pushing below the 2049 x 5 x 2049 cross product it would scan 21M rows.
+            assert_diff_equal(
+                cluster,
+                f"R8-4_corr_single_join_pushdown_cross_{num_mode}",
+                "SELECT ref_2.id FROM reg_r8_chunk AS ref_0 "
+                "CROSS JOIN reg_r8_region AS ref_1 "
+                "CROSS JOIN reg_r8_chunk AS ref_2 "
+                "WHERE pg_catalog.sign(CAST(NULLIF("
+                "  (SELECT avg(id) FROM reg_r8_chunk), "
+                "  CASE WHEN ref_1.r_comment ~~ (SELECT min(r_comment) FROM reg_r8_region) "
+                "       THEN (SELECT avg(id) FROM reg_r8_chunk) "
+                "       ELSE (SELECT avg(id) FROM reg_r8_chunk) END"
+                ") AS numeric)) IS NOT NULL "
+                "LIMIT 50;",
+                extra_gucs=r8_guc,
+                require_yaap=True,
+            )
+
+        # R8-5: Single-worker (w=1 and leader-only w=0) keyed MARK hash join under tight
+        #       memory_limit=16 spills via Hybrid Hash Join instead of OOMing on row-ref pages (cf3f028cdb79).
+        for w in (0, 1):
+            assert_diff_equal(
+                cluster,
+                f"R8-5_single_worker_mark_spill_w{w}",
+                "SELECT count(*) FROM reg_r8_chunk AS ref_0 "
+                "WHERE ref_0.id = -1 OR EXISTS ("
+                "  SELECT pg_catalog.max(CAST(NULL AS money)) OVER (PARTITION BY ref_0.val ORDER BY ref_1.k1) "
+                "  FROM reg_r8_fanout AS ref_1 "
+                "  WHERE (SELECT r_name FROM reg_r8_region LIMIT 1) !~~* (SELECT min(r_comment) FROM reg_r8_region) "
+                "  LIMIT 178"
+                ");",
+                extra_gucs=f"SET pg_yaap.parallel_max_workers = {w}; SET pg_yaap.memory_limit = 16;",
+                require_yaap=True,
+            )
+
+        # R8-6: Pure-outer correlated JOIN_MARK under LIMIT (after safe LIMIT 1 OFFSET k
+        #       folding or with outer-only predicates on nullable keys) builds a DELIM_GET
+        #       mark join with equi-keys (null_keys_match=true) and passes capability validation.
+        assert_diff_equal(
+            cluster,
+            "R8-6A_pure_outer_delim_mark_nullable_keys",
+            "SELECT i2, "
+            "       (i2 = 1) OR EXISTS ("
+            "         SELECT 1 FROM reg_r8_region "
+            "         WHERE i2 IS NULL OR i2 > 10 "
+            "         LIMIT 5"
+            "       ) AS flag "
+            "FROM reg_r8_i2 ORDER BY i2 NULLS LAST;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R8-6B_pure_outer_delim_mark_empty_inner",
+            "SELECT i2, "
+            "       (i2 = 1) OR EXISTS ("
+            "         SELECT 1 FROM reg_r8_region "
+            "         WHERE r_regionkey < 0 AND (i2 IS NULL OR i2 > 0) "
+            "         LIMIT 5"
+            "       ) AS flag "
+            "FROM reg_r8_i2 ORDER BY i2 NULLS LAST;",
+            require_yaap=True,
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

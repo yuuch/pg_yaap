@@ -1797,18 +1797,23 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	bool mark_unconstrained_host_numeric = false;
 	const bool is_builtin_pg_func = (static_cast<Oid>(func_oid) < FirstNormalObjectId);
 	/* PG scale()/numeric_scale() inspects the runtime varlena dscale header
-	 * (including trailing zeros). Fixed-scale DECIMAL(38, >=16) synthetic
-	 * banks (e.g. variance()/avg()/stddev()/ln()/sqrt() in bounded mode)
-	 * cannot preserve PG's dynamic per-value dscale. */
+	 * (including trailing zeros); hash_numeric()/hash_numeric_extended() hash
+	 * exact arbitrary-precision value digits. Fixed-scale DECIMAL(38, >=16)
+	 * synthetic banks (e.g. variance()/avg()/stddev()/ln()/sqrt() in bounded
+	 * mode) cannot preserve PG's dynamic per-value dscale or >16-digit
+	 * non-terminating fractional precision. */
 	if (is_builtin_pg_func &&
-		(fname == "scale" || fname == "numeric_scale") &&
+		(fname == "scale" || fname == "numeric_scale" ||
+		 (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
+		  (fname == "hash_numeric" || fname == "hash_numeric_extended"))) &&
 		!arg_types.empty() &&
 		arg_types[0].id == LogicalTypeId::DECIMAL &&
 		arg_types[0].precision == 38 &&
 		arg_types[0].scale >= 16)
 	{
 		throw yaap::UnsupportedQueryException(
-			"Unsupported query shape: PG numeric scale() depends on dynamic display scale");
+			"Unsupported query shape: PG numeric " + fname +
+			"() depends on dynamic arbitrary-precision scale");
 	}
 	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
 		is_builtin_pg_func &&

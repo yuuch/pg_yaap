@@ -4445,6 +4445,74 @@ TestAggStateKernels()
 	WelfordStddevStateOps::MarkSpecial(sd1);
 	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
 	assert(has_val && is_special && dec_out == kDecimalNaN);
+
+	/* WelfordStddevStateOps exact integer/DECIMAL variance & stddev path
+	 * (SQLsmith 52562551095 a9d81c3a60d4): avoids 53-bit double noise on
+	 * DECIMAL(38, 16) outputs across single-state and split+Combine. */
+	{
+		const int64_t vals[5] = {-32768, 32767, 0, 1, 42};
+		alignas(8) uint8_t ex_all[WelfordStddevStateOps::kStateSize];
+		alignas(8) uint8_t ex_p1[WelfordStddevStateOps::kStateSize];
+		alignas(8) uint8_t ex_p2[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(ex_all);
+		WelfordStddevStateOps::Init(ex_p1);
+		WelfordStddevStateOps::Init(ex_p2);
+		for (int i = 0; i < 5; ++i)
+		{
+			WelfordStddevStateOps::UpdateDecimalFinite(ex_all, WideIntFromInt64(vals[i]));
+			WelfordStddevStateOps::UpdateDecimalFinite((i < 2) ? ex_p1 : ex_p2, WideIntFromInt64(vals[i]));
+		}
+		WelfordStddevStateOps::Combine(ex_p1, ex_p2);
+
+		/* Exact var_pop = 429483905.0400000000000000 (scale 16) */
+		const NumericWideInt expected_vp =
+			static_cast<NumericWideInt>(42948390504LL) * static_cast<NumericWideInt>(100000000000000LL);
+		NumericWideInt vp_all = 0, vp_comb = 0;
+		assert(WelfordStddevStateOps::FinalizeDecimal(ex_all, 0, 16, true, false, has_val, is_special, vp_all));
+		assert(has_val && !is_special && vp_all == expected_vp);
+		assert(WelfordStddevStateOps::FinalizeDecimal(ex_p1, 0, 16, true, false, has_val, is_special, vp_comb));
+		assert(has_val && !is_special && vp_comb == expected_vp);
+
+		/* Exact var_samp = 536854881.3000000000000000 (scale 16) */
+		const NumericWideInt expected_vs =
+			static_cast<NumericWideInt>(5368548813LL) * static_cast<NumericWideInt>(1000000000000000LL);
+		NumericWideInt vs_all = 0;
+		assert(WelfordStddevStateOps::FinalizeDecimal(ex_all, 0, 16, true, true, has_val, is_special, vs_all));
+		assert(has_val && !is_special && vs_all == expected_vs);
+
+		/* Exact stddev_pop(scale 16) = 20723.9934626509665863 */
+		const NumericWideInt expected_sp =
+			static_cast<NumericWideInt>(2072399346LL) * static_cast<NumericWideInt>(100000000000LL) +
+			static_cast<NumericWideInt>(26509665863LL);
+		NumericWideInt sp_all = 0, sp_comb = 0;
+		assert(WelfordStddevStateOps::FinalizeDecimal(ex_all, 0, 16, false, false, has_val, is_special, sp_all));
+		assert(has_val && !is_special && sp_all == expected_sp);
+		assert(WelfordStddevStateOps::FinalizeDecimal(ex_p1, 0, 16, false, false, has_val, is_special, sp_comb));
+		assert(has_val && !is_special && sp_comb == expected_sp);
+
+		/* Exact half-up tie rounding for stddev_pop: values {0, 3} -> var_pop = 2.25,
+		 * stddev_pop = 1.5 -> at out_scale=0 rounds half-up to 2. */
+		alignas(8) uint8_t tie_st[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(tie_st);
+		WelfordStddevStateOps::UpdateDecimalFinite(tie_st, WideIntFromInt64(0));
+		WelfordStddevStateOps::UpdateDecimalFinite(tie_st, WideIntFromInt64(3));
+		NumericWideInt tie_sd = 0, tie_vp = 0;
+		assert(WelfordStddevStateOps::FinalizeDecimal(tie_st, 0, 0, false, false, has_val, is_special, tie_sd));
+		assert(has_val && !is_special && tie_sd == WideIntFromInt64(2));
+		assert(WelfordStddevStateOps::FinalizeDecimal(tie_st, 0, 1, true, false, has_val, is_special, tie_vp));
+		assert(has_val && !is_special && tie_vp == WideIntFromInt64(23));  /* 2.25 -> 2.3 half-up */
+
+		/* Negative exp10 (in_scale=4, out_scale=2 -> exp10 = -6 for variance, -2 for stddev) */
+		alignas(8) uint8_t neg_exp[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(neg_exp);
+		WelfordStddevStateOps::UpdateDecimalFinite(neg_exp, WideIntFromInt64(10000));   /* 1.0000 */
+		WelfordStddevStateOps::UpdateDecimalFinite(neg_exp, WideIntFromInt64(30000));   /* 3.0000 */
+		NumericWideInt ne_vp = 0, ne_sd = 0;
+		assert(WelfordStddevStateOps::FinalizeDecimal(neg_exp, 4, 2, true, false, has_val, is_special, ne_vp));
+		assert(has_val && !is_special && ne_vp == WideIntFromInt64(100));  /* 1.00 */
+		assert(WelfordStddevStateOps::FinalizeDecimal(neg_exp, 4, 2, false, false, has_val, is_special, ne_sd));
+		assert(has_val && !is_special && ne_sd == WideIntFromInt64(100));  /* 1.00 */
+	}
 }
 
 void

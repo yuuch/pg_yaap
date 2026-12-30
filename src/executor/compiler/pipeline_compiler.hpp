@@ -35,15 +35,13 @@ struct ExternalCteSpool {
 };
 
 bool
-CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle,
-                        bool force_leader_only) noexcept;
+CanReusePrecompiledPlan(const OptimizerPlanBundle &bundle) noexcept;
 
 std::vector<yaap::core::RuntimeParamSpec>
 GetPrecompiledParamSpecs(const OptimizerPlanBundle &bundle);
 
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
-                     bool force_leader_only,
                      const yaap::core::RuntimeValueResolver *runtime_resolver,
                      std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,
                      std::string *out_failure_reason = nullptr,
@@ -52,7 +50,6 @@ CompileOptimizerPlan(const OptimizerPlanBundle &bundle,
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlanWithExternalCtes(
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     const std::map<size_t, ExternalCteSpool> *external_ctes,
     std::vector<yaap::core::RuntimeParamSpec> &out_param_specs,

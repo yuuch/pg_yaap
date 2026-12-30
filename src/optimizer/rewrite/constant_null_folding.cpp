@@ -221,19 +221,8 @@ IsProvablySafeSingleSubplan(const LogicalOperator *op)
 {
 	if (!op)
 		return false;
-	if (op->type == LogicalOperatorType::LOGICAL_DUMMY)
-		return true;
-	if (op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1)
-	{
-		const auto *proj = static_cast<const LogicalProjection *>(op);
-		for (const auto &e : proj->expressions)
-		{
-			if (!IsPureFoldableExpr(e.get()) || !IsGuaranteedNonThrowingOptimizerExpr(e.get()))
-				return false;
-		}
-		return IsProvablySafeSingleSubplan(proj->children[0].get());
-	}
-	return false;
+	return IsSubplanProvablyAtMostOneRow(op) &&
+		   IsSubplanGuaranteedNonThrowing(op, /*allow_single_join_if_at_most_one=*/true);
 }
 
 void

@@ -25,6 +25,20 @@ WriteI64(uint8_t *p, int64_t v) noexcept
 	std::memcpy(p, &v, sizeof(v));
 }
 
+inline uint64_t
+ReadU64(const uint8_t *p) noexcept
+{
+	uint64_t v = 0;
+	std::memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+inline void
+WriteU64(uint8_t *p, uint64_t v) noexcept
+{
+	std::memcpy(p, &v, sizeof(v));
+}
+
 inline NumericWideInt
 ReadWide(const uint8_t *p) noexcept
 {
@@ -616,13 +630,162 @@ struct DecimalSumStateOps {
 };
 
 /*
- * 24-byte Welford STDDEV_SAMP state:
+ * 80-byte hybrid exact + Welford STDDEV/VAR state:
  *   bytes [0..7]:   int64_t count
- *   bytes [8..15]:  double mean
- *   bytes [16..23]: double m2 (quiet_NaN if any special NUMERIC value was seen)
+ *   bytes [8..15]:  double mean (Welford fallback)
+ *   bytes [16..23]: double m2 (Welford fallback; quiet_NaN if any special NUMERIC value was seen)
+ *   bytes [24..31]: uint64_t flags (bit 0 = exact integer path disabled, bit 1 = special seen)
+ *   bytes [32..47]: NumericWideInt sum_x (exact signed 128-bit sum of scaled inputs)
+ *   bytes [48..79]: uint64_t sum_x2[4] (exact little-endian unsigned 256-bit sum of squares)
+ *
+ * Zero-initialization via Init() starts with exact integer accumulation enabled
+ * so integer/DECIMAL VAR_POP, VAR_SAMP, STDDEV_POP, and STDDEV_SAMP avoid
+ * 53-bit IEEE-754 double rounding noise when finalizing to DECIMAL(38, s).
+ * If inputs arrive as raw doubles (UpdateFinite) or exceed 128/256-bit exact
+ * sums, the state falls back seamlessly to the parallel Welford double path.
  */
 struct WelfordStddevStateOps {
-	static constexpr size_t kStateSize = 24;
+	static constexpr size_t kStateSize = 80;
+	static constexpr uint64_t kFlagExactDisabled = 1ULL;
+	static constexpr uint64_t kFlagHasSpecial = 2ULL;
+
+	static inline unsigned __int128
+	AbsU128(NumericWideInt val) noexcept
+	{
+		return (val < 0)
+			? (static_cast<unsigned __int128>(-(val + 1)) + 1u)
+			: static_cast<unsigned __int128>(val);
+	}
+
+	static inline void
+	SquareU128ToU256(unsigned __int128 v, uint64_t out[4]) noexcept
+	{
+		const uint64_t lo = static_cast<uint64_t>(v);
+		const uint64_t hi = static_cast<uint64_t>(v >> 64);
+		const unsigned __int128 p0 = static_cast<unsigned __int128>(lo) * lo;
+		const unsigned __int128 p1 = static_cast<unsigned __int128>(lo) * hi;
+		const unsigned __int128 p2 = static_cast<unsigned __int128>(hi) * hi;
+		out[0] = static_cast<uint64_t>(p0);
+		const unsigned __int128 s1 =
+			(p0 >> 64) + static_cast<uint64_t>(p1) + static_cast<uint64_t>(p1);
+		out[1] = static_cast<uint64_t>(s1);
+		const unsigned __int128 s2 =
+			(s1 >> 64) + (p1 >> 64) + (p1 >> 64) + static_cast<uint64_t>(p2);
+		out[2] = static_cast<uint64_t>(s2);
+		out[3] = static_cast<uint64_t>((s2 >> 64) + (p2 >> 64));
+	}
+
+	static inline bool
+	AddU256(uint64_t dst[4], const uint64_t add[4]) noexcept
+	{
+		unsigned __int128 carry = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const unsigned __int128 s =
+				static_cast<unsigned __int128>(dst[i]) + add[i] + carry;
+			dst[i] = static_cast<uint64_t>(s);
+			carry = s >> 64;
+		}
+		return carry != 0;
+	}
+
+	static inline int
+	CmpLimbs(const uint64_t *a, const uint64_t *b, int n) noexcept
+	{
+		for (int i = n - 1; i >= 0; --i)
+		{
+			if (a[i] != b[i])
+				return a[i] < b[i] ? -1 : 1;
+		}
+		return 0;
+	}
+
+	static inline bool
+	MulU512ByU64(uint64_t v[8], uint64_t m) noexcept
+	{
+		unsigned __int128 carry = 0;
+		for (int i = 0; i < 8; ++i)
+		{
+			const unsigned __int128 p =
+				static_cast<unsigned __int128>(v[i]) * m + carry;
+			v[i] = static_cast<uint64_t>(p);
+			carry = p >> 64;
+		}
+		return carry != 0;
+	}
+
+	static inline bool
+	MulU512ByPow10(uint64_t v[8], int exp10) noexcept
+	{
+		static constexpr uint64_t kPow10[19] = {
+			1ULL,
+			10ULL,
+			100ULL,
+			1000ULL,
+			10000ULL,
+			100000ULL,
+			1000000ULL,
+			10000000ULL,
+			100000000ULL,
+			1000000000ULL,
+			10000000000ULL,
+			100000000000ULL,
+			1000000000000ULL,
+			10000000000000ULL,
+			100000000000000ULL,
+			1000000000000000ULL,
+			10000000000000000ULL,
+			100000000000000000ULL,
+			1000000000000000000ULL,
+		};
+		while (exp10 > 0)
+		{
+			const int step = exp10 > 18 ? 18 : exp10;
+			if (MulU512ByU64(v, kPow10[step]))
+				return true;
+			exp10 -= step;
+		}
+		return false;
+	}
+
+	static inline void
+	DivModU512(const uint64_t num[8],
+			   const uint64_t den[8],
+			   uint64_t q[8],
+			   uint64_t rem[8]) noexcept
+	{
+		std::memset(q, 0, sizeof(uint64_t) * 8);
+		std::memset(rem, 0, sizeof(uint64_t) * 8);
+		int top_limb = 7;
+		while (top_limb >= 0 && num[top_limb] == 0)
+			--top_limb;
+		if (top_limb < 0)
+			return;
+		const int top_bit = top_limb * 64 + (63 - __builtin_clzll(num[top_limb]));
+		for (int bit = top_bit; bit >= 0; --bit)
+		{
+			uint64_t carry = (num[bit >> 6] >> (bit & 63)) & 1ULL;
+			for (int i = 0; i < 8; ++i)
+			{
+				const uint64_t next_carry = rem[i] >> 63;
+				rem[i] = (rem[i] << 1) | carry;
+				carry = next_carry;
+			}
+			if (carry != 0 || CmpLimbs(rem, den, 8) >= 0)
+			{
+				uint64_t borrow = 0;
+				for (int i = 0; i < 8; ++i)
+				{
+					const uint64_t r_i = rem[i];
+					const uint64_t d_i = den[i];
+					const uint64_t sub = r_i - d_i - borrow;
+					borrow = (r_i < d_i) || (borrow && r_i == d_i) ? 1ULL : 0ULL;
+					rem[i] = sub;
+				}
+				q[bit >> 6] |= (1ULL << (bit & 63));
+			}
+		}
+	}
 
 	static inline void
 	Init(uint8_t *state) noexcept
@@ -634,12 +797,14 @@ struct WelfordStddevStateOps {
 	MarkSpecial(uint8_t *state) noexcept
 	{
 		const int64_t count = detail::ReadI64(state) + 1;
+		const uint64_t flags = detail::ReadU64(state + 24) | kFlagHasSpecial | kFlagExactDisabled;
 		detail::WriteI64(state, count);
 		detail::WriteF64(state + 16, std::numeric_limits<double>::quiet_NaN());
+		detail::WriteU64(state + 24, flags);
 	}
 
 	static inline void
-	UpdateFinite(uint8_t *state, double x) noexcept
+	UpdateWelfordDouble(uint8_t *state, double x) noexcept
 	{
 		int64_t count = detail::ReadI64(state);
 		double mean = detail::ReadF64(state + 8);
@@ -655,26 +820,64 @@ struct WelfordStddevStateOps {
 	}
 
 	static inline void
+	UpdateFinite(uint8_t *state, double x) noexcept
+	{
+		UpdateWelfordDouble(state, x);
+		const uint64_t flags = detail::ReadU64(state + 24) | kFlagExactDisabled;
+		detail::WriteU64(state + 24, flags);
+	}
+
+	static inline void
+	UpdateDecimalFinite(uint8_t *state, NumericWideInt val) noexcept
+	{
+		UpdateWelfordDouble(state, static_cast<double>(val));
+		uint64_t flags = detail::ReadU64(state + 24);
+		if ((flags & (kFlagExactDisabled | kFlagHasSpecial)) != 0)
+			return;
+		NumericWideInt sum_x = detail::ReadWide(state + 32);
+		NumericWideInt new_sum_x = 0;
+		if (__builtin_add_overflow(sum_x, val, &new_sum_x))
+		{
+			detail::WriteU64(state + 24, flags | kFlagExactDisabled);
+			return;
+		}
+		uint64_t sum_x2[4];
+		std::memcpy(sum_x2, state + 48, sizeof(sum_x2));
+		uint64_t sq[4];
+		SquareU128ToU256(AbsU128(val), sq);
+		if (AddU256(sum_x2, sq))
+		{
+			detail::WriteU64(state + 24, flags | kFlagExactDisabled);
+			return;
+		}
+		detail::WriteWide(state + 32, new_sum_x);
+		std::memcpy(state + 48, sum_x2, sizeof(sum_x2));
+	}
+
+	static inline void
 	UpdateDecimal(uint8_t *state, NumericWideInt val) noexcept
 	{
 		if (IsDecimalSpecial(val))
 			MarkSpecial(state);
 		else
-			UpdateFinite(state, static_cast<double>(val));
+			UpdateDecimalFinite(state, val);
 	}
 
 	static inline void
 	WriteSingle(uint8_t *state, NumericWideInt val, bool is_null) noexcept
 	{
-		const int64_t cnt = is_null ? 0 : 1;
-		const bool is_spec = !is_null && IsDecimalSpecial(val);
-		const double mean = is_spec
-			? std::numeric_limits<double>::quiet_NaN()
-			: static_cast<double>(is_null ? WideIntFromInt64(0) : val);
-		const double m2 = is_spec ? std::numeric_limits<double>::quiet_NaN() : 0.0;
-		detail::WriteI64(state, cnt);
-		detail::WriteF64(state + 8, mean);
-		detail::WriteF64(state + 16, m2);
+		Init(state);
+		if (is_null)
+			return;
+		if (IsDecimalSpecial(val))
+		{
+			detail::WriteI64(state, 1);
+			detail::WriteF64(state + 8, std::numeric_limits<double>::quiet_NaN());
+			detail::WriteF64(state + 16, std::numeric_limits<double>::quiet_NaN());
+			detail::WriteU64(state + 24, kFlagHasSpecial | kFlagExactDisabled);
+			return;
+		}
+		UpdateDecimalFinite(state, val);
 	}
 
 	static inline void
@@ -685,17 +888,17 @@ struct WelfordStddevStateOps {
 			return;
 		const double mean_b = detail::ReadF64(src_state + 8);
 		const double m2_b = detail::ReadF64(src_state + 16);
+		const uint64_t flags_b = detail::ReadU64(src_state + 24);
 
 		const int64_t n_a = detail::ReadI64(dst_state);
 		if (n_a == 0)
 		{
-			detail::WriteI64(dst_state, n_b);
-			detail::WriteF64(dst_state + 8, mean_b);
-			detail::WriteF64(dst_state + 16, m2_b);
+			std::memcpy(dst_state, src_state, kStateSize);
 			return;
 		}
 		const double mean_a = detail::ReadF64(dst_state + 8);
 		const double m2_a = detail::ReadF64(dst_state + 16);
+		uint64_t flags_a = detail::ReadU64(dst_state + 24);
 
 		const int64_t n = n_a + n_b;
 		const double delta = mean_b - mean_a;
@@ -705,6 +908,166 @@ struct WelfordStddevStateOps {
 		detail::WriteI64(dst_state, n);
 		detail::WriteF64(dst_state + 8, mean);
 		detail::WriteF64(dst_state + 16, m2);
+
+		flags_a |= flags_b;
+		if ((flags_a & (kFlagExactDisabled | kFlagHasSpecial)) == 0)
+		{
+			const NumericWideInt sx_a = detail::ReadWide(dst_state + 32);
+			const NumericWideInt sx_b = detail::ReadWide(src_state + 32);
+			NumericWideInt sx_sum = 0;
+			uint64_t sx2_a[4];
+			uint64_t sx2_b[4];
+			std::memcpy(sx2_a, dst_state + 48, sizeof(sx2_a));
+			std::memcpy(sx2_b, src_state + 48, sizeof(sx2_b));
+			if (__builtin_add_overflow(sx_a, sx_b, &sx_sum) || AddU256(sx2_a, sx2_b))
+			{
+				flags_a |= kFlagExactDisabled;
+			}
+			else
+			{
+				detail::WriteWide(dst_state + 32, sx_sum);
+				std::memcpy(dst_state + 48, sx2_a, sizeof(sx2_a));
+			}
+		}
+		detail::WriteU64(dst_state + 24, flags_a);
+	}
+
+	[[nodiscard]] static inline bool
+	FinalizeDecimalExact(int64_t count,
+						 NumericWideInt sum_x,
+						 const uint64_t sum_x2[4],
+						 int16_t in_scale,
+						 int16_t out_scale,
+						 bool is_variance,
+						 bool is_sample,
+						 bool &out_handled,
+						 NumericWideInt &out_val) noexcept
+	{
+		out_handled = false;
+		const uint64_t n = static_cast<uint64_t>(count);
+		/* num = n * sum_x2 - sum_x^2 (guaranteed >= 0 by Cauchy-Schwarz). */
+		uint64_t num[8]{};
+		unsigned __int128 carry = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const unsigned __int128 p =
+				static_cast<unsigned __int128>(sum_x2[i]) * n + carry;
+			num[i] = static_cast<uint64_t>(p);
+			carry = p >> 64;
+		}
+		num[4] = static_cast<uint64_t>(carry);
+
+		uint64_t sx_sq[4];
+		SquareU128ToU256(AbsU128(sum_x), sx_sq);
+		uint64_t borrow = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const uint64_t a = num[i];
+			const uint64_t b = sx_sq[i];
+			num[i] = a - b - borrow;
+			borrow = (a < b) || (borrow && a == b) ? 1ULL : 0ULL;
+		}
+		if (num[4] < borrow)
+			return true;  /* Unexpected underflow: fall back to Welford double */
+		num[4] -= borrow;
+
+		const unsigned __int128 denom_u128 =
+			static_cast<unsigned __int128>(n) *
+			static_cast<unsigned __int128>(is_sample ? (n - 1u) : n);
+		uint64_t den[8]{};
+		den[0] = static_cast<uint64_t>(denom_u128);
+		den[1] = static_cast<uint64_t>(denom_u128 >> 64);
+
+		if (is_variance)
+		{
+			const int exp10 = static_cast<int>(out_scale) - 2 * static_cast<int>(in_scale);
+			if (exp10 > 0)
+			{
+				if (MulU512ByPow10(num, exp10))
+					return true;
+			}
+			else if (exp10 < 0)
+			{
+				if (MulU512ByPow10(den, -exp10))
+					return true;
+			}
+			uint64_t q[8]{};
+			uint64_t rem[8]{};
+			DivModU512(num, den, q, rem);
+			/* Round half-up: 2 * rem >= den. */
+			uint64_t rem2[8]{};
+			uint64_t rcarry = 0;
+			for (int i = 0; i < 8; ++i)
+			{
+				const uint64_t next_c = rem[i] >> 63;
+				rem2[i] = (rem[i] << 1) | rcarry;
+				rcarry = next_c;
+			}
+			if (rcarry != 0 || CmpLimbs(rem2, den, 8) >= 0)
+			{
+				uint64_t c = 1;
+				for (int i = 0; i < 8 && c != 0; ++i)
+				{
+					q[i] += c;
+					c = (q[i] == 0) ? 1ULL : 0ULL;
+				}
+				if (c != 0)
+				{
+					out_handled = true;
+					return false;
+				}
+			}
+			out_handled = true;
+			if ((q[2] | q[3] | q[4] | q[5] | q[6] | q[7]) != 0)
+				return false;
+			if ((q[1] >> 63) != 0)
+				return false;
+			const NumericWideInt res =
+				static_cast<NumericWideInt>((static_cast<unsigned __int128>(q[1]) << 64) | q[0]);
+			if (!DecimalFitsBank128(res))
+				return false;
+			out_val = res;
+			return true;
+		}
+
+		/* Exact round-half-up integer square root:
+		 * round_half_up(sqrt(V)) == (floor(sqrt(floor(4 * V))) + 1) >> 1. */
+		const int exp10 = static_cast<int>(out_scale) - static_cast<int>(in_scale);
+		if (MulU512ByU64(num, 4ULL))
+			return true;
+		if (exp10 > 0)
+		{
+			if (MulU512ByPow10(num, 2 * exp10))
+				return true;
+		}
+		else if (exp10 < 0)
+		{
+			if (MulU512ByPow10(den, -2 * exp10))
+				return true;
+		}
+		uint64_t q[8]{};
+		uint64_t rem[8]{};
+		DivModU512(num, den, q, rem);
+		out_handled = true;
+		if ((q[4] | q[5] | q[6] | q[7]) != 0)
+			return false;
+		unsigned __int128 r = 0;
+		for (int bit = 127; bit >= 0; --bit)
+		{
+			const unsigned __int128 cand = r | (static_cast<unsigned __int128>(1) << bit);
+			uint64_t sq[4];
+			SquareU128ToU256(cand, sq);
+			if (CmpLimbs(sq, q, 4) <= 0)
+				r = cand;
+		}
+		const unsigned __int128 rounded = (r >> 1) + (r & 1u);
+		if ((rounded >> 127) != 0)
+			return false;
+		const NumericWideInt res = static_cast<NumericWideInt>(rounded);
+		if (!DecimalFitsBank128(res))
+			return false;
+		out_val = res;
+		return true;
 	}
 
 	[[nodiscard]] static inline bool
@@ -719,6 +1082,7 @@ struct WelfordStddevStateOps {
 	{
 		const int64_t count = detail::ReadI64(state);
 		const double m2 = detail::ReadF64(state + 16);
+		const uint64_t flags = detail::ReadU64(state + 24);
 		if (count == 0 || (is_sample && count < 2))
 		{
 			out_has_val = false;
@@ -727,13 +1091,25 @@ struct WelfordStddevStateOps {
 			return true;
 		}
 		out_has_val = true;
-		if (std::isnan(m2))
+		if ((flags & kFlagHasSpecial) != 0 || std::isnan(m2))
 		{
 			out_is_special = true;
 			out_val = kDecimalNaN;
 			return true;
 		}
 		out_is_special = false;
+		if ((flags & kFlagExactDisabled) == 0)
+		{
+			const NumericWideInt sum_x = detail::ReadWide(state + 32);
+			uint64_t sum_x2[4];
+			std::memcpy(sum_x2, state + 48, sizeof(sum_x2));
+			bool handled = false;
+			const bool ok = FinalizeDecimalExact(
+				count, sum_x, sum_x2, in_scale, out_scale,
+				is_variance, is_sample, handled, out_val);
+			if (handled)
+				return ok;
+		}
 		const double denom = static_cast<double>(is_sample ? (count - 1) : count);
 		const double var_raw = (m2 > 0.0 ? m2 : 0.0) / denom;
 		const double base_val = is_variance ? var_raw : std::sqrt(var_raw);
@@ -758,6 +1134,7 @@ struct WelfordStddevStateOps {
 	{
 		const int64_t count = detail::ReadI64(state);
 		const double m2 = detail::ReadF64(state + 16);
+		const uint64_t flags = detail::ReadU64(state + 24);
 		if (count < 2)
 		{
 			out_has_val = false;
@@ -766,7 +1143,7 @@ struct WelfordStddevStateOps {
 			return;
 		}
 		out_has_val = true;
-		if (std::isnan(m2))
+		if ((flags & kFlagHasSpecial) != 0 || std::isnan(m2))
 		{
 			out_is_special = true;
 			out_val = kDecimalNaN;

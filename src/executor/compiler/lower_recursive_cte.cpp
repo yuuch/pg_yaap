@@ -285,7 +285,6 @@ CompileRecursiveBranchEpochPlan(
     const std::vector<pipeline::ColumnSchema> &target_schema,
     const pipeline::TupleDataLayoutSpec &scan_layout,
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
@@ -310,8 +309,6 @@ CompileRecursiveBranchEpochPlan(
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
-		!bundle.requires_leader_only && !force_leader_only &&
-			pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
 		pruned_scan_partitions};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -328,7 +325,6 @@ yaap::core::FrozenCompiledPlan
 CompileExternalMaterializedCteEpochPlan(
     const yaap::PhysicalMaterializedCTE &cte,
     const OptimizerPlanBundle &bundle,
-    bool force_leader_only,
     const std::map<size_t, ExternalCteSpool> &external_ctes,
     const yaap::core::RuntimeValueResolver *runtime_resolver,
     std::vector<yaap::core::RuntimeParamSpec> &inout_param_specs,
@@ -359,8 +355,6 @@ CompileExternalMaterializedCteEpochPlan(
 		&param_binder,
 		bundle.precompiled_cache.get(),
 		out_failure_reason,
-		!bundle.requires_leader_only && !force_leader_only &&
-			pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1,
 		pruned_scan_partitions};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return yaap::core::FrozenCompiledPlan{};
@@ -431,8 +425,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 
 	auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
 		&yaap::core::DefaultChunkAllocatorOps(), nullptr);
-	const bool multi_worker =
-		!bundle.requires_leader_only && pg_yaap::GetExecRuntimeConfig().parallel_max_workers > 1;
 	std::map<size_t, ExternalCteSpool> dry_external_ctes;
 	std::string compile_err;
 
@@ -457,7 +449,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			&param_binder,
 			nullptr,
 			&compile_err,
-			multi_worker,
 			nullptr};
 		if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 			return false;
@@ -481,7 +472,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 			&param_binder,
 			nullptr,
 			&compile_err,
-			multi_worker,
 			nullptr};
 		if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 			return false;
@@ -623,7 +613,6 @@ DryRunValidateRecursiveCtePlan(const OptimizerPlanBundle &bundle,
 		&param_binder,
 		nullptr,
 		&compile_err,
-		multi_worker,
 		nullptr};
 	if (!CompileOptimizerNode(*bundle.physical_plan.root, root_lctx, root_stream) ||
 	    !root_stream.valid() ||

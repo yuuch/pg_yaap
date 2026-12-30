@@ -136,6 +136,89 @@ IsNonVolatileSingleFilterExpr(const Expression *e)
 	}
 }
 
+bool
+IsSingleJoinChainLink(const LogicalOperator *op) noexcept
+{
+	if (IsUncorrelatedSingleJoinLink(op))
+		return true;
+	if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		op->children.size() != 2 || !op->children[0] || !op->children[1])
+	{
+		return false;
+	}
+	const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
+	return sj->join_type == JOIN_SINGLE &&
+		   sj->IsDelim() &&
+		   !sj->IsDependent() &&
+		   !sj->mark_index.has_value();
+}
+
+void
+CollectDelimGetOuterTablesInSubtree(const LogicalOperator *op, std::set<size_t> &out)
+{
+	if (!op)
+		return;
+	if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET)
+	{
+		const auto *dg = static_cast<const LogicalDelimGet *>(op);
+		for (const auto &ob : dg->outer_bindings)
+			out.insert(ob.table_index.index);
+	}
+	for (const auto &ch : op->children)
+		CollectDelimGetOuterTablesInSubtree(ch.get(), out);
+}
+
+/*
+ * A branch-guarded correlated JOIN_SINGLE has the decorrelated shape
+ * CROSS_PRODUCT(guard_arm(DELIM_GET), body_arm) where the guard condition came
+ * directly from the enclosing CASE/COALESCE filter.  Its body is safe to push
+ * alongside throwing outer filters when the whole RHS is provably <= 1 row and
+ * the unguarded subquery body arm itself is guaranteed non-throwing.
+ */
+bool
+IsBranchGuardedSingleBodySafe(const LogicalComparisonJoin *sj)
+{
+	if (!sj || !sj->IsDelim() || !sj->has_branch_guard ||
+		sj->children.size() != 2 || !sj->children[1])
+	{
+		return false;
+	}
+	if (!IsSubplanProvablyAtMostOneRow(sj->children[1].get()))
+		return false;
+	const LogicalOperator *rhs = sj->children[1].get();
+	while (rhs && rhs->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		   rhs->children.size() == 1 && rhs->children[0])
+	{
+		const auto *proj = static_cast<const LogicalProjection *>(rhs);
+		for (const auto &e : proj->expressions)
+		{
+			if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
+				return false;
+		}
+		rhs = rhs->children[0].get();
+	}
+	if (!rhs || rhs->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		rhs->children.size() != 2 || !rhs->children[0] || !rhs->children[1])
+	{
+		return false;
+	}
+	const bool left_delim = SubtreeContainsDelimGet(rhs->children[0].get());
+	const bool right_delim = SubtreeContainsDelimGet(rhs->children[1].get());
+	if (left_delim == right_delim)
+		return false;
+	const LogicalOperator *body_arm = left_delim ? rhs->children[1].get() : rhs->children[0].get();
+	return IsSubplanGuaranteedNonThrowing(body_arm, /*allow_single_join_if_at_most_one=*/true);
+}
+
+enum class SingleChainSafety {
+	FULLY_SAFE,             /* Every link is <= 1 row and guaranteed non-throwing. */
+	FILTER_GUARD_BODY_SAFE, /* At least one link has a throwing branch guard, but every
+	                         * such link has a provably <= 1 row non-throwing body and
+	                         * is not referenced by outer ancestors. */
+	UNSAFE,                 /* At least one link may throw in its body, exceed 1 row, or
+	                         * has a throwing guard referenced by outer ancestors. */
+};
+
 }  // namespace
 
 OptimizerPass
@@ -155,20 +238,49 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 
 	std::vector<LogicalOperator *> single_chain;
 	std::set<size_t> chain_single_tables;
-	bool chain_all_safe = true;
+	std::set<size_t> guard_only_single_tables;
+	SingleChainSafety chain_safety = SingleChainSafety::FULLY_SAFE;
+	bool chain_has_correlated = false;
 	LogicalOperator *cursor = join_plan.get();
-	while (IsUncorrelatedSingleJoinLink(cursor))
+	while (IsSingleJoinChainLink(cursor))
 	{
+		const auto *sj = static_cast<const LogicalComparisonJoin *>(cursor);
+		if (sj->IsCorrelated())
+			chain_has_correlated = true;
 		single_chain.push_back(cursor);
-		CollectOutputTables(cursor->children[1].get(), chain_single_tables);
-		if (!IsSubplanProvablyAtMostOneRow(cursor->children[1].get()) ||
-			!IsSubplanGuaranteedNonThrowing(cursor->children[1].get(),
-											/*allow_single_join_if_at_most_one=*/true))
+		std::set<size_t> link_rhs_tables;
+		CollectOutputTables(cursor->children[1].get(), link_rhs_tables);
+		chain_single_tables.insert(link_rhs_tables.begin(), link_rhs_tables.end());
+		const bool link_safe =
+			IsSubplanProvablyAtMostOneRow(cursor->children[1].get()) &&
+			IsSubplanGuaranteedNonThrowing(cursor->children[1].get(),
+										   /*allow_single_join_if_at_most_one=*/true);
+		if (!link_safe)
 		{
-			chain_all_safe = false;
+			bool rhs_ref_by_ancestor = false;
+			for (size_t t : link_rhs_tables)
+			{
+				if (ancestor_tables.count(t) != 0)
+				{
+					rhs_ref_by_ancestor = true;
+					break;
+				}
+			}
+			if (!rhs_ref_by_ancestor && IsBranchGuardedSingleBodySafe(sj))
+			{
+				if (chain_safety == SingleChainSafety::FULLY_SAFE)
+					chain_safety = SingleChainSafety::FILTER_GUARD_BODY_SAFE;
+				guard_only_single_tables.insert(link_rhs_tables.begin(), link_rhs_tables.end());
+			}
+			else
+			{
+				chain_safety = SingleChainSafety::UNSAFE;
+			}
 		}
 		cursor = cursor->children[0].get();
 	}
+	const bool chain_all_safe = (chain_safety == SingleChainSafety::FULLY_SAFE);
+	const bool chain_all_body_safe = (chain_safety != SingleChainSafety::UNSAFE);
 	LogicalOperator *bottom_single = single_chain.empty() ? nullptr : single_chain.back();
 	LogicalOperator *inner_op = bottom_single ? bottom_single->children[0].get() : nullptr;
 	if (!inner_op)
@@ -181,7 +293,8 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	 * chain when no outer operator references the JOIN_SINGLE outputs and no
 	 * JOIN_SINGLE link references the projection's own table_index.
 	 */
-	if (!keep_filters.empty() &&
+	if (!chain_has_correlated &&
+		!keep_filters.empty() &&
 		inner_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
 		inner_op->children.size() == 1 &&
 		inner_op->children[0] &&
@@ -285,7 +398,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	 * predicates are guaranteed non-throwing and independent of the
 	 * JOIN_SINGLE outputs.
 	 */
-	if (!keep_filters.empty())
+	if (!chain_has_correlated && !keep_filters.empty())
 	{
 		LogicalFilter *post_agg_filter = nullptr;
 		LogicalAggregate *agg = nullptr;
@@ -465,7 +578,8 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	 * can continue down into underlying projections, joins, or cross products
 	 * ahead of more expensive inner filters.
 	 */
-	if (!keep_filters.empty() &&
+	if (!chain_has_correlated &&
+		!keep_filters.empty() &&
 		chain_all_safe &&
 		inner_op->type == LogicalOperatorType::LOGICAL_FILTER &&
 		inner_op->children.size() == 1 &&
@@ -586,10 +700,32 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			}
 		}
 	}
+	const bool inner_is_plain_inner_join =
+		inner_is_join &&
+		!static_cast<const LogicalComparisonJoin *>(inner_op)->IsCorrelated() &&
+		!static_cast<const LogicalComparisonJoin *>(inner_op)->null_keys_match &&
+		static_cast<const LogicalComparisonJoin *>(inner_op)->join_type == JOIN_INNER;
+	const bool right_arm_non_empty =
+		inner_op->children.size() == 2 && inner_op->children[1] &&
+		inner_op->children[1]->estimated_cardinality > 0 &&
+		!IsSubtreeStaticallyEmpty(inner_op->children[1].get()) &&
+		!IsDummyRootedGateSubtree(inner_op->children[1].get());
+	const bool left_arm_non_empty =
+		inner_op->children.size() == 2 && inner_op->children[0] &&
+		inner_op->children[0]->estimated_cardinality > 0 &&
+		!IsSubtreeStaticallyEmpty(inner_op->children[0].get()) &&
+		!IsDummyRootedGateSubtree(inner_op->children[0].get());
 	if (other_side_can_filter_rows && !chain_all_safe)
 	{
-		can_push_inner_left = inner_is_nongated_cross;
-		can_push_inner_right = false;
+		const bool allow_body_safe_cross_left =
+			(inner_is_plain_inner_join || inner_is_cross) &&
+			chain_all_body_safe && right_arm_non_empty;
+		const bool allow_body_safe_cross_right =
+			(inner_is_plain_inner_join || inner_is_cross) &&
+			chain_all_body_safe && left_arm_non_empty;
+		can_push_inner_left = can_push_inner_left &&
+			(inner_is_nongated_cross || allow_body_safe_cross_left);
+		can_push_inner_right = can_push_inner_right && allow_body_safe_cross_right;
 	}
 	if (can_push_inner_left || can_push_inner_right)
 	{
@@ -597,11 +733,48 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		std::set<size_t> inner_right_tables;
 		CollectOutputTables(inner_op->children[0].get(), inner_left_tables);
 		CollectOutputTables(inner_op->children[1].get(), inner_right_tables);
-		const bool inner_is_plain_inner_join =
-			inner_is_join &&
-			!static_cast<const LogicalComparisonJoin *>(inner_op)->IsCorrelated() &&
-			!static_cast<const LogicalComparisonJoin *>(inner_op)->null_keys_match &&
-			static_cast<const LogicalComparisonJoin *>(inner_op)->join_type == JOIN_INNER;
+
+		/* For correlated JOIN_SINGLE links in the chain, every table from
+		 * inner_op referenced by correlated_columns, join conditions, or
+		 * DELIM_GET outer bindings must live strictly inside the target arm. */
+		std::set<size_t> chain_required_inner_tables;
+		if (chain_has_correlated)
+		{
+			std::set<size_t> inner_all_tables = inner_left_tables;
+			inner_all_tables.insert(inner_right_tables.begin(), inner_right_tables.end());
+			std::set<size_t> available_single_tables;
+			for (auto it = single_chain.rbegin(); it != single_chain.rend(); ++it)
+			{
+				const auto *sj = static_cast<const LogicalComparisonJoin *>(*it);
+				std::set<size_t> rhs_tables;
+				CollectOutputTables(sj->children[1].get(), rhs_tables);
+				auto record_dep = [&](size_t t) {
+					if (rhs_tables.count(t) == 0 && available_single_tables.count(t) == 0)
+						chain_required_inner_tables.insert(t);
+				};
+				for (const auto &cc : sj->correlated_columns)
+					record_dep(cc.table_index.index);
+				for (const auto &cond : sj->conditions)
+				{
+					std::set<size_t> crefs;
+					CollectReferencedTables(cond.get(), crefs);
+					for (size_t t : crefs)
+						record_dep(t);
+				}
+				std::set<size_t> dg_outer_tables;
+				CollectDelimGetOuterTablesInSubtree(sj->children[1].get(), dg_outer_tables);
+				for (size_t t : dg_outer_tables)
+				{
+					if (inner_all_tables.count(t) != 0)
+						record_dep(t);
+				}
+				available_single_tables.insert(rhs_tables.begin(), rhs_tables.end());
+			}
+			if (!IsSubset(chain_required_inner_tables, inner_left_tables))
+				can_push_inner_left = false;
+			if (!IsSubset(chain_required_inner_tables, inner_right_tables))
+				can_push_inner_right = false;
+		}
 		if (inner_is_plain_inner_join)
 		{
 			if (can_push_inner_left &&
@@ -619,16 +792,12 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			!other_side_can_filter_rows ||
 			inner_is_nongated_cross ||
 			(inner_is_unguarded_delim_join && chain_all_safe) ||
-			((inner_is_plain_inner_join || inner_is_cross) && chain_all_safe &&
-			 inner_op->children[1]->estimated_cardinality > 0 &&
-			 !IsSubtreeStaticallyEmpty(inner_op->children[1].get()) &&
-			 !IsDummyRootedGateSubtree(inner_op->children[1].get()));
+			((inner_is_plain_inner_join || inner_is_cross) && chain_all_body_safe &&
+			 right_arm_non_empty);
 		const bool allow_throwing_on_right =
 			!other_side_can_filter_rows ||
-			((inner_is_plain_inner_join || inner_is_cross) && chain_all_safe &&
-			 inner_op->children[0]->estimated_cardinality > 0 &&
-			 !IsSubtreeStaticallyEmpty(inner_op->children[0].get()) &&
-			 !IsDummyRootedGateSubtree(inner_op->children[0].get()));
+			((inner_is_plain_inner_join || inner_is_cross) && chain_all_body_safe &&
+			 left_arm_non_empty);
 		size_t left_matches = 0;
 		size_t right_matches = 0;
 		for (const auto &f : keep_filters)
@@ -637,7 +806,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			std::set<size_t> refs;
 			CollectReferencedTables(f.get(), refs);
 			bool touches_single = false;
-			std::set<size_t> non_single;
+			std::set<size_t> non_single = chain_required_inner_tables;
 			for (size_t t : refs)
 			{
 				if (chain_single_tables.count(t))
@@ -681,6 +850,39 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 				else
 				{
 					remaining_filters.push_back(std::move(f));
+				}
+			}
+			/* When pushing a throwing-guard JOIN_SINGLE link below a filtering
+			 * join/cross-product (FILTER_GUARD_BODY_SAFE), every such link must
+			 * belong exclusively to pushed_filters (never unpushed remaining_filters
+			 * or outer projections). */
+			if (other_side_can_filter_rows &&
+				chain_safety == SingleChainSafety::FILTER_GUARD_BODY_SAFE)
+			{
+				std::set<size_t> pushed_refs;
+				for (const auto &pf : pushed_filters)
+					CollectReferencedTables(pf.get(), pushed_refs);
+				std::set<size_t> remaining_refs;
+				for (const auto &rf : remaining_filters)
+					CollectReferencedTables(rf.get(), remaining_refs);
+				bool guard_links_exclusive_to_pushed = !guard_only_single_tables.empty();
+				for (size_t t : guard_only_single_tables)
+				{
+					if (pushed_refs.count(t) == 0 || remaining_refs.count(t) != 0)
+					{
+						guard_links_exclusive_to_pushed = false;
+						break;
+					}
+				}
+				if (!guard_links_exclusive_to_pushed)
+				{
+					std::vector<std::unique_ptr<Expression>> restored;
+					restored.reserve(pushed_filters.size() + remaining_filters.size());
+					for (auto &pf : pushed_filters)
+						restored.push_back(std::move(pf));
+					for (auto &rf : remaining_filters)
+						restored.push_back(std::move(rf));
+					return MakeFilterNode(std::move(join_plan), std::move(restored));
 				}
 			}
 			auto inner_plan = std::move(bottom_single->children[0]);
@@ -773,7 +975,7 @@ SingleJoinPlacement::Rewrite(std::unique_ptr<LogicalOperator> plan,
 		return Rewrite(std::move(child), node_ancestors);
 	}
 
-	if (IsUncorrelatedSingleJoinLink(plan->children[0].get()))
+	if (IsSingleJoinChainLink(plan->children[0].get()))
 		return PlaceFilterOverSingleJoinChain(std::move(plan), node_ancestors);
 
 	return plan;

@@ -885,10 +885,11 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 
 	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
-	const bool use_partition_probe =
-		((lctx.multi_worker ||
-		  pipeline::HashJoinScansBuildResults(join_mode)) &&
-		 !probe_keys.empty() && !build_keys.empty());
+	/* Always enable the 3-role Hybrid Hash Join (streaming fast-path when all
+	 * partitions fit, spillable paired-partition waves when memory is tight)
+	 * for keyed joins, including single-worker execution so tight memory_limit
+	 * never falls back to unspillable SEGMENTED_GLOBAL row-ref tables. */
+	const bool use_partition_probe = (!probe_keys.empty() && !build_keys.empty());
 
 	pipeline::OpDescriptor hj_desc{};
 	hj_desc.kind = pipeline::OpKind::HASH_JOIN;
