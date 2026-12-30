@@ -636,25 +636,19 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 				
 							},
 				[&]() {
+				const dsa_pointer rollback_payload_dp = segment->payload_dp;
+				segment->payload_dp = InvalidDsaPointer;
 				if (charged)
 					YaapBufferReleaseExternalBytes(state, bytes);
 				SpinLockAcquire(&arena->mutex);
-				if (DsaPointerIsValid(segment->payload_dp))
-				{
-					segment->free_next_dp = arena->free_payload_segment_dp;
-					arena->free_payload_segment_dp = segment->self_dp;
-					pg_atomic_write_u32(&arena->free_payload_count,
-						pg_atomic_read_u32(&arena->free_payload_count) + 1u);
-				}
-				else
-				{
-					segment->free_next_dp = arena->free_segment_dp;
-					arena->free_segment_dp = segment->self_dp;
-				}
+				segment->free_next_dp = arena->free_segment_dp;
+				arena->free_segment_dp = segment->self_dp;
 				++arena->free_segment_count;
 				pg_atomic_write_u32(&segment->state,
 					static_cast<uint32_t>(YaapSharedSegmentState::FREE));
 				SpinLockRelease(&arena->mutex);
+				if (DsaPointerIsValid(rollback_payload_dp))
+					dsa_free(dsa, rollback_payload_dp);
 							});
 		}
 		else if (zero_payload)
@@ -811,7 +805,8 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 		}
 		return true;
 	}
-	const bool evict_free_payload = arena->free_segment_count >= 4 ||
+	const bool evict_free_payload =
+		pg_atomic_read_u32(&arena->free_payload_count) >= 4u ||
 		YaapBufferResidentBytes(state) >= state->soft_limit / 4u;
 	dsa_pointer free_payload_dp = InvalidDsaPointer;
 	const uint64_t cap_bytes = segment->capacity;
@@ -873,15 +868,15 @@ YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 			break;
 		size_t count = 0;
 		bool list_exhausted = false;
+		bool corrupt_freelist = false;
 		SpinLockAcquire(&arena->mutex);
 		uint32_t remaining = pg_atomic_read_u32(&arena->free_payload_count);
 		while (count < kDetachBatch && DsaPointerIsValid(arena->free_payload_segment_dp))
 		{
 			auto *seg = ResolveDesc(dsa, arena->free_payload_segment_dp);
-			if (seg == nullptr)
+			if (seg == nullptr || arena->free_segment_count == 0)
 			{
-				arena->free_payload_segment_dp = InvalidDsaPointer;
-				list_exhausted = true;
+				corrupt_freelist = true;
 				break;
 			}
 			arena->free_payload_segment_dp = seg->free_next_dp;
@@ -895,32 +890,35 @@ YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 			if (remaining > 0)
 				--remaining;
 		}
-		if (!DsaPointerIsValid(arena->free_payload_segment_dp))
+		if (!corrupt_freelist && !DsaPointerIsValid(arena->free_payload_segment_dp))
 			list_exhausted = true;
 		pg_atomic_write_u32(&arena->free_payload_count,
 			list_exhausted ? 0u : remaining);
 		SpinLockRelease(&arena->mutex);
-		if (count == 0)
-			break;
-		volatile size_t completed = 0;
-		yaap::postgres::InvokePgTryWithCleanup(
-			[&]() {
-				for (size_t i = 0; i < count; ++i)
-				{
-					dsa_free(dsa, detached[i].dp);
-					YaapBufferReleaseExternalBytes(buffer_state, detached[i].bytes);
-					released += detached[i].bytes;
-					completed = i + 1;
-				}
-			},
-			[&]() {
-				/* Best-effort accounting cleanup if dsa_free raises ERROR
-				 * mid-batch; detached DSA allocations are reclaimed at query
-				 * DSA teardown. */
-				for (size_t rem = completed; rem < count; ++rem)
-					YaapBufferReleaseExternalBytes(buffer_state, detached[rem].bytes);
-			});
-		if (count < kDetachBatch || list_exhausted)
+		if (count > 0)
+		{
+			volatile size_t completed = 0;
+			yaap::postgres::InvokePgTryWithCleanup(
+				[&]() {
+					for (size_t i = 0; i < count; ++i)
+					{
+						dsa_free(dsa, detached[i].dp);
+						YaapBufferReleaseExternalBytes(buffer_state, detached[i].bytes);
+						released += detached[i].bytes;
+						completed = i + 1;
+					}
+				},
+				[&]() {
+					/* Best-effort accounting cleanup if dsa_free raises ERROR
+					 * mid-batch; detached DSA allocations are reclaimed at query
+					 * DSA teardown. */
+					for (size_t rem = completed; rem < count; ++rem)
+						YaapBufferReleaseExternalBytes(buffer_state, detached[rem].bytes);
+				});
+		}
+		if (corrupt_freelist)
+			YAAP_ERROR("pg_yaap: shared segment free-list is corrupt");
+		if (count == 0 || count < kDetachBatch || list_exhausted)
 			break;
 	}
 	return released;

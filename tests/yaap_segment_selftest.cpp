@@ -600,7 +600,33 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		    fl_arena->free_segment_count != kTotalSegs - 2u)
 			return fail("dual freelist cold reuse failed");
 
-		(void) warm_h;
+		/* Regression: Even with >= 4 empty descriptors sitting on free_segment_dp
+		 * (10 empty descriptors here), retiring active segments when
+		 * free_payload_count < 4 and resident < soft_limit / 4 must replenish the
+		 * warm payload cache rather than starving free_payload_segment_dp. */
+		for (const auto &active_h : {warm_h, cold_h})
+		{
+			auto *seg = pg_yaap::buffer::YaapSharedSegmentResolve(dsa, fl_arena_dp, active_h);
+			if (seg == nullptr)
+				return fail("dual freelist active segment resolve failed");
+			pg_yaap::buffer::YaapSharedSegmentSeal(seg);
+			pg_yaap::buffer::YaapSharedSegmentPublish(seg);
+			if (!pg_yaap::buffer::YaapSharedSegmentRetire(dsa, &fl_budget, fl_arena_dp, active_h))
+				return fail("dual freelist second-round retire failed");
+		}
+		if (pg_atomic_read_u32(&fl_arena->free_payload_count) != 2u ||
+		    !DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
+		    fl_arena->free_segment_count != kTotalSegs)
+			return fail("dual freelist warm cache starved by empty descriptor count");
+
+		const uint64_t resident_before_rewarm = pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget);
+		const auto rewarm_h = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
+			dsa, &fl_budget, fl_arena_dp, 0, 0, false);
+		if (!rewarm_h.IsValid() ||
+		    pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != resident_before_rewarm ||
+		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 1u)
+			return fail("dual freelist second-round warm allocate failed");
+
 		pg_yaap::buffer::YaapSharedSegmentArenaDestroy(dsa, &fl_budget, fl_arena_dp);
 		if (pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != 0)
 			return fail("dual freelist arena destroy leaked resident bytes");
