@@ -16,11 +16,12 @@ duckdb/test/sql/progress/test_verify_progress.test
 duckdb/test/sql/join/mark/simplifier_results.test
 
 # 4. Multi-connection aborted-append / UNIQUE constraint races and concurrent global schema races
+# (including DuckDB storage/attach/* tests whose skipped ATTACH statements fall through to leaked global schemas like a.tbl / b.tbl)
 duckdb/test/sql/transactions/test_index_large_aborted_append.test
 duckdb/test/sql/transactions/test_index_rollback_flushed_data.test
 duckdb/test/sql/catalog/nested_schema/drop_nested_schema.test
 duckdb/test/sql/catalog/nested_schema/nested_constraints.test
-duckdb/test/sql/storage/attach/attach_autocheckpoint_propagation.test
+duckdb/test/sql/storage/attach/
 duckdb/test/sql/index/art/create_drop/test_art_create_concurrently.test
 
 # 5. Intentionally massive/OOM setup stress tests exceeding the 10s per-statement watchdog
