@@ -508,6 +508,8 @@ EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &glob
 	const volatile uint64_t target = (target_resident == UINT64_MAX)
 		? HashAggCombineResidentTarget(buffer_state)
 		: target_resident;
+	if (buffer::YaapBufferResidentBytes(buffer_state) <= target)
+		return;
 	if (ctx.control != nullptr)
 	{
 		if (DsaPointerIsValid(ctx.control->shared_segment_arena_root))
@@ -3340,7 +3342,8 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	 * direct page images.  The row-reference directory and logical segment
 	 * handles remain unchanged; source reloads the same segment on demand. */
 	if (auto *buffer_state = ResolveBufferState(ctx);
-		buffer_state != nullptr)
+		buffer_state != nullptr &&
+		buffer::YaapBufferResidentBytes(buffer_state) > HashAggCombineResidentTarget(buffer_state))
 	{
 		if (ctx.control != nullptr)
 		{

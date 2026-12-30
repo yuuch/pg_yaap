@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  TPC-H SF100 热缓存较 pg_duckdb 快 <strong>15.88×</strong> · <strong>22/22</strong> 条查询全部完成
+  TPC-H SF100 热缓存较 pg_duckdb 快 <strong>15.88×</strong>（22/22） · TPC-DS SF100 全量 103 条 <strong>373.06 s</strong>（pg_yaap v0.0.7）
 </p>
 <p align="center">
   <sub>无需 ETL · 无需列存副本 · 不改存储 · 不另建分析库 · 不 Fork PostgreSQL</sub>
@@ -65,6 +65,16 @@
 测试机为 AMD EPYC 9T34（64 vCPU、243 GiB 内存），PostgreSQL 18.7，PGDATA 约 129 GiB（SF100 是 TPC-H 规模因子，不是堆表体积）。冷热两轮中双方都跑完了全部 22 条查询：数据集和 PostgreSQL 服务端配置一致，引擎参数各自调优，两者内存上限的语义不同。热缓存轮次提前预热了全部 8 张表；冷启动轮次在查询序列开始前清空 PostgreSQL 与系统缓存，后续查询仍可能命中前面读过的页。
 
 [完整 SF100 报告](docs/benchmarks/tpch-sf100-aliyun-ecs.zh.md) · [全部结果](docs/benchmarks/README.md)
+
+### TPC-DS SF100 — 阿里云 ECS
+
+| 引擎 | 完成数 | 总耗时（DB / Wall） | 不含 `Q67`（102 条） |
+|---|---:|---:|---:|
+| **pg_yaap `v0.0.7`** | **103 / 103** | **373.06 s** / 374.23 s | **273.04 s** |
+
+测试机为 AMD EPYC 9T34（64 物理核、256 GB 内存），PostgreSQL 18.7，`io_method=worker`（`io_workers=8`），`pg_yaap.parallel_max_workers=56`，`memory_limit='64GB'`，`numeric_mode='bounded'`，25 张表共 107 GB 主表数据（108 GB PGDATA）全部预热进 `136GB shared_buffers`（`runs=1`，无 warmup 轮次；仅测 `pg_yaap`，未跑 `pg_duckdb` 对比）。
+
+[完整 TPC-DS SF100 报告](docs/benchmarks/tpcds-sf100-aliyun-ecs.md) · [全部结果](docs/benchmarks/README.md)
 
 <details>
 <summary><strong>更多结果 — Apple M4 Pro</strong></summary>
@@ -197,7 +207,7 @@ pg_yaap 接管符合条件的分析查询的优化与执行：向量化 Pipeline
 | 配置 | [配置参考](docs/configuration.md) |
 | 兼容性 | [SQL 支持矩阵与限制](docs/compatibility.zh.md) |
 | 架构 | [Pipeline Runtime](docs/pipeline_runtime.md) |
-| 性能 | [基准测试](docs/benchmarks/README.md)、[TPC-H SF100](docs/benchmarks/tpch-sf100-aliyun-ecs.zh.md) |
+| 性能 | [基准测试](docs/benchmarks/README.md)、[TPC-H SF100](docs/benchmarks/tpch-sf100-aliyun-ecs.zh.md)、[TPC-DS SF100](docs/benchmarks/tpcds-sf100-aliyun-ecs.md) |
 | 可观测性 | [执行追踪](docs/execution_trace.md) |
 | 开发 | [测试](docs/testing.md)、[发布验证](docs/release_qualification.md) |
 

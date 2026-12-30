@@ -518,6 +518,7 @@ YaapSharedSegmentArenaCreate(dsa_area *dsa, YaapBufferSharedState *state,
 	arena->segment_index_bytes = 0;
 	arena->segment_count = 0;
 	arena->free_segment_count = 0;
+	pg_atomic_init_u32(&arena->free_payload_count, 0);
 	arena->next_segment_id = 0;
 	arena->self_dp = arena_dp;
 	arena->first_segment_dp = InvalidDsaPointer;
@@ -590,6 +591,12 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 		segment->chain_next_dp = InvalidDsaPointer;
 		segment->spill_extent = YaapSpillExtent{};
 		const bool needs_payload = !DsaPointerIsValid(segment->payload_dp);
+		if (!needs_payload)
+		{
+			const uint32_t cur_free_payloads = pg_atomic_read_u32(&arena->free_payload_count);
+			if (cur_free_payloads > 0)
+				pg_atomic_write_u32(&arena->free_payload_count, cur_free_payloads - 1u);
+		}
 		pg_atomic_write_u32(&segment->readers, 0);
 		pg_atomic_write_u32(&segment->state,
 							static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL));
@@ -620,6 +627,11 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 				segment->free_next_dp = arena->free_segment_dp;
 				arena->free_segment_dp = segment->self_dp;
 				++arena->free_segment_count;
+				if (DsaPointerIsValid(segment->payload_dp))
+				{
+					pg_atomic_write_u32(&arena->free_payload_count,
+						pg_atomic_read_u32(&arena->free_payload_count) + 1u);
+				}
 				pg_atomic_write_u32(&segment->state,
 					static_cast<uint32_t>(YaapSharedSegmentState::FREE));
 				SpinLockRelease(&arena->mutex);
@@ -788,6 +800,11 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 		free_payload_dp = segment->payload_dp;
 		segment->payload_dp = InvalidDsaPointer;
 	}
+	else if (DsaPointerIsValid(segment->payload_dp))
+	{
+		pg_atomic_write_u32(&arena->free_payload_count,
+			pg_atomic_read_u32(&arena->free_payload_count) + 1u);
+	}
 	segment->free_next_dp = arena->free_segment_dp;
 	arena->free_segment_dp = segment->self_dp;
 	++arena->free_segment_count;
@@ -813,33 +830,58 @@ YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
 	if (arena == nullptr || buffer_state == nullptr)
 		return 0;
+	if (pg_atomic_read_u32(&arena->free_payload_count) == 0)
+		return 0;
+
+	struct DetachedPayload
+	{
+		dsa_pointer dp;
+		uint64_t bytes;
+	};
+	constexpr size_t kDetachBatch = 64;
+	DetachedPayload detached[kDetachBatch];
 	uint64_t released = 0;
+
 	for (;;)
 	{
-		dsa_pointer detach_dp = InvalidDsaPointer;
-		uint64_t cap_bytes = 0;
+		if (pg_atomic_read_u32(&arena->free_payload_count) == 0)
+			break;
+		size_t count = 0;
+		bool list_exhausted = false;
 		SpinLockAcquire(&arena->mutex);
-		dsa_pointer *link = &arena->free_segment_dp;
-		while (DsaPointerIsValid(*link))
+		uint32_t remaining = pg_atomic_read_u32(&arena->free_payload_count);
+		dsa_pointer link = arena->free_segment_dp;
+		while (remaining > 0 && count < kDetachBatch && DsaPointerIsValid(link))
 		{
-			auto *seg = ResolveDesc(dsa, *link);
+			auto *seg = ResolveDesc(dsa, link);
 			if (seg == nullptr)
-				break;
-			if (DsaPointerIsValid(seg->payload_dp))
 			{
-				detach_dp = seg->payload_dp;
-				seg->payload_dp = InvalidDsaPointer;
-				cap_bytes = seg->capacity;
+				list_exhausted = true;
 				break;
 			}
-			link = &seg->free_next_dp;
+			if (DsaPointerIsValid(seg->payload_dp))
+			{
+				detached[count++] = {seg->payload_dp, seg->capacity};
+				seg->payload_dp = InvalidDsaPointer;
+				--remaining;
+			}
+			link = seg->free_next_dp;
 		}
+		if (!DsaPointerIsValid(link))
+			list_exhausted = true;
+		pg_atomic_write_u32(&arena->free_payload_count,
+			list_exhausted ? 0u : remaining);
 		SpinLockRelease(&arena->mutex);
-		if (!DsaPointerIsValid(detach_dp))
+		if (count == 0)
 			break;
-		dsa_free(dsa, detach_dp);
-		YaapBufferReleaseExternalBytes(buffer_state, cap_bytes);
-		released += cap_bytes;
+		for (size_t i = 0; i < count; ++i)
+		{
+			dsa_free(dsa, detached[i].dp);
+			YaapBufferReleaseExternalBytes(buffer_state, detached[i].bytes);
+			released += detached[i].bytes;
+		}
+		if (count < kDetachBatch || list_exhausted)
+			break;
 	}
 	return released;
 }
