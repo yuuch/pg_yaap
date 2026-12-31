@@ -350,6 +350,38 @@ struct ProsupportSimplifyDepthGuard {
 	~ProsupportSimplifyDepthGuard() noexcept { --tls_prosupport_simplify_depth; }
 };
 
+static ::Node *
+TryEvalConstArgForProsupport(::Node *raw_arg)
+{
+	/*
+	 * Under Invariant #8, a throwing immutable constant sub-argument
+	 * (e.g., int4range(10, 1, '[]') under AND FALSE) must not abort
+	 * prosupport preparation and force PG delegation; swallow ordinary
+	 * eval errors here and leave the argument unfolded for runtime.
+	 */
+	MemoryContext volatile saved_arg_mcxt = CurrentMemoryContext;
+	::Node *volatile folded = nullptr;
+	PG_TRY();
+	{
+		folded = PgEvalConstExprReadOnly(raw_arg);
+	}
+	PG_CATCH();
+	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			PG_RE_THROW();
+		}
+		MemoryContextSwitchTo(saved_arg_mcxt);
+		FlushErrorState();
+		folded = nullptr;
+	}
+	PG_END_TRY();
+	return (folded != nullptr && IsA(folded, Const)) ? folded : nullptr;
+}
+
 static bool
 TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 									  Oid result_type,
@@ -415,9 +447,7 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 				else if (raw_arg != nullptr &&
 						 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
 				{
-					::Node *folded = PgEvalConstExprReadOnly(raw_arg);
-					if (folded != nullptr && IsA(folded, Const))
-						arg_node = folded;
+					arg_node = TryEvalConstArgForProsupport(raw_arg);
 				}
 				if (arg_node == nullptr)
 				{
