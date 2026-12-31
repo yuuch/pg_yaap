@@ -1655,6 +1655,235 @@ class TestSqlsmithRun50510291486Fixes(unittest.TestCase):
             self.assertEqual(out_dual.category, STATUS_PASS)
             self.assertIsNone(out_dual.bug_status)
 
+    def test_run_52790298479_oracle_classifications(self) -> None:
+        err_42p22_cmp = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        err_42p22_ilike = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for ILIKE",
+        )
+        err_42p22_regex = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for regular expression",
+        )
+        err_3d000 = SessionResult(
+            ok=False,
+            sqlstate="3D000",
+            error_msg='database "short_1" does not exist',
+        )
+        err_22023 = SessionResult(
+            ok=False,
+            sqlstate="22023",
+            error_msg="argument list must have even number of elements",
+        )
+        err_21000 = SessionResult(
+            ok=False,
+            sqlstate="21000",
+            error_msg="more than one row returned by a subquery used as an expression",
+        )
+        err_42501 = SessionResult(
+            ok=False,
+            sqlstate="42501",
+            error_msg="permission denied for table secret",
+        )
+
+        # 1. #313 (0bd5f42c32b0): PG 3D000 (has_database_privilege nonexistent DB)
+        #    short-circuited by YAAP to 0 rows on subquery/join -> SKIP_EMPTY_SHORT_CIRCUIT,
+        #    while standalone query without subquery/join STILL fails.
+        sql_313 = (
+            "SELECT NULL FROM (SELECT id FROM rq.toast_hot WHERE "
+            "pg_catalog.has_database_privilege(big_txt, 'CONNECT') LIMIT ALL) subq_0 "
+            "WHERE EXISTS (SELECT 1 FROM rq.toast_hot WHERE false)"
+        )
+        h_313 = self._make_harness(pg_res=err_3d000, yaap_res=SessionResult(ok=True, rows=[]))
+        out_313 = h_313.evaluate_statement(sql_313, analyze_sql_determinism(sql_313), recover_on_crash=False)
+        self.assertEqual(out_313.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        sql_313_plain = "SELECT pg_catalog.has_database_privilege('short_1', 'CONNECT')"
+        h_313_p = self._make_harness(pg_res=err_3d000, yaap_res=SessionResult(ok=True, rows=[]))
+        out_313_p = h_313_p.evaluate_statement(
+            sql_313_plain, analyze_sql_determinism(sql_313_plain), recover_on_crash=False
+        )
+        self.assertEqual(out_313_p.category, BUG_ERROR_MISMATCH)
+
+        # 2. #310 (4de97cfae543): PG 42P22 vs YAAP OK (0 rows) skips when YAAP statically
+        #    folded empty input ([rows=0, / EMPTY_RESULT) OR PG EXPLAIN uses a Join, while
+        #    genuine non-empty/standalone 42P22 bypasses (e.g. name <> name) STILL fail!
+        sql_310_empty = (
+            "SELECT NULL FROM (SELECT WHERE NULL LIMIT ALL) subq_0 "
+            "WHERE pg_catalog.current_database() = (SELECT pg_catalog.max(s_ci) FROM rq.collation_nondet_t)"
+        )
+        h_310e = self._make_harness(
+            pg_res=err_42p22_cmp,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=SessionResult(ok=True, rows=[("Result",)]),
+        )
+        h_310e.yaap_session.exp_res = SessionResult(
+            ok=True,
+            rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=0, cols=1, exprs=1]",),
+            ],
+        )
+        out_310e = h_310e.evaluate_statement(
+            sql_310_empty, analyze_sql_determinism(sql_310_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_310e.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        # Child node with `[rows=0,` (e.g. LIMIT 1 OFFSET 99) under a non-empty root
+        # must NOT be mistaken for a statically empty plan.
+        sql_310_child_zero = (
+            "SELECT NULL FROM rq.collation_matrix ref_0 "
+            "WHERE ref_0.s_c = ref_0.s_icu AND (SELECT id FROM rq.type_extremes LIMIT 1 OFFSET 99) IS NULL"
+        )
+        h_310_cz = self._make_harness(
+            pg_res=err_42p22_cmp,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan",)]),
+        )
+        h_310_cz.yaap_session.exp_res = SessionResult(
+            ok=True,
+            rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=8, cols=1, exprs=1]",),
+                ("`- HASH_JOIN [rows=8, cols=2, type=SINGLE, build=right]",),
+                ("   |- TABLE_SCAN [rows=8, cols=1, table=ref_0]",),
+                ("   `- LIMIT [rows=0, cols=1, has_offset=true]",),
+            ],
+        )
+        out_310_cz = h_310_cz.evaluate_statement(
+            sql_310_child_zero, analyze_sql_determinism(sql_310_child_zero), recover_on_crash=False
+        )
+        self.assertEqual(out_310_cz.category, BUG_ERROR_MISMATCH)
+
+        sql_310_join = (
+            "SELECT NULL FROM (SELECT ref_0.s_icu AS c1 FROM rq.collation_matrix ref_0 "
+            "INNER JOIN rq.type_extremes ref_1 ON ref_0.grp < ref_1.i8 "
+            "WHERE (SELECT id FROM rq.empty_t) <= ref_1.i2) subq_0 "
+            "WHERE pg_catalog.pg_client_encoding() = subq_0.c1"
+        )
+        h_310j = self._make_harness(
+            pg_res=err_42p22_cmp,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        out_310j = h_310j.evaluate_statement(
+            sql_310_join, analyze_sql_determinism(sql_310_join), recover_on_crash=False
+        )
+        self.assertEqual(out_310j.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        sql_310_name_bug = (
+            "SELECT NULL FROM rq.collation_matrix ref_0 "
+            "WHERE pg_catalog.getdatabaseencoding() <> pg_catalog.name(ref_0.s_icu)"
+        )
+        h_310_bug = self._make_harness(
+            pg_res=err_42p22_cmp,
+            yaap_res=SessionResult(ok=True, rows=[("",)] * 7),
+        )
+        out_310_bug = h_310_bug.evaluate_statement(
+            sql_310_name_bug, analyze_sql_determinism(sql_310_name_bug), recover_on_crash=False
+        )
+        self.assertEqual(out_310_bug.category, BUG_ERROR_MISMATCH)
+
+        # 3. #310 OR shards + fc95aefcb8dd: reverse OR short-circuit (PG 42P22 / 22023 vs
+        #    YAAP OK rows > 0) skips cleanly, while PG 21000 / 42501 / non-OR STILL fail.
+        sql_or_42p22 = "SELECT NULL FROM rq.collation_matrix ref_0 WHERE ref_0.s_c < ref_0.s_icu OR ref_0.s_icu IS NOT NULL"
+        h_or42 = self._make_harness(pg_res=err_42p22_cmp, yaap_res=SessionResult(ok=True, rows=[("",)] * 7))
+        self.assertEqual(
+            h_or42.evaluate_statement(sql_or_42p22, analyze_sql_determinism(sql_or_42p22), recover_on_crash=False).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        sql_or_22023 = (
+            "SELECT NULL FROM rq.wide_numeric_t ref_0 INNER JOIN rq.wide_t ref_1 ON TRUE "
+            "WHERE pg_catalog.jsonb_build_object() >= pg_catalog.jsonb_build_object(ref_0.huge) "
+            "OR ref_1.c10 IS NOT NULL"
+        )
+        h_or22 = self._make_harness(pg_res=err_22023, yaap_res=SessionResult(ok=True, rows=[("",)] * 10))
+        self.assertEqual(
+            h_or22.evaluate_statement(sql_or_22023, analyze_sql_determinism(sql_or_22023), recover_on_crash=False).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        for must_fail_err in (err_21000, err_42501):
+            h_mf = self._make_harness(pg_res=must_fail_err, yaap_res=SessionResult(ok=True, rows=[("",)] * 5))
+            self.assertEqual(
+                h_mf.evaluate_statement(sql_or_22023, analyze_sql_determinism(sql_or_22023), recover_on_crash=False).category,
+                BUG_ERROR_MISMATCH,
+            )
+
+        # 4. #311 / #312 hit 1 / 4dd6c1fdab9c: PG OK (0 rows) vs YAAP 42P22 on JOIN/LATERAL/
+        #    subquery skips cleanly (including unrelated CASE/NULLIF on point/circle), while
+        #    CASE/COALESCE dead-branch bugs guarding the collation op STILL fail!
+        sql_311 = (
+            "SELECT NULL FROM rq.collation_matrix ref_0 "
+            "RIGHT JOIN rq.fanout_j2 ref_1 ON ref_1.v2 IS NULL "
+            "WHERE ref_0.s_icu !~~* ref_0.s_c"
+        )
+        h_311 = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_42p22_ilike)
+        self.assertEqual(
+            h_311.evaluate_statement(sql_311, analyze_sql_determinism(sql_311), recover_on_crash=False).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        sql_312_lat = (
+            "SELECT NULLIF(CASE WHEN NULL::point >^ NULL::point THEN 1 ELSE 2 END, 3) "
+            "FROM rq.collation_nondet_t ref_0, "
+            "LATERAL (SELECT ref_0.id WHERE NULL) subq_1 "
+            'WHERE pg_catalog."current_user"() !~ ref_0.s_ci'
+        )
+        h_312l = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_42p22_regex)
+        self.assertEqual(
+            h_312l.evaluate_statement(sql_312_lat, analyze_sql_determinism(sql_312_lat), recover_on_crash=False).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        sql_case_dead_42p22 = (
+            "SELECT NULL FROM rq.collation_matrix ref_0 "
+            "RIGHT JOIN rq.fanout_j2 ref_1 ON ref_1.v2 IS NULL "
+            "WHERE CASE WHEN false THEN ref_0.s_icu !~~* ref_0.s_c ELSE false END"
+        )
+        h_cd42 = self._make_harness(pg_res=SessionResult(ok=True, rows=[]), yaap_res=err_42p22_ilike)
+        self.assertEqual(
+            h_cd42.evaluate_statement(
+                sql_case_dead_42p22, analyze_sql_determinism(sql_case_dead_42p22), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # 5. #312 hit 2 (force_spill_bounded_w2): PG OK (rows > 0) vs YAAP 42P22 under
+        #    undefined AND conjunction order skips cleanly (including inside first CASE WHEN),
+        #    while dead CASE THEN / 2nd WHEN / standalone without AND STILL fail!
+        sql_312_and = (
+            "SELECT CASE WHEN (pg_catalog.pg_client_encoding() ~* ref_0.s_icu) AND FALSE "
+            "THEN ref_0.s_icu ELSE ref_0.s_icu END FROM rq.collation_matrix ref_0"
+        )
+        h_312a = self._make_harness(pg_res=SessionResult(ok=True, rows=[("a",)] * 7), yaap_res=err_42p22_regex)
+        self.assertEqual(
+            h_312a.evaluate_statement(sql_312_and, analyze_sql_determinism(sql_312_and), recover_on_crash=False).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        for bad_sql in (
+            "SELECT CASE WHEN false THEN (pg_catalog.pg_client_encoding() ~* ref_0.s_icu) ELSE false END "
+            "FROM rq.collation_matrix ref_0 WHERE ref_0.id > 0 AND ref_0.grp > 0",
+            "SELECT CASE WHEN true THEN true WHEN (pg_catalog.pg_client_encoding() ~* ref_0.s_icu) THEN false END "
+            "FROM rq.collation_matrix ref_0 WHERE ref_0.id > 0 AND ref_0.grp > 0",
+            "SELECT pg_catalog.pg_client_encoding() ~* ref_0.s_icu FROM rq.collation_matrix ref_0",
+        ):
+            h_bad = self._make_harness(pg_res=SessionResult(ok=True, rows=[("a",)] * 7), yaap_res=err_42p22_regex)
+            self.assertEqual(
+                h_bad.evaluate_statement(bad_sql, analyze_sql_determinism(bad_sql), recover_on_crash=False).category,
+                BUG_ERROR_MISMATCH,
+                bad_sql,
+            )
+
 
 class TestClientSideHangWatchdog(unittest.TestCase):
     def test_hard_hung_classification_and_recovery(self) -> None:

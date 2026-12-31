@@ -1867,6 +1867,66 @@ PhysicalSubtreeContainsDelimScan(const PhysicalOperator *op) noexcept
 	return false;
 }
 
+static bool
+IsPhysicalProvablyAtMostOneRow(const PhysicalOperator *op) noexcept
+{
+	const PhysicalOperator *cur = op;
+	while (cur != nullptr) {
+		switch (cur->type) {
+			case PhysicalOperatorType::DUMMY_SCAN:
+				return true;
+			case PhysicalOperatorType::HASH_GROUP_BY:
+				return static_cast<const PhysicalHashAggregate *>(cur)->groups.empty();
+			case PhysicalOperatorType::LIMIT: {
+				const auto *lim = static_cast<const PhysicalLimit *>(cur);
+				uint64_t cnt = 0;
+				if (!lim->with_ties && core::TryParseLimitConstantUInt64(lim->limit_count, cnt) && cnt <= 1) {
+					return true;
+				}
+				if (cur->children.size() != 1) {
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
+			}
+			case PhysicalOperatorType::TOP_N: {
+				const auto *topn = static_cast<const PhysicalTopN *>(cur);
+				if (!topn->with_ties && topn->limit_count <= 1) {
+					return true;
+				}
+				if (cur->children.size() != 1) {
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
+			}
+			case PhysicalOperatorType::FILTER:
+			case PhysicalOperatorType::PROJECTION:
+			case PhysicalOperatorType::ORDER_BY:
+				if (cur->children.size() != 1) {
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
+			case PhysicalOperatorType::HASH_JOIN: {
+				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
+				if ((hj->join_type == JoinType::SEMI ||
+				     hj->join_type == JoinType::ANTI ||
+				     hj->join_type == JoinType::MARK ||
+				     hj->join_type == JoinType::SINGLE) &&
+				    cur->children.size() >= 1) {
+					cur = cur->children[0].get();
+					continue;
+				}
+				return false;
+			}
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
 bool
 PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
 {
@@ -1917,7 +1977,8 @@ PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
 		}
 		case PhysicalOperatorType::HASH_JOIN: {
 			const auto *hj = static_cast<const PhysicalHashJoin *>(op);
-			if (hj->join_type == JoinType::SINGLE) {
+			if (hj->join_type == JoinType::SINGLE &&
+			    (hj->children.size() < 2 || !IsPhysicalProvablyAtMostOneRow(hj->children[1].get()))) {
 				return true;
 			}
 			for (const Expression *e : hj->conditions) {

@@ -137,7 +137,14 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 	pipeline::OpDescriptor agg_sink{};
 	agg_sink.kind = pipeline::OpKind::HASH_AGGREGATE;
 	agg_sink.body.hash_agg.layout = layout_off;
-	agg_sink.body.hash_agg.max_groups = std::max<uint32_t>(static_cast<uint32_t>(producer_child.estimated_groups), 1024u);
+	const uint32_t scan_est_groups = static_cast<uint32_t>(
+		std::min<size_t>(scan.estimated_cardinality, static_cast<size_t>(UINT32_MAX)));
+	const uint32_t delim_max_groups = std::max({
+		1024u,
+		static_cast<uint32_t>(producer_child.estimated_groups),
+		scan_est_groups,
+		matched_ctx->producer_estimated_rows});
+	agg_sink.body.hash_agg.max_groups = delim_max_groups;
 	agg_sink.body.hash_agg.perfect_hash_capacity = 0;
 	const pipeline::OperatorId agg_op_id = lctx.builder->AllocOperatorId();
 	const pipeline::SharedChannelId agg_ch_id = lctx.builder->AllocChannel(agg_op_id);

@@ -998,15 +998,17 @@ IsBoundAggregateKernelNonThrowing(const yaap::BoundAggregateExpression &agg,
 								  bool allow_single_table_i16_sum_i64) noexcept
 {
 	if (agg.bound_agg.is_generic_callback)
-		return false;
+	{
+		return agg.bound_agg.IsRegrCount() ||
+			   agg.bound_agg.IsBoolAnd() ||
+			   agg.bound_agg.IsBoolOr() ||
+			   agg.bound_agg.IsBitwise() ||
+			   agg.bound_agg.IsFloatMinMax();
+	}
 	bool agg_safe = agg.bound_agg.IsCountStar() ||
 					agg.bound_agg.IsCount() ||
-					agg.bound_agg.IsRegrCount() ||
 					agg.bound_agg.IsMin() ||
-					agg.bound_agg.IsMax() ||
-					agg.bound_agg.IsBoolAnd() ||
-					agg.bound_agg.IsBoolOr() ||
-					agg.bound_agg.IsBitwise();
+					agg.bound_agg.IsMax();
 	if (!agg_safe && agg.children.size() == 1 && agg.children[0] != nullptr)
 	{
 		const auto &arg_lt = agg.children[0]->return_type;

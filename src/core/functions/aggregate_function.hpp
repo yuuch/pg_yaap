@@ -75,6 +75,13 @@ struct BoundAggregateFunction {
 			   canonical_name.compare(0, 11, "agg.bit_or.") == 0 ||
 			   canonical_name.compare(0, 12, "agg.bit_xor.") == 0;
 	}
+	bool IsFloatMinMax() const noexcept
+	{
+		return canonical_name == "agg.min.f32" ||
+			   canonical_name == "agg.min.f64" ||
+			   canonical_name == "agg.max.f32" ||
+			   canonical_name == "agg.max.f64";
+	}
 
 	bool Equals(const BoundAggregateFunction &other) const noexcept
 	{

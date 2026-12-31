@@ -12600,6 +12600,146 @@ TestSqlsmithRun52729176724Remediation()
 	}
 }
 
+static void
+TestSqlsmithRun52790298479Remediation()
+{
+	using namespace yaap;
+	using namespace yaap::core;
+
+	/* 1. #309: IsTransparentCastSpec must not treat kCastReinterpret between
+	 *    distinct EXTERNAL logical types (e.g. CIDR -> INET) as transparent,
+	 *    while same-ext_handle reinterprets remain transparent. */
+	{
+		const LogicalType cidr_lt = LogicalType::External(
+			TypeHandle{650}, PhysicalType::VAR_BYTES, 0, kCapPassThroughSafe);
+		const LogicalType inet_lt = LogicalType::External(
+			TypeHandle{869}, PhysicalType::VAR_BYTES, 0, kCapPassThroughSafe);
+		const LogicalType cidr_same_lt = LogicalType::External(
+			TypeHandle{650}, PhysicalType::VAR_BYTES, 0, kCapPassThroughSafe);
+
+		auto col = std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{2}, ProjectionIndex{16}}, "subq_0", "c16", cidr_lt);
+		BoundFunction bf_diff = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCastReinterpret, "cast", {cidr_lt}, inet_lt, KernelBindData::None());
+		auto cast_diff = std::make_unique<BoundCastExpression>(
+			col->Copy(), inet_lt, std::move(bf_diff), false);
+		assert(!IsTransparentCastSpec(cast_diff.get(), cast_diff->child.get(),
+			NativeKernelId::kCastReinterpret, KernelBindData::None()));
+
+		BoundFunction bf_same = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCastReinterpret, "cast", {cidr_lt}, cidr_same_lt, KernelBindData::None());
+		auto cast_same = std::make_unique<BoundCastExpression>(
+			std::move(col), cidr_same_lt, std::move(bf_same), false);
+		assert(IsTransparentCastSpec(cast_same.get(), cast_same->child.get(),
+			NativeKernelId::kCastReinterpret, KernelBindData::None()));
+	}
+
+	/* 2. 78501eed4a3d: IsPhysicalDummyGateSubtree must look through LIMIT,
+	 *    PhysicalSubtreeMayThrow must recognize provably <= 1-row SINGLE joins
+	 *    (LIMIT 1 / UNGROUPED_AGGREGATE), and ChooseCrossProductBuildLeft must
+	 *    choose the 1-row LIMIT->DUMMY_SCAN gate on the right over a large
+	 *    delim-containing subtree on the left. */
+	{
+		std::vector<std::unique_ptr<Expression>> owned_exprs;
+		auto dummy = std::make_unique<PhysicalDummyScan>(TableIndex{10}, 1);
+		auto agg_scan = std::make_unique<PhysicalTableScan>(
+			TableIndex{11}, 1001, "part", std::vector<ColumnTypeInfo>{},
+			std::vector<ProjectionIndex>{}, std::vector<Expression *>{}, 64);
+		auto ungrouped_agg = std::make_unique<PhysicalHashAggregate>(
+			TableIndex{12}, TableIndex{12}, std::vector<Expression *>{},
+			std::vector<Expression *>{}, std::vector<std::string>{},
+			std::vector<std::string>{}, 1);
+		ungrouped_agg->children.push_back(std::move(agg_scan));
+
+		auto single_hj = std::make_unique<PhysicalHashJoin>(
+			JoinType::SINGLE, std::vector<Expression *>{}, 1);
+		single_hj->children.push_back(std::move(dummy));
+		single_hj->children.push_back(std::move(ungrouped_agg));
+
+		auto lim_one_expr = std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+		Expression *lim_one_ptr = lim_one_expr.get();
+		owned_exprs.push_back(std::move(lim_one_expr));
+
+		auto lim_scan = std::make_unique<PhysicalTableScan>(
+			TableIndex{13}, 1002, "region", std::vector<ColumnTypeInfo>{},
+			std::vector<ProjectionIndex>{}, std::vector<Expression *>{}, 5);
+		auto lim_one = std::make_unique<PhysicalLimit>(lim_one_ptr, nullptr, 1);
+		lim_one->children.push_back(std::move(lim_scan));
+
+		auto single_hj2 = std::make_unique<PhysicalHashJoin>(
+			JoinType::SINGLE, std::vector<Expression *>{}, 1);
+		single_hj2->children.push_back(std::move(single_hj));
+		single_hj2->children.push_back(std::move(lim_one));
+
+		auto gate_flt = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+		gate_flt->children.push_back(std::move(single_hj2));
+		auto gate_proj = std::make_unique<PhysicalProjection>(
+			TableIndex{14}, std::vector<Expression *>{}, std::vector<std::string>{}, 1);
+		gate_proj->children.push_back(std::move(gate_flt));
+		auto right_gate = std::make_unique<PhysicalLimit>(lim_one_ptr, nullptr, 1);
+		right_gate->children.push_back(std::move(gate_proj));
+
+		assert(IsPhysicalDummyGateSubtree(right_gate.get()));
+
+		auto toast_scan = std::make_unique<PhysicalTableScan>(
+			TableIndex{20}, 2001, "toast_hot", std::vector<ColumnTypeInfo>{},
+			std::vector<ProjectionIndex>{}, std::vector<Expression *>{}, 164);
+		auto delim_scan = std::make_unique<PhysicalDelimScan>(TableIndex{21}, 2047);
+		auto left_cp = std::make_unique<PhysicalCrossProduct>(13448);
+		left_cp->children.push_back(std::move(toast_scan));
+		left_cp->children.push_back(std::move(delim_scan));
+
+		/* Build side MUST be right (build_left == false) so the 1-row gate runs first
+		 * instead of materializing 13,448 wide TOAST rows. */
+		assert(!ChooseCrossProductBuildLeft(*left_cp, *right_gate));
+	}
+
+	/* 3. 19815eb00014: IsGuaranteedNonThrowingExpr must recognize built-in
+	 *    non-throwing generic-callback aggregates (bit_xor/bit_and/bit_or,
+	 *    bool_and/bool_or, regr_count, float min/max) while continuing to reject
+	 *    overflow-prone generic float aggregates (sum(f64), corr) and keeping
+	 *    IsFusionSafeAggregateExpr false for all generic callbacks. */
+	{
+		const auto &agg_reg = AggregateRegistry::Instance();
+		auto make_agg_expr = [&](const char *name, const std::vector<LogicalType> &args, LogicalType ret) {
+			bool found = false;
+			BoundAggregateFunction bf = agg_reg.Resolve(name, args, false, ret, &found);
+			assert(found && bf.is_generic_callback);
+			auto expr = std::make_unique<BoundAggregateExpression>(name, std::move(bf), false, ret);
+			for (size_t i = 0; i < args.size(); ++i)
+			{
+				expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{i}}, "t", "c", args[i]));
+			}
+			return expr;
+		};
+
+		auto bit_xor_i16 = make_agg_expr("bit_xor", {LogicalType::Smallint()}, LogicalType::Smallint());
+		auto bit_and_i32 = make_agg_expr("bit_and", {LogicalType::Integer()}, LogicalType::Integer());
+		auto bit_or_i64 = make_agg_expr("bit_or", {LogicalType::Bigint()}, LogicalType::Bigint());
+		auto bool_and_e = make_agg_expr("bool_and", {LogicalType::Boolean()}, LogicalType::Boolean());
+		auto bool_or_e = make_agg_expr("bool_or", {LogicalType::Boolean()}, LogicalType::Boolean());
+		auto regr_cnt = make_agg_expr("regr_count", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Bigint());
+		auto min_f64 = make_agg_expr("min", {LogicalType::Double()}, LogicalType::Double());
+		auto max_f32 = make_agg_expr("max", {LogicalType::Real()}, LogicalType::Real());
+		auto sum_f64 = make_agg_expr("sum", {LogicalType::Double()}, LogicalType::Double());
+		auto corr_f64 = make_agg_expr("corr", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Double());
+
+		assert(IsGuaranteedNonThrowingExpr(bit_xor_i16.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(bit_and_i32.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(bit_or_i64.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(bool_and_e.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(bool_or_e.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(regr_cnt.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(min_f64.get(), true, false));
+		assert(IsGuaranteedNonThrowingExpr(max_f32.get(), true, false));
+		assert(!IsGuaranteedNonThrowingExpr(sum_f64.get(), true, false));
+		assert(!IsGuaranteedNonThrowingExpr(corr_f64.get(), true, false));
+		assert(!IsFusionSafeAggregateExpr(bit_xor_i16.get()));
+		assert(!IsFusionSafeAggregateExpr(bool_and_e.get()));
+	}
+}
+
 }  // namespace
 
 int
@@ -12644,6 +12784,7 @@ main()
 	TestSqlsmithRun52499328693Remediation();
 	TestSqlsmithRun52562551095Remediation();
 	TestSqlsmithRun52729176724Remediation();
+	TestSqlsmithRun52790298479Remediation();
 	TestCompiledPlanVerifierAndGraphInvariants();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;

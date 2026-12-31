@@ -480,7 +480,8 @@ IsTransparentCastSpec(const yaap::Expression *expr,
 		case NativeKernelId::kCopySlot:
 		case NativeKernelId::kCastReinterpret:
 		case NativeKernelId::kChar1ByteToStr:
-			return src.collation_tag == dst.collation_tag &&
+			return src.SameLogicalKind(dst) &&
+				   src.collation_tag == dst.collation_tag &&
 				   src.capabilities == dst.capabilities &&
 				   src.TrimsTrailingSpaces() == dst.TrimsTrailingSpaces();
 		case NativeKernelId::kCastIntToDec:

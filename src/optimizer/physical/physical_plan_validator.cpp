@@ -205,6 +205,7 @@ IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 				cur = cur->children[0].get();
 				continue;
 			case PhysicalOperatorType::FILTER:
+			case PhysicalOperatorType::LIMIT:
 				if (cur->children.size() != 1 || cur->children[0] == nullptr)
 					return false;
 				cur = cur->children[0].get();

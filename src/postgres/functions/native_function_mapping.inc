@@ -241,12 +241,9 @@ YAAP_NATIVE_CMP(F_BYTEALE, "<=", LE, kCmpBytesOrder, VARBINARY)
 YAAP_NATIVE_CMP(F_BYTEAGT, ">",  GT, kCmpBytesOrder, VARBINARY)
 YAAP_NATIVE_CMP(F_BYTEAGE, ">=", GE, kCmpBytesOrder, VARBINARY)
 
-YAAP_NATIVE_CMP(F_NAMEEQ,  "=",  EQ, kCmpBytesEqNe,  EXTERNAL)
-YAAP_NATIVE_CMP(F_NAMENE,  "<>", NE, kCmpBytesEqNe,  EXTERNAL)
-YAAP_NATIVE_CMP(F_NAMELT,  "<",  LT, kCmpBytesOrder, EXTERNAL)
-YAAP_NATIVE_CMP(F_NAMELE,  "<=", LE, kCmpBytesOrder, EXTERNAL)
-YAAP_NATIVE_CMP(F_NAMEGT,  ">",  GT, kCmpBytesOrder, EXTERNAL)
-YAAP_NATIVE_CMP(F_NAMEGE,  ">=", GE, kCmpBytesOrder, EXTERNAL)
+/* F_NAMEEQ..F_NAMEGE are collatable in PostgreSQL (namecmp uses PG_GET_COLLATION()
+ * and raises 42P22 on InvalidOid / honors non-C & nondeterministic collations);
+ * they are bound with collation guards in FunctionBinder::BindFuncExpr. */
 
 YAAP_NATIVE_CMP(F_INTERVAL_EQ, "=",  EQ, kCmpInterval, INTERVAL)
 YAAP_NATIVE_CMP(F_INTERVAL_NE, "<>", NE, kCmpInterval, INTERVAL)
