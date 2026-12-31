@@ -69,8 +69,31 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
 		op->children.size() == 2 && op->children[0] && op->children[1])
 	{
-		if (IsSubtreeStaticallyEmpty(op->children[0].get()) ||
-			IsSubtreeStaticallyEmpty(op->children[1].get()))
+		auto is_empty_dummy_gate = [](const LogicalOperator *side) {
+			return side &&
+				   IsSubtreeStaticallyEmpty(side) &&
+				   IsSubplanGuaranteedNonThrowing(side, /*allow_single_join_if_at_most_one=*/true) &&
+				   IsDummyRootedGateSubtree(side);
+		};
+		auto is_empty_base_vs_dummy_gate = [](const LogicalOperator *empty_side,
+											  const LogicalOperator *gate_side) {
+			return empty_side && gate_side &&
+				   IsSubtreeStaticallyEmpty(empty_side, /*check_contradictory_conjuncts=*/false) &&
+				   IsSubplanGuaranteedNonThrowing(empty_side,
+												  /*allow_single_join_if_at_most_one=*/true) &&
+				   IsDummyRootedGateSubtree(gate_side);
+		};
+		if (is_empty_dummy_gate(op->children[0].get()) ||
+			is_empty_dummy_gate(op->children[1].get()) ||
+			is_empty_base_vs_dummy_gate(op->children[0].get(), op->children[1].get()) ||
+			is_empty_base_vs_dummy_gate(op->children[1].get(), op->children[0].get()))
+		{
+			ForceSubtreeScansEmpty(op->children[0].get(), /*preserve_limit_barrier=*/false);
+			ForceSubtreeScansEmpty(op->children[1].get(), /*preserve_limit_barrier=*/false);
+			op->estimated_cardinality = 0;
+		}
+		else if (IsSubtreeStaticallyEmpty(op->children[0].get()) ||
+				 IsSubtreeStaticallyEmpty(op->children[1].get()))
 		{
 			ForceSubtreeScansEmptyIfSafe(op->children[0].get());
 			ForceSubtreeScansEmptyIfSafe(op->children[1].get());

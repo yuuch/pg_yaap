@@ -190,14 +190,10 @@ OnetimeGateExtraction::AttachDummyOnetimeGate(
 		ForceSubtreeScansEmpty(
 			base_plan.get(),
 			/*preserve_limit_barrier=*/false);
-		if (IsSubplanGuaranteedNonThrowing(
-				gate_plan.get(), /*allow_single_join_if_at_most_one=*/true))
-		{
-			ForceSubtreeScansEmpty(
-				gate_plan.get(),
-				/*preserve_limit_barrier=*/false);
-			gate_plan->estimated_cardinality = 0;
-		}
+		ForceSubtreeScansEmpty(
+			gate_plan.get(),
+			/*preserve_limit_barrier=*/false);
+		gate_plan->estimated_cardinality = 0;
 	}
 
 	auto cp = std::make_unique<LogicalCrossProduct>();
