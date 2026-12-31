@@ -157,6 +157,7 @@ CloseTransientFile(int fd)
 	return ::close(fd);
 }
 
+#if !defined(HAVE_STRLCPY) && !defined(strlcpy)
 size_t
 strlcpy(char *dst, const char *src, size_t siz)
 {
@@ -169,6 +170,7 @@ strlcpy(char *dst, const char *src, size_t siz)
 	}
 	return len;
 }
+#endif
 
 #undef fprintf
 #undef printf

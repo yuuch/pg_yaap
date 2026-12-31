@@ -1,4 +1,4 @@
-name: Release Qualification
+name: Nightly Qualification
 
 on:
   schedule:

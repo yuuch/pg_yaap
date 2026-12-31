@@ -320,3 +320,73 @@ jobs:
         pg_ctl -D test_db -l log -w start -o \
           "-p ${PGPORT} -k /tmp -c listen_addresses='' -c shared_preload_libraries='pg_yaap' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4 -c pg_yaap.global_memory_limit='64MB'"
         psql -v ON_ERROR_STOP=1 -c "SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; SET pg_yaap.parallel_max_workers = 4; CREATE TABLE spl_t AS SELECT generate_series(1, 10000) AS id, (generate_series(1, 10000) % 10) AS g; ANALYZE spl_t; SELECT g, count(*), sum(id) FROM spl_t GROUP BY g ORDER BY g;"
+
+  clang-build-check:
+    name: Clang Build & Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install PGDG PostgreSQL ${{ env.PG_MAJOR }} and Clang toolchain
+      run: |
+        set -euo pipefail
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        apt_update() {
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              return 0
+            fi
+            echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
+            sleep 5
+          done
+          return 1
+        }
+        apt_update
+        sudo apt-get install -y \
+          clang \
+          meson \
+          ninja-build \
+          pkg-config \
+          ca-certificates \
+          curl \
+          gnupg \
+          lsb-release \
+          postgresql-common \
+          zlib1g-dev \
+          libxml2-dev \
+          libzstd-dev \
+          libedit-dev \
+          python3
+
+        sudo install -d /usr/share/postgresql-common/pgdg
+        sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+          https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+          sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+
+        apt_update
+        sudo apt-get install -y \
+          "postgresql-${PG_MAJOR}" \
+          "postgresql-server-dev-${PG_MAJOR}"
+
+    - name: Build with Clang & run C++ unit tests
+      env:
+        CC: clang
+        CXX: clang++
+      run: |
+        set -euo pipefail
+        PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+        "$PG_CONFIG" --version
+        clang++ --version | head -n1
+
+        meson setup build-clang \
+          -Dbuildtype=release \
+          -Ddebug=true \
+          -Dwerror=true \
+          -Djit=disabled \
+          "-Dpg_config=${PG_CONFIG}"
+        ninja -C build-clang
+        meson test -C build-clang --print-errorlogs
