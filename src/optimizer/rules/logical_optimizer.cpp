@@ -237,6 +237,8 @@ OptimizerPassName(OptimizerPass pass) noexcept
 			return "predicate_ordering";
 		case OptimizerPass::PARTITION_PRUNING:
 			return "partition_pruning";
+		case OptimizerPass::JOIN_RUNTIME_FILTER:
+			return "join_runtime_filter";
 		case OptimizerPass::COUNT:
 			break;
 	}
@@ -382,7 +384,9 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		VerifyLogicalPlan(*plan, "LogicalOptimizer::Input", opts);
 	}
 
-	if ((disabled_passes_ & kAllOptimizerPassesMask) == kAllOptimizerPassesMask) {
+	constexpr uint64_t kAllLogicalPassesMask =
+		kAllOptimizerPassesMask & ~OptimizerPassBit(OptimizerPass::JOIN_RUNTIME_FILTER);
+	if ((disabled_passes_ & kAllLogicalPassesMask) == kAllLogicalPassesMask) {
 		CardinalityEstimator cardinality_estimator(stats_provider_);
 		cardinality_estimator.Estimate(*plan);
 		AssertLogicalRootSchemaCompatible(

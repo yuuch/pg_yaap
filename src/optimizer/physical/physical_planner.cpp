@@ -32,7 +32,8 @@ PhysicalPlanner::CreatePlan(
 	std::unique_ptr<LogicalOperator> op,
 	const AccessPathProvider *access_path_provider,
 	core::TypeRegistry type_registry,
-	bool verify_plan)
+	bool verify_plan,
+	bool enable_join_runtime_filters)
 {
 	if (!op) {
 		return PhysicalPlan{};
@@ -56,9 +57,9 @@ PhysicalPlanner::CreatePlan(
 	ValidatePhysicalPlanBindings(*plan.root);
 
 	if (access_path_provider != nullptr) {
-		SelectAccessPaths(plan, *access_path_provider, verify_plan);
+		SelectAccessPaths(plan, *access_path_provider, verify_plan, enable_join_runtime_filters);
 	} else {
-		SelectPhysicalOperators(plan.root);
+		SelectPhysicalOperators(plan.root, enable_join_runtime_filters);
 		if (!plan.Empty()) {
 			AssertPhysicalRootSchemaCompatible(
 				root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::SelectPhysicalOperators");
@@ -73,7 +74,8 @@ void
 PhysicalPlanner::SelectAccessPaths(
 	PhysicalPlan &plan,
 	const AccessPathProvider &access_path_provider,
-	bool verify_plan)
+	bool verify_plan,
+	bool enable_join_runtime_filters)
 {
 	if (plan.Empty()) {
 		return;
@@ -102,7 +104,7 @@ PhysicalPlanner::SelectAccessPaths(
 		}
 	}
 
-	SelectPhysicalOperators(plan.root);
+	SelectPhysicalOperators(plan.root, enable_join_runtime_filters);
 	if (!plan.Empty()) {
 		AssertPhysicalRootSchemaCompatible(
 			root_schema, CapturePhysicalRootSchema(*plan.root), "PhysicalPlanner::SelectPhysicalOperators");

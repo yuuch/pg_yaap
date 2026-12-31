@@ -2857,6 +2857,83 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         )
         self.assertEqual(res_subq_21000.status, STATUS_YAAP_PASS)
 
+        # Join runtime filter (`, rf=` in EXPLAIN) pruning unmatched throwing probe rows:
+        # passes ONLY when disabling `join_runtime_filter` reproduces a valid runtime error
+        # on YAAP itself (both 0-row and >0-row matched results), and fails otherwise.
+        sql_jrf = "SELECT a.id FROM a INNER JOIN b ON a.k = b.k WHERE 100 / a.d > 0"
+        rf_exp_rows = [
+            ("Planner: YAAP optimizer",),
+            ("YAAP Physical Plan:",),
+            ("HASH_JOIN [rows=3, cols=1, type=INNER, build=right, conds=1, rf=1]",),
+            ("|- TABLE_SCAN [rows=100, cols=2, table=a, filters=1, rf=1]",),
+            ("`- TABLE_SCAN [rows=3, cols=1, table=b]",),
+        ]
+        for yaap_rows in ([], [("1",), ("2",), ("3",)]):
+            h_jrf_ok = self._make_harness(
+                pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+                yaap_res=SessionResult(ok=True, rows=yaap_rows),
+                yaap_exp_rows=rf_exp_rows,
+            )
+            orig_jrf_exec = h_jrf_ok.yaap_session.execute
+            h_jrf_ok.yaap_session.execute = (
+                lambda q, timeout_ms=5000, explain=False, _orig=orig_jrf_exec: SessionResult(
+                    ok=False, sqlstate="22012", error_msg="division by zero"
+                )
+                if (not explain and "join_runtime_filter" in q)
+                else _orig(q, timeout_ms=timeout_ms, explain=explain)
+            )
+            self.assertEqual(
+                h_jrf_ok.evaluate_statement(
+                    sql_jrf, analyze_sql_determinism(sql_jrf), recover_on_crash=False
+                ).category,
+                STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+            )
+
+        # Without runtime-probe reproduction, `, rf=` in EXPLAIN MUST STILL report BUG_ERROR_MISMATCH!
+        h_jrf_unproven = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=rf_exp_rows,
+        )
+        self.assertEqual(
+            h_jrf_unproven.evaluate_statement(
+                sql_jrf, analyze_sql_determinism(sql_jrf), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # Same runtime-probe check in diff_runner.py:
+        rf_exp_txt = "\n".join(r[0] for r in rf_exp_rows)
+        c_jrf_ok = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[("1",)]),
+            pg_exp_ok=True,
+            yaap_exp_txt=rf_exp_txt,
+        )
+        orig_fetch = c_jrf_ok.fetch_query
+        c_jrf_ok.fetch_query = (  # type: ignore[method-assign]
+            lambda q, gucs=None, **_kw: QueryOutcome(
+                ok=False, stderr="ERROR: division by zero", sqlstate="22012"
+            )
+            if (gucs and "join_runtime_filter" in str(gucs.get("pg_yaap.disabled_optimizers", "")))
+            else orig_fetch(q, gucs=gucs, **_kw)
+        )
+        self.assertEqual(
+            run_diff_case(c_jrf_ok, DiffCase("c11", "cat", sql_jrf)).status,  # type: ignore[arg-type]
+            STATUS_YAAP_PASS,
+        )
+
+        c_jrf_bad = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[("1",)]),
+            pg_exp_ok=True,
+            yaap_exp_txt=rf_exp_txt,
+        )
+        self.assertEqual(
+            run_diff_case(c_jrf_bad, DiffCase("c12", "cat", sql_jrf)).status,  # type: ignore[arg-type]
+            STATUS_YAAP_ERROR_MISMATCH,
+        )
+
     def test_truncated_order_by_count_error_still_checks_prefix(self) -> None:
         sql = "SELECT id FROM rq.big_t ORDER BY id"
         pg_rows = [("1",), ("2",)]

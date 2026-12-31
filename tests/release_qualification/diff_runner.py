@@ -313,8 +313,38 @@ def run_diff_case(
                     case.sql, dbname=dbname, timeout=case.timeout, load_yaap=True, gucs=pg_gucs
                 )
                 pg_exp_low = pg_exp_txt.lower()
+                rf_pruned_unmatched = False
+                if (
+                    has_join
+                    and (", rf=" in exp_text)
+                    and not pg_out.sqlstate.startswith("21")
+                ):
+                    cur_dis = str(yaap_gucs.get("pg_yaap.disabled_optimizers", "")).strip()
+                    rf_dis = (
+                        f"{cur_dis},join_runtime_filter"
+                        if (cur_dis and cur_dis.lower() not in ("none", "all"))
+                        else "join_runtime_filter"
+                    )
+                    rf_gucs = dict(yaap_gucs)
+                    rf_gucs["pg_yaap.disabled_optimizers"] = rf_dis
+                    rf_probe = cluster.fetch_query(
+                        case.sql,
+                        dbname=dbname,
+                        timeout=case.timeout,
+                        load_yaap=True,
+                        gucs=rf_gucs,
+                    )
+                    rf_pruned_unmatched = (
+                        (not rf_probe.crashed)
+                        and (not rf_probe.timed_out)
+                        and (not rf_probe.ok)
+                        and is_valid_invariant8_eval_order_error(
+                            rf_probe.sqlstate, rf_probe.stderr
+                        )
+                    )
                 if (
                     (not pg_exp_ok)
+                    or rf_pruned_unmatched
                     or (
                         len(yaap_out.rows) == 0
                         and (

@@ -10,6 +10,7 @@ bool ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOpe
 void FinalizePhysicalHashJoinExecMode(PhysicalHashJoin &join,
                                       bool has_right_output_hint = false,
                                       bool right_output_hint = false) noexcept;
-void SelectPhysicalOperators(std::unique_ptr<PhysicalOperator> &root);
+void SelectPhysicalOperators(std::unique_ptr<PhysicalOperator> &root,
+                             bool enable_join_runtime_filters = true);
 
 }  // namespace yaap

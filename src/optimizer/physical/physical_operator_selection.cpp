@@ -1371,6 +1371,7 @@ PhysicalTableScan *
 TraceBindingAlongProbeSpineToScan(PhysicalOperator *root,
                                   ColumnBinding key_ref,
                                   bool require_non_throwing_path,
+                                  bool allow_range_join,
                                   bool require_seq_scan_only,
                                   uint16_t &out_column_idx) noexcept
 {
@@ -1464,12 +1465,19 @@ TraceBindingAlongProbeSpineToScan(PhysicalOperator *root,
 			continue;
 		}
 		if (cur->type == PhysicalOperatorType::RANGE_JOIN && cur->children.size() == 2) {
-			if (require_non_throwing_path) {
-				/* Runtime filter pushdown only traverses probe mid-ops allowed on the
+			if (!allow_range_join) {
+				/* Join runtime filter pushdown only traverses probe mid-ops allowed on the
 				 * same probe pipeline (FILTER, PROJECTION, CROSS_PRODUCT, INNER/SEMI HASH_JOIN). */
 				return nullptr;
 			}
 			auto *rj = static_cast<PhysicalRangeJoin *>(cur);
+			if (require_non_throwing_path) {
+				for (const Expression *re : rj->residual_filters) {
+					if (!core::IsGuaranteedNonThrowingExpr(re, true, false)) {
+						return nullptr;
+					}
+				}
+			}
 			cur = rj->build_left ? rj->children[1].get() : rj->children[0].get();
 			continue;
 		}
@@ -1530,7 +1538,8 @@ PlanHashJoinRuntimeFilters(PhysicalHashJoin &join, uint16_t &next_rf_id)
 		PhysicalTableScan *target_scan = TraceBindingAlongProbeSpineToScan(
 			probe_root,
 			probe_key,
-			/*require_non_throwing_path=*/true,
+			/*require_non_throwing_path=*/false,
+			/*allow_range_join=*/false,
 			/*require_seq_scan_only=*/false,
 			col_idx);
 		if (target_scan == nullptr ||
@@ -1587,6 +1596,7 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 			topn.children[0].get(),
 			lead_ref->binding,
 			/*require_non_throwing_path=*/true,
+			/*allow_range_join=*/true,
 			/*require_seq_scan_only=*/true,
 			scan_col_idx)) {
 		topn.dynamic_filter.kind = PhysicalTopNDynamicFilterKind::SCAN_BOUND;
@@ -1641,6 +1651,10 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 	    key_ref.column_index.index >= agg->groups.size()) {
 		return;
 	}
+	const bool single_table_agg_input =
+		agg->children.size() == 1 &&
+		agg->children[0] != nullptr &&
+		agg->children[0]->type == PhysicalOperatorType::TABLE_SCAN;
 	for (const Expression *ge : agg->groups) {
 		if (!core::IsGuaranteedNonThrowingExpr(ge, true, false)) {
 			return;
@@ -1652,7 +1666,7 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 		}
 	}
 	for (const Expression *ae : agg->expressions) {
-		if (!core::IsGuaranteedNonThrowingExpr(ae, true, false)) {
+		if (!core::IsGuaranteedNonThrowingExpr(ae, true, single_table_agg_input)) {
 			return;
 		}
 		const auto *ba = dynamic_cast<const BoundAggregateExpression *>(ae);
@@ -1675,6 +1689,7 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 			agg->children[0].get(),
 			grp_cr->binding,
 			/*require_non_throwing_path=*/true,
+			/*allow_range_join=*/true,
 			/*require_seq_scan_only=*/true,
 			agg_scan_col_idx);
 		if (agg_scan != nullptr && !agg_scan->has_topn_dynamic_filter) {
@@ -1687,15 +1702,19 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 }
 
 void
-PlanPhysicalDynamicFiltersNode(PhysicalOperator &op, uint16_t &next_rf_id)
+PlanPhysicalDynamicFiltersNode(PhysicalOperator &op,
+                               uint16_t &next_rf_id,
+                               bool enable_join_runtime_filters)
 {
 	for (auto &ch : op.children) {
 		if (ch != nullptr) {
-			PlanPhysicalDynamicFiltersNode(*ch, next_rf_id);
+			PlanPhysicalDynamicFiltersNode(*ch, next_rf_id, enable_join_runtime_filters);
 		}
 	}
 	if (op.type == PhysicalOperatorType::HASH_JOIN) {
-		PlanHashJoinRuntimeFilters(static_cast<PhysicalHashJoin &>(op), next_rf_id);
+		if (enable_join_runtime_filters) {
+			PlanHashJoinRuntimeFilters(static_cast<PhysicalHashJoin &>(op), next_rf_id);
+		}
 	} else if (op.type == PhysicalOperatorType::TOP_N) {
 		PlanTopNDynamicFilter(static_cast<PhysicalTopN &>(op));
 	}
@@ -1914,7 +1933,8 @@ ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator
 }
 
 void
-SelectPhysicalOperators(std::unique_ptr<PhysicalOperator> &root)
+SelectPhysicalOperators(std::unique_ptr<PhysicalOperator> &root,
+                        bool enable_join_runtime_filters)
 {
 	if (root == nullptr) {
 		return;
@@ -1926,7 +1946,7 @@ SelectPhysicalOperators(std::unique_ptr<PhysicalOperator> &root)
 	SelectPhysicalOperatorsNode(root, next_synth_ti);
 	if (root != nullptr) {
 		uint16_t next_rf_id = 0;
-		PlanPhysicalDynamicFiltersNode(*root, next_rf_id);
+		PlanPhysicalDynamicFiltersNode(*root, next_rf_id, enable_join_runtime_filters);
 	}
 }
 

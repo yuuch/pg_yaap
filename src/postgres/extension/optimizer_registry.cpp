@@ -339,9 +339,15 @@ TryBuildOptimizerPlanCpp(const Query *parse,
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_phys_start - t_log_start).count());
 
 		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
+		const bool enable_join_rfs =
+			(disabled_passes & yaap::OptimizerPassBit(yaap::OptimizerPass::JOIN_RUNTIME_FILTER)) == 0;
 		yaap::PhysicalPlanner physical_planner;
 		auto physical_plan = physical_planner.CreatePlan(
-			std::move(optimized_plan), &access_path_provider, std::move(type_registry), verify_optimizer);
+			std::move(optimized_plan),
+			&access_path_provider,
+			std::move(type_registry),
+			verify_optimizer,
+			enable_join_rfs);
 		if (physical_plan.Empty())
 		{
 			std::snprintf(error_buf, error_buf_len,

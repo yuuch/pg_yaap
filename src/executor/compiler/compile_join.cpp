@@ -310,26 +310,15 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const bool swap_sides = join.BuildLeft();
 	const bool output_from_build = join.BuildOutput();
 	const bool right_output_semi_or_anti = semi_or_anti_join && (swap_sides != output_from_build);
-	const bool effective_build_left = swap_sides;
 
-	uint32_t left_first_pid = 0;
-	uint32_t left_end_pid = 0;
 	uint32_t right_first_pid = 0;
 	uint32_t right_end_pid = 0;
 	bool has_delim_correlation = false;
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
-		const bool parent_streaming_limit = lctx.under_streaming_limit;
-		left_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedBoolOverride left_limit_guard(
-				lctx.under_streaming_limit,
-				effective_build_left ? false : parent_streaming_limit);
-			if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
-				return false;
-		}
-		left_end_pid = lctx.builder->NumPipelines();
+		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
+			return false;
 		const bool need_delim_spool = join.delim_join && join.delim_index.has_value() &&
 			HasDelimScanForDelimIndex(join.children[1].get(), *join.delim_index);
 		const bool need_left_spool = need_delim_spool;
@@ -374,13 +363,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id,
 								 delim_est_rows);
 		right_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedBoolOverride right_limit_guard(
-				lctx.under_streaming_limit,
-				effective_build_left ? parent_streaming_limit : false);
-			if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
-				return false;
-		}
+		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
+			return false;
 		right_end_pid = lctx.builder->NumPipelines();
 		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
 		{
@@ -628,7 +612,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
 	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
 	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
-	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
 	const auto &probe_keys = swap_sides ? right_keys : left_keys;
 	const auto &build_keys = swap_sides ? left_keys : right_keys;
 
@@ -930,19 +913,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			if (mpid != build_pid)
 				lctx.builder->AddGateChannel(mpid, hj_ch_id);
 		}
-		if (build_source_op != nullptr && build_source_op->estimated_cardinality <= 1)
-		{
-			const uint32_t gate_first_pid = swap_sides ? right_first_pid : left_first_pid;
-			const uint32_t gate_end_pid = swap_sides ? right_end_pid : left_end_pid;
-			for (uint32_t gpid = gate_first_pid; gpid < gate_end_pid; ++gpid)
-			{
-				if (gpid == build_pid ||
-				    lctx.builder->DependsOnMeta(build_pid, gpid))
-					continue;
-				lctx.builder->AddDependency(gpid, build_pid);
-				lctx.builder->AddGateChannel(gpid, hj_ch_id);
-			}
-		}
 	}
 	if (use_partition_probe)
 	{
@@ -1005,14 +975,11 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	 * pipeline created inside the probe subtree can depend on and short-circuit
 	 * when the build side finalizes with 0 rows. */
 	CompiledStream build_child;
+	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
-		ScopedBoolOverride reset_build_limit(lctx.under_streaming_limit, false);
-		if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
-		{
-			if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-				pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: build child compilation failed");
-			return false;
-		}
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
+			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: build child compilation failed");
+		return false;
 	}
 
 	const uint32_t probe_first_pid = lctx.builder->NumPipelines();

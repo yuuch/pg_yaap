@@ -211,12 +211,9 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 	}
 
 	CompiledStream producer_out;
-	{
-		ScopedBoolOverride reset_limit(lctx.under_streaming_limit, false);
-		if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) ||
-			!producer_out.valid())
-			return false;
-	}
+	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) ||
+		!producer_out.valid())
+		return false;
 
 	std::vector<ColumnRef> materialize_cols;
 	std::vector<ColumnSchema> cte_output_schema;

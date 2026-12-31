@@ -30,8 +30,6 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 		return false;
 
 	const bool swap_sides = join.build_left;
-	uint32_t left_first_pid = 0;
-	uint32_t left_end_pid = 0;
 	uint32_t right_first_pid = 0;
 	uint32_t right_end_pid = 0;
 	bool has_delim_correlation = false;
@@ -39,16 +37,8 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 	CompiledStream left_child;
 	CompiledStream right_child;
 	{
-		const bool parent_streaming_limit = lctx.under_streaming_limit;
-		left_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedBoolOverride left_limit_guard(
-				lctx.under_streaming_limit,
-				swap_sides ? false : parent_streaming_limit);
-			if (!CompileOptimizerNode(*join.children[0], lctx, left_child) || !left_child.valid())
-				return false;
-		}
-		left_end_pid = lctx.builder->NumPipelines();
+		if (!CompileOptimizerNode(*join.children[0], lctx, left_child) || !left_child.valid())
+			return false;
 
 		const bool need_delim_spool = join.delim_join && join.delim_index.has_value() &&
 			HasDelimScanForDelimIndex(join.children[1].get(), *join.delim_index);
@@ -94,13 +84,8 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 			&left_child, delim_producer_pid, delim_layout_off, delim_channel_id,
 			delim_est_rows);
 		right_first_pid = lctx.builder->NumPipelines();
-		{
-			ScopedBoolOverride right_limit_guard(
-				lctx.under_streaming_limit,
-				swap_sides ? parent_streaming_limit : false);
-			if (!CompileOptimizerNode(*join.children[1], lctx, right_child) || !right_child.valid())
-				return false;
-		}
+		if (!CompileOptimizerNode(*join.children[1], lctx, right_child) || !right_child.valid())
+			return false;
 		right_end_pid = lctx.builder->NumPipelines();
 		if (need_delim_spool)
 		{
@@ -123,7 +108,6 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
 	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
 	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
-	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
 
 	std::vector<ColumnRef> raw_output_cols = probe_cols;
 	raw_output_cols.insert(raw_output_cols.end(), build_cols.begin(), build_cols.end());
@@ -306,18 +290,6 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 		{
 			if (mpid != build_pid)
 				lctx.builder->AddGateChannel(mpid, rj_ch_id);
-		}
-		if (build_source_op != nullptr && build_source_op->estimated_cardinality <= 1)
-		{
-			const uint32_t probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
-			const uint32_t probe_end_pid = swap_sides ? right_end_pid : left_end_pid;
-			for (uint32_t gpid = probe_first_pid; gpid < probe_end_pid; ++gpid)
-			{
-				if (gpid == build_pid || lctx.builder->DependsOnMeta(build_pid, gpid))
-					continue;
-				lctx.builder->AddDependency(gpid, build_pid);
-				lctx.builder->AddGateChannel(gpid, rj_ch_id);
-			}
 		}
 	}
 	lctx.builder->AppendMidOpPrebuilt(probe_pid, rj_desc);
