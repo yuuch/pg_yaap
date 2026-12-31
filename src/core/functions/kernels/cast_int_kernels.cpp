@@ -51,10 +51,6 @@ struct U32ToI32TruncOp {
 	static inline int32_t Apply(In v) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(v)); }
 };
 
-struct TinyintByteToI8Op {
-	static inline int64_t Decode(uint8_t v) noexcept { return static_cast<int64_t>(static_cast<int8_t>(v)); }
-};
-
 struct SignedScalarDecode {
 	template <typename In>
 	static inline int64_t Decode(In v) noexcept { return static_cast<int64_t>(v); }
@@ -157,6 +153,8 @@ ExecuteCastIntToIntTyped(EvalCtx &ctx,
 		case PhysicalType::INT8:
 			if (dst_id == LogicalTypeId::BOOLEAN)
 				UnaryExecute<CastToBoolOp, In, uint8_t>(ctx, batch, in_op, out_op);
+			else if constexpr (std::is_same_v<In, uint8_t>)
+				UnaryExecute<WidenIntOp<uint8_t>, uint8_t, uint8_t>(ctx, batch, in_op, out_op);
 			else
 				UnaryExecuteChecked<NarrowToUInt8I8Op<DecodePolicy>, In, uint8_t>(ctx, batch, in_op, out_op);
 			return;
@@ -205,10 +203,7 @@ CastIntToIntFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	switch (in_op.BankType())
 	{
 		case PhysicalType::INT8:
-			if (in_op.type.id == LogicalTypeId::TINYINT)
-				ExecuteCastIntToIntTyped<uint8_t, TinyintByteToI8Op>(ctx, batch, in_op, step.out, step.out.type.id);
-			else
-				ExecuteCastIntToIntTyped<uint8_t, SignedScalarDecode>(ctx, batch, in_op, step.out, step.out.type.id);
+			ExecuteCastIntToIntTyped<uint8_t, SignedScalarDecode>(ctx, batch, in_op, step.out, step.out.type.id);
 			return;
 		case PhysicalType::INT16:
 			ExecuteCastIntToIntTyped<int16_t, SignedScalarDecode>(ctx, batch, in_op, step.out, step.out.type.id);

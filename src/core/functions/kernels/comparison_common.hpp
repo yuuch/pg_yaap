@@ -429,21 +429,8 @@ DispatchCmpOutBank(EvalCtx &ctx,
 				   const InputView<R> &r,
 				   const StepOperand &out_op)
 {
-	switch (out_op.BankType())
-	{
-		case PhysicalType::INT8:
-			BinaryExecuteViews<CmpOp, L, R, uint8_t>(ctx, batch, l, r, out_op);
-			break;
-		case PhysicalType::INT32:
-			BinaryExecuteViews<CmpOp, L, R, int32_t>(ctx, batch, l, r, out_op);
-			break;
-		case PhysicalType::INT64:
-			BinaryExecuteViews<CmpOp, L, R, int64_t>(ctx, batch, l, r, out_op);
-			break;
-		default:
-			BinaryExecuteViews<CmpOp, L, R, uint8_t>(ctx, batch, l, r, out_op);
-			break;
-	}
+	/* Caller guarantees out_op.BankType() == PhysicalType::INT8 (canonical BOOLEAN bank). */
+	BinaryExecuteViews<CmpOp, L, R, uint8_t>(ctx, batch, l, r, out_op);
 }
 
 template <typename L, typename R>
@@ -495,24 +482,13 @@ TryEvalCmpOnDictionaryDomain(CmpKind kind,
                              const StepOperand &rhs_op,
                              const StepOperand &out_op)
 {
-	if (kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT)
+	if (kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT ||
+		out_op.BankType() != PhysicalType::INT8)
 		return false;
 	auto dispatch_out = [&](auto &&cmp_pair) -> bool {
-		switch (out_op.BankType())
-		{
-			case PhysicalType::INT32:
-				return TryEvalBinaryOnDictionaryDomain<L, R, int32_t>(
-					ctx, batch, lhs_op, rhs_op, out_op,
-					[&](const L &lv, const R &rv) -> int32_t { return cmp_pair(lv, rv) ? 1 : 0; });
-			case PhysicalType::INT64:
-				return TryEvalBinaryOnDictionaryDomain<L, R, int64_t>(
-					ctx, batch, lhs_op, rhs_op, out_op,
-					[&](const L &lv, const R &rv) -> int64_t { return cmp_pair(lv, rv) ? 1 : 0; });
-			default:
-				return TryEvalBinaryOnDictionaryDomain<L, R, uint8_t>(
-					ctx, batch, lhs_op, rhs_op, out_op,
-					[&](const L &lv, const R &rv) -> uint8_t { return cmp_pair(lv, rv) ? 1u : 0u; });
-		}
+		return TryEvalBinaryOnDictionaryDomain<L, R, uint8_t>(
+			ctx, batch, lhs_op, rhs_op, out_op,
+			[&](const L &lv, const R &rv) -> uint8_t { return cmp_pair(lv, rv) ? 1u : 0u; });
 	};
 	switch (kind)
 	{
@@ -537,6 +513,7 @@ IntCmpKernelFnImpl(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 
 	const bool standard_cmp = (kind != CmpKind::IS_DISTINCT && kind != CmpKind::IS_NOT_DISTINCT);
 	if (standard_cmp &&
+		step.out.BankType() == PhysicalType::INT8 &&
 		lhs_op.BankType() == ExpectedBank &&
 		rhs_op.BankType() == ExpectedBank)
 	{
@@ -579,6 +556,7 @@ FloatCmpKernelFnImpl(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 	const InputView<FloatT> r = ExtractInputView<FloatT>(arena, rhs_op, count);
 
 	if (kind != CmpKind::IS_DISTINCT && kind != CmpKind::IS_NOT_DISTINCT &&
+		step.out.BankType() == PhysicalType::INT8 &&
 		(batch.IsDenseForArithmetic(ctx) || (l.is_const && r.is_const)))
 	{
 		const bool l_has_nan = l.is_const
