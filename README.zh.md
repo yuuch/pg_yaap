@@ -112,13 +112,12 @@ docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
 
 ### 从源码构建
 
-需要 PostgreSQL 15–19 开发头文件、`pg_config`、支持 C++20 的编译器、Meson 和 Ninja。显式开启可选的 LLVM JIT 模块时，还需要 LLVM 开发库。GitHub Releases 也提供面向 PostgreSQL 15–19 的便携式 Linux 预编译包（`x86_64` / `aarch64`，静态链接 LLVM JIT）。
+需要 PostgreSQL 15–19 开发头文件、`pg_config`、LLVM 开发库（`llvm-config`）、支持 C++20 的编译器、Meson 和 Ninja。GitHub Releases 也提供面向 PostgreSQL 15–19 的便携式 Linux 预编译包（`x86_64` / `aarch64`，将 LLVM JIT 静态链接进单个 `pg_yaap.so`）。
 
 ```bash
 meson setup build \
   -Dpg_config="$(command -v pg_config)" \
-  -Dbuildtype=release \
-  -Djit=auto
+  -Dbuildtype=release
 meson compile -C build
 meson install -C build
 ```
@@ -165,7 +164,7 @@ pg_yaap 接管符合条件的分析查询的优化与执行：向量化 Pipeline
 - **多进程 Pipeline 运行时**：显式事件 DAG、DSM/DSA 共享状态与可复用的 PostgreSQL 并行 worker。
 - **并行分析算子**：Radix 分区 Hybrid Hash Join、不等值范围连接、运行时 Bloom / Min-Max / Top-N 过滤、Hash / Perfect-Hash 聚合、基于 `PrefixSort` 的并行排序（本地有序 Run + 并行 K-way Merge Path），以及流式窗口。
 - **超内存处理**：相关算子支持内存感知分区与溢出落盘。
-- **原生堆表与索引访问**：基于 PostgreSQL `ReadStream` 的堆表扫描、B-tree 索引/位图堆扫描，以及可选的 LLVM JIT 元组解码。
+- **原生堆表与索引访问**：基于 PostgreSQL `ReadStream` 的堆表扫描、B-tree 索引/位图堆扫描，以及内置的 LLVM JIT 元组解码。
 - **可观测性**：`EXPLAIN ANALYZE` 算子级统计，以及可导出为 Chrome Trace / Perfetto 的分进程时间线。
 
 调度器、算子与共享内存设计详见 [Pipeline Runtime](docs/pipeline_runtime.md)。

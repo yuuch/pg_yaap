@@ -130,21 +130,20 @@ jobs:
             LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
           fi
 
-          REL_JIT_ARGS=(-Djit=enabled "-Dpg_config=${PG_CONFIG}")
+          BUILD_ARGS=("-Dpg_config=${PG_CONFIG}")
           if [[ -n "$LLVM_CONFIG" ]]; then
             echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
-            REL_JIT_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
+            BUILD_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
           fi
 
-          meson setup build-rel -Dbuildtype=release -Ddebug=true "${REL_JIT_ARGS[@]}"
+          meson setup build-rel -Dbuildtype=release -Ddebug=true "${BUILD_ARGS[@]}"
           ninja -C build-rel
 
-          meson setup build-dbg -Dbuildtype=debug -Djit=disabled "-Dpg_config=${PG_CONFIG}"
+          meson setup build-dbg -Dbuildtype=debug "${BUILD_ARGS[@]}"
           ninja -C build-dbg
 
           mkdir -p sqlsmith-bundle/release sqlsmith-bundle/debug
           cp build-rel/pg_yaap.so sqlsmith-bundle/release/pg_yaap.so
-          cp build-rel/yaap_llvmjit.so sqlsmith-bundle/release/yaap_llvmjit.so
           cp build-dbg/pg_yaap.so sqlsmith-bundle/debug/pg_yaap.so
 
       - name: Build upstream anse1/sqlsmith

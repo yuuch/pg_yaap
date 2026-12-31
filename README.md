@@ -113,11 +113,11 @@ See the [Docker guide](docs/docker.md) for persistent data, configuration, and b
 
 ### Build from Source
 
-Requires PostgreSQL 15–19 development headers, `pg_config`, a C++20 compiler, Meson, and Ninja. LLVM is required to explicitly enable the optional JIT provider. Portable prebuilt Linux tarballs (`x86_64` / `aarch64` for PostgreSQL 15–19, with statically linked LLVM JIT) are also published on GitHub Releases.
+Requires PostgreSQL 15–19 development headers, `pg_config`, LLVM (`llvm-config`), a C++20 compiler, Meson, and Ninja. Portable prebuilt Linux tarballs (`x86_64` / `aarch64` for PostgreSQL 15–19, with statically linked LLVM JIT built into `pg_yaap.so`) are also published on GitHub Releases.
 
 ```bash
 meson setup build -Dpg_config="$(command -v pg_config)" \
-  -Dbuildtype=release -Djit=auto
+  -Dbuildtype=release
 meson compile -C build
 meson install -C build
 ```

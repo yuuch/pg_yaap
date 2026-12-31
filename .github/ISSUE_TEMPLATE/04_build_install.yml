@@ -1,5 +1,5 @@
 name: Build or installation issue
-description: Report a problem compiling, installing, or loading pg_yaap / yaap_llvmjit on PostgreSQL 18+
+description: Report a problem compiling, installing, or loading pg_yaap on PostgreSQL 15–19
 title: "[Build]: "
 labels: ["bug"]
 body:
@@ -13,8 +13,8 @@ body:
     attributes:
       label: Build / installation method
       options:
-        - Meson source build (with LLVM JIT)
-        - Meson source build (-Djit=disabled)
+        - Meson source build
+        - Prebuilt release tarball
         - Docker image
         - Other
       default: 0

@@ -37,7 +37,7 @@ ORDER BY o_region;
 SET pg_yaap.enabled = off;
 ```
 
-Example `EXPLAIN` output (`rows` are optimizer estimates; `Deform Method` reports `Generic` if the optional `yaap_llvmjit` provider is unavailable or `pg_yaap.jit = 'off'`):
+Example `EXPLAIN` output (`rows` are optimizer estimates; `Deform Method` reports `Generic` if `pg_yaap.jit = 'off'`):
 
 ```text
  Planner: YAAP optimizer

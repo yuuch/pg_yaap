@@ -113,12 +113,12 @@ body:
   - type: dropdown
     id: build_mode
     attributes:
-      label: Build & LLVM JIT mode
+      label: Build mode
       options:
-        - Release + LLVM JIT enabled
-        - Release (no LLVM / -Djit=disabled)
+        - Release (embedded LLVM JIT)
         - Debug + Assertions
         - Docker image
+        - Prebuilt release tarball
         - Unknown
       default: 0
     validations:

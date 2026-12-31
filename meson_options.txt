@@ -9,22 +9,14 @@ option(
   'llvm_config',
   type: 'string',
   value: '',
-  description: 'Optional path to llvm-config for building the optional yaap_llvmjit provider',
-)
-
-option(
-  'jit',
-  type: 'combo',
-  choices: ['auto', 'enabled', 'disabled'],
-  value: 'auto',
-  description: 'Build the optional yaap_llvmjit provider module',
+  description: 'Optional path to llvm-config for the built-in LLVM deform JIT (auto-detected if empty)',
 )
 
 option(
   'llvm_link_static',
   type: 'boolean',
   value: false,
-  description: 'Statically link LLVM libraries into yaap_llvmjit for portable Linux releases',
+  description: 'Statically link LLVM libraries into pg_yaap for portable Linux releases',
 )
 
 option(
@@ -33,11 +25,9 @@ option(
   value: '',
   description: 'Target CPU architecture passed to -march= (use a portable baseline like x86-64-v2 or armv8-a for release binaries, or native for local benchmarking)',
 )
-
 option(
   'yaap_version',
   type: 'string',
   value: '',
   description: 'Override version string embedded into pg_yaap (defaults to meson project version; set from git tag in release CI)',
 )
-

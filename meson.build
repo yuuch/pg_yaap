@@ -96,42 +96,34 @@ if pg_has_icu
   endif
 endif
 
-jit_opt = get_option('jit')
-yaap_jit_enabled = false
 llvm_cppflags = []
 llvm_ldflags = []
 llvm_libs = []
 
-if jit_opt != 'disabled'
-  llvm_config_opt = get_option('llvm_config')
-  llvm_required = (jit_opt == 'enabled')
-  if llvm_config_opt == ''
-    llvm_config = find_program(
-      ['llvm-config', 'llvm-config-22', 'llvm-config-21', 'llvm-config-20', 'llvm-config-19', 'llvm-config-18'],
-      required: llvm_required,
-    )
-  else
-    llvm_config = find_program(llvm_config_opt, required: llvm_required)
-  endif
+llvm_config_opt = get_option('llvm_config')
+if llvm_config_opt == ''
+  llvm_config = find_program(
+    ['llvm-config', 'llvm-config-22', 'llvm-config-21', 'llvm-config-20', 'llvm-config-19', 'llvm-config-18'],
+    required: true,
+  )
+else
+  llvm_config = find_program(llvm_config_opt, required: true)
+endif
 
-  if llvm_config.found()
-    llvm_cppflags_raw = run_command(llvm_config, '--cflags', check: true).stdout().strip()
-    if llvm_cppflags_raw != ''
-      llvm_cppflags = llvm_cppflags_raw.split()
-    endif
+llvm_cppflags_raw = run_command(llvm_config, '--cflags', check: true).stdout().strip()
+if llvm_cppflags_raw != ''
+  llvm_cppflags = llvm_cppflags_raw.split()
+endif
 
-    llvm_ldflags_raw = run_command(llvm_config, '--ldflags', check: true).stdout().strip()
-    if llvm_ldflags_raw != ''
-      llvm_ldflags = llvm_ldflags_raw.split()
-    endif
+llvm_ldflags_raw = run_command(llvm_config, '--ldflags', check: true).stdout().strip()
+if llvm_ldflags_raw != ''
+  llvm_ldflags = llvm_ldflags_raw.split()
+endif
 
-    llvm_link_mode_args = get_option('llvm_link_static') ? ['--link-static'] : []
-    llvm_libs_raw = run_command(llvm_config, llvm_link_mode_args + ['--libs', '--system-libs', 'core', 'analysis', 'orcjit', 'native'], check: true).stdout().strip()
-    if llvm_libs_raw != ''
-      llvm_libs = llvm_libs_raw.split()
-    endif
-    yaap_jit_enabled = true
-  endif
+llvm_link_mode_args = get_option('llvm_link_static') ? ['--link-static'] : []
+llvm_libs_raw = run_command(llvm_config, llvm_link_mode_args + ['--libs', '--system-libs', 'core', 'analysis', 'orcjit', 'native'], check: true).stdout().strip()
+if llvm_libs_raw != ''
+  llvm_libs = llvm_libs_raw.split()
 endif
 
 yaap_version_opt = get_option('yaap_version').strip()
@@ -166,12 +158,12 @@ configure_file(
 message('pg_yaap version: ' + yaap_version)
 message('PostgreSQL extension SQL: ' + yaap_sql_filename)
 message('Using pg_config: ' + pg_config.full_path())
+message('Using llvm-config: ' + llvm_config.full_path() + ' (static=' + (get_option('llvm_link_static') ? 'yes' : 'no') + ')')
 message('PostgreSQL include dir: ' + pg_includedir_server)
 message('PostgreSQL module install dir: ' + pg_pkglibdir)
 message('PostgreSQL shared dir: ' + pg_sharedir)
 message('PostgreSQL binary dir: ' + pg_bindir)
 message('PostgreSQL built with LLVM: ' + (pg_has_llvm ? 'yes' : 'no'))
-message('Building optional yaap_llvmjit provider: ' + (yaap_jit_enabled ? 'yes' : 'no'))
 
 pg_yaap_sources = []
 pg_yaap_hot_sources = []
@@ -338,13 +330,27 @@ yaap_executor_hot = static_library(
   install: false,
 )
 
+yaap_llvmjit_cpp_args = ['-fPIC'] + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags_sys
+yaap_llvmjit = static_library(
+  'yaap_llvmjit',
+  yaap_llvmjit_sources,
+  include_directories: yaap_llvmjit_inc,
+  cpp_args: yaap_llvmjit_cpp_args,
+  install: false,
+)
+
+pg_yaap_link_args += llvm_ldflags + llvm_libs
+if get_option('llvm_link_static') and host_machine.system() == 'linux'
+  pg_yaap_link_args += ['-Wl,--exclude-libs,ALL']
+endif
+
 pg_yaap = shared_module(
   'pg_yaap',
   pg_yaap_sources + [pg_yaap_version_h],
   include_directories: pg_yaap_inc,
   dependencies: pg_icu_dep,
   link_whole: [yaap_executor_hot],
-  link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler],
+  link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler, yaap_llvmjit],
   c_args: common_c_args,
   cpp_args: common_cpp_args_no_force_inc,
   cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',
@@ -354,24 +360,5 @@ pg_yaap = shared_module(
   install: true,
   install_dir: pg_pkglibdir,
 )
-
-if yaap_jit_enabled
-  yaap_llvmjit_cpp_args = visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags_sys
-  yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
-  if get_option('llvm_link_static') and host_machine.system() == 'linux'
-    yaap_llvmjit_link_args += ['-Wl,--exclude-libs,ALL']
-  endif
-  yaap_llvmjit = shared_module(
-    'yaap_llvmjit',
-    yaap_llvmjit_sources,
-    include_directories: yaap_llvmjit_inc,
-    cpp_args: yaap_llvmjit_cpp_args,
-    link_args: yaap_llvmjit_link_args,
-    name_prefix: '',
-    name_suffix: pg_mod_name_suffix,
-    install: true,
-    install_dir: pg_pkglibdir,
-  )
-endif
 
 subdir('tests')

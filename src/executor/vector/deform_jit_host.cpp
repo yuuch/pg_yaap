@@ -22,8 +22,6 @@ extern "C" {
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
-#include <dlfcn.h>
-#include <sys/stat.h>
 
 #include "common/exec_runtime_config.hpp"
 #include "common/memory.hpp"
@@ -259,18 +257,6 @@ JitCacheAlloc() noexcept
 	return PgMemoryContextAllocator<T>(GetDeformJitCacheMcxt());
 }
 
-inline PgString
-MakeJitCacheString(const char *s = "")
-{
-	return PgString(s != nullptr ? s : "", JitCacheAlloc<char>());
-}
-
-inline PgString
-MakeJitCacheString(const char *s, size_t n)
-{
-	return PgString(s, n, JitCacheAlloc<char>());
-}
-
 struct DeformJitCacheKey {
 	bool want_batch = false;
 	int32_t last_att_index = -1;
@@ -323,10 +309,7 @@ struct DeformJitCacheEntry {
 struct ProviderState {
 	bool probed = false;
 	bool available = false;
-	char configured_provider[64] = {0};
-	char resolved_path[MAXPGPATH] = {0};
 	char unavailable_reason[512] = {0};
-	void *dl_handle = nullptr;
 	YaapJitProviderVTable vtable{};
 };
 
@@ -423,74 +406,16 @@ unload_provider()
 		g_provider.vtable.set_object_cache_callbacks(nullptr);
 	if (g_provider.available && g_provider.vtable.shutdown != nullptr)
 		g_provider.vtable.shutdown();
-	if (g_provider.dl_handle != nullptr)
-	{
-		dlclose(g_provider.dl_handle);
-		g_provider.dl_handle = nullptr;
-	}
 	std::memset(&g_provider.vtable, 0, sizeof(g_provider.vtable));
 	g_provider.probed = false;
 	g_provider.available = false;
-	g_provider.resolved_path[0] = '\0';
 	g_provider.unavailable_reason[0] = '\0';
-}
-
-static const char *
-current_provider_name() noexcept
-{
-	return YAAP_JIT_DEFAULT_PROVIDER;
-}
-
-static PgString
-sibling_provider_path(const char *provider_name)
-{
-	Dl_info dl_info{};
-	if (dladdr(reinterpret_cast<const void *>(&pg_yaap_jit_deform_is_available), &dl_info) == 0 ||
-		dl_info.dli_fname == nullptr)
-		return MakeJitCacheString();
-	const char *last_slash = std::strrchr(dl_info.dli_fname, '/');
-	if (last_slash == nullptr)
-		return MakeJitCacheString();
-	PgString dir = MakeJitCacheString(
-		dl_info.dli_fname, static_cast<size_t>(last_slash - dl_info.dli_fname));
-	dir.append("/");
-	dir.append(provider_name);
-	dir.append(DLSUFFIX);
-	return dir;
-}
-
-static PgVector<PgString>
-candidate_provider_paths(const char *provider_name)
-{
-	PgVector<PgString> paths(JitCacheAlloc<PgString>());
-	if (std::strchr(provider_name, '/') != nullptr)
-	{
-		paths.push_back(MakeJitCacheString(provider_name));
-		return paths;
-	}
-
-	PgString sibling = sibling_provider_path(provider_name);
-	if (!sibling.empty())
-		paths.push_back(std::move(sibling));
-
-	if (pkglib_path[0] != '\0')
-	{
-		PgString pkglib = MakeJitCacheString(pkglib_path);
-		pkglib.append("/");
-		pkglib.append(provider_name);
-		pkglib.append(DLSUFFIX);
-		if (std::find(paths.begin(), paths.end(), pkglib) == paths.end())
-			paths.push_back(std::move(pkglib));
-	}
-	return paths;
 }
 
 static bool
 ensure_jit_provider_loaded(const char **failure_reason, const char **backend_name)
 {
-	const char *wanted = current_provider_name();
-	if (g_provider.probed && std::strcmp(g_provider.configured_provider, wanted) == 0 &&
-		(!g_pending_provider_invalidate || g_active_jit_exec_depth > 0))
+	if (g_provider.probed && (!g_pending_provider_invalidate || g_active_jit_exec_depth > 0))
 	{
 		if (backend_name != nullptr)
 		{
@@ -507,13 +432,11 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	{
 		if (g_active_jit_exec_depth > 0)
 		{
-			/* An outer query on this backend still holds raw JIT function pointers
-			 * into the currently loaded provider; defer unloading until depth == 0. */
 			g_pending_provider_invalidate = true;
 			if (backend_name != nullptr)
 				*backend_name = "unavailable";
 			if (failure_reason != nullptr)
-				*failure_reason = "JIT provider switch deferred while an outer query is active";
+				*failure_reason = "JIT provider reset deferred while an outer query is active";
 			return false;
 		}
 		g_pending_provider_invalidate = false;
@@ -521,84 +444,10 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	}
 
 	g_provider.probed = true;
-	strlcpy(g_provider.configured_provider, wanted, sizeof(g_provider.configured_provider));
-
-	PgVector<PgString> candidates = candidate_provider_paths(wanted);
-	PgString chosen_path = MakeJitCacheString();
-	for (const auto &cand : candidates)
-	{
-		struct stat st;
-		if (stat(cand.c_str(), &st) == 0)
-		{
-			chosen_path = cand;
-			break;
-		}
-	}
-
-	if (chosen_path.empty())
-	{
-		g_provider.available = false;
-		if (!candidates.empty())
-			std::snprintf(g_provider.unavailable_reason, sizeof(g_provider.unavailable_reason),
-						  "%s%s not found (searched %s)", wanted, DLSUFFIX, candidates[0].c_str());
-		else
-			std::snprintf(g_provider.unavailable_reason, sizeof(g_provider.unavailable_reason),
-						  "%s%s not found", wanted, DLSUFFIX);
-		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(DEBUG2, "pg_yaap: JIT provider unavailable pid=%d reason=%s",
-				 MyProcPid, g_provider.unavailable_reason);
-		if (backend_name != nullptr)
-			*backend_name = "unavailable";
-		if (failure_reason != nullptr)
-			*failure_reason = g_provider.unavailable_reason;
-		return false;
-	}
-
-	strlcpy(g_provider.resolved_path, chosen_path.c_str(), sizeof(g_provider.resolved_path));
-	dlerror();
-	void *handle = dlopen(chosen_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-	if (handle == nullptr)
-	{
-		const char *dl_err = dlerror();
-		g_provider.available = false;
-		if (dl_err != nullptr && dl_err[0] != '\0')
-			strlcpy(g_provider.unavailable_reason, dl_err, sizeof(g_provider.unavailable_reason));
-		else
-			std::snprintf(g_provider.unavailable_reason, sizeof(g_provider.unavailable_reason),
-						  "dlopen failed for %s", chosen_path.c_str());
-		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-			elog(DEBUG2, "pg_yaap: JIT provider dlopen failed pid=%d path=%s reason=%s",
-				 MyProcPid, chosen_path.c_str(), g_provider.unavailable_reason);
-		if (backend_name != nullptr)
-			*backend_name = "unavailable";
-		if (failure_reason != nullptr)
-			*failure_reason = g_provider.unavailable_reason;
-		return false;
-	}
-
-	auto init_fn = reinterpret_cast<YaapJitProviderInitFn>(
-		dlsym(handle, YAAP_JIT_PROVIDER_INIT_SYMBOL));
-	if (init_fn == nullptr)
-	{
-		const char *dl_err = dlerror();
-		g_provider.available = false;
-		std::snprintf(g_provider.unavailable_reason, sizeof(g_provider.unavailable_reason),
-					  "symbol %s missing in %s%s%s",
-					  YAAP_JIT_PROVIDER_INIT_SYMBOL,
-					  chosen_path.c_str(),
-					  (dl_err != nullptr && dl_err[0] != '\0') ? ": " : "",
-					  (dl_err != nullptr && dl_err[0] != '\0') ? dl_err : "");
-		dlclose(handle);
-		if (backend_name != nullptr)
-			*backend_name = "unavailable";
-		if (failure_reason != nullptr)
-			*failure_reason = g_provider.unavailable_reason;
-		return false;
-	}
 
 	char init_err[512] = {0};
 	YaapJitProviderVTable vt{};
-	if (!init_fn(&vt, init_err, sizeof(init_err)) ||
+	if (!YaapJitProviderInit(&vt, init_err, sizeof(init_err)) ||
 		vt.abi_version != YAAP_JIT_PROVIDER_ABI_VERSION ||
 		vt.compile_deform == nullptr ||
 		vt.release_context == nullptr)
@@ -607,9 +456,12 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 		if (init_err[0] != '\0')
 			strlcpy(g_provider.unavailable_reason, init_err, sizeof(g_provider.unavailable_reason));
 		else
-			std::snprintf(g_provider.unavailable_reason, sizeof(g_provider.unavailable_reason),
-						  "provider init failed or ABI mismatch in %s", chosen_path.c_str());
-		dlclose(handle);
+			strlcpy(g_provider.unavailable_reason,
+					"built-in LLVM JIT provider init failed or ABI mismatch",
+					sizeof(g_provider.unavailable_reason));
+		if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
+			elog(DEBUG2, "pg_yaap: built-in JIT provider init failed pid=%d reason=%s",
+				 MyProcPid, g_provider.unavailable_reason);
 		if (backend_name != nullptr)
 			*backend_name = "unavailable";
 		if (failure_reason != nullptr)
@@ -620,21 +472,21 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	if (vt.set_object_cache_callbacks != nullptr)
 		vt.set_object_cache_callbacks(pg_yaap_jit_shm_cache_callbacks());
 
-	g_provider.dl_handle = handle;
 	g_provider.vtable = vt;
 	g_provider.available = true;
 	g_provider.unavailable_reason[0] = '\0';
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_hooks)
-		elog(DEBUG2, "pg_yaap: loaded JIT provider pid=%d name=%s path=%s",
+		elog(DEBUG2, "pg_yaap: initialized built-in JIT provider pid=%d name=%s",
 			 MyProcPid,
-			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : wanted,
-			 chosen_path.c_str());
+			 g_provider.vtable.backend_name != nullptr
+				 ? g_provider.vtable.backend_name
+				 : YAAP_JIT_DEFAULT_PROVIDER);
 
 	if (backend_name != nullptr)
 		*backend_name = (g_provider.vtable.backend_name != nullptr)
 			? g_provider.vtable.backend_name
-			: wanted;
+			: YAAP_JIT_DEFAULT_PROVIDER;
 	if (failure_reason != nullptr)
 		*failure_reason = nullptr;
 	return true;

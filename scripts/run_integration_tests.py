@@ -47,7 +47,7 @@ FULL_SUITE = [
     ('ch_optimizations_regression.py', []),
 ]
 
-NO_LLVM_SUITE = [
+COMPAT_SUITE = [
     ('phase0_correctness.py', []),
     ('decimal_special_values.py', []),
     ('cpp_pg_memory_exception_safety.py', []),
@@ -69,14 +69,9 @@ def parse_args():
     )
     parser.add_argument(
         '--suite',
-        choices=['full', 'no-llvm'],
+        choices=['full', 'compat'],
         default='full',
         help='Which integration suite to run (default: full).',
-    )
-    parser.add_argument(
-        '--broken-provider',
-        default=None,
-        help='Path to a broken LLVM provider shared library for tests/jit_provider.py.',
     )
     parser.add_argument(
         '--skip-jit-provider',
@@ -89,14 +84,8 @@ def parse_args():
 def build_plan(args):
     plan = []
     if not args.skip_jit_provider:
-        if args.suite == 'no-llvm':
-            plan.append(('jit_provider.py', ['--expect-unavailable']))
-        else:
-            jit_args = []
-            if args.broken_provider:
-                jit_args = ['--broken-provider', args.broken_provider]
-            plan.append(('jit_provider.py', jit_args))
-    plan.extend(FULL_SUITE if args.suite == 'full' else NO_LLVM_SUITE)
+        plan.append(('jit_provider.py', []))
+    plan.extend(FULL_SUITE if args.suite == 'full' else COMPAT_SUITE)
     return plan
 
 

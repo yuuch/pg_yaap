@@ -44,7 +44,6 @@ def _run_live_ubsan_pg_smoke(
         "-Dbuildtype=debugoptimized",
         "-Db_sanitize=undefined",
         f"-Dpg_config={pg_config}",
-        "-Djit=disabled",
     ]
     if extra_c_args:
         setup_cmd += [
@@ -213,7 +212,6 @@ def run_sanitizer_suite(
         "-Dbuildtype=debugoptimized",
         "-Db_sanitize=address,undefined",
         f"-Dpg_config={pg_config}",
-        "-Djit=disabled",
     ]
     if extra_c_args:
         setup_cmd += [
