@@ -132,9 +132,11 @@ yaap_segment_selftest = shared_module(
 )
 
 if yaap_jit_enabled
+  dl_dep = cxx.find_library('dl', required: false)
   deform_pic_jit_unit_test = executable('deform_pic_jit_unit_test',
     files('deform_pic_jit_unit.cpp'),
     include_directories: [yaap_core_inc, include_directories('../src/executor')],
+    dependencies: dl_dep,
     link_with: yaap_core,
     cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
     install: false)
