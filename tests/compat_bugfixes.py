@@ -4293,7 +4293,7 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
         '  FROM r49589_one b'
         ') ORDER BY a.id;',
-        '1\x1e2',
+        '1\x1e2\n',
         workers_list=(1, 2),
     )
     assert_parity(
