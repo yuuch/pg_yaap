@@ -44,7 +44,7 @@ Outputs under `--output-dir`: `RELEASE_QUALIFICATION_REPORT.md`, `summary.json`,
 | Debug + Assertions (`debug`, `jit=off`) | `debug_strict_w2`, `debug_strict_w4_spill` (`16` MB), `debug_bounded_w2`, `debug_catalog_w2` |
 | Bounded / Catalog / `auto` (`256` MB) | `force_bounded_w2`, `force_bounded_w4`, `force_catalog_release_w4`, `auto_strict_w4` |
 
-Failures are minimized via `credativ/sqlreduce` (with built-in structural fallback), crashes capture `gdb` backtraces and restart the cluster, and [`scripts/report_sqlsmith_issues.py`](../scripts/report_sqlsmith_issues.py) files up to 5 deduplicated `sqlsmith` issues per run (fingerprint-tagged).
+Failures are minimized via `credativ/sqlreduce` (with built-in structural fallback), crashes capture `gdb` backtraces and restart the cluster, and [`scripts/report_sqlsmith_issues.py`](../scripts/report_sqlsmith_issues.py) files up to 10 deduplicated `sqlsmith` issues per run (fingerprint-tagged).
 
 ```bash
 python3 -m tests.release_qualification.sqlsmith_diff \

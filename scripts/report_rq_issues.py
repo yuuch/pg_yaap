@@ -506,7 +506,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seed", default="")
     parser.add_argument("--pg-major", default="")
     parser.add_argument("--label", default="release-qualification")
-    parser.add_argument("--max-new-issues", type=int, default=5)
+    parser.add_argument("--max-new-issues", type=int, default=10)
     parser.add_argument("--create-issues", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--existing-issues-json", type=Path, default=None)

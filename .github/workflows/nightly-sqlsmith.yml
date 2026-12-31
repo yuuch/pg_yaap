@@ -461,7 +461,7 @@ jobs:
           set -euo pipefail
           mkdir -p all-sqlsmith-results
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          ISSUE_FLAGS=(--create-issues --max-new-issues 5)
+          ISSUE_FLAGS=(--create-issues --max-new-issues 10)
           if [[ "${{ github.event_name }}" != "schedule" && "${{ inputs.create_issues }}" != "true" ]]; then
             ISSUE_FLAGS+=(--dry-run)
           fi
