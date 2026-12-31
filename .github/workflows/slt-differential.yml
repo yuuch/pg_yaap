@@ -99,7 +99,7 @@ jobs:
             -Djit=enabled \
             -Dpg_config="${PG_BIN}/pg_config" \
             "${EXTRA_ARGS[@]}"
-          ninja -C build-slt
+          ninja -C build-slt pg_yaap.so yaap_llvmjit.so
           mkdir -p slt-bundle
           cp build-slt/pg_yaap.so slt-bundle/pg_yaap.so
           if [[ -f build-slt/yaap_llvmjit.so ]]; then
