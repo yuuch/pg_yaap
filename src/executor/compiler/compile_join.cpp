@@ -1,5 +1,6 @@
 #include "compiler/compile_join_internal.hpp"
 #include "expression/expression.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -971,10 +972,15 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	const PhysicalOperator &build_op = swap_sides ? *join.children[0] : *join.children[1];
 	const PhysicalOperator &probe_op = swap_sides ? *join.children[1] : *join.children[0];
 
-	/* Compile the build/gating side first, then compile the probe side; gate
-	 * only the probe MetaPipeline members (which already depend on
-	 * `build_child.pipeline_id`) so independent inner build pipelines inside
-	 * the probe subtree are not serialized behind this cross product. */
+	/* Compile the build/gating side first, then compile the probe side.
+	 * Regular cross products gate only the probe MetaPipeline members (which
+	 * already depend on `build_child.pipeline_id`) so independent inner build
+	 * pipelines inside the probe subtree are not serialized behind the cross
+	 * product. When the build side is a true one-time gate
+	 * (`IsPhysicalDummyGateSubtree`, e.g. from OnetimeGateExtraction), gate
+	 * every non-dependent pipeline inside the probe subtree so a false gate
+	 * short-circuits even across inner pipeline breakers (DISTINCT/ORDER). */
+	const bool build_is_dummy_gate = yaap::IsPhysicalDummyGateSubtree(&build_op);
 	CompiledStream build_child;
 	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
@@ -983,6 +989,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
+	const uint32_t probe_first_pid = lctx.builder->NumPipelines();
 	CompiledStream probe_child;
 	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())
 	{
@@ -990,6 +997,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 			pg_yaap::host_ops::TraceLogf("pg_yaap: optimizer cross product rejected: probe child compilation failed");
 		return false;
 	}
+	const uint32_t probe_end_pid = lctx.builder->NumPipelines();
 
 	const CompiledStream &left_child = swap_sides ? build_child : probe_child;
 	const CompiledStream &right_child = swap_sides ? probe_child : build_child;
@@ -1060,6 +1068,17 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	{
 		if (mpid != build_child.pipeline_id)
 			lctx.builder->AddGateChannel(mpid, cp_ch_id);
+	}
+	if (build_is_dummy_gate)
+	{
+		for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
+		{
+			if (pid == build_child.pipeline_id ||
+			    lctx.builder->DependsOnMeta(build_child.pipeline_id, pid))
+				continue;
+			lctx.builder->AddDependency(pid, build_child.pipeline_id);
+			lctx.builder->AddGateChannel(pid, cp_ch_id);
+		}
 	}
 	lctx.builder->AppendMidOpPrebuilt(probe_child.pipeline_id, cp_desc);
 

@@ -556,6 +556,58 @@ TestOptimizerCorrectnessAuditFixes()
 			assert(cp_inner_ps.gate_channels.count == 0);
 			const auto &cp_probe_ps = cp_pipes[static_cast<uint32_t>(cp_probe_pid)];
 			assert(cp_probe_ps.gate_channels.count >= 1);
+
+			/* By contrast, a true one-time dummy gate CROSS_PRODUCT (DUMMY_SCAN build side)
+			 * must still gate every non-dependent pipeline inside the probe subtree so a
+			 * false gate short-circuits across inner pipeline breakers (DISTINCT/ORDER). */
+			auto gate_probe_base = make_get(30, "gate_p_base", 1, 10000);
+			auto gate_inner_build = make_get(31, "gate_b_inner", 1, 64);
+			auto gate_inner_hj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			gate_inner_hj->estimated_cardinality = 1000;
+			gate_inner_hj->conditions.push_back(make_native_eq(30, 0, 31, 0));
+			gate_inner_hj->children.push_back(std::move(gate_probe_base));
+			gate_inner_hj->children.push_back(std::move(gate_inner_build));
+
+			auto dummy_gate = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{32});
+			dummy_gate->estimated_cardinality = 1;
+			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
+			gate_cp->estimated_cardinality = 1000;
+			gate_cp->children.push_back(std::move(gate_inner_hj));
+			gate_cp->children.push_back(std::move(dummy_gate));
+
+			pg_yaap::OptimizerPlanBundle gate_bundle;
+			gate_bundle.physical_plan = pp.CreatePlan(
+				std::move(gate_cp), nullptr, {}, /*verify_plan=*/true);
+			assert(gate_bundle.physical_plan);
+			auto frozen_gate = pg_yaap::CompileOptimizerPlan(gate_bundle, nullptr, pspecs);
+			assert(!frozen_gate.empty());
+			const void *g_base = frozen_gate.data();
+			const uint32_t g_bytes = frozen_gate.size();
+			const auto *g_hdr = frozen_gate.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+			const auto g_pipes = g_hdr->pipelines.ResolveSpan(g_base, g_bytes);
+			const auto g_stages = g_hdr->stages.ResolveSpan(g_base, g_bytes);
+			int32_t g_inner_build_pid = -1;
+			int32_t g_outer_build_pid = -1;
+			for (const auto &ps : g_pipes)
+			{
+				const auto &src = g_stages[ps.stage_offset];
+				const auto &snk = g_stages[ps.stage_offset + ps.stage_count - 1u];
+				if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				    snk.kind == pg_yaap::pipeline::OpKind::HASH_JOIN &&
+				    src.body.seq_scan.relid == 12031u)
+				{
+					g_inner_build_pid = ps.pipeline_id;
+				}
+				else if (src.kind == pg_yaap::pipeline::OpKind::DUMMY_SCAN &&
+				         snk.kind == pg_yaap::pipeline::OpKind::CROSS_PRODUCT)
+				{
+					g_outer_build_pid = ps.pipeline_id;
+				}
+			}
+			assert(g_inner_build_pid >= 0 && g_outer_build_pid >= 0);
+			const auto &g_inner_ps = g_pipes[static_cast<uint32_t>(g_inner_build_pid)];
+			assert(g_inner_ps.depends_on.count >= 1);
+			assert(g_inner_ps.gate_channels.count >= 1);
 		}
 	}
 
