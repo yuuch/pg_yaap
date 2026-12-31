@@ -45,6 +45,9 @@ def _run_live_ubsan_pg_smoke(
         "-Db_sanitize=undefined",
         f"-Dpg_config={pg_config}",
     ]
+    llvm_config = env.get("LLVM_CONFIG")
+    if llvm_config:
+        setup_cmd.append(f"-Dllvm_config={llvm_config}")
     if extra_c_args:
         setup_cmd += [
             f"-Dc_args={' '.join(extra_c_args)}",
@@ -213,6 +216,9 @@ def run_sanitizer_suite(
         "-Db_sanitize=address,undefined",
         f"-Dpg_config={pg_config}",
     ]
+    llvm_config = env.get("LLVM_CONFIG")
+    if llvm_config:
+        setup_cmd.append(f"-Dllvm_config={llvm_config}")
     if extra_c_args:
         setup_cmd += [
             f"-Dc_args={' '.join(extra_c_args)}",

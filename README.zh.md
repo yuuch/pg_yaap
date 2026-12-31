@@ -112,7 +112,7 @@ docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
 
 ### 从源码构建
 
-需要 PostgreSQL 15–19 开发头文件、`pg_config`、LLVM 开发库（`llvm-config`）、支持 C++20 的编译器、Meson 和 Ninja。GitHub Releases 也提供面向 PostgreSQL 15–19 的便携式 Linux 预编译包（`x86_64` / `aarch64`，将 LLVM JIT 静态链接进单个 `pg_yaap.so`）。
+需要 PostgreSQL 15–19 开发头文件、`pg_config`、LLVM 开发库（`llvm-config`）、支持 C++20 的编译器、Meson 和 Ninja。若 PostgreSQL 启用了 LLVM 且使用默认的动态链接方式，请通过 `-Dllvm_config=/path/to/llvm-config-XX` 指定与 PostgreSQL 匹配的 LLVM 主版本（或使用 `-Dllvm_link_static=true`）。GitHub Releases 也提供面向 PostgreSQL 15–19 的便携式 Linux 预编译包（`x86_64` / `aarch64`，将 LLVM JIT 静态链接进单个 `pg_yaap.so`）。
 
 ```bash
 meson setup build \

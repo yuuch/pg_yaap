@@ -11,15 +11,8 @@ extern "C" {
 #endif
 
 #define YAAP_JIT_PROVIDER_ABI_VERSION 4u
-#define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
-#endif
-
-#if defined(_WIN32)
-#define YAAP_JIT_EXPORT __declspec(dllexport)
-#else
-#define YAAP_JIT_EXPORT __attribute__((visibility("default")))
 #endif
 
 #ifndef YAAP_JIT_MODE_DEFINED
@@ -208,13 +201,9 @@ typedef struct YaapJitProviderVTable {
 	void (*set_object_cache_callbacks)(const YaapJitObjCacheCallbacks *cbs);
 } YaapJitProviderVTable;
 
-typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
-									  char *err_buf,
-									  size_t err_buf_len);
-
-YAAP_JIT_EXPORT bool YaapJitProviderInit(YaapJitProviderVTable *out_vtable,
-										 char *err_buf,
-										 size_t err_buf_len);
+bool YaapJitProviderInit(YaapJitProviderVTable *out_vtable,
+						 char *err_buf,
+						 size_t err_buf_len);
 
 /* ---- Deterministic Padding-Immune Request Serialization & Hashing ---- */
 

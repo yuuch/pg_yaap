@@ -5,7 +5,6 @@ extern "C" {
 #include "access/tupdesc_details.h"
 #include "postgres/compat/pg_tupdesc_compat.h"
 #include "miscadmin.h"
-#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"

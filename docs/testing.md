@@ -40,7 +40,7 @@ pg_ctl -D /path/to/data -l server.log -w start -o \
 | `YAAP_TEST_OUTPUT` / `YAAP_TEST_MEMORY` | `artifacts/...` / `64MB` | Artifact dir / tight-memory override |
 
 ```bash
-python3 scripts/run_integration_tests.py --suite full     # 27 suites (add --skip-jit-provider if no LLVM)
+python3 scripts/run_integration_tests.py --suite full     # 27 suites
 python3 scripts/run_integration_tests.py --suite compat   # 13-suite compatibility subset
 ```
 

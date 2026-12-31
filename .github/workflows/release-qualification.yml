@@ -275,6 +275,16 @@ jobs:
           set -euo pipefail
           PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
           export PATH="${PG_BIN}:$PATH"
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            export LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            export LLVM_CONFIG="$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || command -v llvm-config || true)"
+          fi
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
+          fi
           python3 -m tests.release_qualification.run_qualification \
             --profile "${{ needs.resolve-config.outputs.profile }}" \
             --modules sanitizers \
