@@ -110,24 +110,11 @@ PruneEmptyNodesRecursive(std::unique_ptr<LogicalOperator> plan)
 		SplitConjunctionList(filter->expressions);
 		if (HasContradictoryConjuncts(filter->expressions))
 		{
-			const bool has_const_false = ExprListHasConstFalseOrNull(filter->expressions);
-			if (has_const_false)
-			{
-				ForceSubtreeScansEmpty(plan->children[0].get(),
-									   /*preserve_limit_barrier=*/false);
-			}
-			else
-			{
-				ForceSubtreeScansEmptyIfSafe(plan->children[0].get());
-			}
-			if (has_const_false ||
-				IsSubplanGuaranteedNonThrowing(plan->children[0].get(),
-											   /*allow_single_join_if_at_most_one=*/true))
-			{
-				filter->expressions.clear();
-				filter->expressions.push_back(
-					std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
-			}
+			ForceSubtreeScansEmpty(plan->children[0].get(),
+								   /*preserve_limit_barrier=*/false);
+			filter->expressions.clear();
+			filter->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 			plan->estimated_cardinality = 0;
 			return plan;
 		}
@@ -141,14 +128,8 @@ PruneEmptyNodesRecursive(std::unique_ptr<LogicalOperator> plan)
 		if (setop->setop_type == SetOperationType::UNION && setop->all &&
 			!setop->output_names.empty())
 		{
-			const bool false0 = IsSubtreeBranchStaticallyFalse(setop->children[0].get()) &&
-								IsSubplanGuaranteedNonThrowing(
-									setop->children[0].get(),
-									/*allow_single_join_if_at_most_one=*/true);
-			const bool false1 = IsSubtreeBranchStaticallyFalse(setop->children[1].get()) &&
-								IsSubplanGuaranteedNonThrowing(
-									setop->children[1].get(),
-									/*allow_single_join_if_at_most_one=*/true);
+			const bool false0 = IsSubtreeBranchStaticallyFalse(setop->children[0].get());
+			const bool false1 = IsSubtreeBranchStaticallyFalse(setop->children[1].get());
 			if (false0 != false1)
 			{
 				const size_t survivor = false0 ? 1 : 0;

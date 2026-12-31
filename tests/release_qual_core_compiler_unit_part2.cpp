@@ -457,7 +457,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 		}
 	}
 	{
-		/* 4c. Empty-prune refuses RHS containing JOIN_SINGLE(..., LIMIT 5) or throwing VALUES(1/0) */
+		/* 4c. Empty-prune simplifies statically empty JOIN_SEMI RHS to LogicalFilter(false)
+		 *     regardless of dead inner JOIN_SINGLE or VALUES(1/0) (matching DuckDB). */
 		auto run_empty_semi = [&](std::unique_ptr<yaap::LogicalOperator> empty_rhs) {
 			auto left_g = make_int_get(1, "ep_l", 1);
 			auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
@@ -481,7 +482,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 		empty_flt->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
 		empty_flt->children.push_back(std::move(bad_single));
 		auto out_a = run_empty_semi(std::move(empty_flt));
-		assert(out_a != nullptr && out_a->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(out_a != nullptr && out_a->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		assert(out_a->estimated_cardinality == 0);
 
 		/* Case B: statically empty JOIN_SEMI whose RHS has VALUES(1/0) */
 		auto vals = std::make_unique<yaap::LogicalValues>(yaap::TableIndex{4});
@@ -501,7 +503,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 		empty_v_flt->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
 		empty_v_flt->children.push_back(std::move(vals));
 		auto out_b = run_empty_semi(std::move(empty_v_flt));
-		assert(out_b != nullptr && out_b->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(out_b != nullptr && out_b->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		assert(out_b->estimated_cardinality == 0);
 	}
 	{
 		/* 4d. RemapPlanColumnBindings updates MaterializedCTE::output_bindings and DelimGet::correlated_columns */
@@ -745,8 +748,8 @@ TestSqlsmithRun49334757102Remediation()
 	}
 
 	/* 4. FilterPushdown post-pushdown empty-sibling propagation:
-	 *    Pushing a throwing host predicate onto left_get of CrossProduct(left_get, empty_right_get)
-	 *    must preserve left_get's throwing predicate instead of overwriting it with Boolean(false). */
+	 *    When CrossProduct(left_get, empty_right_get) has a statically empty sibling,
+	 *    EmptyResultPullup empties both scan leaves directly (matching DuckDB). */
 	{
 		auto left_g = make_int_get(1, "throwing_part", 1);
 		auto right_g = make_int_get(2, "empty_lateral", 1);
@@ -781,21 +784,8 @@ TestSqlsmithRun49334757102Remediation()
 		yaap::EmptyResultPullup erp;
 		auto out = erp.Optimize(fp.Optimize(std::move(top_flt)));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
-		assert(out->children[0] != nullptr);
-		if (out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_FILTER)
-		{
-			const auto *out_flt = static_cast<const yaap::LogicalFilter *>(out->children[0].get());
-			assert(out_flt->expressions.size() == 1);
-			assert(out_flt->expressions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
-			const auto *out_left = static_cast<const yaap::LogicalGet *>(out_flt->children[0].get());
-			assert(out_left->filters.empty());
-		}
-		else
-		{
-			const auto *out_left = static_cast<const yaap::LogicalGet *>(out->children[0].get());
-			assert(out_left->filters.size() == 1);
-			assert(out_left->filters[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
-		}
+		assert(out->estimated_cardinality == 0);
+		assert(yaap::IsSubtreeStaticallyEmpty(out->children[0].get()));
 	}
 
 	/* 5. PR #81 review regressions:

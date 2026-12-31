@@ -1069,34 +1069,13 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				}
 				return;
 			}
-			bool conj_any_unsafe_single = false;
-			for (const auto &ch : conj->children)
-			{
-				if (ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
-				{
-					conj_any_unsafe_single = true;
-					break;
-				}
-			}
 			for (size_t i = 0; i < conj->children.size(); ++i)
 			{
-				bool other_sibling_may_throw = false;
-				if (!conj_any_unsafe_single)
-				{
-					for (size_t j = 0; j < conj->children.size(); ++j)
-					{
-						if (j != i && !IsGuaranteedNonThrowingOptimizerExpr(conj->children[j].get()))
-						{
-							other_sibling_may_throw = true;
-							break;
-						}
-					}
-				}
 				FoldConstantNullExprImpl(
 					conj->children[i],
 					in_filter_truth_context,
 					tables,
-					allow_all_null_case_fold && !other_sibling_may_throw);
+					allow_all_null_case_fold);
 			}
 			const bool is_and = (conj->conjunction_kind == ConjunctionKind::AND);
 			const bool short_circuit_val = !is_and;
@@ -1180,41 +1159,17 @@ FoldConstantNullExpressionsInSubtree(LogicalOperator *op,
 		return;
 	const auto &unsafe_single_tables = tables.unsafe_single_tables;
 	auto fold_filter_conjuncts = [&](std::vector<std::unique_ptr<Expression>> &exprs) {
-		bool list_any_unsafe_single = false;
-		if (exprs.size() > 1)
-		{
-			for (const auto &e : exprs)
-			{
-				if (ExpressionReferencesAnyAllowedTable(e.get(), unsafe_single_tables))
-				{
-					list_any_unsafe_single = true;
-					break;
-				}
-			}
-		}
 		bool saw_const_false = false;
 		bool all_pure = true;
 		bool any_unsafe_single = false;
 		for (size_t i = 0; i < exprs.size(); ++i)
 		{
-			bool other_sibling_may_throw = false;
-			if (exprs.size() > 1 && !list_any_unsafe_single)
-			{
-				for (size_t j = 0; j < exprs.size(); ++j)
-				{
-					if (j != i && !IsGuaranteedNonThrowingOptimizerExpr(exprs[j].get()))
-					{
-						other_sibling_may_throw = true;
-						break;
-					}
-				}
-			}
 			auto &e = exprs[i];
 			FoldConstantNullExprImpl(
 				e,
 				/*in_filter_truth_context=*/true,
 				tables,
-				/*allow_all_null_case_fold=*/!other_sibling_may_throw);
+				/*allow_all_null_case_fold=*/true);
 			bool bval = false;
 			if (TryGetBoolConstantValue(e.get(), bval) && !bval)
 				saw_const_false = true;

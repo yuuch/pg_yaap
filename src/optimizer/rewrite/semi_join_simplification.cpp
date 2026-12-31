@@ -127,12 +127,6 @@ StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator> &right_child,
 	while (*slot && (*slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
 		   (*slot)->children.size() == 1)
 	{
-		const auto *proj = static_cast<const LogicalProjection *>(slot->get());
-		for (const auto &e : proj->expressions)
-		{
-			if (!IsGuaranteedNonThrowingOptimizerExpr(e.get()))
-				return;
-		}
 		slot = &(*slot)->children[0];
 	}
 	if (!*slot || (*slot)->type != LogicalOperatorType::LOGICAL_LIMIT ||
@@ -496,8 +490,7 @@ SimplifySemiAntiMarkJoinNode(std::unique_ptr<LogicalOperator> &plan)
 	StripSemiAntiMarkRedundantLimit(plan->children[1], join->conditions.empty(), changed);
 	StripSemiAntiMarkRedundantDistinct(plan->children[1], join->conditions, changed);
 	if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) &&
-		IsSubtreeStaticallyEmpty(plan->children[1].get(), false) &&
-		IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true, false))
+		IsSubtreeStaticallyEmpty(plan->children[1].get(), /*check_contradictory_conjuncts=*/true))
 	{
 		if (join->join_type == JOIN_SEMI)
 		{

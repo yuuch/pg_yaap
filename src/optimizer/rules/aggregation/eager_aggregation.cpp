@@ -105,8 +105,7 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 			!agg_expr->order_by.empty() ||
 			agg_expr->is_ordered_set ||
 			!agg_expr->direct_args.empty() ||
-			!IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name)) ||
-			!IsGuaranteedNonThrowingOptimizerExpr(agg_expr))
+			!IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name)))
 		{
 			return false;
 		}
