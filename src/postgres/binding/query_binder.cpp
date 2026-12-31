@@ -9,7 +9,7 @@ using namespace binder_detail;
 namespace {
 
 std::vector<TargetEntry *>
-CollectExtraProjJunkTargetEntries(::Query *pg_query)
+CollectExtraProjJunkTargetEntries(const ::Query *pg_query)
 {
 	std::vector<TargetEntry *> junk;
 	if (pg_query == nullptr || pg_query->targetList == nullptr)
@@ -44,7 +44,7 @@ CollectExtraProjJunkTargetEntries(::Query *pg_query)
 }
 
 bool
-TryResolveTargetListBinding(::Query *pg_query,
+TryResolveTargetListBinding(const ::Query *pg_query,
 							TargetEntry *target_entry,
 							yaap::LogicalOperator *input,
 							std::unique_ptr<yaap::Expression> &out_expression)
@@ -429,7 +429,7 @@ QueryBinder::TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindProjection(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 	projection->guards.preserve_throwing_expressions =
@@ -531,7 +531,7 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindDistinct(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	if (pg_query->distinctClause == nullptr)
 		return input;
@@ -700,7 +700,7 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindOrder(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	if (pg_query->sortClause == nullptr)
 		return input;
@@ -751,7 +751,7 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindLimit(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	if (pg_query->limitCount == nullptr && pg_query->limitOffset == nullptr)
 		return input;
@@ -780,7 +780,7 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_exprs)
+QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 {
 	struct QueryDepthGuard {
 		int &depth;
@@ -806,7 +806,10 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 			preserve_flag = prev_preserve;
 			setop_leaf_flag = prev_setop_leaf;
 		}
-	} preserve_guard(preserve_targetlist_throwing_exprs_, binding_setop_leaf_, preserve_targetlist_throwing_exprs);
+	} preserve_guard(
+		preserve_targetlist_throwing_exprs_,
+		binding_setop_leaf_,
+		mode == BindQueryMode::PRESERVE_THROWING_TLIST);
 
 	if (!pg_query)
 		throw yaap::UnsupportedQueryException("Null Query node");
@@ -911,59 +914,70 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 			*this, std::move(plan), std::move(filter_expr), /*allow_onetime_gate=*/true);
 	}
 
-	plan = BindAggregate(pg_query, std::move(plan));
-	plan = BindHaving(pg_query, std::move(plan));
-	plan = BindWindow(pg_query, std::move(plan));
-	plan = BindProjection(pg_query, std::move(plan));
-	plan = BindDistinct(pg_query, std::move(plan));
-
-	yaap::LogicalProjection *inner_proj =
-		(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
-			? static_cast<yaap::LogicalProjection *>(plan.get())
-			: nullptr;
-	size_t visible_proj_count = 0;
-	if (pg_query->targetList != nullptr)
+	if (mode == BindQueryMode::SIMPLIFIED_EXISTS)
 	{
-		ListCell *vlc = nullptr;
-		foreach(vlc, pg_query->targetList)
-		{
-			auto *te = reinterpret_cast<TargetEntry *>(lfirst(vlc));
-			if (te != nullptr && !te->resjunk)
-				++visible_proj_count;
-		}
+		auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+		projection->expressions.push_back(MakeTypedInt32Const(1));
+		projection->output_names.push_back("?column?");
+		projection->children.push_back(std::move(plan));
+		plan = std::move(projection);
 	}
-	const bool need_strip_sort_junk =
-		inner_proj != nullptr &&
-		visible_proj_count > 0 &&
-		inner_proj->expressions.size() > visible_proj_count;
-	const yaap::TableIndex inner_proj_table =
-		inner_proj != nullptr ? inner_proj->table_index : yaap::TableIndex{0};
-	std::vector<std::string> visible_names;
-	std::vector<LogicalType> visible_types;
-	if (need_strip_sort_junk)
+	else
 	{
-		visible_names.assign(
-			inner_proj->output_names.begin(),
-			inner_proj->output_names.begin() + static_cast<ptrdiff_t>(visible_proj_count));
-		for (size_t i = 0; i < visible_proj_count; ++i)
-			visible_types.push_back(inner_proj->expressions[i]->return_type);
-	}
+		plan = BindAggregate(pg_query, std::move(plan));
+		plan = BindHaving(pg_query, std::move(plan));
+		plan = BindWindow(pg_query, std::move(plan));
+		plan = BindProjection(pg_query, std::move(plan));
+		plan = BindDistinct(pg_query, std::move(plan));
 
-	plan = BindOrder(pg_query, std::move(plan));
-	plan = BindLimit(pg_query, std::move(plan));
-
-	if (need_strip_sort_junk)
-	{
-		auto outer_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		for (size_t i = 0; i < visible_proj_count; ++i)
+		yaap::LogicalProjection *inner_proj =
+			(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+				? static_cast<yaap::LogicalProjection *>(plan.get())
+				: nullptr;
+		size_t visible_proj_count = 0;
+		if (pg_query->targetList != nullptr)
 		{
-			outer_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{inner_proj_table, yaap::ProjectionIndex{i}},
-				"proj", visible_names[i], visible_types[i]));
-			outer_proj->output_names.push_back(visible_names[i]);
+			ListCell *vlc = nullptr;
+			foreach(vlc, pg_query->targetList)
+			{
+				auto *te = reinterpret_cast<TargetEntry *>(lfirst(vlc));
+				if (te != nullptr && !te->resjunk)
+					++visible_proj_count;
+			}
 		}
-		outer_proj->children.push_back(std::move(plan));
-		plan = std::move(outer_proj);
+		const bool need_strip_sort_junk =
+			inner_proj != nullptr &&
+			visible_proj_count > 0 &&
+			inner_proj->expressions.size() > visible_proj_count;
+		const yaap::TableIndex inner_proj_table =
+			inner_proj != nullptr ? inner_proj->table_index : yaap::TableIndex{0};
+		std::vector<std::string> visible_names;
+		std::vector<LogicalType> visible_types;
+		if (need_strip_sort_junk)
+		{
+			visible_names.assign(
+				inner_proj->output_names.begin(),
+				inner_proj->output_names.begin() + static_cast<ptrdiff_t>(visible_proj_count));
+			for (size_t i = 0; i < visible_proj_count; ++i)
+				visible_types.push_back(inner_proj->expressions[i]->return_type);
+		}
+
+		plan = BindOrder(pg_query, std::move(plan));
+		plan = BindLimit(pg_query, std::move(plan));
+
+		if (need_strip_sort_junk)
+		{
+			auto outer_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+			for (size_t i = 0; i < visible_proj_count; ++i)
+			{
+				outer_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{inner_proj_table, yaap::ProjectionIndex{i}},
+					"proj", visible_names[i], visible_types[i]));
+				outer_proj->output_names.push_back(visible_names[i]);
+			}
+			outer_proj->children.push_back(std::move(plan));
+			plan = std::move(outer_proj);
+		}
 	}
 
 	for (auto it = local_ctes.rbegin(); it != local_ctes.rend(); ++it)

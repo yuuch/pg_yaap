@@ -315,6 +315,21 @@ pg_yaap_compat_query_has_group_rte(const Query *q)
 }
 
 static inline bool
+pg_yaap_compat_node_is_mutable_json(const Node *node)
+{
+	if (node == NULL)
+		return false;
+#if PG_VERSION_NUM >= 170000
+	if (IsA(node, JsonConstructorExpr) || IsA(node, JsonExpr))
+		return true;
+#elif PG_VERSION_NUM >= 160000
+	if (IsA(node, JsonConstructorExpr))
+		return true;
+#endif
+	return false;
+}
+
+static inline bool
 pg_yaap_compat_collation_is_c(Oid collid)
 {
 	if (collid == C_COLLATION_OID)

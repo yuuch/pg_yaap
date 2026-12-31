@@ -41,7 +41,7 @@ CollectGroupingFuncNodesWalker(::Node *node, void *context)
 }
 
 std::vector<GroupingFunc *>
-CollectQueryGroupingFuncs(::Query *pg_query)
+CollectQueryGroupingFuncs(const ::Query *pg_query)
 {
 	std::vector<GroupingFunc *> gfuncs;
 	if (pg_query == nullptr)
@@ -164,7 +164,7 @@ ExpandGroupingSetNode(GroupingSet *gs)
 }
 
 std::vector<std::set<Index>>
-ExpandQueryGroupingSets(::Query *pg_query)
+ExpandQueryGroupingSets(const ::Query *pg_query)
 {
 	if (pg_query == nullptr || pg_query->groupingSets == nullptr)
 		return {};
@@ -359,7 +359,7 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 }  // namespace
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindGroupingSetsAggregate(::Query *pg_query,
+QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 									   std::unique_ptr<yaap::LogicalOperator> &input)
 {
 	auto gsets = ExpandQueryGroupingSets(pg_query);

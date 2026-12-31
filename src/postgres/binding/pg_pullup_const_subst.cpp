@@ -40,7 +40,7 @@ QueryBinder::PruneNullablePulledUpConsts()
 
 void
 QueryBinder::CollectPulledUpSubqueryConsts(int rtindex,
-										   ::Query *subq,
+										   const ::Query *subq,
 										   const QueryBinder &child_binder)
 {
 	if (binding_setop_leaf_ || has_grouping_sets_ ||
@@ -73,7 +73,7 @@ QueryBinder::CollectPulledUpSubqueryConsts(int rtindex,
 		if (subq->jointree->quals != nullptr)
 			return;
 		const bool has_vol = InvokePgKernelCall([subq]() {
-			return contain_volatile_functions(reinterpret_cast<::Node *>(subq->targetList));
+			return PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(subq->targetList));
 		});
 		if (has_vol)
 			return;

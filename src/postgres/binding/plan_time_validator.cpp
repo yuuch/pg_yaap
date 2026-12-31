@@ -181,17 +181,17 @@ pg_yaap_verify_const_eval_walker(Node *node, void *context)
 }
 
 extern "C" void
-pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
+pg_yaap_flatten_subquery_permissions(const Query *parse, PlannedStmt *result)
 {
 	YaapPermissionFlattenContext ctx{};
 	ctx.rtable = &result->rtable;
 	ctx.permInfos = pg_yaap_compat_plannedstmt_perminfos_ptr(result);
 	ctx.current_rteperminfos = NIL;
-	pg_yaap_flatten_permissions_walker((Node *) parse, &ctx);
+	pg_yaap_flatten_permissions_walker(const_cast<Node *>(reinterpret_cast<const Node *>(parse)), &ctx);
 }
 
 extern "C" bool
-pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
+pg_yaap_verify_plan_time_const_eval(const Query *parse, ErrorData **out_rethrow_edata)
 {
 	YaapConstEvalVerifyContext ctx{};
 	if (out_rethrow_edata != NULL)
@@ -202,7 +202,8 @@ pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
-		(void) pg_yaap_verify_const_eval_walker((Node *) parse, &ctx);
+		(void) pg_yaap_verify_const_eval_walker(
+			const_cast<Node *>(reinterpret_cast<const Node *>(parse)), &ctx);
 	}
 	PG_CATCH();
 	{

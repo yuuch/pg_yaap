@@ -622,6 +622,39 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/ src/optimizer/ src/executor/
 
+check_zero_matches \
+  "Never mutate incoming Query/Expr parse trees in-place via set_opfuncid/set_sa_opfuncid/fix_opfuncids (use read-only LookupOpFuncIdReadOnly/LookupSaopFuncIdReadOnly/get_opcode)" \
+  '\b(set_opfuncid|set_sa_opfuncid|fix_opfuncids)\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Never call contain_volatile_functions/contain_mutable_functions on live parse trees (they call set_opfuncid/set_sa_opfuncid in-place; use PgExprContainsVolatileReadOnly/PgExprContainsMutableReadOnly)" \
+  '\bcontain_(volatile|mutable)_functions\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Direct extract_query_dependencies() calls are restricted to PgExtractQueryDependenciesReadOnly (pg_query_readonly.cpp)" \
+  '\bextract_query_dependencies\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/binding/pg_query_readonly.cpp' \
+  src/
+
+check_zero_matches \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and sandbox-copied pg_const_fold_probe.cpp / plan_time_validator.cpp" \
+  '\beval_const_expressions\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/binding/pg_query_readonly.hpp' \
+  --glob '!src/postgres/binding/pg_const_fold_probe.cpp' \
+  --glob '!src/postgres/binding/plan_time_validator.cpp' \
+  src/
+
+check_zero_matches \
+  "QueryBinder must never clone and rewrite PostgreSQL Query structs (convert read-only Query* directly to LogicalOperator)" \
+  'static_cast<\s*(::)?Query\s*\*>\s*\(\s*copyObject|\(\s*Query\s*\*\)\s*copyObject' \
+  src/postgres/binding/query_binder*.cpp
+
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
   local max_lines=350
@@ -1367,10 +1400,12 @@ guard_names = (
 )
 guard_open = re.compile(r'\b(' + '|'.join(guard_names) + r')\s*\(')
 
-# Static helpers in pg_const_fold_probe.cpp that execute exclusively inside
-# RunInPgPlannerSandbox (via FoldConstNodeNativeInSandbox).
+# Static helpers that execute exclusively inside an active PG_TRY() /
+# RunInPgPlannerSandbox / InvokePgKernelCall frame (must never nest
+# InvokePgKernelCall inside PG_TRY()).
 sandbox_only_helpers = {
     ("src/postgres/binding/pg_const_fold_probe.cpp", "EvalShallowConstOrStableNode"),
+    ("src/postgres/binding/pg_query_readonly.cpp", "CheckFunctionsInNodeReadOnly"),
 }
 
 violations = []

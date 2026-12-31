@@ -266,7 +266,7 @@ yaap::LogicalOperator *SkipTransparentOperators(yaap::LogicalOperator *input);
 std::vector<ProducedOutput> CollectProducedOutputs(
     yaap::LogicalOperator *input,
     const BinderSharedState *state);
-std::vector<::Aggref *> CollectQueryAggregates(::Query *pg_query);
+std::vector<::Aggref *> CollectQueryAggregates(const ::Query *pg_query);
 std::vector<yaap::ColumnBinding> CollectCorrelatedColumnsFromPlan(
     yaap::LogicalOperator *op,
     const std::set<size_t> &allowed_tables);

@@ -28,6 +28,7 @@ extern "C" {
 #include "optimizer/rules/logical_optimizer.hpp"
 #include "plan_invalidation_deps.hpp"
 #include "plan_partition_locks.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder.hpp"
@@ -253,7 +254,7 @@ enum class BuildPlanOutcome : uint8_t {
 /* Executes inside a pure C++ scope without calling ereport(ERROR), ensuring
  * all C++ stack objects unwind cleanly before any PostgreSQL longjmp. */
 BuildPlanOutcome
-TryBuildOptimizerPlanCpp(Query *parse,
+TryBuildOptimizerPlanCpp(const Query *parse,
 						 ParamListInfo bound_params,
 						 MemoryContext owner_mcxt,
 						 uint64 *out_plan_id,
@@ -513,7 +514,7 @@ pg_yaap_validate_disabled_optimizers_csv(const char *csv,
 }
 
 bool
-pg_yaap_try_build_optimizer_plan(Query *parse,
+pg_yaap_try_build_optimizer_plan(const Query *parse,
 								 ParamListInfo bound_params,
 								 MemoryContext owner_mcxt,
 								 uint64 *out_plan_id)
@@ -542,8 +543,42 @@ pg_yaap_try_build_optimizer_plan(Query *parse,
 	return false;
 }
 
+char *
+pg_yaap_snapshot_query_tree(const Query *parse)
+{
+	if (parse == nullptr)
+		return nullptr;
+	return nodeToString(parse);
+}
+
 void
-pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64 plan_id)
+pg_yaap_verify_query_tree_unmodified(const Query *parse,
+									 char *snapshot,
+									 const char *hook_name)
+{
+	if (snapshot == nullptr)
+		return;
+	if (parse == nullptr)
+	{
+		pfree(snapshot);
+		return;
+	}
+	char *after = nodeToString(parse);
+	const bool changed = (after == nullptr || std::strcmp(snapshot, after) != 0);
+	if (after != nullptr)
+		pfree(after);
+	pfree(snapshot);
+	if (changed)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("pg_yaap: %s mutated incoming Query tree in-place",
+						hook_name != nullptr ? hook_name : "hook")));
+	}
+}
+
+void
+pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, const Query *parse, uint64 plan_id)
 {
 	if (plannedstmt == nullptr)
 		return;
@@ -559,16 +594,12 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, uint64
 
 		if (parse != nullptr)
 		{
+			List *dep_rels = NIL;
+			List *dep_invals = NIL;
+			bool depends_on_role = false;
+			yaap::postgres::binder_detail::PgExtractQueryDependenciesReadOnly(
+				parse, &dep_rels, &dep_invals, &depends_on_role);
 			yaap::postgres::InvokePgKernelCall([&]() {
-				List *dep_rels = NIL;
-				List *dep_invals = NIL;
-				bool depends_on_role = false;
-				extract_query_dependencies(
-					reinterpret_cast<Node *>(parse),
-					&dep_rels,
-					&dep_invals,
-					&depends_on_role);
-
 				ListCell *lc = nullptr;
 				foreach(lc, dep_rels)
 					plannedstmt->relationOids = list_append_unique_oid(plannedstmt->relationOids, lfirst_oid(lc));
@@ -666,7 +697,7 @@ pg_yaap_retain_optimizer_plan_id(uint64 plan_id, MemoryContext owner_mcxt)
 }
 
 void
-pg_yaap_check_explain_table_permissions(Query *parse)
+pg_yaap_check_explain_table_permissions(const Query *parse)
 {
 	if (parse == nullptr)
 		return;

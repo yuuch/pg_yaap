@@ -1,6 +1,7 @@
 #pragma once
 
 #include "optimizer/analysis/expression_properties.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 
 #include <cstdint>

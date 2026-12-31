@@ -374,7 +374,7 @@ WalkPgLiveExprChildren(::Node *node,
 			bool fold_const = false;
 			try
 			{
-				if (!contain_volatile_functions(node))
+				if (!PgExprContainsVolatileReadOnly(node))
 				{
 					ListCell *lc = nullptr;
 					foreach(lc, be->args)
@@ -419,8 +419,7 @@ VerifyPgOuterConstEvalAtBind(const ::Node *raw_expr,
 	return RunInPgPlannerSandbox(
 		"yaap_outer_const_eval",
 		[raw_expr](MemoryContext /*saved_mcxt*/) {
-			::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
-			(void) eval_const_expressions(nullptr, copied);
+			(void) PgEvalConstExprReadOnly(raw_expr);
 		},
 		out_rethrow_edata);
 }
@@ -505,8 +504,7 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 				else if (raw_arg != nullptr &&
 						 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
 				{
-					::Node *folded = eval_const_expressions(
-						nullptr, static_cast<::Node *>(copyObjectImpl(raw_arg)));
+					::Node *folded = PgEvalConstExprReadOnly(raw_arg);
 					if (folded != nullptr && IsA(folded, Const))
 						arg_node = folded;
 				}
@@ -823,7 +821,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
-		InvokePgKernelCall([&]() { set_opfuncid(op); });
+		const Oid opfuncid = InvokePgKernelCall([&]() { return LookupOpFuncIdReadOnly(op); });
 
 		{
 			const bool can_rw_prosupport =
@@ -834,7 +832,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			::Node *simplified_node = nullptr;
 			ErrorData *prosupport_rethrow = nullptr;
 			const bool prosupport_ok = TrySimplifyOrVerifyPgProsupportAtBind(
-				op->opfuncid,
+				opfuncid,
 				op->opresulttype,
 				op->opcollid,
 				op->inputcollid,
@@ -862,7 +860,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		}
 
 		const std::string op_name = LookupOpNameStr(op->opno);
-		const bool op_strict_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
+		const bool op_strict_nonvol = InvokePgKernelCall([fid = opfuncid]() {
 			return OidIsValid(fid) && func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
 		});
 		const int n_op_args = list_length(op->args);
@@ -953,9 +951,9 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			args[0]->type == yaap::ExpressionType::BOUND_CONSTANT &&
 			args[1]->type == yaap::ExpressionType::BOUND_CONSTANT &&
 			op->opresulttype == BOOLOID &&
-			(op->opfuncid == F_BOOLEQ || op->opfuncid == F_BOOLNE ||
-			 op->opfuncid == F_BOOLLT || op->opfuncid == F_BOOLLE ||
-			 op->opfuncid == F_BOOLGT || op->opfuncid == F_BOOLGE))
+			(opfuncid == F_BOOLEQ || opfuncid == F_BOOLNE ||
+			 opfuncid == F_BOOLLT || opfuncid == F_BOOLLE ||
+			 opfuncid == F_BOOLGT || opfuncid == F_BOOLGE))
 		{
 			const auto *lhs = static_cast<const yaap::BoundConstantExpression *>(args[0].get());
 			const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(args[1].get());
@@ -967,7 +965,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				!cn0 && !cn1)
 			{
 				bool cmp_res = false;
-				switch (op->opfuncid)
+				switch (opfuncid)
 				{
 					case F_BOOLEQ: cmp_res = (b0 == b1); break;
 					case F_BOOLNE: cmp_res = (b0 != b1); break;
@@ -1046,9 +1044,9 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				if ((lhs->return_type.id == LogicalTypeId::DECIMAL || lhs->return_type.id == LogicalTypeId::VARNUMERIC) &&
 					(rhs->return_type.id == LogicalTypeId::DECIMAL || rhs->return_type.id == LogicalTypeId::VARNUMERIC) &&
 					op->opresulttype == NUMERICOID &&
-					(op->opfuncid == F_NUMERIC_ADD ||
-					 op->opfuncid == F_NUMERIC_SUB ||
-					 op->opfuncid == F_NUMERIC_MUL) &&
+					(opfuncid == F_NUMERIC_ADD ||
+					 opfuncid == F_NUMERIC_SUB ||
+					 opfuncid == F_NUMERIC_MUL) &&
 					PgArgListIsAllConsts(op->args, /*allow_builtin_stable=*/false, /*max_nodes=*/64))
 				{
 					const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
@@ -1074,7 +1072,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 
 		auto bound_op_expr = FunctionBinder::BindOpExpr(
 			op_name.c_str(),
-			static_cast<uint32_t>(op->opfuncid),
+			static_cast<uint32_t>(opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
 			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(op->opcollid),
@@ -1091,7 +1089,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		{
 			NoteHostAdapterBound();
 			if (auto folded = TryFoldImmutableHostConstToExpr(
-					pg_expr, op->opfuncid, op->args, bound_op_expr.get(), type_registry_, host_const_evaluated))
+					pg_expr, opfuncid, op->args, bound_op_expr.get(), type_registry_, host_const_evaluated))
 			{
 				return folded;
 			}
@@ -1105,7 +1103,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		if (!host_const_evaluated)
 		{
 			VerifyImmutableConstNumericFits128Bit(
-				pg_expr, op->opfuncid, op->opresulttype, op->args, is_host_adapter);
+				pg_expr, opfuncid, op->opresulttype, op->args, is_host_adapter);
 		}
 		return bound_op_expr;
 	}
@@ -1113,7 +1111,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 	if (IsA(pg_expr, DistinctExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		InvokePgKernelCall([&]() { set_opfuncid(op); });
+		const Oid opfuncid = InvokePgKernelCall([&]() { return LookupOpFuncIdReadOnly(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported DistinctExpr arity");
 
@@ -1125,7 +1123,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 
 		auto eq_expr = FunctionBinder::BindOpExpr(
 			"=",
-			static_cast<uint32_t>(op->opfuncid),
+			static_cast<uint32_t>(opfuncid),
 			BOOLOID,
 			-1,
 			InvalidOid,
@@ -1172,7 +1170,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 	if (IsA(pg_expr, NullIfExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		InvokePgKernelCall([&]() { set_opfuncid(op); });
+		const Oid opfuncid = InvokePgKernelCall([&]() { return LookupOpFuncIdReadOnly(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported NullIfExpr arity");
 		{
@@ -1218,7 +1216,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			static_cast<uint32_t>(SafeExprCollation(pg_expr)),
 			type_registry_).logical_type;
 		const bool reconcile_untyped = (SafeExprTypmod(pg_expr) < VARHDRSZ);
-		const bool op_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
+		const bool op_nonvol = InvokePgKernelCall([fid = opfuncid]() {
 			return !OidIsValid(fid) || func_volatile(fid) != PROVOLATILE_VOLATILE;
 		});
 
@@ -1233,7 +1231,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		 * inside arg1.
 		 */
 		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
-			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && contain_volatile_functions(raw_b); }))
+			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && PgExprContainsVolatileReadOnly(raw_b); }))
 		{
 			EnsurePgOuterConstEvalValid(raw_b);
 			NoteHostAdapterBound();
@@ -1263,7 +1261,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kCopySlot, "__deferred_nullif", {}, ret_lt);
 			placeholder.bind_data.flags = 0u;
-			placeholder.bind_data.i32 = static_cast<int32_t>(op->opfuncid);
+			placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
 			placeholder.bind_data.i64 = static_cast<int64_t>(op->inputcollid);
 			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
 				"__deferred_nullif", std::move(placeholder), ret_lt);
@@ -1274,7 +1272,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		return ExpandNullIfCase(
 			std::move(a),
 			std::move(b),
-			static_cast<uint32_t>(op->opfuncid),
+			static_cast<uint32_t>(opfuncid),
 			static_cast<uint32_t>(op->inputcollid),
 			/*reconcile_untyped_dec=*/false,
 			ret_lt,

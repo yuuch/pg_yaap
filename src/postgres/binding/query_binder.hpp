@@ -83,6 +83,12 @@ struct BinderSharedState {
 	}
 };
 
+enum class BindQueryMode : uint8_t {
+	NORMAL = 0,
+	PRESERVE_THROWING_TLIST = 1,
+	SIMPLIFIED_EXISTS = 2,
+};
+
 class QueryBinder {
 public:
 	explicit QueryBinder(yaap::core::TypeRegistry &type_registry,
@@ -90,8 +96,8 @@ public:
 						 ::ParamListInfoData *bound_params = nullptr);
 	~QueryBinder() = default;
 
-	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query,
-													 bool preserve_targetlist_throwing_exprs = false);
+	std::unique_ptr<yaap::LogicalOperator> BindQuery(const ::Query *pg_query,
+													 BindQueryMode mode = BindQueryMode::NORMAL);
 	yaap::TableIndex GenerateTableIndex();
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
 	const BinderSharedState &SharedState() const noexcept { return *shared_state_; }
@@ -111,7 +117,7 @@ private:
 	std::unique_ptr<yaap::LogicalRecursiveCTE> BindRecursiveCte(::CommonTableExpr *cte);
 	std::unique_ptr<yaap::LogicalOperator> BindFromExprList(::List *fromlist);
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
-	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
+	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(const ::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ctx);
 	std::unique_ptr<yaap::Expression> BindArrayOrRowExpr(::Node *pg_expr);
@@ -127,26 +133,26 @@ private:
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
 	::Node *SubstitutePulledUpConsts(::Node *pg_expr) const;
-	void CollectPulledUpSubqueryConsts(int rtindex, ::Query *subq, const QueryBinder &child_binder);
+	void CollectPulledUpSubqueryConsts(int rtindex, const ::Query *subq, const QueryBinder &child_binder);
 	void PruneNullablePulledUpConsts();
 
 	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> &input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> &input);
 	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindHaving(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindWindow(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindProjection(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindDistinct(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindOrder(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 	std::unique_ptr<yaap::LogicalOperator> BindLimit(
-		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+		const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
 
 	::RangeTblEntry *GetRte(int rtindex);
 	::RangeTblEntry *GetRte(::Var *var);
