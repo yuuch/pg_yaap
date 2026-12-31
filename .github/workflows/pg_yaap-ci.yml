@@ -44,7 +44,7 @@ jobs:
         echo "Changed files vs origin/${BASE_REF}:"
         echo "${CHANGED_FILES}"
 
-        COMPAT_REGEX='^(src/postgres/|src/executor/vector/|src/executor/runtime/|src/executor/operators/scan/|src/executor/operators/sink/|meson\.build$|meson_options\.txt$|src/meson\.build$|src/postgres/meson\.build$|src/executor/meson\.build$|scripts/check_layer_deps\.sh$|\.github/workflows/pg_yaap-ci\.yml$)'
+        COMPAT_REGEX='^(src/postgres/|src/executor/|tests/|meson\.build$|meson_options\.txt$|src/meson\.build$|scripts/check_layer_deps\.sh$|scripts/run_integration_tests\.py$|\.github/workflows/pg_yaap-ci\.yml$)'
 
         if printf '%s\n' "${CHANGED_FILES}" | grep -qE "${COMPAT_REGEX}"; then
           echo "Matched PG-host/build/CI paths:"
@@ -242,6 +242,7 @@ jobs:
           libzstd-dev \
           libedit-dev \
           ripgrep \
+          gdb \
           python3
 
         sudo install -d /usr/share/postgresql-common/pgdg
@@ -257,7 +258,7 @@ jobs:
 
         sudo systemctl stop postgresql || true
 
-    - name: Build, unit-test, and smoke-test pg_yaap on PostgreSQL ${{ matrix.pg_major }}
+    - name: Build, unit-test, and integration-test pg_yaap on PostgreSQL ${{ matrix.pg_major }}
       run: |
         set -euo pipefail
         PG_MAJOR="${{ matrix.pg_major }}"
@@ -275,25 +276,47 @@ jobs:
           "-Dpg_config=${PG_CONFIG}"
         ninja -C build
         sudo ninja -C build install
+        test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
 
         meson test -C build --print-errorlogs
 
+        export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
+        export YAAP_LIBRARY="$(pg_config --pkglibdir)/pg_yaap.so"
         export PGHOST=/tmp
         export PGPORT=$((55440 + PG_MAJOR))
         export PGUSER=postgres
         export PGDATABASE=postgres
-        rm -rf test_db log
+
+        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p.%t || true
+        ulimit -c unlimited
+        rm -rf test_db log /tmp/core.*
         initdb -D test_db -U postgres
         cleanup() {
           status=$?
-          if [ "$status" -ne 0 ] && [ -f log ]; then
-            echo "=== PostgreSQL log tail ==="
-            tail -n 100 log || true
+          if [ "$status" -ne 0 ]; then
+            if [ -f log ]; then
+              echo "=== PostgreSQL log tail ==="
+              tail -n 100 log || true
+            fi
+            for core in /tmp/core.* test_db/core* core*; do
+              if [ -f "$core" ]; then
+                echo "=== GDB backtrace: $core ==="
+                gdb -batch -ex "set pagination off" -ex "thread apply all bt full" "$(which postgres)" "$core" || true
+              fi
+            done
           fi
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
 
+        # Phase 1: LOAD 'pg_yaap' (no shared_preload_libraries) + full no-LLVM integration suite
         pg_ctl -D test_db -l log -w start -o \
-          "-p ${PGPORT} -k /tmp -c listen_addresses='' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4"
-        psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; CREATE TABLE t AS SELECT generate_series(1, 1000) AS id, (generate_series(1, 1000) % 10) AS g; ANALYZE t; SELECT g, count(*), sum(id) FROM t GROUP BY g ORDER BY g;"
+          "-p ${PGPORT} -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
+
+        python3 scripts/run_integration_tests.py --suite no-llvm
+
+        # Phase 2: shared_preload_libraries = 'pg_yaap' smoke (exercises PG 15-16 shmem registry & global budget)
+        pg_ctl -D test_db -m fast stop
+        pg_ctl -D test_db -l log -w start -o \
+          "-p ${PGPORT} -k /tmp -c listen_addresses='' -c shared_preload_libraries='pg_yaap' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4 -c pg_yaap.global_memory_limit='64MB'"
+        psql -v ON_ERROR_STOP=1 -c "SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; SET pg_yaap.parallel_max_workers = 4; CREATE TABLE spl_t AS SELECT generate_series(1, 10000) AS id, (generate_series(1, 10000) % 10) AS g; ANALYZE spl_t; SELECT g, count(*), sum(id) FROM spl_t GROUP BY g ORDER BY g;"

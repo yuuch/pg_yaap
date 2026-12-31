@@ -3467,40 +3467,28 @@ ANALYZE r49517_big;
         expect_yaap=None,
         workers_list=(1, 2),
     )
-    nullif_not_null_sql = (
+    # Invariant #8: YAAP evaluates NullTest uniformly across PG 15-19 without emulating
+    # PG 19's version-specific eval_const_expressions() NOT NULL Var folding timing.
+    assert_error(
+        'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
         'SELECT NULLIF('
         '  CASE WHEN r.id IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
         '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
-        ') FROM r49517_base r;'
+        ') FROM r49517_base r;',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
     )
-    if server_version_num >= 190000:
-        # PG 19 folds NullTest on NOT NULL r.id inside eval_const_expressions(),
-        # simplifying CASE -> Const(NULL) and NULLIF(Const(NULL), non-volatile rhs) -> Const(NULL).
-        assert_parity(
-            'run49517828515_nullif_not_null_case_folds_on_pg19',
-            nullif_not_null_sql,
-            expect_yaap=True,
-            workers_list=(1, 2),
-        )
-        # Runtime-derived NULL (nullable r.grp) must still preserve throwing rhs on PG 19.
-        assert_error(
-            'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
-            'SELECT NULLIF('
-            '  CASE WHEN r.grp IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
-            '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
-            ') FROM r49517_base r;',
-            'invalid range bound flags',
-            expect_yaap=True,
-            workers_list=(1, 2),
-        )
-    else:
-        assert_error(
-            'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
-            nullif_not_null_sql,
-            'invalid range bound flags',
-            expect_yaap=True,
-            workers_list=(1, 2),
-        )
+    assert_error(
+        'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
+        'SELECT NULLIF('
+        '  CASE WHEN r.grp IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
+        '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
+        ') FROM r49517_base r;',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
     assert_error(
         'run49517828515_runtime_case_null_preserves_throwing_lhs',
         'SELECT NULL FROM r49517_base r '
@@ -3717,12 +3705,12 @@ ANALYZE r49517_big;
         "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);"
     )
     if server_version_num >= 190000:
-        # PG 19 folds NullTest on NOT NULL columns inside eval_const_expressions(),
-        # short-circuiting the trailing constant range error to 0 rows.
+        # Plan-time sandboxed eval_const_expressions(NULL, ...) catches the trailing const error
+        # and delegates cleanly to PG 19 before admission (no PG-19 planner emulation in YAAP).
         assert_parity(
             'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
             not_null_is_null_sql,
-            expect_yaap=True,
+            expect_yaap=False,
             workers_list=(1, 2),
         )
     else:
@@ -4134,6 +4122,7 @@ def main():
         test_optimizer_audit_reviews_1_and_2()
         test_optimizer_verification_and_disabled_passes()
         test_storage_bridge_review_fixes()
+        test_pr300_compat_review_followups()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4240,32 +4229,12 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         ');'
     )
     if server_version_num >= 190000:
-        # PG 19 folds NullTest on PRIMARY KEY id to FALSE in eval_const_expressions(),
-        # pruning the trailing EXISTS subquery before its prosupport typmod check runs.
+        # Subquery prosupport typmod error delegates cleanly to PG 19 before admission
+        # without emulating PG 19's eval_const_expressions() NOT NULL folding in YAAP.
         assert_parity(
-            'r49589_not_null_is_null_folds_subquery_on_pg19',
+            'r49589_not_null_is_null_delegates_to_pg19',
             nn_subquery_typmod_sql,
-            expect_yaap=True,
-            workers_list=(1, 2),
-        )
-        # Non-const-folded contradiction (id < id) still preserves subquery prosupport typmod error on PG 19.
-        rt_subquery_typmod_sql = (
-            'SELECT NULL AS c0 FROM r49589_nn '
-            'WHERE id < id AND EXISTS ('
-            '  SELECT 1 FROM r49589_one '
-            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
-            ');'
-        )
-        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + rt_subquery_typmod_sql)
-        if pg_err.returncode == 0 or 'invalid interval typmod' not in pg_err.stderr.lower():
-            raise AssertionError(
-                f'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error PG baseline mismatch:\n{pg_err.stderr}'
-            )
-        assert_error(
-            'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error',
-            rt_subquery_typmod_sql,
-            'invalid interval typmod',
-            expect_yaap=None,
+            expect_yaap=False,
             workers_list=(1, 2),
         )
     else:
@@ -4281,6 +4250,25 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
             expect_yaap=None,
             workers_list=(1, 2),
         )
+    rt_subquery_typmod_sql = (
+        'SELECT NULL AS c0 FROM r49589_nn '
+        'WHERE id < id AND EXISTS ('
+        '  SELECT 1 FROM r49589_one '
+        '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+        ');'
+    )
+    pg_rt_err = run_sql(setup_prefix(workers=1, enabled=False) + rt_subquery_typmod_sql)
+    if pg_rt_err.returncode == 0 or 'invalid interval typmod' not in pg_rt_err.stderr.lower():
+        raise AssertionError(
+            f'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error PG baseline mismatch:\n{pg_rt_err.stderr}'
+        )
+    assert_error(
+        'r49589_self_contradiction_preserves_subquery_prosupport_typmod_error',
+        rt_subquery_typmod_sql,
+        'invalid interval typmod',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
     # Unreferenced non-throwing LOGICAL_WINDOW over statically-empty FROM prunes cleanly
     # without emulating PG 18 WindowAgg pull-up barrier quirks.
     for w in (1, 2):
@@ -7151,6 +7139,158 @@ SELECT SUM(id) AS after_do_sum FROM sb_err_t;
         if '5050' not in out:
             raise AssertionError(f'sb_pg_catch_recovery (workers={workers}) failed:\n{out}')
     print('[PASS] sb_pg_catch_recovery', flush=True)
+
+
+def test_pr300_compat_review_followups():
+    """Regression tests for PR #300 PG 15-19 review follow-ups (P0-1, P0-2, P1-2)."""
+    server_version_num = int(checked_sql('SHOW server_version_num;').strip())
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr300_gs_nn (
+  a int NOT NULL,
+  b int NOT NULL,
+  v bigint NOT NULL
+);
+INSERT INTO pr300_gs_nn VALUES
+  (1, 10, 100),
+  (1, 20, 200),
+  (2, 10, 300);
+ANALYZE pr300_gs_nn;
+
+CREATE TABLE pr300_bm (
+  id int PRIMARY KEY,
+  k int NOT NULL,
+  pad text NOT NULL
+);
+INSERT INTO pr300_bm
+SELECT g, (g % 25), repeat('p', 200)
+FROM generate_series(1, 12000) AS g;
+CREATE INDEX pr300_bm_k_idx ON pr300_bm (k);
+ANALYZE pr300_bm;
+""")
+
+    # P0-1: RTE_GROUP Vars nulled by ROLLUP / CUBE / GROUPING SETS must clear
+    # BoundColumnRefExpression::not_null so ConstantNullFolding preserves NULL rollup rows.
+    assert_parity(
+        'pr300_rollup_notnull_is_null_select',
+        'SELECT a, b, a IS NULL AS a_null, a IS NOT NULL AS a_nn, '
+        '       b IS NULL AS b_null, b IS NOT NULL AS b_nn, SUM(v) AS sv '
+        'FROM pr300_gs_nn '
+        'GROUP BY ROLLUP(a, b) '
+        'ORDER BY a NULLS LAST, b NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr300_rollup_notnull_having_is_null',
+        'SELECT a, b, SUM(v) AS sv '
+        'FROM pr300_gs_nn '
+        'GROUP BY ROLLUP(a, b) '
+        'HAVING a IS NULL OR b IS NULL '
+        'ORDER BY a NULLS LAST, b NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr300_cube_notnull_is_null',
+        'SELECT a, b, a IS NULL AS a_null, b IS NULL AS b_null, COUNT(*) AS cnt '
+        'FROM pr300_gs_nn '
+        'GROUP BY CUBE(a, b) '
+        'ORDER BY a NULLS LAST, b NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr300_grouping_sets_notnull_having',
+        'SELECT a, b, SUM(v) AS sv '
+        'FROM pr300_gs_nn '
+        'GROUP BY GROUPING SETS ((a), (b), ()) '
+        'HAVING a IS NULL '
+        'ORDER BY a NULLS LAST, b NULLS LAST;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # P0-2: PG 18+ NOT NULL NOT VALID constraints & NO INHERIT inheritance parents
+    # must NOT be marked guaranteed non-null for ConstantNullFolding.
+    if server_version_num >= 180000:
+        checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr300_nn_invalid (id int PRIMARY KEY, v int);
+INSERT INTO pr300_nn_invalid VALUES (1, 10), (2, NULL), (3, 30);
+ALTER TABLE pr300_nn_invalid ADD CONSTRAINT pr300_nn_invalid_v NOT NULL v NOT VALID;
+ANALYZE pr300_nn_invalid;
+
+CREATE TABLE pr300_inh_parent (id int, v int NOT NULL NO INHERIT);
+CREATE TABLE pr300_inh_child () INHERITS (pr300_inh_parent);
+INSERT INTO pr300_inh_parent VALUES (1, 10);
+INSERT INTO pr300_inh_child VALUES (2, NULL), (3, 30);
+ANALYZE pr300_inh_parent;
+ANALYZE pr300_inh_child;
+""")
+        assert_parity(
+            'pr300_notnull_not_valid_select_and_where',
+            'SELECT id, v, v IS NULL AS is_n, v IS NOT NULL AS is_nn '
+            'FROM pr300_nn_invalid ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'pr300_notnull_not_valid_where_is_null',
+            'SELECT id FROM pr300_nn_invalid WHERE v IS NULL ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_error(
+            'pr300_notnull_not_valid_does_not_fold_const_err',
+            "SELECT id FROM pr300_nn_invalid "
+            "WHERE (v IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+            'range lower bound',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'pr300_no_inherit_notnull_select',
+            'SELECT id, v, v IS NULL AS is_n, v IS NOT NULL AS is_nn '
+            'FROM pr300_inh_parent ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'pr300_no_inherit_notnull_where_is_null',
+            'SELECT id FROM pr300_inh_parent WHERE v IS NULL ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+    # P1-2: BitmapHeapScan prefetch ring on PG 15-17 (and ReadStream on PG 18+) across
+    # effective_io_concurrency settings, parallel workers, LIMIT early exit, and lossy pages.
+    # Platforms without posix_fadvise() (e.g. macOS on PG 15-17) restrict effective_io_concurrency to 0.
+    supports_eic = run_sql('SET effective_io_concurrency = 4;').returncode == 0
+    eic_values = (0, 4, 64) if supports_eic else (0,)
+    for eic in eic_values:
+        assert_parity(
+            f'pr300_bitmap_prefetch_eic_{eic}',
+            'SELECT COUNT(*), SUM(id) FROM pr300_bm WHERE k IN (1, 7, 13);',
+            expect_yaap=True,
+            extra_setup=f'SET effective_io_concurrency = {eic};\n',
+            workers_list=(1, 4),
+        )
+        assert_parity(
+            f'pr300_bitmap_prefetch_limit_eic_{eic}',
+            'SELECT id FROM pr300_bm WHERE k IN (2, 8) ORDER BY id LIMIT 7;',
+            expect_yaap=True,
+            extra_setup=f'SET effective_io_concurrency = {eic};\n',
+            workers_list=(1, 4),
+        )
+    lossy_eic_setup = 'SET effective_io_concurrency = 16;\n' if supports_eic else ''
+    assert_parity(
+        'pr300_bitmap_prefetch_lossy_work_mem',
+        'SELECT COUNT(*), SUM(id) FROM pr300_bm WHERE k IN (1, 3, 5, 7, 9);',
+        expect_yaap=True,
+        extra_setup=f"{lossy_eic_setup}SET work_mem = '64kB';\n",
+        workers_list=(1, 4),
+    )
 
 
 if __name__ == '__main__':

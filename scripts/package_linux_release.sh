@@ -11,6 +11,8 @@ Usage: scripts/package_linux_release.sh \
   [--output-dir dist] \
   [--pg-config /usr/pgsql-19/bin/pg_config] \
   [--max-glibc 2.28] \
+  [--max-glibcxx 3.4.25] \
+  [--max-cxxabi 1.3.11] \
   [--expect-static-llvm]
 
 Packages a compiled portable Linux pg_yaap release into:
@@ -28,6 +30,8 @@ build_dir="$repo_root/build"
 output_dir="$repo_root/dist"
 pg_config_bin=""
 max_glibc=""
+max_glibcxx=""
+max_cxxabi=""
 expect_static_llvm="false"
 
 while (($#)); do
@@ -65,6 +69,16 @@ while (($#)); do
     --max-glibc)
       (($# >= 2)) || { usage >&2; exit 2; }
       max_glibc=$2
+      shift 2
+      ;;
+    --max-glibcxx)
+      (($# >= 2)) || { usage >&2; exit 2; }
+      max_glibcxx=$2
+      shift 2
+      ;;
+    --max-cxxabi)
+      (($# >= 2)) || { usage >&2; exit 2; }
+      max_cxxabi=$2
       shift 2
       ;;
     --expect-static-llvm)
@@ -136,20 +150,30 @@ check_binary_deps() {
     exit 1
   fi
   if command -v objdump >/dev/null 2>&1; then
-    local highest_glibc highest_glibcxx
+    local highest_glibc highest_glibcxx highest_cxxabi
     highest_glibc=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1 || true)
     highest_glibcxx=$(objdump -T "$bin" | grep -oE 'GLIBCXX_[0-9.]+' | sort -uV | tail -n1 || true)
+    highest_cxxabi=$(objdump -T "$bin" | grep -oE 'CXXABI_[0-9.]+' | sort -uV | tail -n1 || true)
     echo "${label} highest GLIBC:   ${highest_glibc:-none}"
     echo "${label} highest GLIBCXX: ${highest_glibcxx:-none}"
-    if [[ -n "$max_glibc" && -n "$highest_glibc" ]]; then
-      local found_ver="${highest_glibc#GLIBC_}"
-      local top_ver
-      top_ver=$(printf '%s\n%s\n' "$max_glibc" "$found_ver" | sort -V | tail -n1)
-      if [[ "$top_ver" != "$max_glibc" ]]; then
-        echo "${label} requires ${highest_glibc}, exceeding baseline GLIBC_${max_glibc}!" >&2
-        exit 1
+    echo "${label} highest CXXABI:  ${highest_cxxabi:-none}"
+    check_max_symver() {
+      local sym_prefix=$1
+      local max_ver=$2
+      local highest_sym=$3
+      if [[ -n "$max_ver" && -n "$highest_sym" ]]; then
+        local found_ver="${highest_sym#${sym_prefix}_}"
+        local top_ver
+        top_ver=$(printf '%s\n%s\n' "$max_ver" "$found_ver" | sort -V | tail -n1)
+        if [[ "$top_ver" != "$max_ver" ]]; then
+          echo "${label} requires ${highest_sym}, exceeding baseline ${sym_prefix}_${max_ver}!" >&2
+          exit 1
+        fi
       fi
-    fi
+    }
+    check_max_symver "GLIBC" "$max_glibc" "$highest_glibc"
+    check_max_symver "GLIBCXX" "$max_glibcxx" "$highest_glibcxx"
+    check_max_symver "CXXABI" "$max_cxxabi" "$highest_cxxabi"
   fi
 }
 

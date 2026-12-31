@@ -13,14 +13,9 @@ extern "C" {
 #if PG_VERSION_NUM >= 180000
 #include "rewrite/rewriteHandler.h"
 #endif
-#if PG_VERSION_NUM >= 190000
-#include "access/table.h"
-#include "nodes/makefuncs.h"
-#include "nodes/nodeFuncs.h"
-#include "parser/parsetree.h"
-#include "utils/rel.h"
-#endif
+#include "catalog/pg_class_d.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_inherits.h"
 #include "fmgr.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
@@ -30,10 +25,12 @@ extern "C" {
 #include "storage/lwlock.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "postgres/compat/pg_dsm_compat.h"
+#include "postgres/compat/pg_tupdesc_compat.h"
 
 #if PG_VERSION_NUM < 150000
 #error "pg_yaap requires PostgreSQL 15 or newer"
@@ -447,80 +444,42 @@ pg_yaap_compat_rowcompare_type(const RowCompareExpr *rc)
 #endif
 
 static inline bool
-pg_yaap_compat_eval_const_folds_notnull_nulltest(void)
+pg_yaap_compat_rel_attr_is_guaranteed_notnull(const RangeTblEntry *rte,
+											  Relation rel,
+											  int attno)
 {
-#if PG_VERSION_NUM >= 190000
-	return true;
-#else
-	return false;
-#endif
-}
+	TupleDesc			desc;
+	Form_pg_attribute	attr;
 
-#if PG_VERSION_NUM >= 190000
-/*
- * PostgreSQL 19+'s eval_const_expressions(root, node) folds NullTest on NOT NULL
- * base-table columns before simplifying enclosing BoolExprs. Mirror that
- * reduction when invoking eval_const_expressions(NULL, ...) on a Query copy.
- */
-static inline Node *
-pg_yaap_compat_fold_notnull_nulltests(Node *node, void *context)
-{
-	Query *query = (Query *) context;
+	if (rte == NULL || rel == NULL || attno <= 0)
+		return false;
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	/*
+	 * Classical inheritance parent tables may carry a NO INHERIT NOT NULL
+	 * constraint while child tables allow NULLs. Partitioned tables always
+	 * propagate valid NOT NULL constraints to child partitions.
+	 */
+	if (rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
+		rte->inh && has_subclass(rte->relid))
+		return false;
 
-	if (node == NULL)
-		return NULL;
-	if (IsA(node, SubLink) || IsA(node, Query))
-		return node;
-	if (IsA(node, NullTest))
-	{
-		NullTest *nt = (NullTest *) node;
+	desc = RelationGetDescr(rel);
+	if (attno > desc->natts)
+		return false;
+	attr = TupleDescAttr(desc, attno - 1);
+	if (attr->attisdropped)
+		return false;
+	/*
+	 * Cannot trust parent NOT NULL on a virtual generated column of a
+	 * partitioned table because child partitions may define distinct
+	 * generation expressions (PostgreSQL 18+).
+	 */
+	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
+		pg_yaap_compat_att_is_generated_virtual(attr))
+		return false;
 
-		if (!nt->argisrow && nt->arg != NULL && IsA(nt->arg, Var))
-		{
-			Var *var = (Var *) nt->arg;
-
-			if (var->varlevelsup == 0 &&
-				var->varattno > 0 &&
-				bms_is_empty(var->varnullingrels) &&
-				var->varno >= 1 &&
-				var->varno <= list_length(query->rtable) &&
-				!type_is_rowtype(var->vartype))
-			{
-				RangeTblEntry *rte = rt_fetch(var->varno, query->rtable);
-
-				if (rte != NULL && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
-				{
-					Relation rel = table_open(rte->relid, NoLock);
-					TupleDesc desc = RelationGetDescr(rel);
-					bool is_not_null = false;
-
-					if (var->varattno <= desc->natts)
-					{
-						Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
-						is_not_null = (!attr->attisdropped && attr->attnotnull);
-					}
-					table_close(rel, NoLock);
-					if (is_not_null)
-						return makeBoolConst(nt->nulltesttype == IS_NOT_NULL, false);
-				}
-			}
-		}
-	}
-	return expression_tree_mutator(node, pg_yaap_compat_fold_notnull_nulltests, context);
-}
-#endif
-
-static inline Node *
-pg_yaap_compat_eval_const_for_query(Query *query, Node *node)
-{
-	if (node == NULL)
-		return NULL;
-#if PG_VERSION_NUM >= 190000
-	node = pg_yaap_compat_fold_notnull_nulltests(node, query);
-#else
-	(void) query;
-#endif
-	return eval_const_expressions(NULL, node);
+	return pg_yaap_attr_is_notnull(pg_yaap_tupdesc_attr(desc, attno - 1));
 }
 
 static inline bool

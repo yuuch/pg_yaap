@@ -101,7 +101,7 @@ SubtractGlobalBytesSaturating(uint64_t bytes)
 }  /* namespace */
 
 void
-YaapBufferPreattachGlobalBudget(void)
+YaapBufferPreattachGlobalBudget(bool warn_if_local)
 {
 	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
 		return;
@@ -109,16 +109,20 @@ YaapBufferPreattachGlobalBudget(void)
 		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
 	if (!pg_yaap_compat_has_shared_named_dsm_registry())
 	{
-		static bool warned_local_fallback = false;
-		if (!warned_local_fallback)
+		if (warn_if_local)
 		{
-			warned_local_fallback = true;
-			yaap::postgres::InvokePgKernelCall([]() {
-				ereport(WARNING,
-						(errmsg("pg_yaap.global_memory_limit_mb is session-local on PostgreSQL 15-16 without shared_preload_libraries = 'pg_yaap'"),
-						 errhint("Add pg_yaap to shared_preload_libraries and restart PostgreSQL to enforce the memory limit across sessions.")));
-			});
+			static bool warned_local_fallback = false;
+			if (!warned_local_fallback)
+			{
+				warned_local_fallback = true;
+				yaap::postgres::InvokePgKernelCall([]() {
+					ereport(WARNING,
+							(errmsg("pg_yaap.global_memory_limit is query-local on PostgreSQL 15-16 without shared_preload_libraries = 'pg_yaap'"),
+							 errhint("Add pg_yaap to shared_preload_libraries and restart PostgreSQL to enforce the memory limit across sessions.")));
+				});
+			}
 		}
+		return;
 	}
 	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
 		bool found = false;
@@ -191,7 +195,13 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
 	}
 	state->hard_limit = hard_limit;
 	state->soft_limit = soft_limit;
-	state->global_hard_limit = global_hard_limit;
+	/* Without a cross-backend shared DSM/shmem registry (PG 15-16 loaded
+	 * without shared_preload_libraries), enforce global_hard_limit through
+	 * the per-query shared hard_limit/soft_limit/resident_bytes rather than
+	 * a process-private TopMemoryContext counter that would drift whenever
+	 * leader and parallel workers charge/release across processes. */
+	state->global_hard_limit =
+		pg_yaap_compat_has_shared_named_dsm_registry() ? global_hard_limit : 0;
 	state->small_arena_dp = InvalidDsaPointer;
 	state->large_arena_dp = InvalidDsaPointer;
 	pg_atomic_init_u64(&state->resident_bytes, 0);
