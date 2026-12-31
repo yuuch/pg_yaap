@@ -70,10 +70,10 @@ if [[ -z "$llvm_config" ]]; then
 fi
 if [[ -n "$llvm_config" ]] && command -v "$llvm_config" >/dev/null; then
   llvm_version=$($llvm_config --version)
-  echo "YAAP optional LLVM JIT provider: enabled (llvm-config $llvm_version)"
+  echo "YAAP built-in LLVM JIT: llvm-config $llvm_version"
 else
-  llvm_config=
-  echo "YAAP optional LLVM JIT provider: disabled (llvm-config not found; building pg_yaap without JIT)"
+  echo "llvm-config is required to build pg_yaap (set LLVM_CONFIG or install llvm-dev)" >&2
+  exit 1
 fi
 
 if [[ -z "$build_dir" ]]; then

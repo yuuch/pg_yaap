@@ -37,7 +37,7 @@ ORDER BY o_region;
 SET pg_yaap.enabled = off;
 ```
 
-Example `EXPLAIN` output (`rows` are optimizer estimates; `Deform Method` reports `Generic` if the optional `yaap_llvmjit` provider is unavailable or `pg_yaap.jit = 'off'`):
+Example `EXPLAIN` output (`rows` are optimizer estimates; `Deform Method` reports `Generic` if `pg_yaap.jit = 'off'`):
 
 ```text
  Planner: YAAP optimizer
@@ -61,4 +61,4 @@ The `EXPLAIN` plan indicates whether the YAAP optimizer was selected. With `SET 
 | `pg_yaap.parallel_max_workers` | `4` | Maximum workers requested per query |
 | `pg_yaap.memory_limit` | `256MB` | Shared operator payload budget; not a whole-query or process RSS limit |
 
-See the [configuration reference](configuration.md) for the full list and details. LLVM tuple-deformation JIT is optional: with the default `pg_yaap.jit = auto`, unavailable JIT uses the generic deformer; `pg_yaap.jit = required` instead raises an error when JIT is unavailable.
+See the [configuration reference](configuration.md) for the full list and details. Built-in LLVM tuple-deformation JIT is controlled by `pg_yaap.jit`: `off` uses the generic deformer, `auto` (default) uses JIT when available and falls back to generic otherwise, and `required` raises an error if JIT initialization fails.

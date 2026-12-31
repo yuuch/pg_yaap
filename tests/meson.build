@@ -131,21 +131,16 @@ yaap_segment_selftest = shared_module(
   install: false,
 )
 
-if yaap_jit_enabled
-  dl_dep = cxx.find_library('dl', required: false)
-  deform_pic_jit_unit_test = executable('deform_pic_jit_unit_test',
-    files('deform_pic_jit_unit.cpp'),
-    include_directories: [yaap_core_inc, include_directories('../src/executor')],
-    dependencies: dl_dep,
-    link_with: yaap_core,
-    cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
-    install: false)
-  test('pg_yaap_deform_pic_jit_unit',
-    deform_pic_jit_unit_test,
-    args: [yaap_llvmjit.full_path()],
-    depends: [yaap_llvmjit],
-    timeout: 30)
-endif
+deform_pic_jit_unit_test = executable('deform_pic_jit_unit_test',
+  files('deform_pic_jit_unit.cpp'),
+  include_directories: [yaap_core_inc, include_directories('../src/executor')],
+  link_with: [yaap_core, yaap_llvmjit],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  link_args: llvm_ldflags + llvm_libs,
+  install: false)
+test('pg_yaap_deform_pic_jit_unit',
+  deform_pic_jit_unit_test,
+  timeout: 30)
 
 test('pg_yaap_layer_deps',
   find_program('../scripts/check_layer_deps.sh'),

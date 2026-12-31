@@ -8,7 +8,7 @@
 meson test -C build --print-errorlogs
 ```
 
-Targets in [`tests/meson.build`](../tests/meson.build) (**11** with JIT, **10** with `-Djit=disabled`):
+Targets in [`tests/meson.build`](../tests/meson.build) (**11** C++ unit/layer-dep tests):
 - `pg_yaap_core_unit` — core vector/type/expression kernels and optimizer checks
 - `pg_yaap_execution_trace_unit` — trace ring buffers, overflow, abnormal exit, and JSON export
 - `pg_yaap_pipeline_task_queue` — cross-process `DsmTaskQueue` in `mmap` memory
@@ -40,17 +40,17 @@ pg_ctl -D /path/to/data -l server.log -w start -o \
 | `YAAP_TEST_OUTPUT` / `YAAP_TEST_MEMORY` | `artifacts/...` / `64MB` | Artifact dir / tight-memory override |
 
 ```bash
-python3 scripts/run_integration_tests.py --suite full     # 27 suites (add --skip-jit-provider if no LLVM)
-python3 scripts/run_integration_tests.py --suite no-llvm  # 13-suite no-LLVM subset
+python3 scripts/run_integration_tests.py --suite full     # 27 suites
+python3 scripts/run_integration_tests.py --suite compat   # 13-suite compatibility subset
 ```
 
 Key suites under `tests/`:
 - **Correctness & semantics:** `phase0_correctness.py`, `core_host_adapter.py`, `decimal_special_values.py` (`±Inf`/`NaN` in both banks), `delim_reuse.py`, `read_stream.py`, `query_routing.py`, `cpp_pg_memory_exception_safety.py`.
 - **Operators & memory:** `unified_sort_window_regression.py`, `hybrid_hash_join.py`, `right_outer_hash_join.py`, `memory_runtime.py` (`64MB` vs `8GB` budgets, requires `yaap_segment_selftest`).
-- **Runtime & tooling:** `jit_provider.py` (`--broken-provider`, `--expect-unavailable`), `pipeline_scheduling.py` (`--queue-pressure`), `pipeline_stage_plans.py`, `pipeline_stage3_4.py`, `execution_trace.py` (`--abnormal`, `--tpch`), `tpch22_worker12.py` (standalone, needs `QUERY_DIR` + `PGDATABASE=tpch`).
+- **Runtime & tooling:** `jit_provider.py`, `pipeline_scheduling.py` (`--queue-pressure`), `pipeline_stage_plans.py`, `pipeline_stage3_4.py`, `execution_trace.py` (`--abnormal`, `--tpch`), `tpch22_worker12.py` (standalone, needs `QUERY_DIR` + `PGDATABASE=tpch`).
 
 ## 3. CI & Extended Verification
 
-- **PR / Push ([`pg_yaap-ci.yml`](../.github/workflows/pg_yaap-ci.yml)):** Ubuntu 24.04 PGDG PostgreSQL 19 — `build-llvm` (`-Dbuildtype=release -Ddebug=true -Djit=enabled`, 11 Meson + 27 integration suites), plus `pg-compat-matrix` (`-Djit=disabled -Dwerror=true`, 10 Meson + 13 `--suite no-llvm` integration suites + `shared_preload_libraries` smoke) across PG 15/18 on host/executor/test/build PRs and PG 15–18 on `main` pushes.
+- **PR / Push ([`pg_yaap-ci.yml`](../.github/workflows/pg_yaap-ci.yml)):** Ubuntu 24.04 PGDG PostgreSQL 19 — `build-llvm` (`-Dbuildtype=release -Ddebug=true`, 11 Meson + 27 integration suites), plus `pg-compat-matrix` (`-Dwerror=true`, 11 Meson + 13 `--suite compat` integration suites + `shared_preload_libraries` smoke) across PG 15/18 on host/executor/test/build PRs and PG 15–18 on `main` pushes.
 - **Release Qualification & Nightly SQLsmith:** [`release-qualification.yml`](../.github/workflows/release-qualification.yml) (daily scheduled & manual on PG 19: deterministic, TLP, MVCC, spill, fault injection, ASan+UBSan, with deduplicated issue reporting) and [`nightly-sqlsmith.yml`](../.github/workflows/nightly-sqlsmith.yml) (16-shard fuzzing on PG 19).
 - **SQLLogicTest Differential ([`slt-differential.yml`](../.github/workflows/slt-differential.yml)):** Sharded differential runs against PG 19 across RisingWave, DataFusion, DuckDB, and SQLite corpora (`core` 7-shard / `full` 20-shard).

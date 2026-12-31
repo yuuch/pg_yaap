@@ -90,17 +90,7 @@ RUN set -euo pipefail; \
     DESTDIR=/tmp/yaap-stage meson install -C /tmp/yaap-build; \
     SO_PATH="/tmp/yaap-stage$(${PG_CONFIG} --pkglibdir)/pg_yaap.so"; \
     strip --strip-unneeded "$SO_PATH"; \
-    if ldd "$SO_PATH" | grep -qi "libLLVM"; then \
-      echo "pg_yaap.so must not link libLLVM directly!" >&2; \
-      ldd "$SO_PATH" >&2; \
-      exit 1; \
-    fi; \
-    JIT_SO_PATH="/tmp/yaap-stage$(${PG_CONFIG} --pkglibdir)/yaap_llvmjit.so"; \
     SCAN_LIBS=("$SO_PATH"); \
-    if [ -f "$JIT_SO_PATH" ]; then \
-      strip --strip-unneeded "$JIT_SO_PATH"; \
-      SCAN_LIBS+=("$JIT_SO_PATH"); \
-    fi; \
     : > /tmp/yaap-stage/runtime-apt-deps.txt; \
     for target_so in "${SCAN_LIBS[@]}"; do \
       while IFS= read -r line; do \
@@ -220,22 +210,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/yaap-stage \
     && test -f "/usr/lib/postgresql/${PG_MAJOR}/lib/llvmjit.so" \
     && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" \
-    && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -qi "libLLVM"; then \
-         echo "pg_yaap.so must remain free of libLLVM dependencies!" >&2; \
-         exit 1; \
-       fi \
-    && if [ -f "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" ]; then \
-         ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"; \
-         if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then \
-           echo "Missing runtime shared library for yaap_llvmjit.so!" >&2; \
-           exit 1; \
-         fi; \
-       fi \
-    && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/llvmjit.so" \
     && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then \
          echo "Missing runtime shared library for pg_yaap.so!" >&2; \
          exit 1; \
        fi \
+    && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/llvmjit.so" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh

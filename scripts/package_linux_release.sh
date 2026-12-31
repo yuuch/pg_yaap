@@ -118,11 +118,6 @@ if [[ ! -f "$so_path" ]]; then
   echo "Missing compiled module: $so_path" >&2
   exit 1
 fi
-jit_so_path="${build_dir}/yaap_llvmjit.so"
-if [[ ! -f "$jit_so_path" ]]; then
-  echo "Missing compiled JIT provider module: $jit_so_path" >&2
-  exit 1
-fi
 
 mkdir -p "$output_dir"
 work_dir=$(mktemp -d)
@@ -132,12 +127,6 @@ staged_so="${work_dir}/pg_yaap.so"
 cp "$so_path" "$staged_so"
 if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$staged_so"
-fi
-
-staged_jit_so="${work_dir}/yaap_llvmjit.so"
-cp "$jit_so_path" "$staged_jit_so"
-if command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "$staged_jit_so"
 fi
 
 check_binary_deps() {
@@ -178,14 +167,9 @@ check_binary_deps() {
 }
 
 check_binary_deps "$staged_so" "pg_yaap.so"
-if ldd "$staged_so" | grep -qi "libLLVM"; then
-  echo "pg_yaap.so must remain free of direct libLLVM dependencies!" >&2
-  exit 1
-fi
-
-check_binary_deps "$staged_jit_so" "yaap_llvmjit.so"
-if [[ "$expect_static_llvm" == "true" ]] && ldd "$staged_jit_so" | grep -qi "libLLVM"; then
-  echo "yaap_llvmjit.so unexpectedly depends on dynamic libLLVM!" >&2
+if [[ "$expect_static_llvm" == "true" ]] && ldd "$staged_so" | grep -qi "libLLVM"; then
+  echo "pg_yaap.so unexpectedly depends on dynamic libLLVM!" >&2
+  ldd "$staged_so" >&2
   exit 1
 fi
 
@@ -210,7 +194,6 @@ install -d -m 0755 \
   "${tar_root}/share/extension"
 
 install -m 0644 "$staged_so" "${tar_root}/lib/pg_yaap.so"
-install -m 0644 "$staged_jit_so" "${tar_root}/lib/yaap_llvmjit.so"
 install -m 0644 "$control_file" "${tar_root}/share/extension/pg_yaap.control"
 install -m 0644 "$sql_file" "${tar_root}/share/extension/${sql_filename}"
 install -m 0644 "${repo_root}/README.md" "${tar_root}/README.md"
@@ -242,7 +225,6 @@ fi
 
 "\${install_cmd[@]}" -d -m 0755 "\$pkglibdir" "\${sharedir}/extension"
 "\${install_cmd[@]}" -m 0644 "\${script_dir}/lib/pg_yaap.so" "\${pkglibdir}/pg_yaap.so"
-"\${install_cmd[@]}" -m 0644 "\${script_dir}/lib/yaap_llvmjit.so" "\${pkglibdir}/yaap_llvmjit.so"
 "\${install_cmd[@]}" -m 0644 "\${script_dir}/share/extension/pg_yaap.control" "\${sharedir}/extension/pg_yaap.control"
 "\${install_cmd[@]}" -m 0644 "\${script_dir}/share/extension/${sql_filename}" "\${sharedir}/extension/${sql_filename}"
 

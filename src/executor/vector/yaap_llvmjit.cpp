@@ -24,10 +24,10 @@
 namespace {
 
 /*
- * Lifetime contract: this DSO is dlclose()d from before_shmem_exit (when
- * PostgreSQL's FatalError flag may already be set and DSM teardown is
- * imminent). Never add static/global/thread_local objects whose destructors
- * call PostgreSQL APIs or access DSM / PG host-context allocations.
+ * Lifetime contract: statically linked into pg_yaap and shut down during
+ * before_shmem_exit (when PostgreSQL's FatalError flag may already be set and
+ * DSM teardown is imminent). Never add static/global/thread_local objects whose
+ * destructors call PostgreSQL APIs or access DSM / PG host-context allocations.
  */
 static constexpr int64_t kNumericNBase = 10000;
 static std::atomic<uint64_t> g_jit_symbol_serial{0};
@@ -2482,7 +2482,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 
 }  // namespace
 
-extern "C" YAAP_JIT_EXPORT bool
+extern "C" bool
 YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err_buf_len)
 {
 	if (out_vtable == nullptr)

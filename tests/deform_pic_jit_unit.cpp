@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -663,23 +662,11 @@ TestPaddingImmuneRequestHashing()
 }  // namespace
 
 int
-main(int argc, char **argv)
+main()
 {
-	Check(argc >= 2, "usage: deform_pic_jit_unit <path-to-yaap_llvmjit.dylib>");
-	void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-	if (dl == nullptr)
-	{
-		std::fprintf(stderr, "dlopen(%s) failed: %s\n", argv[1], dlerror());
-		return 1;
-	}
-
-	auto init_fn = reinterpret_cast<YaapJitProviderInitFn>(
-		dlsym(dl, YAAP_JIT_PROVIDER_INIT_SYMBOL));
-	Check(init_fn != nullptr, "YaapJitProviderInit symbol found");
-
 	char err[512] = {0};
 	YaapJitProviderVTable vt{};
-	Check(init_fn(&vt, err, sizeof(err)) && vt.abi_version == YAAP_JIT_PROVIDER_ABI_VERSION,
+	Check(YaapJitProviderInit(&vt, err, sizeof(err)) && vt.abi_version == YAAP_JIT_PROVIDER_ABI_VERSION,
 		  "YaapJitProviderInit succeeded with ABI v4");
 
 	TestPaddingImmuneRequestHashing();
@@ -722,7 +709,6 @@ main(int argc, char **argv)
 	}
 
 	vt.shutdown();
-	dlclose(dl);
 	std::printf("PASS: PIC Deform JIT + .o Relocation + Inline <=12B StringView Unit Suite\n");
 	return 0;
 }

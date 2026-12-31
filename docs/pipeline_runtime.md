@@ -52,7 +52,7 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), launching
 
 ## Core Operators
 
-- **Scans (`ExecSeqScan`, `ExecIndexScan`, `ExecBitmapHeapScan`):** Parallel atomic block pool over PostgreSQL's native Buffer Manager and `ReadStream` API (`SO_ALLOW_STRAT`), B-tree index scans and bitmap heap scans for selective access paths, optional dynamically loaded LLVM JIT tuple deformation (`yaap_llvmjit`, controlled by `pg_yaap.jit`), and pushed runtime Bloom/Min-Max/TopN filters.
+- **Scans (`ExecSeqScan`, `ExecIndexScan`, `ExecBitmapHeapScan`):** Parallel atomic block pool over PostgreSQL's native Buffer Manager and `ReadStream` API (`SO_ALLOW_STRAT`), B-tree index scans and bitmap heap scans for selective access paths, built-in LLVM JIT tuple deformation (`yaap_llvmjit`, controlled by `pg_yaap.jit`), and pushed runtime Bloom/Min-Max/TopN filters.
 - **Joins (`ExecHashJoin` / `ExecHashJoinProbe` / `ExecHashJoinSource`, `ExecRangeJoin`, `ExecCrossProduct`):**
   - Supports `INNER`, `LEFT`, `RIGHT`, `FULL OUTER`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins.
   - Multi-worker equality joins use a 3-role radix-partitioned **Hybrid Hash Join** (`HASH_JOIN` build sink + `OPERATOR_WORK` build prep -> streaming `HASH_JOIN_PROBE` mid-operator -> multi-wave `HASH_JOIN_SOURCE` child source pipeline in the same `MetaPipeline`) with memory-bounded batches, recursive repartitioning on oversized partitions, `SharedFileSet` spill/prefetch, and runtime Bloom + Min/Max filter pushdown.

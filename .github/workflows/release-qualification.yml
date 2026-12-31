@@ -89,7 +89,7 @@ jobs:
 
   # 1. Build & Compatibility Matrix (Release/Manual/Daily)
   build-compatibility-matrix:
-    name: Build Matrix (${{ matrix.compiler }} / ${{ matrix.buildtype }} / jit=${{ matrix.jit }})
+    name: Build Matrix (${{ matrix.compiler }} / ${{ matrix.buildtype }})
     needs: resolve-config
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -101,22 +101,18 @@ jobs:
             cc: gcc
             cxx: g++
             buildtype: release
-            jit: enabled
           - compiler: gcc
             cc: gcc
             cxx: g++
             buildtype: debug
-            jit: disabled
           - compiler: clang
             cc: clang
             cxx: clang++
             buildtype: release
-            jit: enabled
           - compiler: clang
             cc: clang
             cxx: clang++
             buildtype: debugoptimized
-            jit: disabled
     steps:
       - uses: actions/checkout@v7
 
@@ -142,22 +138,19 @@ jobs:
           PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
           export PATH="${PG_BIN}:$PATH"
           EXTRA_ARGS=()
-          if [[ "${{ matrix.jit }}" == "enabled" ]]; then
-            LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
-              | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
-            LLVM_CONFIG=""
-            if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
-              LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
-            else
-              LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
-            fi
-            if [[ -n "$LLVM_CONFIG" ]]; then
-              EXTRA_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
-            fi
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          LLVM_CONFIG=""
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            EXTRA_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
           fi
           meson setup build-mat \
             -Dbuildtype=${{ matrix.buildtype }} \
-            -Djit=${{ matrix.jit }} \
             -Dpg_config="${PG_BIN}/pg_config" \
             "${EXTRA_ARGS[@]}"
           ninja -C build-mat
@@ -174,7 +167,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: rq-matrix-${{ matrix.compiler }}-${{ matrix.buildtype }}-jit-${{ matrix.jit }}
+          name: rq-matrix-${{ matrix.compiler }}-${{ matrix.buildtype }}
           path: build-mat/rq_smoke
           retention-days: 14
 
@@ -224,7 +217,6 @@ jobs:
           meson setup build \
             -Dbuildtype=release \
             -Ddebug=true \
-            -Djit=enabled \
             -Dpg_config="${PG_BIN}/pg_config" \
             "${EXTRA_ARGS[@]}"
           ninja -C build
@@ -283,6 +275,16 @@ jobs:
           set -euo pipefail
           PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
           export PATH="${PG_BIN}:$PATH"
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            export LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            export LLVM_CONFIG="$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || command -v llvm-config || true)"
+          fi
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
+          fi
           python3 -m tests.release_qualification.run_qualification \
             --profile "${{ needs.resolve-config.outputs.profile }}" \
             --modules sanitizers \

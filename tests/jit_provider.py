@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Optional LLVM JIT provider, fallback warning, parity, and PG JIT coexistence tests."""
+"""Built-in LLVM JIT provider, GUC toggle, parity, and PG JIT coexistence tests."""
 
-import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -165,33 +164,6 @@ def test_parity(expect_available):
                 )
 
 
-def test_missing_provider_fallback_and_required_error():
-    res_auto = checked_sql(f"""
-        LOAD {quote(LIBRARY)};
-        SET search_path TO {SCHEMA}, public;
-        SELECT yaap_jit_available();
-        SET pg_yaap.jit = 'auto';
-        SHOW pg_yaap.jit;
-        EXPLAIN SELECT count(*), sum(price) FROM items;
-        SELECT count(*), sum(price) FROM items;
-    """)
-    assert_contains(res_auto.stdout, 'f\n', 'yaap_jit_available false under missing provider')
-    assert_contains(res_auto.stdout, 'Deform Method: Generic', 'EXPLAIN fallback Deform Method')
-    assert_contains(res_auto.stdout, 'JIT Unavailable Reason:', 'EXPLAIN fallback reason')
-    assert_contains(res_auto.stderr, 'WARNING:', 'Missing provider emits WARNING')
-    assert_contains(res_auto.stdout, '5000\t1248750.00', 'Fallback query returns exact result')
-
-    res_req = run_sql(f"""
-        LOAD {quote(LIBRARY)};
-        SET search_path TO {SCHEMA}, public;
-        SET pg_yaap.jit = 'required';
-        SELECT count(*), sum(price) FROM items;
-    """)
-    if res_req.returncode == 0:
-        raise AssertionError('Expected query to fail with ERROR when pg_yaap.jit = required and provider missing')
-    assert_contains(res_req.stderr, 'ERROR:', 'Required mode failure emits ERROR')
-
-
 def test_pg_jit_coexistence():
     has_pg_llvm = checked_sql("SELECT pg_jit_available();").stdout.strip() == 't'
     res = checked_sql(f"""
@@ -317,30 +289,18 @@ def test_cross_session_shm_obj_cache():
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--expect-unavailable', action='store_true',
-                        help='Expect yaap_jit_available() to be false in this environment.')
-    parser.add_argument('--broken-provider', default=None,
-                        help='Optional broken provider name/path to test in addition to nonexistent provider.')
-    args = parser.parse_args()
-
-    expect_available = not args.expect_unavailable
     setup_data()
     try:
-        test_availability_and_gucs(expect_available)
+        test_availability_and_gucs(True)
         print('PASS: availability check & GUC sync')
-        test_explain_paths(expect_available)
+        test_explain_paths(True)
         print('PASS: EXPLAIN output modes')
-        test_parity(expect_available)
+        test_parity(True)
         print('PASS: Generic vs LLVM JIT parity')
-        if not expect_available:
-            test_missing_provider_fallback_and_required_error()
-            print('PASS: missing provider fallback warning + required ERROR')
-        if expect_available:
-            test_pg_jit_coexistence()
-            print('PASS: PG JIT + YAAP JIT coexistence')
-            test_cross_session_shm_obj_cache()
-            print('PASS: cross-session DSM .o cache link hit & parallel parity')
+        test_pg_jit_coexistence()
+        print('PASS: PG JIT + YAAP JIT coexistence')
+        test_cross_session_shm_obj_cache()
+        print('PASS: cross-session DSM .o cache link hit & parallel parity')
     finally:
         teardown_data()
 

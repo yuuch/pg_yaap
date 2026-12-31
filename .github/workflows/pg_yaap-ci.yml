@@ -109,7 +109,7 @@ jobs:
 
         sudo systemctl stop postgresql || true
 
-    - name: Detect matching LLVM toolchain and build pg_yaap + yaap_llvmjit
+    - name: Detect matching LLVM toolchain and build pg_yaap
       run: |
         set -euo pipefail
         PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
@@ -139,18 +139,18 @@ jobs:
         meson setup build \
           -Dbuildtype=release \
           -Ddebug=true \
-          -Djit=enabled \
           "-Dpg_config=${PG_CONFIG}" \
           "-Dllvm_config=${LLVM_CONFIG}"
         ninja -C build
         sudo ninja -C build install
 
-        # Verify core extension has zero LLVM linkage while provider links LLVM cleanly
-        if ldd "$(pg_config --pkglibdir)/pg_yaap.so" | grep -qi "libLLVM"; then
-          echo "pg_yaap.so must not link libLLVM!" >&2
+        # Verify single-module pg_yaap.so has all shared library dependencies resolved
+        ldd "$(pg_config --pkglibdir)/pg_yaap.so"
+        if ldd "$(pg_config --pkglibdir)/pg_yaap.so" | grep -q "not found"; then
+          echo "Found unresolved shared libraries in pg_yaap.so!" >&2
           exit 1
         fi
-        test -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
+        test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
 
     - name: Run C++ unit tests
       run: |
@@ -268,12 +268,26 @@ jobs:
 
         ./scripts/check_layer_deps.sh
 
+        LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+          | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+        LLVM_CONFIG=""
+        if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+          LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+        else
+          LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || command -v llvm-config || true)
+        fi
+        if [[ -z "$LLVM_CONFIG" ]]; then
+          echo "Failed to detect llvm-config matching postgresql-server-dev-${PG_MAJOR}" >&2
+          exit 1
+        fi
+        echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
+
         meson setup build \
           -Dbuildtype=release \
           -Ddebug=true \
           -Dwerror=true \
-          -Djit=disabled \
-          "-Dpg_config=${PG_CONFIG}"
+          "-Dpg_config=${PG_CONFIG}" \
+          "-Dllvm_config=${LLVM_CONFIG}"
         ninja -C build
         sudo ninja -C build install
         test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
@@ -309,11 +323,11 @@ jobs:
         }
         trap cleanup EXIT
 
-        # Phase 1: LOAD 'pg_yaap' (no shared_preload_libraries) + full no-LLVM integration suite
+        # Phase 1: LOAD 'pg_yaap' (no shared_preload_libraries) + compatibility integration suite
         pg_ctl -D test_db -l log -w start -o \
           "-p ${PGPORT} -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
 
-        python3 scripts/run_integration_tests.py --suite no-llvm
+        python3 scripts/run_integration_tests.py --suite compat
 
         # Phase 2: shared_preload_libraries = 'pg_yaap' smoke (exercises PG 15-16 shmem registry & global budget)
         pg_ctl -D test_db -m fast stop
@@ -382,11 +396,24 @@ jobs:
         "$PG_CONFIG" --version
         clang++ --version | head -n1
 
+        LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+          | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+        LLVM_CONFIG=""
+        if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+          LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+        else
+          LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || command -v llvm-config || true)
+        fi
+        if [[ -z "$LLVM_CONFIG" ]]; then
+          echo "Failed to detect llvm-config matching postgresql-server-dev-${PG_MAJOR}" >&2
+          exit 1
+        fi
+
         meson setup build-clang \
           -Dbuildtype=release \
           -Ddebug=true \
           -Dwerror=true \
-          -Djit=disabled \
-          "-Dpg_config=${PG_CONFIG}"
+          "-Dpg_config=${PG_CONFIG}" \
+          "-Dllvm_config=${LLVM_CONFIG}"
         ninja -C build-clang
         meson test -C build-clang --print-errorlogs

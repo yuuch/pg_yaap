@@ -687,7 +687,7 @@ shm_cache_lookup_impl(uint64_t key_hash,
 
 /*
  * Note: All callbacks below are invoked across C++ / std::lock_guard frames in
- * yaap_llvmjit.dylib. Never allow a PostgreSQL siglongjmp (ereport/ERROR) to
+ * yaap_llvmjit. Never allow a PostgreSQL siglongjmp (ereport/ERROR) to
  * unwind out of these callbacks, and never release caller-held LWLocks.
  */
 static bool
