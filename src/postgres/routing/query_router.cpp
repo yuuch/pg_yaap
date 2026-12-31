@@ -242,10 +242,10 @@ pg_yaap_try_extract_limit_clause_bound(const Node *expr,
 		 * Unbound external integer parameter (e.g. Generic Plan probe with
 		 * boundParams == NULL, or PL/pgSQL generic paramFetch without
 		 * PARAM_FLAG_CONST). Keep single-table non-OLAP ORDER BY ... LIMIT $n
-		 * on PostgreSQL during generic planning so YAAP's synthetic
-		 * total_cost = 1.0 never hijacks custom IndexScan plans on run 6+,
-		 * while large custom bounds (> 1000) still stay on YAAP because the
-		 * generic PG sort cost exceeds custom YAAP cost 1.0.
+		 * on PostgreSQL during generic planning so force_generic_plan
+		 * pagination stays on PG's IndexScan, while auto mode lets plancache.c
+		 * compare PG's generic sort cost against YAAP's estimated CustomScan
+		 * cost for large custom bounds (> 1000).
 		 */
 		if (out_is_unbound_param != NULL)
 			*out_is_unbound_param = true;

@@ -509,13 +509,19 @@ pg_yaap_build_plannedstmt(const Query *parse, uint64 plan_id)
 	plan->scan.plan.parallel_safe = false;
 	plan->scan.plan.async_capable = false;
 	/*
-	 * Preserve total_cost = 1.0 for plancache.c choose_custom_plan parity with
-	 * query_router.cpp (keep large custom ORDER BY ... LIMIT $n plans on YAAP
-	 * across run 6+ when generic planning probes boundParams == NULL on PG),
-	 * while exposing PhysicalPlan's estimated row cardinality and width on
-	 * CustomScan.
+	 * Expose PhysicalPlan's estimated startup/total cost, row cardinality, and
+	 * output width on the CustomScan node so EXPLAIN and plancache.c's
+	 * choose_custom_plan operate on real plan estimates rather than a synthetic
+	 * constant.
 	 */
-	plan->scan.plan.total_cost = 1.0;
+	{
+		double est_startup = 0.0;
+		double est_total = 0.01;
+
+		pg_yaap_optimizer_plan_estimated_cost(plan_id, &est_startup, &est_total);
+		plan->scan.plan.startup_cost = est_startup;
+		plan->scan.plan.total_cost = est_total;
+	}
 	plan->scan.plan.plan_rows = pg_yaap_optimizer_plan_estimated_rows(plan_id);
 	{
 		const int est_width = pg_yaap_optimizer_plan_estimated_width(plan_id);
