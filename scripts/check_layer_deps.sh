@@ -622,6 +622,20 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/ src/optimizer/ src/executor/
 
+check_zero_matches \
+  "Never mutate incoming Query/Expr parse trees in-place via set_opfuncid/set_sa_opfuncid/fix_opfuncids (use read-only LookupOpFuncIdReadOnly/get_opcode)" \
+  '\b(set_opfuncid|set_sa_opfuncid|fix_opfuncids)\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_const_fold_probe.hpp) and deep-copied plan_time_validator.cpp" \
+  '\beval_const_expressions\s*\(' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/binding/pg_const_fold_probe.hpp' \
+  --glob '!src/postgres/binding/plan_time_validator.cpp' \
+  src/
+
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
   local max_lines=350

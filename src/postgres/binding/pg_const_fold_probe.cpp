@@ -363,7 +363,7 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 static ::Node *
 EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 {
-	::Node *folded = eval_const_expressions(nullptr, shallow);
+	::Node *folded = PgEvalConstExprReadOnly(shallow);
 	if (!allow_builtin_stable || folded == nullptr || IsA(folded, Const))
 		return folded;
 
@@ -387,12 +387,10 @@ EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 	}
 	else if (IsA(folded, OpExpr))
 	{
-		auto *oe = reinterpret_cast<OpExpr *>(folded);
+		const auto *oe = reinterpret_cast<const OpExpr *>(folded);
 		if (oe->opretset)
 			return folded;
-		if (!OidIsValid(oe->opfuncid))
-			set_opfuncid(oe);
-		fn_oid = oe->opfuncid;
+		fn_oid = LookupOpFuncIdReadOnly(oe);
 		input_coll = oe->inputcollid;
 		res_type = oe->opresulttype;
 		res_typmod = exprTypmod(folded);
@@ -518,7 +516,7 @@ FoldConstTreeWithPgMutator(::Node *node, void *context)
 	}
 	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) || IsA(node, BoolExpr))
 	{
-		::Node *pre = eval_const_expressions(nullptr, node);
+		::Node *pre = PgEvalConstExprReadOnly(node);
 		if (pre == nullptr || IsA(pre, Const))
 		{
 			CheckFoldedNumericConst(pre, *ctx);
@@ -544,7 +542,7 @@ FoldConstNodeNativeInSandbox(const ::Node *n,
 	if (n == nullptr || !fits_128)
 		return nullptr;
 	if (!allow_builtin_stable && !check_numeric_128)
-		return eval_const_expressions(nullptr, const_cast<::Node *>(n));
+		return PgEvalConstExprReadOnly(n);
 	NativeConstFoldMutatorCtx ctx{};
 	ctx.check_numeric_128 = check_numeric_128;
 	ctx.allow_scale_round = allow_scale_round;
@@ -836,12 +834,12 @@ TryEvalStaticPgBool3Val(const ::Node *n,
 			::Node *target = const_cast<::Node *>(n);
 			if (case_arg != nullptr)
 			{
-				::Node *farg = eval_const_expressions(nullptr, const_cast<::Node *>(case_arg));
+				::Node *farg = PgEvalConstExprReadOnly(case_arg);
 				if (farg == nullptr || !IsA(farg, Const))
 					return;
 				target = SubstTopCaseTestMutator(target, farg);
 			}
-			::Node *folded = eval_const_expressions(nullptr, target);
+			::Node *folded = PgEvalConstExprReadOnly(target);
 			if (folded != nullptr && IsA(folded, Const) &&
 				reinterpret_cast<const Const *>(folded)->consttype == BOOLOID)
 			{
@@ -888,7 +886,7 @@ TryEvalStaticPgNonNullConst(const ::Node *n)
 	const bool ok = RunInPgPlannerSandbox(
 		"yaap_nonnull_const_probe",
 		[&](MemoryContext /*saved_mcxt*/) {
-			::Node *f = eval_const_expressions(nullptr, const_cast<::Node *>(n));
+			::Node *f = PgEvalConstExprReadOnly(n);
 			non_null = (f != nullptr && IsA(f, Const) && !reinterpret_cast<const Const *>(f)->constisnull);
 		},
 		&rethrow_edata);

@@ -1,3 +1,4 @@
+#include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
@@ -393,7 +394,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				if (tsc->args == nullptr || list_length(tsc->args) != 1)
 					throw yaap::UnsupportedQueryException("Unsupported TABLESAMPLE argument list");
 				::Node *pct_node = InvokePgKernelCall([&]() {
-					return eval_const_expressions(nullptr, static_cast<::Node *>(linitial(tsc->args)));
+					return PgEvalConstExprReadOnly(static_cast<::Node *>(linitial(tsc->args)));
 				});
 				if (pct_node == nullptr || !IsA(pct_node, Const))
 					throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE percentage");
@@ -413,7 +414,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				if (tsc->repeatable != nullptr)
 				{
 					::Node *rep_node = InvokePgKernelCall([&]() {
-						return eval_const_expressions(nullptr, reinterpret_cast<::Node *>(tsc->repeatable));
+						return PgEvalConstExprReadOnly(reinterpret_cast<::Node *>(tsc->repeatable));
 					});
 					if (rep_node == nullptr || !IsA(rep_node, Const))
 						throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE REPEATABLE seed");

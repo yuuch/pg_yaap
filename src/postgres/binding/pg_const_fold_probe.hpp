@@ -28,6 +28,25 @@ SafeExprCollation(const ::Node *expr)
 	return InvokePgKernelCall([expr]() { return exprCollation(expr); });
 }
 
+inline Oid
+LookupOpFuncIdReadOnly(const ::OpExpr *op)
+{
+	if (op == nullptr)
+		return InvalidOid;
+	if (OidIsValid(op->opfuncid))
+		return op->opfuncid;
+	return OidIsValid(op->opno) ? get_opcode(op->opno) : InvalidOid;
+}
+
+inline ::Node *
+PgEvalConstExprReadOnly(const ::Node *expr)
+{
+	if (expr == nullptr)
+		return nullptr;
+	/* PG's eval_const_expressions scribbles opfuncid in-place; always copy first. */
+	return eval_const_expressions(nullptr, static_cast<::Node *>(copyObjectImpl(expr)));
+}
+
 inline std::string
 LookupOpNameStr(Oid opno)
 {
