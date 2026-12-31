@@ -936,17 +936,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);
 			}
-			else if ((aggregate->bound_agg.IsVarSamp() ||
-					  aggregate->bound_agg.IsVarPop() ||
-					  aggregate->bound_agg.IsStddevSamp() ||
-					  aggregate->bound_agg.IsStddevPop()) &&
+			else if ((aggregate->bound_agg.IsVarSamp() || aggregate->bound_agg.IsVarPop() ||
+					  aggregate->bound_agg.IsStddevSamp() || aggregate->bound_agg.IsStddevPop()) &&
 					 ct.id == LogicalTypeId::BIGINT)
 			{
-				/* BIGINT variance can reach ~1.7e38 (39 integer digits), and BIGINT
-				 * stddev uses PG's dynamic sqrt_var rscale (0 digits when >= 10^16).
-				 * Emit unbounded VarNumeric directly from the O(1) 256-bit Welford/
-				 * sum_x2 accumulator so all int64 values match PG without overflow
-				 * or plan-time data sampling. */
+				/* BIGINT variance can reach ~1.7e38 (39 integer digits), exceeding
+				 * 128-bit DECIMAL(38, 16), and PostgreSQL stddev rounds both the
+				 * intermediate variance and sqrt to select_div_scale(num, den).
+				 * Emit unbounded VarNumeric directly from the O(1) 256-bit
+				 * Welford/sum_x2 accumulator so all int64 values match PG exactly
+				 * without overflow or plan-time data sampling. */
 				aggregate->return_type = LogicalType::VarNumeric();
 			}
 			else if (aggregate->bound_agg.IsAvg() ||

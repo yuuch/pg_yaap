@@ -13,108 +13,106 @@ CloneExprForBinderKey(const yaap::Expression *expr)
 		return nullptr;
 	switch (expr->type)
 	{
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-		case yaap::ExpressionType::BOUND_CONSTANT:
-		case yaap::ExpressionType::BOUND_SQL_VALUE:
-		case yaap::ExpressionType::BOUND_PARAM:
-			return expr->Copy();
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+		{
+			const auto *sub = static_cast<const yaap::BoundSubqueryExpression *>(expr);
+			auto copy = std::make_unique<yaap::BoundSubqueryExpression>(
+				sub->sublink_type, sub->sublink_name);
+			copy->return_type = sub->return_type;
+			copy->subplan_semantic_key = sub->subplan_semantic_key;
+			copy->children.reserve(sub->children.size());
+			for (const auto &ch : sub->children)
+				copy->children.push_back(CloneExprForBinderKey(ch.get()));
+			return copy;
+		}
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+		{
+			const auto *def = static_cast<const BinderDeferredExpression *>(expr);
+			auto copy = std::make_unique<BinderDeferredExpression>(def->kind, def->return_type);
+			copy->flag = def->flag;
+			copy->opfuncid = def->opfuncid;
+			copy->inputcollid = def->inputcollid;
+			copy->opname = def->opname;
+			copy->row_cmptype = def->row_cmptype;
+			copy->row_pairs = def->row_pairs;
+			copy->children.reserve(def->children.size());
+			for (const auto &ch : def->children)
+				copy->children.push_back(CloneExprForBinderKey(ch.get()));
+			return copy;
+		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
-			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-			auto copy = fn.CloneHeader();
-			copy->children.reserve(fn.children.size());
-			for (const auto &ch : fn.children)
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			auto copy = fn->CloneHeader();
+			copy->children.reserve(fn->children.size());
+			for (const auto &ch : fn->children)
 				copy->children.push_back(CloneExprForBinderKey(ch.get()));
-			copy->filter_expr = CloneExprForBinderKey(fn.filter_expr.get());
+			if (fn->filter_expr)
+				copy->filter_expr = CloneExprForBinderKey(fn->filter_expr.get());
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
-			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
-			auto copy = agg.CloneHeader();
-			copy->children.reserve(agg.children.size());
-			for (const auto &ch : agg.children)
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
+			auto copy = agg->CloneHeader();
+			copy->children.reserve(agg->children.size());
+			for (const auto &ch : agg->children)
 				copy->children.push_back(CloneExprForBinderKey(ch.get()));
-			copy->filter_expr = CloneExprForBinderKey(agg.filter_expr.get());
-			copy->order_by.reserve(agg.order_by.size());
-			for (const auto &ok : agg.order_by)
+			if (agg->filter_expr)
+				copy->filter_expr = CloneExprForBinderKey(agg->filter_expr.get());
+			copy->order_by.reserve(agg->order_by.size());
+			for (const auto &ok : agg->order_by)
 			{
-				yaap::AggregateOrderKey k;
-				k.expr = CloneExprForBinderKey(ok.expr.get());
-				k.ascending = ok.ascending;
-				k.nulls_first = ok.nulls_first;
-				k.collation_tag = ok.collation_tag;
-				k.byte_orderable = ok.byte_orderable;
-				copy->order_by.push_back(std::move(k));
+				copy->order_by.push_back(yaap::AggregateOrderKey{
+					CloneExprForBinderKey(ok.expr.get()),
+					ok.ascending,
+					ok.nulls_first,
+					ok.collation_tag,
+					ok.byte_orderable});
 			}
-			copy->direct_args.reserve(agg.direct_args.size());
-			for (const auto &da : agg.direct_args)
+			copy->direct_args.reserve(agg->direct_args.size());
+			for (const auto &da : agg->direct_args)
 				copy->direct_args.push_back(CloneExprForBinderKey(da.get()));
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{
-			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(*expr);
-			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj.conjunction_kind);
-			copy->return_type = conj.return_type;
-			copy->children.reserve(conj.children.size());
-			for (const auto &ch : conj.children)
+			const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(expr);
+			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj->conjunction_kind);
+			copy->return_type = conj->return_type;
+			copy->children.reserve(conj->children.size());
+			for (const auto &ch : conj->children)
 				copy->children.push_back(CloneExprForBinderKey(ch.get()));
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_CASE:
 		{
-			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
-			auto copy = std::make_unique<yaap::BoundCaseExpression>(c.return_type);
-			copy->case_checks.reserve(c.case_checks.size());
-			for (const auto &chk : c.case_checks)
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			auto copy = std::make_unique<yaap::BoundCaseExpression>(c->return_type);
+			copy->case_checks.reserve(c->case_checks.size());
+			for (const auto &chk : c->case_checks)
 			{
 				yaap::CaseCheck cc;
 				cc.when_expr = CloneExprForBinderKey(chk.when_expr.get());
 				cc.then_expr = CloneExprForBinderKey(chk.then_expr.get());
 				copy->case_checks.push_back(std::move(cc));
 			}
-			copy->else_expr = CloneExprForBinderKey(c.else_expr.get());
+			if (c->else_expr)
+				copy->else_expr = CloneExprForBinderKey(c->else_expr.get());
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_CAST:
 		{
-			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+			const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
 			return std::make_unique<yaap::BoundCastExpression>(
-				CloneExprForBinderKey(cast.child.get()),
-				cast.return_type,
-				cast.bound_fn,
-				cast.try_cast);
+				CloneExprForBinderKey(cast->child.get()),
+				cast->return_type,
+				cast->bound_fn,
+				cast->try_cast);
 		}
-		case yaap::ExpressionType::BOUND_SUBQUERY:
-		{
-			const auto &subq = static_cast<const yaap::BoundSubqueryExpression &>(*expr);
-			auto copy = std::make_unique<yaap::BoundSubqueryExpression>(
-				subq.sublink_type, subq.sublink_name);
-			copy->return_type = subq.return_type;
-			copy->subplan_semantic_key = subq.subplan_semantic_key;
-			copy->children.reserve(subq.children.size());
-			for (const auto &ch : subq.children)
-				copy->children.push_back(CloneExprForBinderKey(ch.get()));
-			return copy;
-		}
-		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
-		{
-			const auto &def = static_cast<const BinderDeferredExpression &>(*expr);
-			auto copy = std::make_unique<BinderDeferredExpression>(def.kind, def.return_type);
-			copy->flag = def.flag;
-			copy->opfuncid = def.opfuncid;
-			copy->inputcollid = def.inputcollid;
-			copy->opname = def.opname;
-			copy->row_cmptype = def.row_cmptype;
-			copy->row_pairs = def.row_pairs;
-			copy->children.reserve(def.children.size());
-			for (const auto &ch : def.children)
-				copy->children.push_back(CloneExprForBinderKey(ch.get()));
-			return copy;
-		}
+		default:
+			return expr->Copy();
 	}
-	return expr->Copy();
 }
 
 std::string
@@ -135,7 +133,7 @@ MakeProducedOutput(yaap::ColumnBinding binding,
 	ProducedOutput output;
 	output.binding = binding;
 	output.name = std::move(name);
-	output.semantic_key = MakeBinderExprKey(source_expression);
+	output.source_expr = source_expression;
 	output.table_name = std::move(table_name);
 	output.logical_type = lt;
 	if (source_expression != nullptr)
@@ -249,7 +247,8 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 	if (matched_output == nullptr)
 	{
 		matched_output = find_unique([&](const ProducedOutput &output) {
-			return (output.semantic_key && BinderExprKeysEqual(output.semantic_key.get(), expression)) ||
+			const yaap::Expression *sem_expr = output.SemanticKeyExpr();
+			return (sem_expr != nullptr && BinderExprKeysEqual(sem_expr, expression)) ||
 				   (output.raw_semantic_key && BinderExprKeysEqual(output.raw_semantic_key.get(), expression));
 		});
 	}
@@ -271,6 +270,12 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 }
 
 }  // namespace
+
+BinderExprKey
+MakeBinderExprKey(const yaap::Expression *expr)
+{
+	return BinderExprKey(CloneExprForBinderKey(expr));
+}
 
 namespace binder_detail {
 
@@ -1441,11 +1446,5 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 
 
 }  // namespace binder_detail
-
-BinderExprKey
-MakeBinderExprKey(const yaap::Expression *expr)
-{
-	return expr != nullptr ? BinderExprKey(CloneExprForBinderKey(expr)) : BinderExprKey{};
-}
 
 }  // namespace yaap::postgres

@@ -162,8 +162,7 @@ static bool
 pg_yaap_try_extract_limit_clause_bound(const Node *expr,
 									   ParamListInfo bound_params,
 									   int64 *out_val,
-									   bool *out_is_null,
-									   bool *out_is_unbound_param)
+									   bool *out_is_null)
 {
 	const Node *unwrapped;
 	int64		val = 0;
@@ -172,8 +171,6 @@ pg_yaap_try_extract_limit_clause_bound(const Node *expr,
 		*out_val = 0;
 	if (out_is_null != NULL)
 		*out_is_null = false;
-	if (out_is_unbound_param != NULL)
-		*out_is_unbound_param = false;
 	if (expr == NULL)
 		return false;
 
@@ -244,11 +241,10 @@ pg_yaap_try_extract_limit_clause_bound(const Node *expr,
 		 * PARAM_FLAG_CONST). Keep single-table non-OLAP ORDER BY ... LIMIT $n
 		 * on PostgreSQL during generic planning so force_generic_plan
 		 * pagination stays on PG's IndexScan, while auto mode lets plancache.c
-		 * compare PG's generic sort cost against YAAP's estimated CustomScan
-		 * cost for large custom bounds (> 1000).
+		 * compare PG's generic plan cost (IndexScan when indexed, Sort when
+		 * unindexed) against YAAP's estimated CustomScan cost for large custom
+		 * bounds (> 1000).
 		 */
-		if (out_is_unbound_param != NULL)
-			*out_is_unbound_param = true;
 		return true;
 	}
 
@@ -269,7 +265,6 @@ pg_yaap_query_has_small_bounded_sort(const Query *q, ParamListInfo bound_params)
 	if (!pg_yaap_try_extract_limit_clause_bound(q->limitCount,
 												bound_params,
 												&limit_val,
-												NULL,
 												NULL))
 		return false;
 	if (limit_val > YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS)
@@ -280,8 +275,7 @@ pg_yaap_query_has_small_bounded_sort(const Query *q, ParamListInfo bound_params)
 		if (!pg_yaap_try_extract_limit_clause_bound(q->limitOffset,
 													bound_params,
 													&offset_val,
-													&offset_is_null,
-													NULL))
+													&offset_is_null))
 		{
 			if (!offset_is_null)
 				return false;

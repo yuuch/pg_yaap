@@ -939,7 +939,7 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 		for (size_t idx = 0; idx < col_count; ++idx)
 		{
 			proj->output_names.push_back(branch_outs[idx].name);
-			proj_keys.push_back(branch_outs[idx].semantic_key);
+			proj_keys.push_back(branch_outs[idx].PersistSemanticKey());
 			std::unique_ptr<yaap::Expression> expr;
 			if (!branch_outs[idx].logical_type.IsValid() ||
 				branch_outs[idx].logical_type.id == yaap::core::LogicalTypeId::UNTYPED_NULL)

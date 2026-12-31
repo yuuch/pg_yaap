@@ -423,37 +423,113 @@ TestAggStateKernels()
 		assert(WelfordStddevStateOps::FinalizeDecimal(neg_exp, 4, 2, false, false, has_val, is_special, ne_sd));
 		assert(has_val && !is_special && ne_sd == WideIntFromInt64(100));  /* 1.00 */
 
-		/* Full-domain BIGINT VarNumeric variance & stddev finalizer (no 128-bit overflow) */
+		/* Full-domain BIGINT VarNumeric variance/stddev finalizer (exact PG select_div_scale) */
+		auto read_hdr = [](const uint8_t *buf) -> uint16_t {
+			uint16_t h = 0;
+			std::memcpy(&h, buf, sizeof(h));
+			return h;
+		};
+		auto read_digit = [](const uint8_t *buf, int idx) -> int16_t {
+			int16_t d = 0;
+			std::memcpy(&d, buf + 2 + static_cast<size_t>(idx) * sizeof(int16_t), sizeof(d));
+			return d;
+		};
+		auto decode_short_weight = [](uint16_t h) -> int {
+			int w = static_cast<int>(h & 0x3Fu);
+			if ((h & 0x40u) != 0)
+				w |= ~0x3F;
+			return w;
+		};
+
 		alignas(8) uint8_t extreme_st[WelfordStddevStateOps::kStateSize];
 		WelfordStddevStateOps::Init(extreme_st);
 		WelfordStddevStateOps::UpdateDecimalFinite(extreme_st, WideIntFromInt64(INT64_MIN));
+		WelfordStddevStateOps::UpdateDecimalFinite(extreme_st, WideIntFromInt64(0));
 		WelfordStddevStateOps::UpdateDecimalFinite(extreme_st, WideIntFromInt64(INT64_MAX));
 		uint8_t wire[64];
 		uint32_t wire_len = 0;
+		/* Non-zero in_scale must be rejected cleanly */
+		assert(!WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 2, true, false, has_val, wire, wire_len));
+		/* Extreme 3-row variance & stddev: dscale=0, exact PG integer-rounded sqrt */
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, true, false, has_val, wire, wire_len));
 		assert(has_val && wire_len >= 2);
-		uint16_t hdr = 0;
-		std::memcpy(&hdr, wire, sizeof(hdr));
-		assert((hdr & 0x8000u) != 0);
-		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 38-digit variance */
+		assert((read_hdr(wire) & 0x8000u) != 0 && ((read_hdr(wire) >> 7) & 0x3Fu) == 0);
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, true, true, has_val, wire, wire_len));
 		assert(has_val && wire_len >= 2);
+		/* stddev_pop = 7530851732716320752 (dscale=0, weight=4) */
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, false, false, has_val, wire, wire_len));
-		assert(has_val && wire_len >= 2);
-		std::memcpy(&hdr, wire, sizeof(hdr));
-		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 19-digit stddev */
+		assert(has_val && wire_len == 12);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 0 && decode_short_weight(read_hdr(wire)) == 4);
+		assert(read_digit(wire, 0) == 753 && read_digit(wire, 1) == 851 &&
+			   read_digit(wire, 2) == 7327 && read_digit(wire, 3) == 1632 && read_digit(wire, 4) == 752);
+		/* stddev_samp = 9223372036854775807 (dscale=0, weight=4) */
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, false, true, has_val, wire, wire_len));
-		assert(has_val && wire_len >= 2);
-		std::memcpy(&hdr, wire, sizeof(hdr));
-		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 19-digit stddev_samp */
+		assert(has_val && wire_len == 12);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 0 && decode_short_weight(read_hdr(wire)) == 4);
+		assert(read_digit(wire, 0) == 922 && read_digit(wire, 1) == 3372 &&
+			   read_digit(wire, 2) == 368 && read_digit(wire, 3) == 5477 && read_digit(wire, 4) == 5807);
 
-		/* Zero variance & single-row NULL var_samp */
+		/* Exact PG select_div_scale on (1, 2, 4): num=14, den=6 -> dscale=16, 2.3333333333333333 */
+		alignas(8) uint8_t small_st[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(small_st);
+		WelfordStddevStateOps::UpdateDecimalFinite(small_st, WideIntFromInt64(1));
+		WelfordStddevStateOps::UpdateDecimalFinite(small_st, WideIntFromInt64(2));
+		WelfordStddevStateOps::UpdateDecimalFinite(small_st, WideIntFromInt64(4));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(small_st, 0, true, true, has_val, wire, wire_len));
+		assert(has_val && wire_len == 12);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 16 && decode_short_weight(read_hdr(wire)) == 0);
+		assert(read_digit(wire, 0) == 2 && read_digit(wire, 1) == 3333 &&
+			   read_digit(wire, 2) == 3333 && read_digit(wire, 3) == 3333 && read_digit(wire, 4) == 3333);
+
+		/* 16-digit boundary (0, 0, 100000000): num=2e16 (w1=4,d1=2), den=6 (w2=0,d2=6)
+		 * -> d1 <= d2 gives qweight=3 -> dscale=4: 3333333333333333.3333 (must not truncate to dscale=0) */
+		alignas(8) uint8_t boundary_st[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(boundary_st);
+		WelfordStddevStateOps::UpdateDecimalFinite(boundary_st, WideIntFromInt64(0));
+		WelfordStddevStateOps::UpdateDecimalFinite(boundary_st, WideIntFromInt64(0));
+		WelfordStddevStateOps::UpdateDecimalFinite(boundary_st, WideIntFromInt64(100000000));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(boundary_st, 0, true, true, has_val, wire, wire_len));
+		assert(has_val && wire_len == 12);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 4 && decode_short_weight(read_hdr(wire)) == 3);
+		for (int i = 0; i < 5; ++i)
+			assert(read_digit(wire, i) == 3333);
+
+		/* 18-digit variance (0, 1000000000): num=1e18 (w1=4,d1=100), den=2 (w2=0,d2=2)
+		 * -> qweight=4 -> rscale=0; PG stddev_samp passes variance rscale=0 to sqrt_var -> 707106781 */
+		alignas(8) uint8_t mid_st[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(mid_st);
+		WelfordStddevStateOps::UpdateDecimalFinite(mid_st, WideIntFromInt64(0));
+		WelfordStddevStateOps::UpdateDecimalFinite(mid_st, WideIntFromInt64(1000000000));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(mid_st, 0, false, true, has_val, wire, wire_len));
+		assert(has_val && wire_len == 8);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 0 && decode_short_weight(read_hdr(wire)) == 2);
+		assert(read_digit(wire, 0) == 7 && read_digit(wire, 1) == 710 && read_digit(wire, 2) == 6781);
+
+		/* Fractional (0, 1): var_pop=0.25 (dscale=20, w=-1, d=[2500]), stddev_pop=0.5 (dscale=20, w=-1, d=[5000]) */
+		alignas(8) uint8_t frac_st[WelfordStddevStateOps::kStateSize];
+		WelfordStddevStateOps::Init(frac_st);
+		WelfordStddevStateOps::UpdateDecimalFinite(frac_st, WideIntFromInt64(0));
+		WelfordStddevStateOps::UpdateDecimalFinite(frac_st, WideIntFromInt64(1));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(frac_st, 0, true, false, has_val, wire, wire_len));
+		assert(has_val && wire_len == 4);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 20 && decode_short_weight(read_hdr(wire)) == -1 &&
+			   read_digit(wire, 0) == 2500);
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(frac_st, 0, false, false, has_val, wire, wire_len));
+		assert(has_val && wire_len == 4);
+		assert(((read_hdr(wire) >> 7) & 0x3Fu) == 20 && decode_short_weight(read_hdr(wire)) == -1 &&
+			   read_digit(wire, 0) == 5000);
+
+		/* Zero variance/stddev & single-row NULL var_samp/stddev_samp */
 		alignas(8) uint8_t single_st[WelfordStddevStateOps::kStateSize];
 		WelfordStddevStateOps::Init(single_st);
 		WelfordStddevStateOps::UpdateDecimalFinite(single_st, WideIntFromInt64(42));
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, true, true, has_val, wire, wire_len));
 		assert(!has_val && wire_len == 0);
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, false, true, has_val, wire, wire_len));
+		assert(!has_val && wire_len == 0);
 		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, true, false, has_val, wire, wire_len));
+		assert(has_val && wire_len == 2);
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, false, false, has_val, wire, wire_len));
 		assert(has_val && wire_len == 2);
 	}
 }

@@ -22,6 +22,7 @@ extern "C" {
 
 #include "compiler/optimizer_plan_bundle.hpp"
 #include "compiler/pipeline_compiler.hpp"
+#include "optimizer/physical/physical_plan_cost.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
@@ -830,132 +831,6 @@ pg_yaap_optimizer_plan_estimated_width(uint64 plan_id)
 	}
 }
 
-extern "C++" {
-namespace {
-
-struct PhysicalCostPair {
-	double startup = 0.0;
-	double total = 0.0;
-};
-
-PhysicalCostPair
-EstimatePhysicalOperatorCost(const yaap::PhysicalOperator *op)
-{
-	if (op == nullptr)
-		return {0.0, 0.01};
-
-	const double est_rows = std::max(1.0, static_cast<double>(op->estimated_cardinality));
-	auto child_cost = [&](size_t idx) -> PhysicalCostPair {
-		return (idx < op->children.size() && op->children[idx] != nullptr)
-			? EstimatePhysicalOperatorCost(op->children[idx].get())
-			: PhysicalCostPair{0.0, 0.0};
-	};
-	auto child_rows = [&](size_t idx) -> double {
-		return (idx < op->children.size() && op->children[idx] != nullptr)
-			? std::max(1.0, static_cast<double>(op->children[idx]->estimated_cardinality))
-			: 1.0;
-	};
-
-	PhysicalCostPair res{};
-	switch (op->type)
-	{
-		case yaap::PhysicalOperatorType::TABLE_SCAN:
-		{
-			const auto *scan = static_cast<const yaap::PhysicalTableScan *>(op);
-			const bool is_indexed = scan->access_path.IsIndexOrBitmap();
-			res.startup = is_indexed ? 0.5 : 0.0;
-			res.total = res.startup + est_rows * (is_indexed ? 0.004 : 0.003);
-			break;
-		}
-		case yaap::PhysicalOperatorType::HEAP_FETCH:
-		{
-			const auto c = child_cost(0);
-			res.startup = c.startup;
-			res.total = c.total + est_rows * 0.005;
-			break;
-		}
-		case yaap::PhysicalOperatorType::DUMMY_SCAN:
-		case yaap::PhysicalOperatorType::VALUES_SCAN:
-		case yaap::PhysicalOperatorType::DELIM_SCAN:
-		case yaap::PhysicalOperatorType::CTE_SCAN:
-		{
-			res.startup = 0.0;
-			res.total = est_rows * 0.002;
-			break;
-		}
-		case yaap::PhysicalOperatorType::PROJECTION:
-		case yaap::PhysicalOperatorType::FILTER:
-		{
-			const auto c = child_cost(0);
-			res.startup = c.startup;
-			res.total = c.total + child_rows(0) * 0.001;
-			break;
-		}
-		case yaap::PhysicalOperatorType::LIMIT:
-		{
-			const auto c = child_cost(0);
-			const double frac = std::min(1.0, est_rows / child_rows(0));
-			res.startup = c.startup;
-			res.total = c.startup + (c.total - c.startup) * frac;
-			break;
-		}
-		case yaap::PhysicalOperatorType::TOP_N:
-		case yaap::PhysicalOperatorType::ORDER_BY:
-		{
-			const auto c = child_cost(0);
-			const double in_rows = child_rows(0);
-			const double heap_basis =
-				(op->type == yaap::PhysicalOperatorType::TOP_N) ? est_rows : in_rows;
-			const double sort_work =
-				in_rows * 0.0025 * std::max(1.0, std::log2(std::max(2.0, heap_basis)));
-			res.startup = c.total + sort_work;
-			res.total = res.startup + est_rows * 0.001;
-			break;
-		}
-		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
-		case yaap::PhysicalOperatorType::DISTINCT:
-		case yaap::PhysicalOperatorType::WINDOW:
-		{
-			const auto c = child_cost(0);
-			res.startup = c.total + child_rows(0) * 0.003;
-			res.total = res.startup + est_rows * 0.001;
-			break;
-		}
-		case yaap::PhysicalOperatorType::HASH_JOIN:
-		case yaap::PhysicalOperatorType::RANGE_JOIN:
-		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-		{
-			const auto lc = child_cost(0);
-			const auto rc = child_cost(1);
-			const double lrows = child_rows(0);
-			const double rrows = child_rows(1);
-			res.startup = rc.total + rrows * 0.003 + lc.startup;
-			res.total = res.startup + (lc.total - lc.startup) + lrows * 0.002 + est_rows * 0.001;
-			break;
-		}
-		default:
-		{
-			double sum_total = 0.0;
-			for (size_t i = 0; i < op->children.size(); ++i)
-				sum_total += child_cost(i).total;
-			res.startup = 0.0;
-			res.total = sum_total + est_rows * 0.002;
-			break;
-		}
-	}
-
-	if (!std::isfinite(res.startup) || res.startup < 0.0)
-		res.startup = 0.0;
-	if (!std::isfinite(res.total) || res.total < res.startup)
-		res.total = res.startup;
-	if (res.total < 0.01)
-		res.total = 0.01;
-	return res;
-}
-
-}  // namespace
-}  // extern "C++"
-
 void
 pg_yaap_optimizer_plan_estimated_cost(uint64 plan_id,
 									  double *out_startup_cost,
@@ -970,8 +845,8 @@ pg_yaap_optimizer_plan_estimated_cost(uint64 plan_id,
 			const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
 			if (registered != nullptr && !registered->bundle.physical_plan.Empty())
 			{
-				const auto est = EstimatePhysicalOperatorCost(
-					registered->bundle.physical_plan.root.get());
+				const auto est = yaap::EstimatePhysicalPlanCost(
+					registered->bundle.physical_plan);
 				startup = est.startup;
 				total = est.total;
 			}

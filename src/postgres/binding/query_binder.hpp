@@ -50,6 +50,13 @@ struct ActiveRecursiveCteEntry {
 
 using BinderExprKey = std::shared_ptr<const yaap::Expression>;
 
+/*
+ * Clones an expression tree into an immutable key suitable for binder-stage
+ * semantic matching and deduplication. Unlike Expression::Copy(), live
+ * BoundSubqueryExpression nodes are cloned as key-only shells (preserving
+ * subplan_semantic_key with subquery_plan = nullptr) so pre-promotion
+ * expressions containing SubLinks never trip BoundSubqueryExpression::Copy().
+ */
 BinderExprKey MakeBinderExprKey(const yaap::Expression *expr);
 
 inline bool

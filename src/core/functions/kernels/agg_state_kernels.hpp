@@ -1211,10 +1211,13 @@ struct WelfordStddevStateOps {
 	}
 
 	/*
-	 * Overflow-free exact variance finalizer emitting PG's detoasted VarNumeric
-	 * short-header wire format directly from the O(1) 256-bit sum_x2 accumulator.
-	 * Handles the full int64_t domain (including INT64_MIN..INT64_MAX) with
-	 * exact round-half-up division and PG-compatible display scale selection.
+	 * Overflow-free exact variance/stddev finalizer emitting PG's detoasted
+	 * VarNumeric short-header wire format directly from the O(1) 256-bit
+	 * sum_x2 accumulator (for integer-domain BIGINT inputs, in_scale == 0).
+	 * Matches PostgreSQL numeric_stddev_internal:
+	 *   1. rscale = select_div_scale(num, den) using base-10000 weights
+	 *   2. variance = round_half_up((num * 10^rscale) / den)
+	 *   3. stddev   = round_half_up(sqrt(variance) * 10^rscale)
 	 */
 	[[nodiscard]] static inline bool
 	FinalizeVarNumeric(const uint8_t *state,
@@ -1225,6 +1228,8 @@ struct WelfordStddevStateOps {
 					   uint8_t out_buf[64],
 					   uint32_t &out_len) noexcept
 	{
+		if (in_scale != 0)
+			return false;
 		const int64_t count = detail::ReadI64(state);
 		const uint64_t flags = detail::ReadU64(state + 24);
 		if (count == 0 || (is_sample && count < 2))
@@ -1316,36 +1321,24 @@ struct WelfordStddevStateOps {
 			out_first = static_cast<int>(last_d);
 		};
 
-		/* Match PostgreSQL select_div_scale(num, den) for integer variance:
-		 * keep >= 16 significant digits (clamped to [0, 40]), dscale = 0 when
-		 * the integer part already has >= 16 digits. */
+		/* Exact PostgreSQL select_div_scale(num, den) for integer inputs (dscale=0):
+		 *   qweight = weight1 - weight2 - (firstdigit1 <= firstdigit2 ? 1 : 0)
+		 *   rscale  = clamp(NUMERIC_MIN_SIG_DIGITS(16) - qweight * DEC_DIGITS(4), 0, 1000)
+		 * For int64_t inputs with n < 2^63, w2 <= 9 so rscale <= 56 <= 63 (fits NumericShort). */
 		int w1 = 0, d1 = 0, w2 = 0, d2 = 0;
 		base10000_info(num, w1, d1);
 		base10000_info(den, w2, d2);
-		auto sig_digits = [](int w, int d) noexcept -> int {
-			int len = (d >= 1000) ? 4 : (d >= 100 ? 3 : (d >= 10 ? 2 : 1));
-			return w * 4 + len;
-		};
-		const int sweight_digits = sig_digits(w1, d1) - sig_digits(w2, d2);
-		int var_dscale = (sweight_digits >= 16) ? 0 : (20 - sweight_digits);
-		if (var_dscale < 0)
-			var_dscale = 0;
-		if (var_dscale > 40)
-			var_dscale = 40;
+		int qweight = w1 - w2;
+		if (d1 <= d2)
+			--qweight;
+		int dscale = 16 - qweight * 4;
+		if (dscale < 0)
+			dscale = 0;
+		if (dscale > 63)
+			return false;
 
-		/* Step 1: compute rounded variance q = round_half_up(V * 10^var_dscale),
-		 * matching PostgreSQL's numeric_stddev_internal() div_var() step. */
-		const int var_exp10 = var_dscale - 2 * static_cast<int>(in_scale);
-		if (var_exp10 > 0)
-		{
-			if (MulU512ByPow10(num, var_exp10))
-				return false;
-		}
-		else if (var_exp10 < 0)
-		{
-			if (MulU512ByPow10(den, -var_exp10))
-				return false;
-		}
+		if (dscale > 0 && MulU512ByPow10(num, dscale))
+			return false;
 
 		uint64_t q[8]{};
 		uint64_t rem[8]{};
@@ -1373,48 +1366,35 @@ struct WelfordStddevStateOps {
 		}
 
 		if (is_variance)
-			return EncodeU512ToVarNumericShort(q, var_dscale, out_buf, out_len);
+			return EncodeU512ToVarNumericShort(q, dscale, out_buf, out_len);
 
-		/* Step 2: match PostgreSQL sqrt_var() on the rounded variance q:
-		 * sweight = floor(var_weight / 2), dscale = max(16 - (sweight + 1) * 4, var_dscale, 0),
-		 * round_half_up(sqrt(q * 10^-var_dscale) * 10^dscale) ==
-		 *   (floor(sqrt(4 * q * 10^(2*dscale - var_dscale))) + 1) >> 1. */
-		const int var_weight = (sweight_digits > 0)
-			? ((sweight_digits - 1) / 4)
-			: ((sweight_digits - 4) / 4);
-		const int sweight = (var_weight >= 0) ? (var_weight / 2) : ((var_weight - 1) / 2);
-		int dscale = 16 - (sweight + 1) * 4;
-		if (dscale < var_dscale)
-			dscale = var_dscale;
-		if (dscale < 0)
-			dscale = 0;
-		if (dscale > 40)
-			dscale = 40;
+		/* Match PostgreSQL numeric_stddev_internal: sqrt_var(rounded_variance, rscale).
+		 * Because rounded_variance = q * 10^(-dscale), the scaled stddev integer is
+		 * round_half_up(sqrt(q * 10^dscale)) == (floor(sqrt(4 * q * 10^dscale)) + 1) >> 1.
+		 * For all int64_t inputs, 4 * q * 10^dscale < 2^255 so the radicand fits in 256 bits. */
+		uint64_t rad[8];
+		std::memcpy(rad, q, sizeof(rad));
+		if (MulU512ByU64(rad, 4ULL))
+			return false;
+		if (dscale > 0 && MulU512ByPow10(rad, dscale))
+			return false;
+		if ((rad[4] | rad[5] | rad[6] | rad[7]) != 0)
+			return false;
 
-		if (MulU512ByU64(q, 4ULL))
-			return false;
-		const int sqrt_exp10 = 2 * dscale - var_dscale;
-		if (sqrt_exp10 > 0)
-		{
-			if (MulU512ByPow10(q, sqrt_exp10))
-				return false;
-		}
-		if ((q[4] | q[5] | q[6] | q[7]) != 0)
-			return false;
 		unsigned __int128 r = 0;
 		for (int bit = 127; bit >= 0; --bit)
 		{
 			const unsigned __int128 cand = r | (static_cast<unsigned __int128>(1) << bit);
 			uint64_t sq[4];
 			SquareU128ToU256(cand, sq);
-			if (CmpLimbs(sq, q, 4) <= 0)
+			if (CmpLimbs(sq, rad, 4) <= 0)
 				r = cand;
 		}
 		const unsigned __int128 rounded = (r >> 1) + (r & 1u);
-		uint64_t res_limbs[8]{};
-		res_limbs[0] = static_cast<uint64_t>(rounded);
-		res_limbs[1] = static_cast<uint64_t>(rounded >> 64);
-		return EncodeU512ToVarNumericShort(res_limbs, dscale, out_buf, out_len);
+		uint64_t sd[8]{};
+		sd[0] = static_cast<uint64_t>(rounded);
+		sd[1] = static_cast<uint64_t>(rounded >> 64);
+		return EncodeU512ToVarNumericShort(sd, dscale, out_buf, out_len);
 	}
 
 	static inline void

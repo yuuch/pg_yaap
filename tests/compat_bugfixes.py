@@ -3131,6 +3131,62 @@ $$;
         expect_yaap=True,
         workers_list=(1, 2),
     )
+    for num_mode in ('bounded', 'strict'):
+        assert_parity(
+            f'pr330_bigint_var_stddev_unrounded_exact_dscale_{num_mode}',
+            'SELECT var_pop(v_big), var_samp(v_big), stddev_pop(v_big), stddev_samp(v_big), '
+            'scale(var_pop(v_big)), scale(stddev_samp(v_big)) FROM arch2_extreme_i8;',
+            expect_yaap=True,
+            extra_setup=f"SET pg_yaap.numeric_mode = '{num_mode}';\n",
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr330_bigint_var_stddev_select_div_scale_small_{num_mode}',
+            'SELECT var_pop(v), var_samp(v), stddev_pop(v), stddev_samp(v), '
+            'scale(var_samp(v)), scale(stddev_samp(v)) '
+            'FROM (VALUES (1::bigint), (2::bigint), (4::bigint)) t(v);',
+            expect_yaap=True,
+            extra_setup=f"SET pg_yaap.numeric_mode = '{num_mode}';\n",
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr330_bigint_var_stddev_16digit_boundary_{num_mode}',
+            'SELECT var_pop(v), var_samp(v), round(var_samp(v), 2), '
+            'stddev_pop(v), stddev_samp(v), scale(var_samp(v)), scale(stddev_samp(v)) '
+            'FROM (VALUES (0::bigint), (0::bigint), (100000000::bigint)) t(v);',
+            expect_yaap=True,
+            extra_setup=f"SET pg_yaap.numeric_mode = '{num_mode}';\n",
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr330_bigint_var_stddev_mid_1e9_rscale0_{num_mode}',
+            'SELECT var_pop(v), var_samp(v), stddev_pop(v), stddev_samp(v), '
+            'scale(stddev_pop(v)), scale(stddev_samp(v)) '
+            'FROM (VALUES (0::bigint), (1000000000::bigint)) t(v);',
+            expect_yaap=True,
+            extra_setup=f"SET pg_yaap.numeric_mode = '{num_mode}';\n",
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr330_bigint_var_stddev_fractional_{num_mode}',
+            'SELECT var_pop(v), var_samp(v), stddev_pop(v), stddev_samp(v), '
+            'scale(var_pop(v)), scale(stddev_pop(v)) '
+            'FROM (VALUES (0::bigint), (1::bigint)) t(v);',
+            expect_yaap=True,
+            extra_setup=f"SET pg_yaap.numeric_mode = '{num_mode}';\n",
+            workers_list=(1, 2),
+        )
+    assert_parity(
+        'pr330_binder_expr_key_live_subquery_in_group_agg_window',
+        'SELECT (SELECT max(id) FROM arch_num_boundary) AS sub_g, '
+        'sum((SELECT 1)) AS sub_agg, '
+        'count(*) FILTER (WHERE EXISTS (SELECT 1 FROM arch_num_boundary a WHERE a.id = r.id)) OVER () AS sub_win '
+        'FROM arch_num_boundary r '
+        'GROUP BY (SELECT max(id) FROM arch_num_boundary), r.id '
+        'ORDER BY r.id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
 
     # 6. Correlated EXISTS with DISTINCT + unused scalar stddev & unused Cartesian branches behind JOIN_SINGLE.
     assert_parity(

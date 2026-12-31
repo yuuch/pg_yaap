@@ -370,6 +370,7 @@ std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
 struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
+	const yaap::Expression *source_expr = nullptr;
 	BinderExprKey semantic_key;
 	BinderExprKey raw_semantic_key;
 	std::string table_name;
@@ -377,6 +378,16 @@ struct ProducedOutput {
 	bool not_null = false;
 	LogicalType logical_type = LogicalType::Invalid();
 	yaap::ColumnBinding source_binding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+
+	const yaap::Expression *SemanticKeyExpr() const noexcept
+	{
+		return semantic_key ? semantic_key.get() : source_expr;
+	}
+
+	BinderExprKey PersistSemanticKey() const
+	{
+		return semantic_key ? semantic_key : MakeBinderExprKey(source_expr);
+	}
 };
 
 inline bool
