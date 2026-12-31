@@ -11,7 +11,6 @@ namespace yaap {
  * Shared physical-plan one-time-gate predicates consumed across optimizer
  * physical planning and executor pipeline lowering.
  */
-bool IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept;
 bool IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept;
 
 /*

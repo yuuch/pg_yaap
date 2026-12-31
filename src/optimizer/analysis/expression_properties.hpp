@@ -36,7 +36,6 @@ bool HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &e
 bool ExprMayThrow(const Expression *expr) noexcept;
 bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 
-bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
 bool CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept;
 
 bool IsBoolNotFunctionExpr(const BoundFunctionExpression *fn) noexcept;

@@ -196,27 +196,10 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 			}
 			const bool proj_needed_above =
 				(required_tables_above.count(proj->table_index.index) > 0);
-			std::vector<bool> keep_expr(proj->expressions.size(), proj_needed_above);
-			bool has_kept_expr = proj_needed_above;
 			if (proj_needed_above)
 			{
 				for (const auto &e : proj->expressions)
 					CollectReferencedTables(e.get(), child_req);
-			}
-			else if (proj->guards.preserve_throwing_expressions)
-			{
-				for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
-				{
-					const auto &e = proj->expressions[idx];
-					if (proj->guards.IsPinned(idx) ||
-						!IsGuaranteedNonThrowingOptimizerExpr(e.get()) ||
-						ProjectionExprRefsThrowingWindow(e.get(), proj->children[0].get()))
-					{
-						keep_expr[idx] = true;
-						has_kept_expr = true;
-						CollectReferencedTables(e.get(), child_req);
-					}
-				}
 			}
 			bool child_changed = false;
 			BoundUnusedDuplicateInsensitiveBranches(
@@ -226,26 +209,8 @@ BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator> &node,
 				changed = true;
 				if (!proj_needed_above)
 				{
-					if (!has_kept_expr &&
-						!proj->guards.preserve_throwing_expressions &&
-						proj->guards.pinned_expression_indices.empty())
-					{
-						node = std::move(proj->children[0]);
-						return;
-					}
-					for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
-					{
-						if (keep_expr[idx] || !proj->expressions[idx] ||
-							proj->expressions[idx]->type == ExpressionType::BOUND_CONSTANT)
-							continue;
-						const core::LogicalType lt =
-							proj->expressions[idx]->return_type.IsValid()
-								? proj->expressions[idx]->return_type
-								: core::LogicalType::Boolean();
-						proj->expressions[idx] =
-							std::make_unique<BoundConstantExpression>(
-								core::Value::Null(lt));
-					}
+					node = std::move(proj->children[0]);
+					return;
 				}
 			}
 			return;

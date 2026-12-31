@@ -941,57 +941,25 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			}
 			std::vector<Expression*> kept_selects;
 			std::vector<OutputColumn> kept_outputs;
-			std::set<size_t> remapped_pinned;
-			bool preserve_existing_pinned = false;
-			auto keep_for_side_effect = [&](size_t idx, const Expression* e) -> bool {
-				if (!proj.guards.preserve_throwing_expressions) {
-					return false;
-				}
-				if (proj.guards.IsPinned(idx)) {
-					return true;
-				}
-				return e != nullptr &&
-				       e->type != ExpressionType::BOUND_CONSTANT &&
-				       !core::IsGuaranteedNonThrowingExpr(
-				           e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
-			};
-			auto push_kept_index = [&](size_t idx) {
-				if (proj.guards.IsPinned(idx)) {
-					remapped_pinned.insert(kept_selects.size());
-				}
-				kept_selects.push_back(proj.select_list[idx]);
-				kept_outputs.push_back(proj.outputs[idx]);
-			};
 			if (required_from_parent == nullptr || required_from_parent->empty()) {
 				if (required_from_parent != nullptr && required_from_parent->empty() && !proj.select_list.empty()) {
-					if (proj.guards.preserve_throwing_expressions) {
-						for (size_t i = 0; i < proj.select_list.size(); ++i) {
-							if (keep_for_side_effect(i, proj.select_list[i])) {
-								push_kept_index(i);
-							}
-						}
-					}
-					if (kept_selects.empty()) {
-						push_kept_index(0);
-					}
+					kept_selects.push_back(proj.select_list[0]);
+					kept_outputs.push_back(proj.outputs[0]);
 				} else {
 					kept_selects = proj.select_list;
 					kept_outputs = proj.outputs;
-					preserve_existing_pinned = true;
 				}
 			} else {
 				for (size_t i = 0; i < proj.select_list.size(); ++i) {
-					if (ContainsBinding(*required_from_parent, proj.outputs[i].binding) ||
-					    keep_for_side_effect(i, proj.select_list[i])) {
-						push_kept_index(i);
+					if (ContainsBinding(*required_from_parent, proj.outputs[i].binding)) {
+						kept_selects.push_back(proj.select_list[i]);
+						kept_outputs.push_back(proj.outputs[i]);
 					}
 				}
 				if (kept_selects.empty() && !proj.select_list.empty()) {
-					push_kept_index(0);
+					kept_selects.push_back(proj.select_list[0]);
+					kept_outputs.push_back(proj.outputs[0]);
 				}
-			}
-			if (!preserve_existing_pinned) {
-				proj.guards.pinned_expression_indices = std::move(remapped_pinned);
 			}
 			std::vector<ColumnBinding> child_required;
 			for (const Expression* e : kept_selects) {

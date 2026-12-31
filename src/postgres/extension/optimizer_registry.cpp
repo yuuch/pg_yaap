@@ -22,7 +22,6 @@ extern "C" {
 
 #include "compiler/optimizer_plan_bundle.hpp"
 #include "compiler/pipeline_compiler.hpp"
-#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
@@ -279,7 +278,6 @@ TryBuildOptimizerPlanCpp(const Query *parse,
 
 		yaap::core::TypeRegistry type_registry;
 		std::unique_ptr<yaap::LogicalOperator> logical_plan;
-		bool saw_host_adapter_bound = false;
 		std::vector<uint32_t> binder_extra_func_acls;
 		{
 			yaap::postgres::QueryBinder binder(type_registry, nullptr, bound_params);
@@ -290,26 +288,11 @@ TryBuildOptimizerPlanCpp(const Query *parse,
 							  "pg_yaap: host query binding returned null");
 				return BuildPlanOutcome::FATAL_ERROR;
 			}
-			saw_host_adapter_bound = binder.SawHostAdapterBound();
 			for (uint32_t relid : binder.ReferencedRelids())
 				AppendUniquePlanOid(host_meta.relation_oids, relid);
 			binder_extra_func_acls = binder.ExtraFuncAcls();
 			if (binder.UsesTempTable())
 				bundle.requires_leader_only = true;
-		}
-		if (saw_host_adapter_bound ||
-			yaap::SubtreeUsesHostAdapterFunction(logical_plan.get()))
-		{
-			ErrorData *const_rethrow = nullptr;
-			if (!pg_yaap_verify_plan_time_const_eval(parse, &const_rethrow))
-			{
-				if (const_rethrow != nullptr)
-				{
-					*out_pg_edata = const_rethrow;
-					return BuildPlanOutcome::PG_KERNEL_ERROR;
-				}
-				return BuildPlanOutcome::UNSUPPORTED;
-			}
 		}
 
 		using Clock = std::chrono::steady_clock;

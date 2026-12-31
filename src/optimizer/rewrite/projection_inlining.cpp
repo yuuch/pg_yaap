@@ -27,9 +27,7 @@ InlinePassThroughProjections(
 			for (auto &ch : op->children)
 				InlinePassThroughProjections(ch, false, remapped);
 			auto *proj = static_cast<LogicalProjection *>(op.get());
-			if (positional_outputs || proj->guards.BlocksFilterPushdown() ||
-				!proj->guards.pinned_expression_indices.empty() ||
-				proj->children.size() != 1 || !proj->children[0])
+			if (positional_outputs || proj->children.size() != 1 || !proj->children[0])
 			{
 				return;
 			}

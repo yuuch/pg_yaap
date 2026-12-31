@@ -57,7 +57,6 @@ struct BinderSharedState {
 	std::vector<uint32_t> referenced_relids;
 	std::vector<uint32_t> extra_func_acls;
 	bool uses_temp_table = false;
-	bool saw_host_adapter = false;
 	int expr_depth = 0;
 	int query_depth = 0;
 	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
@@ -85,8 +84,7 @@ struct BinderSharedState {
 
 enum class BindQueryMode : uint8_t {
 	NORMAL = 0,
-	PRESERVE_THROWING_TLIST = 1,
-	SIMPLIFIED_EXISTS = 2,
+	SIMPLIFIED_EXISTS = 1,
 };
 
 class QueryBinder {
@@ -105,10 +103,7 @@ public:
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return shared_state_->referenced_relids; }
 	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return shared_state_->extra_func_acls; }
 	bool UsesTempTable() const noexcept { return shared_state_->uses_temp_table; }
-	bool SawHostAdapterBound() const noexcept { return shared_state_->saw_host_adapter; }
-	void NoteHostAdapterBound() noexcept { shared_state_->saw_host_adapter = true; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
-	void CollectOuterScopeTables(std::set<size_t> &out) const;
 
 private:
 	void RecordReferencedRelid(uint32_t relid);
@@ -126,9 +121,7 @@ private:
 		::Node *pg_expr,
 		uint32_t func_oid,
 		uint32_t result_type_oid,
-		const ::List *args,
-		bool delegate_eval_error);
-	void VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid);
+		const ::List *args);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
@@ -189,9 +182,7 @@ private:
 	};
 	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
-	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
-	int in_values_expr_depth_ = 0;
 };
 
 }  // namespace yaap::postgres

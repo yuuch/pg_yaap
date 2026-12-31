@@ -718,18 +718,6 @@ ExprHasDynamicProducedRef(const yaap::Expression *expr)
 	}
 }
 
-static bool
-IsOnetimeGateCrossProduct(const yaap::LogicalOperator *op) noexcept
-{
-	return op != nullptr &&
-		   op->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-		   op->children.size() == 2 &&
-		   op->children[0] != nullptr &&
-		   op->children[1] != nullptr &&
-		   op->children[1]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
-		   static_cast<const yaap::LogicalProjection *>(op->children[1].get())->guards.is_onetime_gate;
-}
-
 std::unique_ptr<yaap::Expression>
 RewriteToProducedBinding(yaap::LogicalOperator *input,
 						 std::unique_ptr<yaap::Expression> expression,
@@ -743,11 +731,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 	{
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_WINDOW &&
 			eff_input->children.size() == 1 && eff_input->children[0] != nullptr)
-		{
-			eff_input = SkipTransparentOperators(eff_input->children[0].get());
-			continue;
-		}
-		if (IsOnetimeGateCrossProduct(eff_input))
 		{
 			eff_input = SkipTransparentOperators(eff_input->children[0].get());
 			continue;
@@ -1369,11 +1352,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 								: nullptr;
 							continue;
 						}
-						if (IsOnetimeGateCrossProduct(cur))
-						{
-							cur = cur->children[0].get();
-							continue;
-						}
 						if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 						{
 							auto *join = static_cast<yaap::LogicalComparisonJoin *>(cur);
@@ -1414,12 +1392,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 
 			if (cur_op->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT &&
 				cur_op->children.size() == 1 && cur_op->children[0] != nullptr)
-			{
-				cur_op = SkipTransparentOperators(cur_op->children[0].get());
-				continue;
-			}
-
-			if (IsOnetimeGateCrossProduct(cur_op))
 			{
 				cur_op = SkipTransparentOperators(cur_op->children[0].get());
 				continue;

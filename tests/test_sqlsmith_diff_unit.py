@@ -2352,5 +2352,249 @@ class TestFrameworkAuditRemediation(unittest.TestCase):
         self.assertEqual(out_terr.bug_status, BUG_ERROR_MISMATCH)
 
 
+class TestDePgificationOracleInvariant8(unittest.TestCase):
+    """Unit tests covering AGENTS.md Invariant #8 de-PG-ification oracle rules."""
+
+    def _make_harness(
+        self,
+        pg_res: SessionResult,
+        yaap_res: SessionResult,
+        pg_exp_res: Optional[SessionResult] = None,
+        yaap_exp_rows: Optional[list[tuple[str, ...]]] = None,
+        pg_probe_map: Optional[dict[str, SessionResult]] = None,
+    ) -> SqlsmithHarness:
+        class FakeCluster:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+        class FakeSession:
+            def __init__(
+                self,
+                exec_res: SessionResult,
+                exp_res: Optional[SessionResult] = None,
+                probe_map: Optional[dict[str, SessionResult]] = None,
+            ) -> None:
+                self.exec_res = exec_res
+                self.exp_res = exp_res
+                self.probe_map = probe_map or {}
+
+            def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+                if explain and self.exp_res is not None:
+                    return self.exp_res
+                for needle, custom in self.probe_map.items():
+                    if needle in sql:
+                        return custom
+                return self.exec_res
+
+        exp_rows = yaap_exp_rows or [("Planner: YAAP optimizer",)]
+        pg_exp = pg_exp_res if pg_exp_res is not None else SessionResult(ok=True, rows=[("Seq Scan",)])
+        h = SqlsmithHarness.__new__(SqlsmithHarness)
+        h.cluster = FakeCluster()
+        h.pg_session = FakeSession(pg_res, pg_exp, pg_probe_map)
+        h.yaap_session = FakeSession(yaap_res, SessionResult(ok=True, rows=exp_rows))
+        h.timeout_ms = 5000
+        h.numeric_mode = "strict"
+        return h
+
+    def test_dead_branch_plan_time_const_error_and_unused_projection_pruning(self) -> None:
+        err_div0 = SessionResult(ok=False, sqlstate="22012", error_msg="division by zero")
+        # 1. Dead-branch PG plan-time eval_const_expressions error (PG EXPLAIN fails)
+        #    while YAAP honors CASE/COALESCE/NULLIF short-circuiting and returns rows > 0.
+        sql_case = "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM rq.one_t"
+        h_case = self._make_harness(
+            pg_res=err_div0,
+            yaap_res=SessionResult(ok=True, rows=[("1", "1")]),
+            pg_exp_res=err_div0,
+        )
+        out_case = h_case.evaluate_statement(sql_case, analyze_sql_determinism(sql_case), recover_on_crash=False)
+        self.assertEqual(out_case.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_case.bug_status)
+
+        # Runtime taken-branch CASE error (PG EXPLAIN succeeds) MUST still fail as BUG_ERROR_MISMATCH!
+        sql_taken = "SELECT v, CASE WHEN v > 0 THEN 10 / v ELSE 1 END FROM rq.one_t"
+        h_taken = self._make_harness(
+            pg_res=err_div0,
+            yaap_res=SessionResult(ok=True, rows=[("0", "1")]),
+            pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan on one_t",)]),
+        )
+        out_taken = h_taken.evaluate_statement(sql_taken, analyze_sql_determinism(sql_taken), recover_on_crash=False)
+        self.assertEqual(out_taken.category, BUG_ERROR_MISMATCH)
+
+        # 2. Pruned unreferenced subquery / window expression where PG materializes
+        #    Subquery Scan / CTE Scan / WindowAgg and throws at runtime.
+        sql_unused_win = (
+            "SELECT a.id FROM rq.one_t a WHERE EXISTS ("
+            "  SELECT pg_catalog.regclass(b.txt), min(b.txt) OVER (ORDER BY a.id) FROM rq.one_t b"
+            ")"
+        )
+        h_win = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42P01", error_msg='relation "bad" does not exist'),
+            yaap_res=SessionResult(ok=True, rows=[("1",)]),
+            pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan on one_t a",), ("  SubPlan 1",), ("    -> WindowAgg",)]),
+        )
+        out_win = h_win.evaluate_statement(
+            sql_unused_win, analyze_sql_determinism(sql_unused_win), recover_on_crash=False
+        )
+        self.assertEqual(out_win.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+        self.assertIsNone(out_win.bug_status)
+
+        # 3. 0-row base table or 0-row WHERE filter short-circuiting PG plan-time const error.
+        sql_empty_tbl = "SELECT 1 FROM rq.empty_t WHERE pg_catalog.numrange(NULL, NULL, 'bad') <@ pg_catalog.nummultirange()"
+        err_flags = SessionResult(ok=False, sqlstate="22023", error_msg="invalid range bound flags")
+        h_et = self._make_harness(
+            pg_res=err_flags,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_flags,
+            pg_probe_map={"SELECT 1 FROM rq.empty_t LIMIT 1": SessionResult(ok=True, rows=[])},
+        )
+        out_et = h_et.evaluate_statement(sql_empty_tbl, analyze_sql_determinism(sql_empty_tbl), recover_on_crash=False)
+        self.assertEqual(out_et.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        # 4. Uncorrelated scalar subquery 21000 on 0-row outer vs plain JOIN 21000 bug,
+        #    and uncorrelated CROSS_PRODUCT under CASE (R10-2B) vs scalar CASE bug.
+        sql_uncorr_21000 = "SELECT id FROM rq.one_t WHERE id > 999 AND (SELECT id FROM rq.chunk_2048) > 0"
+        h_u21 = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="21000", error_msg="more than one row returned by a subquery"),
+        )
+        out_u21 = h_u21.evaluate_statement(
+            sql_uncorr_21000, analyze_sql_determinism(sql_uncorr_21000), recover_on_crash=False
+        )
+        self.assertEqual(out_u21.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        sql_r10_2b = (
+            "SELECT count(*) FROM rq.one_t a "
+            "WHERE CASE WHEN a.id < 0 THEN EXISTS (SELECT 1 FROM rq.one_t b WHERE b.txt !~* '[') ELSE true END"
+        )
+        h_r10 = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("1",)]),
+            yaap_res=SessionResult(ok=False, sqlstate="2201B", error_msg="invalid regular expression"),
+            yaap_exp_rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("AGGREGATE [rows=1]",),
+                ("`- CROSS_PRODUCT [rows=1, build=left]",),
+            ],
+        )
+        out_r10 = h_r10.evaluate_statement(sql_r10_2b, analyze_sql_determinism(sql_r10_2b), recover_on_crash=False)
+        self.assertEqual(out_r10.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+    def test_diff_runner_invariant8_parity(self) -> None:
+        from tests.release_qualification.common import (
+            QueryOutcome,
+            STATUS_YAAP_ERROR_MISMATCH,
+            STATUS_YAAP_PASS,
+        )
+        from tests.release_qualification.diff_runner import DiffCase, run_diff_case
+
+        class FakeDiffCluster:
+            def __init__(
+                self,
+                pg_out: QueryOutcome,
+                yaap_out: QueryOutcome,
+                pg_exp_ok: bool = True,
+                pg_exp_txt: str = "Seq Scan",
+                yaap_exp_txt: str = "Planner: YAAP optimizer",
+            ) -> None:
+                self.pg_out = pg_out
+                self.yaap_out = yaap_out
+                self.pg_exp_ok = pg_exp_ok
+                self.pg_exp_txt = pg_exp_txt
+                self.yaap_exp_txt = yaap_exp_txt
+
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+            @staticmethod
+            def read_log_tail(_n: int = 80) -> str:
+                return ""
+
+            def fetch_query(self, _sql: str, gucs: Optional[dict[str, str]] = None, **_kw) -> QueryOutcome:
+                if gucs and gucs.get("pg_yaap.enabled") == "off":
+                    return self.pg_out
+                return self.yaap_out
+
+            def explain_query(self, _sql: str, gucs: Optional[dict[str, str]] = None, **_kw) -> tuple[bool, str, bool]:
+                if gucs and gucs.get("pg_yaap.enabled") == "off":
+                    return self.pg_exp_ok, self.pg_exp_txt, False
+                return True, self.yaap_exp_txt, True
+
+        c_dead = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[("1", "1")]),
+            pg_exp_ok=False,
+        )
+        res_dead = run_diff_case(
+            c_dead,  # type: ignore[arg-type]
+            DiffCase("c1", "cat", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM t"),
+        )
+        self.assertEqual(res_dead.status, STATUS_YAAP_PASS)
+
+        c_bug = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=False,
+        )
+        res_bug = run_diff_case(
+            c_bug,  # type: ignore[arg-type]
+            DiffCase("c2", "cat", "SELECT 1 FROM one_t WHERE 1 / 0 = 1"),
+        )
+        self.assertEqual(res_bug.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        # Runtime single-table error (PG EXPLAIN succeeds) with 0 YAAP rows and no
+        # static EMPTY_RESULT or structural scope MUST fail as STATUS_YAAP_ERROR_MISMATCH.
+        c_rt_bug = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=True,
+        )
+        res_rt_bug = run_diff_case(
+            c_rt_bug,  # type: ignore[arg-type]
+            DiffCase("c3", "cat", "SELECT 1 FROM one_t WHERE a > 0 AND 1 / b = 1"),
+        )
+        self.assertEqual(res_rt_bug.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        # Static EMPTY_RESULT root on YAAP still permits 0-row short-circuit parity.
+        c_rt_empty = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=True,
+            yaap_exp_txt="Planner: YAAP optimizer\nYAAP Physical Plan:\nEMPTY_RESULT [rows=0, cols=1]",
+        )
+        res_rt_empty = run_diff_case(
+            c_rt_empty,  # type: ignore[arg-type]
+            DiffCase("c4", "cat", "SELECT 1 FROM one_t WHERE a > 0 AND 1 / b = 1"),
+        )
+        self.assertEqual(res_rt_empty.status, STATUS_YAAP_PASS)
+
+    def test_truncated_order_by_count_error_still_checks_prefix(self) -> None:
+        sql = "SELECT id FROM rq.big_t ORDER BY id"
+        pg_rows = [("1",), ("2",)]
+        yaap_rows = [("2",), ("1",)]
+        h = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=pg_rows, rowcount=-1, truncated=True),
+            yaap_res=SessionResult(ok=True, rows=yaap_rows, rowcount=-1, truncated=True),
+            pg_probe_map={
+                "_yaap_trunc_cnt": SessionResult(
+                    ok=False, sqlstate="22012", error_msg="division by zero"
+                )
+            },
+        )
+        orig_yaap_exec = h.yaap_session.execute
+
+        def _yaap_exec(stmt: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+            if not explain and "_yaap_trunc_cnt" in stmt:
+                return SessionResult(ok=True, rows=[("60000",)], rowcount=1)
+            return orig_yaap_exec(stmt, timeout_ms=timeout_ms, explain=explain)
+
+        h.yaap_session.execute = _yaap_exec  # type: ignore[method-assign]
+        out = h.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+        self.assertEqual(out.category, BUG_WRONG_RESULT)
+        self.assertEqual(out.bug_status, BUG_WRONG_RESULT)
+        self.assertIn("ORDER BY", out.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

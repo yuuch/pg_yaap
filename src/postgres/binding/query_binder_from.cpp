@@ -442,11 +442,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			QueryBinder child(type_registry_, this);
 			child.cte_scopes_ = cte_scopes_;
 			const ::Query *sub_q = reinterpret_cast<const ::Query *>(rte->subquery);
-			auto subquery = child.BindQuery(
-				sub_q,
-				(binding_setop_leaf_ && preserve_targetlist_throwing_exprs_)
-					? BindQueryMode::PRESERVE_THROWING_TLIST
-					: BindQueryMode::NORMAL);
+			auto subquery = child.BindQuery(sub_q);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
 			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
@@ -568,11 +564,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (n_cols == 0)
 				throw yaap::UnsupportedQueryException("Unsupported zero-column VALUES RTE");
 
-			struct ValuesExprDepthGuard {
-				int &depth;
-				explicit ValuesExprDepthGuard(int &d) noexcept : depth(d) { ++depth; }
-				~ValuesExprDepthGuard() noexcept { --depth; }
-			} values_guard(in_values_expr_depth_);
 
 			std::vector<std::vector<std::unique_ptr<yaap::Expression>>> bound_rows;
 			bound_rows.reserve(static_cast<size_t>(list_length(rte->values_lists)));
@@ -938,7 +929,6 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 			return;
 		std::vector<ProducedOutput> old_outs = branch_outs;
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		proj->guards.preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
 		auto &proj_keys = shared_state_->output_semantic_keys[proj->table_index.index];
 		proj_keys.reserve(col_count);

@@ -247,7 +247,6 @@ public:
     TableIndex table_index;
     std::vector<Expression*> select_list;
     std::vector<std::string> output_names;
-    ProjectionGuardSpec guards;
 
     PhysicalProjection(TableIndex table_index,
                        std::vector<Expression*> select_list,

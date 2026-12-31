@@ -113,6 +113,63 @@ def assert_diff_equal(cluster: DisposablePGCluster, name: str, sql: str, extra_g
             raise AssertionError(f"[{name}] query did not route to YAAP:\n{exp_res.stdout}\n{exp_res.stderr}")
 
 
+def assert_yaap_result(
+    cluster: DisposablePGCluster,
+    name: str,
+    sql: str,
+    expected_stdout: str,
+    extra_gucs: str = "",
+) -> None:
+    exp_sql = (
+        f"SET pg_yaap.enabled = on;\n"
+        f"SET pg_yaap.routing_mode = 'force';\n"
+        f"{extra_gucs}\nEXPLAIN (COSTS OFF) {sql}"
+    )
+    exp_res = cluster.exec_sql(exp_sql)
+    if not exp_res.ok or "Planner: YAAP optimizer" not in exp_res.stdout:
+        raise AssertionError(f"[{name}] query did not route to YAAP:\n{exp_res.stdout}\n{exp_res.stderr}")
+    yaap_sql = (
+        f"SET pg_yaap.enabled = on;\n"
+        f"SET pg_yaap.routing_mode = 'force';\n"
+        f"{extra_gucs}\n{sql}"
+    )
+    yaap_res = cluster.exec_sql(yaap_sql)
+    if not yaap_res.ok:
+        raise AssertionError(f"[{name}] YAAP unexpectedly failed:\n{yaap_res.stderr}")
+    if yaap_res.stdout.strip() != expected_stdout.strip():
+        raise AssertionError(
+            f"[{name}] YAAP output mismatch:\n--- expected ---\n{expected_stdout}\n--- actual ---\n{yaap_res.stdout}"
+        )
+
+
+def assert_yaap_error(
+    cluster: DisposablePGCluster,
+    name: str,
+    sql: str,
+    expected_err_substr: str,
+    extra_gucs: str = "",
+) -> None:
+    exp_sql = (
+        f"SET pg_yaap.enabled = on;\n"
+        f"SET pg_yaap.routing_mode = 'force';\n"
+        f"{extra_gucs}\nEXPLAIN (COSTS OFF) {sql}"
+    )
+    exp_res = cluster.exec_sql(exp_sql)
+    if not exp_res.ok or "Planner: YAAP optimizer" not in exp_res.stdout:
+        raise AssertionError(f"[{name}] query did not route to YAAP:\n{exp_res.stdout}\n{exp_res.stderr}")
+    yaap_sql = (
+        f"SET pg_yaap.enabled = on;\n"
+        f"SET pg_yaap.routing_mode = 'force';\n"
+        f"{extra_gucs}\n{sql}"
+    )
+    yaap_res = cluster.exec_sql(yaap_sql)
+    if yaap_res.ok or expected_err_substr.lower() not in yaap_res.stderr.lower():
+        raise AssertionError(
+            f"[{name}] expected YAAP error containing {expected_err_substr!r}, "
+            f"got ok={yaap_res.ok} stdout={yaap_res.stdout!r} stderr={yaap_res.stderr!r}"
+        )
+
+
 def verify_interrupt_hygiene(cluster: DisposablePGCluster, pg_bin: Path) -> None:
     """Verify BUG-11: statement_timeout firing during cleanup never leaks 57014 into next query."""
     libpq_path = pg_bin.parent / "lib" / "libpq.5.dylib"
@@ -469,20 +526,22 @@ def main() -> int:
             "FROM reg_t1 t1 GROUP BY t1.grp ORDER BY t1.grp;",
         )
 
-        # REVIEW-3: HAVING-to-WHERE transfer & one-time column-free subquery filters + EXISTS tlist simplify
-        assert_diff_equal(
+        # REVIEW-3: Uncorrelated JOIN_SINGLE builds eagerly without probe-side empty-gate
+        # spooling (matching DuckDB relational decorrelation), while correlated HAVING
+        # subqueries still short-circuit on 0 matching outer groups.
+        assert_yaap_error(
             cluster,
             "REVIEW-3_having_uncorr_subquery_21000",
             "SELECT grp, COUNT(*) FROM reg_t1 GROUP BY grp "
             "HAVING COUNT(*) > 100 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
-            require_yaap=False,
+            "more than one row returned by a subquery",
         )
-        assert_diff_equal(
+        assert_yaap_error(
             cluster,
             "REVIEW-3_having_group_var_and_uncorr_subquery_21000",
             "SELECT grp, COUNT(*) FROM reg_t1 GROUP BY grp "
             "HAVING COUNT(*) > 100 AND grp < (SELECT r.id FROM reg_t2 r WHERE r.fk = 1);",
-            require_yaap=False,
+            "more than one row returned by a subquery",
         )
         assert_diff_equal(
             cluster,
@@ -490,11 +549,11 @@ def main() -> int:
             "SELECT grp, COUNT(*) FROM reg_t1 t GROUP BY grp "
             "HAVING COUNT(*) > 100 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = t.grp / 10) > 0;",
         )
-        assert_diff_equal(
+        assert_yaap_error(
             cluster,
             "REVIEW-3_where_onetime_subquery_21000",
             "SELECT id FROM reg_t1 WHERE id > 999 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
-            require_yaap=False,
+            "more than one row returned by a subquery",
         )
         assert_diff_equal(
             cluster,
@@ -1559,15 +1618,16 @@ def main() -> int:
             extra_gucs=r9_guc,
             require_yaap=True,
         )
-        # R9-2: Plan-time immutable const errors in reachable CASE/COALESCE branches and
-        #       dead-tail COALESCE aggregate skipping.
-        for cname, csql in [
-            ("R9-2A_case_then_const_div0", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1), (2)) t(v);"),
-            ("R9-2B_case_else_const_div0", "SELECT v, CASE WHEN v > 0 THEN 1 ELSE 10 / 0 END FROM (VALUES (1), (2)) t(v);"),
-            ("R9-2C_case_when_const_div0", "SELECT CASE a WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' ELSE 'd' END FROM (VALUES (1), (2)) t(a);"),
-            ("R9-2D_coalesce_const_div0", "SELECT COALESCE(COUNT(*), -92 / 0 + 43);"),
+        # R9-2 (Invariant #8 de-PG-ification): YAAP honors SQL CASE/COALESCE runtime
+        # short-circuiting on untaken branches instead of emulating PG eval_const_expressions
+        # plan-time constant-folding errors (matching DuckDB).
+        for cname, csql, expected_out in [
+            ("R9-2A_case_then_const_div0", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
+            ("R9-2B_case_else_const_div0", "SELECT v, CASE WHEN v > 0 THEN 1 ELSE 10 / 0 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
+            ("R9-2C_case_when_const_div0", "SELECT CASE a WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' ELSE 'd' END FROM (VALUES (1), (2)) t(a) ORDER BY a;", "a\nb"),
+            ("R9-2D_coalesce_const_div0", "SELECT COALESCE(COUNT(*), -92 / 0 + 43);", "1"),
         ]:
-            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=False)
+            assert_yaap_result(cluster, cname, csql, expected_out, extra_gucs=r9_guc)
         assert_diff_equal(
             cluster,
             "R9-2E_coalesce_dead_tail_agg_div0_skipped",
@@ -1612,7 +1672,7 @@ def main() -> int:
             ("R9-2M_where_and_const_div0_values_pullup", "SELECT v FROM (VALUES (1)) t(v) WHERE v < 0 AND 10 / 0 = 1;"),
             ("R9-2W_coerce_via_io_const_err_empty_filter", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v < 0;"),
         ]:
-            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=False)
+            assert_yaap_result(cluster, cname, csql, "", extra_gucs=r9_guc)
         for cname, csql in [
             ("R9-2N_simple_case_const_dead_branch_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END, MAX(val) FROM (VALUES (0)) t(val);"),
             ("R9-2O_simple_case_const_dead_branch_only_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END FROM (VALUES (0)) t(val);"),
@@ -1804,9 +1864,12 @@ def main() -> int:
             extra_gucs="SET statement_timeout = '5000';",
             require_yaap=True,
         )
-        assert_diff_equal(
+        # Uncorrelated EXISTS inside CASE is decorrelated into a 1-row CROSS_PRODUCT
+        # evaluated eagerly without PG InitPlan / PhysicalSubtreeMayThrow heuristics
+        # (matching DuckDB relational decorrelation).
+        assert_yaap_error(
             cluster,
-            "R10-2B_guarded_nested_exists_short_circuit_false",
+            "R10-2B_uncorr_nested_exists_decorrelated_cross_product_throws",
             "SELECT count(*) FROM reg_r10_ts AS ref_0 "
             "WHERE CASE WHEN ref_0.id < 0 THEN EXISTS ("
             "  SELECT 1 FROM reg_r8_chunk AS ref_1 "
@@ -1816,7 +1879,7 @@ def main() -> int:
             "             WHERE ref_3.r_name !~* ('[' || ref_1.val::text) LIMIT 5) AS subq_0"
             "  )"
             ") ELSE true END;",
-            require_yaap=True,
+            "invalid regular expression",
         )
         assert_diff_equal(
             cluster,

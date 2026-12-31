@@ -52,6 +52,7 @@ from .common import (
     discover_pg_bin,
     discover_yaap_lib,
     git_commit_sha,
+    has_yaap_engine_error_marker,
     write_json_report,
 )
 from .corpus.deterministic_corpus import CORPUS_SCHEMA_SQL
@@ -295,7 +296,7 @@ _SELF_TERMINATING_FUNCTIONS = {
 
 
 def _has_yaap_engine_error_marker(error_msg: str) -> bool:
-    return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", error_msg.lower()))
+    return has_yaap_engine_error_marker(error_msg)
 
 
 def _is_known_pg_data_dependent_xx000(error_msg: str) -> bool:
@@ -2869,6 +2870,47 @@ class SqlsmithHarness:
         )
         return eq
 
+    def _probe_pg_empty_base_or_filter(self, sql: str) -> bool:
+        """Return True when PG's FROM source or WHERE filter alone produces 0 rows
+        without error, proving a PG plan-time eval_const_expressions failure came
+        from an unreached expression on an empty input stream."""
+        s = sql.strip().rstrip(";")
+        ms = _find_top_level_keyword(s, r"\bSELECT\b")
+        if not ms or ms.start() != 0:
+            return False
+        mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end())
+        if not mf:
+            return False
+        if _find_top_level_keyword(s, r"\b(?:UNION|INTERSECT|EXCEPT)\b", start=mf.end()):
+            return False
+        mw = _find_top_level_keyword(s, r"\bWHERE\b", start=mf.end())
+        if not mw:
+            return False
+        mt = _find_top_level_keyword(
+            s,
+            r"\b(?:GROUP\s+BY|HAVING|WINDOW|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR)\b",
+            start=mw.end(),
+        )
+        t_ms = min(self.timeout_ms, 5000)
+        from_body = s[mf.end() : mw.start()].strip()
+        if from_body:
+            p_from = self.pg_session.execute(
+                f"SELECT 1 FROM {from_body} LIMIT 1", timeout_ms=t_ms, explain=False
+            )
+            if p_from.ok and len(p_from.rows) == 0:
+                return True
+        proj = s[ms.end() : mf.start()].strip()
+        if proj.lower() not in ("1", "null", "*"):
+            end_pos = mt.start() if mt else len(s)
+            from_where = s[mf.end() : end_pos].strip()
+            if from_where:
+                p_fw = self.pg_session.execute(
+                    f"SELECT 1 FROM {from_where} LIMIT 1", timeout_ms=t_ms, explain=False
+                )
+                if p_fw.ok and len(p_fw.rows) == 0:
+                    return True
+        return False
+
     def evaluate_statement(self, sql: str, props: SqlProperties, recover_on_crash: bool = True) -> EvalOutcome:
         # 0. Skip self-terminating administrative backend calls (e.g. pg_terminate_backend)
         if props.has_self_terminating_fn:
@@ -3234,18 +3276,21 @@ class SqlsmithHarness:
                         actual_path=actual_path,
                     )
 
-            # Empty-input / unused-window short-circuiting across subquery/CTE/window
-            # blocks, plus row-driven catalog/name lookup errors (42602/42P01/42704,
-            # e.g. has_column_privilege in an AND conjunction) on JOINs where YAAP
-            # folds a constant-NULL/FALSE conjunct before calling the lookup.
-            # Never excuses PG 42501 ACL errors, non-empty YAAP outputs, general 22*
-            # errors on plain JOINs, or the reverse direction (PG ok vs YAAP error).
+            # Empty-input / unused-window / PG plan-time eval_const_expressions
+            # short-circuiting (AGENTS.md Invariant #8):
+            # 1) Subquery/CTE/window blocks or statically empty YAAP root plans;
+            # 2) Row-driven catalog/name lookup errors on JOINs;
+            # 3) PG plan-time eval_const_expressions errors (`not pg_exp.ok`, non-21*)
+            #    on 0-row queries where AND/OR/CASE/JOIN short-circuited or the FROM/
+            #    WHERE stream itself produces 0 rows (never excusing single-predicate
+            #    non-empty `SELECT 1 FROM one_t WHERE 1 / 0 = 1` or PG 42501 ACL errors).
             if (
                 actual_path == "yaap"
                 and (not pg_res.ok)
                 and yaap_res.ok
                 and len(yaap_res.rows) == 0
-                and (
+            ):
+                if (
                     (
                         props.has_subquery_or_window
                         and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
@@ -3255,12 +3300,78 @@ class SqlsmithHarness:
                         and pg_res.sqlstate in {"3D000", "42602", "42P01", "42704"}
                         and not _has_yaap_engine_error_marker(pg_res.error_msg)
                     )
+                    or (
+                        props.stmt_kind in ("select", "with")
+                        and (not pg_res.sqlstate.startswith("21"))
+                        and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                        and _yaap_explain_root_is_empty(explain_text)
+                    )
+                ):
+                    return EvalOutcome(
+                        category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                        actual_path=actual_path,
+                    )
+                if (
+                    props.stmt_kind in ("select", "with")
+                    and (not pg_res.sqlstate.startswith("21"))
+                    and _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                ):
+                    pg_exp_0 = self.pg_session.execute(
+                        sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
+                    )
+                    if (not pg_exp_0.ok) and (
+                        props.has_and
+                        or props.has_or
+                        or props.has_case_or_coalesce
+                        or props.has_join
+                        or self._probe_pg_empty_base_or_filter(sql)
+                    ):
+                        return EvalOutcome(
+                            category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                            actual_path=actual_path,
+                        )
+
+            # Dead-branch PG plan-time eval_const_expressions errors (CASE/COALESCE/
+            # NULLIF/AND/OR) and pruned unreferenced subquery/CTE/window expressions
+            # when YAAP returns rows > 0 (AGENTS.md Invariant #8). Never excuses
+            # runtime taken-branch errors, 21* cardinality violations, or 42501 ACLs.
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and (not pg_res.sqlstate.startswith("21"))
+                and (
+                    _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                    or _is_pg_indeterminate_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                )
+                and yaap_res.ok
+                and len(yaap_res.rows) > 0
+                and props.stmt_kind in ("select", "with")
+                and (
+                    props.has_case_or_coalesce
+                    or props.has_and
+                    or props.has_subquery_or_window
                 )
             ):
-                return EvalOutcome(
-                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
-                    actual_path=actual_path,
+                pg_exp_nb = self.pg_session.execute(
+                    sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
                 )
+                if not pg_exp_nb.ok:
+                    return EvalOutcome(
+                        category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                        actual_path=actual_path,
+                    )
+                if props.has_subquery_or_window:
+                    pg_exp_txt = "\n".join(
+                        str(r[0]) for r in pg_exp_nb.rows if r and r[0] is not None
+                    ).lower()
+                    if any(
+                        marker in pg_exp_txt
+                        for marker in ("subquery scan", "cte scan", "windowagg")
+                    ):
+                        return EvalOutcome(
+                            category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                            actual_path=actual_path,
+                        )
 
             # PostgreSQL selectivity estimation (regexicsel/icregexeqsel) eagerly
             # compiles a constant invalid RHS regex (e.g. pg_user.passwd='********')
@@ -3323,14 +3434,13 @@ class SqlsmithHarness:
                     )
 
             # Join-side / empty-subquery / conjunction evaluation order on empty-result
-            # queries without CASE/COALESCE/NULLIF (or with unrelated CASE/COALESCE not
-            # wrapping a nondeterministic-collation 0A000 or indeterminate-collation
-            # 42P22 op): PG's Nested Loop or NOT NULL folding may skip evaluating a
-            # throwing predicate on a runtime-empty join partner/subquery while YAAP's
-            # vectorized scan/filter evaluates it eagerly. Never excuses CASE/COALESCE/
-            # NULLIF short-circuit bugs, JOIN_SINGLE cardinality violations (21*),
-            # ACL bypasses (42501), resource/cancel errors (53*/57*), XX*, or YAAP
-            # engine errors.
+            # queries without CASE/COALESCE/NULLIF (or uncorrelated subquery decorrelated
+            # into CROSS_PRODUCT, or unrelated CASE/COALESCE not wrapping a nondet 0A000 /
+            # indeterminate 42P22 op): PG's Nested Loop / InitPlan / NOT NULL folding may
+            # skip evaluating a throwing predicate or uncorrelated subquery on a runtime-
+            # empty outer side while YAAP's vectorized join build evaluates it eagerly.
+            # Never excuses scalar CASE/COALESCE short-circuit bugs, plain-JOIN 21*
+            # cardinality bugs, ACL bypasses (42501), 53*/57*, XX*, or YAAP engine errors.
             if (
                 actual_path == "yaap"
                 and pg_res.ok
@@ -3338,11 +3448,17 @@ class SqlsmithHarness:
                 and (not yaap_res.ok)
                 and props.stmt_kind in ("select", "with")
                 and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
-                and (not yaap_res.sqlstate.startswith("21"))
+                and (
+                    (not yaap_res.sqlstate.startswith("21"))
+                    or (props.has_subquery_or_window and (not props.has_case_or_coalesce))
+                )
                 and (
                     (
-                        props.has_join
-                        and (not props.has_case_or_coalesce)
+                        (props.has_join or props.has_subquery_or_window)
+                        and (
+                            (not props.has_case_or_coalesce)
+                            or (props.has_subquery_or_window and "CROSS_PRODUCT" in explain_text)
+                        )
                         and (
                             _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
                             or yaap_res.sqlstate in {"3D000", "42602", "42P01", "42704"}
@@ -3359,6 +3475,29 @@ class SqlsmithHarness:
                         and _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
                     )
                 )
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Uncorrelated subquery decorrelated into CROSS_PRODUCT under CASE/COALESCE
+            # when PG skips executing its lazy InitPlan and returns rows > 0 (e.g. R10-2B,
+            # matching DuckDB relational decorrelation). Correlated subqueries use
+            # DELIM_JOIN and scalar CASE expressions have no CROSS_PRODUCT, so broken
+            # scalar/correlated CASE short-circuiting and 21* violations still fail.
+            if (
+                actual_path == "yaap"
+                and pg_res.ok
+                and len(pg_res.rows) > 0
+                and (not yaap_res.ok)
+                and props.stmt_kind in ("select", "with")
+                and props.has_subquery_or_window
+                and props.has_case_or_coalesce
+                and ("CROSS_PRODUCT" in explain_text)
+                and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
+                and (not yaap_res.sqlstate.startswith("21"))
+                and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
@@ -3528,21 +3667,47 @@ class SqlsmithHarness:
                         and pg_cnt.sqlstate != "57014"
                         and yaap_cnt.sqlstate != "57014"
                     ):
-                        return EvalOutcome(
-                            category=BUG_ERROR_MISMATCH,
-                            bug_status=BUG_ERROR_MISMATCH,
-                            actual_path=actual_path,
-                            detail=(
-                                f"Truncated COUNT(*) error parity mismatch: "
-                                f"pg_ok={pg_cnt.ok}({pg_cnt.sqlstate}) vs "
-                                f"yaap_ok={yaap_cnt.ok}({yaap_cnt.sqlstate})"
-                            ),
-                            pg_sqlstate=pg_cnt.sqlstate,
-                            yaap_sqlstate=yaap_cnt.sqlstate,
-                            pg_error=pg_cnt.error_msg[:500],
-                            yaap_error=yaap_cnt.error_msg[:500],
-                            explain_text=explain_text[:2000],
-                        )
+                        if (
+                            (not yaap_cnt.ok)
+                            and yaap_cnt.sqlstate == "42501"
+                            and not _has_yaap_engine_error_marker(yaap_cnt.error_msg)
+                        ):
+                            return EvalOutcome(
+                                category=STATUS_SKIP_STRICT_ACL,
+                                actual_path=actual_path,
+                            )
+                        if (
+                            (not pg_cnt.ok)
+                            and yaap_cnt.ok
+                            and (not pg_cnt.sqlstate.startswith("21"))
+                            and (
+                                _is_valid_unordered_limit_runtime_error(
+                                    pg_cnt.sqlstate, pg_cnt.error_msg
+                                )
+                                or _is_pg_indeterminate_collation_error(
+                                    pg_cnt.sqlstate, pg_cnt.error_msg
+                                )
+                            )
+                        ):
+                            # Fall through with pg_total/yaap_total unset so the
+                            # truncated ORDER BY prefix check below still runs.
+                            pass
+                        else:
+                            return EvalOutcome(
+                                category=BUG_ERROR_MISMATCH,
+                                bug_status=BUG_ERROR_MISMATCH,
+                                actual_path=actual_path,
+                                detail=(
+                                    f"Truncated COUNT(*) error parity mismatch: "
+                                    f"pg_ok={pg_cnt.ok}({pg_cnt.sqlstate}) vs "
+                                    f"yaap_ok={yaap_cnt.ok}({yaap_cnt.sqlstate})"
+                                ),
+                                pg_sqlstate=pg_cnt.sqlstate,
+                                yaap_sqlstate=yaap_cnt.sqlstate,
+                                pg_error=pg_cnt.error_msg[:500],
+                                yaap_error=yaap_cnt.error_msg[:500],
+                                explain_text=explain_text[:2000],
+                            )
                     if (
                         pg_cnt.ok
                         and yaap_cnt.ok

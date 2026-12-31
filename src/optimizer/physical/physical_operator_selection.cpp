@@ -876,8 +876,7 @@ TryApplyLateMaterializationToTopN(std::unique_ptr<PhysicalTopN> topn, size_t &ne
 	PhysicalProjection *opt_proj = nullptr;
 	if (topn->children[0]->type == PhysicalOperatorType::PROJECTION) {
 		auto *cand_proj = static_cast<PhysicalProjection *>(topn->children[0].get());
-		if (!cand_proj->guards.is_onetime_gate &&
-		    cand_proj->children.size() == 1 &&
+		if (cand_proj->children.size() == 1 &&
 		    cand_proj->children[0] != nullptr &&
 		    !cand_proj->select_list.empty() &&
 		    cand_proj->select_list.size() == cand_proj->outputs.size()) {
@@ -1868,239 +1867,6 @@ PhysicalSubtreeContainsDelimScan(const PhysicalOperator *op) noexcept
 }
 
 static bool
-IsPhysicalProvablyAtMostOneRow(const PhysicalOperator *op) noexcept
-{
-	const PhysicalOperator *cur = op;
-	while (cur != nullptr) {
-		switch (cur->type) {
-			case PhysicalOperatorType::DUMMY_SCAN:
-				return true;
-			case PhysicalOperatorType::HASH_GROUP_BY:
-				return static_cast<const PhysicalHashAggregate *>(cur)->groups.empty();
-			case PhysicalOperatorType::LIMIT: {
-				const auto *lim = static_cast<const PhysicalLimit *>(cur);
-				uint64_t cnt = 0;
-				if (!lim->with_ties && core::TryParseLimitConstantUInt64(lim->limit_count, cnt) && cnt <= 1) {
-					return true;
-				}
-				if (cur->children.size() != 1) {
-					return false;
-				}
-				cur = cur->children[0].get();
-				continue;
-			}
-			case PhysicalOperatorType::TOP_N: {
-				const auto *topn = static_cast<const PhysicalTopN *>(cur);
-				if (!topn->with_ties && topn->limit_count <= 1) {
-					return true;
-				}
-				if (cur->children.size() != 1) {
-					return false;
-				}
-				cur = cur->children[0].get();
-				continue;
-			}
-			case PhysicalOperatorType::FILTER:
-			case PhysicalOperatorType::PROJECTION:
-			case PhysicalOperatorType::ORDER_BY:
-				if (cur->children.size() != 1) {
-					return false;
-				}
-				cur = cur->children[0].get();
-				continue;
-			case PhysicalOperatorType::HASH_JOIN: {
-				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
-				if ((hj->join_type == JoinType::SEMI ||
-				     hj->join_type == JoinType::ANTI ||
-				     hj->join_type == JoinType::MARK ||
-				     hj->join_type == JoinType::SINGLE) &&
-				    cur->children.size() >= 1) {
-					cur = cur->children[0].get();
-					continue;
-				}
-				return false;
-			}
-			default:
-				return false;
-		}
-	}
-	return false;
-}
-
-bool
-PhysicalSubtreeMayThrow(const PhysicalOperator *op) noexcept
-{
-	if (op == nullptr) {
-		return false;
-	}
-	switch (op->type) {
-		case PhysicalOperatorType::TABLE_SCAN: {
-			const auto *scan = static_cast<const PhysicalTableScan *>(op);
-			for (const Expression *e : scan->filters) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const Expression *e : scan->access_path.residual_filters) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::FILTER: {
-			for (const Expression *e : static_cast<const PhysicalFilter *>(op)->expressions) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::PROJECTION: {
-			for (const Expression *e : static_cast<const PhysicalProjection *>(op)->select_list) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::VALUES_SCAN: {
-			const auto *vals = static_cast<const PhysicalValuesScan *>(op);
-			for (const auto &row : vals->rows) {
-				for (const Expression *e : row) {
-					if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-						return true;
-					}
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::HASH_JOIN: {
-			const auto *hj = static_cast<const PhysicalHashJoin *>(op);
-			if (hj->join_type == JoinType::SINGLE &&
-			    (hj->children.size() < 2 || !IsPhysicalProvablyAtMostOneRow(hj->children[1].get()))) {
-				return true;
-			}
-			for (const Expression *e : hj->conditions) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const auto &kp : hj->left_key_projections) {
-				if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
-					return true;
-				}
-			}
-			for (const auto &kp : hj->right_key_projections) {
-				if (!core::IsGuaranteedNonThrowingExpr(kp.expr, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::RANGE_JOIN: {
-			const auto *rj = static_cast<const PhysicalRangeJoin *>(op);
-			for (const Expression *e : rj->residual_filters) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::HASH_GROUP_BY: {
-			const auto *agg = static_cast<const PhysicalHashAggregate *>(op);
-			for (const Expression *e : agg->groups) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const Expression *e : agg->expressions) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const auto &pp : agg->pre_projections) {
-				if (!core::IsGuaranteedNonThrowingExpr(pp.expr, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::WINDOW: {
-			const auto *win = static_cast<const PhysicalWindow *>(op);
-			for (const Expression *e : win->partitions) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const Expression *e : win->orders) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			for (const auto &pp : win->pre_projections) {
-				if (!core::IsGuaranteedNonThrowingExpr(pp.expr, true, false)) {
-					return true;
-				}
-			}
-			for (const auto &we : win->window_exprs) {
-				for (const Expression *a : we.args) {
-					if (!core::IsGuaranteedNonThrowingExpr(a, true, false)) {
-						return true;
-					}
-				}
-				if (we.filter_expr != nullptr &&
-				    !core::IsGuaranteedNonThrowingExpr(we.filter_expr, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::LIMIT: {
-			const auto *lim = static_cast<const PhysicalLimit *>(op);
-			if ((lim->limit_count != nullptr &&
-			     !core::IsGuaranteedNonThrowingExpr(lim->limit_count, true, false)) ||
-			    (lim->limit_offset != nullptr &&
-			     !core::IsGuaranteedNonThrowingExpr(lim->limit_offset, true, false))) {
-				return true;
-			}
-			break;
-		}
-		case PhysicalOperatorType::ORDER_BY: {
-			const auto *ord = static_cast<const PhysicalOrderBy *>(op);
-			for (const Expression *e : ord->orders) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			if ((ord->limit_count != nullptr &&
-			     !core::IsGuaranteedNonThrowingExpr(ord->limit_count, true, false)) ||
-			    (ord->limit_offset != nullptr &&
-			     !core::IsGuaranteedNonThrowingExpr(ord->limit_offset, true, false))) {
-				return true;
-			}
-			break;
-		}
-		case PhysicalOperatorType::TOP_N: {
-			for (const Expression *e : static_cast<const PhysicalTopN *>(op)->orders) {
-				if (!core::IsGuaranteedNonThrowingExpr(e, true, false)) {
-					return true;
-				}
-			}
-			break;
-		}
-		default:
-			break;
-	}
-	for (const auto &ch : op->children) {
-		if (PhysicalSubtreeMayThrow(ch.get())) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
 IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
 {
 	const PhysicalOperator *cur = op;
@@ -2133,15 +1899,11 @@ ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator
 	const bool right_delim_gate =
 		IsPhysicalDelimGateSubtree(&right) || (right_has_delim && !left_has_delim);
 	const bool left_is_gate =
-		IsPhysicalExplicitOnetimeGate(left) || IsPhysicalDummyGateSubtree(&left) ||
-		(left_delim_gate && !right_delim_gate &&
-		 (left.estimated_cardinality <= 1 ||
-		  (!PhysicalSubtreeMayThrow(&left) && PhysicalSubtreeMayThrow(&right))));
+		IsPhysicalDummyGateSubtree(&left) ||
+		(left_delim_gate && !right_delim_gate && left.estimated_cardinality <= 1);
 	const bool right_is_gate =
-		IsPhysicalExplicitOnetimeGate(right) || IsPhysicalDummyGateSubtree(&right) ||
-		(right_delim_gate && !left_delim_gate &&
-		 (right.estimated_cardinality <= 1 ||
-		  (!PhysicalSubtreeMayThrow(&right) && PhysicalSubtreeMayThrow(&left))));
+		IsPhysicalDummyGateSubtree(&right) ||
+		(right_delim_gate && !left_delim_gate && right.estimated_cardinality <= 1);
 	if (right_is_gate && !left_is_gate) {
 		return false;
 	}

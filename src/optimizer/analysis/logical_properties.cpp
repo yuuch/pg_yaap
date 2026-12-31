@@ -141,38 +141,6 @@ LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
 }
 
 bool
-ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child)
-{
-	if (!expr || !child)
-		return false;
-	const LogicalOperator *cur = child;
-	while (cur != nullptr &&
-		   (cur->type == LogicalOperatorType::LOGICAL_FILTER ||
-			cur->type == LogicalOperatorType::LOGICAL_ORDER ||
-			cur->type == LogicalOperatorType::LOGICAL_LIMIT ||
-			cur->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
-		   cur->children.size() == 1 && cur->children[0])
-	{
-		cur = cur->children[0].get();
-	}
-	if (!cur || cur->type != LogicalOperatorType::LOGICAL_WINDOW)
-		return false;
-	const auto &win = static_cast<const LogicalWindow &>(*cur);
-	std::set<BindingKey> refs;
-	CollectExpressionBindings(expr, refs);
-	const bool clauses_may_throw = WindowClausesMayThrow(win);
-	for (const auto &rk : refs)
-	{
-		if (rk.first == win.table_index.index && rk.second < win.window_exprs.size())
-		{
-			if (clauses_may_throw || WindowExprMayThrow(win.window_exprs[rk.second]))
-				return true;
-		}
-	}
-	return false;
-}
-
-bool
 OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
 {
 	if (!op)
@@ -437,20 +405,10 @@ SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *sub) noexcept
 }
 
 bool
-IsOnetimeGateOperator(const LogicalOperator *op) noexcept
-{
-	return op != nullptr &&
-		   op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-		   static_cast<const LogicalProjection *>(op)->guards.is_onetime_gate;
-}
-
-bool
 IsDummyRootedGateSubtree(const LogicalOperator *op, bool include_row_gates_and_joins) noexcept
 {
 	if (!op)
 		return false;
-	if (IsOnetimeGateOperator(op))
-		return true;
 	const LogicalOperator *cur = op;
 	while (cur != nullptr)
 	{
@@ -693,105 +651,6 @@ SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept
 	return false;
 }
 
-bool
-SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept
-{
-	if (op == nullptr)
-		return false;
-	switch (op->type)
-	{
-		case LogicalOperatorType::LOGICAL_GET:
-			for (const auto &e : static_cast<const LogicalGet *>(op)->filters)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_FILTER:
-			for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-			for (const auto &e : static_cast<const LogicalProjection *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
-			const auto *agg = static_cast<const LogicalAggregate *>(op);
-			for (const auto &e : agg->groups)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			for (const auto &e : agg->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_ORDER:
-			for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
-				if (ExprUsesHostAdapterFunction(o.expression.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_LIMIT: {
-			const auto *lim = static_cast<const LogicalLimit *>(op);
-			if (ExprUsesHostAdapterFunction(lim->limit_count.get()) ||
-				ExprUsesHostAdapterFunction(lim->limit_offset.get()))
-			{
-				return true;
-			}
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			if (ExprUsesHostAdapterFunction(
-					static_cast<const LogicalExpandRows *>(op)->repeat_count.get()))
-			{
-				return true;
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_VALUES:
-			for (const auto &row : static_cast<const LogicalValues *>(op)->rows)
-			{
-				for (const auto &e : row)
-					if (ExprUsesHostAdapterFunction(e.get()))
-						return true;
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (const auto &e : static_cast<const LogicalDistinct *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_WINDOW: {
-			const auto *win = static_cast<const LogicalWindow *>(op);
-			for (const auto &we : win->window_exprs)
-			{
-				for (const auto &a : we.args)
-					if (ExprUsesHostAdapterFunction(a.get()))
-						return true;
-				if (ExprUsesHostAdapterFunction(we.filter_expr.get()))
-					return true;
-			}
-			for (const auto &p : win->partitions)
-				if (ExprUsesHostAdapterFunction(p.get()))
-					return true;
-			for (const auto &o : win->orders)
-				if (ExprUsesHostAdapterFunction(o.expression.get()))
-					return true;
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		default:
-			break;
-	}
-	for (const auto &ch : op->children)
-	{
-		if (SubtreeUsesHostAdapterFunction(ch.get()))
-			return true;
-	}
-	return false;
-}
 
 void
 CollectKnownOutputConstants(

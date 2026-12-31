@@ -543,16 +543,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							}
 						}
 						if (!other_volatile)
-						{
-							const size_t check_limit =
-								short_circuited_from_filter_null ? raw_args.size() : i;
-							for (size_t j = 0; j < check_limit; ++j)
-							{
-								if (j != i && !slots[j])
-									EnsurePgOuterConstEvalValid(raw_args[j]);
-							}
 							return MakeTypedBoolConst(is_or);
-						}
 					}
 				}
 			}
@@ -709,10 +700,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
 			return inner;
 		}
-		auto cast_res = FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
-		if (cast_res && yaap::ExprUsesHostAdapterFunction(cast_res.get()))
-			NoteHostAdapterBound();
-		return cast_res;
+		return FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
 	}
 
 	if (IsA(pg_expr, CoerceViaIO))
@@ -735,16 +723,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const Oid src_oid = coercion->arg ? SafeExprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
 		const int32 src_tm = coercion->arg ? SafeExprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
 		const Oid src_coll = coercion->arg ? SafeExprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
-		auto cio_res = FunctionBinder::BindCoerceViaIO(
+		return FunctionBinder::BindCoerceViaIO(
 			std::move(inner),
 			static_cast<uint32_t>(src_oid), src_tm, static_cast<uint32_t>(src_coll),
 			static_cast<uint32_t>(coercion->resulttype), -1,
 			static_cast<uint32_t>(coercion->resultcollid),
 			type_registry_);
-		if (cio_res && yaap::ExprUsesHostAdapterFunction(cio_res.get()))
-			NoteHostAdapterBound();
-		VerifyImmutableConstExprNode(pg_expr, static_cast<uint32_t>(coercion->resulttype));
-		return cio_res;
 	}
 
 	if (IsA(pg_expr, CoerceToDomain))
@@ -1280,51 +1264,48 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 			const ::Query *sub_q = reinterpret_cast<const ::Query *>(sublink->subselect);
 			BindQueryMode sub_mode = BindQueryMode::NORMAL;
-			if (sublink->subLinkType == EXISTS_SUBLINK)
+			if (sublink->subLinkType == EXISTS_SUBLINK &&
+				sub_q->commandType == CMD_SELECT &&
+				sub_q->setOperations == nullptr &&
+				!sub_q->hasAggs &&
+				!sub_q->hasWindowFuncs &&
+				sub_q->groupingSets == NIL &&
+				!sub_q->hasTargetSRFs &&
+				!sub_q->hasModifyingCTE &&
+				sub_q->havingQual == nullptr &&
+				sub_q->limitOffset == nullptr &&
+				sub_q->rowMarks == NIL &&
+				!pg_yaap_compat_query_has_group_rte(sub_q))
 			{
-				sub_mode = BindQueryMode::PRESERVE_THROWING_TLIST;
-				if (sub_q->commandType == CMD_SELECT &&
-					sub_q->setOperations == nullptr &&
-					!sub_q->hasAggs &&
-					!sub_q->hasWindowFuncs &&
-					sub_q->groupingSets == NIL &&
-					!sub_q->hasTargetSRFs &&
-					!sub_q->hasModifyingCTE &&
-					sub_q->havingQual == nullptr &&
-					sub_q->limitOffset == nullptr &&
-					sub_q->rowMarks == NIL &&
-					!pg_yaap_compat_query_has_group_rte(sub_q))
+				bool limit_simplifiable = true;
+				if (sub_q->limitCount != nullptr)
 				{
-					bool limit_simplifiable = true;
-					if (sub_q->limitCount != nullptr)
+					limit_simplifiable = false;
+					const ::Node *ln = sub_q->limitCount;
+					if (IsA(ln, RelabelType))
+						ln = reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(ln)->arg);
+					if (IsA(ln, FuncExpr))
 					{
-						limit_simplifiable = false;
-						const ::Node *ln = sub_q->limitCount;
-						if (IsA(ln, RelabelType))
-							ln = reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(ln)->arg);
-						if (IsA(ln, FuncExpr))
-						{
-							const auto *lfn = reinterpret_cast<const ::FuncExpr *>(ln);
-							if ((lfn->funcid == F_INT8_INT4 || lfn->funcid == F_INT8_INT2) &&
-								list_length(lfn->args) == 1)
-								ln = static_cast<const ::Node *>(linitial(lfn->args));
-						}
-						if (ln != nullptr && IsA(ln, Const))
-						{
-							const auto *lc = reinterpret_cast<const ::Const *>(ln);
-							if (lc->constisnull)
-								limit_simplifiable = true;
-							else if (lc->consttype == INT8OID)
-								limit_simplifiable = (DatumGetInt64(lc->constvalue) > 0);
-							else if (lc->consttype == INT4OID)
-								limit_simplifiable = (DatumGetInt32(lc->constvalue) > 0);
-							else if (lc->consttype == INT2OID)
-								limit_simplifiable = (DatumGetInt16(lc->constvalue) > 0);
-						}
+						const auto *lfn = reinterpret_cast<const ::FuncExpr *>(ln);
+						if ((lfn->funcid == F_INT8_INT4 || lfn->funcid == F_INT8_INT2) &&
+							list_length(lfn->args) == 1)
+							ln = static_cast<const ::Node *>(linitial(lfn->args));
 					}
-					if (limit_simplifiable)
-						sub_mode = BindQueryMode::SIMPLIFIED_EXISTS;
+					if (ln != nullptr && IsA(ln, Const))
+					{
+						const auto *lc = reinterpret_cast<const ::Const *>(ln);
+						if (lc->constisnull)
+							limit_simplifiable = true;
+						else if (lc->consttype == INT8OID)
+							limit_simplifiable = (DatumGetInt64(lc->constvalue) > 0);
+						else if (lc->consttype == INT4OID)
+							limit_simplifiable = (DatumGetInt32(lc->constvalue) > 0);
+						else if (lc->consttype == INT2OID)
+							limit_simplifiable = (DatumGetInt16(lc->constvalue) > 0);
+					}
 				}
+				if (limit_simplifiable)
+					sub_mode = BindQueryMode::SIMPLIFIED_EXISTS;
 			}
 			QueryBinder child(type_registry_, this);
 			child.cte_scopes_ = cte_scopes_;

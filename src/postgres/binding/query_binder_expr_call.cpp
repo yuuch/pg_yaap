@@ -3,7 +3,6 @@
 #include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/binding/query_binder_internal.hpp"
-#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
 
@@ -157,12 +156,9 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 	const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
 		pg_expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 
-	out_evaluated = true;
 	if (!folded_copy.eval_ok)
-	{
-		throw yaap::UnsupportedQueryException(
-			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
-	}
+		return nullptr;
+	out_evaluated = true;
 	if (!folded_copy.fits_128)
 	{
 		throw yaap::UnsupportedQueryException(
@@ -225,17 +221,13 @@ void
 QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   uint32_t func_oid,
 												   uint32_t result_type_oid,
-												   const ::List *args,
-												   bool delegate_eval_error)
+												   const ::List *args)
 {
-	const bool check_128 =
-		(pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT) &&
-		(static_cast<Oid>(result_type_oid) == NUMERICOID);
-	const bool check_immutable_eval = (in_values_expr_depth_ == 0);
-	if (pg_expr == nullptr ||
-		(!delegate_eval_error && !check_128 && !check_immutable_eval) ||
+	if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT ||
+		static_cast<Oid>(result_type_oid) != NUMERICOID ||
+		pg_expr == nullptr ||
 		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
-		!PgArgListIsAllConsts(args, /*allow_builtin_stable=*/(delegate_eval_error || check_128)))
+		!PgArgListIsAllConsts(args, /*allow_builtin_stable=*/true))
 	{
 		return;
 	}
@@ -245,70 +237,21 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	const bool is_immutable = (provol == PROVOLATILE_IMMUTABLE);
 	const bool is_builtin_stable =
 		(provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId);
-
-	bool allow_builtin_stable = false;
-	bool should_delegate_eval_err = false;
-	if (is_immutable && PgArgListIsAllConsts(args, /*allow_builtin_stable=*/false))
-	{
-		allow_builtin_stable = false;
-		should_delegate_eval_err = delegate_eval_error || check_immutable_eval;
-	}
-	else if ((delegate_eval_error || check_128) &&
-			 (is_immutable || is_builtin_stable) &&
-			 PgArgListIsAllConsts(args, /*allow_builtin_stable=*/true))
-	{
-		allow_builtin_stable = true;
-		should_delegate_eval_err = delegate_eval_error;
-	}
-	else
-	{
+	if (!is_immutable && !is_builtin_stable)
 		return;
-	}
+	const bool allow_builtin_stable =
+		!is_immutable || !PgArgListIsAllConsts(args, /*allow_builtin_stable=*/false);
 
 	const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
-		pg_expr, check_128, allow_builtin_stable, check_128);
+		pg_expr, /*allow_scale_round=*/true, allow_builtin_stable, /*check_numeric_128=*/true);
 	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
 	if (!folded.eval_ok)
-	{
-		if (should_delegate_eval_err)
-		{
-			throw yaap::UnsupportedQueryException(
-				"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
-		}
 		return;
-	}
 	if (!folded.fits_128)
 	{
 		throw yaap::UnsupportedQueryException(
 			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
 	}
-	std::vector<const ::Node *> subtree_nodes;
-	CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
-	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
-}
-
-void
-QueryBinder::VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid)
-{
-	if (pg_expr == nullptr ||
-		in_values_expr_depth_ > 0 ||
-		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
-		!PgNodeIsImmutableConstTree(pg_expr, /*allow_builtin_stable=*/false))
-	{
-		return;
-	}
-	const bool check_128 =
-		(pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT) &&
-		(static_cast<Oid>(result_type_oid) == NUMERICOID);
-	const FoldedPgConstCopy folded =
-		FoldAndCopyConstNodeInPgTry(pg_expr, check_128, /*allow_builtin_stable=*/false, check_128);
-	ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
-	if (!folded.eval_ok)
-		throw yaap::UnsupportedQueryException(
-			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
-	if (!folded.fits_128)
-		throw yaap::UnsupportedQueryException(
-			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
 	std::vector<const ::Node *> subtree_nodes;
 	CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
 	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
@@ -406,38 +349,6 @@ struct ProsupportSimplifyDepthGuard {
 	ProsupportSimplifyDepthGuard() noexcept { ++tls_prosupport_simplify_depth; }
 	~ProsupportSimplifyDepthGuard() noexcept { --tls_prosupport_simplify_depth; }
 };
-
-static bool
-VerifyPgOuterConstEvalAtBind(const ::Node *raw_expr,
-							 ErrorData **out_rethrow_edata) noexcept
-{
-	if (out_rethrow_edata != nullptr)
-		*out_rethrow_edata = nullptr;
-	if (raw_expr == nullptr || IsA(raw_expr, Const) || IsA(raw_expr, Var) || IsA(raw_expr, Param))
-		return true;
-
-	return RunInPgPlannerSandbox(
-		"yaap_outer_const_eval",
-		[raw_expr](MemoryContext /*saved_mcxt*/) {
-			(void) PgEvalConstExprReadOnly(raw_expr);
-		},
-		out_rethrow_edata);
-}
-
-namespace binder_detail {
-void
-EnsurePgOuterConstEvalValid(const ::Node *raw_expr)
-{
-	ErrorData *rethrow_edata = nullptr;
-	const bool ok = VerifyPgOuterConstEvalAtBind(raw_expr, &rethrow_edata);
-	if (rethrow_edata != nullptr)
-		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-	if (!ok)
-		throw yaap::UnsupportedQueryException(
-			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
-}
-
-}  // namespace binder_detail
 
 static bool
 TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
@@ -608,12 +519,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
 			if (simplified_node != nullptr)
 			{
-				if (IsA(simplified_node, Const))
-				{
-					ListCell *vlc = nullptr;
-					foreach(vlc, effective_args)
-						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
-				}
 				ProsupportSimplifyDepthGuard depth_guard;
 				return BindExpression(simplified_node);
 			}
@@ -717,9 +622,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		}
 		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
 		{
-			for (::Node *an : raw_fn_args)
-				EnsurePgOuterConstEvalValid(an);
-			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
 				SafeExprTypmod(pg_expr),
@@ -740,12 +642,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		}
 		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
 		{
-			for (size_t i = 0; i < raw_fn_args.size(); ++i)
-			{
-				if (!arg_slots[i])
-					EnsurePgOuterConstEvalValid(raw_fn_args[i]);
-			}
-			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
 				SafeExprTypmod(pg_expr),
@@ -762,20 +658,8 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				arg_slots[i] = BindExpression(raw_fn_args[i]);
 				if (!arg_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind FuncExpr argument");
-				if (IsPlanTimeNullBoundExpr(arg_slots[i].get()))
-					saw_plan_null_arg = true;
 			}
 			translated_args.push_back(std::move(arg_slots[i]));
-		}
-		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
-		{
-			NoteHostAdapterBound();
-			const LogicalType ret_lt = TypeBinder::BindType(
-				static_cast<uint32_t>(func->funcresulttype),
-				SafeExprTypmod(pg_expr),
-				static_cast<uint32_t>(func->funccollid),
-				type_registry_).logical_type;
-			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		auto bound_func_expr = FunctionBinder::BindFuncExpr(
@@ -795,7 +679,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		bool host_const_evaluated = false;
 		if (is_host_adapter)
 		{
-			NoteHostAdapterBound();
 			if (auto folded = TryFoldImmutableHostConstToExpr(
 					pg_expr, func->funcid, effective_args, bound_func_expr.get(), type_registry_, host_const_evaluated))
 			{
@@ -811,7 +694,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		if (!host_const_evaluated)
 		{
 			VerifyImmutableConstNumericFits128Bit(
-				pg_expr, func->funcid, func->funcresulttype, effective_args, is_host_adapter);
+				pg_expr, func->funcid, func->funcresulttype, effective_args);
 		}
 		return bound_func_expr;
 	}
@@ -848,12 +731,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
 			if (simplified_node != nullptr)
 			{
-				if (IsA(simplified_node, Const))
-				{
-					ListCell *vlc = nullptr;
-					foreach(vlc, op->args)
-						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
-				}
 				ProsupportSimplifyDepthGuard depth_guard;
 				return BindExpression(simplified_node);
 			}
@@ -885,9 +762,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		}
 		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
 		{
-			for (::Node *an : raw_op_args)
-				EnsurePgOuterConstEvalValid(an);
-			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(op->opresulttype),
 				SafeExprTypmod(pg_expr),
@@ -908,12 +782,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		}
 		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
 		{
-			for (size_t i = 0; i < raw_op_args.size(); ++i)
-			{
-				if (!op_slots[i])
-					EnsurePgOuterConstEvalValid(raw_op_args[i]);
-			}
-			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(op->opresulttype),
 				SafeExprTypmod(pg_expr),
@@ -930,20 +798,8 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				op_slots[i] = BindExpression(raw_op_args[i]);
 				if (!op_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind OpExpr argument");
-				if (IsPlanTimeNullBoundExpr(op_slots[i].get()))
-					saw_op_plan_null = true;
 			}
 			args.push_back(std::move(op_slots[i]));
-		}
-		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
-		{
-			NoteHostAdapterBound();
-			const LogicalType ret_lt = TypeBinder::BindType(
-				static_cast<uint32_t>(op->opresulttype),
-				SafeExprTypmod(pg_expr),
-				static_cast<uint32_t>(op->opcollid),
-				type_registry_).logical_type;
-			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		/* Fold built-in constant boolean comparisons cleanly at bind time via F_* OID. */
@@ -1087,7 +943,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		bool host_const_evaluated = false;
 		if (is_host_adapter)
 		{
-			NoteHostAdapterBound();
 			if (auto folded = TryFoldImmutableHostConstToExpr(
 					pg_expr, opfuncid, op->args, bound_op_expr.get(), type_registry_, host_const_evaluated))
 			{
@@ -1103,7 +958,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		if (!host_const_evaluated)
 		{
 			VerifyImmutableConstNumericFits128Bit(
-				pg_expr, opfuncid, op->opresulttype, op->args, is_host_adapter);
+				pg_expr, opfuncid, op->opresulttype, op->args);
 		}
 		return bound_op_expr;
 	}
@@ -1183,17 +1038,12 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 					pg_expr, allow_scale_round, /*allow_builtin_stable=*/false, allow_scale_round);
 				ScopedCopiedDatum datum_guard{
 					folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
-				if (!folded_copy.eval_ok)
-				{
-					throw yaap::UnsupportedQueryException(
-						"Immutable constant NullIfExpr raised plan-time evaluation error; delegating to PostgreSQL");
-				}
-				if (!folded_copy.fits_128)
+				if (folded_copy.eval_ok && !folded_copy.fits_128)
 				{
 					throw yaap::UnsupportedQueryException(
 						"Constant NUMERIC NullIfExpr result exceeds 128-bit fixed-point capacity");
 				}
-				if (folded_copy.got_const)
+				if (folded_copy.eval_ok && folded_copy.got_const)
 				{
 					std::vector<const ::Node *> subtree_nodes;
 					CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
@@ -1233,8 +1083,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
 			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && PgExprContainsVolatileReadOnly(raw_b); }))
 		{
-			EnsurePgOuterConstEvalValid(raw_b);
-			NoteHostAdapterBound();
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
@@ -1243,7 +1091,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
 		if (op_nonvol && IsPlanTimeNullBoundExpr(b.get()))
 		{
-			NoteHostAdapterBound();
 			if (reconcile_untyped)
 				ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 			return CastOrAdoptType(std::move(a), ret_lt, type_registry_);

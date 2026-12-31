@@ -612,7 +612,7 @@ check_zero_matches \
 
 check_zero_matches \
   "Retired PG-18 planner-emulation / eval-order / ACL-in-optimizer hacks must not be reintroduced in src/ (see AGENTS.md Invariant #8)" \
-  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl|HavingClauseBlocksWhereTransfer|SubtreeContainsVarsAboveLevel|FlattenPgAndConjuncts)\b' \
+  '\b(ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup|ShouldHoldRuntimeFoldedThrowingFilter|DummyGateChannels|WireInnerToOuterGateDependencies|PhysicalSubtreeHasPullupBarrier|IsPhysicalPlanTimePullUpEmpty|kExprSlice[A-Za-z0-9_]*|ComputeRangeSliceFlags|run_sliced_per_row|kPipelineFlagUnorderedLimit|StreamingSubtreeUnderUnorderedLimitMayThrow|ExprMayFoldToConstFalse|ChildNeedsWindowPullupBarrier|SubtreeHasBaseRelationForDummyPullup|skip_acl_checks|kFuncEnvDepNoExecAcl|ExprContainsNoExecAcl|ExprListHasNoExecAcl|SubtreeContainsNoExecAcl|HavingClauseBlocksWhereTransfer|SubtreeContainsVarsAboveLevel|FlattenPgAndConjuncts|pg_yaap_verify_plan_time_const_eval|VerifyImmutableConstExprNode|EnsurePgOuterConstEvalValid|VerifyPgOuterConstEvalAtBind|ProjectionGuardSpec|preserve_throwing_expressions|pinned_expression_indices|is_onetime_gate|preserve_targetlist_throwing_exprs_|ProjectionExprRefsThrowingWindow|IsOnetimeGateOperator|IsPhysicalExplicitOnetimeGate|IsOnetimeGateCrossProduct|PhysicalSubtreeMayThrow|need_outer_empty_gate_spool|IsPhysicalSubtreeNonThrowing|SubtreeUsesHostAdapterFunction|ExprUsesHostAdapterFunction|pg_yaap_compat_fold_notnull_nulltests|pg_yaap_compat_eval_const_folds_notnull_nulltest)\b' \
   --glob '*.{h,hpp,c,cpp}' \
   src/
 
@@ -642,12 +642,11 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and sandbox-copied pg_const_fold_probe.cpp / plan_time_validator.cpp" \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and sandbox-copied pg_const_fold_probe.cpp" \
   '\beval_const_expressions\s*\(' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/binding/pg_query_readonly.hpp' \
   --glob '!src/postgres/binding/pg_const_fold_probe.cpp' \
-  --glob '!src/postgres/binding/plan_time_validator.cpp' \
   src/
 
 check_zero_matches \
@@ -657,11 +656,19 @@ check_zero_matches \
 
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
-  local max_lines=350
+  local max_lines=220
   local line_count
   line_count="$(wc -l < "${target}" | tr -d ' ')"
   if [[ "${line_count}" -gt "${max_lines}" ]]; then
     echo "FAIL: ${target} has ${line_count} lines (budget <= ${max_lines}); do not turn plan_time_validator.cpp back into a PG planner emulator (see AGENTS.md Invariant #8)" >&2
+    return 1
+  fi
+  local probe_target="src/postgres/binding/pg_const_fold_probe.cpp"
+  local probe_max=920
+  local probe_count
+  probe_count="$(wc -l < "${probe_target}" | tr -d ' ')"
+  if [[ "${probe_count}" -gt "${probe_max}" ]]; then
+    echo "FAIL: ${probe_target} has ${probe_count} lines (budget <= ${probe_max}); do not migrate PG planner emulation into pg_const_fold_probe.cpp (see AGENTS.md Invariant #8)" >&2
     return 1
   fi
   return 0

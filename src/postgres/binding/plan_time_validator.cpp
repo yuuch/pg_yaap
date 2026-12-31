@@ -4,18 +4,13 @@ extern "C" {
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
-#include "optimizer/optimizer.h"
-#include "utils/elog.h"
 #include "utils/lsyscache.h"
-#include "utils/memutils.h"
 }
 
-#include <cstring>
 #include <unordered_set>
 
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/binding/plan_time_validator.h"
 
 /*
@@ -67,119 +62,6 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_flatten_permissions_walker, context);
 }
 
-typedef struct YaapConstEvalVerifyContext
-{
-	bool		eval_const_error;
-	bool		capture_rethrow;
-	ErrorData  *rethrow_edata;
-} YaapConstEvalVerifyContext;
-
-static void
-pg_yaap_eval_const_jointree_quals(Node *jtnode)
-{
-	if (jtnode == NULL)
-		return;
-	if (IsA(jtnode, FromExpr))
-	{
-		FromExpr   *fe = (FromExpr *) jtnode;
-		ListCell   *lc;
-
-		if (fe->quals != NULL)
-			fe->quals = eval_const_expressions(NULL, fe->quals);
-		foreach(lc, fe->fromlist)
-			pg_yaap_eval_const_jointree_quals((Node *) lfirst(lc));
-	}
-	else if (IsA(jtnode, JoinExpr))
-	{
-		JoinExpr   *je = (JoinExpr *) jtnode;
-
-		if (je->quals != NULL)
-			je->quals = eval_const_expressions(NULL, je->quals);
-		pg_yaap_eval_const_jointree_quals(je->larg);
-		pg_yaap_eval_const_jointree_quals(je->rarg);
-	}
-}
-
-static void
-pg_yaap_store_or_rethrow_const_eval_error(YaapConstEvalVerifyContext *ctx,
-                                          ErrorData *ed,
-                                          int fallback_sqlstate = ERRCODE_OUT_OF_MEMORY)
-{
-	if (!ctx->capture_rethrow)
-		yaap::postgres::ReThrowTopMemoryErrorData(ed, fallback_sqlstate);
-	if (ctx->rethrow_edata != NULL)
-		yaap::postgres::FreeCapturedErrorData(ctx->rethrow_edata);
-	ctx->rethrow_edata = ed;
-	ctx->eval_const_error = true;
-}
-
-static bool
-pg_yaap_verify_const_eval_walker(Node *node, void *context)
-{
-	YaapConstEvalVerifyContext *ctx = (YaapConstEvalVerifyContext *) context;
-
-	if (node == NULL)
-		return false;
-	if (IsA(node, Query))
-	{
-		Query	   *query = (Query *) node;
-		Query	   *qcopy = NULL;
-		ErrorData  *rethrow_edata = NULL;
-		MemoryContext volatile tmp_cxt = NULL;
-		volatile bool stop = false;
-
-		const bool ok = yaap::postgres::RunInPgPlannerSandbox(
-			"yaap_plan_const_eval",
-			[query, &qcopy](MemoryContext /*saved_mcxt*/) {
-				qcopy = static_cast<Query *>(copyObjectImpl(query));
-				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
-				if (qcopy->jointree != NULL)
-					pg_yaap_eval_const_jointree_quals((Node *) qcopy->jointree);
-				if (qcopy->havingQual != NULL)
-					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
-				if (qcopy->limitOffset != NULL)
-					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
-				if (qcopy->limitCount != NULL)
-					qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
-			},
-			&rethrow_edata,
-			const_cast<MemoryContext *>(&tmp_cxt));
-
-		if (!ok)
-		{
-			if (rethrow_edata != NULL)
-				pg_yaap_store_or_rethrow_const_eval_error(ctx, rethrow_edata);
-			ctx->eval_const_error = true;
-			return true;
-		}
-
-		MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-		PG_TRY();
-		{
-			stop = PG_YAAP_QUERY_TREE_WALKER(qcopy, pg_yaap_verify_const_eval_walker, context, 0);
-		}
-		PG_CATCH();
-		{
-			const int fallback_sqlstate = geterrcode();
-			ErrorData *walk_ed = yaap::postgres::CaptureErrorDataInOwnContext();
-			MemoryContextSwitchTo(saved_mcxt);
-			FlushErrorState();
-			if (tmp_cxt != NULL)
-			{
-				MemoryContextDelete(tmp_cxt);
-				tmp_cxt = NULL;
-			}
-			pg_yaap_store_or_rethrow_const_eval_error(ctx, walk_ed, fallback_sqlstate);
-			stop = true;
-		}
-		PG_END_TRY();
-		if (tmp_cxt != NULL)
-			MemoryContextDelete(tmp_cxt);
-		return stop;
-	}
-	return PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_verify_const_eval_walker, context);
-}
-
 extern "C" void
 pg_yaap_flatten_subquery_permissions(const Query *parse, PlannedStmt *result)
 {
@@ -188,35 +70,6 @@ pg_yaap_flatten_subquery_permissions(const Query *parse, PlannedStmt *result)
 	ctx.permInfos = pg_yaap_compat_plannedstmt_perminfos_ptr(result);
 	ctx.current_rteperminfos = NIL;
 	pg_yaap_flatten_permissions_walker(const_cast<Node *>(reinterpret_cast<const Node *>(parse)), &ctx);
-}
-
-extern "C" bool
-pg_yaap_verify_plan_time_const_eval(const Query *parse, ErrorData **out_rethrow_edata)
-{
-	YaapConstEvalVerifyContext ctx{};
-	if (out_rethrow_edata != NULL)
-		*out_rethrow_edata = NULL;
-	if (parse == NULL)
-		return true;
-	ctx.capture_rethrow = (out_rethrow_edata != NULL);
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	PG_TRY();
-	{
-		(void) pg_yaap_verify_const_eval_walker(
-			const_cast<Node *>(reinterpret_cast<const Node *>(parse)), &ctx);
-	}
-	PG_CATCH();
-	{
-		const int fallback_sqlstate = geterrcode();
-		ErrorData *ed = yaap::postgres::CaptureErrorDataInOwnContext();
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		pg_yaap_store_or_rethrow_const_eval_error(&ctx, ed, fallback_sqlstate);
-	}
-	PG_END_TRY();
-	if (ctx.rethrow_edata != NULL && out_rethrow_edata != NULL)
-		*out_rethrow_edata = ctx.rethrow_edata;
-	return !ctx.eval_const_error;
 }
 
 namespace yaap::postgres {

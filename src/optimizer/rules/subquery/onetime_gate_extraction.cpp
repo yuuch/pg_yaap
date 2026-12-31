@@ -165,8 +165,7 @@ OnetimeGateExtraction::AttachDummyOnetimeGate(
 										   /*allow_single_join_if_at_most_one=*/true))
 		{
 			ForceSubtreeScansEmpty(base_plan.get(),
-								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/true);
+								   /*preserve_limit_barrier=*/false);
 			return base_plan;
 		}
 	}
@@ -190,15 +189,13 @@ OnetimeGateExtraction::AttachDummyOnetimeGate(
 	{
 		ForceSubtreeScansEmpty(
 			base_plan.get(),
-			/*preserve_limit_barrier=*/false,
-			/*clear_onetime_gates=*/true);
+			/*preserve_limit_barrier=*/false);
 		if (IsSubplanGuaranteedNonThrowing(
 				gate_plan.get(), /*allow_single_join_if_at_most_one=*/true))
 		{
 			ForceSubtreeScansEmpty(
 				gate_plan.get(),
-				/*preserve_limit_barrier=*/false,
-				/*clear_onetime_gates=*/true);
+				/*preserve_limit_barrier=*/false);
 			gate_plan->estimated_cardinality = 0;
 		}
 	}
@@ -220,7 +217,6 @@ OnetimeGateExtraction::ExtractFromFilterOverProjection(
 	auto projection_plan = std::move(filter_plan->children[0]);
 	auto *projection = static_cast<LogicalProjection *>(projection_plan.get());
 	if (projection->children.size() != 1 || !projection->children[0] ||
-		projection->guards.BlocksFilterPushdown() ||
 		ExprListHasConstFalseOrNull(filter->expressions))
 	{
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));

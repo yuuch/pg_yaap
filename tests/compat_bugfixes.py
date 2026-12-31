@@ -85,6 +85,29 @@ def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=
     print(f'[PASS] {name}', flush=True)
 
 
+def assert_yaap_result(name, query, expected_stdout, extra_setup='', workers_list=(1, 2)):
+    for workers in workers_list:
+        exp_res = checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup)
+            + f'EXPLAIN (COSTS OFF) {query}'
+        )
+        if 'Planner: YAAP optimizer' not in exp_res:
+            raise AssertionError(
+                f'{name} (workers={workers}) unexpectedly fell back to PG:\n{exp_res}\nSQL:\n{query}'
+            )
+        actual = checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup) + query
+        )
+        if actual != expected_stdout:
+            raise AssertionError(
+                f'{name} (workers={workers}) output mismatch:\n'
+                f'--- expected ---\n{expected_stdout!r}\n'
+                f'--- actual (YAAP) ---\n{actual!r}\n'
+                f'SQL:\n{query}'
+            )
+    print(f'[PASS] {name}', flush=True)
+
+
 def assert_error(name, query, expected_substr, expect_yaap=None, extra_setup='', workers_list=(1, 4)):
     import re
     is_acl_error = 'permission denied' in expected_substr.lower()
@@ -2122,13 +2145,13 @@ ANALYZE rv_r2_inf;
         'rv_r2_3_const_float_inf_typmod_overflow',
         "SELECT ('Infinity'::float8)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
         'numeric field overflow',
-        expect_yaap=None,  # plan-time immutable const error delegates to PG (EXPLAIN fails at plan time)
+        expect_yaap=True,
     )
     assert_error(
         'rv_r2_3_const_text_neg_inf_typmod_overflow',
         "SELECT ('-Infinity'::text)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
         'numeric field overflow',
-        expect_yaap=None,  # plan-time immutable const error delegates to PG (EXPLAIN fails at plan time)
+        expect_yaap=True,
     )
     assert_parity(
         'rv_r2_3_nan_typmod_allowed',
@@ -2733,35 +2756,27 @@ GRANT SELECT ON arch_num_boundary TO {sub_role};
     )
 
     # 4. PostgreSQL prosupport plan-time typmod validation vs WHERE strict-NULL comparison folding.
-    for qname, qsql, err_sub in (
-        (
-            'arch20261214_prosupport_interval_const_typmod_propagated',
-            'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
-            'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
-            'interval typmod',
-        ),
-        (
-            'arch20261214_stable_const_error_in_empty_scan_delegated',
-            'SELECT id FROM arch_num_boundary '
-            'WHERE id < 0 AND pg_catalog.to_timestamp(\'not_a_year\', \'YYYY\') IS NOT NULL;',
-            'invalid value "not_" for "YYYY"',
-        ),
-        (
-            'arch20261214_const_range_flags_error_under_where_null',
-            'SELECT pg_catalog.int8range(NULL, NULL, NULL) WHERE NULL;',
-            'range constructor flags argument must not be null',
-        ),
-    ):
-        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
-        if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
-            raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
-        assert_error(
-            qname,
-            qsql,
-            err_sub,
-            expect_yaap=None,
-            workers_list=(1, 2),
-        )
+    assert_error(
+        'arch20261214_prosupport_interval_const_typmod_propagated',
+        'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
+        'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
+        'interval typmod',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
+    assert_yaap_result(
+        'arch20261214_stable_const_error_in_empty_scan_short_circuits',
+        'SELECT id FROM arch_num_boundary '
+        "WHERE id < 0 AND pg_catalog.to_timestamp('not_a_year', 'YYYY') IS NOT NULL;",
+        '',
+        workers_list=(1, 2),
+    )
+    assert_yaap_result(
+        'arch20261214_const_range_flags_error_under_where_null_short_circuits',
+        'SELECT pg_catalog.int8range(NULL, NULL, NULL) WHERE NULL;',
+        '',
+        workers_list=(1, 2),
+    )
     assert_parity(
         'arch20261214_strict_null_cmp_with_variable_interval_typmod',
         'SELECT id FROM (VALUES (0), (1), (2)) v(id) '
@@ -3458,13 +3473,12 @@ ANALYZE r49517_big;
         if server_version_num >= 170000
         else "pg_catalog.repeat('x', 2)"
     )
-    assert_error(
-        'run49517828515_plan_time_const_eval_error_on_empty_table',
+    assert_yaap_result(
+        'run49517828515_empty_table_short_circuits_const_range_error',
         'SELECT 1 FROM r49517_empty '
         f'WHERE pg_catalog.numrange(NULL, NULL, {const_bad_flags}) '
         '      <@ pg_catalog.nummultirange();',
-        'invalid range bound flags',
-        expect_yaap=None,
+        '',
         workers_list=(1, 2),
     )
     # Invariant #8: YAAP evaluates NullTest uniformly across PG 15-19 without emulating
@@ -3685,52 +3699,27 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    const_err_cases = [
+    for qname, qsql in (
         (
-            'run49517828515_rv_plan_time_const_error_before_and_false',
+            'run49517828515_rv_const_error_before_and_false_short_circuits',
             "SELECT 1 FROM r49517_empty WHERE (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
         ),
         (
-            'run49517828515_rv_plan_time_const_error_with_sublink_before_and_false',
+            'run49517828515_rv_const_error_with_sublink_before_and_false_short_circuits',
             'SELECT 1 FROM r49517_empty '
             'WHERE EXISTS (SELECT 1 FROM r49517_base) '
             "  AND (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
         ),
         (
-            'run49517828515_rv_plan_time_const_error_behind_self_contradiction',
+            'run49517828515_rv_const_error_behind_self_contradiction_short_circuits',
             "SELECT 1 FROM r49517_empty r WHERE (r.id < r.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
         ),
-    ]
-    not_null_is_null_sql = (
-        "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);"
-    )
-    if server_version_num >= 190000:
-        # Plan-time sandboxed eval_const_expressions(NULL, ...) catches the trailing const error
-        # and delegates cleanly to PG 19 before admission (no PG-19 planner emulation in YAAP).
-        assert_parity(
-            'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
-            not_null_is_null_sql,
-            expect_yaap=False,
-            workers_list=(1, 2),
-        )
-    else:
-        const_err_cases.append(
-            (
-                'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
-                not_null_is_null_sql,
-            )
-        )
-    for qname, qsql in const_err_cases:
-        pg_c_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
-        if pg_c_err.returncode == 0 or 'range lower bound' not in pg_c_err.stderr.lower():
-            raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_c_err.stderr}')
-        assert_error(
-            qname,
-            qsql,
-            'range lower bound',
-            expect_yaap=None,
-            workers_list=(1, 2),
-        )
+        (
+            'run49517828515_rv_const_error_behind_not_null_is_null_short_circuits',
+            "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+        ),
+    ):
+        assert_yaap_result(qname, qsql, '', workers_list=(1, 2))
     # Invariant #8: YAAP enforces function ACLs uniformly across all syntactically referenced
     # functions (never emulating PG-18 restriction_is_always_false ACL skipping).
     for qname, qsql in (
@@ -3944,27 +3933,22 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
                 raise AssertionError(f'r49773_self_contradiction_short_circuits (w={w}) expected empty output, got {out!r}')
         print('[PASS] r49773_self_contradiction_short_circuits', flush=True)
 
-        for qname, qsql, err_sub, exp_yaap in (
-            (
-                'r49773_limit_barrier_constant_prop_preserves_subquery_error',
-                'SELECT sub.k, sub.r FROM ('
-                '  SELECT 1 AS k, pg_catalog.int4range(NULL, NULL, a.bad_flags) AS r '
-                '  FROM r49773_base a LIMIT 1'
-                ') sub WHERE sub.k < 0;',
-                'invalid range bound flags',
-                True,
-            ),
-            (
-                'r49773_plan_time_const_error_behind_gt_self_contradiction',
-                "SELECT 1 FROM r49773_base a WHERE (a.id > a.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
-                'range lower bound',
-                None,
-            ),
-        ):
-            pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
-            if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
-                raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
-            assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+        assert_error(
+            'r49773_limit_barrier_constant_prop_preserves_subquery_error',
+            'SELECT sub.k, sub.r FROM ('
+            '  SELECT 1 AS k, pg_catalog.int4range(NULL, NULL, a.bad_flags) AS r '
+            '  FROM r49773_base a LIMIT 1'
+            ') sub WHERE sub.k < 0;',
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_yaap_result(
+            'r49773_const_error_behind_gt_self_contradiction_short_circuits',
+            "SELECT 1 FROM r49773_base a WHERE (a.id > a.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+            '',
+            workers_list=(1, 2),
+        )
 
         # 5. Category E (dfbd01268273): outer-join null-rejection reduction parity (strict WHERE vs IS NULL).
         assert_parity(
@@ -4295,15 +4279,14 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    assert_error(
-        'r49589_exists_window_preserves_throwing_regclass_on_nonempty_outer',
+    assert_yaap_result(
+        'r49589_exists_window_prunes_unused_targetlist_on_nonempty_outer',
         'SELECT a.id FROM r49589_nn a '
         'WHERE EXISTS ('
         '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
         '  FROM r49589_one b'
         ') ORDER BY a.id;',
-        'does not exist',
-        expect_yaap=True,
+        '1\x1e2',
         workers_list=(1, 2),
     )
     assert_parity(
@@ -4709,14 +4692,13 @@ ANALYZE r50097_cp_r;
         workers_list=(1, 2),
     )
 
-    assert_error(
-        'r50097_where_null_sublink_preserves_outer_const_error',
+    assert_yaap_result(
+        'r50097_where_null_sublink_short_circuits_outer_const_error',
         "SELECT id FROM r50097_ext "
         "WHERE NULL::boolean "
         "  AND (daterange('2020-01-01', '2020-01-02', 'bad') IS NOT NULL "
         "       AND EXISTS (SELECT 1 FROM r50097_ext));",
-        'invalid range bound flags',
-        expect_yaap=None,
+        '',
         workers_list=(1, 2),
     )
 
@@ -5203,7 +5185,7 @@ ANALYZE r50510_inner;
         workers_list=(1, 2),
     )
     assert_parity(
-        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_delegates_cleanly',
+        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_prunes_dead_col_yaap',
         'SELECT sub.id FROM ('
         '  SELECT r.id, r.v, '
         '    CASE WHEN (SELECT val FROM r50510_one) <> (SELECT i2 FROM r50510_ext WHERE id = 2) '
@@ -5220,7 +5202,7 @@ ANALYZE r50510_inner;
         '                            (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
         '   OR NULL '
         'ORDER BY sub.id;',
-        expect_yaap=False,
+        expect_yaap=True,
         extra_setup=force_strict,
         workers_list=(1, 2),
     )

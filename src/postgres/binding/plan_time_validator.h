@@ -11,7 +11,6 @@ extern "C" {
 #include "utils/elog.h"
 
 void pg_yaap_flatten_subquery_permissions(const Query *parse, PlannedStmt *result);
-bool pg_yaap_verify_plan_time_const_eval(const Query *parse, ErrorData **out_rethrow_edata);
 
 #ifdef __cplusplus
 }
