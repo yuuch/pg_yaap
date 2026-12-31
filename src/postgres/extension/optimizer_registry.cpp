@@ -371,8 +371,6 @@ TryBuildOptimizerPlanCpp(const Query *parse,
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
-		if (cap.used_live_heap_sample)
-			host_meta.transient_plan = true;
 		MemoryContext plan_cache_mcxt = GetOptimizerPlanCacheMemoryContext();
 		plan_cache_reset_guard.active = true;
 		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
@@ -757,22 +755,6 @@ pg_yaap_check_optimizer_plan_acls(uint64 plan_id)
 		if (registered != nullptr)
 			yaap::postgres::CheckHostFunctionExecuteAcls(registered->host_meta.acl_check_func_oids);
 	});
-}
-
-bool
-pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
-{
-	if (plan_id == 0)
-		return false;
-	try
-	{
-		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
-		return registered != nullptr && registered->host_meta.transient_plan;
-	}
-	catch (...)
-	{
-		return false;
-	}
 }
 
 double

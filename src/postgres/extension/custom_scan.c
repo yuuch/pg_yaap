@@ -467,7 +467,7 @@ pg_yaap_build_plannedstmt(const Query *parse, uint64 plan_id)
 	result->hasReturning = (parse->returningList != NIL);
 	result->hasModifyingCTE = parse->hasModifyingCTE;
 	result->canSetTag = parse->canSetTag;
-	result->transientPlan = pg_yaap_optimizer_plan_is_transient(plan_id);
+	result->transientPlan = false;
 	result->dependsOnRole = false;
 	result->parallelModeNeeded = false;
 	result->jitFlags = PGJIT_NONE;

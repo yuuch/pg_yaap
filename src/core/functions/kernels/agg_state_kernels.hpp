@@ -1125,6 +1125,253 @@ struct WelfordStddevStateOps {
 		return true;
 	}
 
+	static inline bool
+	DivModU512ByU16(uint64_t v[8], uint16_t d, uint16_t &rem_out) noexcept
+	{
+		uint64_t rem = 0;
+		bool nonzero = false;
+		for (int i = 7; i >= 0; --i)
+		{
+			const unsigned __int128 cur = (static_cast<unsigned __int128>(rem) << 64) | v[i];
+			const uint64_t q = static_cast<uint64_t>(cur / d);
+			rem = static_cast<uint64_t>(cur % d);
+			v[i] = q;
+			if (q != 0)
+				nonzero = true;
+		}
+		rem_out = static_cast<uint16_t>(rem);
+		return nonzero;
+	}
+
+	static inline bool
+	EncodeU512ToVarNumericShort(const uint64_t q_in[8],
+								int dscale,
+								uint8_t out_buf[64],
+								uint32_t &out_len) noexcept
+	{
+		if (dscale < 0 || dscale > 63)
+			return false;
+		uint64_t tmp[8];
+		std::memcpy(tmp, q_in, sizeof(tmp));
+		const int padded_scale = ((dscale + 3) / 4) * 4;
+		const int pad = padded_scale - dscale;
+		if (pad > 0 && MulU512ByPow10(tmp, pad))
+			return false;
+
+		int16_t rev_digits[40];
+		int ndigits = 0;
+		while (true)
+		{
+			bool any = false;
+			for (int i = 0; i < 8; ++i)
+			{
+				if (tmp[i] != 0)
+				{
+					any = true;
+					break;
+				}
+			}
+			if (!any)
+				break;
+			if (ndigits >= 30)
+				return false;
+			uint16_t rem = 0;
+			(void)DivModU512ByU16(tmp, 10000u, rem);
+			rev_digits[ndigits++] = static_cast<int16_t>(rem);
+		}
+
+		if (ndigits == 0)
+		{
+			const uint16_t hdr = static_cast<uint16_t>(
+				0x8000u | ((static_cast<uint16_t>(dscale) & 0x3Fu) << 7));
+			std::memcpy(out_buf, &hdr, sizeof(hdr));
+			out_len = sizeof(hdr);
+			return true;
+		}
+
+		int16_t digits[40];
+		for (int i = 0; i < ndigits; ++i)
+			digits[i] = rev_digits[ndigits - 1 - i];
+
+		const int weight = ndigits - 1 - (padded_scale / 4);
+		if (weight < -64 || weight > 63)
+			return false;
+		while (ndigits > 0 && digits[ndigits - 1] == 0)
+			--ndigits;
+
+		const uint16_t hdr = static_cast<uint16_t>(
+			0x8000u |
+			((static_cast<uint16_t>(dscale) & 0x3Fu) << 7) |
+			(static_cast<uint16_t>(weight) & 0x7Fu));
+		std::memcpy(out_buf, &hdr, sizeof(hdr));
+		if (ndigits > 0)
+			std::memcpy(out_buf + sizeof(hdr), digits, static_cast<size_t>(ndigits) * sizeof(int16_t));
+		out_len = static_cast<uint32_t>(sizeof(hdr) + static_cast<size_t>(ndigits) * sizeof(int16_t));
+		return true;
+	}
+
+	/*
+	 * Overflow-free exact variance finalizer emitting PG's detoasted VarNumeric
+	 * short-header wire format directly from the O(1) 256-bit sum_x2 accumulator.
+	 * Handles the full int64_t domain (including INT64_MIN..INT64_MAX) with
+	 * exact round-half-up division and PG-compatible display scale selection.
+	 */
+	[[nodiscard]] static inline bool
+	FinalizeVarNumeric(const uint8_t *state,
+					   int16_t in_scale,
+					   bool is_sample,
+					   bool &out_has_val,
+					   uint8_t out_buf[64],
+					   uint32_t &out_len) noexcept
+	{
+		const int64_t count = detail::ReadI64(state);
+		const uint64_t flags = detail::ReadU64(state + 24);
+		if (count == 0 || (is_sample && count < 2))
+		{
+			out_has_val = false;
+			out_len = 0;
+			return true;
+		}
+		out_has_val = true;
+		if ((flags & kFlagHasSpecial) != 0)
+		{
+			/* Canonical PG numeric NaN short header (0xC000). */
+			const uint16_t nan_hdr = 0xC000u;
+			std::memcpy(out_buf, &nan_hdr, sizeof(nan_hdr));
+			out_len = sizeof(nan_hdr);
+			return true;
+		}
+		if ((flags & kFlagExactDisabled) != 0)
+			return false;
+
+		const uint64_t n = static_cast<uint64_t>(count);
+		const NumericWideInt sum_x = detail::ReadWide(state + 32);
+		uint64_t sum_x2[4];
+		std::memcpy(sum_x2, state + 48, sizeof(sum_x2));
+
+		/* num = n * sum_x2 - sum_x^2 (guaranteed >= 0 by Cauchy-Schwarz). */
+		uint64_t num[8]{};
+		unsigned __int128 carry = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const unsigned __int128 p =
+				static_cast<unsigned __int128>(sum_x2[i]) * n + carry;
+			num[i] = static_cast<uint64_t>(p);
+			carry = p >> 64;
+		}
+		num[4] = static_cast<uint64_t>(carry);
+
+		uint64_t sx_sq[4];
+		SquareU128ToU256(AbsU128(sum_x), sx_sq);
+		uint64_t borrow = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const uint64_t a = num[i];
+			const uint64_t b = sx_sq[i];
+			num[i] = a - b - borrow;
+			borrow = (a < b) || (borrow && a == b) ? 1ULL : 0ULL;
+		}
+		if (num[4] < borrow)
+			return false;
+		num[4] -= borrow;
+
+		bool num_is_zero = true;
+		for (int i = 0; i < 8; ++i)
+		{
+			if (num[i] != 0)
+			{
+				num_is_zero = false;
+				break;
+			}
+		}
+		if (num_is_zero)
+		{
+			const uint64_t zero[8]{};
+			return EncodeU512ToVarNumericShort(zero, 0, out_buf, out_len);
+		}
+
+		const unsigned __int128 denom_u128 =
+			static_cast<unsigned __int128>(n) *
+			static_cast<unsigned __int128>(is_sample ? (n - 1u) : n);
+		uint64_t den[8]{};
+		den[0] = static_cast<uint64_t>(denom_u128);
+		den[1] = static_cast<uint64_t>(denom_u128 >> 64);
+
+		auto base10000_info = [](const uint64_t val[8], int &out_weight, int &out_first) noexcept {
+			uint64_t t[8];
+			std::memcpy(t, val, sizeof(t));
+			int nd = 0;
+			uint16_t last_d = 0;
+			while (true)
+			{
+				uint16_t rem = 0;
+				const bool more = DivModU512ByU16(t, 10000u, rem);
+				last_d = rem;
+				++nd;
+				if (!more)
+					break;
+			}
+			out_weight = nd - 1;
+			out_first = static_cast<int>(last_d);
+		};
+
+		/* Match PostgreSQL select_div_scale(num, den) for integer variance:
+		 * keep >= 16 significant digits (clamped to [0, 40]), dscale = 0 when
+		 * the integer part already has >= 16 digits. */
+		int w1 = 0, d1 = 0, w2 = 0, d2 = 0;
+		base10000_info(num, w1, d1);
+		base10000_info(den, w2, d2);
+		auto sig_digits = [](int w, int d) noexcept -> int {
+			int len = (d >= 1000) ? 4 : (d >= 100 ? 3 : (d >= 10 ? 2 : 1));
+			return w * 4 + len;
+		};
+		const int sweight_digits = sig_digits(w1, d1) - sig_digits(w2, d2);
+		int dscale = (sweight_digits >= 16) ? 0 : (20 - sweight_digits);
+		if (dscale < 0)
+			dscale = 0;
+		if (dscale > 40)
+			dscale = 40;
+
+		const int exp10 = dscale - 2 * static_cast<int>(in_scale);
+		if (exp10 > 0)
+		{
+			if (MulU512ByPow10(num, exp10))
+				return false;
+		}
+		else if (exp10 < 0)
+		{
+			if (MulU512ByPow10(den, -exp10))
+				return false;
+		}
+
+		uint64_t q[8]{};
+		uint64_t rem[8]{};
+		DivModU512(num, den, q, rem);
+
+		/* Round half-up: 2 * rem >= den. */
+		uint64_t rem2[8]{};
+		uint64_t rcarry = 0;
+		for (int i = 0; i < 8; ++i)
+		{
+			const uint64_t next_c = rem[i] >> 63;
+			rem2[i] = (rem[i] << 1) | rcarry;
+			rcarry = next_c;
+		}
+		if (rcarry != 0 || CmpLimbs(rem2, den, 8) >= 0)
+		{
+			uint64_t c = 1;
+			for (int i = 0; i < 8 && c != 0; ++i)
+			{
+				q[i] += c;
+				c = (q[i] == 0) ? 1ULL : 0ULL;
+			}
+			if (c != 0)
+				return false;
+		}
+
+		return EncodeU512ToVarNumericShort(q, dscale, out_buf, out_len);
+	}
+
 	static inline void
 	FinalizeScaledSampleStddev(const uint8_t *state,
 							   int64_t scale_factor,

@@ -3125,10 +3125,10 @@ $$;
         workers_list=(1,),
     )
     assert_parity(
-        'run49334757102_extreme_bigint_variance_delegates_to_pg',
+        'run49334757102_extreme_bigint_variance_executes_on_yaap',
         'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2), '
         'round(stddev_pop(v_big), 2), round(stddev_samp(v_big), 2) FROM arch2_extreme_i8;',
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
 
@@ -3239,17 +3239,17 @@ ANALYZE pr81_part_small;
         workers_list=(1, 2),
     )
     assert_parity(
-        'pr81_extreme_bigint_unanalyzed_delegates_to_pg',
+        'pr81_extreme_bigint_unanalyzed_stays_yaap',
         'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) '
         'FROM pr81_extreme_i8_unanalyzed;',
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     assert_parity(
-        'pr81_part_parent_only_analyze_extreme_bigint_delegates_to_pg',
+        'pr81_part_parent_only_analyze_extreme_bigint_stays_yaap',
         'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) '
         'FROM pr81_part_extreme;',
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     assert_parity(
@@ -3272,12 +3272,13 @@ ANALYZE pr81_part_small;
         raise AssertionError(f'pr81_temp_unanalyzed_extreme_bigint mismatch:\nPG={pg_tmp}\nYAAP={yaap_tmp}')
     print('[PASS] pr81_temp_unanalyzed_extreme_bigint_parity', flush=True)
 
-    # 1C: Non-TABLE_SCAN BIGINT lineage across VALUES, UNION ALL, and inner GROUP BY / MAX / SUM.
+    # 1C: Non-TABLE_SCAN BIGINT variance across VALUES, UNION ALL, and inner GROUP BY / MAX / SUM
+    #     executes natively on YAAP via the O(1) 256-bit VarNumeric accumulator.
     assert_parity(
-        'pr81_values_extreme_bigint_variance_delegates_to_pg',
+        'pr81_values_extreme_bigint_variance_stays_yaap',
         'SELECT round(var_pop(v), 2), round(var_samp(v), 2) '
         "FROM (VALUES ('-9223372036854775808'::bigint), (9223372036854775807::bigint)) t(v);",
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     assert_parity(
@@ -3288,13 +3289,13 @@ ANALYZE pr81_part_small;
         workers_list=(1, 2),
     )
     assert_parity(
-        'pr81_union_all_extreme_bigint_variance_delegates_to_pg',
+        'pr81_union_all_extreme_bigint_variance_stays_yaap',
         'SELECT round(var_pop(v), 2) FROM ('
         '  SELECT v_small AS v FROM pr81_part_small '
         '  UNION ALL '
         '  SELECT v_big AS v FROM arch2_extreme_i8'
         ') u;',
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     assert_parity(
@@ -3308,11 +3309,11 @@ ANALYZE pr81_part_small;
         workers_list=(1, 2),
     )
     assert_parity(
-        'pr81_inner_agg_max_extreme_bigint_variance_delegates_to_pg',
+        'pr81_inner_agg_max_extreme_bigint_variance_stays_yaap',
         'SELECT round(var_pop(m), 2) FROM ('
         '  SELECT id, max(v_big) AS m FROM arch2_extreme_i8 GROUP BY id'
         ') g;',
-        expect_yaap=False,
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     assert_parity(

@@ -33,70 +33,6 @@ Reject(std::string msg)
 	return CapabilityValidationResult{false, std::move(msg)};
 }
 
-bool
-TableScanColExceedsCapHost(const yaap::PhysicalTableScan &scan,
-                           size_t col_idx,
-                           int64_t cap,
-                           void *ctx)
-{
-	bool &used_live_sample = *static_cast<bool *>(ctx);
-	if (!scan.is_partitioned)
-	{
-		const Oid relid = static_cast<Oid>(scan.relid);
-		const AttrNumber attno = static_cast<AttrNumber>(col_idx + 1);
-		if (!OidIsValid(relid))
-			return true;
-		bool found_stats = false;
-		if (PgStatsProvider::RelAttrBigintExceedsCap(
-				static_cast<uint32_t>(relid), attno, false, cap, found_stats))
-			return true;
-		if (!found_stats)
-		{
-			const bool exceeds = PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(
-				static_cast<uint32_t>(relid), attno, cap);
-			if (!exceeds)
-				used_live_sample = true;
-			return exceeds;
-		}
-		return false;
-	}
-
-	if (scan.partitions.empty())
-		return false;
-
-	bool found_parent_stats = false;
-	const Oid parent_oid = static_cast<Oid>(scan.relid);
-	if (OidIsValid(parent_oid))
-	{
-		if (PgStatsProvider::RelAttrBigintExceedsCap(
-				static_cast<uint32_t>(parent_oid), static_cast<int16_t>(col_idx + 1), true, cap, found_parent_stats))
-			return true;
-	}
-	for (const auto &leaf : scan.partitions)
-	{
-		const Oid leaf_oid = static_cast<Oid>(leaf.relid);
-		if (!OidIsValid(leaf_oid) ||
-		    col_idx >= leaf.parent_to_leaf_attno.size() ||
-		    leaf.parent_to_leaf_attno[col_idx] <= 0)
-		{
-			return true;
-		}
-		const AttrNumber leaf_att = static_cast<AttrNumber>(leaf.parent_to_leaf_attno[col_idx]);
-		bool found_leaf_stats = false;
-		if (PgStatsProvider::RelAttrBigintExceedsCap(
-				static_cast<uint32_t>(leaf_oid), leaf_att, false, cap, found_leaf_stats))
-			return true;
-		if (!found_leaf_stats && !found_parent_stats)
-		{
-			if (PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(
-					static_cast<uint32_t>(leaf_oid), leaf_att, cap))
-				return true;
-			used_live_sample = true;
-		}
-	}
-	return false;
-}
-
 CapabilityValidationResult
 ValidateExprPgProsupport(const yaap::Expression *expr)
 {
@@ -338,17 +274,11 @@ ValidatePgHostBindingsNode(const yaap::PhysicalOperator &op, const TypeRegistry 
 CapabilityValidationResult
 PlanCapabilityValidator::Validate(const yaap::PhysicalPlan &plan)
 {
-	bool used_live_sample = false;
-	const auto phys_cap = yaap::PhysicalCapabilityValidator::Validate(
-		plan, &TableScanColExceedsCapHost, &used_live_sample);
+	const auto phys_cap = yaap::PhysicalCapabilityValidator::Validate(plan);
 	if (!phys_cap.supported)
-		return CapabilityValidationResult{false, phys_cap.reason, false};
+		return CapabilityValidationResult{false, phys_cap.reason};
 
-	auto host_cap = ValidatePgHostBindingsNode(*plan.root, plan.type_registry);
-	if (!host_cap.supported)
-		return host_cap;
-	host_cap.used_live_heap_sample = used_live_sample;
-	return host_cap;
+	return ValidatePgHostBindingsNode(*plan.root, plan.type_registry);
 }
 
 }  // namespace yaap::postgres

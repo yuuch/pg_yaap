@@ -515,6 +515,19 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	{
 		if (has_arg2)
 			return false;
+		if (agg->return_type.id == LogicalTypeId::VARNUMERIC &&
+			compiled.type.id == LogicalTypeId::BIGINT &&
+			(agg->bound_agg.IsVarSamp() || agg->bound_agg.IsVarPop()))
+		{
+			/* Use O(1) 256-bit WelfordStddevStateOps emitting VarNumeric wire bytes
+			 * directly instead of buffering all rows via LIST_AGG. */
+			out.kind = agg->bound_agg.IsVarSamp() ? TdcAggKind::VAR_SAMP : TdcAggKind::VAR_POP;
+			out.input_numeric_scale = 0;
+			out.numeric_scale = 16;
+			out.out_type = LogicalType::VarNumeric();
+			out.output_phys = PhysicalType::VAR_BYTES;
+			return true;
+		}
 		if (agg->return_type.id == LogicalTypeId::VARNUMERIC ||
 			compiled.type.id == LogicalTypeId::VARNUMERIC)
 		{
@@ -765,7 +778,8 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 			case TdcAggKind::STDDEV_POP:
 			case TdcAggKind::VAR_SAMP:
 			case TdcAggKind::VAR_POP:
-				if (!MapLogicalTypeToColumnSchema(
+				if (out_lt.id != LogicalTypeId::VARNUMERIC &&
+					!MapLogicalTypeToColumnSchema(
 						LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i])),
 						reg, out_slot, 0, cs))
 					return false;
