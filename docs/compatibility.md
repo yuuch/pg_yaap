@@ -2,7 +2,7 @@
 
 > Back to [README](../README.md)
 
-pg_yaap is experimental software, built for analytical `SELECT` workloads on native PostgreSQL heap tables. It does not replace PostgreSQL's storage, transaction, or security infrastructure. Documented tests cover PostgreSQL 18.3 and 18.7; not every 18.x patch release has been validated.
+pg_yaap is experimental software, built for analytical `SELECT` workloads on native PostgreSQL heap tables across **PostgreSQL 15–19** from a single source tree. It does not replace PostgreSQL's storage, transaction, or security infrastructure. CI covers PostgreSQL 15–19 (with prebuilt Linux tarballs for PG 15–19 on `x86_64` and `aarch64`, and PostgreSQL 19 as the default Docker/primary CI version); documented benchmark runs also cover PostgreSQL 18.3 and 18.7. Not every minor patch release has been validated.
 
 ## Supported
 
@@ -14,7 +14,7 @@ pg_yaap is experimental software, built for analytical `SELECT` workloads on nat
 | **Aggregations & grouping** | `GROUP BY`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUP BY DISTINCT`, bare `HAVING`, aggregate `FILTER (WHERE ...)`, general and multi-`DISTINCT` aggregates, `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`/`BOOL_*`/`BIT_*`/`STDDEV_*`/`VAR_*`/`STRING_AGG`/`ARRAY_AGG`, ordered-set aggregates (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`) |
 | **Window functions** | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`/`LEAD`, `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and aggregate window functions; `ROWS`, `RANGE` (including offset and forward frames), and `GROUPS` frames; `EXCLUDE` modes; window `FILTER (WHERE ...)` |
 | **Clauses & expressions** | `DISTINCT`, `DISTINCT ON`, `ORDER BY`, `LIMIT` (including `0`, `NULL`/`ALL`), `OFFSET`, `FETCH FIRST ... WITH TIES`, `TABLESAMPLE SYSTEM \| BERNOULLI` (with constant `REPEATABLE`), `GREATEST`/`LEAST`, `SQLValueFunction` (e.g. `CURRENT_DATE`, `CURRENT_TIMESTAMP`), `RowExpr`/`RowCompareExpr`, dynamic `ArrayExpr` and `= ANY(array)` |
-| **Tables & storage** | Native PostgreSQL heap tables (sequential, B-tree index, and bitmap heap scans), populated materialized views, declarative partitioned and inherited tables (with static and dynamic partition pruning and parallel multi-partition scan), PostgreSQL 18 `VIRTUAL` and `STORED` generated columns, session `TEMP TABLE`s |
+| **Tables & storage** | Native PostgreSQL heap tables (sequential, B-tree index, and bitmap heap scans), populated materialized views, declarative partitioned and inherited tables (with static and dynamic partition pruning and parallel multi-partition scan), PostgreSQL 18+ `VIRTUAL` and `STORED` generated columns, session `TEMP TABLE`s |
 | **Data types & collations** | `bool`, `int2`/`int4`/`int8`/`oid`, `float4`/`float8`, `numeric` (up to precision 38, scale ≤ 18, including `NaN` and `±Infinity`), `text`/`varchar`/`char(n)` (`bpchar` trailing-space semantics, deterministic collations including collation-aware `MIN`/`MAX`/`ORDER BY`), `date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`, `uuid`, `bytea`, enums, and 1D arrays |
 
 ## Execution & numeric notes

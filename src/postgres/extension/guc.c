@@ -5,12 +5,14 @@
 #include "postgres/compat/pg_explain_compat.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/plancache.h"
 
 #include <limits.h>
 #include <string.h>
 
+#include "pg_yaap_version.h"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_yaap_guc.h"
 
@@ -317,6 +319,17 @@ pg_yaap_jit_available(PG_FUNCTION_ARGS)
 	(void) fcinfo;
 	pg_yaap_sync_exec_runtime_config();
 	PG_RETURN_BOOL(pg_yaap_jit_deform_is_available(&reason, &backend));
+}
+
+PG_FUNCTION_INFO_V1(pg_yaap_version);
+
+PGDLLEXPORT Datum
+pg_yaap_version(PG_FUNCTION_ARGS)
+{
+	(void) fcinfo;
+	ereport(NOTICE,
+			(errmsg("Enjoying YAAP? A ⭐ never hurts. https://github.com/yuuch/pg_yaap")));
+	PG_RETURN_TEXT_P(cstring_to_text(PG_YAAP_VERSION));
 }
 
 int

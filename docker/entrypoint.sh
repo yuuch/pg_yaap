@@ -56,7 +56,7 @@ Usage:
   docker run [docker-opts] <image> [command] [args...]
 
 Commands:
-  postgres | serve             Start PostgreSQL 18 with pg_yaap preloaded (default)
+  postgres | serve             Start PostgreSQL 19 with pg_yaap preloaded (default)
 EOF
   if has_tpch; then
     cat <<'EOF'

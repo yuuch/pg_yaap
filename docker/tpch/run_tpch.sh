@@ -34,7 +34,7 @@ Stream/load TPC-H via tpcgen-cli (if needed) and benchmark TPC-H queries.
 In default compare mode with --pgdata (used by `docker run ... tpch`), runs a
 3-way restart comparison using identical PostgreSQL server settings (with
 io_method=worker enabled):
-  1) Native PostgreSQL 18  (no extension preloaded)
+  1) Native PostgreSQL 19  (no extension preloaded)
   2) Restart -> pg_yaap    (shared_preload_libraries = 'pg_yaap')
   3) Restart -> pg_duckdb  (shared_preload_libraries = 'pg_duckdb')
 
@@ -58,8 +58,8 @@ Options:
   --warmup                 Run 1 unmeasured warmup pass for pg_yaap/pg_duckdb
   --timeout <dur>          statement_timeout for pg_yaap (default: 120s)
   --duckdb-timeout <dur>   statement_timeout for pg_duckdb (default: same as --timeout)
-  --pg-timeout <dur>       statement_timeout for native PostgreSQL 18 (default: 30s)
-  --compare                Compare PG 18 vs pg_yaap vs pg_duckdb (default: on)
+  --pg-timeout <dur>       statement_timeout for native PostgreSQL 19 (default: 30s)
+  --compare                Compare PG 19 vs pg_yaap vs pg_duckdb (default: on)
   --compare-all            Alias for --compare
   --compare-pg             Alias for --compare
   --yaap-only              Run pg_yaap only without comparison
@@ -502,16 +502,16 @@ def main() -> int:
         if not managed_restart:
             print(
                 "[tpch] Note: running without --pgdata (external/PID-1 server); "
-                "comparing pg_yaap vs PostgreSQL 18 only (use 'docker run ... tpch' for 3-way restart comparison with pg_duckdb).",
+                "comparing pg_yaap vs PostgreSQL 19 only (use 'docker run ... tpch' for 3-way restart comparison with pg_duckdb).",
                 flush=True,
             )
         elif not duckdb_avail:
-            print("[tpch] Note: pg_duckdb extension not installed; comparing pg_yaap vs PostgreSQL 18 only.", flush=True)
+            print("[tpch] Note: pg_duckdb extension not installed; comparing pg_yaap vs PostgreSQL 19 only.", flush=True)
 
     mode_desc = (
-        f"compare=PG18->pg_yaap->pg_duckdb (timeout={args.timeout}, duckdb_timeout={args.duckdb_timeout}, pg_timeout={args.pg_timeout})"
+        f"compare=PG19->pg_yaap->pg_duckdb (timeout={args.timeout}, duckdb_timeout={args.duckdb_timeout}, pg_timeout={args.pg_timeout})"
         if run_duckdb
-        else (f"compare=pg_yaap+PG18 (timeout={args.timeout}, pg_timeout={args.pg_timeout})" if run_pg else "yaap_only")
+        else (f"compare=pg_yaap+PG19 (timeout={args.timeout}, pg_timeout={args.pg_timeout})" if run_pg else "yaap_only")
     )
     print(
         f"[tpch] Running {len(qnums)} TPC-H queries on db='{args.db}' (SF={args.sf}, "
@@ -533,8 +533,8 @@ def main() -> int:
             restart_pg(script_dir, pgdata, "pg_duckdb", args.workers, args.memory_limit)
             subprocess.run([*base_cmd, "-c", "DROP EXTENSION IF EXISTS pg_duckdb CASCADE;"], check=True)
 
-        # Phase 1: Native PostgreSQL 18 (isolated preload='')
-        print("\n[tpch] === Phase 1/3: Native PostgreSQL 18 (restart, shared_preload_libraries='') ===", flush=True)
+        # Phase 1: Native PostgreSQL 19 (isolated preload='')
+        print("\n[tpch] === Phase 1/3: Native PostgreSQL 19 (restart, shared_preload_libraries='') ===", flush=True)
         restart_pg(script_dir, pgdata, "pg", args.workers, args.memory_limit)
         for q in qnums:
             sql = build_sql(
@@ -549,7 +549,7 @@ def main() -> int:
             pg_sql_ms = round(pg_cap_ms if st == "TIMEOUT" else sql_ms, 2)
             pg_res[q] = {"status": st, "sql_ms": pg_sql_ms, "rows": rows}
             disp = f"{pg_sql_ms:.2f} ms" if st == "PASS" else (f">{pg_cap_ms:.2f} ms (TIMEOUT)" if st == "TIMEOUT" else st)
-            print(f"[PG 18] Q{q:02d}: {disp}", flush=True)
+            print(f"[PG 19] Q{q:02d}: {disp}", flush=True)
 
         # Phase 2: pg_yaap (isolated preload='pg_yaap')
         print("\n[tpch] === Phase 2/3: pg_yaap (restart, shared_preload_libraries='pg_yaap') ===", flush=True)
@@ -640,7 +640,7 @@ def main() -> int:
             pg_sql_ms = round(pg_cap_ms if st == "TIMEOUT" else sql_ms, 2)
             pg_res[q] = {"status": st, "sql_ms": pg_sql_ms, "rows": rows}
             disp = f"{pg_sql_ms:.2f} ms" if st == "PASS" else (f">{pg_cap_ms:.2f} ms (TIMEOUT)" if st == "TIMEOUT" else st)
-            print(f"[PG 18] Q{q:02d}: {disp}", flush=True)
+            print(f"[PG 19] Q{q:02d}: {disp}", flush=True)
 
     # Phase 3: pg_duckdb (isolated preload='pg_duckdb')
     if run_duckdb:
@@ -776,7 +776,7 @@ def main() -> int:
             f"Y:{yaap_passed}/{len(qnums)} D:{duck_passed}/{len(qnums)} P:{pg_passed}/{len(qnums)}",
         ]
         print(format_ascii_table(
-            ["Query", "pg_yaap (ms)", "pg_duckdb (ms)", "PG 18 (ms)", "vs DuckDB", "vs PG 18", "Match"],
+            ["Query", "pg_yaap (ms)", "pg_duckdb (ms)", "PG 19 (ms)", "vs DuckDB", "vs PG 19", "Match"],
             table_rows,
             ["l", "r", "r", "r", "r", "r", "l"],
             footer=footer,
@@ -785,7 +785,7 @@ def main() -> int:
             print(
                 f"Note: TOTAL ratios use shared completed queries "
                 f"(vs DuckDB on {duck_passed}/{len(qnums)}: {tot_vs_duck}, "
-                f"vs PG 18 on {pg_passed}/{len(qnums)}: {tot_vs_pg})."
+                f"vs PG 19 on {pg_passed}/{len(qnums)}: {tot_vs_pg})."
             )
     elif run_pg:
         pg_passed = sum(1 for q in qnums if pg_res[q]["status"] == "PASS")
@@ -834,7 +834,7 @@ def main() -> int:
             f"YAAP {yaap_passed}/{len(qnums)}, PG {pg_passed}/{len(qnums)}",
         ]
         print(format_ascii_table(
-            ["Query", "pg_yaap (ms)", "PG 18 (ms)", "Speedup", "Status / Match"],
+            ["Query", "pg_yaap (ms)", "PG 19 (ms)", "Speedup", "Status / Match"],
             table_rows,
             ["l", "r", "r", "r", "l"],
             footer=footer,

@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Write unified PostgreSQL server configuration (${PGDATA}/yaap.conf) for:
-#   pg        -> native PostgreSQL 18 (no extension preloaded)
-#   pg_yaap   -> PostgreSQL 18 + shared_preload_libraries='pg_yaap'
-#   pg_duckdb -> PostgreSQL 18 + shared_preload_libraries='pg_duckdb'
+#   pg        -> native PostgreSQL 19 (no extension preloaded)
+#   pg_yaap   -> PostgreSQL 19 + shared_preload_libraries='pg_yaap'
+#   pg_duckdb -> PostgreSQL 19 + shared_preload_libraries='pg_duckdb'
 #
 # All engine modes share the exact same PostgreSQL server parameters, including
 # async I/O (io_method = 'worker').
