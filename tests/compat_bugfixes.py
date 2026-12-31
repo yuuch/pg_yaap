@@ -5192,7 +5192,7 @@ ANALYZE r50510_inner;
         workers_list=(1, 2),
     )
     assert_parity(
-        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_prunes_dead_col_yaap',
+        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_delegates_cleanly',
         'SELECT sub.id FROM ('
         '  SELECT r.id, r.v, '
         '    CASE WHEN (SELECT val FROM r50510_one) <> (SELECT i2 FROM r50510_ext WHERE id = 2) '
@@ -5209,7 +5209,7 @@ ANALYZE r50510_inner;
         '                            (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
         '   OR NULL '
         'ORDER BY sub.id;',
-        expect_yaap=True,
+        expect_yaap=False,
         extra_setup=force_strict,
         workers_list=(1, 2),
     )
