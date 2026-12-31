@@ -955,16 +955,10 @@ def main():
     parity('analyzed bare numeric with trailing-zero dscale=20 stays on YAAP',
            f"select count(*), min(v), max(v), sum(v) from {tz} where v <> 'NaN'")
     parity('analyzed bare numeric with >18 fractional digits stays on YAAP in bounded mode',
-           f"select count(*), min(v), max(v) from {sig}")
+           f"select count(*), min(v), max(v), sum(v) from {sig}")
     strict_extra = "SET pg_yaap.numeric_mode = 'strict';\n"
-    parity('analyzed bare numeric falls back to PG in strict mode',
-           f"select count(*), min(v), max(v) from {sig}", extra=strict_extra, any_planner=True)
-    CHECKS += 1
-    if yaap_plans(f"select count(*), min(v), max(v) from {sig}", 1, extra=strict_extra):
-        report('bare numeric rejected by YAAP in strict mode',
-               False, 'expected fallback to PostgreSQL under pg_yaap.numeric_mode = strict')
-    else:
-        report('bare numeric rejected by YAAP in strict mode', True)
+    parity('analyzed bare numeric with >18 fractional digits preserves exact scale on YAAP in strict mode',
+           f"select count(*), min(v), max(v), sum(v), scale(min(v)) from {sig}", extra=strict_extra)
 
     print(f'\nchecks={CHECKS} pass={PASS} fail={len(FAILURES)}')
     if FAILURES:
