@@ -2537,6 +2537,169 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         )
         self.assertEqual(out_iv_live.category, BUG_ERROR_MISMATCH)
 
+        # 6. #331 (4de97cfae543): PG 42P22 vs YAAP OK under proven AND conjunction
+        #    reordering ONLY — requires runtime proof that either disabling YAAP's
+        #    `predicate_ordering` reproduces 42P22 on YAAP itself, or a sibling
+        #    top-level WHERE AND conjunct produces 0 rows on PG itself. Any real
+        #    42P22 drop bug (even in queries containing unrelated AND/CASE) STILL
+        #    fails as BUG_ERROR_MISMATCH!
+        err_42p22_like = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for LIKE",
+        )
+        err_42p22_ilike = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for ILIKE",
+        )
+        err_42p22_cmp = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        sql_331_hit1 = (
+            "SELECT NULL AS c1 FROM rq.collation_matrix AS ref_0 "
+            "WHERE pg_catalog.jsonb_build_array() <@ "
+            "CASE WHEN ref_0.s_icu !~~ ref_0.s_c AND ref_0.s_icu IS NULL "
+            "THEN NULL ELSE pg_catalog.jsonb_build_object() END"
+        )
+        h_331_1 = self._make_harness(
+            pg_res=err_42p22_like,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        orig_y1 = h_331_1.yaap_session.execute
+        h_331_1.yaap_session.execute = (
+            lambda q, timeout_ms=5000, explain=False: err_42p22_like
+            if (not explain and "disabled_optimizers" in q)
+            else orig_y1(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_331_1.evaluate_statement(
+                sql_331_hit1, analyze_sql_determinism(sql_331_hit1), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Hit 2: sibling top-level WHERE AND conjunct produces 0 rows on PG itself.
+        sql_331_hit2 = (
+            "SELECT NULL AS c1 FROM rq.collation_matrix AS ref_0 "
+            "WHERE ref_0.s_icu ~~* ref_0.s_c "
+            "AND (SELECT l_quantity FROM rq.lineitem LIMIT 1) > "
+            "CASE WHEN ref_0.grp IS NULL THEN NULL ELSE (SELECT o_totalprice FROM rq.orders LIMIT 1) END"
+        )
+        h_331_2 = self._make_harness(
+            pg_res=err_42p22_ilike,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_probe_map={
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((SELECT l_quantity": SessionResult(
+                    ok=True, rows=[]
+                )
+            },
+        )
+        self.assertEqual(
+            h_331_2.evaluate_statement(
+                sql_331_hit2, analyze_sql_determinism(sql_331_hit2), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Reverse CASE WHEN AND returning rows > 0 skips ONLY when disabling
+        # predicate_ordering reproduces 42P22; without that proof it MUST fail!
+        sql_331_case_rows = (
+            "SELECT CASE WHEN ref_0.s_icu !~~ ref_0.s_c AND ref_0.s_icu IS NULL "
+            "THEN 1 ELSE 2 END FROM rq.collation_matrix AS ref_0"
+        )
+        h_331_rows_proven = self._make_harness(
+            pg_res=err_42p22_like,
+            yaap_res=SessionResult(ok=True, rows=[("2",)] * 8),
+        )
+        orig_yr = h_331_rows_proven.yaap_session.execute
+        h_331_rows_proven.yaap_session.execute = (
+            lambda q, timeout_ms=5000, explain=False: err_42p22_like
+            if (not explain and "disabled_optimizers" in q)
+            else orig_yr(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_331_rows_proven.evaluate_statement(
+                sql_331_case_rows, analyze_sql_determinism(sql_331_case_rows), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Verify _split_top_level_and respects BETWEEN, CASE..END, parens, and top-level OR.
+        from tests.release_qualification.sqlsmith_diff import _split_top_level_and
+
+        self.assertEqual(
+            _split_top_level_and("a BETWEEN 1 AND 5 AND (b AND c) AND CASE WHEN d AND e THEN f ELSE g END"),
+            ["a BETWEEN 1 AND 5", "(b AND c)", "CASE WHEN d AND e THEN f ELSE g END"],
+        )
+        self.assertEqual(
+            _split_top_level_and("ref_0.id < 0 AND ref_0.id > 100 OR ref_0.s_c = ref_0.s_icu"),
+            [],
+        )
+
+        # Red-team attacks: real YAAP collation bugs where neither Proof 1 nor Proof 2
+        # holds MUST ALL report BUG_ERROR_MISMATCH (even with AND, OR, and CASE present!).
+        for sql_331_must_fail, pg_err, yaap_rows, pg_probes in (
+            ("SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_icu !~~ ref_0.s_c", err_42p22_like, [], None),
+            ("SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_icu !~~ ref_0.s_c", err_42p22_like, [("f",)] * 8, None),
+            (
+                "SELECT CASE WHEN ref_0.s_c = ref_0.s_icu THEN 1 ELSE 2 END "
+                "FROM rq.collation_matrix AS ref_0 WHERE ref_0.id > 0 AND ref_0.id < 100",
+                err_42p22_cmp,
+                [("2",)] * 8,
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id > 0)": SessionResult(ok=True, rows=[("1",)]),
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id < 100)": SessionResult(ok=True, rows=[("1",)]),
+                },
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_c = ref_0.s_icu AND ref_0.id > 0",
+                err_42p22_cmp,
+                [],
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id > 0)": SessionResult(ok=True, rows=[("1",)]),
+                },
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 "
+                "WHERE ref_0.id < 0 AND ref_0.id > 100 OR ref_0.s_c = ref_0.s_icu",
+                err_42p22_cmp,
+                [],
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id < 0)": SessionResult(ok=True, rows=[]),
+                },
+            ),
+            (
+                "SELECT CASE WHEN ref_0.id > 0 AND ref_0.grp IS NOT NULL "
+                "THEN ref_0.s_icu !~~ ref_0.s_c ELSE false END FROM rq.collation_matrix AS ref_0",
+                err_42p22_like,
+                [("f",)] * 8,
+                None,
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 "
+                "WHERE CASE WHEN ref_0.id > 0 AND ref_0.grp IS NOT NULL "
+                "THEN ref_0.s_icu !~~ ref_0.s_c ELSE false END",
+                err_42p22_like,
+                [],
+                None,
+            ),
+        ):
+            h_mf = self._make_harness(
+                pg_res=pg_err,
+                yaap_res=SessionResult(ok=True, rows=yaap_rows),
+                pg_probe_map=pg_probes,
+            )
+            self.assertEqual(
+                h_mf.evaluate_statement(
+                    sql_331_must_fail, analyze_sql_determinism(sql_331_must_fail), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+                sql_331_must_fail,
+            )
+
     def test_diff_runner_invariant8_parity(self) -> None:
         from tests.release_qualification.common import (
             QueryOutcome,
