@@ -3009,6 +3009,115 @@ TestPr323ThinQueryBinderReviewFixes()
 			assert(phys && phys.root != nullptr);
 			assert(phys_contains_div(phys.root.get()));
 		}
+
+		/* 7. Non-nullability propagation through CASE and COALESCE for IS [NOT] NULL
+		 *    folding (matching DuckDB StatisticsPropagator and PG 19 expr_is_nonnullable). */
+		{
+			const auto &freg = FunctionRegistry::Instance();
+			auto make_col = [](size_t tid, size_t cid, bool not_null) {
+				auto col = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{tid}, ProjectionIndex{cid}},
+					"t", not_null ? "nn" : "nu", LogicalType::Integer());
+				col->not_null = not_null;
+				return col;
+			};
+			auto make_is_null = [&](std::unique_ptr<Expression> arg, bool is_not_null) {
+				const NativeKernelId kid = is_not_null ? NativeKernelId::kIsNotNull : NativeKernelId::kIsNull;
+				const char *nm = is_not_null ? "is_not_null" : "is_null";
+				BoundFunction bf = freg.MakeNativeBoundFunction(
+					kid, nm, {arg->return_type}, LogicalType::Boolean());
+				auto fn = std::make_unique<BoundFunctionExpression>(nm, std::move(bf), LogicalType::Boolean());
+				fn->children.push_back(std::move(arg));
+				return fn;
+			};
+			auto make_div_cond = [&](size_t tid) {
+				BoundFunction div_bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kDivI32Checked, "/", {LogicalType::Integer(), LogicalType::Integer()},
+					LogicalType::Integer());
+				auto div_fn = std::make_unique<BoundFunctionExpression>("/", div_bf, LogicalType::Integer());
+				div_fn->children.push_back(make_col(tid, 0, true));
+				div_fn->children.push_back(make_col(tid, 1, false));
+				auto cmp = MakeBoundComparison(
+					">=", std::move(div_fn),
+					std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+				cmp->bound_fn = freg.MakeNativeBoundFunction(
+					NativeKernelId::kCmpI32, ">=",
+					{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+				return cmp;
+			};
+
+			/* (a) CASE WHEN <pure throwing> THEN nn ELSE nn END IS NULL -> false; IS NOT NULL -> true */
+			for (bool is_not_null : {false, true})
+			{
+				auto c = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+				c->case_checks.push_back(CaseCheck{make_div_cond(1), make_col(1, 0, true)});
+				c->else_expr = make_col(1, 0, true);
+				std::unique_ptr<Expression> e = make_is_null(std::move(c), is_not_null);
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+				assert(e != nullptr && e->type == ExpressionType::BOUND_CONSTANT);
+				const auto *bc = static_cast<const BoundConstantExpression *>(e.get());
+				assert(!bc->IsNull() && bc->val.Equals(Value::Boolean(is_not_null)));
+			}
+
+			/* (b) CASE with nullable ELSE or missing ELSE must NOT fold */
+			for (bool has_null_else : {false, true})
+			{
+				auto c = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+				c->case_checks.push_back(CaseCheck{make_div_cond(1), make_col(1, 0, true)});
+				if (has_null_else)
+					c->else_expr = make_col(1, 1, false);
+				std::unique_ptr<Expression> e = make_is_null(std::move(c), false);
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+				assert(e != nullptr && e->type == ExpressionType::BOUND_FUNCTION);
+			}
+
+			/* (c) CASE with volatile WHEN must NOT fold */
+			{
+				BoundFunction vol_bf;
+				vol_bf.provider = FunctionProviderKind::HOST_ADAPTER;
+				vol_bf.host_payload = {1};
+				vol_bf.signature.name = "random_pred";
+				vol_bf.signature.return_type = LogicalType::Boolean();
+				vol_bf.properties.deterministic = false;
+				vol_bf.properties.env_deps = core::kFuncEnvDepNone;
+				auto vol_call = std::make_unique<BoundFunctionExpression>(
+					"random_pred", vol_bf, LogicalType::Boolean());
+				auto c = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+				c->case_checks.push_back(CaseCheck{std::move(vol_call), make_col(1, 0, true)});
+				c->else_expr = make_col(1, 0, true);
+				std::unique_ptr<Expression> e = make_is_null(std::move(c), false);
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+				assert(e != nullptr && e->type == ExpressionType::BOUND_FUNCTION);
+			}
+
+			/* (d) COALESCE(nullable_col, 1) IS NULL -> false; COALESCE(throwing, 1) IS NULL stays */
+			{
+				BoundFunction coal_bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kCoalesce, "coalesce",
+					{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+				auto c_safe = std::make_unique<BoundFunctionExpression>("coalesce", coal_bf, LogicalType::Integer());
+				c_safe->children.push_back(make_col(1, 1, false));
+				c_safe->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+				std::unique_ptr<Expression> e_safe = make_is_null(std::move(c_safe), false);
+				FoldConstantNullExpr(e_safe, /*in_filter_truth_context=*/false);
+				assert(e_safe != nullptr && e_safe->type == ExpressionType::BOUND_CONSTANT);
+				assert(static_cast<const BoundConstantExpression *>(e_safe.get())
+						   ->val.Equals(Value::Boolean(false)));
+
+				BoundFunction div_bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kDivI32Checked, "/", {LogicalType::Integer(), LogicalType::Integer()},
+					LogicalType::Integer());
+				auto div_fn = std::make_unique<BoundFunctionExpression>("/", div_bf, LogicalType::Integer());
+				div_fn->children.push_back(make_col(1, 0, true));
+				div_fn->children.push_back(make_col(1, 1, false));
+				auto c_throw = std::make_unique<BoundFunctionExpression>("coalesce", coal_bf, LogicalType::Integer());
+				c_throw->children.push_back(std::move(div_fn));
+				c_throw->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+				std::unique_ptr<Expression> e_throw = make_is_null(std::move(c_throw), false);
+				FoldConstantNullExpr(e_throw, /*in_filter_truth_context=*/false);
+				assert(e_throw != nullptr && e_throw->type == ExpressionType::BOUND_FUNCTION);
+			}
+		}
 	}
 }
 

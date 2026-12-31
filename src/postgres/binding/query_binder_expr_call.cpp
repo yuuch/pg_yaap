@@ -105,11 +105,6 @@ ExpandNullIfCase(std::unique_ptr<yaap::Expression> a,
 		inputcollid,
 		std::move(eq_args),
 		reg);
-	if (cond && cond->type == yaap::ExpressionType::BOUND_FUNCTION)
-	{
-		static_cast<yaap::BoundFunctionExpression *>(cond.get())
-			->bound_fn.properties.env_deps |= core::kFuncEnvDepNullIfEq;
-	}
 
 	auto null_res = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 	auto case_expr = std::make_unique<yaap::BoundCaseExpression>(ret_lt);

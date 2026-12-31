@@ -2480,6 +2480,226 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         out_r10 = h_r10.evaluate_statement(sql_r10_2b, analyze_sql_determinism(sql_r10_2b), recover_on_crash=False)
         self.assertEqual(out_r10.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
 
+        # 5. #332 (883e572549dd): PG interval_support()/intervaltypmodleastfield()
+        #    raises bare elog(ERROR, "invalid INTERVAL typmod: 0x%x") (XX000) at
+        #    plan time even on statically empty subqueries; skip on 0-row empty
+        #    short-circuit while still flagging live non-empty or unknown XX000.
+        err_iv_typmod = SessionResult(
+            ok=False, sqlstate="XX000", error_msg="invalid INTERVAL typmod: 0x1"
+        )
+        sql_iv_empty = (
+            "SELECT NULL AS c2 FROM (SELECT WHERE NULL) AS subq_0 "
+            "WHERE pg_catalog.interval((SELECT iv FROM rq.type_matrix), 1) <= NULL"
+        )
+        h_iv_empty = self._make_harness(
+            pg_res=err_iv_typmod,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_iv_typmod,
+            yaap_exp_rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=0, cols=1, exprs=1]",),
+            ],
+        )
+        out_iv_empty = h_iv_empty.evaluate_statement(
+            sql_iv_empty, analyze_sql_determinism(sql_iv_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_iv_empty.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        # Unrelated PG XX000 on the same empty query MUST still fail.
+        err_unknown_xx = SessionResult(
+            ok=False, sqlstate="XX000", error_msg="unexpected planner invariant failure"
+        )
+        h_xx_bad = self._make_harness(
+            pg_res=err_unknown_xx,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_unknown_xx,
+            yaap_exp_rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=0, cols=1, exprs=1]",),
+            ],
+        )
+        out_xx_bad = h_xx_bad.evaluate_statement(
+            sql_iv_empty, analyze_sql_determinism(sql_iv_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_xx_bad.category, BUG_ERROR_MISMATCH)
+
+        # Live non-empty query missing interval typmod error MUST still fail.
+        sql_iv_live = "SELECT pg_catalog.interval(iv, 1) FROM rq.type_matrix"
+        h_iv_live = self._make_harness(
+            pg_res=err_iv_typmod,
+            yaap_res=SessionResult(ok=True, rows=[("00:00:00",)]),
+            pg_exp_res=err_iv_typmod,
+        )
+        out_iv_live = h_iv_live.evaluate_statement(
+            sql_iv_live, analyze_sql_determinism(sql_iv_live), recover_on_crash=False
+        )
+        self.assertEqual(out_iv_live.category, BUG_ERROR_MISMATCH)
+
+        # 6. #331 (4de97cfae543): PG 42P22 vs YAAP OK under proven AND conjunction
+        #    reordering ONLY — requires runtime proof that either disabling YAAP's
+        #    `predicate_ordering` reproduces 42P22 on YAAP itself, or a sibling
+        #    top-level WHERE AND conjunct produces 0 rows on PG itself. Any real
+        #    42P22 drop bug (even in queries containing unrelated AND/CASE) STILL
+        #    fails as BUG_ERROR_MISMATCH!
+        err_42p22_like = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for LIKE",
+        )
+        err_42p22_ilike = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for ILIKE",
+        )
+        err_42p22_cmp = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        sql_331_hit1 = (
+            "SELECT NULL AS c1 FROM rq.collation_matrix AS ref_0 "
+            "WHERE pg_catalog.jsonb_build_array() <@ "
+            "CASE WHEN ref_0.s_icu !~~ ref_0.s_c AND ref_0.s_icu IS NULL "
+            "THEN NULL ELSE pg_catalog.jsonb_build_object() END"
+        )
+        h_331_1 = self._make_harness(
+            pg_res=err_42p22_like,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        orig_y1 = h_331_1.yaap_session.execute
+        h_331_1.yaap_session.execute = (
+            lambda q, timeout_ms=5000, explain=False: err_42p22_like
+            if (not explain and "disabled_optimizers" in q)
+            else orig_y1(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_331_1.evaluate_statement(
+                sql_331_hit1, analyze_sql_determinism(sql_331_hit1), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Hit 2: sibling top-level WHERE AND conjunct produces 0 rows on PG itself.
+        sql_331_hit2 = (
+            "SELECT NULL AS c1 FROM rq.collation_matrix AS ref_0 "
+            "WHERE ref_0.s_icu ~~* ref_0.s_c "
+            "AND (SELECT l_quantity FROM rq.lineitem LIMIT 1) > "
+            "CASE WHEN ref_0.grp IS NULL THEN NULL ELSE (SELECT o_totalprice FROM rq.orders LIMIT 1) END"
+        )
+        h_331_2 = self._make_harness(
+            pg_res=err_42p22_ilike,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_probe_map={
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((SELECT l_quantity": SessionResult(
+                    ok=True, rows=[]
+                )
+            },
+        )
+        self.assertEqual(
+            h_331_2.evaluate_statement(
+                sql_331_hit2, analyze_sql_determinism(sql_331_hit2), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Reverse CASE WHEN AND returning rows > 0 skips ONLY when disabling
+        # predicate_ordering reproduces 42P22; without that proof it MUST fail!
+        sql_331_case_rows = (
+            "SELECT CASE WHEN ref_0.s_icu !~~ ref_0.s_c AND ref_0.s_icu IS NULL "
+            "THEN 1 ELSE 2 END FROM rq.collation_matrix AS ref_0"
+        )
+        h_331_rows_proven = self._make_harness(
+            pg_res=err_42p22_like,
+            yaap_res=SessionResult(ok=True, rows=[("2",)] * 8),
+        )
+        orig_yr = h_331_rows_proven.yaap_session.execute
+        h_331_rows_proven.yaap_session.execute = (
+            lambda q, timeout_ms=5000, explain=False: err_42p22_like
+            if (not explain and "disabled_optimizers" in q)
+            else orig_yr(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_331_rows_proven.evaluate_statement(
+                sql_331_case_rows, analyze_sql_determinism(sql_331_case_rows), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Verify _split_top_level_and respects BETWEEN, CASE..END, parens, and top-level OR.
+        from tests.release_qualification.sqlsmith_diff import _split_top_level_and
+
+        self.assertEqual(
+            _split_top_level_and("a BETWEEN 1 AND 5 AND (b AND c) AND CASE WHEN d AND e THEN f ELSE g END"),
+            ["a BETWEEN 1 AND 5", "(b AND c)", "CASE WHEN d AND e THEN f ELSE g END"],
+        )
+        self.assertEqual(
+            _split_top_level_and("ref_0.id < 0 AND ref_0.id > 100 OR ref_0.s_c = ref_0.s_icu"),
+            [],
+        )
+
+        # Red-team attacks: real YAAP collation bugs where neither Proof 1 nor Proof 2
+        # holds MUST ALL report BUG_ERROR_MISMATCH (even with AND, OR, and CASE present!).
+        for sql_331_must_fail, pg_err, yaap_rows, pg_probes in (
+            ("SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_icu !~~ ref_0.s_c", err_42p22_like, [], None),
+            ("SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_icu !~~ ref_0.s_c", err_42p22_like, [("f",)] * 8, None),
+            (
+                "SELECT CASE WHEN ref_0.s_c = ref_0.s_icu THEN 1 ELSE 2 END "
+                "FROM rq.collation_matrix AS ref_0 WHERE ref_0.id > 0 AND ref_0.id < 100",
+                err_42p22_cmp,
+                [("2",)] * 8,
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id > 0)": SessionResult(ok=True, rows=[("1",)]),
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id < 100)": SessionResult(ok=True, rows=[("1",)]),
+                },
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_c = ref_0.s_icu AND ref_0.id > 0",
+                err_42p22_cmp,
+                [],
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id > 0)": SessionResult(ok=True, rows=[("1",)]),
+                },
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 "
+                "WHERE ref_0.id < 0 AND ref_0.id > 100 OR ref_0.s_c = ref_0.s_icu",
+                err_42p22_cmp,
+                [],
+                {
+                    "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE (ref_0.id < 0)": SessionResult(ok=True, rows=[]),
+                },
+            ),
+            (
+                "SELECT CASE WHEN ref_0.id > 0 AND ref_0.grp IS NOT NULL "
+                "THEN ref_0.s_icu !~~ ref_0.s_c ELSE false END FROM rq.collation_matrix AS ref_0",
+                err_42p22_like,
+                [("f",)] * 8,
+                None,
+            ),
+            (
+                "SELECT NULL FROM rq.collation_matrix AS ref_0 "
+                "WHERE CASE WHEN ref_0.id > 0 AND ref_0.grp IS NOT NULL "
+                "THEN ref_0.s_icu !~~ ref_0.s_c ELSE false END",
+                err_42p22_like,
+                [],
+                None,
+            ),
+        ):
+            h_mf = self._make_harness(
+                pg_res=pg_err,
+                yaap_res=SessionResult(ok=True, rows=yaap_rows),
+                pg_probe_map=pg_probes,
+            )
+            self.assertEqual(
+                h_mf.evaluate_statement(
+                    sql_331_must_fail, analyze_sql_determinism(sql_331_must_fail), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+                sql_331_must_fail,
+            )
+
     def test_diff_runner_invariant8_parity(self) -> None:
         from tests.release_qualification.common import (
             QueryOutcome,

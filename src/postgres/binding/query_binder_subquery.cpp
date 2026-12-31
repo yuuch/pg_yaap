@@ -679,6 +679,19 @@ IsGuaranteedZeroColNullExpr(const yaap::Expression *e, int depth = 0) noexcept
 			}
 			return any_null_child;
 		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
+			if (c->else_expr && !IsGuaranteedZeroColNullExpr(c->else_expr.get(), depth + 1))
+				return false;
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsSafeZeroColGuardOperand(chk.when_expr.get(), depth + 1) ||
+					!IsGuaranteedZeroColNullExpr(chk.then_expr.get(), depth + 1))
+					return false;
+			}
+			return true;
+		}
 		default:
 			return false;
 	}

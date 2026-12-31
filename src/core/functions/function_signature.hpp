@@ -326,7 +326,6 @@ enum FunctionEnvDepFlags : uint8_t {
 	kFuncEnvDepCollation  = 1 << 0,
 	kFuncEnvDepTimezone   = 1 << 1,
 	kFuncEnvDepSessionGuc = 1 << 2,
-	kFuncEnvDepNullIfEq   = 1 << 3,
 };
 
 struct FunctionSignature {

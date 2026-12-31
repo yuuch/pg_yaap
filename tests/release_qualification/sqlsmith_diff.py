@@ -272,12 +272,14 @@ VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_
 
 _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
     # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, pg_get_acl,
-    # pg_describe_object, timestamp.c interval_scale, mcxt.c MemoryContextAlloc)
-    # that validate arbitrary SQL data inputs via bare elog(ERROR, ...) (SQLSTATE XX000).
+    # pg_describe_object, timestamp.c interval_scale/intervaltypmodleastfield,
+    # mcxt.c MemoryContextAlloc) that validate arbitrary SQL data inputs via
+    # bare elog(ERROR, ...) (SQLSTATE XX000).
     "unrecognized object type abbreviation:",
     "unrecognized class id:",
     "unsupported object class:",
     "unrecognized interval typmod:",
+    "invalid interval typmod:",
     "unrecognized privilege type:",
     "invalid memory alloc request size",
 )
@@ -2396,6 +2398,120 @@ def _find_top_level_keyword(sql: str, keyword_re: str, start: int = 0) -> Option
     return None
 
 
+def _split_top_level_and(text: str) -> list[str]:
+    """Split a pure top-level WHERE conjunction at top-level AND (ignoring AND
+    inside parens, strings, comments, CASE..END, or BETWEEN..AND). Returns []
+    if any top-level OR is present, since OR has lower precedence than AND."""
+    parts: list[str] = []
+    depth = 0
+    case_depth = 0
+    between_pending = False
+    state = "NORMAL"
+    block_depth = 0
+    dollar_tag = ""
+    i = 0
+    n = len(text)
+    cur_start = 0
+
+    while i < n:
+        ch = text[i]
+        if state == "NORMAL":
+            if ch == "'":
+                state = "SINGLE"
+                i += 1
+                continue
+            if ch == '"':
+                state = "DOUBLE"
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and text[i + 1] == "-":
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                block_depth = 1
+                state = "BLOCK"
+                i += 2
+                continue
+            if ch == "$":
+                tag = _match_dollar_tag(text, i)
+                if tag:
+                    dollar_tag = tag
+                    state = "DOLLAR"
+                    i += len(tag)
+                    continue
+            if ch == "(":
+                depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                depth = max(0, depth - 1)
+                i += 1
+                continue
+            if ch.isalpha() or ch == "_":
+                wstart = i
+                while i < n and (text[i].isalnum() or text[i] in "_$"):
+                    i += 1
+                word = text[wstart:i].lower()
+                if depth == 0:
+                    if word == "case":
+                        case_depth += 1
+                    elif word == "end" and case_depth > 0:
+                        case_depth -= 1
+                    elif case_depth == 0:
+                        if word == "or":
+                            return []
+                        if word == "between":
+                            between_pending = True
+                        elif word == "and":
+                            if between_pending:
+                                between_pending = False
+                            else:
+                                piece = text[cur_start:wstart].strip()
+                                if piece:
+                                    parts.append(piece)
+                                cur_start = i
+                continue
+            i += 1
+        elif state == "SINGLE":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "DOUBLE":
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK":
+            if text[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif text[i : i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+                if block_depth <= 0:
+                    state = "NORMAL"
+            else:
+                i += 1
+        elif state == "DOLLAR":
+            if text.startswith(dollar_tag, i):
+                i += len(dollar_tag)
+                dollar_tag = ""
+                state = "NORMAL"
+            else:
+                i += 1
+
+    tail = text[cur_start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _split_top_level(text: str, sep_pattern: Optional[str] = None, sep_char: Optional[str] = None) -> list[tuple[int, int]]:
     """Return slice spans (start, end) splitting `text` at top-level delimiter."""
     spans: list[tuple[int, int]] = []
@@ -2900,6 +3016,61 @@ class SqlsmithHarness:
                     return True
         return False
 
+    def _probe_yaap_reproduces_42p22_without_predicate_ordering(self, sql: str) -> bool:
+        """Return True iff disabling YAAP's predicate_ordering pass causes YAAP
+        itself to raise PG 42P22, proving YAAP's collation check is intact and
+        only undefined AND conjunct reordering prevented the error."""
+        clean = sql.strip().rstrip(";")
+        if not clean:
+            return False
+        t_ms = min(self.timeout_ms, 5000)
+        probe_sql = f"SET LOCAL pg_yaap.disabled_optimizers = 'predicate_ordering';\n{clean}"
+        res = self.yaap_session.execute(probe_sql, timeout_ms=t_ms, explain=False)
+        if res.crashed or res.hard_hung or res.timed_out:
+            return False
+        return (not res.ok) and _is_pg_indeterminate_collation_error(
+            res.sqlstate, res.error_msg
+        )
+
+    def _probe_pg_empty_where_and_conjunct(self, sql: str) -> bool:
+        """Return True iff an individual top-level WHERE AND conjunct evaluates
+        to 0 rows on PG itself without error, proving that evaluating that
+        sibling conjunct ahead of a 42P22 conjunct legitimately filters all
+        rows before reaching the collation operator."""
+        s = sql.strip().rstrip(";")
+        ms = _find_top_level_keyword(s, r"\bSELECT\b")
+        if not ms:
+            return False
+        mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end())
+        if not mf:
+            return False
+        if _find_top_level_keyword(s, r"\b(?:UNION|INTERSECT|EXCEPT)\b", start=mf.end()):
+            return False
+        mw = _find_top_level_keyword(s, r"\bWHERE\b", start=mf.end())
+        if not mw:
+            return False
+        mt = _find_top_level_keyword(
+            s,
+            r"\b(?:GROUP\s+BY|HAVING|WINDOW|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR)\b",
+            start=mw.end(),
+        )
+        end_pos = mt.start() if mt else len(s)
+        where_body = s[mw.end() : end_pos].strip()
+        conjuncts = _split_top_level_and(where_body)
+        if len(conjuncts) < 2:
+            return False
+        from_body = s[mf.end() : mw.start()].strip()
+        if not from_body:
+            return False
+        prefix = s[: ms.start()].strip()
+        t_ms = min(self.timeout_ms, 5000)
+        for conj in conjuncts[:8]:
+            probe = f"{prefix} SELECT 1 FROM {from_body} WHERE ({conj}) LIMIT 1".strip()
+            p = self.pg_session.execute(probe, timeout_ms=t_ms, explain=False)
+            if p.ok and len(p.rows) == 0:
+                return True
+        return False
+
     def evaluate_statement(self, sql: str, props: SqlProperties, recover_on_crash: bool = True) -> EvalOutcome:
         # 0. Skip self-terminating administrative backend calls (e.g. pg_terminate_backend)
         if props.has_self_terminating_fn:
@@ -3394,9 +3565,13 @@ class SqlsmithHarness:
             # 3) PG plan-time selectivity estimation (scalarineqsel / eqsel) fails
             #    during EXPLAIN itself with 42P22 on a subquery query where YAAP
             #    returns 0 rows.
-            # Standalone or non-empty/non-join runtime 42P22 bypasses (e.g.
-            # `s_c <> s_icu`, `NULLIF(s_c, s_icu)`, `getdatabaseencoding() <> name(s_icu)`,
-            # `WHERE session_user() !~~ (SELECT s_ci ... LIMIT 1)`) still fail.
+            # 4) Proven undefined AND conjunction evaluation order (`props.has_and`):
+            #    only skipped when runtime probing PROVES either (a) disabling YAAP's
+            #    `predicate_ordering` reproduces 42P22 on YAAP itself (confirming
+            #    collation checking is intact), or (b) on 0-row YAAP output an
+            #    individual top-level WHERE AND conjunct produces 0 rows on PG itself.
+            # Standalone, guarded-branch, or real collation-drop bugs (including
+            # `WHERE s_c = s_icu AND id > 0`) still fail as BUG_ERROR_MISMATCH.
             if (
                 actual_path == "yaap"
                 and (not pg_res.ok)
@@ -3404,23 +3579,36 @@ class SqlsmithHarness:
                 and yaap_res.ok
                 and len(yaap_res.rows) == 0
                 and props.stmt_kind in ("select", "with")
-                and (props.has_subquery_or_window or props.has_join)
+                and (props.has_subquery_or_window or props.has_join or props.has_and)
             ):
                 if props.has_join or _yaap_explain_root_is_empty(explain_text):
                     return EvalOutcome(
                         category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
                         actual_path=actual_path,
                     )
-                pg_exp = self.pg_session.execute(
-                    sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
-                )
-                if (not pg_exp.ok) and _is_pg_indeterminate_collation_error(
-                    pg_exp.sqlstate, pg_exp.error_msg
+                if (
+                    props.has_and
+                    and not _is_case_guarding_indet_collation_err(props, pg_res.error_msg)
+                    and (
+                        self._probe_yaap_reproduces_42p22_without_predicate_ordering(sql)
+                        or self._probe_pg_empty_where_and_conjunct(sql)
+                    )
                 ):
                     return EvalOutcome(
                         category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
                         actual_path=actual_path,
                     )
+                if props.has_subquery_or_window or props.has_join:
+                    pg_exp = self.pg_session.execute(
+                        sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
+                    )
+                    if (not pg_exp.ok) and _is_pg_indeterminate_collation_error(
+                        pg_exp.sqlstate, pg_exp.error_msg
+                    ):
+                        return EvalOutcome(
+                            category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                            actual_path=actual_path,
+                        )
 
             # Join-side / empty-subquery / conjunction evaluation order on empty-result
             # queries without CASE/COALESCE/NULLIF (or uncorrelated subquery decorrelated
@@ -3507,6 +3695,27 @@ class SqlsmithHarness:
                 and props.has_and
                 and (not _is_case_guarding_indet_collation_err(props, yaap_res.error_msg))
                 and _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Proven undefined AND conjunction evaluation order for PG 42P22
+            # returning rows > 0 (e.g. `CASE WHEN s_icu !~~ s_c AND s_icu IS NULL
+            # THEN 1 ELSE 2 END`): ONLY skipped when disabling YAAP's
+            # `predicate_ordering` reproduces 42P22 on YAAP itself.
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and _is_pg_indeterminate_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                and yaap_res.ok
+                and len(yaap_res.rows) > 0
+                and props.stmt_kind in ("select", "with")
+                and props.has_and
+                and props.has_case_or_coalesce
+                and (not _is_case_guarding_indet_collation_err(props, pg_res.error_msg))
+                and self._probe_yaap_reproduces_42p22_without_predicate_ordering(sql)
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
