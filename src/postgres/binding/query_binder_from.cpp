@@ -64,18 +64,6 @@ MarkOuterJoinNullableRtes(const ::JoinExpr *jexpr, std::set<int> &nullable_rtis)
 		CollectRtIndexesInFromNode(jexpr->larg, nullable_rtis);
 }
 
-/*
- * Plan A (Strategy 1) pre-execution check for bare NUMERIC columns (typmod < VARHDRSZ):
- * inspect pg_statistic MCV and histogram boundary samples in syscache.
- * - If any sample exceeds 128-bit fixed-point capacity (significant fractional
- *   scale > 18 or max_int_digits + eff_scale > 38 or fails
- *   TryFastNumericToScaledWideInt),
- *   return false so QueryBinder throws UnsupportedQueryException and falls back
- *   to PostgreSQL's native arbitrary-precision numeric planner before execution.
- * - If all samples fit in 128-bit but require >3 fractional digits or exceed
- *   64-bit DECIMAL(18, 3), upgrade the column's fixed-point representation to
- *   128-bit Decimal(38, eff_scale).
- */
 }  // namespace
 
 std::unique_ptr<yaap::LogicalOperator>
@@ -280,14 +268,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 			if (rte->eref && rte->eref->colnames)
 			{
-				bool has_perminfo = false;
-				const Bitmapset *selected_cols = pg_yaap_compat_rte_selected_cols(
-					rte, rteperminfos_, &has_perminfo);
-				const bool check_all_cols =
-					(!has_perminfo) ||
-					bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber,
-								  selected_cols);
-
 				const size_t column_count = list_length(rte->eref->colnames);
 				get->output_names.reserve(column_count);
 				get->output_types.reserve(column_count);
@@ -311,57 +291,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 									res))
 							{
 								type_info.logical_type = res.logical_type;
-								const bool col_selected =
-									check_all_cols ||
-									bms_is_member(attr->attnum - FirstLowInvalidHeapAttributeNumber,
-												  selected_cols);
-								if (col_selected &&
-									type_info.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
-									type_info.logical_type.IsUnconstrainedDecimal())
-								{
-									bool found_parent_stats = false;
-									int max_int_digits = 0;
-									int max_scale = yaap::core::kDefaultNumericScale;
-									bool needs_wide128 = false;
-									if (!PgStatsProvider::InspectBareNumericAttrStats(
-											rte->relid, attr->attnum, is_multi_rel,
-											found_parent_stats, max_int_digits, max_scale, needs_wide128))
-									{
-										throw yaap::UnsupportedQueryException(
-											"Bare NUMERIC column exceeds 128-bit decimal bounds in pg_statistic");
-									}
-									if (is_multi_rel && !found_parent_stats)
-									{
-										for (const auto &leaf_spec : multi_rel_leaves)
-										{
-											if (idx < leaf_spec.parent_to_leaf_attno.size() &&
-												leaf_spec.parent_to_leaf_attno[idx] > 0)
-											{
-												bool found_leaf = false;
-												if (!PgStatsProvider::InspectBareNumericAttrStats(
-														static_cast<Oid>(leaf_spec.relid),
-														leaf_spec.parent_to_leaf_attno[idx],
-														false,
-														found_leaf,
-														max_int_digits,
-														max_scale,
-														needs_wide128))
-												{
-													throw yaap::UnsupportedQueryException(
-														"Partitioned bare NUMERIC column exceeds 128-bit decimal bounds in pg_statistic");
-												}
-											}
-										}
-									}
-									if (needs_wide128)
-									{
-										const int8_t eff_scale = static_cast<int8_t>(
-											std::max(yaap::core::kDefaultNumericScale, max_scale));
-										LogicalType wide_lt = LogicalType::Decimal(38, eff_scale);
-										wide_lt.flags |= yaap::core::kFlagUnconstrainedDecimal;
-										type_info.logical_type = wide_lt;
-									}
-								}
 							}
 						}
 					}
@@ -394,19 +323,17 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				if (tsc->args == nullptr || list_length(tsc->args) != 1)
 					throw yaap::UnsupportedQueryException("Unsupported TABLESAMPLE argument list");
 				{
-					ScopedScratchPgMemoryContext scratch("yaap_tablesample_const");
-					::Node *pct_node = InvokePgKernelCall([&]() {
-						return PgEvalConstExprReadOnly(static_cast<::Node *>(linitial(tsc->args)));
-					});
-					if (pct_node == nullptr || !IsA(pct_node, Const))
+					yaap::core::Value pct_val;
+					if (!TryEvalImmutablePgConstExpr(
+							static_cast<::Node *>(linitial(tsc->args)), pct_val))
 						throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE percentage");
-					const auto *pct_const = reinterpret_cast<const Const *>(pct_node);
-					if (pct_const->constisnull ||
-						(pct_const->consttype != FLOAT4OID && pct_const->consttype != FLOAT8OID))
+					if (pct_val.IsNull() || !pct_val.HasFloat64() ||
+						(pct_val.type().id != LogicalTypeId::REAL &&
+						 pct_val.type().id != LogicalTypeId::DOUBLE))
 						throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE percentage");
-					const double percent = (pct_const->consttype == FLOAT4OID)
-						? static_cast<double>(DatumGetFloat4(pct_const->constvalue))
-						: DatumGetFloat8(pct_const->constvalue);
+					const double percent = (pct_val.type().id == LogicalTypeId::REAL)
+						? static_cast<double>(static_cast<float>(pct_val.GetFloat64()))
+						: pct_val.GetFloat64();
 					if (std::isnan(percent) || percent < 0.0 || percent > 100.0)
 						throw yaap::UnsupportedQueryException("TABLESAMPLE percentage out of [0, 100]");
 					spec.sample_percent = percent;
@@ -415,17 +342,17 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 					if (tsc->repeatable != nullptr)
 					{
-						::Node *rep_node = InvokePgKernelCall([&]() {
-							return PgEvalConstExprReadOnly(reinterpret_cast<::Node *>(tsc->repeatable));
-						});
-						if (rep_node == nullptr || !IsA(rep_node, Const))
+						yaap::core::Value rep_val;
+						if (!TryEvalImmutablePgConstExpr(
+								reinterpret_cast<::Node *>(tsc->repeatable), rep_val))
 							throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE REPEATABLE seed");
-						const auto *rep_const = reinterpret_cast<const Const *>(rep_node);
-						if (rep_const->constisnull || rep_const->consttype != FLOAT8OID)
+						if (rep_val.IsNull() || !rep_val.HasFloat64() ||
+							rep_val.type().id != LogicalTypeId::DOUBLE)
 							throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE REPEATABLE seed");
+						const double seed_f8 = rep_val.GetFloat64();
 						spec.has_repeat_seed = true;
 						spec.repeat_seed = InvokePgKernelCall([&]() {
-							return DatumGetUInt32(DirectFunctionCall1(hashfloat8, rep_const->constvalue));
+							return DatumGetUInt32(DirectFunctionCall1(hashfloat8, Float8GetDatum(seed_f8)));
 						});
 					}
 				}
@@ -1215,7 +1142,6 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 
 	QueryBinder nr_binder = MakeUncorrelatedSubBinder();
 	nr_binder.rtable_ = cte_q->rtable;
-	nr_binder.rteperminfos_ = pg_yaap_compat_query_rteperminfos(cte_q);
 	nr_binder.cte_scopes_.emplace_back();
 	auto non_rec = nr_binder.BindSetOperation(cte_q, sos->larg);
 	if (!non_rec)
@@ -1389,7 +1315,6 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 	auto bind_recursive_term = [&]() {
 		QueryBinder rec_binder = MakeUncorrelatedSubBinder();
 		rec_binder.rtable_ = cte_q->rtable;
-		rec_binder.rteperminfos_ = pg_yaap_compat_query_rteperminfos(cte_q);
 		rec_binder.cte_scopes_.emplace_back();
 		rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
 			cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});

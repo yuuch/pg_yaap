@@ -642,10 +642,9 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp)" \
-  '\beval_const_expressions\s*\(' \
+  "eval_const_expressions() is completely forbidden across src/ (fold constants via YAAP expression binding / LogicalOptimizer)" \
+  '\b(eval_const_expressions|PgEvalConstExprReadOnly)\b' \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/postgres/binding/pg_query_readonly.hpp' \
   src/
 
 check_zero_matches \
@@ -660,11 +659,9 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Bind-time PG prosupport AST rewriting is forbidden (only post-optimization read-only VerifyBoundFuncProsupportSimplify in plan_capability_validator.cpp is allowed)" \
-  '(prosupport_validator\.hpp|\bTrySimplifyOrVerifyPgProsupportAtBind\b|\bRunPgProsupportInSandbox\b)' \
+  "PG prosupport plan-time emulation, planner sandboxes, and pg_statistic type-mutation snooping are forbidden across src/ (AGENTS.md Invariant #8)" \
+  '(prosupport_validator|pg_planner_sandbox|\bprosupport\b|\bVerifyBoundFuncProsupportSimplify\b|\bTrySimplifyOrVerifyPgProsupportAtBind\b|\bRunPgProsupportInSandbox\b|\bRunPgProsupportVerifyInSandbox\b|\bRunInPgPlannerSandbox\b|\bValidateExprPgProsupport\b|\bHostFuncValidatesConstArgsOnNull\b|\bBoundFuncValidatesConstArgsOnNull\b|\bMayValidateConstArgOnNull\b|\bhas_pg_prosupport\b|\bInspectBareNumericAttrStats\b)' \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/postgres/binding/plan_capability_validator.cpp' \
-  --glob '!src/postgres/functions/prosupport_validator.*' \
   src/
 
 check_zero_matches \
@@ -1414,14 +1411,11 @@ guard_names = (
     "InvokePgTryWithCleanup",
     "InvokePgCleanupNoThrow",
     "InvokeWithCppToPgBridge",
-    "RunInPgPlannerSandbox",
-    "RunPgProsupportInSandbox",
 )
 guard_open = re.compile(r'\b(' + '|'.join(guard_names) + r')\s*\(')
 
 # Static helpers that execute exclusively inside an active PG_TRY() /
-# RunInPgPlannerSandbox / InvokePgKernelCall frame (must never nest
-# InvokePgKernelCall inside PG_TRY()).
+# InvokePgKernelCall frame (must never nest InvokePgKernelCall inside PG_TRY()).
 sandbox_only_helpers = {
     ("src/postgres/binding/pg_query_readonly.cpp", "CheckFunctionsInNodeReadOnly"),
 }

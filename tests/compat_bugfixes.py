@@ -2755,14 +2755,14 @@ GRANT SELECT ON arch_num_boundary TO {sub_role};
         workers_list=(1, 2),
     )
 
-    # 4. PostgreSQL prosupport plan-time typmod validation vs WHERE strict-NULL / empty-scan short-circuiting.
+    # 4. Live runtime interval typmod validation vs WHERE FALSE / strict-NULL / empty-scan short-circuiting.
     for qname, qsql, err_sub, exp_yaap in (
         (
-            'arch20261214_prosupport_interval_const_typmod_propagated',
-            'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
-            'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
+            'arch20261214_live_interval_const_typmod_error_raises',
+            'SELECT pg_catalog.interval(make_interval(days => id), 40) '
+            'FROM arch_num_boundary;',
             'interval typmod',
-            None,
+            True,
         ),
         (
             'arch20261214_stable_const_error_in_live_scan_raises',
@@ -2788,6 +2788,13 @@ GRANT SELECT ON arch_num_boundary TO {sub_role};
             expect_yaap=exp_yaap,
             workers_list=(1, 2),
         )
+    assert_yaap_result(
+        'arch20261214_dead_subquery_interval_const_typmod_short_circuits',
+        'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
+        'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
+        '',
+        workers_list=(1, 2),
+    )
     assert_yaap_result(
         'arch20261214_stable_const_error_in_empty_scan_short_circuits',
         'SELECT id FROM arch_num_boundary '
@@ -3000,7 +3007,8 @@ REVOKE ALL ON FUNCTION {SCHEMA}.pr79_secret_stable(int) FROM PUBLIC;
     ):
         assert_parity(qname, qsql, expect_yaap=True, workers_list=(1, 2))
 
-    # 5. Widening int2->int4 cast around bad interval typmod must still trigger prosupport validation.
+    # 5. DuckDB arbitration (AGENTS.md Invariant #8): without PG prosupport emulation,
+    #    WHERE FALSE and strict-NULL interval comparisons fold/short-circuit cleanly to 0 rows on YAAP.
     for qname, q_cast_tm in (
         (
             'pr79_prosupport_widened_cast_typmod_where_false',
@@ -3013,10 +3021,7 @@ REVOKE ALL ON FUNCTION {SCHEMA}.pr79_secret_stable(int) FROM PUBLIC;
             "WHERE pg_catalog.interval(make_interval(days => id), CAST('40'::int2 AS int4)) <= NULL::interval;",
         ),
     ):
-        pg_tm = run_sql(setup_prefix(workers=1, enabled=False) + q_cast_tm)
-        if pg_tm.returncode == 0 or 'invalid interval typmod' not in pg_tm.stderr.lower():
-            raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_tm.stderr}')
-        assert_error(qname, q_cast_tm, 'invalid interval typmod', expect_yaap=None, workers_list=(1, 2))
+        assert_yaap_result(qname, q_cast_tm, '', workers_list=(1, 2))
 
 
 def test_sqlsmith_run_49334757102_fixes():
@@ -4457,8 +4462,8 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         '  SELECT 1 FROM r49589_one '
         '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
         ');',
-        'invalid interval typmod',
-        expect_yaap=None,
+        'interval typmod',
+        expect_yaap=True,
         workers_list=(1, 2),
     )
     # Unreferenced non-throwing LOGICAL_WINDOW over statically-empty FROM prunes cleanly

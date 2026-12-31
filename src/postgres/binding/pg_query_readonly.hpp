@@ -6,7 +6,6 @@ extern "C" {
 #include "nodes/parsenodes.h"
 #include "nodes/pg_list.h"
 #include "nodes/primnodes.h"
-#include "optimizer/optimizer.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 }
@@ -39,15 +38,6 @@ LookupSaopFuncIdReadOnly(const ::ScalarArrayOpExpr *saop)
 	if (OidIsValid(saop->opfuncid))
 		return saop->opfuncid;
 	return OidIsValid(saop->opno) ? get_opcode(saop->opno) : InvalidOid;
-}
-
-inline ::Node *
-PgEvalConstExprReadOnly(const ::Node *expr)
-{
-	if (expr == nullptr)
-		return nullptr;
-	/* PG's eval_const_expressions scribbles opfuncid in-place; always copy first. */
-	return eval_const_expressions(nullptr, static_cast<::Node *>(copyObjectImpl(expr)));
 }
 
 /*

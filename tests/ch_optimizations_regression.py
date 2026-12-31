@@ -190,7 +190,7 @@ def main():
                 WHEN g % 23 = 0 THEN 'NaN'::numeric
                 WHEN g % 29 = 0 THEN 'Infinity'::numeric
                 WHEN g % 31 = 0 THEN '-Infinity'::numeric
-                ELSE (g * 3.14159)::numeric
+                ELSE (g * 3.141)::numeric
             END
         FROM generate_series(1, 12000) AS g;
         ANALYZE wide_late_regular;

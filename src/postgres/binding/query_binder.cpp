@@ -1,3 +1,4 @@
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
@@ -755,7 +756,6 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 	ValidateRtable(pg_query->rtable);
 
 	rtable_ = pg_query->rtable;
-	rteperminfos_ = pg_yaap_compat_query_rteperminfos(pg_query);
 	nullable_rtis_.clear();
 	has_grouping_sets_ = (pg_query->groupingSets != NIL || pg_query->setOperations != nullptr);
 	grouping_set_ref_bindings_.clear();
@@ -917,6 +917,57 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 		throw yaap::UnsupportedQueryException("Unsupported unlowered subquery expression in bound plan");
 
 	return plan;
+}
+
+bool
+QueryBinder::TryEvalImmutablePgConstExpr(::Node *pg_expr, yaap::core::Value &out_val)
+{
+	if (pg_expr == nullptr)
+		return false;
+	if (InvokePgKernelCall([pg_expr]() { return PgExprContainsMutableReadOnly(pg_expr); }))
+		return false;
+
+	if (IsA(pg_expr, Const))
+	{
+		const auto *con = reinterpret_cast<const ::Const *>(pg_expr);
+		return PgEdgeCodec::DatumToValue(
+			con->consttype,
+			con->consttypmod,
+			con->constcollid,
+			con->constvalue,
+			con->constisnull,
+			type_registry_,
+			&type_registry_,
+			out_val,
+			nullptr);
+	}
+
+	try
+	{
+		QueryBinder const_binder(type_registry_, nullptr, nullptr);
+		auto bound = const_binder.BindExpression(pg_expr);
+		if (!bound || !bound->return_type.IsValid())
+			return false;
+		if (bound->type == yaap::ExpressionType::BOUND_CONSTANT)
+		{
+			out_val = static_cast<const yaap::BoundConstantExpression *>(bound.get())->val;
+		}
+		else if (!yaap::TryEvaluateConstantExpr(bound.get(), out_val))
+		{
+			return false;
+		}
+		for (uint32_t fn_oid : const_binder.ExtraFuncAcls())
+			shared_state_->extra_func_acls.push_back(fn_oid);
+		return true;
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (const yaap::UnsupportedQueryException &)
+	{
+		return false;
+	}
 }
 
 }  // namespace yaap::postgres

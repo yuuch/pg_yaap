@@ -157,6 +157,9 @@ private:
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
+	bool TryEvalImmutablePgConstExpr(::Node *pg_expr, yaap::core::Value &out_val);
+	bool ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val);
+	bool ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out);
 
 	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
@@ -191,9 +194,6 @@ private:
 	QueryBinder *parent_ = nullptr;
 	::ParamListInfoData *bound_params_ = nullptr;
 	::List *rtable_ = nullptr;
-	/* rteperminfos of the query rtable_ belongs to: RTEPermissionInfo.selectedCols tells which
-	 * relation columns the parse tree references. */
-	::List *rteperminfos_ = nullptr;
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<ActiveRecursiveCteEntry> active_recursive_ctes_;
 	std::vector<::Node *> case_test_arg_stack_;

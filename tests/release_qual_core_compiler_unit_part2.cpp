@@ -84,25 +84,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		yaap::FoldConstantNullExpr(throw_case_ptr, /*in_filter_truth_context=*/false);
 		assert(throw_case_ptr->type == yaap::ExpressionType::BOUND_CASE);
 
-		/* HostRuntimeBridge::HostFuncValidatesConstArgsOnNull preservation vs NULL-only folding */
-		struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
-			std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
-				const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
-				const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
-			bool HostFuncValidatesConstArgsOnNull(
-				const uint8_t *payload, uint32_t len) const noexcept override
-			{
-				return payload != nullptr && len > 0 && payload[0] != 0;
-			}
-		};
-		const MockProsupportBridge mock_bridge;
-		const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
-		yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
-		struct BridgeRestore {
-			const yaap::core::HostRuntimeBridge *prev;
-			~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
-		} restore_bridge{prev_bridge};
-
+		/* Strict deterministic host functions fold NULL inputs cleanly (no PG prosupport special-casing) */
 		BoundFunction support_fn;
 		support_fn.provider = FunctionProviderKind::HOST_ADAPTER;
 		support_fn.host_payload = {1};
@@ -121,7 +103,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(40, "40")));
 		std::unique_ptr<yaap::Expression> fn_const_ptr = std::move(fn_with_const);
 		yaap::FoldConstantNullExpr(fn_const_ptr, /*in_filter_truth_context=*/false);
-		assert(fn_const_ptr->type == yaap::ExpressionType::BOUND_FUNCTION);
+		assert(fn_const_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(fn_const_ptr.get())->IsNull());
 
 		auto fn_all_null = std::make_unique<yaap::BoundFunctionExpression>("icregexeq");
 		fn_all_null->return_type = LogicalType::Boolean();
@@ -135,7 +118,6 @@ TestSqlsmithArchitecturalRemediation20261214()
 		assert(fn_null_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(static_cast<const yaap::BoundConstantExpression *>(fn_null_ptr.get())->IsNull());
 
-		/* Widening kCastIntToInt wrapping integer const must still preserve validates_const_args_on_null call */
 		auto widened_tm = std::make_unique<yaap::BoundCastExpression>(
 			std::make_unique<yaap::BoundConstantExpression>(Value::Smallint(40, "40")),
 			LogicalType::Integer(),
@@ -150,7 +132,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 		fn_widened_cast->children.push_back(std::move(widened_tm));
 		std::unique_ptr<yaap::Expression> fn_cast_ptr = std::move(fn_widened_cast);
 		yaap::FoldConstantNullExpr(fn_cast_ptr, /*in_filter_truth_context=*/false);
-		assert(fn_cast_ptr->type == yaap::ExpressionType::BOUND_FUNCTION);
+		assert(fn_cast_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(fn_cast_ptr.get())->IsNull());
 	}
 
 	/* 2. RemoveUnusedColumns:
