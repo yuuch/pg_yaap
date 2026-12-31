@@ -264,7 +264,7 @@ TryReduceDateConstTimestampComparison(BoundFunctionExpression *fn)
 		if (fn->bound_fn.bind_data.kind != core::BindDataKind::CMP ||
 			!fn->bound_fn.properties.deterministic ||
 			(fn->bound_fn.properties.env_deps &
-			 (core::kFuncEnvDepTimezone | core::kFuncEnvDepSessionGuc | core::kFuncEnvDepNullIfEq)) != 0)
+			 (core::kFuncEnvDepTimezone | core::kFuncEnvDepSessionGuc)) != 0)
 		{
 			return nullptr;
 		}
@@ -961,7 +961,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			if (strict_fn)
 			{
 				bool has_null_arg = false;
-				bool all_exprs_non_throwing = true;
 				bool any_card_unsafe_single = false;
 				for (const auto &ch : fn->children)
 				{
@@ -969,17 +968,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 						has_null_arg = true;
 					if (ExpressionReferencesAnyAllowedTable(ch.get(), cardinality_unsafe_single_tables))
 						any_card_unsafe_single = true;
-					if (!IsGuaranteedNonThrowingOptimizerExpr(ch.get()))
-						all_exprs_non_throwing = false;
 				}
-				const bool is_nullif_eq =
-					fn->bound_fn.IsValid() &&
-					(fn->bound_fn.properties.env_deps & core::kFuncEnvDepNullIfEq) != 0;
-				const bool nullif_lhs_is_null =
-					is_nullif_eq && fn->children.size() == 2 && IsNullConstantExpr(fn->children[0].get());
-				if (has_null_arg && IsPureFoldableExpr(fn) &&
-					((nullif_lhs_is_null && all_exprs_non_throwing) ||
-					 (!any_card_unsafe_single && (all_exprs_non_throwing || !is_nullif_eq))))
+				if (has_null_arg && IsPureFoldableExpr(fn) && !any_card_unsafe_single)
 				{
 					const core::LogicalType null_type = fn->return_type.IsValid()
 						? fn->return_type

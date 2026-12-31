@@ -3579,6 +3579,30 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
+    assert_parity(
+        'run52946616516_nullif_const_null_folds_throwing_rhs',
+        'SELECT NULL FROM r49517_base r '
+        'WHERE r.id = NULLIF(CAST(NULL AS int2), '
+        '  pg_catalog.int2pl((SELECT max(id)::int2 + 32760::int2 FROM r49517_base), 100::int2));',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run52946616516_nullif_const_null_guards_sibling_multirow_subquery',
+        'SELECT NULL '
+        'WHERE pg_catalog.array_to_tsvector(NULLIF(NULL, CAST(NULL AS _text))) '
+        '      <= CASE WHEN (SELECT id FROM r49517_base) < 0 THEN NULL ELSE CAST(NULL AS tsvector) END;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run52946616516_nullif_throwing_lhs_with_null_rhs_still_throws',
+        'SELECT NULLIF(pg_catalog.daterange(NULL, NULL, r.bad_flags), CAST(NULL AS daterange)) '
+        'FROM r49517_base r;',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
     assert_error(
         'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
         'SELECT NULLIF('

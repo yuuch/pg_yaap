@@ -2423,9 +2423,10 @@ TestSqlsmithRun49517828515Remediation()
 	};
 	const auto &freg = FunctionRegistry::Instance();
 
-	/* 1. runtime_derived NULL (from CASE WHEN col = 1 THEN NULL ELSE NULL) and
-	 *    kFuncEnvDepNullIfEq must NOT strict-NULL-fold away a throwing sibling argument,
-	 *    while still folding when all sibling arguments are guaranteed non-throwing. */
+	/* 1. runtime-derived NULL (from CASE WHEN col = 1 THEN NULL ELSE NULL) must NOT
+	 *    strict-NULL-fold away a throwing sibling argument, while a literal/folded NULL
+	 *    strict comparison (such as NULLIF(NULL, throwing_rhs)) folds to NULL cleanly
+	 *    (matching PostgreSQL 15-19 and DuckDB). */
 	{
 		BoundFunction throw_strict_fn;
 		throw_strict_fn.provider = FunctionProviderKind::HOST_ADAPTER;
@@ -2479,12 +2480,11 @@ TestSqlsmithRun49517828515Remediation()
 		assert(kept_fn->children.size() == 2);
 		assert(kept_fn->children[1]->type == yaap::ExpressionType::BOUND_CASE);
 
-		/* NULLIF equality (kFuncEnvDepNullIfEq) with plan-time NULL LHS and throwing RHS
-		 * must also preserve the throwing RHS. */
+		/* NULLIF(NULL, throwing_rhs) expands to CASE WHEN NULL = throwing_rhs THEN NULL ELSE NULL END;
+		 * strict equality folds NULL = throwing_rhs -> NULL, and CASE collapses to NULL. */
 		BoundFunction nullif_eq_fn = freg.MakeNativeBoundFunction(
 			NativeKernelId::kCmpI32, "=",
 			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
-		nullif_eq_fn.properties.env_deps |= yaap::core::kFuncEnvDepNullIfEq;
 		auto throwing_rhs = std::make_unique<yaap::BoundFunctionExpression>("bad_range_parse");
 		throwing_rhs->return_type = LogicalType::Integer();
 		throwing_rhs->bound_fn = arg_throw_fn;
@@ -2495,9 +2495,16 @@ TestSqlsmithRun49517828515Remediation()
 		nullif_eq->children.push_back(
 			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
 		nullif_eq->children.push_back(std::move(throwing_rhs));
-		std::unique_ptr<yaap::Expression> ne_expr = std::move(nullif_eq);
-		yaap::FoldConstantNullExpr(ne_expr, /*in_filter_truth_context=*/true);
-		assert(ne_expr != nullptr && ne_expr->type == yaap::ExpressionType::BOUND_FUNCTION);
+		auto nullif_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
+		nullif_case->case_checks.push_back(yaap::CaseCheck{
+			std::move(nullif_eq),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+		nullif_case->else_expr =
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()));
+		std::unique_ptr<yaap::Expression> ne_expr = std::move(nullif_case);
+		yaap::FoldConstantNullExpr(ne_expr, /*in_filter_truth_context=*/false);
+		assert(ne_expr != nullptr && ne_expr->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(ne_expr.get())->IsNull());
 	}
 
 	/* 3. RemoveUnusedColumns must preserve unreferenced JOIN_SINGLE when RHS is not
