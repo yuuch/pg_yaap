@@ -497,12 +497,12 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 {
 	/*
 	 * SQL semantics: a HAVING clause without GROUP BY is one implicit group even
-	 * when the query has no aggregate function.  PostgreSQL never looks at the
-	 * table for it: the HAVING is a one-time filter over a single dummy row, so
-	 * the WHERE clause is not evaluated either (SELECT 1 FROM t WHERE 1/a = 1
-	 * HAVING true returns one row; see create_degenerate_grouping_paths in
-	 * PG planner.c).  Bind this shape directly over LogicalDummyScan and let
-	 * BindHaving attach the post-group filter.
+	 * when the query has no aggregate function, and that group exists
+	 * unconditionally: the WHERE clause cannot remove it and cannot affect the
+	 * constant-only output.  Engines therefore skip FROM/WHERE evaluation for
+	 * this degenerate shape (SELECT 1 FROM t WHERE 1/a = 1 HAVING true returns
+	 * one row on PostgreSQL and DuckDB alike).  Bind it directly over
+	 * LogicalDummyScan and let BindHaving attach the post-group filter.
 	 */
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
 	{

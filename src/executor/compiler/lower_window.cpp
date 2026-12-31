@@ -764,9 +764,11 @@ CompileWindowNode(const PhysicalWindow &window,
 	else
 	{
 		/* When a window breaker consumes a multi-branch MetaPipeline
-		 * (such as UNION ALL), serialize branch completion order so ties
-		 * (unordered windows or constant/non-unique ORDER BY keys) preserve
-		 * branch sequence deterministically like PostgreSQL's Append -> WindowAgg. */
+		 * (such as UNION ALL), serialize branch completion order so tie rows
+		 * (unordered windows or constant/non-unique ORDER BY keys) emerge in
+		 * branch sequence deterministically. Their relative order is undefined
+		 * by SQL; pinning it to branch sequence keeps output reproducible
+		 * run-to-run and under differential testing. */
 		{
 			const std::vector<uint32_t> members =
 				lctx.builder->MetaPipelineMembers(child.pipeline_id);

@@ -175,6 +175,18 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/compat/**' src/
 
+# Core Invariant #8 (No PG Planner Emulation): never call or reimplement the
+# PostgreSQL planner internals it names (IS_DUMMY_REL, pull_up_subqueries,
+# restriction_is_always_false, make_one_rel, set_subquery_pathlist) nor the
+# banned provenance/pull-up heuristics (ConstProvenance, IsSubtreePullUpEmpty,
+# SubtreeBlocksSubqueryPullup). Host-layer parity work must delegate to PG's own
+# functions (UnsupportedQueryException -> PostgreSQL) or use catalog data.
+check_zero_matches \
+  "PG planner internals named by Invariant #8 must never be referenced in pg_yaap source" \
+  "(IS_DUMMY_REL|pull_up_subqueries\(|restriction_is_always_false|make_one_rel\(|set_subquery_pathlist|ConstProvenance|IsSubtreePullUpEmpty|SubtreeBlocksSubqueryPullup)" \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
 check_zero_matches \
   "fmgroids.h is restricted to lower src/postgres/ (excluding extension/)" \
   "fmgroids\.h" \
