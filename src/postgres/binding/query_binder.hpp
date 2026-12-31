@@ -50,11 +50,7 @@ struct ActiveRecursiveCteEntry {
 
 using BinderExprKey = std::shared_ptr<const yaap::Expression>;
 
-inline BinderExprKey
-MakeBinderExprKey(const yaap::Expression *expr)
-{
-	return expr != nullptr ? BinderExprKey(expr->Copy()) : BinderExprKey{};
-}
+BinderExprKey MakeBinderExprKey(const yaap::Expression *expr);
 
 inline bool
 BinderExprKeysEqual(const yaap::Expression *lhs, const yaap::Expression *rhs)
