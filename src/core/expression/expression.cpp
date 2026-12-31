@@ -1169,6 +1169,18 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 				case NativeKernelId::kCoalesce:
 				case NativeKernelId::kCopySlot:
 					break;
+				case NativeKernelId::kModI16Checked:
+				case NativeKernelId::kModI32Checked:
+				case NativeKernelId::kModI64Checked:
+				{
+					if (fn->children.size() != 2 || !fn->children[1] ||
+						fn->children[1]->type != yaap::ExpressionType::BOUND_CONSTANT)
+						return false;
+					const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(fn->children[1].get());
+					if (rhs->IsNull() || !rhs->val.HasInt64() || rhs->val.GetInt64() == 0)
+						return false;
+					break;
+				}
 				default:
 					return false;
 			}

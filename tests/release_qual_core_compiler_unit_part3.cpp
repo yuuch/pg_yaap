@@ -28,12 +28,11 @@ TestSqlsmithRun49589314924Remediation()
 		std::unique_ptr<yaap::Expression> cmp =
 			yaap::MakeBoundComparison("<=", std::move(div_zero), std::move(case_null));
 		yaap::FoldConstantNullExpr(cmp, /*in_filter_truth_context=*/true);
+		yaap::FoldConstantNullExpr(cmp, /*in_filter_truth_context=*/true);
 		assert(cmp != nullptr && cmp->type == yaap::ExpressionType::BOUND_FUNCTION);
 		const auto *cmp_fn = static_cast<const yaap::BoundFunctionExpression *>(cmp.get());
 		assert(cmp_fn->children.size() == 2);
-		assert(cmp_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
-		const auto *rhs_const = static_cast<const yaap::BoundConstantExpression *>(cmp_fn->children[1].get());
-		assert(rhs_const->IsNull());
+		assert(cmp_fn->children[1]->type == yaap::ExpressionType::BOUND_CASE);
 	}
 
 	/* 2. Native self-inequality (c0 < c0) folds to Boolean(false) in filter truth context

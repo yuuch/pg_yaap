@@ -36,7 +36,6 @@ bool HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &e
 bool ExprMayThrow(const Expression *expr) noexcept;
 bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
 
-bool ExprUsesHostAdapterFunction(const Expression *expr) noexcept;
 bool CanPropagateNativeEquality(const BoundFunctionExpression *fn) noexcept;
 
 bool IsBoolNotFunctionExpr(const BoundFunctionExpression *fn) noexcept;
@@ -66,5 +65,22 @@ bool ExpressionReferencesAnyAllowedTable(const Expression *expression,
 bool ExpressionsReferenceOnlyAllowedTables(
 	const std::vector<std::unique_ptr<Expression>> &expressions,
 	const std::set<size_t> &allowed_tables);
+
+/*
+ * Host-neutral constant expression evaluation via YAAP's ExprCompiler +
+ * ExprExecutor (using the registered HostRuntimeBridge for HOST_ADAPTER nodes).
+ * Returns false on compilation/runtime evaluation failure without throwing
+ * (except std::bad_alloc), optionally flagging NUMERIC_OUT_OF_RANGE.
+ */
+bool TryEvaluateConstantExpr(const Expression *expr,
+							 core::Value &out_val,
+							 bool *out_numeric_overflow = nullptr);
+
+/*
+ * Return true if `expr` is a deterministic constant DECIMAL expression or
+ * unconstrained DECIMAL cast whose exact evaluation overflows YAAP's 128-bit
+ * fixed-point range (NUMERIC_OUT_OF_RANGE).
+ */
+bool ConstantDecimalExprOverflows128Bit(const Expression &expr);
 
 }  // namespace yaap

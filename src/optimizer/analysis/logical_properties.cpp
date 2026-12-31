@@ -267,6 +267,8 @@ IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 bool
 IsSubplanProvablyAtMostOneRow(const LogicalOperator *op)
 {
+	if (IsSubtreeStaticallyEmpty(op, /*check_contradictory_conjuncts=*/false))
+		return true;
 	while (op != nullptr)
 	{
 		switch (op->type)
@@ -593,13 +595,16 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_WINDOW: {
-			const auto &win = static_cast<const LogicalWindow &>(*op);
-			if (WindowClausesMayThrow(win))
-				return false;
-			for (const auto &we : win.window_exprs)
+			if (!child_statically_empty())
 			{
-				if (WindowExprMayThrow(we))
+				const auto &win = static_cast<const LogicalWindow &>(*op);
+				if (WindowClausesMayThrow(win))
 					return false;
+				for (const auto &we : win.window_exprs)
+				{
+					if (WindowExprMayThrow(we))
+						return false;
+				}
 			}
 			break;
 		}
@@ -688,106 +693,6 @@ SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept
 	for (const auto &ch : op->children)
 	{
 		if (SubtreeContainsRecursiveCte(ch.get()))
-			return true;
-	}
-	return false;
-}
-
-bool
-SubtreeUsesHostAdapterFunction(const LogicalOperator *op) noexcept
-{
-	if (op == nullptr)
-		return false;
-	switch (op->type)
-	{
-		case LogicalOperatorType::LOGICAL_GET:
-			for (const auto &e : static_cast<const LogicalGet *>(op)->filters)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_FILTER:
-			for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-			for (const auto &e : static_cast<const LogicalProjection *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
-			const auto *agg = static_cast<const LogicalAggregate *>(op);
-			for (const auto &e : agg->groups)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			for (const auto &e : agg->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_ORDER:
-			for (const auto &o : static_cast<const LogicalOrder *>(op)->orders)
-				if (ExprUsesHostAdapterFunction(o.expression.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_LIMIT: {
-			const auto *lim = static_cast<const LogicalLimit *>(op);
-			if (ExprUsesHostAdapterFunction(lim->limit_count.get()) ||
-				ExprUsesHostAdapterFunction(lim->limit_offset.get()))
-			{
-				return true;
-			}
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			if (ExprUsesHostAdapterFunction(
-					static_cast<const LogicalExpandRows *>(op)->repeat_count.get()))
-			{
-				return true;
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_VALUES:
-			for (const auto &row : static_cast<const LogicalValues *>(op)->rows)
-			{
-				for (const auto &e : row)
-					if (ExprUsesHostAdapterFunction(e.get()))
-						return true;
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (const auto &e : static_cast<const LogicalDistinct *>(op)->expressions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		case LogicalOperatorType::LOGICAL_WINDOW: {
-			const auto *win = static_cast<const LogicalWindow *>(op);
-			for (const auto &we : win->window_exprs)
-			{
-				for (const auto &a : we.args)
-					if (ExprUsesHostAdapterFunction(a.get()))
-						return true;
-				if (ExprUsesHostAdapterFunction(we.filter_expr.get()))
-					return true;
-			}
-			for (const auto &p : win->partitions)
-				if (ExprUsesHostAdapterFunction(p.get()))
-					return true;
-			for (const auto &o : win->orders)
-				if (ExprUsesHostAdapterFunction(o.expression.get()))
-					return true;
-			break;
-		}
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
-				if (ExprUsesHostAdapterFunction(e.get()))
-					return true;
-			break;
-		default:
-			break;
-	}
-	for (const auto &ch : op->children)
-	{
-		if (SubtreeUsesHostAdapterFunction(ch.get()))
 			return true;
 	}
 	return false;

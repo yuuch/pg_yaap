@@ -1,5 +1,6 @@
 #include "optimizer/rewrite/column_pruning_rewriter.hpp"
 
+#include "functions/aggregate_function.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
@@ -214,7 +215,15 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			auto &aggregate = static_cast<LogicalAggregate &>(op);
 			std::set<BindingKey> child_required;
 			CollectExpressionListBindings(aggregate.groups, child_required);
-			CollectExpressionListBindings(aggregate.expressions, child_required);
+			for (size_t idx = 0; idx < aggregate.expressions.size(); ++idx)
+			{
+				if (all_outputs_required ||
+					ContainsBinding(required,
+									ColumnBinding{aggregate.aggregate_index, ProjectionIndex{idx}}))
+				{
+					CollectExpressionBindings(aggregate.expressions[idx].get(), child_required);
+				}
+			}
 			PruneRequiredColumns(
 				op.children[0], child_required, false, allow_unsafe_single_prune);
 			return;
@@ -389,27 +398,13 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				}
 				if (!any_win_output_used)
 				{
-					bool safe_to_drop = !WindowClausesMayThrow(window);
-					for (const auto &we : window.window_exprs)
-					{
-						if (!safe_to_drop)
-							break;
-						if (WindowExprMayThrow(we))
-						{
-							safe_to_drop = false;
-							break;
-						}
-					}
-					if (safe_to_drop || allow_unsafe_single_prune)
-					{
-						auto kept_child = std::move(op.children[0]);
-						op_ptr = std::move(kept_child);
-						PruneRequiredColumns(op_ptr,
-											 required,
-											 false,
-											 allow_unsafe_single_prune);
-						return;
-					}
+					auto kept_child = std::move(op.children[0]);
+					op_ptr = std::move(kept_child);
+					PruneRequiredColumns(op_ptr,
+										 required,
+										 false,
+										 allow_unsafe_single_prune);
+					return;
 				}
 			}
 			std::set<BindingKey> child_required;
@@ -417,10 +412,16 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			AddBindingsForTables(required, child_tables, child_required);
 			CollectExpressionListBindings(window.partitions, child_required);
 			CollectOrderBindings(window.orders, child_required);
-			for (const auto &wexpr : window.window_exprs)
+			for (size_t i = 0; i < window.window_exprs.size(); ++i)
 			{
-				CollectExpressionListBindings(wexpr.args, child_required);
-				CollectExpressionBindings(wexpr.filter_expr.get(), child_required);
+				if (!all_outputs_required && window.rank_limit == 0 &&
+					!ContainsBinding(required,
+									 ColumnBinding{window.table_index, ProjectionIndex{i}}))
+				{
+					continue;
+				}
+				CollectExpressionListBindings(window.window_exprs[i].args, child_required);
+				CollectExpressionBindings(window.window_exprs[i].filter_expr.get(), child_required);
 			}
 			PruneRequiredColumns(op.children[0],
 								 child_required,
@@ -621,10 +622,50 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
 			return;
 		}
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			auto *window = static_cast<LogicalWindow *>(op);
+			if (!positional_outputs && window->rank_limit == 0 && !window->window_exprs.empty())
+			{
+				const size_t n = window->window_exprs.size();
+				const bool sync_names = (window->output_names.size() == n);
+				std::vector<size_t> kept_indices;
+				kept_indices.reserve(n);
+				for (size_t idx = 0; idx < n; ++idx)
+				{
+					if (all_refs.count({window->table_index.index, idx}) > 0)
+						kept_indices.push_back(idx);
+				}
+				if (!kept_indices.empty() && kept_indices.size() < n)
+				{
+					std::vector<WindowExprNode> new_exprs;
+					std::vector<std::string> new_names;
+					new_exprs.reserve(kept_indices.size());
+					if (sync_names)
+						new_names.reserve(kept_indices.size());
+					for (size_t new_idx = 0; new_idx < kept_indices.size(); ++new_idx)
+					{
+						const size_t old_idx = kept_indices[new_idx];
+						new_exprs.push_back(std::move(window->window_exprs[old_idx]));
+						if (sync_names)
+							new_names.push_back(std::move(window->output_names[old_idx]));
+						if (new_idx != old_idx)
+						{
+							remapped[{window->table_index.index, old_idx}] =
+								ColumnBinding{window->table_index, ProjectionIndex{new_idx}};
+						}
+					}
+					window->window_exprs = std::move(new_exprs);
+					if (sync_names)
+						window->output_names = std::move(new_names);
+				}
+			}
+			for (auto &ch : op->children)
+				CompactDeadProjectionColumns(ch.get(), positional_outputs, all_refs, remapped);
+			return;
+		}
 		case LogicalOperatorType::LOGICAL_FILTER:
 		case LogicalOperatorType::LOGICAL_ORDER:
 		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_WINDOW:
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			for (auto &ch : op->children)
@@ -638,10 +679,80 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				CompactDeadProjectionColumns(ch.get(), child_pos, all_refs, remapped);
 			return;
 		}
-		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			auto *agg = static_cast<LogicalAggregate *>(op);
+			if (!positional_outputs && !agg->expressions.empty())
+			{
+				const size_t n = agg->expressions.size();
+				const bool sync_names = (agg->aggregate_names.size() == n);
+				std::vector<size_t> kept_indices;
+				kept_indices.reserve(n);
+				for (size_t idx = 0; idx < n; ++idx)
+				{
+					if (all_refs.count({agg->aggregate_index.index, idx}) > 0)
+						kept_indices.push_back(idx);
+				}
+				if (kept_indices.size() < n)
+				{
+					if (!kept_indices.empty())
+					{
+						std::vector<std::unique_ptr<Expression>> new_exprs;
+						std::vector<std::string> new_names;
+						new_exprs.reserve(kept_indices.size());
+						if (sync_names)
+							new_names.reserve(kept_indices.size());
+						for (size_t new_idx = 0; new_idx < kept_indices.size(); ++new_idx)
+						{
+							const size_t old_idx = kept_indices[new_idx];
+							new_exprs.push_back(std::move(agg->expressions[old_idx]));
+							if (sync_names)
+								new_names.push_back(std::move(agg->aggregate_names[old_idx]));
+							if (new_idx != old_idx)
+							{
+								remapped[{agg->aggregate_index.index, old_idx}] =
+									ColumnBinding{agg->aggregate_index, ProjectionIndex{new_idx}};
+							}
+						}
+						agg->expressions = std::move(new_exprs);
+						if (sync_names)
+							agg->aggregate_names = std::move(new_names);
+					}
+					else if (!agg->groups.empty())
+					{
+						agg->expressions.clear();
+						if (sync_names)
+							agg->aggregate_names.clear();
+					}
+					else
+					{
+						const bool already_dummy_count_star =
+							(n == 1 && agg->expressions[0] &&
+							 agg->expressions[0]->type == ExpressionType::BOUND_AGGREGATE &&
+							 static_cast<const BoundAggregateExpression *>(agg->expressions[0].get())->bound_agg.IsCountStar() &&
+							 static_cast<const BoundAggregateExpression *>(agg->expressions[0].get())->children.empty() &&
+							 static_cast<const BoundAggregateExpression *>(agg->expressions[0].get())->filter_expr == nullptr &&
+							 static_cast<const BoundAggregateExpression *>(agg->expressions[0].get())->order_by.empty());
+						if (!already_dummy_count_star)
+						{
+							const core::BoundAggregateFunction count_star =
+								core::AggregateRegistry::Instance().Resolve(
+									"count", {}, false, core::LogicalType::Bigint());
+							if (count_star.IsValid())
+							{
+								agg->expressions.clear();
+								agg->expressions.push_back(std::make_unique<BoundAggregateExpression>(
+									"count", count_star, false, core::LogicalType::Bigint()));
+								if (sync_names)
+									agg->aggregate_names = {"count"};
+							}
+						}
+					}
+				}
+			}
 			for (auto &ch : op->children)
 				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
 			return;
+		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			const bool right_hidden =

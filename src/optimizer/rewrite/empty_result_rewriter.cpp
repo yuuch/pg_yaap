@@ -35,8 +35,15 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 		get->filters.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 		return;
 	}
-	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
-		(clear_onetime_gates || !preserve_limit_barrier || IsSubtreeStaticallyEmpty(op)))
+	if (op->type == LogicalOperatorType::LOGICAL_VALUES)
+	{
+		static_cast<LogicalValues *>(op)->rows.clear();
+		return;
+	}
+	const bool is_false_filter =
+		(op->type == LogicalOperatorType::LOGICAL_FILTER &&
+		 (clear_onetime_gates || !preserve_limit_barrier || IsSubtreeStaticallyEmpty(op)));
+	if (is_false_filter)
 	{
 		auto *filter = static_cast<LogicalFilter *>(op);
 		filter->expressions.clear();
@@ -53,17 +60,41 @@ ForceSubtreeScansEmpty(LogicalOperator *op,
 			 * empty its input subtree without zeroing the aggregate's output.
 			 */
 			op->estimated_cardinality = 1;
-			if (!op->children.empty())
+			if (!op->children.empty() && op->children[0])
 			{
-				ForceSubtreeScansEmpty(op->children[0].get(),
-									   preserve_limit_barrier,
-									   clear_onetime_gates);
+				if (op->children[0]->type == LogicalOperatorType::LOGICAL_DUMMY)
+				{
+					op->children[0]->estimated_cardinality = 0;
+					auto flt = std::make_unique<LogicalFilter>();
+					flt->estimated_cardinality = 0;
+					flt->expressions.push_back(
+						std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+					flt->children.push_back(std::move(op->children[0]));
+					op->children[0] = std::move(flt);
+				}
+				else
+				{
+					ForceSubtreeScansEmpty(op->children[0].get(),
+										   preserve_limit_barrier,
+										   clear_onetime_gates);
+				}
 			}
 			return;
 		}
 	}
 	for (auto &ch : op->children)
 	{
+		if (ch && ch->type == LogicalOperatorType::LOGICAL_DUMMY && !is_false_filter)
+		{
+			ch->estimated_cardinality = 0;
+			auto flt = std::make_unique<LogicalFilter>();
+			flt->estimated_cardinality = 0;
+			flt->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+			flt->children.push_back(std::move(ch));
+			ch = std::move(flt);
+			continue;
+		}
 		ForceSubtreeScansEmpty(ch.get(),
 							   preserve_limit_barrier,
 							   clear_onetime_gates);
@@ -124,10 +155,10 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 		{
 			ForceSubtreeScansEmpty(op->children[0].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/empty_kills_gate);
+								   /*clear_onetime_gates=*/true);
 			ForceSubtreeScansEmpty(op->children[1].get(),
 								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/empty_kills_gate);
+								   /*clear_onetime_gates=*/true);
 			op->estimated_cardinality = 0;
 		}
 		else if (IsSubtreeStaticallyEmpty(op->children[0].get()) ||
@@ -156,8 +187,12 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 				!j->IsCorrelated() && is_authoritative_empty_gate(j->children[1].get());
 			if (c0_auth_empty || c1_auth_empty)
 			{
-				ForceSubtreeScansEmpty(j->children[0].get());
-				ForceSubtreeScansEmpty(j->children[1].get());
+				ForceSubtreeScansEmpty(j->children[0].get(),
+									   /*preserve_limit_barrier=*/false,
+									   /*clear_onetime_gates=*/true);
+				ForceSubtreeScansEmpty(j->children[1].get(),
+									   /*preserve_limit_barrier=*/false,
+									   /*clear_onetime_gates=*/true);
 				op->estimated_cardinality = 0;
 			}
 			else if (IsSubtreeStaticallyEmpty(op))
@@ -173,11 +208,19 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 			if (is_authoritative_empty_gate(j->children[0].get()) ||
 				is_correlated_empty_outer)
 			{
-				ForceSubtreeScansEmpty(j->children[0].get());
+				ForceSubtreeScansEmpty(j->children[0].get(),
+									   /*preserve_limit_barrier=*/false,
+									   /*clear_onetime_gates=*/true);
 				if (!j->IsCorrelated() || is_correlated_empty_outer)
-					ForceSubtreeScansEmpty(j->children[1].get());
+				{
+					ForceSubtreeScansEmpty(j->children[1].get(),
+										   /*preserve_limit_barrier=*/false,
+										   /*clear_onetime_gates=*/true);
+				}
 				else
+				{
 					ForceSubtreeScansEmptyIfSafe(j->children[1].get());
+				}
 				op->estimated_cardinality = 0;
 			}
 			else if (IsSubtreeStaticallyEmpty(j->children[0].get()))
@@ -190,8 +233,12 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 		{
 			if (is_authoritative_empty_gate(j->children[1].get()))
 			{
-				ForceSubtreeScansEmpty(j->children[0].get());
-				ForceSubtreeScansEmpty(j->children[1].get());
+				ForceSubtreeScansEmpty(j->children[0].get(),
+									   /*preserve_limit_barrier=*/false,
+									   /*clear_onetime_gates=*/true);
+				ForceSubtreeScansEmpty(j->children[1].get(),
+									   /*preserve_limit_barrier=*/false,
+									   /*clear_onetime_gates=*/true);
 				op->estimated_cardinality = 0;
 			}
 			else if (IsSubtreeStaticallyEmpty(j->children[1].get()))

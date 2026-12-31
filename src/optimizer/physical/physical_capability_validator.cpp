@@ -1,4 +1,5 @@
 #include "optimizer/physical/physical_capability_validator.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
 #include "optimizer/physical/physical_bigint_lineage.hpp"
@@ -164,6 +165,9 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid()) {
 				return Reject("unbound scalar function: " + fn.function_name);
 			}
+			if (ConstantDecimalExprOverflows128Bit(fn)) {
+				return Reject("constant DECIMAL expression exceeds 128-bit fixed-point capacity");
+			}
 			for (const auto &ch : fn.children) {
 				auto r = ValidateExpression(ch.get(), false);
 				if (!r.supported) {
@@ -246,6 +250,9 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			const auto &cast = static_cast<const BoundCastExpression &>(*expr);
 			if (!cast.bound_fn.IsValid()) {
 				return Reject("unbound cast expression");
+			}
+			if (ConstantDecimalExprOverflows128Bit(cast)) {
+				return Reject("constant DECIMAL cast exceeds 128-bit fixed-point capacity");
 			}
 			return ValidateExpression(cast.child.get(), false);
 		}

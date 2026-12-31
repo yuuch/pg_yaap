@@ -4,6 +4,7 @@
 #include "functions/scalar_function.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace yaap::core {
@@ -25,6 +26,10 @@ public:
 		const char *b,
 		uint32_t blen,
 		uint32_t collation_tag) const;
+
+	virtual bool RunSandboxedConstantEval(
+		const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
+		bool *out_numeric_overflow = nullptr) const;
 };
 
 void RegisterHostRuntimeBridge(const HostRuntimeBridge *bridge) noexcept;

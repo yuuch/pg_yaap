@@ -829,7 +829,6 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 	rtable_ = pg_query->rtable;
 	rteperminfos_ = pg_yaap_compat_query_rteperminfos(pg_query);
 	nullable_rtis_.clear();
-	pulled_up_rte_consts_.clear();
 	has_grouping_sets_ = (pg_query->groupingSets != NIL || pg_query->setOperations != nullptr);
 	grouping_set_ref_bindings_.clear();
 	std::vector<::CommonTableExpr *> current_cte_scope;
@@ -907,7 +906,7 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 
 	if (pg_query->jointree->quals != nullptr)
 	{
-		auto filter_expr = BindFilterExpression(pg_query->jointree->quals);
+		auto filter_expr = BindExpression(pg_query->jointree->quals);
 		if (!filter_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
 		plan = BindFilterWithSubqueries(
