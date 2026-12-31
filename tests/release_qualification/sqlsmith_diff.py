@@ -272,12 +272,14 @@ VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_
 
 _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
     # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, pg_get_acl,
-    # pg_describe_object, timestamp.c interval_scale, mcxt.c MemoryContextAlloc)
-    # that validate arbitrary SQL data inputs via bare elog(ERROR, ...) (SQLSTATE XX000).
+    # pg_describe_object, timestamp.c interval_scale/intervaltypmodleastfield,
+    # mcxt.c MemoryContextAlloc) that validate arbitrary SQL data inputs via
+    # bare elog(ERROR, ...) (SQLSTATE XX000).
     "unrecognized object type abbreviation:",
     "unrecognized class id:",
     "unsupported object class:",
     "unrecognized interval typmod:",
+    "invalid interval typmod:",
     "unrecognized privilege type:",
     "invalid memory alloc request size",
 )

@@ -2480,6 +2480,63 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         out_r10 = h_r10.evaluate_statement(sql_r10_2b, analyze_sql_determinism(sql_r10_2b), recover_on_crash=False)
         self.assertEqual(out_r10.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
 
+        # 5. #332 (883e572549dd): PG interval_support()/intervaltypmodleastfield()
+        #    raises bare elog(ERROR, "invalid INTERVAL typmod: 0x%x") (XX000) at
+        #    plan time even on statically empty subqueries; skip on 0-row empty
+        #    short-circuit while still flagging live non-empty or unknown XX000.
+        err_iv_typmod = SessionResult(
+            ok=False, sqlstate="XX000", error_msg="invalid INTERVAL typmod: 0x1"
+        )
+        sql_iv_empty = (
+            "SELECT NULL AS c2 FROM (SELECT WHERE NULL) AS subq_0 "
+            "WHERE pg_catalog.interval((SELECT iv FROM rq.type_matrix), 1) <= NULL"
+        )
+        h_iv_empty = self._make_harness(
+            pg_res=err_iv_typmod,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_iv_typmod,
+            yaap_exp_rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=0, cols=1, exprs=1]",),
+            ],
+        )
+        out_iv_empty = h_iv_empty.evaluate_statement(
+            sql_iv_empty, analyze_sql_determinism(sql_iv_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_iv_empty.category, STATUS_SKIP_EMPTY_SHORT_CIRCUIT)
+
+        # Unrelated PG XX000 on the same empty query MUST still fail.
+        err_unknown_xx = SessionResult(
+            ok=False, sqlstate="XX000", error_msg="unexpected planner invariant failure"
+        )
+        h_xx_bad = self._make_harness(
+            pg_res=err_unknown_xx,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_unknown_xx,
+            yaap_exp_rows=[
+                ("Planner: YAAP optimizer",),
+                ("YAAP Physical Plan:",),
+                ("PROJECTION [rows=0, cols=1, exprs=1]",),
+            ],
+        )
+        out_xx_bad = h_xx_bad.evaluate_statement(
+            sql_iv_empty, analyze_sql_determinism(sql_iv_empty), recover_on_crash=False
+        )
+        self.assertEqual(out_xx_bad.category, BUG_ERROR_MISMATCH)
+
+        # Live non-empty query missing interval typmod error MUST still fail.
+        sql_iv_live = "SELECT pg_catalog.interval(iv, 1) FROM rq.type_matrix"
+        h_iv_live = self._make_harness(
+            pg_res=err_iv_typmod,
+            yaap_res=SessionResult(ok=True, rows=[("00:00:00",)]),
+            pg_exp_res=err_iv_typmod,
+        )
+        out_iv_live = h_iv_live.evaluate_statement(
+            sql_iv_live, analyze_sql_determinism(sql_iv_live), recover_on_crash=False
+        )
+        self.assertEqual(out_iv_live.category, BUG_ERROR_MISMATCH)
+
     def test_diff_runner_invariant8_parity(self) -> None:
         from tests.release_qualification.common import (
             QueryOutcome,

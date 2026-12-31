@@ -742,6 +742,7 @@ _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
     "unrecognized class id:",
     "unsupported object class:",
     "unrecognized interval typmod:",
+    "invalid interval typmod:",
     "unrecognized privilege type:",
     "invalid memory alloc request size",
 )
