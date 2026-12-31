@@ -455,7 +455,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--create-issues", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--existing-issues-json", default="", help="Optional mock open-issues JSON for tests")
-    parser.add_argument("--max-new-issues", type=int, default=5)
+    parser.add_argument("--max-new-issues", type=int, default=10)
     parser.add_argument("--label", default="sqlsmith")
     parser.add_argument("--fail-on-bugs", action="store_true")
     parser.add_argument(
