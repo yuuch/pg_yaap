@@ -1,5 +1,5 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 
@@ -319,25 +319,115 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 				 IsA(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg, ArrayExpr) &&
 				 !reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->multidims &&
 				 list_length(reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->elements) <= 64 &&
-				 !InvokePgKernelCall([lhs_node]() { return PgExprContainsVolatileReadOnly(lhs_node); }))
+				 !InvokePgKernelCall([lhs_node, rhs_node]() {
+					 return PgExprContainsVolatileReadOnly(lhs_node) ||
+							PgExprContainsVolatileReadOnly(rhs_node);
+				 }))
 		{
-			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg);
-			bool ok_const = true;
+			ArrayCoerceExpr *ace = reinterpret_cast<ArrayCoerceExpr *>(rhs_node);
+			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(ace->arg);
+			auto is_null_preserving_coercion = [](auto &&self, const yaap::Expression *e) -> bool {
+				if (!e)
+					return false;
+				switch (e->type)
+				{
+					case yaap::ExpressionType::BOUND_CONSTANT:
+					case yaap::ExpressionType::BOUND_COLUMN_REF:
+					case yaap::ExpressionType::BOUND_PARAM:
+					case yaap::ExpressionType::BOUND_SQL_VALUE:
+					case yaap::ExpressionType::BOUND_SUBQUERY:
+					case yaap::ExpressionType::BOUND_AGGREGATE:
+						return true;
+					case yaap::ExpressionType::BOUND_CAST:
+					{
+						const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+						const bool strict_cast = !cast->try_cast &&
+							(!cast->bound_fn.IsValid() ||
+							 cast->bound_fn.IsNative() ||
+							 cast->bound_fn.properties.default_null_behavior);
+						return strict_cast && self(self, cast->child.get());
+					}
+					case yaap::ExpressionType::BOUND_FUNCTION:
+					{
+						const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+						if (fn->winref != 0)
+							return true;
+						const bool strict_fn = fn->bound_fn.IsValid() &&
+							(fn->bound_fn.IsNative()
+								? !yaap::core::IsNativeNonStrictKernel(
+									  fn->bound_fn.native_kernel_id, fn->bound_fn.bind_data)
+								: fn->bound_fn.properties.default_null_behavior);
+						if (!strict_fn)
+							return false;
+						for (const auto &ch : fn->children)
+						{
+							if (!self(self, ch.get()))
+								return false;
+						}
+						return true;
+					}
+					default:
+						return false;
+				}
+			};
+
+			const Oid target_elem_oid = ace->elemexpr != nullptr
+				? SafeExprType(reinterpret_cast<const ::Node *>(ace->elemexpr))
+				: InvokePgKernelCall([&]() { return get_element_type(ace->resulttype); });
+			const int32 target_elem_typmod = ace->elemexpr != nullptr
+				? SafeExprTypmod(reinterpret_cast<const ::Node *>(ace->elemexpr))
+				: ace->resulttypmod;
+			const Oid target_elem_coll = ace->elemexpr != nullptr
+				? SafeExprCollation(reinterpret_cast<const ::Node *>(ace->elemexpr))
+				: ace->resultcollid;
+			const LogicalType target_elem_lt = OidIsValid(target_elem_oid)
+				? TypeBinder::BindType(
+					  static_cast<uint32_t>(target_elem_oid),
+					  target_elem_typmod,
+					  static_cast<uint32_t>(target_elem_coll),
+					  type_registry_).logical_type
+				: LogicalType::Invalid();
+
+			elem_exprs.reserve(static_cast<size_t>(list_length(arr->elements)));
+			all_const_elems = true;
 			ListCell *lc;
 			foreach(lc, arr->elements)
 			{
-				auto ec = BindExpression(static_cast<::Node *>(lfirst(lc)));
-				if (!ec || ec->type != yaap::ExpressionType::BOUND_CONSTANT)
+				::Node *raw_elem = static_cast<::Node *>(lfirst(lc));
+				std::unique_ptr<yaap::Expression> ec;
+				if (raw_elem != nullptr && IsA(raw_elem, Const) &&
+					reinterpret_cast<Const *>(raw_elem)->constisnull &&
+					target_elem_lt.IsValid())
 				{
-					ok_const = false;
-					break;
+					ec = std::make_unique<yaap::BoundConstantExpression>(
+						yaap::core::Value::Null(target_elem_lt));
 				}
+				else if (ace->elemexpr != nullptr)
+				{
+					struct ElemCaseArgGuard {
+						std::vector<::Node *> &stack;
+						ElemCaseArgGuard(std::vector<::Node *> &s, ::Node *arg) : stack(s)
+						{
+							stack.push_back(arg);
+						}
+						~ElemCaseArgGuard() { stack.pop_back(); }
+					} guard(case_test_arg_stack_, raw_elem);
+					ec = BindExpression(reinterpret_cast<::Node *>(ace->elemexpr));
+					if (!ec || !is_null_preserving_coercion(is_null_preserving_coercion, ec.get()))
+						throw yaap::UnsupportedQueryException(
+							"Unsupported non-strict element coercion inside IN/ANY/ALL array");
+				}
+				else
+				{
+					ec = BindExpression(raw_elem);
+				}
+				if (!ec)
+					throw yaap::UnsupportedQueryException("Failed to bind coerced ScalarArrayOpExpr element");
+				if (ec->type != yaap::ExpressionType::BOUND_CONSTANT)
+					all_const_elems = false;
 				elem_exprs.push_back(std::move(ec));
 			}
-			if (!ok_const)
-				throw yaap::UnsupportedQueryException("Unsupported non-constant element inside IN/ANY/ALL array");
 			expand_inline = true;
-			all_const_elems = true;
 		}
 
 		if (expand_inline)

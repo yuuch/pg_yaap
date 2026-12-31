@@ -1,6 +1,12 @@
 #include "optimizer/analysis/expression_identity.hpp"
 
+#include "types/decimal.hpp"
+#include "types/varnumeric_compare.hpp"
+
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -10,13 +16,21 @@ namespace yaap {
 namespace {
 
 void
-AppendHexBytes(std::ostream &ss, const std::vector<uint8_t> &bytes)
+AppendHexRaw(std::ostream &ss, const void *data, size_t len)
 {
 	static constexpr char kHex[] = "0123456789abcdef";
-	for (uint8_t b : bytes)
+	const auto *p = static_cast<const uint8_t *>(data);
+	for (size_t i = 0; i < len; ++i)
 	{
+		const uint8_t b = p[i];
 		ss << kHex[(b >> 4) & 0x0f] << kHex[b & 0x0f];
 	}
+}
+
+void
+AppendHexBytes(std::ostream &ss, const std::vector<uint8_t> &bytes)
+{
+	AppendHexRaw(ss, bytes.data(), bytes.size());
 }
 
 void
@@ -24,9 +38,91 @@ AppendCanonicalLiteralKey(std::ostream &ss, const BoundConstantExpression &c)
 {
 	ss << "K:" << c.return_type.ExactToString() << ":" << c.Hash() << ":";
 	if (c.IsNull())
+	{
 		ss << "NULL";
-	else
-		ss << c.Text().size() << "#" << c.Text();
+		return;
+	}
+	const core::Value &v = c.val;
+	if (c.return_type.id == core::LogicalTypeId::DECIMAL &&
+		(v.HasInt128() || v.HasInt64()))
+	{
+		const core::NumericWideInt w = v.HasInt128()
+			? v.GetInt128()
+			: core::DecimalWiden(v.GetInt64());
+		uint64_t lo = static_cast<uint64_t>(static_cast<unsigned __int128>(w));
+		uint64_t hi = static_cast<uint64_t>(static_cast<unsigned __int128>(w) >> 64);
+		ss << "D:" << hi << ":" << lo;
+		return;
+	}
+	if (v.HasInt128())
+	{
+		const unsigned __int128 u = static_cast<unsigned __int128>(v.GetInt128());
+		const uint64_t lo = static_cast<uint64_t>(u);
+		const uint64_t hi = static_cast<uint64_t>(u >> 64);
+		ss << "I128:" << hi << ":" << lo;
+		return;
+	}
+	if (v.HasInt64())
+	{
+		ss << "I64:" << v.GetInt64();
+		return;
+	}
+	if (v.HasFloat64())
+	{
+		double d = v.GetFloat64();
+		uint64_t bits = 0;
+		if (std::isnan(d))
+		{
+			bits = UINT64_C(0x7ff8000000000000);
+		}
+		else if (d == 0.0)
+		{
+			bits = 0;
+		}
+		else
+		{
+			std::memcpy(&bits, &d, sizeof(bits));
+		}
+		ss << "F64:" << bits;
+		return;
+	}
+	if (c.return_type.id == core::LogicalTypeId::VARNUMERIC && v.HasRawBytes())
+	{
+		const auto &raw = v.GetRawBytes();
+		const auto pv = core::varnumeric_detail::ParseVarNumericBytes(
+			raw.data(), static_cast<uint32_t>(raw.size()));
+		ss << "VN:" << static_cast<int>(pv.rank);
+		if (pv.rank == 1 || pv.rank == -1)
+		{
+			ss << ":" << pv.weight << ":" << pv.ndigits << ":";
+			for (int32_t i = 0; i < pv.ndigits; ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << core::varnumeric_detail::LoadDigitI16(pv.digits_bytes, i);
+			}
+		}
+		return;
+	}
+	if (v.HasRawBytes())
+	{
+		const auto &raw = v.GetRawBytes();
+		if (c.return_type.TrimsTrailingSpaces())
+		{
+			size_t len = raw.size();
+			while (len > 0 && raw[len - 1] == ' ')
+				--len;
+			ss << "B:" << len << "#";
+			AppendHexRaw(ss, raw.data(), len);
+		}
+		else
+		{
+			ss << "B:" << raw.size() << "#";
+			AppendHexRaw(ss, raw.data(), raw.size());
+		}
+		return;
+	}
+	ss << "T:" << c.Text().size() << "#" << c.Text();
 }
 
 }  // namespace

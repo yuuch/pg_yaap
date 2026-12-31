@@ -1,4 +1,4 @@
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
@@ -445,8 +445,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			auto subquery = child.BindQuery(sub_q);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
-			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
-				CollectPulledUpSubqueryConsts(rtref->rtindex, sub_q, child);
 			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
 			return subquery;
 		}
@@ -564,7 +562,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (n_cols == 0)
 				throw yaap::UnsupportedQueryException("Unsupported zero-column VALUES RTE");
 
-
 			std::vector<std::vector<std::unique_ptr<yaap::Expression>>> bound_rows;
 			bound_rows.reserve(static_cast<size_t>(list_length(rte->values_lists)));
 			ListCell *rlc;
@@ -672,9 +669,13 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							}
 						}
 					}
-					if (!saw_varnum && saw_dec &&
-						(col_lt.id != LogicalTypeId::VARNUMERIC ||
-						 (max_scale >= 0 && max_scale <= 18 && (max_int_digits + static_cast<int>(max_scale)) <= 38)))
+					if (saw_varnum)
+					{
+						col_lt = LogicalType::VarNumeric();
+					}
+					else if (saw_dec &&
+							 (col_lt.id != LogicalTypeId::VARNUMERIC ||
+							  (max_scale >= 0 && max_scale <= 18 && (max_int_digits + static_cast<int>(max_scale)) <= 38)))
 					{
 						if ((max_int_digits + static_cast<int>(max_scale)) > 18 || max_scale > 6)
 							wide = true;
@@ -749,7 +750,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->children.push_back(std::move(right_child));
 			if (jexpr->quals != nullptr)
 			{
-				auto join_cond = BindFilterExpression(jexpr->quals);
+				auto join_cond = BindExpression(jexpr->quals);
 				if (!join_cond)
 					throw yaap::UnsupportedQueryException("Failed to bind LATERAL JoinExpr quals");
 				if (ExpressionContainsSubquery(join_cond.get()))
@@ -767,7 +768,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					join_op->conditions.push_back(std::move(join_cond));
 			}
 			MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
-			PruneNullablePulledUpConsts();
 			return join_op;
 		}
 
@@ -777,13 +777,12 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (jexpr->quals != nullptr)
 		{
-			auto join_cond = BindFilterExpression(jexpr->quals);
+			auto join_cond = BindExpression(jexpr->quals);
 			if (!join_cond)
 				throw yaap::UnsupportedQueryException("Failed to bind JoinExpr quals");
 			join_op->conditions.push_back(std::move(join_cond));
 		}
 		MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
-		PruneNullablePulledUpConsts();
 		return join_op;
 	}
 
@@ -850,8 +849,12 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
 			ClearIndeterminateCollationCaps(col_oid, col_coll, common);
 			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
-				left_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC &&
-				right_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC)
+				(left_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC ||
+				 right_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC))
+			{
+				common = LogicalType::VarNumeric();
+			}
+			else if (col_oid == NUMERICOID && col_typmod < VARHDRSZ)
 			{
 				auto branch_dec_digits = [](const LogicalType &t, int &out_int, int8_t &out_scale) -> bool {
 					if (t.id == yaap::core::LogicalTypeId::DECIMAL)

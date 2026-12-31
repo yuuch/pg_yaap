@@ -642,17 +642,42 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and sandbox-copied pg_const_fold_probe.cpp" \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp)" \
   '\beval_const_expressions\s*\(' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/binding/pg_query_readonly.hpp' \
-  --glob '!src/postgres/binding/pg_const_fold_probe.cpp' \
   src/
 
 check_zero_matches \
   "QueryBinder must never clone and rewrite PostgreSQL Query structs (convert read-only Query* directly to LogicalOperator)" \
   'static_cast<\s*(::)?Query\s*\*>\s*\(\s*copyObject|\(\s*Query\s*\*\)\s*copyObject' \
   src/postgres/binding/query_binder*.cpp
+
+check_zero_matches \
+  "Retired bind-time pulled-up subquery constant substitution (mini pull_up_subqueries on PG AST) must not be reintroduced (propagate constants in LogicalOptimizer)" \
+  '\b(CollectPulledUpSubqueryConsts|SubstitutePulledUpConsts|PruneNullablePulledUpConsts|pg_pullup_const_subst)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Bind-time PG prosupport AST rewriting is forbidden (only post-optimization read-only VerifyBoundFuncProsupportSimplify in plan_capability_validator.cpp is allowed)" \
+  '(prosupport_validator\.hpp|\bTrySimplifyOrVerifyPgProsupportAtBind\b|\bRunPgProsupportInSandbox\b)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/binding/plan_capability_validator.cpp' \
+  --glob '!src/postgres/functions/prosupport_validator.*' \
+  src/
+
+check_zero_matches \
+  "Retired bind-time PG const-folding probe (pg_const_fold_probe) must not be reintroduced (fold constants in LogicalOptimizer)" \
+  '\b(pg_const_fold_probe|FoldAndCopyConstNodeInPgTry|TryEvalStaticPgBool|TryEvalStaticPgNonNullConst|TryFoldImmutableHostConstToExpr|VerifyImmutableConstNumericFits128Bit|VerifyImmutableConstExprNode|EnsurePgOuterConstEvalValid|WalkPgLiveExprChildren)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
+check_zero_matches \
+  "Retired post-bind full-Query eval_const_expressions replay (pg_yaap_verify_plan_time_const_eval) must not be reintroduced" \
+  '\b(pg_yaap_verify_plan_time_const_eval|pg_yaap_eval_const_jointree_quals|pg_yaap_verify_const_eval_walker)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
 
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
@@ -661,14 +686,6 @@ check_plan_time_validator_budget() {
   line_count="$(wc -l < "${target}" | tr -d ' ')"
   if [[ "${line_count}" -gt "${max_lines}" ]]; then
     echo "FAIL: ${target} has ${line_count} lines (budget <= ${max_lines}); do not turn plan_time_validator.cpp back into a PG planner emulator (see AGENTS.md Invariant #8)" >&2
-    return 1
-  fi
-  local probe_target="src/postgres/binding/pg_const_fold_probe.cpp"
-  local probe_max=920
-  local probe_count
-  probe_count="$(wc -l < "${probe_target}" | tr -d ' ')"
-  if [[ "${probe_count}" -gt "${probe_max}" ]]; then
-    echo "FAIL: ${probe_target} has ${probe_count} lines (budget <= ${probe_max}); do not migrate PG planner emulation into pg_const_fold_probe.cpp (see AGENTS.md Invariant #8)" >&2
     return 1
   fi
   return 0
@@ -742,8 +759,6 @@ check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatte
 check_module_line_budget "src/optimizer/physical/physical_bigint_lineage.cpp" 500
 check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
-check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
-check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
 check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
 check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
@@ -771,9 +786,7 @@ check_zero_matches \
   --glob '!src/postgres/extension/optimizer_registry.cpp' \
   --glob '!src/postgres/types/type_binder.cpp' \
   --glob '!src/postgres/functions/function_binder.cpp' \
-  --glob '!src/postgres/binding/pg_pullup_const_subst.cpp' \
   --glob '!src/postgres/binding/query_binder_expr.cpp' \
-  --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
   --glob '!src/postgres/binding/query_binder_array_row.cpp' \
   src/
 
@@ -1411,7 +1424,6 @@ guard_open = re.compile(r'\b(' + '|'.join(guard_names) + r')\s*\(')
 # RunInPgPlannerSandbox / InvokePgKernelCall frame (must never nest
 # InvokePgKernelCall inside PG_TRY()).
 sandbox_only_helpers = {
-    ("src/postgres/binding/pg_const_fold_probe.cpp", "EvalShallowConstOrStableNode"),
     ("src/postgres/binding/pg_query_readonly.cpp", "CheckFunctionsInNodeReadOnly"),
 }
 

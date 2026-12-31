@@ -60,9 +60,28 @@ detect_dsm_type() {
   fi
 }
 
+detect_pg_major() {
+  local ver=""
+  if [[ -r "${PGDATA}/PG_VERSION" ]]; then
+    ver=$(tr -d '[:space:]' < "${PGDATA}/PG_VERSION")
+  fi
+  if [[ -z "$ver" && -n "${PG_MAJOR:-}" ]]; then
+    ver="${PG_MAJOR}"
+  fi
+  if [[ -z "$ver" ]] && command -v postgres >/dev/null 2>&1; then
+    ver=$(postgres --version 2>/dev/null | sed -nE 's/.*PostgreSQL\) ([0-9]+).*/\1/p')
+  fi
+  if [[ "$ver" =~ ^[0-9]+$ ]]; then
+    echo "$ver"
+    return 0
+  fi
+  echo 0
+}
+
 mem_mb=$(detect_total_mem_mb)
 workers="${WORKERS_OVERRIDE:-${YAAP_WORKERS:-$(detect_default_workers)}}"
 dsm_type=$(detect_dsm_type)
+pg_major=$(detect_pg_major)
 io_workers="${PG_IO_WORKERS:-8}"
 yaap_numeric_mode="${NUMERIC_MODE_OVERRIDE:-${YAAP_NUMERIC_MODE:-}}"
 
@@ -127,9 +146,19 @@ max_worker_processes = ${PG_MAX_WORKER_PROCESSES:-64}
 max_parallel_workers = ${PG_MAX_PARALLEL_WORKERS:-32}
 max_parallel_workers_per_gather = ${workers}
 dynamic_shared_memory_type = '${dsm_type}'
+EOF
+  if ((pg_major >= 19)); then
+    cat <<EOF
+io_method = 'worker'
+io_min_workers = $((io_workers < 2 ? io_workers : 2))
+io_max_workers = ${io_workers}
+EOF
+  elif ((pg_major == 18)); then
+    cat <<EOF
 io_method = 'worker'
 io_workers = ${io_workers}
 EOF
+  fi
   if [[ "$MODE" == "pg_yaap" ]]; then
     cat <<EOF
 pg_yaap.enabled = on

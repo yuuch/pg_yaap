@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
+#include <new>
 
 namespace yaap::core {
 
@@ -24,6 +26,38 @@ HostRuntimeBridge::CompareTextCollation(const char *a,
 	if (alen == blen)
 		return 0;
 	return alen < blen ? -1 : 1;
+}
+
+bool
+HostRuntimeBridge::RunSandboxedConstantEval(
+	const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
+	bool *out_numeric_overflow) const
+{
+	if (out_numeric_overflow != nullptr)
+		*out_numeric_overflow = false;
+	if (!fn)
+		return false;
+	try
+	{
+		return fn(nullptr, nullptr);
+	}
+	catch (const CoreEvalError &e)
+	{
+		if (out_numeric_overflow != nullptr &&
+			e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE)
+		{
+			*out_numeric_overflow = true;
+		}
+		return false;
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (const std::exception &)
+	{
+		return false;
+	}
 }
 
 namespace {

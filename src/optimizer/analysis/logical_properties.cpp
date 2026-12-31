@@ -235,6 +235,8 @@ IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept
 bool
 IsSubplanProvablyAtMostOneRow(const LogicalOperator *op)
 {
+	if (IsSubtreeStaticallyEmpty(op, /*check_contradictory_conjuncts=*/false))
+		return true;
 	while (op != nullptr)
 	{
 		switch (op->type)
@@ -551,13 +553,16 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_WINDOW: {
-			const auto &win = static_cast<const LogicalWindow &>(*op);
-			if (WindowClausesMayThrow(win))
-				return false;
-			for (const auto &we : win.window_exprs)
+			if (!child_statically_empty())
 			{
-				if (WindowExprMayThrow(we))
+				const auto &win = static_cast<const LogicalWindow &>(*op);
+				if (WindowClausesMayThrow(win))
 					return false;
+				for (const auto &we : win.window_exprs)
+				{
+					if (WindowExprMayThrow(we))
+						return false;
+				}
 			}
 			break;
 		}
@@ -650,7 +655,6 @@ SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept
 	}
 	return false;
 }
-
 
 void
 CollectKnownOutputConstants(

@@ -1,4 +1,8 @@
 #include "optimizer/analysis/expression_properties.hpp"
+#include "expression/expr_compiler.hpp"
+#include "expression/expr_executor.hpp"
+#include "functions/host_runtime_bridge.hpp"
+#include "types/decimal.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
 
@@ -1284,6 +1288,393 @@ ExpressionsReferenceOnlyAllowedTables(
 			return false;
 	}
 	return true;
+}
+
+namespace {
+
+bool
+ExtractFoldedRow0Value(const core::ColumnVector &col,
+					   const core::LogicalType &target_lt,
+					   core::Value &out_val)
+{
+	if (!col.is_active() || !target_lt.IsValid())
+		return false;
+	if (col.IsNull(0))
+	{
+		out_val = core::Value::Null(target_lt);
+		return true;
+	}
+	const core::PhysicalType bank = target_lt.StoragePhysicalType();
+	if (col.ptype() != bank)
+		return false;
+
+	switch (bank)
+	{
+		case core::PhysicalType::INT8: {
+			const uint8_t v = col.GetValue<uint8_t>(0);
+			if (target_lt.id == core::LogicalTypeId::BOOLEAN)
+			{
+				out_val = core::Value::Boolean(v != 0, (v != 0) ? "true" : "false");
+				out_val.SetType(target_lt);
+				return true;
+			}
+			if (target_lt.id == core::LogicalTypeId::TINYINT)
+			{
+				out_val = core::Value::Tinyint(static_cast<int8_t>(v));
+				out_val.SetType(target_lt);
+				return true;
+			}
+			if (target_lt.id == core::LogicalTypeId::CHAR1)
+			{
+				out_val = core::Value::SingleByteChar(v);
+				out_val.SetType(target_lt);
+				return true;
+			}
+			if (target_lt.id == core::LogicalTypeId::BPCHAR && target_lt.IsSingleByteChar())
+			{
+				std::string bytes(1, static_cast<char>(v));
+				out_val = core::Value::Varchar(std::move(bytes), target_lt);
+				out_val.SetInt64(static_cast<int64_t>(v));
+				return true;
+			}
+			out_val = core::Value::Tinyint(static_cast<int8_t>(v));
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::INT16: {
+			const int16_t v = col.GetValue<int16_t>(0);
+			out_val = core::Value::Smallint(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::INT32: {
+			const int32_t v = col.GetValue<int32_t>(0);
+			out_val = (target_lt.id == core::LogicalTypeId::DATE)
+				? core::Value::Date(v)
+				: core::Value::Integer(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::UINT32: {
+			const uint32_t v = col.GetValue<uint32_t>(0);
+			out_val = core::Value::UInteger(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::INT64: {
+			const int64_t v = col.GetValue<int64_t>(0);
+			if (target_lt.id == core::LogicalTypeId::DECIMAL)
+				out_val = core::Value::Decimal(v, target_lt.precision, target_lt.scale);
+			else if (target_lt.id == core::LogicalTypeId::TIME)
+				out_val = core::Value::Time(v);
+			else if (target_lt.id == core::LogicalTypeId::TIMESTAMP)
+				out_val = core::Value::Timestamp(v);
+			else if (target_lt.id == core::LogicalTypeId::TIMESTAMPTZ)
+				out_val = core::Value::Timestamptz(v);
+			else
+				out_val = core::Value::Bigint(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::INT128: {
+			const core::NumericWideInt v = col.GetValue<core::NumericWideInt>(0);
+			if (target_lt.id == core::LogicalTypeId::DECIMAL)
+				out_val = core::Value::DecimalWide(v, target_lt.precision, target_lt.scale);
+			else
+				out_val = core::Value::Hugeint(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::FLOAT32: {
+			const float v = col.GetValue<float>(0);
+			out_val = core::Value::Float(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::FLOAT64: {
+			const double v = col.GetValue<double>(0);
+			out_val = core::Value::Double(v);
+			out_val.SetType(target_lt);
+			return true;
+		}
+		case core::PhysicalType::STRING: {
+			static constexpr uint32_t kMaxFoldedConstBytes = 4096;
+			const core::YaapStringView sv = col.GetStringRef(0);
+			if (sv.size() > kMaxFoldedConstBytes)
+				return false;
+			if (target_lt.physical_type == core::PhysicalType::FIXED_BYTES &&
+				target_lt.fixed_byte_len > 0 &&
+				sv.size() != target_lt.fixed_byte_len)
+			{
+				return false;
+			}
+			std::string bytes(sv.data() != nullptr ? sv.data() : "", sv.size());
+			if (target_lt.id == core::LogicalTypeId::VARCHAR ||
+				target_lt.id == core::LogicalTypeId::BPCHAR)
+			{
+				out_val = core::Value::Varchar(std::move(bytes), target_lt);
+			}
+			else if (target_lt.id == core::LogicalTypeId::VARBINARY)
+			{
+				out_val = core::Value::Varbinary(std::move(bytes));
+				out_val.SetType(target_lt);
+			}
+			else
+			{
+				out_val = core::Value::FixedBytes(std::move(bytes), target_lt);
+			}
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+}  // namespace
+
+bool
+TryEvaluateConstantExpr(const Expression *expr,
+						core::Value &out_val,
+						bool *out_numeric_overflow)
+{
+	if (out_numeric_overflow != nullptr)
+		*out_numeric_overflow = false;
+	if (!expr || !expr->return_type.IsValid())
+		return false;
+	const core::LogicalType target_lt = expr->return_type;
+	core::ExprProgram program;
+	core::ExprCompileResult compiled{};
+	uint16_t next_out_slot = 0;
+	try
+	{
+		const std::vector<core::ExprInputColumn> no_inputs;
+		if (!core::CompileExpr(expr, program, next_out_slot, no_inputs, nullptr, compiled,
+							   /*force_new_output_slot=*/true))
+		{
+			return false;
+		}
+		if (!compiled.type.IsValid() ||
+			compiled.type.id != target_lt.id ||
+			compiled.type.StoragePhysicalType() != target_lt.StoragePhysicalType() ||
+			compiled.type.TrimsTrailingSpaces() != target_lt.TrimsTrailingSpaces())
+		{
+			return false;
+		}
+		if (target_lt.id == core::LogicalTypeId::DECIMAL &&
+			compiled.type.scale != target_lt.scale)
+		{
+			return false;
+		}
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (const std::exception &)
+	{
+		return false;
+	}
+
+	const core::HostRuntimeBridge *bridge = core::GetHostRuntimeBridge();
+	bool needs_host_sandbox = false;
+	for (const auto &fb : program.FuncBindingsView())
+	{
+		if (fb.provider == core::FunctionProviderKind::HOST_ADAPTER)
+		{
+			needs_host_sandbox = true;
+			break;
+		}
+	}
+	if (!needs_host_sandbox)
+	{
+		for (const auto &st : program.StepsView())
+		{
+			if (st.out.type.collation_tag != 0)
+			{
+				needs_host_sandbox = true;
+				break;
+			}
+			const uint8_t n_in =
+				st.n_args < core::kExprStepInlineArgs ? st.n_args : core::kExprStepInlineArgs;
+			for (uint8_t i = 0; i < n_in; ++i)
+			{
+				if (st.inline_args[i].type.collation_tag != 0)
+				{
+					needs_host_sandbox = true;
+					break;
+				}
+			}
+			if (needs_host_sandbox)
+				break;
+		}
+	}
+	if (!needs_host_sandbox)
+	{
+		for (const auto &op : program.ExtraArgsView())
+		{
+			if (op.type.collation_tag != 0)
+			{
+				needs_host_sandbox = true;
+				break;
+			}
+		}
+	}
+
+	auto run_eval = [&](void *bind_mcxt, void *scratch_mcxt) -> bool {
+		struct ScopedResolvedBindingsCleanup {
+			core::ExprProgram &prog;
+			~ScopedResolvedBindingsCleanup() noexcept { prog.ClearResolvedBindings(); }
+		} bindings_cleanup{program};
+		program.ResolveBindings(bridge, bind_mcxt);
+
+		const core::ChunkAllocatorOps *alloc_ops = core::GetDefaultChunkAllocatorOps();
+		core::DataChunk<core::kDefaultChunkCapacity> chunk(alloc_ops, bind_mcxt);
+		if (next_out_slot > 0)
+			chunk.EnsureColumnSlots(next_out_slot);
+		chunk.count = 1;
+		core::ExprScratchBank scratch(alloc_ops, bind_mcxt);
+		const uint16_t scratch_slots = program.ComputeMaxScratchSlots();
+		if (scratch_slots > 0)
+			scratch.ReserveSlots(scratch_slots);
+		core::EvalBatchArena arena(chunk, &scratch);
+		core::EvalBatch batch{};
+		batch.physical_count = 1;
+		batch.has_selection = false;
+		batch.arena = &arena;
+		core::EvalCtx ctx{};
+		ctx.mask_frame_pool = &scratch.mask_frame_pool;
+		ctx.host_scratch_context = scratch_mcxt;
+		ctx.decimal_special_seen = true;
+
+		uint32_t dec_special_flag = 1;
+		core::decimal_special::ScopedAttach dec_guard(&dec_special_flag);
+		core::ExprExecutor::Execute(ctx, batch, program);
+
+		return ExtractFoldedRow0Value(arena.Col(compiled.slot), target_lt, out_val);
+	};
+
+	if (needs_host_sandbox)
+	{
+		if (bridge == nullptr)
+			return false;
+		return bridge->RunSandboxedConstantEval(run_eval, out_numeric_overflow);
+	}
+
+	try
+	{
+		return run_eval(nullptr, nullptr);
+	}
+	catch (const core::CoreEvalError &e)
+	{
+		if (out_numeric_overflow != nullptr &&
+			e.code() == core::CoreErrorCode::NUMERIC_OUT_OF_RANGE)
+		{
+			*out_numeric_overflow = true;
+		}
+		return false;
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (const std::exception &)
+	{
+		return false;
+	}
+}
+
+bool
+ConstantDecimalExprOverflows128Bit(const Expression &expr)
+{
+	if (expr.type == ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &fn = static_cast<const BoundFunctionExpression &>(expr);
+		if (fn.winref != 0 || fn.filter_expr != nullptr ||
+			!fn.bound_fn.IsValid() ||
+			fn.return_type.id != core::LogicalTypeId::DECIMAL ||
+			fn.children.empty())
+		{
+			return false;
+		}
+		if (!fn.bound_fn.properties.deterministic ||
+			(fn.bound_fn.properties.env_deps &
+			 (core::kFuncEnvDepSessionGuc | core::kFuncEnvDepTimezone)) != 0)
+		{
+			return false;
+		}
+		if (fn.bound_fn.IsNative())
+		{
+			const auto kid = fn.bound_fn.native_kernel_id;
+			if (kid != core::NativeKernelId::kAddDec &&
+				kid != core::NativeKernelId::kSubDec &&
+				kid != core::NativeKernelId::kMulDec &&
+				kid != core::NativeKernelId::kDivDec &&
+				kid != core::NativeKernelId::kModDec &&
+				kid != core::NativeKernelId::kNegDec &&
+				kid != core::NativeKernelId::kAbsDec &&
+				kid != core::NativeKernelId::kRoundDec &&
+				kid != core::NativeKernelId::kFloorDec &&
+				kid != core::NativeKernelId::kCeilDec)
+			{
+				return false;
+			}
+		}
+		else if (fn.bound_fn.IsHost())
+		{
+			if (!fn.return_type.IsUnconstrainedDecimal() ||
+				core::GetHostRuntimeBridge() == nullptr)
+			{
+				return false;
+			}
+		}
+		else
+		{
+			return false;
+		}
+		for (const auto &ch : fn.children)
+		{
+			if (!ch || ch->type != ExpressionType::BOUND_CONSTANT ||
+				static_cast<const BoundConstantExpression *>(ch.get())->IsNull())
+			{
+				return false;
+			}
+		}
+		core::Value dummy;
+		bool overflowed = false;
+		(void) TryEvaluateConstantExpr(&fn, dummy, &overflowed);
+		return overflowed;
+	}
+
+	if (expr.type == ExpressionType::BOUND_CAST)
+	{
+		const auto &cast = static_cast<const BoundCastExpression &>(expr);
+		if (cast.try_cast || !cast.bound_fn.IsValid() ||
+			cast.return_type.id != core::LogicalTypeId::DECIMAL ||
+			!cast.return_type.IsUnconstrainedDecimal() ||
+			!cast.child || cast.child->type != ExpressionType::BOUND_CONSTANT ||
+			static_cast<const BoundConstantExpression *>(cast.child.get())->IsNull())
+		{
+			return false;
+		}
+		if (cast.bound_fn.IsNative() &&
+			cast.bound_fn.bind_data.AsNumericTypmodPrecision() >= 1)
+		{
+			return false;
+		}
+		if (!cast.bound_fn.properties.deterministic ||
+			(cast.bound_fn.properties.env_deps &
+			 (core::kFuncEnvDepSessionGuc | core::kFuncEnvDepTimezone)) != 0 ||
+			(cast.bound_fn.IsHost() && core::GetHostRuntimeBridge() == nullptr))
+		{
+			return false;
+		}
+		core::Value dummy;
+		bool overflowed = false;
+		(void) TryEvaluateConstantExpr(&cast, dummy, &overflowed);
+		return overflowed;
+	}
+
+	return false;
 }
 
 }  // namespace yaap

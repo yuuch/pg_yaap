@@ -118,7 +118,7 @@ jobs:
             buildtype: debugoptimized
             jit: disabled
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install PostgreSQL ${{ env.PG_MAJOR }} & build toolchain
         run: |
@@ -172,7 +172,7 @@ jobs:
 
       - name: Upload Matrix Failure Artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rq-matrix-${{ matrix.compiler }}-${{ matrix.buildtype }}-jit-${{ matrix.jit }}
           path: build-mat/rq_smoke
@@ -185,7 +185,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install PostgreSQL ${{ env.PG_MAJOR }} & build toolchain
         run: |
@@ -250,7 +250,7 @@ jobs:
 
       - name: Upload Qualification Report & Failure Bundles
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pg-yaap-release-qualification-report
           path: build/rq_results
@@ -263,7 +263,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install PostgreSQL ${{ env.PG_MAJOR }} headers & Clang
         run: |
@@ -292,7 +292,7 @@ jobs:
 
       - name: Upload Sanitizer Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pg-yaap-sanitizer-report
           path: build/rq_sanitizers
@@ -322,17 +322,17 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download qualification & sanitizer reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: pg-yaap-*
           path: all-rq-results
 
       - name: Download matrix failure artifacts (if any)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: rq-matrix-*

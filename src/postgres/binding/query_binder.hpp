@@ -116,18 +116,9 @@ private:
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindArrayOrRowExpr(::Node *pg_expr);
-	std::unique_ptr<yaap::Expression> BindFilterExpression(::Node *pg_expr);
-	void VerifyImmutableConstNumericFits128Bit(
-		::Node *pg_expr,
-		uint32_t func_oid,
-		uint32_t result_type_oid,
-		const ::List *args);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
-	::Node *SubstitutePulledUpConsts(::Node *pg_expr) const;
-	void CollectPulledUpSubqueryConsts(int rtindex, const ::Query *subq, const QueryBinder &child_binder);
-	void PruneNullablePulledUpConsts();
 
 	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
@@ -168,12 +159,10 @@ private:
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<ActiveRecursiveCteEntry> active_recursive_ctes_;
 	std::vector<::Node *> case_test_arg_stack_;
+	std::vector<std::vector<yaap::core::LogicalType>> sublink_param_types_stack_;
 	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
-	std::map<std::pair<int, int>, ::Const *> pulled_up_rte_consts_;
-	bool substituting_pulled_up_consts_ = false;
-	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
 	struct GroupingSetRefBinding {
 		yaap::ColumnBinding binding;
@@ -181,7 +170,6 @@ private:
 		yaap::core::LogicalType type;
 	};
 	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
-	std::set<const ::Node *> verified_const_numeric_nodes_;
 	bool binding_setop_leaf_ = false;
 };
 

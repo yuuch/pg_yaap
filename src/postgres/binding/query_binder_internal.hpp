@@ -96,6 +96,49 @@ using yaap::core::TypeRegistry;
 
 namespace binder_detail {
 
+inline Oid
+SafeExprType(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprType(expr); });
+}
+
+inline int32
+SafeExprTypmod(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprTypmod(expr); });
+}
+
+inline Oid
+SafeExprCollation(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprCollation(expr); });
+}
+
+inline std::string
+LookupOpNameStr(Oid opno)
+{
+	ScopedPallocPtr<char> nm(InvokePgKernelCall([&]() { return get_opname(opno); }));
+	if (!nm)
+		return "";
+	return std::string(nm.get());
+}
+
+inline bool
+IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
+{
+	while (e != nullptr && e->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+		if (cast->try_cast)
+			return false;
+		e = cast->child.get();
+	}
+	if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
+	return c->IsNull();
+}
+
 inline std::string
 LookupProcNameStr(Oid fn_oid)
 {

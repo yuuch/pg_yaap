@@ -22,7 +22,7 @@ jobs:
     steps:
     - name: Checkout repository (PR diff)
       if: github.event_name == 'pull_request'
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install PGDG PostgreSQL ${{ env.PG_MAJOR }} (with JIT) and build dependencies
       run: |
@@ -210,7 +210,7 @@ jobs:
         pg_major: ${{ fromJson(needs.detect-changes.outputs.compat_majors) }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install PGDG PostgreSQL ${{ matrix.pg_major }} and build dependencies
       run: |
@@ -327,7 +327,7 @@ jobs:
     timeout-minutes: 20
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install PGDG PostgreSQL ${{ env.PG_MAJOR }} and Clang toolchain
       run: |

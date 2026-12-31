@@ -113,34 +113,125 @@ struct CastFloatToIntOp {
 	}
 };
 
-template <typename InFloat, typename OutInt>
-inline void
-DispatchCastFloatToIntOut(EvalCtx &ctx, EvalBatch &batch, const StepOperand &in_op, const StepOperand &out_op)
+template <typename InFloat>
+static void
+CastFloatToIntScalarFallback(EvalCtx &ctx, EvalBatch &batch, const StepOperand &in_op, const StepOperand &out_op)
 {
-	switch (out_op.type.id)
+	EvalBatchArena &arena = *batch.arena;
+	const InputView<InFloat> in = ExtractInputView<InFloat>(arena, in_op, batch.physical_count);
+	auto check_and_convert = [&](InFloat d) -> int64_t {
+		if (CastFloatToIntOp<LogicalTypeId::BIGINT, int64_t>::WillOverflow(d))
+			CastFloatToIntOp<LogicalTypeId::BIGINT, int64_t>::ThrowOverflow();
+		const int64_t iv = static_cast<int64_t>(std::nearbyint(static_cast<double>(d)));
+		switch (out_op.type.id)
+		{
+			case LogicalTypeId::BOOLEAN:
+				return iv != 0 ? 1 : 0;
+			case LogicalTypeId::TINYINT:
+				if (iv < std::numeric_limits<int8_t>::min() || iv > std::numeric_limits<int8_t>::max())
+					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
+				return static_cast<int64_t>(static_cast<uint8_t>(static_cast<int8_t>(iv)));
+			case LogicalTypeId::SMALLINT:
+				if (iv < std::numeric_limits<int16_t>::min() || iv > std::numeric_limits<int16_t>::max())
+					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
+				return iv;
+			case LogicalTypeId::INTEGER:
+				if (iv < std::numeric_limits<int32_t>::min() || iv > std::numeric_limits<int32_t>::max())
+					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
+				return iv;
+			case LogicalTypeId::UINTEGER:
+				if (iv < 0 || iv > std::numeric_limits<uint32_t>::max())
+					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
+				return iv;
+			default:
+				return iv;
+		}
+	};
+
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
-		case LogicalTypeId::BOOLEAN:  UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::BOOLEAN, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
-		case LogicalTypeId::TINYINT:  UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::TINYINT, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
-		case LogicalTypeId::SMALLINT: UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::SMALLINT, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
-		case LogicalTypeId::INTEGER:  UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::INTEGER, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
-		case LogicalTypeId::UINTEGER: UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::UINTEGER, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
-		case LogicalTypeId::BIGINT:
-		default:                      UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::BIGINT, OutInt>, InFloat, OutInt>(ctx, batch, in_op, out_op); break;
+		if (in.is_const_null)
+		{
+			EmitIntConstOperand(arena, out_op, 0, true);
+			return;
+		}
+		EmitIntConstOperand(arena, out_op, check_and_convert(in.const_val), false);
+		return;
 	}
+
+	IntSlotWriter writer;
+	writer.Init(arena, out_op);
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(out_op.slot);
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		const bool is_null = in.is_const ? in.is_const_null : (in.has_nulls && in.validity->row_is_null(row));
+		if (is_null)
+		{
+			out_v->set_null(row);
+			return;
+		}
+		const InFloat d = in.is_const ? in.const_val : in.data[row];
+		writer.Write(row, check_and_convert(d));
+		out_v->set_valid(row);
+	});
 }
 
 template <typename InFloat>
 inline void
-DispatchCastFloatToIntIn(EvalCtx &ctx, EvalBatch &batch, const StepOperand &in_op, const StepOperand &out_op)
+DispatchCastFloatToInt(EvalCtx &ctx, EvalBatch &batch, const StepOperand &in_op, const StepOperand &out_op)
 {
-	switch (out_op.BankType())
+	const PhysicalType out_bank = out_op.BankType();
+	switch (out_op.type.id)
 	{
-		case PhysicalType::INT8:   DispatchCastFloatToIntOut<InFloat, uint8_t>(ctx, batch, in_op, out_op); break;
-		case PhysicalType::INT16:  DispatchCastFloatToIntOut<InFloat, int16_t>(ctx, batch, in_op, out_op); break;
-		case PhysicalType::INT32:  DispatchCastFloatToIntOut<InFloat, int32_t>(ctx, batch, in_op, out_op); break;
-		case PhysicalType::UINT32: DispatchCastFloatToIntOut<InFloat, uint32_t>(ctx, batch, in_op, out_op); break;
-		default:                   DispatchCastFloatToIntOut<InFloat, int64_t>(ctx, batch, in_op, out_op); break;
+		case LogicalTypeId::BOOLEAN:
+			if (out_bank == PhysicalType::INT8)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::BOOLEAN, uint8_t>, InFloat, uint8_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
+		case LogicalTypeId::TINYINT:
+			if (out_bank == PhysicalType::INT8)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::TINYINT, uint8_t>, InFloat, uint8_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
+		case LogicalTypeId::SMALLINT:
+			if (out_bank == PhysicalType::INT16)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::SMALLINT, int16_t>, InFloat, int16_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
+		case LogicalTypeId::INTEGER:
+			if (out_bank == PhysicalType::INT32)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::INTEGER, int32_t>, InFloat, int32_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
+		case LogicalTypeId::UINTEGER:
+			if (out_bank == PhysicalType::UINT32)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::UINTEGER, uint32_t>, InFloat, uint32_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			if (out_bank == PhysicalType::INT64)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::UINTEGER, int64_t>, InFloat, int64_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
+		case LogicalTypeId::BIGINT:
+		default:
+			if (out_bank == PhysicalType::INT64)
+			{
+				UnaryExecuteChecked<CastFloatToIntOp<LogicalTypeId::BIGINT, int64_t>, InFloat, int64_t>(ctx, batch, in_op, out_op);
+				return;
+			}
+			break;
 	}
+	CastFloatToIntScalarFallback<InFloat>(ctx, batch, in_op, out_op);
 }
 
 void
@@ -148,9 +239,9 @@ CastFloatToIntFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 {
 	const StepOperand &in_op = program.GetArg(step, 0);
 	if (in_op.BankType() == PhysicalType::FLOAT32)
-		DispatchCastFloatToIntIn<float>(ctx, batch, in_op, step.out);
+		DispatchCastFloatToInt<float>(ctx, batch, in_op, step.out);
 	else
-		DispatchCastFloatToIntIn<double>(ctx, batch, in_op, step.out);
+		DispatchCastFloatToInt<double>(ctx, batch, in_op, step.out);
 }
 
 struct IdentityFloat32Op {

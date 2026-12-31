@@ -1618,16 +1618,34 @@ def main() -> int:
             extra_gucs=r9_guc,
             require_yaap=True,
         )
-        # R9-2 (Invariant #8 de-PG-ification): YAAP honors SQL CASE/COALESCE runtime
-        # short-circuiting on untaken branches instead of emulating PG eval_const_expressions
-        # plan-time constant-folding errors (matching DuckDB).
+        # R9-2: Standard SQL / DuckDB short-circuiting of untaken CASE/COALESCE branches
+        #       (without bind-time PG eval_const_expressions emulation per Invariant #8)
+        #       and live-branch error parity.
         for cname, csql, expected_out in [
-            ("R9-2A_case_then_const_div0", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
-            ("R9-2B_case_else_const_div0", "SELECT v, CASE WHEN v > 0 THEN 1 ELSE 10 / 0 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
-            ("R9-2C_case_when_const_div0", "SELECT CASE a WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' ELSE 'd' END FROM (VALUES (1), (2)) t(a) ORDER BY a;", "a\nb"),
-            ("R9-2D_coalesce_const_div0", "SELECT COALESCE(COUNT(*), -92 / 0 + 43);", "1"),
+            ("R9-2A_case_then_const_div0_shortcircuit", "SELECT v, CASE WHEN v < 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
+            ("R9-2B_case_else_const_div0_shortcircuit", "SELECT v, CASE WHEN v > 0 THEN 1 ELSE 10 / 0 END FROM (VALUES (1), (2)) t(v) ORDER BY v;", "1|1\n2|1"),
+            ("R9-2C_case_when_const_div0_shortcircuit", "SELECT CASE a WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 1 / 0 THEN 'c' ELSE 'd' END FROM (VALUES (1), (2)) t(a) ORDER BY a;", "a\nb"),
+            ("R9-2D_coalesce_const_div0_shortcircuit", "SELECT COALESCE(COUNT(*), -92 / 0 + 43);", "1"),
+            ("R9-2J_greatest_const_div0_empty_filter", "SELECT v, GREATEST(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;", ""),
+            ("R9-2K_nullif_const_div0_empty_filter", "SELECT v, NULLIF(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;", ""),
+            ("R9-2L_proj_const_div0_empty_filter", "SELECT v, 10 / 0 FROM (VALUES (1)) t(v) WHERE v < 0;", ""),
+            ("R9-2M_where_and_const_div0_values_pullup", "SELECT v FROM (VALUES (1)) t(v) WHERE v < 0 AND 10 / 0 = 1;", ""),
+            ("R9-2W_coerce_via_io_const_err_empty_filter", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v < 0;", ""),
         ]:
-            assert_yaap_result(cluster, cname, csql, expected_out, extra_gucs=r9_guc)
+            yaap_res = cluster.exec_sql(
+                f"SET pg_yaap.enabled = on;\nSET pg_yaap.routing_mode = 'force';\n{r9_guc}\n{csql}"
+            )
+            if not yaap_res.ok or yaap_res.stdout.strip() != expected_out:
+                raise AssertionError(
+                    f"[{cname}] unexpected YAAP output: ok={yaap_res.ok} "
+                    f"stdout={yaap_res.stdout!r} expected={expected_out!r} stderr={yaap_res.stderr!r}"
+                )
+        for cname, csql in [
+            ("R9-2A_live_case_div0", "SELECT v, CASE WHEN v > 0 THEN 10 / 0 ELSE 1 END FROM (VALUES (1)) t(v);"),
+            ("R9-2L_live_proj_div0", "SELECT v, 10 / 0 FROM (VALUES (1)) t(v) WHERE v > 0;"),
+            ("R9-2W_live_coerce_via_io_err", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v > 0;"),
+        ]:
+            assert_diff_equal(cluster, cname, csql, extra_gucs=r9_guc, require_yaap=True)
         assert_diff_equal(
             cluster,
             "R9-2E_coalesce_dead_tail_agg_div0_skipped",
@@ -1665,14 +1683,6 @@ def main() -> int:
             extra_gucs=r9_guc,
             require_yaap=True,
         )
-        for cname, csql in [
-            ("R9-2J_greatest_const_div0_empty_filter", "SELECT v, GREATEST(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;"),
-            ("R9-2K_nullif_const_div0_empty_filter", "SELECT v, NULLIF(v, 10 / 0) FROM (VALUES (1)) t(v) WHERE v < 0;"),
-            ("R9-2L_proj_const_div0_empty_filter", "SELECT v, 10 / 0 FROM (VALUES (1)) t(v) WHERE v < 0;"),
-            ("R9-2M_where_and_const_div0_values_pullup", "SELECT v FROM (VALUES (1)) t(v) WHERE v < 0 AND 10 / 0 = 1;"),
-            ("R9-2W_coerce_via_io_const_err_empty_filter", "SELECT v, ('abc' || 'def')::int FROM (VALUES (1)) t(v) WHERE v < 0;"),
-        ]:
-            assert_yaap_result(cluster, cname, csql, "", extra_gucs=r9_guc)
         for cname, csql in [
             ("R9-2N_simple_case_const_dead_branch_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END, MAX(val) FROM (VALUES (0)) t(val);"),
             ("R9-2O_simple_case_const_dead_branch_only_agg_div0", "SELECT CASE 1 WHEN 1 THEN 10 WHEN 2 THEN SUM(1 / val) END FROM (VALUES (0)) t(val);"),

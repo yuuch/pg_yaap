@@ -8,7 +8,6 @@ extern "C" {
 #include "postgres.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
-#include "utils/elog.h"
 
 void pg_yaap_flatten_subquery_permissions(const Query *parse, PlannedStmt *result);
 

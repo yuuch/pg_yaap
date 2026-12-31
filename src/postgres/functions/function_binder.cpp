@@ -896,7 +896,8 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 									  const std::vector<LogicalType> &arg_types,
 									  TypeRegistry &reg,
 									  bool force_cstring_return,
-									  bool func_variadic)
+									  bool func_variadic,
+									  bool skip_acl_check)
 {
 	if (!OidIsValid(static_cast<Oid>(func_oid)) || arg_types.size() > kSigMaxInlineArgs)
 		throw yaap::UnsupportedQueryException(
@@ -962,15 +963,25 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	}
 	else
 	{
+		const bool any_varnum_arg = std::any_of(
+			arg_types.begin(), arg_types.end(),
+			[](const LogicalType &t) { return t.id == LogicalTypeId::VARNUMERIC; });
 		ret_bind = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg);
 		/*
 		 * Host functions returning an unconstrained NUMERIC (e.g. factorial,
 		 * to_number, power, round on +/-Infinity) can produce magnitudes >= 10^15
 		 * or special +/-Infinity/NaN values even when all inputs are non-wide
 		 * integers, strings, or narrow decimals; always use the 128-bit bank.
+		 * When any input is already VARNUMERIC (>128-bit), preserve VARNUMERIC
+		 * even in bounded/fast numeric mode.
 		 */
-		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
-			ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
+		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ && any_varnum_arg)
+		{
+			ret_bind.logical_type = LogicalType::VarNumeric();
+			ret_bind.codec = BuildColumnCodecSpec(ret_bind.logical_type, reg);
+		}
+		else if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
+				 ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
 		{
 			ret_bind = TypeBinder::BindType(
 				NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
@@ -994,7 +1005,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.provolatile = static_cast<uint8_t>(provol);
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 	payload.fn_variadic = func_variadic ? 1 : 0;
-	payload.skip_acl_check = force_cstring_return ? 1 : 0;
+	payload.skip_acl_check = (force_cstring_return || skip_acl_check) ? 1 : 0;
 	payload.has_pg_prosupport = has_support ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
@@ -1879,7 +1890,11 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			"Unsupported query shape: PG numeric " + fname +
 			"() depends on dynamic arbitrary-precision scale");
 	}
+	const bool any_varnum_arg = std::any_of(
+		arg_types.begin(), arg_types.end(),
+		[](const LogicalType &t) { return t.id == LogicalTypeId::VARNUMERIC; });
 	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
+		!any_varnum_arg &&
 		is_builtin_pg_func &&
 		static_cast<Oid>(result_type_oid) == NUMERICOID &&
 		host_result_typmod < VARHDRSZ)
@@ -2172,6 +2187,38 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	BoundFunction bf = MakeHostScalarBinding(
 		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
 		arg_types, reg, /*force_cstring_return=*/false, func_variadic);
+	if (children.size() == 2)
+	{
+		switch (static_cast<Oid>(func_oid))
+		{
+			case F_DATE_EQ_TIMESTAMP:
+			case F_TIMESTAMP_EQ_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+				break;
+			case F_DATE_NE_TIMESTAMP:
+			case F_TIMESTAMP_NE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::NE);
+				break;
+			case F_DATE_LT_TIMESTAMP:
+			case F_TIMESTAMP_LT_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::LT);
+				break;
+			case F_DATE_LE_TIMESTAMP:
+			case F_TIMESTAMP_LE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::LE);
+				break;
+			case F_DATE_GT_TIMESTAMP:
+			case F_TIMESTAMP_GT_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::GT);
+				break;
+			case F_DATE_GE_TIMESTAMP:
+			case F_TIMESTAMP_GE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::GE);
+				break;
+			default:
+				break;
+		}
+	}
 	if (children.size() == 2 && IsDeterministicCollation(input_collid))
 	{
 		switch (static_cast<Oid>(func_oid))
@@ -2290,6 +2337,103 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 				dst_type_oid, dst_typmod, dst_collid, {src}, reg, true);
 			return std::make_unique<yaap::BoundCastExpression>(
 				std::move(child), dst, std::move(bf), false);
+		}
+	}
+	if (src.IsStringLike() && dst.IsValid() && dst.IsPassThroughSafe())
+	{
+		const Oid canonical_src = InvokePgKernelCall([&]() {
+			return getBaseType(static_cast<Oid>(src_type_oid));
+		});
+		if (canonical_src == TEXTOID || canonical_src == VARCHAROID || canonical_src == BPCHAROID)
+		{
+			if (InvokePgKernelCall([&]() {
+					return pg_yaap_compat_domain_has_constraints(static_cast<Oid>(dst_type_oid));
+				}))
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: CoerceViaIO to constrained domain " + dst.ToString());
+			}
+			int32 dtm = dst_typmod;
+			const Oid canonical_dst = InvokePgKernelCall([&]() {
+				return getBaseTypeAndTypmod(static_cast<Oid>(dst_type_oid), &dtm);
+			});
+			Oid typinput = InvalidOid;
+			Oid typioparam = InvalidOid;
+			InvokePgKernelCall([&]() {
+				getTypeInputInfo(canonical_dst, &typinput, &typioparam);
+			});
+			if (OidIsValid(typinput))
+			{
+				bool can_bind_input = false;
+				int pronargs = 0;
+				{
+					ScopedSysCacheTuple proc_tup =
+						ScopedSysCacheTuple::Search1(PROCOID, ObjectIdGetDatum(typinput));
+					if (proc_tup.valid())
+					{
+						Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup.get()));
+						pronargs = proc->pronargs;
+						can_bind_input =
+							proc->proisstrict &&
+							!proc->proretset &&
+							proc->provolatile != PROVOLATILE_VOLATILE &&
+							proc->proparallel == PROPARALLEL_SAFE &&
+							pronargs >= 1 && pronargs <= 3 &&
+							proc->proargtypes.values[0] == CSTRINGOID &&
+							(pronargs < 2 || proc->proargtypes.values[1] == OIDOID) &&
+							(pronargs < 3 || proc->proargtypes.values[2] == INT4OID);
+					}
+				}
+				if (can_bind_input)
+				{
+					if (src.IsSingleByteChar())
+					{
+						LogicalType mid = LogicalType::Bpchar(0, src.collation_tag, src.capabilities);
+						BoundFunction char_to_str = FunctionRegistry::Instance().MakeNativeBoundFunction(
+							NativeKernelId::kChar1ByteToStr, "cast", {src}, mid, KernelBindData::None());
+						child = std::make_unique<yaap::BoundCastExpression>(
+							std::move(child), mid, std::move(char_to_str), false);
+						src = mid;
+					}
+					std::vector<LogicalType> arg_types;
+					arg_types.push_back(src);
+					if (pronargs >= 2)
+						arg_types.push_back(LogicalType::UInteger());
+					if (pronargs >= 3)
+						arg_types.push_back(LogicalType::Integer());
+					const std::string input_name = LookupProcName(typinput);
+					BoundFunction bf = MakeHostScalarBinding(
+						input_name,
+						static_cast<uint32_t>(typinput),
+						dst_collid,
+						static_cast<uint32_t>(canonical_dst),
+						dtm,
+						dst_collid,
+						arg_types,
+						reg,
+						/*force_cstring_return=*/false,
+						/*func_variadic=*/false,
+						/*skip_acl_check=*/true);
+					const LogicalType ret_lt = bf.signature.return_type;
+					if (pronargs == 1)
+					{
+						return std::make_unique<yaap::BoundCastExpression>(
+							std::move(child), ret_lt, std::move(bf), false);
+					}
+					auto fn = std::make_unique<yaap::BoundFunctionExpression>(
+						input_name, std::move(bf), ret_lt);
+					fn->children.push_back(std::move(child));
+					fn->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+						yaap::core::Value::UInteger(
+							static_cast<uint32_t>(typioparam), std::to_string(typioparam))));
+					if (pronargs >= 3)
+					{
+						fn->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+							yaap::core::Value::Integer(dtm, std::to_string(dtm))));
+					}
+					return fn;
+				}
+			}
 		}
 	}
 	throw yaap::UnsupportedQueryException(

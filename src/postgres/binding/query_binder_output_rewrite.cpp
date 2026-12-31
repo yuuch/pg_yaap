@@ -257,8 +257,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 		{
 			auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
 			const auto *setop_keys = FindOutputSemanticKeys(state, setop->table_index.index);
-			std::vector<ProducedOutput> left_outs;
-			std::vector<ProducedOutput> right_outs;
+			std::vector<ProducedOutput> left_outs, right_outs;
 			if (!setop->children.empty() && setop->children[0] != nullptr)
 				left_outs = CollectProducedOutputs(setop->children[0].get(), state);
 			if (setop->children.size() > 1 && setop->children[1] != nullptr)
@@ -268,21 +267,17 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 				LogicalType lt = (idx < setop->output_types.size() && setop->output_types[idx].IsValid())
 					? setop->output_types[idx]
 					: ((idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid());
-				if ((idx >= setop->output_types.size() || !setop->output_types[idx].IsValid()) &&
-					idx < right_outs.size() &&
-					lt.id == yaap::core::LogicalTypeId::DECIMAL &&
-					right_outs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+				if ((idx >= setop->output_types.size() || !setop->output_types[idx].IsValid()) && idx < right_outs.size())
 				{
-					const int8_t ms = std::max(lt.scale, right_outs[idx].logical_type.scale);
-					const uint8_t mp = std::max(lt.precision, right_outs[idx].logical_type.precision);
-					const uint8_t op = (ms > 6 || mp > 18) ? 38 : 18;
-					lt = LogicalType::Decimal(op, ms);
+					const LogicalType &rlt = right_outs[idx].logical_type;
+					if ((lt.id == LogicalTypeId::DECIMAL || lt.id == LogicalTypeId::VARNUMERIC) &&
+						(rlt.id == LogicalTypeId::VARNUMERIC || lt.id == LogicalTypeId::VARNUMERIC))
+						lt = LogicalType::VarNumeric();
+					else if (lt.id == LogicalTypeId::DECIMAL && rlt.id == LogicalTypeId::DECIMAL)
+						lt = LogicalType::Decimal((std::max(lt.scale, rlt.scale) > 6 || std::max(lt.precision, rlt.precision) > 18) ? 38 : 18, std::max(lt.scale, rlt.scale));
 				}
 				auto out = MakeProducedOutput(
-					yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
-					"setop",
-					setop->output_names[idx],
-					lt);
+					yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}}, "setop", setop->output_names[idx], lt);
 				if (setop_keys != nullptr && idx < setop_keys->size() && !(*setop_keys)[idx].empty())
 					out.semantic_key = (*setop_keys)[idx];
 				outputs.push_back(std::move(out));

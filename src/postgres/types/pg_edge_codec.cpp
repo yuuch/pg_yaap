@@ -2422,7 +2422,13 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 						return fits;
 					});
 					if (!round_fits)
-						return fail("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
+					{
+						lt = LogicalType::VarNumeric();
+						out_val.SetType(lt);
+						out_val.SetRawBytes(
+							std::string(VARDATA_ANY(packed_vl), VARSIZE_ANY_EXHDR(packed_vl)));
+						return true;
+					}
 					lt.scale = 18;
 					out_val.SetType(lt);
 					have_cw = true;
@@ -2434,7 +2440,17 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 				}
 			}
 			if (!have_cw && !TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
+			{
+				if (fixed_target_type == nullptr && canonical_typmod < VARHDRSZ)
+				{
+					lt = LogicalType::VarNumeric();
+					out_val.SetType(lt);
+					out_val.SetRawBytes(
+						std::string(VARDATA_ANY(packed_vl), VARSIZE_ANY_EXHDR(packed_vl)));
+					return true;
+				}
 				return fail("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
+			}
 			if (fixed_target_type != nullptr && lt.physical_type == PhysicalType::INT64)
 			{
 				if (!yaap::core::DecimalFitsBank64(cw))
