@@ -124,8 +124,8 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 				   node_budget) &&
 			   !InvokePgKernelCall([n, allow_builtin_stable]() {
 				   return allow_builtin_stable
-					   ? contain_volatile_functions(const_cast<::Node *>(n))
-					   : contain_mutable_functions(const_cast<::Node *>(n));
+					   ? PgExprContainsVolatileReadOnly(n)
+					   : PgExprContainsMutableReadOnly(n);
 			   });
 	}
 	if (IsA(n, FuncExpr))
@@ -361,9 +361,9 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 }
 
 static ::Node *
-EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
+EvalShallowConstOrStableNode(::Node *owned_shallow, bool allow_builtin_stable = true)
 {
-	::Node *folded = PgEvalConstExprReadOnly(shallow);
+	::Node *folded = eval_const_expressions(nullptr, owned_shallow);
 	if (!allow_builtin_stable || folded == nullptr || IsA(folded, Const))
 		return folded;
 
@@ -483,9 +483,7 @@ IsNumericOrNumericDomainInPg(Oid oid)
 {
 	if (oid == NUMERICOID)
 		return true;
-	if (oid < FirstNormalObjectId)
-		return false;
-	return getBaseType(oid) == NUMERICOID;
+	return oid >= FirstNormalObjectId && getBaseType(oid) == NUMERICOID;
 }
 
 void
@@ -496,9 +494,7 @@ CheckFoldedNumericConst(::Node *node, NativeConstFoldMutatorCtx &ctx)
 	const auto *con = reinterpret_cast<const Const *>(node);
 	if (!con->constisnull && IsNumericOrNumericDomainInPg(con->consttype) &&
 		!PgNumericDatumFits128BitInPgTry(con->constvalue, ctx.allow_scale_round))
-	{
 		ctx.fits_128 = false;
-	}
 }
 
 ::Node *
@@ -516,7 +512,7 @@ FoldConstTreeWithPgMutator(::Node *node, void *context)
 	}
 	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) || IsA(node, BoolExpr))
 	{
-		::Node *pre = PgEvalConstExprReadOnly(node);
+		::Node *pre = eval_const_expressions(nullptr, node);
 		if (pre == nullptr || IsA(pre, Const))
 		{
 			CheckFoldedNumericConst(pre, *ctx);
@@ -541,14 +537,15 @@ FoldConstNodeNativeInSandbox(const ::Node *n,
 {
 	if (n == nullptr || !fits_128)
 		return nullptr;
+	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
 	if (!allow_builtin_stable && !check_numeric_128)
-		return PgEvalConstExprReadOnly(n);
+		return eval_const_expressions(nullptr, copied);
 	NativeConstFoldMutatorCtx ctx{};
 	ctx.check_numeric_128 = check_numeric_128;
 	ctx.allow_scale_round = allow_scale_round;
 	ctx.allow_builtin_stable = allow_builtin_stable;
 	ctx.fits_128 = true;
-	::Node *res = FoldConstTreeWithPgMutator(const_cast<::Node *>(n), &ctx);
+	::Node *res = FoldConstTreeWithPgMutator(copied, &ctx);
 	fits_128 = ctx.fits_128;
 	return fits_128 ? res : nullptr;
 }
@@ -637,7 +634,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 	if (IsA(n, CoerceViaIO))
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
-		return !contain_volatile_functions(const_cast<::Node *>(n)) &&
+		return !PgExprContainsVolatileReadOnly(n) &&
 			   IsPgNodeGuaranteedPlanTimeNullRaw(
 				   reinterpret_cast<const ::Node *>(cio->arg), depth + 1);
 	}
@@ -658,7 +655,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 			fid = get_opcode(ni->opno);
 		if (OidIsValid(fid) && func_volatile(fid) == PROVOLATILE_VOLATILE)
 			return false;
-		if (contain_volatile_functions(reinterpret_cast<::Node *>(ni->args)))
+		if (PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(ni->args)))
 			return false;
 		if (IsPgNodeGuaranteedPlanTimeNullRaw(
 				static_cast<const ::Node *>(linitial(ni->args)), depth + 1))
@@ -696,7 +693,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 		if (fe->funcretset || !OidIsValid(fe->funcid) ||
 			!func_strict(fe->funcid) || func_volatile(fe->funcid) == PROVOLATILE_VOLATILE)
 			return false;
-		if (contain_volatile_functions(reinterpret_cast<::Node *>(fe->args)))
+		if (PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(fe->args)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, fe->args)
@@ -719,7 +716,7 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth)
 			fid = get_opcode(oe->opno);
 		if (!OidIsValid(fid) || !func_strict(fid) || func_volatile(fid) == PROVOLATILE_VOLATILE)
 			return false;
-		if (contain_volatile_functions(reinterpret_cast<::Node *>(oe->args)))
+		if (PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(oe->args)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, oe->args)
@@ -768,7 +765,7 @@ PgNodeHasLiveVolatile(const ::Node *n, int depth = 0)
 		}
 	}
 	return InvokePgKernelCall([n]() {
-		return contain_volatile_functions(const_cast<::Node *>(n));
+		return PgExprContainsVolatileReadOnly(n);
 	});
 }
 
@@ -817,11 +814,11 @@ TryEvalStaticPgBool3Val(const ::Node *n,
 	bool allow_ct = (case_arg != nullptr);
 	const bool blocked = InvokePgKernelCall([n, case_arg, &allow_ct]() {
 		if (ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), &allow_ct) ||
-			contain_volatile_functions(const_cast<::Node *>(n)))
+			PgExprContainsVolatileReadOnly(n))
 			return true;
 		return case_arg != nullptr &&
 			   (ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(case_arg), nullptr) ||
-				contain_volatile_functions(const_cast<::Node *>(case_arg)));
+				PgExprContainsVolatileReadOnly(case_arg));
 	});
 	if (blocked)
 		return false;
@@ -831,15 +828,17 @@ TryEvalStaticPgBool3Val(const ::Node *n,
 	const bool ok = RunInPgPlannerSandbox(
 		"yaap_bool_when_probe",
 		[&](MemoryContext /*saved_mcxt*/) {
-			::Node *target = const_cast<::Node *>(n);
+			::Node *folded = nullptr;
 			if (case_arg != nullptr)
 			{
 				::Node *farg = PgEvalConstExprReadOnly(case_arg);
 				if (farg == nullptr || !IsA(farg, Const))
 					return;
-				target = SubstTopCaseTestMutator(target, farg);
+				::Node *target = SubstTopCaseTestMutator(const_cast<::Node *>(n), farg);
+				folded = eval_const_expressions(nullptr, target);
 			}
-			::Node *folded = PgEvalConstExprReadOnly(target);
+			else
+				folded = PgEvalConstExprReadOnly(n);
 			if (folded != nullptr && IsA(folded, Const) &&
 				reinterpret_cast<const Const *>(folded)->consttype == BOOLOID)
 			{
@@ -878,7 +877,7 @@ TryEvalStaticPgNonNullConst(const ::Node *n)
 		return !reinterpret_cast<const Const *>(unwrapped)->constisnull;
 	if (InvokePgKernelCall([n]() {
 			return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(n), nullptr) ||
-				   contain_volatile_functions(const_cast<::Node *>(n));
+				   PgExprContainsVolatileReadOnly(n);
 		}))
 		return false;
 	bool non_null = false;

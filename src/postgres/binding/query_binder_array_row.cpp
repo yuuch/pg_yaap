@@ -297,7 +297,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		else if (rhs_node != nullptr && IsA(rhs_node, ArrayExpr) &&
 				 !reinterpret_cast<ArrayExpr *>(rhs_node)->multidims &&
 				 list_length(reinterpret_cast<ArrayExpr *>(rhs_node)->elements) <= 64 &&
-				 !InvokePgKernelCall([lhs_node]() { return contain_volatile_functions(lhs_node); }))
+				 !InvokePgKernelCall([lhs_node]() { return PgExprContainsVolatileReadOnly(lhs_node); }))
 		{
 			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(rhs_node);
 			elem_exprs.reserve(static_cast<size_t>(list_length(arr->elements)));
@@ -319,7 +319,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 				 IsA(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg, ArrayExpr) &&
 				 !reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->multidims &&
 				 list_length(reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->elements) <= 64 &&
-				 !InvokePgKernelCall([lhs_node]() { return contain_volatile_functions(lhs_node); }))
+				 !InvokePgKernelCall([lhs_node]() { return PgExprContainsVolatileReadOnly(lhs_node); }))
 		{
 			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg);
 			bool ok_const = true;
@@ -649,7 +649,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 			list_length(rc->inputcollids) != n)
 			throw yaap::UnsupportedQueryException("Malformed RowCompareExpr argument lists");
 		if (InvokePgKernelCall([rc]() {
-				return contain_volatile_functions(reinterpret_cast<::Node *>(rc));
+				return PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(rc));
 			}))
 			throw yaap::UnsupportedQueryException("Unsupported volatile expression in RowCompareExpr");
 

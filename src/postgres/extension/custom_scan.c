@@ -452,7 +452,7 @@ pg_yaap_plan_node_name(Plan *plan)
 }
 
 PlannedStmt *
-pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
+pg_yaap_build_plannedstmt(const Query *parse, uint64 plan_id)
 {
 	PlannedStmt *result = makeNode(PlannedStmt);
 	CustomScan *plan = makeNode(CustomScan);

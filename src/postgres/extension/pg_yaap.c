@@ -53,6 +53,7 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 {
 	PlannedStmt *result = NULL;
 	uint64 plan_id = 0;
+	char *parse_snapshot = NULL;
 	PG_YAAP_PLANNER_HOOK_UNUSED();
 
 	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
@@ -93,6 +94,9 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
 	}
 
+	if (pg_yaap_enabled && pg_yaap_verify_optimizer)
+		parse_snapshot = pg_yaap_snapshot_query_tree(parse);
+
 	if (pg_yaap_enabled && pg_yaap_should_route_query_to_yaap(parse, boundParams))
 		(void) pg_yaap_try_build_optimizer_plan(parse, boundParams, CurrentMemoryContext, &plan_id);
 
@@ -100,8 +104,13 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	{
 		result = pg_yaap_build_plannedstmt(parse, plan_id);
 		pg_yaap_populate_plannedstmt_deps(result, parse, plan_id);
+		if (parse_snapshot != NULL)
+			pg_yaap_verify_query_tree_unmodified(parse, parse_snapshot, "planner_hook");
 		return result;
 	}
+
+	if (parse_snapshot != NULL)
+		pg_yaap_verify_query_tree_unmodified(parse, parse_snapshot, "planner_hook");
 
 	if (prev_planner_hook)
 		return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);
@@ -168,6 +177,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 						QueryEnvironment *queryEnv)
 {
 	uint64 plan_id = 0;
+	char *volatile query_snapshot = NULL;
 
 	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
 	{
@@ -181,19 +191,29 @@ pg_yaap_ExplainOneQuery(Query *query,
 	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT &&
 		pg_yaap_has_nonjunk_targetlist(query) && !query->hasModifyingCTE &&
 		into == NULL && !pg_yaap_has_unsupported_cursor_options(cursorOptions) &&
-		!(es != NULL && es->analyze) &&
-		pg_yaap_should_route_query_to_yaap(query, params))
+		!(es != NULL && es->analyze))
 	{
-		/* Enforce uniform table ACL_SELECT before reading pg_statistic or heap
-		 * sample blocks during optimizer plan building. */
-		pg_yaap_check_explain_table_permissions(query);
-		(void) pg_yaap_try_build_optimizer_plan(query, params, NULL, &plan_id);
+		if (pg_yaap_verify_optimizer)
+			query_snapshot = pg_yaap_snapshot_query_tree(query);
+		if (pg_yaap_should_route_query_to_yaap(query, params))
+		{
+			/* Enforce uniform table ACL_SELECT before reading pg_statistic or heap
+			 * sample blocks during optimizer plan building. */
+			pg_yaap_check_explain_table_permissions(query);
+			(void) pg_yaap_try_build_optimizer_plan(query, params, NULL, &plan_id);
+		}
 	}
 
 	if (pg_yaap_enabled && plan_id != 0)
 	{
 		PG_TRY();
 		{
+			if (query_snapshot != NULL)
+			{
+				char *snap = query_snapshot;
+				query_snapshot = NULL;
+				pg_yaap_verify_query_tree_unmodified(query, snap, "ExplainOneQuery");
+			}
 			pg_yaap_check_optimizer_plan_acls(plan_id);
 			ExplainOpenGroup("Query", NULL, true, es);
 			pg_yaap_explain_optimizer_properties(plan_id, es);
@@ -207,6 +227,13 @@ pg_yaap_ExplainOneQuery(Query *query,
 		PG_END_TRY();
 		pg_yaap_release_optimizer_plan_id(plan_id);
 		return;
+	}
+
+	if (query_snapshot != NULL)
+	{
+		char *snap = query_snapshot;
+		query_snapshot = NULL;
+		pg_yaap_verify_query_tree_unmodified(query, snap, "ExplainOneQuery");
 	}
 
 	if (es != NULL && es->analyze && into == NULL &&

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 void pg_yaap_register_custom_scan_nodes(void);
-PlannedStmt *pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id);
+PlannedStmt *pg_yaap_build_plannedstmt(const Query *parse, uint64 plan_id);
 uint64 pg_yaap_extract_plan_id(const PlannedStmt *stmt);
 void pg_yaap_explain_optimizer_properties(uint64 plan_id, ExplainState *es);
 const char *pg_yaap_plan_node_name(Plan *plan);

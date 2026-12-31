@@ -76,7 +76,7 @@ CollectUngroupedVarsWalker(::Node *node, void *context)
 namespace binder_detail {
 
 std::vector<Aggref *>
-CollectQueryAggregates(::Query *pg_query)
+CollectQueryAggregates(const ::Query *pg_query)
 {
 	std::vector<Aggref *> aggrefs;
 	if (pg_query == nullptr)
@@ -151,7 +151,7 @@ CollectQueryAggregates(::Query *pg_query)
 namespace {
 
 WindowClause *
-FindWindowClause(::Query *pg_query, Index winref)
+FindWindowClause(const ::Query *pg_query, Index winref)
 {
 	if (!pg_query)
 		return nullptr;
@@ -240,6 +240,7 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 {
 	if (!offset_node)
 		return false;
+	ScopedScratchPgMemoryContext scratch("yaap_frame_offset_const");
 	::Node *folded = InvokePgKernelCall([&]() {
 		return PgEvalConstExprReadOnly(offset_node);
 	});
@@ -269,6 +270,7 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 	if (!offset_node)
 		return false;
 
+	ScopedScratchPgMemoryContext scratch("yaap_range_offset_const");
 	::Node *folded = InvokePgKernelCall([&]() {
 		return PgEvalConstExprReadOnly(offset_node);
 	});
@@ -493,7 +495,7 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 }  // namespace binder_detail
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	/*
 	 * SQL semantics: a HAVING clause without GROUP BY defines one implicit group
@@ -619,7 +621,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindHaving(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	if (pg_query->havingQual == nullptr)
 		return input;
@@ -633,7 +635,7 @@ QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	if (!pg_query->hasWindowFuncs)
 		return input;

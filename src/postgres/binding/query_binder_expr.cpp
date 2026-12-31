@@ -535,7 +535,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							if (j == i)
 								continue;
 							if (InvokePgKernelCall([n = raw_args[j]]() {
-									return contain_volatile_functions(n);
+									return PgExprContainsVolatileReadOnly(n);
 								}))
 							{
 								other_volatile = true;
@@ -604,7 +604,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Unsupported non-RowExpr row-level NullTest");
 			RowExpr *row = reinterpret_cast<RowExpr *>(test->arg);
 			if (InvokePgKernelCall([row]() {
-					return contain_volatile_functions(reinterpret_cast<::Node *>(row));
+					return PgExprContainsVolatileReadOnly(reinterpret_cast<const ::Node *>(row));
 				}))
 				throw yaap::UnsupportedQueryException("Unsupported volatile expression in row-level NullTest");
 			const int n = list_length(row->args);
@@ -722,7 +722,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (!inner)
 			return nullptr;
 		if (IsPlanTimeNullBoundExpr(inner.get()) &&
-			!InvokePgKernelCall([pg_expr]() { return contain_volatile_functions(pg_expr); }))
+			!InvokePgKernelCall([pg_expr]() { return PgExprContainsVolatileReadOnly(pg_expr); }))
 		{
 			const LogicalType dst = TypeBinder::BindType(
 				static_cast<uint32_t>(coercion->resulttype),
@@ -1278,74 +1278,57 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (subq_str)
 					subquery_expr->subplan_semantic_key = subq_str.get();
 			}
-			::Query *sub_q = reinterpret_cast<::Query *>(sublink->subselect);
-			bool simplified_exists = false;
-			if (sublink->subLinkType == EXISTS_SUBLINK &&
-				sub_q->commandType == CMD_SELECT &&
-				sub_q->setOperations == nullptr &&
-				!sub_q->hasAggs &&
-				!sub_q->hasWindowFuncs &&
-				sub_q->groupingSets == NIL &&
-				!sub_q->hasTargetSRFs &&
-				!sub_q->hasModifyingCTE &&
-				sub_q->havingQual == nullptr &&
-				sub_q->limitOffset == nullptr &&
-				sub_q->rowMarks == NIL &&
-				!pg_yaap_compat_query_has_group_rte(sub_q))
+			const ::Query *sub_q = reinterpret_cast<const ::Query *>(sublink->subselect);
+			BindQueryMode sub_mode = BindQueryMode::NORMAL;
+			if (sublink->subLinkType == EXISTS_SUBLINK)
 			{
-				bool limit_simplifiable = true;
-				if (sub_q->limitCount != nullptr)
+				sub_mode = BindQueryMode::PRESERVE_THROWING_TLIST;
+				if (sub_q->commandType == CMD_SELECT &&
+					sub_q->setOperations == nullptr &&
+					!sub_q->hasAggs &&
+					!sub_q->hasWindowFuncs &&
+					sub_q->groupingSets == NIL &&
+					!sub_q->hasTargetSRFs &&
+					!sub_q->hasModifyingCTE &&
+					sub_q->havingQual == nullptr &&
+					sub_q->limitOffset == nullptr &&
+					sub_q->rowMarks == NIL &&
+					!pg_yaap_compat_query_has_group_rte(sub_q))
 				{
-					limit_simplifiable = false;
-					const ::Node *ln = sub_q->limitCount;
-					if (IsA(ln, RelabelType))
-						ln = reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(ln)->arg);
-					if (IsA(ln, FuncExpr))
+					bool limit_simplifiable = true;
+					if (sub_q->limitCount != nullptr)
 					{
-						const auto *lfn = reinterpret_cast<const ::FuncExpr *>(ln);
-						if ((lfn->funcid == F_INT8_INT4 || lfn->funcid == F_INT8_INT2) &&
-							list_length(lfn->args) == 1)
-							ln = static_cast<const ::Node *>(linitial(lfn->args));
+						limit_simplifiable = false;
+						const ::Node *ln = sub_q->limitCount;
+						if (IsA(ln, RelabelType))
+							ln = reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(ln)->arg);
+						if (IsA(ln, FuncExpr))
+						{
+							const auto *lfn = reinterpret_cast<const ::FuncExpr *>(ln);
+							if ((lfn->funcid == F_INT8_INT4 || lfn->funcid == F_INT8_INT2) &&
+								list_length(lfn->args) == 1)
+								ln = static_cast<const ::Node *>(linitial(lfn->args));
+						}
+						if (ln != nullptr && IsA(ln, Const))
+						{
+							const auto *lc = reinterpret_cast<const ::Const *>(ln);
+							if (lc->constisnull)
+								limit_simplifiable = true;
+							else if (lc->consttype == INT8OID)
+								limit_simplifiable = (DatumGetInt64(lc->constvalue) > 0);
+							else if (lc->consttype == INT4OID)
+								limit_simplifiable = (DatumGetInt32(lc->constvalue) > 0);
+							else if (lc->consttype == INT2OID)
+								limit_simplifiable = (DatumGetInt16(lc->constvalue) > 0);
+						}
 					}
-					if (ln != nullptr && IsA(ln, Const))
-					{
-						const auto *lc = reinterpret_cast<const ::Const *>(ln);
-						if (lc->constisnull)
-							limit_simplifiable = true;
-						else if (lc->consttype == INT8OID)
-							limit_simplifiable = (DatumGetInt64(lc->constvalue) > 0);
-						else if (lc->consttype == INT4OID)
-							limit_simplifiable = (DatumGetInt32(lc->constvalue) > 0);
-						else if (lc->consttype == INT2OID)
-							limit_simplifiable = (DatumGetInt16(lc->constvalue) > 0);
-					}
-				}
-				if (limit_simplifiable)
-				{
-					simplified_exists = true;
-					sub_q = InvokePgKernelCall([&]() {
-						auto *cloned = static_cast<::Query *>(copyObjectImpl(sub_q));
-						cloned->limitCount = nullptr;
-						::Const *one = makeConst(
-							INT4OID, -1, InvalidOid, sizeof(int32), Int32GetDatum(1), false, true);
-						::TargetEntry *te = makeTargetEntry(
-							reinterpret_cast<::Expr *>(one), 1, pstrdup("?column?"), false);
-						cloned->targetList = list_make1(te);
-						cloned->groupClause = NIL;
-						cloned->windowClause = NIL;
-						cloned->hasWindowFuncs = false;
-						cloned->distinctClause = NIL;
-						cloned->sortClause = NIL;
-						cloned->hasDistinctOn = false;
-						return cloned;
-					});
+					if (limit_simplifiable)
+						sub_mode = BindQueryMode::SIMPLIFIED_EXISTS;
 				}
 			}
 			QueryBinder child(type_registry_, this);
 			child.cte_scopes_ = cte_scopes_;
-			const bool preserve_exists_tlist =
-				(sublink->subLinkType == EXISTS_SUBLINK && !simplified_exists);
-			auto plan = child.BindQuery(sub_q, preserve_exists_tlist);
+			auto plan = child.BindQuery(sub_q, sub_mode);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
 			if (sublink->subLinkType == EXPR_SUBLINK &&

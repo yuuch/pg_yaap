@@ -393,38 +393,41 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 				if (tsc->args == nullptr || list_length(tsc->args) != 1)
 					throw yaap::UnsupportedQueryException("Unsupported TABLESAMPLE argument list");
-				::Node *pct_node = InvokePgKernelCall([&]() {
-					return PgEvalConstExprReadOnly(static_cast<::Node *>(linitial(tsc->args)));
-				});
-				if (pct_node == nullptr || !IsA(pct_node, Const))
-					throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE percentage");
-				auto *pct_const = reinterpret_cast<Const *>(pct_node);
-				if (pct_const->constisnull ||
-					(pct_const->consttype != FLOAT4OID && pct_const->consttype != FLOAT8OID))
-					throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE percentage");
-				const double percent = (pct_const->consttype == FLOAT4OID)
-					? static_cast<double>(DatumGetFloat4(pct_const->constvalue))
-					: DatumGetFloat8(pct_const->constvalue);
-				if (std::isnan(percent) || percent < 0.0 || percent > 100.0)
-					throw yaap::UnsupportedQueryException("TABLESAMPLE percentage out of [0, 100]");
-				spec.sample_percent = percent;
-				const double dcutoff = std::rint((static_cast<double>(PG_UINT32_MAX) + 1.0) * percent / 100.0);
-				spec.sample_cutoff = static_cast<uint64_t>(dcutoff);
-
-				if (tsc->repeatable != nullptr)
 				{
-					::Node *rep_node = InvokePgKernelCall([&]() {
-						return PgEvalConstExprReadOnly(reinterpret_cast<::Node *>(tsc->repeatable));
+					ScopedScratchPgMemoryContext scratch("yaap_tablesample_const");
+					::Node *pct_node = InvokePgKernelCall([&]() {
+						return PgEvalConstExprReadOnly(static_cast<::Node *>(linitial(tsc->args)));
 					});
-					if (rep_node == nullptr || !IsA(rep_node, Const))
-						throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE REPEATABLE seed");
-					auto *rep_const = reinterpret_cast<Const *>(rep_node);
-					if (rep_const->constisnull || rep_const->consttype != FLOAT8OID)
-						throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE REPEATABLE seed");
-					spec.has_repeat_seed = true;
-					spec.repeat_seed = InvokePgKernelCall([&]() {
-						return DatumGetUInt32(DirectFunctionCall1(hashfloat8, rep_const->constvalue));
-					});
+					if (pct_node == nullptr || !IsA(pct_node, Const))
+						throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE percentage");
+					const auto *pct_const = reinterpret_cast<const Const *>(pct_node);
+					if (pct_const->constisnull ||
+						(pct_const->consttype != FLOAT4OID && pct_const->consttype != FLOAT8OID))
+						throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE percentage");
+					const double percent = (pct_const->consttype == FLOAT4OID)
+						? static_cast<double>(DatumGetFloat4(pct_const->constvalue))
+						: DatumGetFloat8(pct_const->constvalue);
+					if (std::isnan(percent) || percent < 0.0 || percent > 100.0)
+						throw yaap::UnsupportedQueryException("TABLESAMPLE percentage out of [0, 100]");
+					spec.sample_percent = percent;
+					const double dcutoff = std::rint((static_cast<double>(PG_UINT32_MAX) + 1.0) * percent / 100.0);
+					spec.sample_cutoff = static_cast<uint64_t>(dcutoff);
+
+					if (tsc->repeatable != nullptr)
+					{
+						::Node *rep_node = InvokePgKernelCall([&]() {
+							return PgEvalConstExprReadOnly(reinterpret_cast<::Node *>(tsc->repeatable));
+						});
+						if (rep_node == nullptr || !IsA(rep_node, Const))
+							throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE REPEATABLE seed");
+						const auto *rep_const = reinterpret_cast<const Const *>(rep_node);
+						if (rep_const->constisnull || rep_const->consttype != FLOAT8OID)
+							throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE REPEATABLE seed");
+						spec.has_repeat_seed = true;
+						spec.repeat_seed = InvokePgKernelCall([&]() {
+							return DatumGetUInt32(DirectFunctionCall1(hashfloat8, rep_const->constvalue));
+						});
+					}
 				}
 				get->tablesample = spec;
 			}
@@ -438,10 +441,12 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				throw yaap::UnsupportedQueryException("Unsupported subquery RTE");
 			QueryBinder child(type_registry_, this);
 			child.cte_scopes_ = cte_scopes_;
-			::Query *sub_q = reinterpret_cast<::Query *>(rte->subquery);
+			const ::Query *sub_q = reinterpret_cast<const ::Query *>(rte->subquery);
 			auto subquery = child.BindQuery(
 				sub_q,
-				binding_setop_leaf_ && preserve_targetlist_throwing_exprs_);
+				(binding_setop_leaf_ && preserve_targetlist_throwing_exprs_)
+					? BindQueryMode::PRESERVE_THROWING_TLIST
+					: BindQueryMode::NORMAL);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
 			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
@@ -796,7 +801,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 }
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
+QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 {
 	if (!setop_node)
 		throw yaap::UnsupportedQueryException("Set operation missing setOperations tree");

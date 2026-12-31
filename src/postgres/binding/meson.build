@@ -1,6 +1,7 @@
 pg_yaap_sources += files(
   'pg_const_fold_probe.cpp',
   'pg_pullup_const_subst.cpp',
+  'pg_query_readonly.cpp',
   'plan_time_validator.cpp',
   'query_binder.cpp',
   'query_binder_from.cpp',

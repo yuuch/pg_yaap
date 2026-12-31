@@ -4123,6 +4123,7 @@ def main():
         test_optimizer_verification_and_disabled_passes()
         test_storage_bridge_review_fixes()
         test_pr300_compat_review_followups()
+        test_pr320_parse_tree_immutability()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -7290,6 +7291,87 @@ ANALYZE pr300_inh_child;
         expect_yaap=True,
         extra_setup=f"{lossy_eic_setup}SET work_mem = '64kB';\n",
         workers_list=(1, 4),
+    )
+
+
+def test_pr320_parse_tree_immutability():
+    """Verify planner_hook & ExplainOneQuery never mutate incoming PG Query* trees."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr320_t (id int PRIMARY KEY, a int, b int, s text);
+INSERT INTO pr320_t VALUES
+  (1, 1, 10, 'x'),
+  (2, 2, 20, 'y'),
+  (3, NULL, 30, 'z'),
+  (4, 2, 40, 'w');
+ANALYZE pr320_t;
+""")
+    verify_setup = 'SET pg_yaap.verify_optimizer = on;\n'
+
+    # Accepted YAAP queries hitting OpExpr, DistinctExpr, NullIfExpr, ScalarArrayOpExpr,
+    # RowCompareExpr, BoolExpr, CaseExpr, CoalesceExpr, CoerceViaIO, pulled-up consts.
+    assert_parity(
+        'pr320_readonly_parse_exprs_yaap',
+        "SELECT id, a + 1, a IS DISTINCT FROM 2, NULLIF(a, 2), "
+        "CASE WHEN (a + 0 = 1 OR 1 = 2) THEN COALESCE(NULL, a::text) ELSE 'other' END, "
+        "(a, b) < (2, 25), a = ANY(ARRAY[1, 2]) "
+        "FROM pr320_t, (SELECT 1 + 2 AS c) sub "
+        "WHERE (a IS NULL OR a + sub.c > 3) ORDER BY id;",
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # EXISTS simplification without cloning/mutating PG Query* (throwing targetlist + LIMIT 1 vs LIMIT 0).
+    assert_parity(
+        'pr320_exists_simplified_no_query_clone',
+        'SELECT id FROM pr320_t o '
+        'WHERE EXISTS (SELECT 1 / 0 FROM pr320_t i WHERE i.a = o.a ORDER BY i.b LIMIT 1) '
+        'ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr320_exists_limit0_preserves_semantics',
+        'SELECT id FROM pr320_t o '
+        'WHERE EXISTS (SELECT 1 / (i.b - i.b) FROM pr320_t i WHERE i.a = o.a LIMIT 0) '
+        'ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # TABLESAMPLE + window ROWS/RANGE constant offset expressions (scratch context + read-only).
+    assert_parity(
+        'pr320_tablesample_const_expr_readonly',
+        'SELECT COUNT(*) FROM pr320_t TABLESAMPLE BERNOULLI (50 + 50) REPEATABLE (1 + 2);',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1,),
+    )
+    assert_parity(
+        'pr320_window_frame_const_offsets_readonly',
+        'SELECT id, '
+        'SUM(b) OVER (ORDER BY id ROWS BETWEEN (1 + 0) PRECEDING AND CURRENT ROW), '
+        'SUM(b) OVER (ORDER BY id RANGE BETWEEN (1 + 1) PRECEDING AND CURRENT ROW) '
+        'FROM pr320_t ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # Rejected query (falls back to PG after QueryBinder visits OpExpr/DistinctExpr/NullIfExpr/
+    # ScalarArrayOpExpr/RowCompareExpr/volatile checks): verify_optimizer proves parse stays unmodified.
+    assert_parity(
+        'pr320_rejected_fallback_parse_unmodified',
+        "SELECT id, a + 1, a IS DISTINCT FROM 2, NULLIF(a, 2), "
+        "a = ANY(ARRAY[1, 2]), (a, b) < (3, 35), "
+        "(SELECT count(*) FROM generate_series(1, 2) g) "
+        "FROM pr320_t WHERE a IS NULL OR (a + 1 > 1 AND a IN (1, 2)) ORDER BY id;",
+        expect_yaap=False,
+        extra_setup=verify_setup,
+        workers_list=(1,),
     )
 
 

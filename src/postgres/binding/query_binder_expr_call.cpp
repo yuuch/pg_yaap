@@ -374,7 +374,7 @@ WalkPgLiveExprChildren(::Node *node,
 			bool fold_const = false;
 			try
 			{
-				if (!contain_volatile_functions(node))
+				if (!PgExprContainsVolatileReadOnly(node))
 				{
 					ListCell *lc = nullptr;
 					foreach(lc, be->args)
@@ -1231,7 +1231,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		 * inside arg1.
 		 */
 		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
-			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && contain_volatile_functions(raw_b); }))
+			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && PgExprContainsVolatileReadOnly(raw_b); }))
 		{
 			EnsurePgOuterConstEvalValid(raw_b);
 			NoteHostAdapterBound();
