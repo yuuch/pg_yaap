@@ -204,8 +204,6 @@ CanFoldConstantFunction(const BoundFunctionExpression *fn) noexcept
 {
 	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr || !fn->return_type.IsValid())
 		return false;
-	if (fn->function_name.rfind("__deferred_", 0) == 0)
-		return false;
 	if (MayValidateConstArgOnNull(fn))
 		return false;
 	for (const auto &ch : fn->children)

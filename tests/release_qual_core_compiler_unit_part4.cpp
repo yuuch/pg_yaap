@@ -2104,7 +2104,7 @@ TestOptimizerAuditM3Invariants()
 	}
 
 	/* 2. Executable invariants: reject nullptr expr, Invalid return_type, BOUND_SUBQUERY,
-	 *    ParamKind::SUBLINK, winref != 0, __deferred_*, and BOUND_AGGREGATE outside LogicalAggregate. */
+	 *    ParamKind::SUBLINK, winref != 0, BOUND_BINDER_DEFERRED, and BOUND_AGGREGATE outside LogicalAggregate. */
 	{
 		auto make_proj = [&](std::unique_ptr<yaap::Expression> expr) {
 			auto p = std::make_unique<LogicalProjection>(TableIndex{10});
@@ -2146,10 +2146,23 @@ TestOptimizerAuditM3Invariants()
 			});
 		}
 		{
-			auto df = std::make_unique<BoundFunctionExpression>("__deferred_array_agg");
-			df->return_type = LogicalType::Integer();
+			class DummyDeferredExpr final : public yaap::Expression {
+			public:
+				DummyDeferredExpr()
+					: yaap::Expression(yaap::ExpressionType::BOUND_BINDER_DEFERRED, LogicalType::Integer()) {}
+				std::unique_ptr<yaap::Expression> Copy() const override
+				{
+					return std::make_unique<DummyDeferredExpr>();
+				}
+				bool Equals(const yaap::Expression &other) const override
+				{
+					return other.type == yaap::ExpressionType::BOUND_BINDER_DEFERRED;
+				}
+				uint64_t Hash() const override { return 0xDEFE22EDULL; }
+			};
+			auto df = std::make_unique<DummyDeferredExpr>();
 			expect_invariant_throw([&]() {
-				yaap::VerifyLogicalPlan(*make_proj(std::move(df)), "M3::DeferredFn");
+				yaap::VerifyLogicalPlan(*make_proj(std::move(df)), "M3::BinderDeferred");
 			});
 		}
 		{

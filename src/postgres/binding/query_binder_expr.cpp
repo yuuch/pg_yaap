@@ -197,6 +197,14 @@ ExpressionContainsSubquery(const yaap::Expression *expr)
 		case yaap::ExpressionType::BOUND_CAST:
 			return ExpressionContainsSubquery(
 				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+		{
+			const auto *def = static_cast<const BinderDeferredExpression *>(expr);
+			for (const auto &c : def->children)
+				if (ExpressionContainsSubquery(c.get()))
+					return true;
+			return false;
+		}
 		default:
 			return false;
 	}

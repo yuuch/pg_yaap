@@ -287,10 +287,8 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			}
 			if (ExpressionContainsSubquery(fn))
 			{
-				BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
-					NativeKernelId::kCopySlot, "__deferred_distinct_from", {}, LogicalType::Boolean());
-				auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
-					"__deferred_distinct_from", std::move(placeholder), LogicalType::Boolean());
+				auto deferred = std::make_unique<BinderDeferredExpression>(
+					BinderDeferredKind::DISTINCT_FROM, LogicalType::Boolean());
 				deferred->children.push_back(std::move(eq_expr));
 				return deferred;
 			}
@@ -329,13 +327,11 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			 * expressions (host arg codecs, casts, comparisons) bind against
 			 * the exact type/bank ExpandNullIfCase will produce.
 			 */
-			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
-				NativeKernelId::kCopySlot, "__deferred_nullif", {}, ret_lt);
-			placeholder.bind_data.flags = 0u;
-			placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
-			placeholder.bind_data.i64 = static_cast<int64_t>(op->inputcollid);
-			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
-				"__deferred_nullif", std::move(placeholder), ret_lt);
+			auto deferred = std::make_unique<BinderDeferredExpression>(
+				BinderDeferredKind::NULLIF, ret_lt);
+			deferred->flag = false;
+			deferred->opfuncid = static_cast<uint32_t>(opfuncid);
+			deferred->inputcollid = static_cast<uint32_t>(op->inputcollid);
 			deferred->children.push_back(std::move(a));
 			deferred->children.push_back(std::move(b));
 			return deferred;

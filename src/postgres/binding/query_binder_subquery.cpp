@@ -105,6 +105,10 @@ RewriteSubqueryParams(std::unique_ptr<yaap::Expression> expression,
 			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
 				ch = RewriteSubqueryParams(std::move(ch), outputs, matched_outputs, had_invalid_param, reg);
 			return expression;
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+			for (auto &ch : static_cast<BinderDeferredExpression *>(expression.get())->children)
+				ch = RewriteSubqueryParams(std::move(ch), outputs, matched_outputs, had_invalid_param, reg);
+			return expression;
 		case yaap::ExpressionType::BOUND_CASE:
 		{
 			auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
@@ -566,6 +570,11 @@ ContainsUnmaterializedAggOrWindow(const yaap::Expression *expr)
 		case yaap::ExpressionType::BOUND_CAST:
 			return ContainsUnmaterializedAggOrWindow(
 				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+			for (const auto &ch : static_cast<const BinderDeferredExpression *>(expr)->children)
+				if (ContainsUnmaterializedAggOrWindow(ch.get()))
+					return true;
+			return false;
 		default:
 			return false;
 	}
@@ -735,60 +744,6 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 						c, plan, binder, elem_guard.get()) || promoted;
 				return promoted;
 			}
-			if (fn->function_name == "__deferred_nullif" && fn->children.size() == 2)
-			{
-				PromoteScalarSubqueryExpressionImpl(fn->children[0], plan, binder, active_guard);
-				std::unique_ptr<yaap::Expression> rhs_guard =
-					active_guard ? active_guard->Copy() : nullptr;
-				if (fn->children[0] && IsSafeZeroColGuardOperand(fn->children[0].get()))
-				{
-					rhs_guard = ConjoinGuardExprs(
-						rhs_guard.get(),
-						MakeNullCheckExpr(/*invert=*/true, fn->children[0]->Copy()));
-				}
-				PromoteScalarSubqueryExpressionImpl(fn->children[1], plan, binder, rhs_guard.get());
-				const uint32_t opfuncid = static_cast<uint32_t>(fn->bound_fn.bind_data.i32);
-				const uint32_t inputcollid = static_cast<uint32_t>(fn->bound_fn.bind_data.i64);
-				const bool reconcile_untyped = (fn->bound_fn.bind_data.flags != 0);
-				expression = ExpandNullIfCase(
-					std::move(fn->children[0]),
-					std::move(fn->children[1]),
-					opfuncid,
-					inputcollid,
-					reconcile_untyped,
-					fn->return_type,
-					binder.GetTypeRegistry());
-				return true;
-			}
-			static constexpr const char kDeferredSaopPrefix[] = "__deferred_saop:";
-			static constexpr size_t kDeferredSaopPrefixLen = sizeof(kDeferredSaopPrefix) - 1;
-			if (fn->function_name.rfind(kDeferredSaopPrefix, 0) == 0 && !fn->children.empty())
-			{
-				for (auto &ch : fn->children)
-				{
-					if (ExpressionContainsSubquery(ch.get()))
-						PromoteScalarSubqueryExpressionImpl(ch, plan, binder, active_guard);
-				}
-				const std::string opname = fn->function_name.substr(kDeferredSaopPrefixLen);
-				const bool use_or = (fn->bound_fn.bind_data.flags != 0);
-				const uint32_t opfuncid = static_cast<uint32_t>(fn->bound_fn.bind_data.i32);
-				const uint32_t inputcollid = static_cast<uint32_t>(fn->bound_fn.bind_data.i64);
-				auto lhs = std::move(fn->children[0]);
-				std::vector<std::unique_ptr<yaap::Expression>> elems;
-				elems.reserve(fn->children.size() - 1);
-				for (size_t i = 1; i < fn->children.size(); ++i)
-					elems.push_back(std::move(fn->children[i]));
-				expression = ExpandScalarArrayOp(
-					std::move(lhs),
-					std::move(elems),
-					use_or,
-					opname,
-					opfuncid,
-					inputcollid,
-					binder.GetTypeRegistry());
-				PromoteScalarSubqueryExpressionImpl(expression, plan, binder, active_guard);
-				return true;
-			}
 
 			const bool strict_non_val_fn = IsStrictNonValidatingFunction(fn);
 			for (size_t i = 0; i < fn->children.size(); ++i)
@@ -818,44 +773,92 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			}
 			if (fn->filter_expr)
 				promoted = PromoteScalarSubqueryExpressionImpl(fn->filter_expr, plan, binder, active_guard) || promoted;
-
-			if (fn->function_name == "__deferred_distinct_from" && fn->children.size() == 1)
-			{
-				expression = ExpandDistinctExprCase(std::move(fn->children[0]));
-				return true;
-			}
-			if (fn->function_name == "__deferred_row_compare")
-			{
-				if (fn->bound_fn.host_payload.size() < sizeof(int32_t) + sizeof(uint32_t) ||
-					(fn->children.size() % 2) != 0)
-					return false;
-				int32_t cmptype = 0;
-				uint32_t n_pairs = 0;
-				std::memcpy(&cmptype, fn->bound_fn.host_payload.data(), sizeof(cmptype));
-				std::memcpy(&n_pairs, fn->bound_fn.host_payload.data() + sizeof(cmptype), sizeof(n_pairs));
-				const size_t expected_bytes = sizeof(cmptype) + sizeof(n_pairs) +
-					static_cast<size_t>(n_pairs) * sizeof(RowComparePairMeta);
-				if (n_pairs == 0 || fn->children.size() != static_cast<size_t>(n_pairs) * 2 ||
-					fn->bound_fn.host_payload.size() != expected_bytes)
-					return false;
-				std::vector<RowComparePairMeta> pairs(n_pairs);
-				std::memcpy(pairs.data(),
-							fn->bound_fn.host_payload.data() + sizeof(cmptype) + sizeof(n_pairs),
-							static_cast<size_t>(n_pairs) * sizeof(RowComparePairMeta));
-				std::vector<std::unique_ptr<yaap::Expression>> largs;
-				std::vector<std::unique_ptr<yaap::Expression>> rargs;
-				largs.reserve(n_pairs);
-				rargs.reserve(n_pairs);
-				for (uint32_t i = 0; i < n_pairs; ++i)
-				{
-					largs.push_back(std::move(fn->children[i * 2]));
-					rargs.push_back(std::move(fn->children[i * 2 + 1]));
-				}
-				expression = ExpandRowCompareExpr(
-					cmptype, pairs, largs, rargs, binder.GetTypeRegistry());
-				return true;
-			}
 			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+		{
+			auto *def = static_cast<BinderDeferredExpression *>(expression.get());
+			switch (def->kind)
+			{
+				case BinderDeferredKind::NULLIF:
+				{
+					if (def->children.size() != 2)
+						return false;
+					PromoteScalarSubqueryExpressionImpl(def->children[0], plan, binder, active_guard);
+					std::unique_ptr<yaap::Expression> rhs_guard =
+						active_guard ? active_guard->Copy() : nullptr;
+					if (def->children[0] && IsSafeZeroColGuardOperand(def->children[0].get()))
+					{
+						rhs_guard = ConjoinGuardExprs(
+							rhs_guard.get(),
+							MakeNullCheckExpr(/*invert=*/true, def->children[0]->Copy()));
+					}
+					PromoteScalarSubqueryExpressionImpl(def->children[1], plan, binder, rhs_guard.get());
+					expression = ExpandNullIfCase(
+						std::move(def->children[0]),
+						std::move(def->children[1]),
+						def->opfuncid,
+						def->inputcollid,
+						def->flag,
+						def->return_type,
+						binder.GetTypeRegistry());
+					return true;
+				}
+				case BinderDeferredKind::SCALAR_ARRAY_OP:
+				{
+					if (def->children.empty())
+						return false;
+					for (auto &ch : def->children)
+					{
+						if (ExpressionContainsSubquery(ch.get()))
+							PromoteScalarSubqueryExpressionImpl(ch, plan, binder, active_guard);
+					}
+					auto lhs = std::move(def->children[0]);
+					std::vector<std::unique_ptr<yaap::Expression>> elems;
+					elems.reserve(def->children.size() - 1);
+					for (size_t i = 1; i < def->children.size(); ++i)
+						elems.push_back(std::move(def->children[i]));
+					expression = ExpandScalarArrayOp(
+						std::move(lhs),
+						std::move(elems),
+						def->flag,
+						def->opname,
+						def->opfuncid,
+						def->inputcollid,
+						binder.GetTypeRegistry());
+					PromoteScalarSubqueryExpressionImpl(expression, plan, binder, active_guard);
+					return true;
+				}
+				case BinderDeferredKind::DISTINCT_FROM:
+				{
+					if (def->children.size() != 1)
+						return false;
+					PromoteScalarSubqueryExpressionImpl(def->children[0], plan, binder, active_guard);
+					expression = ExpandDistinctExprCase(std::move(def->children[0]));
+					return true;
+				}
+				case BinderDeferredKind::ROW_COMPARE:
+				{
+					const size_t n_pairs = def->row_pairs.size();
+					if (n_pairs == 0 || def->children.size() != n_pairs * 2)
+						return false;
+					for (auto &ch : def->children)
+						PromoteScalarSubqueryExpressionImpl(ch, plan, binder, active_guard);
+					std::vector<std::unique_ptr<yaap::Expression>> largs;
+					std::vector<std::unique_ptr<yaap::Expression>> rargs;
+					largs.reserve(n_pairs);
+					rargs.reserve(n_pairs);
+					for (size_t i = 0; i < n_pairs; ++i)
+					{
+						largs.push_back(std::move(def->children[i * 2]));
+						rargs.push_back(std::move(def->children[i * 2 + 1]));
+					}
+					expression = ExpandRowCompareExpr(
+						def->row_cmptype, def->row_pairs, largs, rargs, binder.GetTypeRegistry());
+					return true;
+				}
+			}
+			return false;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
@@ -1179,7 +1182,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		}
 		else
 		{
-			/* Expand any __deferred_* functions on pure conjuncts. */
+			/* Expand any BinderDeferredExpression placeholders on pure conjuncts. */
 			PromoteScalarSubqueryExpression(ce, plan, binder);
 			pure_filters.push_back(std::move(ce));
 		}

@@ -446,14 +446,12 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 			}
 			if (has_subquery)
 			{
-				const std::string deferred_name = "__deferred_saop:" + opname;
-				BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
-					NativeKernelId::kCopySlot, deferred_name, {}, LogicalType::Boolean());
-				placeholder.bind_data.flags = saop->useOr ? 1u : 0u;
-				placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
-				placeholder.bind_data.i64 = static_cast<int64_t>(saop->inputcollid);
-				auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
-					deferred_name, std::move(placeholder), LogicalType::Boolean());
+				auto deferred = std::make_unique<BinderDeferredExpression>(
+					BinderDeferredKind::SCALAR_ARRAY_OP, LogicalType::Boolean());
+				deferred->flag = saop->useOr;
+				deferred->opfuncid = static_cast<uint32_t>(opfuncid);
+				deferred->inputcollid = static_cast<uint32_t>(saop->inputcollid);
+				deferred->opname = opname;
 				deferred->children.reserve(1 + elem_exprs.size());
 				deferred->children.push_back(std::move(lhs));
 				for (auto &ec : elem_exprs)
@@ -807,19 +805,10 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 
 		if (has_subquery)
 		{
-			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
-				NativeKernelId::kCopySlot, "__deferred_row_compare", {}, LogicalType::Boolean());
-			const int32_t cmptype_i32 = static_cast<int32_t>(rc_cmptype);
-			const uint32_t n_u32 = static_cast<uint32_t>(n);
-			placeholder.host_payload.resize(
-				sizeof(cmptype_i32) + sizeof(n_u32) + pairs.size() * sizeof(RowComparePairMeta));
-			std::memcpy(placeholder.host_payload.data(), &cmptype_i32, sizeof(cmptype_i32));
-			std::memcpy(placeholder.host_payload.data() + sizeof(cmptype_i32), &n_u32, sizeof(n_u32));
-			std::memcpy(placeholder.host_payload.data() + sizeof(cmptype_i32) + sizeof(n_u32),
-						pairs.data(),
-						pairs.size() * sizeof(RowComparePairMeta));
-			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
-				"__deferred_row_compare", std::move(placeholder), LogicalType::Boolean());
+			auto deferred = std::make_unique<BinderDeferredExpression>(
+				BinderDeferredKind::ROW_COMPARE, LogicalType::Boolean());
+			deferred->row_cmptype = static_cast<int32_t>(rc_cmptype);
+			deferred->row_pairs = std::move(pairs);
 			deferred->children.reserve(static_cast<size_t>(n) * 2);
 			for (int i = 0; i < n; ++i)
 			{

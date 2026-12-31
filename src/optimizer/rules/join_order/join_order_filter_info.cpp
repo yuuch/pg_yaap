@@ -96,6 +96,7 @@ CollectColumnBindingsByMask(Expression *expression,
 		case ExpressionType::BOUND_COLUMN_REF:
 		case ExpressionType::BOUND_AGGREGATE:
 		case ExpressionType::BOUND_SUBQUERY:
+		case ExpressionType::BOUND_BINDER_DEFERRED:
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
@@ -184,6 +185,7 @@ ExtractExpressionRelationMask(Expression *expression,
 			return ExtractExpressionRelationMask(
 				static_cast<BoundCastExpression *>(expression)->child.get(), relations);
 		case ExpressionType::BOUND_SUBQUERY:
+		case ExpressionType::BOUND_BINDER_DEFERRED:
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_PARAM:
@@ -264,6 +266,7 @@ TryExtractJoinRelationSides(Expression *expression,
 		case ExpressionType::BOUND_CASE:
 		case ExpressionType::BOUND_CAST:
 		case ExpressionType::BOUND_SUBQUERY:
+		case ExpressionType::BOUND_BINDER_DEFERRED:
 			return false;
 	}
 	return false;

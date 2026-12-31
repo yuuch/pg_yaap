@@ -127,6 +127,9 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 	if (expr->type == ExpressionType::BOUND_SUBQUERY) {
 		return Reject("unsupported expression type (BOUND_SUBQUERY)");
 	}
+	if (expr->type == ExpressionType::BOUND_BINDER_DEFERRED) {
+		return Reject("un-expanded binder-deferred expression");
+	}
 	if (!expr->return_type.IsValid()) {
 		return Reject("expression missing bound LogicalType");
 	}
@@ -154,9 +157,6 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			const auto &fn = static_cast<const BoundFunctionExpression &>(*expr);
 			if (fn.winref != 0) {
 				return Reject("unresolved window function expression: " + fn.function_name);
-			}
-			if (fn.function_name.rfind("__deferred_", 0) == 0) {
-				return Reject("un-expanded deferred expression: " + fn.function_name);
 			}
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid()) {
 				return Reject("unbound scalar function: " + fn.function_name);

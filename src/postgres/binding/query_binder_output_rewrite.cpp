@@ -634,6 +634,16 @@ ExpressionSemanticKey(yaap::Expression *expression)
 			   << "(" << ExpressionSemanticKey(cast->child.get()) << ")";
 			break;
 		}
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+		{
+			auto *def = static_cast<BinderDeferredExpression *>(expression);
+			ss << "deferred:" << static_cast<unsigned>(def->kind) << ":" << (def->flag ? 1 : 0)
+			   << ":" << def->opfuncid << ":" << def->inputcollid << ":" << def->opname << ":" << def->row_cmptype << "(";
+			for (size_t i = 0; i < def->children.size(); ++i)
+				ss << (i > 0 ? "," : "") << ExpressionSemanticKey(def->children[i].get());
+			ss << ")";
+			break;
+		}
 		default:
 			ss << "opaque";
 			break;
@@ -708,6 +718,11 @@ ExprHasDynamicProducedRef(const yaap::Expression *expr)
 			}
 			return false;
 		}
+		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+			for (const auto &c : static_cast<const BinderDeferredExpression *>(expr)->children)
+				if (ExprHasDynamicProducedRef(c.get()))
+					return true;
+			return false;
 		default:
 			return false;
 	}
@@ -993,6 +1008,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							inspect_refs(c->else_expr.get(), has_local, has_outer);
 							return;
 						}
+						case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+							for (const auto &ch : static_cast<const BinderDeferredExpression *>(e)->children)
+								inspect_refs(ch.get(), has_local, has_outer);
+							return;
 						default:
 							return;
 					}
@@ -1070,6 +1089,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						}
 						break;
 					}
+					case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+						for (auto &ch : static_cast<BinderDeferredExpression *>(e.get())->children)
+							rewrite_subplan_expr(ch);
+						break;
 					default:
 						break;
 				}
@@ -1161,6 +1184,11 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 	{
 		auto *cast = static_cast<yaap::BoundCastExpression *>(expression.get());
 		cast->child = RewriteToProducedBinding(input, std::move(cast->child), state);
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_BINDER_DEFERRED)
+	{
+		for (auto &c : static_cast<BinderDeferredExpression *>(expression.get())->children)
+			c = RewriteToProducedBinding(input, std::move(c), state);
 	}
 
 	auto is_setop_chain = [](yaap::LogicalOperator *node) -> bool {
