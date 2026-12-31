@@ -48,7 +48,7 @@ jobs:
     outputs:
       base_seed: ${{ steps.resolve-seed.outputs.base_seed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve base seed for all shards
         id: resolve-seed
@@ -167,7 +167,7 @@ jobs:
           "$GITHUB_WORKSPACE/sqlsmith-bundle/sqlsmith" --version
 
       - name: Upload SQLsmith & pg_yaap bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sqlsmith-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: sqlsmith-bundle
@@ -333,10 +333,10 @@ jobs:
             seed_offset: '15'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download SQLsmith bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sqlsmith-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: sqlsmith-bundle
@@ -431,7 +431,7 @@ jobs:
 
       - name: Upload shard fuzzing results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sqlsmith-results-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: sqlsmith-out-${{ matrix.shard }}
@@ -447,10 +447,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all shard results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: sqlsmith-results-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: all-sqlsmith-results

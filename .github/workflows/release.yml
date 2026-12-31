@@ -124,7 +124,7 @@ jobs:
       MAX_CXXABI: ${{ matrix.max_cxxabi }}
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Start manylinux build container
         run: |
@@ -290,7 +290,7 @@ jobs:
           EOF
 
       - name: Upload architecture artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-pg${{ matrix.pg_major }}-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -318,14 +318,14 @@ jobs:
             platform: linux/arm64
             arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
         if: needs.meta.outputs.should_publish == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -334,7 +334,7 @@ jobs:
       - name: Build and push full image by digest
         id: build_push
         if: needs.meta.outputs.should_publish == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -351,7 +351,7 @@ jobs:
 
       - name: Build local full image (dry-run)
         if: needs.meta.outputs.should_publish != 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -388,7 +388,7 @@ jobs:
       - name: Build and push slim runtime image by digest
         id: build_push_slim
         if: needs.meta.outputs.should_publish == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -403,7 +403,7 @@ jobs:
 
       - name: Build local slim runtime image (dry-run)
         if: needs.meta.outputs.should_publish != 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -485,7 +485,7 @@ jobs:
           echo "${{ steps.build_push.outputs.digest }}" > "/tmp/digests/digest-${{ matrix.arch }}"
           echo "${{ steps.build_push_slim.outputs.digest }}" > "/tmp/digests/digest-slim-${{ matrix.arch }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.meta.outputs.should_publish == 'true'
         with:
           name: digest-${{ matrix.arch }}
@@ -503,17 +503,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download architecture digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
           pattern: digest-*
@@ -620,7 +620,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-linux-pg*
           path: release-assets
@@ -636,7 +636,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload combined release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pg_yaap-${{ needs.meta.outputs.version }}-linux-pg15-19
           path: release-assets/*
@@ -644,7 +644,7 @@ jobs:
 
       - name: Create GitHub Release
         if: needs.meta.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: pg_yaap ${{ needs.meta.outputs.tag }}
