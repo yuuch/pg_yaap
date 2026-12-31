@@ -362,16 +362,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		~FilterTruthResetGuard() { flag = prev; }
 	} filter_truth_guard(in_filter_truth_context_);
 
-	struct PulledUpConstSubstGuard {
-		bool &flag;
-		bool prev;
-		explicit PulledUpConstSubstGuard(bool &f) : flag(f), prev(f) { f = true; }
-		~PulledUpConstSubstGuard() { flag = prev; }
-	};
-	if (!substituting_pulled_up_consts_)
-		pg_expr = SubstitutePulledUpConsts(pg_expr);
-	PulledUpConstSubstGuard subst_guard(substituting_pulled_up_consts_);
-
 	if (IsA(pg_expr, Var))
 	{
 		Var *var = reinterpret_cast<Var *>(pg_expr);
@@ -383,7 +373,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			if (!owner)
 				throw yaap::UnsupportedQueryException("Correlated RTE_GROUP Var missing parent binder");
-			auto bound = owner->BindExpression(owner->SubstitutePulledUpConsts(gexpr));
+			auto bound = owner->BindExpression(gexpr);
 			if (bound && bound->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
 				(pg_yaap_compat_var_has_nullingrels(var) || owner->has_grouping_sets_))
 				static_cast<yaap::BoundColumnRefExpression *>(bound.get())->not_null = false;

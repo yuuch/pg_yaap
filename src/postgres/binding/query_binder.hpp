@@ -132,9 +132,6 @@ private:
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
-	::Node *SubstitutePulledUpConsts(::Node *pg_expr) const;
-	void CollectPulledUpSubqueryConsts(int rtindex, const ::Query *subq, const QueryBinder &child_binder);
-	void PruneNullablePulledUpConsts();
 
 	std::unique_ptr<yaap::Expression> TryBindGroupingSetSortGroupRef(uint32_t sortgroupref) const;
 	std::unique_ptr<yaap::LogicalOperator> BindGroupingSetsAggregate(
@@ -178,8 +175,6 @@ private:
 	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
-	std::map<std::pair<int, int>, ::Const *> pulled_up_rte_consts_;
-	bool substituting_pulled_up_consts_ = false;
 	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
 	struct GroupingSetRefBinding {

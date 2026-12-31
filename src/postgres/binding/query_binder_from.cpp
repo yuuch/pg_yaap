@@ -449,8 +449,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					: BindQueryMode::NORMAL);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
-			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
-				CollectPulledUpSubqueryConsts(rtref->rtindex, sub_q, child);
 			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
 			return subquery;
 		}
@@ -776,7 +774,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					join_op->conditions.push_back(std::move(join_cond));
 			}
 			MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
-			PruneNullablePulledUpConsts();
 			return join_op;
 		}
 
@@ -792,7 +789,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->conditions.push_back(std::move(join_cond));
 		}
 		MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
-		PruneNullablePulledUpConsts();
 		return join_op;
 	}
 

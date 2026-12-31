@@ -655,6 +655,12 @@ check_zero_matches \
   'static_cast<\s*(::)?Query\s*\*>\s*\(\s*copyObject|\(\s*Query\s*\*\)\s*copyObject' \
   src/postgres/binding/query_binder*.cpp
 
+check_zero_matches \
+  "Retired bind-time pulled-up subquery constant substitution (mini pull_up_subqueries on PG AST) must not be reintroduced (propagate constants in LogicalOptimizer)" \
+  '\b(CollectPulledUpSubqueryConsts|SubstitutePulledUpConsts|PruneNullablePulledUpConsts|pg_pullup_const_subst)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
   local max_lines=350
@@ -736,7 +742,6 @@ check_module_line_budget "src/optimizer/physical/physical_bigint_lineage.cpp" 50
 check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
 check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
-check_module_line_budget "src/postgres/binding/pg_pullup_const_subst.cpp" 260
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
 check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
 check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
@@ -764,7 +769,6 @@ check_zero_matches \
   --glob '!src/postgres/extension/optimizer_registry.cpp' \
   --glob '!src/postgres/types/type_binder.cpp' \
   --glob '!src/postgres/functions/function_binder.cpp' \
-  --glob '!src/postgres/binding/pg_pullup_const_subst.cpp' \
   --glob '!src/postgres/binding/query_binder_expr.cpp' \
   --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
   --glob '!src/postgres/binding/query_binder_array_row.cpp' \
