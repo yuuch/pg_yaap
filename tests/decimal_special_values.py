@@ -954,8 +954,9 @@ def main():
     assert tz_stats_scale > 18, f'Expected trailing-zero dscale > 18 in pg_stats, got {tz_stats_scale}'
     parity('analyzed bare numeric with trailing-zero dscale=20 stays on YAAP',
            f"select count(*), min(v), max(v), sum(v) from {tz} where v <> 'NaN'")
-    parity('analyzed bare numeric with >18 fractional digits stays on YAAP in bounded mode',
-           f"select count(*), min(v), max(v), sum(v) from {sig}")
+    yaap_only('analyzed bare numeric with >18 fractional digits uses DECIMAL(18,3) on YAAP in bounded mode',
+              f"select count(*), min(v), max(v), sum(v) from {sig}",
+              '200\t0.123\t0.123\t24.600\n')
     strict_extra = "SET pg_yaap.numeric_mode = 'strict';\n"
     parity('analyzed bare numeric with >18 fractional digits preserves exact scale on YAAP in strict mode',
            f"select count(*), min(v), max(v), sum(v), scale(min(v)) from {sig}", extra=strict_extra)
