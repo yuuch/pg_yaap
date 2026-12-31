@@ -3603,6 +3603,34 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
+    # Issues #333 (hit 1) & #334: CASE whose THEN and ELSE branches are all provably
+    # NOT NULL folds IS NULL -> false and IS NOT NULL -> true (matching DuckDB and PG 19),
+    # while nullable ELSE or missing ELSE still evaluates WHEN and raises.
+    assert_yaap_result(
+        'run52946616516_case_all_nonnull_branches_is_null_folds_false',
+        'SELECT r.id FROM r49517_base r '
+        'WHERE CASE WHEN pg_catalog.char(r.id * 1000) >= pg_catalog.char(r.id) '
+        '           THEN r.id ELSE r.id END IS NULL;',
+        '',
+        workers_list=(1, 2),
+    )
+    assert_yaap_result(
+        'run52946616516_case_all_nonnull_branches_is_not_null_folds_true',
+        'SELECT count(*) FROM r49517_base r '
+        'WHERE CASE WHEN pg_catalog.char(r.id * 1000) >= pg_catalog.char(r.id) '
+        '           THEN r.id ELSE r.id END IS NOT NULL;',
+        '3\n',
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run52946616516_case_nullable_else_is_null_still_throws',
+        'SELECT r.id FROM r49517_base r '
+        'WHERE CASE WHEN pg_catalog.char(r.id * 1000) >= pg_catalog.char(r.id) '
+        '           THEN r.id ELSE r.grp END IS NULL;',
+        '"char" out of range',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
     assert_error(
         'run49517828515_nullif_runtime_case_preserves_throwing_rhs',
         'SELECT NULLIF('

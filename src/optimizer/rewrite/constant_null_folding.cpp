@@ -493,6 +493,80 @@ CollectNullableJoinTables(const LogicalOperator *op, std::set<size_t> &out)
 		CollectNullableJoinTables(ch.get(), out);
 }
 
+bool
+IsGuaranteedNonNullExpr(const Expression *expr,
+						const FoldTablesContext &tables,
+						int depth = 0)
+{
+	if (!expr || depth > 32)
+		return false;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CONSTANT:
+			return !static_cast<const BoundConstantExpression *>(expr)->IsNull();
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto *col = static_cast<const BoundColumnRefExpression *>(expr);
+			return col->not_null &&
+				   tables.unsafe_single_tables.count(col->binding.table_index.index) == 0 &&
+				   tables.nullable_join_tables.count(col->binding.table_index.index) == 0;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			if (cast->bound_fn.IsNative() &&
+				cast->bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret)
+			{
+				return IsGuaranteedNonNullExpr(cast->child.get(), tables, depth + 1);
+			}
+			return false;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			if (!c->else_expr ||
+				!IsGuaranteedNonNullExpr(c->else_expr.get(), tables, depth + 1))
+			{
+				return false;
+			}
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsGuaranteedNonNullExpr(chk.then_expr.get(), tables, depth + 1) ||
+					!IsPureFoldableExpr(chk.when_expr.get()) ||
+					ExpressionReferencesAnyAllowedTable(
+						chk.when_expr.get(), tables.unsafe_single_tables))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return false;
+			const bool is_coalesce =
+				(fn->function_name == "coalesce") ||
+				(fn->bound_fn.IsValid() &&
+				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+				 fn->bound_fn.native_kernel_id == core::NativeKernelId::kCoalesce);
+			if (!is_coalesce)
+				return false;
+			for (const auto &ch : fn->children)
+			{
+				if (IsGuaranteedNonNullExpr(ch.get(), tables, depth + 1))
+					return true;
+				if (!IsPureFoldableExpr(ch.get()) ||
+					!IsGuaranteedNonThrowingOptimizerExpr(ch.get()) ||
+					ExpressionReferencesAnyAllowedTable(ch.get(), tables.unsafe_single_tables))
+				{
+					return false;
+				}
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
 void FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 							  bool in_filter_truth_context,
 							  const FoldTablesContext &tables,
@@ -579,7 +653,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 {
 	const auto &unsafe_single_tables = tables.unsafe_single_tables;
 	const auto &cardinality_unsafe_single_tables = tables.cardinality_unsafe_single_tables;
-	const auto &nullable_join_tables = tables.nullable_join_tables;
 	if (!expr)
 		return;
 	auto finalize_truth_context = [&]() {
@@ -814,25 +887,11 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				const bool is_not_null_fn =
 					kid == core::NativeKernelId::kIsNotNull ||
 					(!is_bound && fn->function_name == "is_not_null");
-				if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF)
+				if ((is_null_fn || is_not_null_fn) &&
+					IsGuaranteedNonNullExpr(fn->children[0].get(), tables))
 				{
-					const auto *col =
-						static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
-					if (col->not_null &&
-						unsafe_single_tables.count(col->binding.table_index.index) == 0 &&
-						nullable_join_tables.count(col->binding.table_index.index) == 0)
-					{
-						if (is_null_fn)
-						{
-							expr = MakeFoldedConst(core::Value::Boolean(false));
-							return;
-						}
-						if (is_not_null_fn)
-						{
-							expr = MakeFoldedConst(core::Value::Boolean(true));
-							return;
-						}
-					}
+					expr = MakeFoldedConst(core::Value::Boolean(is_not_null_fn));
+					return;
 				}
 				if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT)
 				{
