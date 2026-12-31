@@ -688,8 +688,19 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				arg_slots[i] = BindExpression(raw_fn_args[i]);
 				if (!arg_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind FuncExpr argument");
+				if (IsPlanTimeNullBoundExpr(arg_slots[i].get()))
+					saw_plan_null_arg = true;
 			}
 			translated_args.push_back(std::move(arg_slots[i]));
+		}
+		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
+		{
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(func->funcresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(func->funccollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		auto bound_func_expr = FunctionBinder::BindFuncExpr(
@@ -828,8 +839,19 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				op_slots[i] = BindExpression(raw_op_args[i]);
 				if (!op_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind OpExpr argument");
+				if (IsPlanTimeNullBoundExpr(op_slots[i].get()))
+					saw_op_plan_null = true;
 			}
 			args.push_back(std::move(op_slots[i]));
+		}
+		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
+		{
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(op->opresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(op->opcollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		/* Fold built-in constant boolean comparisons cleanly at bind time via F_* OID. */
