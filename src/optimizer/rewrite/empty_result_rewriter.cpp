@@ -101,8 +101,33 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 	for (auto &ch : op->children)
 		PropagateEmptySubtreesIfSafe(ch.get());
 
-	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-		op->children.size() == 2 && op->children[0] && op->children[1])
+	auto is_empty_and_non_throwing = [](const LogicalOperator *side) {
+		return side &&
+			   IsSubtreeStaticallyEmpty(side) &&
+			   IsSubplanGuaranteedNonThrowing(side, /*allow_single_join_if_at_most_one=*/true);
+	};
+
+	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
+		op->children.size() == 1 &&
+		is_empty_and_non_throwing(op->children[0].get()))
+	{
+		auto *filter = static_cast<LogicalFilter *>(op);
+		const bool already_single_false =
+			filter->expressions.size() == 1 &&
+			filter->expressions[0] != nullptr &&
+			filter->expressions[0]->type == ExpressionType::BOUND_CONSTANT &&
+			!static_cast<const BoundConstantExpression *>(filter->expressions[0].get())->IsNull() &&
+			IsConstFalseOrNullFilterExpr(filter->expressions[0].get());
+		if (!already_single_false)
+		{
+			filter->expressions.clear();
+			filter->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+		}
+		op->estimated_cardinality = 0;
+	}
+	else if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+			 op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto is_empty_dummy_gate = [](const LogicalOperator *side) {
 			return side &&
@@ -139,14 +164,12 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 			 op->children.size() == 2 && op->children[0] && op->children[1])
 	{
 		auto *j = static_cast<LogicalComparisonJoin *>(op);
-		const bool is_correlated_empty_outer =
-			j->IsCorrelated() &&
-			IsSubtreeStaticallyEmpty(j->children[0].get()) &&
-			IsSubplanGuaranteedNonThrowing(j->children[0].get(),
-										   /*allow_single_join_if_at_most_one=*/true);
+		const bool left_empty_safe = is_empty_and_non_throwing(j->children[0].get());
+		const bool right_empty_safe =
+			!j->IsCorrelated() && is_empty_and_non_throwing(j->children[1].get());
 		if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI)
 		{
-			if (is_correlated_empty_outer)
+			if (left_empty_safe || right_empty_safe)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get(), /*preserve_limit_barrier=*/false);
 				ForceSubtreeScansEmpty(j->children[1].get(), /*preserve_limit_barrier=*/false);
@@ -162,7 +185,7 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 		else if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
 				 j->join_type == JOIN_SINGLE || j->join_type == JOIN_MARK)
 		{
-			if (is_correlated_empty_outer)
+			if (left_empty_safe)
 			{
 				ForceSubtreeScansEmpty(j->children[0].get(), /*preserve_limit_barrier=*/false);
 				ForceSubtreeScansEmpty(j->children[1].get(), /*preserve_limit_barrier=*/false);
@@ -176,7 +199,13 @@ PropagateEmptySubtreesIfSafe(LogicalOperator *op)
 		}
 		else if (j->join_type == JOIN_RIGHT)
 		{
-			if (IsSubtreeStaticallyEmpty(j->children[1].get()))
+			if (right_empty_safe)
+			{
+				ForceSubtreeScansEmpty(j->children[0].get(), /*preserve_limit_barrier=*/false);
+				ForceSubtreeScansEmpty(j->children[1].get(), /*preserve_limit_barrier=*/false);
+				op->estimated_cardinality = 0;
+			}
+			else if (IsSubtreeStaticallyEmpty(j->children[1].get()))
 			{
 				ForceSubtreeScansEmptyIfSafe(j->children[0].get());
 				op->estimated_cardinality = 0;
