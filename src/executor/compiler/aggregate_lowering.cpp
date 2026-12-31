@@ -517,11 +517,19 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			return false;
 		if (agg->return_type.id == LogicalTypeId::VARNUMERIC &&
 			compiled.type.id == LogicalTypeId::BIGINT &&
-			(agg->bound_agg.IsVarSamp() || agg->bound_agg.IsVarPop()))
+			(agg->bound_agg.IsVarSamp() || agg->bound_agg.IsVarPop() ||
+			 agg->bound_agg.IsStddevSamp() || agg->bound_agg.IsStddevPop()))
 		{
 			/* Use O(1) 256-bit WelfordStddevStateOps emitting VarNumeric wire bytes
 			 * directly instead of buffering all rows via LIST_AGG. */
-			out.kind = agg->bound_agg.IsVarSamp() ? TdcAggKind::VAR_SAMP : TdcAggKind::VAR_POP;
+			if (agg->bound_agg.IsVarSamp())
+				out.kind = TdcAggKind::VAR_SAMP;
+			else if (agg->bound_agg.IsVarPop())
+				out.kind = TdcAggKind::VAR_POP;
+			else if (agg->bound_agg.IsStddevSamp())
+				out.kind = TdcAggKind::STDDEV_SAMP;
+			else
+				out.kind = TdcAggKind::STDDEV_POP;
 			out.input_numeric_scale = 0;
 			out.numeric_scale = 16;
 			out.out_type = LogicalType::VarNumeric();

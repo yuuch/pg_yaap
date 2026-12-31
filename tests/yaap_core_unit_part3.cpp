@@ -423,29 +423,37 @@ TestAggStateKernels()
 		assert(WelfordStddevStateOps::FinalizeDecimal(neg_exp, 4, 2, false, false, has_val, is_special, ne_sd));
 		assert(has_val && !is_special && ne_sd == WideIntFromInt64(100));  /* 1.00 */
 
-		/* Full-domain BIGINT VarNumeric variance finalizer (no 128-bit overflow) */
+		/* Full-domain BIGINT VarNumeric variance & stddev finalizer (no 128-bit overflow) */
 		alignas(8) uint8_t extreme_st[WelfordStddevStateOps::kStateSize];
 		WelfordStddevStateOps::Init(extreme_st);
 		WelfordStddevStateOps::UpdateDecimalFinite(extreme_st, WideIntFromInt64(INT64_MIN));
 		WelfordStddevStateOps::UpdateDecimalFinite(extreme_st, WideIntFromInt64(INT64_MAX));
 		uint8_t wire[64];
 		uint32_t wire_len = 0;
-		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, false, has_val, wire, wire_len));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, true, false, has_val, wire, wire_len));
 		assert(has_val && wire_len >= 2);
 		uint16_t hdr = 0;
 		std::memcpy(&hdr, wire, sizeof(hdr));
 		assert((hdr & 0x8000u) != 0);
 		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 38-digit variance */
-		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, true, has_val, wire, wire_len));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, true, true, has_val, wire, wire_len));
 		assert(has_val && wire_len >= 2);
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, false, false, has_val, wire, wire_len));
+		assert(has_val && wire_len >= 2);
+		std::memcpy(&hdr, wire, sizeof(hdr));
+		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 19-digit stddev */
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(extreme_st, 0, false, true, has_val, wire, wire_len));
+		assert(has_val && wire_len >= 2);
+		std::memcpy(&hdr, wire, sizeof(hdr));
+		assert(((hdr >> 7) & 0x3Fu) == 0); /* dscale=0 for 19-digit stddev_samp */
 
 		/* Zero variance & single-row NULL var_samp */
 		alignas(8) uint8_t single_st[WelfordStddevStateOps::kStateSize];
 		WelfordStddevStateOps::Init(single_st);
 		WelfordStddevStateOps::UpdateDecimalFinite(single_st, WideIntFromInt64(42));
-		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, true, has_val, wire, wire_len));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, true, true, has_val, wire, wire_len));
 		assert(!has_val && wire_len == 0);
-		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, false, has_val, wire, wire_len));
+		assert(WelfordStddevStateOps::FinalizeVarNumeric(single_st, 0, true, false, has_val, wire, wire_len));
 		assert(has_val && wire_len == 2);
 	}
 }

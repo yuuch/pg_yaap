@@ -1219,6 +1219,7 @@ struct WelfordStddevStateOps {
 	[[nodiscard]] static inline bool
 	FinalizeVarNumeric(const uint8_t *state,
 					   int16_t in_scale,
+					   bool is_variance,
 					   bool is_sample,
 					   bool &out_has_val,
 					   uint8_t out_buf[64],
@@ -1326,21 +1327,23 @@ struct WelfordStddevStateOps {
 			return w * 4 + len;
 		};
 		const int sweight_digits = sig_digits(w1, d1) - sig_digits(w2, d2);
-		int dscale = (sweight_digits >= 16) ? 0 : (20 - sweight_digits);
-		if (dscale < 0)
-			dscale = 0;
-		if (dscale > 40)
-			dscale = 40;
+		int var_dscale = (sweight_digits >= 16) ? 0 : (20 - sweight_digits);
+		if (var_dscale < 0)
+			var_dscale = 0;
+		if (var_dscale > 40)
+			var_dscale = 40;
 
-		const int exp10 = dscale - 2 * static_cast<int>(in_scale);
-		if (exp10 > 0)
+		/* Step 1: compute rounded variance q = round_half_up(V * 10^var_dscale),
+		 * matching PostgreSQL's numeric_stddev_internal() div_var() step. */
+		const int var_exp10 = var_dscale - 2 * static_cast<int>(in_scale);
+		if (var_exp10 > 0)
 		{
-			if (MulU512ByPow10(num, exp10))
+			if (MulU512ByPow10(num, var_exp10))
 				return false;
 		}
-		else if (exp10 < 0)
+		else if (var_exp10 < 0)
 		{
-			if (MulU512ByPow10(den, -exp10))
+			if (MulU512ByPow10(den, -var_exp10))
 				return false;
 		}
 
@@ -1369,7 +1372,49 @@ struct WelfordStddevStateOps {
 				return false;
 		}
 
-		return EncodeU512ToVarNumericShort(q, dscale, out_buf, out_len);
+		if (is_variance)
+			return EncodeU512ToVarNumericShort(q, var_dscale, out_buf, out_len);
+
+		/* Step 2: match PostgreSQL sqrt_var() on the rounded variance q:
+		 * sweight = floor(var_weight / 2), dscale = max(16 - (sweight + 1) * 4, var_dscale, 0),
+		 * round_half_up(sqrt(q * 10^-var_dscale) * 10^dscale) ==
+		 *   (floor(sqrt(4 * q * 10^(2*dscale - var_dscale))) + 1) >> 1. */
+		const int var_weight = (sweight_digits > 0)
+			? ((sweight_digits - 1) / 4)
+			: ((sweight_digits - 4) / 4);
+		const int sweight = (var_weight >= 0) ? (var_weight / 2) : ((var_weight - 1) / 2);
+		int dscale = 16 - (sweight + 1) * 4;
+		if (dscale < var_dscale)
+			dscale = var_dscale;
+		if (dscale < 0)
+			dscale = 0;
+		if (dscale > 40)
+			dscale = 40;
+
+		if (MulU512ByU64(q, 4ULL))
+			return false;
+		const int sqrt_exp10 = 2 * dscale - var_dscale;
+		if (sqrt_exp10 > 0)
+		{
+			if (MulU512ByPow10(q, sqrt_exp10))
+				return false;
+		}
+		if ((q[4] | q[5] | q[6] | q[7]) != 0)
+			return false;
+		unsigned __int128 r = 0;
+		for (int bit = 127; bit >= 0; --bit)
+		{
+			const unsigned __int128 cand = r | (static_cast<unsigned __int128>(1) << bit);
+			uint64_t sq[4];
+			SquareU128ToU256(cand, sq);
+			if (CmpLimbs(sq, q, 4) <= 0)
+				r = cand;
+		}
+		const unsigned __int128 rounded = (r >> 1) + (r & 1u);
+		uint64_t res_limbs[8]{};
+		res_limbs[0] = static_cast<uint64_t>(rounded);
+		res_limbs[1] = static_cast<uint64_t>(rounded >> 64);
+		return EncodeU512ToVarNumericShort(res_limbs, dscale, out_buf, out_len);
 	}
 
 	static inline void
