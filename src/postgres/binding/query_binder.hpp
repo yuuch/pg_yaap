@@ -84,8 +84,7 @@ struct BinderSharedState {
 
 enum class BindQueryMode : uint8_t {
 	NORMAL = 0,
-	PRESERVE_THROWING_TLIST = 1,
-	SIMPLIFIED_EXISTS = 2,
+	SIMPLIFIED_EXISTS = 1,
 };
 
 class QueryBinder {
@@ -105,7 +104,6 @@ public:
 	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return shared_state_->extra_func_acls; }
 	bool UsesTempTable() const noexcept { return shared_state_->uses_temp_table; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
-	void CollectOuterScopeTables(std::set<size_t> &out) const;
 
 private:
 	void RecordReferencedRelid(uint32_t relid);
@@ -172,7 +170,6 @@ private:
 		yaap::core::LogicalType type;
 	};
 	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
-	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
 };
 

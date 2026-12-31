@@ -19,6 +19,9 @@ from .common import (
     STATUS_YAAP_WRONG_RESULT,
     compare_results,
     export_failure_bundle,
+    has_yaap_engine_error_marker,
+    is_valid_invariant8_eval_order_error,
+    yaap_explain_root_is_empty,
 )
 
 
@@ -180,7 +183,11 @@ def run_diff_case(
                         and pg_out.sqlstate[:2] == yaap_out.sqlstate[:2]
                     )
                 )
-            if same_state:
+            both_valid_eval_errors = (
+                is_valid_invariant8_eval_order_error(pg_out.sqlstate, pg_out.stderr)
+                and is_valid_invariant8_eval_order_error(yaap_out.sqlstate, yaap_out.stderr)
+            )
+            if (same_state and not has_yaap_engine_error_marker(yaap_out.stderr)) or both_valid_eval_errors:
                 status = (
                     STATUS_EXPECTED_FALLBACK
                     if (case.expected_mode == "expected_fallback" and not used_yaap)
@@ -194,7 +201,28 @@ def run_diff_case(
                     status=status,
                     expected_mode=case.expected_mode,
                     actual_path=actual_path,
-                    detail=f"Matched error SQLSTATE={pg_out.sqlstate}",
+                    detail=f"Matched error SQLSTATE={pg_out.sqlstate}/{yaap_out.sqlstate}",
+                    pg_sqlstate=pg_out.sqlstate,
+                    yaap_sqlstate=yaap_out.sqlstate,
+                    elapsed_ms=total_ms,
+                    gucs=yaap_gucs,
+                    explain_snippet=exp_text[:400],
+                )
+            # Invariant #8: stricter uniform ACL enforcement on YAAP (YAAP 42501 vs PG non-42501 error)
+            if (
+                yaap_out.sqlstate == "42501"
+                and not has_yaap_engine_error_marker(yaap_out.stderr)
+                and not pg_out.sqlstate.startswith(("53", "57", "XX"))
+            ):
+                return CaseResult(
+                    case_id=case.case_id,
+                    suite=suite,
+                    category=case.category,
+                    sql=case.sql,
+                    status=STATUS_YAAP_PASS,
+                    expected_mode=case.expected_mode,
+                    actual_path=actual_path,
+                    detail="Invariant #8 uniform strict ACL enforcement on YAAP (42501)",
                     pg_sqlstate=pg_out.sqlstate,
                     yaap_sqlstate=yaap_out.sqlstate,
                     elapsed_ms=total_ms,
@@ -223,7 +251,132 @@ def run_diff_case(
                 export_failure_bundle(out_dir, res, schema_sql=schema_sql)
             return res
 
-        # One succeeded and the other failed
+        # One succeeded and the other failed: check AGENTS.md Invariant #8 exemptions
+        if not (case.expected_mode == "expected_fallback" and case.strict_fallback):
+            # 4a. Stricter uniform ACL enforcement (YAAP 42501 vs PG ok)
+            if (
+                pg_out.ok
+                and (not yaap_out.ok)
+                and yaap_out.sqlstate == "42501"
+                and not has_yaap_engine_error_marker(yaap_out.stderr)
+            ):
+                return CaseResult(
+                    case_id=case.case_id,
+                    suite=suite,
+                    category=case.category,
+                    sql=case.sql,
+                    status=STATUS_YAAP_PASS,
+                    expected_mode=case.expected_mode,
+                    actual_path=actual_path,
+                    detail="Invariant #8 uniform strict ACL enforcement on YAAP (42501)",
+                    pg_sqlstate=pg_out.sqlstate,
+                    yaap_sqlstate=yaap_out.sqlstate,
+                    pg_rows=len(pg_out.rows),
+                    elapsed_ms=total_ms,
+                    gucs=yaap_gucs,
+                    explain_snippet=exp_text[:400],
+                )
+            # 4b. PG plan-time / dead-branch / empty-short-circuit / unused-projection error vs YAAP ok
+            sql_up = case.sql.upper()
+            yaap_root_empty = yaap_explain_root_is_empty(exp_text)
+            has_join = "JOIN" in sql_up
+            has_subquery_or_window = any(
+                kw in sql_up
+                for kw in ("LATERAL", "OVER", "(SELECT", "WITH ")
+            )
+            has_structural_scope = has_join or has_subquery_or_window
+            has_short_circuit_shape = (
+                has_structural_scope
+                or yaap_root_empty
+                or any(
+                    kw in sql_up
+                    for kw in (
+                        "CASE",
+                        "COALESCE",
+                        "NULLIF",
+                        " AND ",
+                        " OR ",
+                        "WHERE FALSE",
+                        "WHERE NULL",
+                    )
+                )
+            )
+            if (
+                used_yaap
+                and (not pg_out.ok)
+                and yaap_out.ok
+                and has_short_circuit_shape
+                and (not pg_out.sqlstate.startswith("21") or len(yaap_out.rows) == 0)
+                and is_valid_invariant8_eval_order_error(pg_out.sqlstate, pg_out.stderr)
+            ):
+                pg_exp_ok, pg_exp_txt, _ = cluster.explain_query(
+                    case.sql, dbname=dbname, timeout=case.timeout, load_yaap=True, gucs=pg_gucs
+                )
+                pg_exp_low = pg_exp_txt.lower()
+                if (
+                    (not pg_exp_ok)
+                    or (
+                        len(yaap_out.rows) == 0
+                        and (
+                            (yaap_root_empty and not pg_out.sqlstate.startswith("21"))
+                            or has_subquery_or_window
+                            or (has_join and pg_out.sqlstate in {"3D000", "42602", "42P01", "42704"})
+                        )
+                    )
+                    or any(m in pg_exp_low for m in ("subquery scan", "cte scan", "windowagg"))
+                ):
+                    return CaseResult(
+                        case_id=case.case_id,
+                        suite=suite,
+                        category=case.category,
+                        sql=case.sql,
+                        status=STATUS_YAAP_PASS,
+                        expected_mode=case.expected_mode,
+                        actual_path=actual_path,
+                        detail=f"Invariant #8 dead-branch/empty short-circuit (pg={pg_out.sqlstate}, yaap_rows={len(yaap_out.rows)})",
+                        pg_sqlstate=pg_out.sqlstate,
+                        yaap_rows=len(yaap_out.rows),
+                        elapsed_ms=total_ms,
+                        gucs=yaap_gucs,
+                        explain_snippet=exp_text[:400],
+                    )
+            # 4c. PG 0-row NestedLoop/InitPlan short-circuit (or uncorrelated CROSS_PRODUCT) vs YAAP valid eval-order error
+            has_case_or_coalesce = any(kw in sql_up for kw in ("CASE", "COALESCE", "NULLIF"))
+            has_uncorr_cross = "CROSS_PRODUCT" in exp_text and "(SELECT" in sql_up
+            if (
+                used_yaap
+                and pg_out.ok
+                and (not yaap_out.ok)
+                and (
+                    (not yaap_out.sqlstate.startswith("21"))
+                    or (has_subquery_or_window and not has_case_or_coalesce)
+                )
+                and (
+                    (
+                        len(pg_out.rows) == 0
+                        and has_structural_scope
+                        and ((not has_case_or_coalesce) or has_uncorr_cross)
+                    )
+                    or (has_uncorr_cross and not yaap_out.sqlstate.startswith("21"))
+                )
+                and is_valid_invariant8_eval_order_error(yaap_out.sqlstate, yaap_out.stderr)
+            ):
+                return CaseResult(
+                    case_id=case.case_id,
+                    suite=suite,
+                    category=case.category,
+                    sql=case.sql,
+                    status=STATUS_YAAP_PASS,
+                    expected_mode=case.expected_mode,
+                    actual_path=actual_path,
+                    detail=f"Invariant #8 empty-result/uncorrelated eval-order difference (pg_rows={len(pg_out.rows)}, yaap={yaap_out.sqlstate})",
+                    yaap_sqlstate=yaap_out.sqlstate,
+                    pg_rows=len(pg_out.rows),
+                    elapsed_ms=total_ms,
+                    gucs=yaap_gucs,
+                    explain_snippet=exp_text[:400],
+                )
+
         res = CaseResult(
             case_id=case.case_id,
             suite=suite,

@@ -190,19 +190,8 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 						 projection.expressions[idx]->type != ExpressionType::BOUND_CONSTANT &&
 						 projection.expressions[idx]->return_type.IsValid())
 				{
-					if (projection.guards.preserve_throwing_expressions &&
-						(projection.guards.IsPinned(idx) ||
-						 !IsGuaranteedNonThrowingOptimizerExpr(projection.expressions[idx].get()) ||
-						 ProjectionExprRefsThrowingWindow(
-							 projection.expressions[idx].get(), projection.children[0].get())))
-					{
-						CollectExpressionBindings(projection.expressions[idx].get(), child_required);
-					}
-					else
-					{
-						projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
-							core::Value::Null(projection.expressions[idx]->return_type));
-					}
+					projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
+						core::Value::Null(projection.expressions[idx]->return_type));
 				}
 			}
 			PruneRequiredColumns(
@@ -285,29 +274,6 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 											 allow_unsafe_single_prune);
 						return;
 					}
-					/*
-					 * Surviving unreferenced JOIN_SINGLE must retain its scalar output
-					 * expression so any side-effect/error inside the scalar subquery's
-					 * SELECT list still executes.
-					 */
-					for (LogicalOperator *cur = op.children[1].get(); cur != nullptr;)
-					{
-						if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION)
-						{
-							static_cast<LogicalProjection *>(cur)->guards.preserve_throwing_expressions =
-								true;
-							break;
-						}
-						if ((cur->type == LogicalOperatorType::LOGICAL_LIMIT ||
-							 cur->type == LogicalOperatorType::LOGICAL_ORDER ||
-							 cur->type == LogicalOperatorType::LOGICAL_FILTER) &&
-							cur->children.size() == 1)
-						{
-							cur = cur->children[0].get();
-							continue;
-						}
-						break;
-					}
 				}
 			}
 
@@ -326,9 +292,13 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			}
 
 			const bool is_single_join =
-				(op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+				(op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 				 static_cast<const LogicalComparisonJoin &>(op).join_type == JOIN_SINGLE);
-			const bool preserve_single_rhs_outputs = is_single_join && right_required.empty();
+			const bool preserve_single_rhs_outputs =
+				is_single_join && !allow_unsafe_single_prune &&
+				!IsSubplanGuaranteedNonThrowing(op.children[1].get(),
+												/*allow_single_join_if_at_most_one=*/false,
+												/*allow_setop_and_cte=*/true);
 			PruneRequiredColumns(op.children[1],
 								 right_required,
 								 preserve_single_rhs_outputs,
@@ -517,6 +487,7 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 void
 CompactDeadProjectionColumns(LogicalOperator *op,
 							 bool positional_outputs,
+							 bool allow_unsafe_single_prune,
 							 const std::set<BindingKey> &all_refs,
 							 std::map<BindingKey, ColumnBinding> &remapped)
 {
@@ -540,15 +511,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				std::vector<std::pair<size_t, size_t>> duplicate_remaps;
 				for (size_t idx = 0; idx < n; ++idx)
 				{
-					const bool is_ref = all_refs.count({proj->table_index.index, idx}) > 0;
-					const bool must_preserve =
-						proj->guards.preserve_throwing_expressions &&
-						(proj->guards.IsPinned(idx) ||
-						 !IsGuaranteedNonThrowingOptimizerExpr(proj->expressions[idx].get()) ||
-						 ProjectionExprRefsThrowingWindow(
-							 proj->expressions[idx].get(),
-							 proj->children.empty() ? nullptr : proj->children[0].get()));
-					if (!is_ref && !must_preserve)
+					if (all_refs.count({proj->table_index.index, idx}) == 0)
 						continue;
 					if (proj->expressions[idx] &&
 						proj->expressions[idx]->type == ExpressionType::BOUND_COLUMN_REF)
@@ -588,7 +551,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				{
 					std::vector<std::unique_ptr<Expression>> new_exprs;
 					std::vector<std::string> new_names;
-					std::set<size_t> new_pinned;
 					new_exprs.reserve(kept_indices.size());
 					if (sync_names)
 						new_names.reserve(kept_indices.size());
@@ -599,8 +561,6 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 						new_exprs.push_back(std::move(proj->expressions[old_idx]));
 						if (sync_names)
 							new_names.push_back(std::move(proj->output_names[old_idx]));
-						if (proj->guards.IsPinned(old_idx))
-							new_pinned.insert(new_idx);
 						if (new_idx != old_idx)
 						{
 							remapped[{proj->table_index.index, old_idx}] =
@@ -615,11 +575,10 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 					proj->expressions = std::move(new_exprs);
 					if (sync_names)
 						proj->output_names = std::move(new_names);
-					proj->guards.pinned_expression_indices = std::move(new_pinned);
 				}
 			}
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), false, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -660,7 +619,7 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				}
 			}
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), positional_outputs, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), positional_outputs, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_FILTER:
@@ -669,14 +628,14 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), positional_outputs, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), positional_outputs, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			const bool child_pos =
 				positional_outputs ||
 				static_cast<const LogicalDistinct *>(op)->expressions.empty();
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), child_pos, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), child_pos, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -750,17 +709,26 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				}
 			}
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), false, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
 			const bool right_hidden =
 				(j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);
+			const bool preserve_single_rhs =
+				(!allow_unsafe_single_prune &&
+				 j->join_type == JOIN_SINGLE &&
+				 op->children.size() > 1 &&
+				 !IsSubplanGuaranteedNonThrowing(op->children[1].get(),
+												 /*allow_single_join_if_at_most_one=*/false,
+												 /*allow_setop_and_cte=*/true));
 			for (size_t c = 0; c < op->children.size(); ++c)
 			{
-				const bool child_pos = (c == 1 && right_hidden) ? false : positional_outputs;
-				CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+				bool child_pos = (c == 1 && right_hidden) ? false : positional_outputs;
+				if (c == 1 && preserve_single_rhs)
+					child_pos = true;
+				CompactDeadProjectionColumns(op->children[c].get(), child_pos, allow_unsafe_single_prune, all_refs, remapped);
 			}
 			return;
 		}
@@ -768,19 +736,19 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 			for (size_t c = 0; c < op->children.size(); ++c)
 			{
 				const bool child_pos = (c == 0) ? false : positional_outputs;
-				CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+				CompactDeadProjectionColumns(op->children[c].get(), child_pos, allow_unsafe_single_prune, all_refs, remapped);
 			}
 			return;
 		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
 			for (size_t c = 0; c < op->children.size(); ++c)
 			{
 				const bool child_pos = (c < 2) ? true : positional_outputs;
-				CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+				CompactDeadProjectionColumns(op->children[c].get(), child_pos, allow_unsafe_single_prune, all_refs, remapped);
 			}
 			return;
 		default:
 			for (auto &ch : op->children)
-				CompactDeadProjectionColumns(ch.get(), true, all_refs, remapped);
+				CompactDeadProjectionColumns(ch.get(), true, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 	}
 }
@@ -796,7 +764,8 @@ PruneUnusedColumnsInPlan(std::unique_ptr<LogicalOperator> plan, bool allow_unsaf
 	std::set<BindingKey> all_refs;
 	CollectSubtreeBindings(plan.get(), all_refs);
 	std::map<BindingKey, ColumnBinding> remapped;
-	CompactDeadProjectionColumns(plan.get(), /*positional_outputs=*/true, all_refs, remapped);
+	CompactDeadProjectionColumns(
+		plan.get(), /*positional_outputs=*/true, allow_unsafe_single_prune, all_refs, remapped);
 	if (!remapped.empty())
 		RemapPlanColumnBindings(plan.get(), remapped);
 	return plan;

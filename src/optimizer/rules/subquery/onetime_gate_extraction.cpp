@@ -148,26 +148,53 @@ OnetimeGateExtraction::AttachDummyOnetimeGate(
 	std::vector<std::unique_ptr<Expression>> gate_filters,
 	const std::set<size_t> &gate_ancestors)
 {
-	if (extracted_singles.empty())
+	const bool base_empty_and_safe =
+		IsSubtreeStaticallyEmpty(base_plan.get()) &&
+		IsSubplanGuaranteedNonThrowing(base_plan.get(),
+									   /*allow_single_join_if_at_most_one=*/true);
+	if (base_empty_and_safe)
 	{
-		bool zero_gate_safe = true;
-		for (const auto &zf : gate_filters)
+		if (extracted_singles.empty())
 		{
-			if (ExprMayThrow(zf.get()))
+			bool zero_gate_safe = true;
+			for (const auto &zf : gate_filters)
 			{
-				zero_gate_safe = false;
-				break;
+				if (ExprMayThrow(zf.get()))
+				{
+					zero_gate_safe = false;
+					break;
+				}
+			}
+			if (zero_gate_safe)
+			{
+				ForceSubtreeScansEmpty(base_plan.get(),
+									   /*preserve_limit_barrier=*/false);
+				return base_plan;
 			}
 		}
-		if (zero_gate_safe &&
-			IsSubtreeStaticallyEmpty(base_plan.get()) &&
-			IsSubplanGuaranteedNonThrowing(base_plan.get(),
-										   /*allow_single_join_if_at_most_one=*/true))
+		else
 		{
-			ForceSubtreeScansEmpty(base_plan.get(),
-								   /*preserve_limit_barrier=*/false,
-								   /*clear_onetime_gates=*/true);
-			return base_plan;
+			std::set<size_t> extracted_tables;
+			for (const auto &s : extracted_singles)
+			{
+				if (s && s->children.size() > 1 && s->children[1])
+					CollectOutputTables(s->children[1].get(), extracted_tables);
+			}
+			bool any_referenced = false;
+			for (size_t t : extracted_tables)
+			{
+				if (gate_ancestors.count(t) > 0)
+				{
+					any_referenced = true;
+					break;
+				}
+			}
+			if (!any_referenced)
+			{
+				ForceSubtreeScansEmpty(base_plan.get(),
+									   /*preserve_limit_barrier=*/false);
+				return base_plan;
+			}
 		}
 	}
 
@@ -184,23 +211,15 @@ OnetimeGateExtraction::AttachDummyOnetimeGate(
 		MakeFilterNode(std::move(gate_plan), std::move(gate_filters)),
 		gate_ancestors);
 
-	if (IsSubtreeStaticallyEmpty(base_plan.get()) &&
-		IsSubplanGuaranteedNonThrowing(
-			base_plan.get(), /*allow_single_join_if_at_most_one=*/true))
+	if (base_empty_and_safe)
 	{
 		ForceSubtreeScansEmpty(
 			base_plan.get(),
-			/*preserve_limit_barrier=*/false,
-			/*clear_onetime_gates=*/true);
-		if (IsSubplanGuaranteedNonThrowing(
-				gate_plan.get(), /*allow_single_join_if_at_most_one=*/true))
-		{
-			ForceSubtreeScansEmpty(
-				gate_plan.get(),
-				/*preserve_limit_barrier=*/false,
-				/*clear_onetime_gates=*/true);
-			gate_plan->estimated_cardinality = 0;
-		}
+			/*preserve_limit_barrier=*/false);
+		ForceSubtreeScansEmpty(
+			gate_plan.get(),
+			/*preserve_limit_barrier=*/false);
+		gate_plan->estimated_cardinality = 0;
 	}
 
 	auto cp = std::make_unique<LogicalCrossProduct>();
@@ -220,7 +239,6 @@ OnetimeGateExtraction::ExtractFromFilterOverProjection(
 	auto projection_plan = std::move(filter_plan->children[0]);
 	auto *projection = static_cast<LogicalProjection *>(projection_plan.get());
 	if (projection->children.size() != 1 || !projection->children[0] ||
-		projection->guards.BlocksFilterPushdown() ||
 		ExprListHasConstFalseOrNull(filter->expressions))
 	{
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));

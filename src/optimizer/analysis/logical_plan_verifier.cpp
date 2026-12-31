@@ -1359,11 +1359,6 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &p = static_cast<const LogicalProjection &>(op);
 			HashMixU64(h, p.table_index.index);
 			HashStringVec(p.output_names, h);
-			HashMixU64(h, p.guards.preserve_throwing_expressions ? 1ULL : 0ULL);
-			HashMixU64(h, p.guards.is_onetime_gate ? 1ULL : 0ULL);
-			HashMixU64(h, p.guards.pinned_expression_indices.size());
-			for (size_t idx : p.guards.pinned_expression_indices)
-				HashMixU64(h, idx);
 			HashMixU64(h, p.expressions.size());
 			for (const auto &e : p.expressions)
 				HashExpression(e.get(), h);

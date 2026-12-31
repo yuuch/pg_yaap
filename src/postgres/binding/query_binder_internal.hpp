@@ -339,8 +339,7 @@ bool PromoteScalarSubqueryExpressionWithGuard(std::unique_ptr<yaap::Expression> 
 std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
     QueryBinder &binder,
     std::unique_ptr<yaap::LogicalOperator> plan,
-    std::unique_ptr<yaap::Expression> expr,
-    bool allow_onetime_gate = false);
+    std::unique_ptr<yaap::Expression> expr);
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
     std::unique_ptr<yaap::Expression> expression,

@@ -46,7 +46,6 @@ bool WindowClausesMayThrow(const LogicalWindow &window) noexcept;
 bool WindowExprMayThrow(const WindowExprNode &we) noexcept;
 bool LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
 									 const LogicalWindow &win) noexcept;
-bool ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child);
 bool OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept;
 bool ChildAncestorMayThrow(const LogicalOperator *op,
 						   size_t child_idx,
@@ -60,7 +59,6 @@ bool IsSubtreeStaticallyEmpty(const LogicalOperator *op,
 bool SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *op) noexcept;
 bool IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept;
 
-bool IsOnetimeGateOperator(const LogicalOperator *op) noexcept;
 bool IsDummyRootedGateSubtree(const LogicalOperator *op,
 							  bool include_row_gates_and_joins = false) noexcept;
 

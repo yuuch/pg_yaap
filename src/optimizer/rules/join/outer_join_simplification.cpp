@@ -87,7 +87,7 @@ SimplifyOuterJoinsTopDown(std::unique_ptr<LogicalOperator> plan,
 			{
 				auto *proj = static_cast<LogicalProjection *>(plan.get());
 				std::vector<std::unique_ptr<Expression>> child_filters;
-				if (!proj->guards.BlocksFilterPushdown() && !active_filters.empty())
+				if (!active_filters.empty())
 				{
 					std::map<BindingKey, Expression *> replacements;
 					for (size_t i = 0; i < proj->expressions.size(); ++i)

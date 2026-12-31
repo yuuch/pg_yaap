@@ -22,7 +22,6 @@ extern "C" {
 
 #include "compiler/optimizer_plan_bundle.hpp"
 #include "compiler/pipeline_compiler.hpp"
-#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"

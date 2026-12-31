@@ -141,38 +141,6 @@ LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
 }
 
 bool
-ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child)
-{
-	if (!expr || !child)
-		return false;
-	const LogicalOperator *cur = child;
-	while (cur != nullptr &&
-		   (cur->type == LogicalOperatorType::LOGICAL_FILTER ||
-			cur->type == LogicalOperatorType::LOGICAL_ORDER ||
-			cur->type == LogicalOperatorType::LOGICAL_LIMIT ||
-			cur->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
-		   cur->children.size() == 1 && cur->children[0])
-	{
-		cur = cur->children[0].get();
-	}
-	if (!cur || cur->type != LogicalOperatorType::LOGICAL_WINDOW)
-		return false;
-	const auto &win = static_cast<const LogicalWindow &>(*cur);
-	std::set<BindingKey> refs;
-	CollectExpressionBindings(expr, refs);
-	const bool clauses_may_throw = WindowClausesMayThrow(win);
-	for (const auto &rk : refs)
-	{
-		if (rk.first == win.table_index.index && rk.second < win.window_exprs.size())
-		{
-			if (clauses_may_throw || WindowExprMayThrow(win.window_exprs[rk.second]))
-				return true;
-		}
-	}
-	return false;
-}
-
-bool
 OperatorLocalConditionMayThrow(const LogicalOperator *op) noexcept
 {
 	if (!op)
@@ -439,20 +407,10 @@ SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *sub) noexcept
 }
 
 bool
-IsOnetimeGateOperator(const LogicalOperator *op) noexcept
-{
-	return op != nullptr &&
-		   op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-		   static_cast<const LogicalProjection *>(op)->guards.is_onetime_gate;
-}
-
-bool
 IsDummyRootedGateSubtree(const LogicalOperator *op, bool include_row_gates_and_joins) noexcept
 {
 	if (!op)
 		return false;
-	if (IsOnetimeGateOperator(op))
-		return true;
 	const LogicalOperator *cur = op;
 	while (cur != nullptr)
 	{

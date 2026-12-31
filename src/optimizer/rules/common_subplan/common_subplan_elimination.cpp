@@ -549,7 +549,6 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 
 	auto is_safe_sibling = [&](const LogicalOperator *op) {
 		return op != nullptr &&
-			   !IsOnetimeGateOperator(op) &&
 			   !IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) &&
 			   DeriveCardinalityBounds(op).min_rows >= 1 &&
 			   SubplanNonThrowingOutsideTargets(op, skip_targets);
@@ -558,10 +557,6 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 	switch (cur->type)
 	{
 		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (static_cast<const LogicalProjection *>(cur)->guards.is_onetime_gate)
-				return false;
-			return cur->children.size() == 1 &&
-				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target, skip_targets);
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		case LogicalOperatorType::LOGICAL_DISTINCT:
 		case LogicalOperatorType::LOGICAL_ORDER:

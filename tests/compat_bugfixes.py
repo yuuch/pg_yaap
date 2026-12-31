@@ -85,6 +85,29 @@ def assert_parity(name, query, expect_yaap=True, extra_setup='', test_jit_modes=
     print(f'[PASS] {name}', flush=True)
 
 
+def assert_yaap_result(name, query, expected_stdout, extra_setup='', workers_list=(1, 2)):
+    for workers in workers_list:
+        exp_res = checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup)
+            + f'EXPLAIN (COSTS OFF) {query}'
+        )
+        if 'Planner: YAAP optimizer' not in exp_res:
+            raise AssertionError(
+                f'{name} (workers={workers}) unexpectedly fell back to PG:\n{exp_res}\nSQL:\n{query}'
+            )
+        actual = checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup) + query
+        )
+        if actual != expected_stdout:
+            raise AssertionError(
+                f'{name} (workers={workers}) output mismatch:\n'
+                f'--- expected ---\n{expected_stdout!r}\n'
+                f'--- actual (YAAP) ---\n{actual!r}\n'
+                f'SQL:\n{query}'
+            )
+    print(f'[PASS] {name}', flush=True)
+
+
 def assert_error(name, query, expected_substr, expect_yaap=None, extra_setup='', workers_list=(1, 4)):
     import re
     is_acl_error = 'permission denied' in expected_substr.lower()
@@ -2122,13 +2145,13 @@ ANALYZE rv_r2_inf;
         'rv_r2_3_const_float_inf_typmod_overflow',
         "SELECT ('Infinity'::float8)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
         'numeric field overflow',
-        expect_yaap=None,  # plan-time immutable const error delegates to PG (EXPLAIN fails at plan time)
+        expect_yaap=True,
     )
     assert_error(
         'rv_r2_3_const_text_neg_inf_typmod_overflow',
         "SELECT ('-Infinity'::text)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
         'numeric field overflow',
-        expect_yaap=None,  # plan-time immutable const error delegates to PG (EXPLAIN fails at plan time)
+        expect_yaap=True,
     )
     assert_parity(
         'rv_r2_3_nan_typmod_allowed',
@@ -2732,24 +2755,27 @@ GRANT SELECT ON arch_num_boundary TO {sub_role};
         workers_list=(1, 2),
     )
 
-    # 4. PostgreSQL prosupport plan-time typmod validation vs WHERE strict-NULL comparison folding.
-    for qname, qsql, err_sub in (
+    # 4. PostgreSQL prosupport plan-time typmod validation vs WHERE strict-NULL / empty-scan short-circuiting.
+    for qname, qsql, err_sub, exp_yaap in (
         (
             'arch20261214_prosupport_interval_const_typmod_propagated',
             'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
             'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
             'interval typmod',
+            None,
         ),
         (
-            'arch20261214_stable_const_error_in_empty_scan_delegated',
+            'arch20261214_stable_const_error_in_live_scan_raises',
             'SELECT id FROM arch_num_boundary '
-            'WHERE id < 0 AND pg_catalog.to_timestamp(\'not_a_year\', \'YYYY\') IS NOT NULL;',
+            'WHERE id > 0 AND pg_catalog.to_timestamp(\'not_a_year\', \'YYYY\') IS NOT NULL;',
             'invalid value "not_" for "YYYY"',
+            True,
         ),
         (
             'arch20261214_live_const_range_flags_error',
             'SELECT pg_catalog.int8range(NULL, NULL, NULL);',
             'range constructor flags argument must not be null',
+            None,
         ),
     ):
         pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
@@ -2759,9 +2785,16 @@ GRANT SELECT ON arch_num_boundary TO {sub_role};
             qname,
             qsql,
             err_sub,
-            expect_yaap=None,
+            expect_yaap=exp_yaap,
             workers_list=(1, 2),
         )
+    assert_yaap_result(
+        'arch20261214_stable_const_error_in_empty_scan_short_circuits',
+        'SELECT id FROM arch_num_boundary '
+        "WHERE id < 0 AND pg_catalog.to_timestamp('not_a_year', 'YYYY') IS NOT NULL;",
+        '',
+        workers_list=(1, 2),
+    )
     # DuckDB arbitration (AGENTS.md Invariant #8): without post-bind full-Query PG
     # eval_const_expressions replay, WHERE NULL short-circuits cleanly to 0 rows on YAAP.
     where_null_range_sql = 'SELECT pg_catalog.int8range(NULL, NULL, NULL) WHERE NULL;'
@@ -3469,13 +3502,12 @@ ANALYZE r49517_big;
         if server_version_num >= 170000
         else "pg_catalog.repeat('x', 2)"
     )
-    assert_error(
-        'run49517828515_plan_time_const_eval_error_on_empty_table',
+    assert_yaap_result(
+        'run49517828515_empty_table_short_circuits_const_range_error',
         'SELECT 1 FROM r49517_empty '
         f'WHERE pg_catalog.numrange(NULL, NULL, {const_bad_flags}) '
         '      <@ pg_catalog.nummultirange();',
-        'invalid range bound flags',
-        expect_yaap=None,
+        '',
         workers_list=(1, 2),
     )
     # Invariant #8: YAAP evaluates NullTest uniformly across PG 15-19 without emulating
@@ -4345,15 +4377,14 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    assert_error(
-        'r49589_exists_window_preserves_throwing_regclass_on_nonempty_outer',
+    assert_yaap_result(
+        'r49589_exists_window_prunes_unused_targetlist_on_nonempty_outer',
         'SELECT a.id FROM r49589_nn a '
         'WHERE EXISTS ('
         '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
         '  FROM r49589_one b'
         ') ORDER BY a.id;',
-        'does not exist',
-        expect_yaap=True,
+        '1\x1e2\n',
         workers_list=(1, 2),
     )
     assert_parity(

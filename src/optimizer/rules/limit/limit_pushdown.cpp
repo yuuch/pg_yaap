@@ -56,17 +56,17 @@ PushUnorderedLimits(std::unique_ptr<LogicalOperator> &plan)
 			return;
 	}
 
-	/* Peel 1-to-1 row-preserving projections (excluding explicit one-time gates)
-	 * and uncorrelated JOIN_SINGLE operators. An uncorrelated JOIN_SINGLE emits
-	 * strictly 1 row per outer row (raising 21000 iff outer is non-empty and
-	 * inner > 1 row), so for K >= 1 and offset == 0:
+	/* Peel 1-to-1 row-preserving projections and uncorrelated JOIN_SINGLE
+	 * operators. An uncorrelated JOIN_SINGLE emits strictly 1 row per outer row
+	 * (raising 21000 iff outer is non-empty and inner > 1 row), so for K >= 1
+	 * and offset == 0:
 	 *   LIMIT K (Proj*(JOIN_SINGLE+(L, R_i))) === Proj*(JOIN_SINGLE+(LIMIT K(L), R_i))
 	 * preserving both 0-row outer short-circuiting and streaming K-row bounds. */
 	std::unique_ptr<LogicalOperator> *cursor = &plan->children[0];
 	while (*cursor && (*cursor)->type == LogicalOperatorType::LOGICAL_PROJECTION)
 	{
 		const auto *proj = static_cast<const LogicalProjection *>(cursor->get());
-		if (proj->guards.is_onetime_gate || proj->children.size() != 1 || !proj->children[0])
+		if (proj->children.size() != 1 || !proj->children[0])
 			return;
 		cursor = &(*cursor)->children[0];
 	}

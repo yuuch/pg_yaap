@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -734,3 +735,61 @@ def export_failure_bundle(
     if pg_log_tail:
         (bundle_dir / "postgres_log_tail.txt").write_text(pg_log_tail + "\n")
     return bundle_dir
+
+
+_KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
+    "unrecognized object type abbreviation:",
+    "unrecognized class id:",
+    "unsupported object class:",
+    "unrecognized interval typmod:",
+    "unrecognized privilege type:",
+    "invalid memory alloc request size",
+)
+
+_KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
+    "requested length too large",
+    "null character not permitted",
+)
+
+
+def has_yaap_engine_error_marker(error_msg: str) -> bool:
+    return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
+
+
+def yaap_explain_root_is_empty(explain_text: str) -> bool:
+    """Return True only when the YAAP physical plan's root operator itself is
+    statically empty (`EMPTY_RESULT` or `[rows=0,`), never matching an inner
+    child node such as `LIMIT [rows=0, cols=1, has_offset=true]`."""
+    marker = "YAAP Physical Plan:"
+    idx = explain_text.find(marker)
+    if idx < 0:
+        return False
+    for line in explain_text[idx + len(marker) :].splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        return "EMPTY_RESULT" in stripped or "[rows=0," in stripped
+    return False
+
+
+def is_valid_invariant8_eval_order_error(sqlstate: str, error_msg: str) -> bool:
+    """Return True for non-internal SQL data/cast/syntax/collation/cardinality errors
+    that can legitimately differ across evaluation orders (AGENTS.md Invariant #8).
+    Never matches 42501 ACL, 53*/57* resource/cancel, or YAAP engine errors.
+    """
+    if not sqlstate or has_yaap_engine_error_marker(error_msg):
+        return False
+    low = (error_msg or "").lower()
+    if sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846"}:
+        return True
+    if sqlstate == "0A000":
+        return "nondeterministic collations are not supported" in low or "encoding conversion" in low
+    if sqlstate == "42P22":
+        return "could not determine which collation to use" in low
+    if sqlstate == "42883":
+        return "could not identify a comparison function for type" in low
+    if sqlstate == "54000":
+        return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS)
+    if sqlstate == "XX000":
+        return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS)
+    return sqlstate in {"3D000", "3F000", "42602", "42P01", "42704", "55000"}

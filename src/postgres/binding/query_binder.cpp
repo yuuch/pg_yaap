@@ -207,15 +207,6 @@ QueryBinder::QueryBinder(TypeRegistry &type_registry,
 		active_recursive_ctes_ = parent_->active_recursive_ctes_;
 }
 
-void
-QueryBinder::CollectOuterScopeTables(std::set<size_t> &out) const
-{
-	for (const QueryBinder *cur = parent_; cur != nullptr; cur = cur->parent_)
-	{
-		for (const auto &entry : cur->pg_bindings_)
-			out.insert(entry.binding.table_index.index);
-	}
-}
 
 QueryBinder
 QueryBinder::MakeUncorrelatedSubBinder()
@@ -432,8 +423,6 @@ std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindProjection(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
 	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-	projection->guards.preserve_throwing_expressions =
-		preserve_targetlist_throwing_exprs_ && pg_query->setOperations == nullptr;
 	ListCell *lc;
 	foreach(lc, pg_query->targetList)
 	{
@@ -447,55 +436,8 @@ QueryBinder::BindProjection(const ::Query *pg_query, std::unique_ptr<yaap::Logic
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
-		const yaap::LogicalOperator *prev_input = input.get();
 		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
 			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr), shared_state_.get());
-		if (projection->guards.preserve_throwing_expressions && input.get() != prev_input)
-		{
-			bool pin_promoted = false;
-			for (const yaap::LogicalOperator *cur = input.get();
-				 cur != nullptr && cur != prev_input;
-				 cur = !cur->children.empty() ? cur->children[0].get() : nullptr)
-			{
-				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
-				{
-					const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(cur);
-					const yaap::LogicalOperator *rhs =
-						j->children.size() > 1 ? j->children[1].get() : nullptr;
-					if (j->join_type == yaap::JOIN_SINGLE)
-					{
-						if (!yaap::IsSubplanProvablyAtMostOneRow(rhs) ||
-							!IsGuaranteedNonThrowingSubplan(rhs))
-						{
-							pin_promoted = true;
-							break;
-						}
-					}
-					else if (j->join_type == yaap::JOIN_MARK)
-					{
-						bool conds_safe = true;
-						for (const auto &cond : j->conditions)
-						{
-							if (!yaap::core::IsGuaranteedNonThrowingExpr(
-									cond.get(),
-									/*allow_window_ref=*/true,
-									/*allow_single_table_i16_sum_i64=*/false))
-							{
-								conds_safe = false;
-								break;
-							}
-						}
-						if (!conds_safe || !IsGuaranteedNonThrowingSubplan(rhs))
-						{
-							pin_promoted = true;
-							break;
-						}
-					}
-				}
-			}
-			if (pin_promoted)
-				projection->guards.pinned_expression_indices.insert(projection->expressions.size());
-		}
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(
 			te->resname ? te->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
@@ -790,26 +732,12 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 	if (shared_state_->query_depth > 48)
 		throw yaap::UnsupportedQueryException("Query nesting depth exceeds YAAP binder limit");
 
-	struct PreserveTargetlistGuard {
-		bool &preserve_flag;
-		bool &setop_leaf_flag;
-		bool prev_preserve;
-		bool prev_setop_leaf;
-		PreserveTargetlistGuard(bool &pf, bool &sf, bool next_p)
-			: preserve_flag(pf), setop_leaf_flag(sf), prev_preserve(pf), prev_setop_leaf(sf)
-		{
-			preserve_flag = next_p;
-			setop_leaf_flag = false;
-		}
-		~PreserveTargetlistGuard()
-		{
-			preserve_flag = prev_preserve;
-			setop_leaf_flag = prev_setop_leaf;
-		}
-	} preserve_guard(
-		preserve_targetlist_throwing_exprs_,
-		binding_setop_leaf_,
-		mode == BindQueryMode::PRESERVE_THROWING_TLIST);
+	struct SetopLeafResetGuard {
+		bool &flag;
+		bool prev;
+		explicit SetopLeafResetGuard(bool &f) noexcept : flag(f), prev(f) { f = false; }
+		~SetopLeafResetGuard() noexcept { flag = prev; }
+	} setop_leaf_guard(binding_setop_leaf_);
 
 	if (!pg_query)
 		throw yaap::UnsupportedQueryException("Null Query node");
@@ -910,7 +838,7 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 		if (!filter_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
 		plan = BindFilterWithSubqueries(
-			*this, std::move(plan), std::move(filter_expr), /*allow_onetime_gate=*/true);
+			*this, std::move(plan), std::move(filter_expr));
 	}
 
 	if (mode == BindQueryMode::SIMPLIFIED_EXISTS)

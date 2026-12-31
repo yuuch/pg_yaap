@@ -631,7 +631,7 @@ QueryBinder::BindHaving(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr), shared_state_.get());
 	return BindFilterWithSubqueries(
-		*this, std::move(input), std::move(having_expr), /*allow_onetime_gate=*/true);
+		*this, std::move(input), std::move(having_expr));
 }
 
 std::unique_ptr<yaap::LogicalOperator>

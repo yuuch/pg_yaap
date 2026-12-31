@@ -22,12 +22,6 @@ JoinOrderOptimizer::Pass() const
 
 namespace {
 
-inline bool
-SubtreeGatedByDummyOrOnetimeGate(const LogicalOperator *op) noexcept
-{
-	return IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true);
-}
-
 bool
 IsReorderableJoinNode(LogicalOperator *op)
 {
@@ -36,12 +30,10 @@ IsReorderableJoinNode(LogicalOperator *op)
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 		if (op->children.size() == 2 && op->children[0] && op->children[1]) {
-			if (IsOnetimeGateOperator(op->children[0].get()) ||
-				IsOnetimeGateOperator(op->children[1].get())) {
-				return false;
-			}
-			const bool c0_gated = SubtreeGatedByDummyOrOnetimeGate(op->children[0].get());
-			const bool c1_gated = SubtreeGatedByDummyOrOnetimeGate(op->children[1].get());
+			const bool c0_gated = IsDummyRootedGateSubtree(
+				op->children[0].get(), /*include_row_gates_and_joins=*/true);
+			const bool c1_gated = IsDummyRootedGateSubtree(
+				op->children[1].get(), /*include_row_gates_and_joins=*/true);
 			if (c0_gated || c1_gated) {
 				const bool c0_throws = !IsSubplanGuaranteedNonThrowing(
 					op->children[0].get(), /*allow_single_join_if_at_most_one=*/false, true);

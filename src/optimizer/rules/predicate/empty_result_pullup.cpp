@@ -114,8 +114,7 @@ PruneEmptyNodesRecursive(std::unique_ptr<LogicalOperator> plan)
 			if (has_const_false)
 			{
 				ForceSubtreeScansEmpty(plan->children[0].get(),
-									   /*preserve_limit_barrier=*/false,
-									   /*clear_onetime_gates=*/true);
+									   /*preserve_limit_barrier=*/false);
 			}
 			else
 			{

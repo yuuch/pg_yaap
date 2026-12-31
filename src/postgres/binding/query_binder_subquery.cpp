@@ -425,7 +425,7 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
 		{
 			auto *proj = static_cast<yaap::LogicalProjection *>(op.get());
-			if (!proj->guards.is_onetime_gate && zero_col_guard)
+			if (zero_col_guard)
 			{
 				for (auto &e : proj->expressions)
 					e = WrapValueExprWithGuardCase(guard_expr, std::move(e));
@@ -1151,8 +1151,7 @@ PromoteScalarSubqueryExpressionWithGuard(std::unique_ptr<yaap::Expression> &expr
 std::unique_ptr<yaap::LogicalOperator>
 BindFilterWithSubqueries(QueryBinder &binder,
 						 std::unique_ptr<yaap::LogicalOperator> plan,
-						 std::unique_ptr<yaap::Expression> filter_expr,
-						 bool allow_onetime_gate)
+						 std::unique_ptr<yaap::Expression> filter_expr)
 {
 	std::vector<std::unique_ptr<yaap::Expression>> conjuncts;
 	std::function<void(std::unique_ptr<yaap::Expression>)> flatten_and =
@@ -1169,174 +1168,19 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		};
 	flatten_and(std::move(filter_expr));
 
-
-
-	std::set<size_t> plan_tables;
-	if (allow_onetime_gate && plan != nullptr)
-	{
-		CollectOutputTables(plan.get(), plan_tables);
-		binder.CollectOuterScopeTables(plan_tables);
-	}
-
-	auto expr_needs_per_row_eval = [&](auto &&self, const yaap::Expression *e) -> bool {
-		if (!e)
-			return false;
-		switch (e->type)
-		{
-			case yaap::ExpressionType::BOUND_COLUMN_REF:
-			case yaap::ExpressionType::BOUND_AGGREGATE:
-				return true;
-			case yaap::ExpressionType::BOUND_FUNCTION:
-			{
-				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-				if (fn->winref != 0)
-					return true;
-				if (fn->bound_fn.IsValid() &&
-					!fn->bound_fn.properties.deterministic &&
-					(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) == 0)
-				{
-					return true;
-				}
-				for (const auto &ch : fn->children)
-					if (self(self, ch.get()))
-						return true;
-				return self(self, fn->filter_expr.get());
-			}
-			case yaap::ExpressionType::BOUND_SUBQUERY:
-			{
-				const auto *sq = static_cast<const yaap::BoundSubqueryExpression *>(e);
-				for (const auto &ch : sq->children)
-					if (self(self, ch.get()))
-						return true;
-				if (sq->subquery_plan &&
-					!CollectCorrelatedColumnsFromPlan(sq->subquery_plan.get(), plan_tables).empty())
-					return true;
-				return false;
-			}
-			case yaap::ExpressionType::BOUND_CONJUNCTION:
-				for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
-					if (self(self, ch.get()))
-						return true;
-				return false;
-			case yaap::ExpressionType::BOUND_CASE:
-			{
-				const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
-				for (const auto &chk : c->case_checks)
-					if (self(self, chk.when_expr.get()) || self(self, chk.then_expr.get()))
-						return true;
-				return self(self, c->else_expr.get());
-			}
-			case yaap::ExpressionType::BOUND_CAST:
-			{
-				const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-				if (cast->bound_fn.IsValid() &&
-					!cast->bound_fn.properties.deterministic &&
-					(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) == 0)
-				{
-					return true;
-				}
-				return self(self, cast->child.get());
-			}
-			default:
-				return false;
-		}
-	};
-
-	auto apply_subq_conjuncts = [&](std::unique_ptr<yaap::LogicalOperator> target_plan,
-									std::vector<std::unique_ptr<yaap::Expression>> &subqs) {
-		std::vector<std::unique_ptr<yaap::Expression>> rem;
-		for (auto &ce : subqs)
-		{
-			auto *top_subq = ExtractTopLevelSubquery(ce.get());
-			if (top_subq)
-			{
-				const bool negated = IsNotConjunction(ce.get());
-				target_plan = BuildDependentJoin(binder, std::move(target_plan), top_subq, negated, true);
-				continue;
-			}
-			if (!rem.empty())
-			{
-				std::vector<std::unique_ptr<yaap::Expression>> safe_early;
-				std::vector<std::unique_ptr<yaap::Expression>> deferred_throwing;
-				for (auto &re : rem)
-				{
-					if (yaap::core::IsGuaranteedNonThrowingExpr(
-							re.get(), /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false))
-						safe_early.push_back(std::move(re));
-					else
-						deferred_throwing.push_back(std::move(re));
-				}
-				rem = std::move(deferred_throwing);
-				if (!safe_early.empty())
-				{
-					auto filter = std::make_unique<yaap::LogicalFilter>();
-					filter->expressions = std::move(safe_early);
-					filter->children.push_back(std::move(target_plan));
-					target_plan = std::move(filter);
-				}
-			}
-			PromoteScalarSubqueryExpression(ce, target_plan, binder);
-			rem.push_back(std::move(ce));
-		}
-		if (!rem.empty())
-		{
-			auto filter = std::make_unique<yaap::LogicalFilter>();
-			filter->expressions = std::move(rem);
-			filter->children.push_back(std::move(target_plan));
-			target_plan = std::move(filter);
-		}
-		return target_plan;
-	};
-
-	const bool can_use_onetime_gate =
-		allow_onetime_gate &&
-		plan != nullptr &&
-		plan->type != yaap::LogicalOperatorType::LOGICAL_DUMMY;
-
-	std::vector<std::unique_ptr<yaap::Expression>> onetime_pure_filters;
-	std::vector<std::unique_ptr<yaap::Expression>> onetime_subq_conjuncts;
 	std::vector<std::unique_ptr<yaap::Expression>> pure_filters;
 	std::vector<std::unique_ptr<yaap::Expression>> subq_conjuncts;
-
 	for (auto &ce : conjuncts)
 	{
-		const bool has_subq = ExpressionContainsSubquery(ce.get());
-		const bool is_onetime = can_use_onetime_gate &&
-			!expr_needs_per_row_eval(expr_needs_per_row_eval, ce.get());
-		if (has_subq)
+		if (ExpressionContainsSubquery(ce.get()))
 		{
-			if (is_onetime)
-				onetime_subq_conjuncts.push_back(std::move(ce));
-			else
-				subq_conjuncts.push_back(std::move(ce));
+			subq_conjuncts.push_back(std::move(ce));
 		}
 		else
 		{
-			/* Still expand any __deferred_* functions on pure conjuncts. */
+			/* Expand any __deferred_* functions on pure conjuncts. */
 			PromoteScalarSubqueryExpression(ce, plan, binder);
-			if (is_onetime)
-				onetime_pure_filters.push_back(std::move(ce));
-			else
-				pure_filters.push_back(std::move(ce));
-		}
-	}
-
-	if (onetime_subq_conjuncts.empty() && !onetime_pure_filters.empty())
-	{
-		bool all_onetime_pure_non_throwing = true;
-		for (const auto &op : onetime_pure_filters)
-		{
-			if (!IsGuaranteedNonThrowingExpr(op.get()))
-			{
-				all_onetime_pure_non_throwing = false;
-				break;
-			}
-		}
-		if (all_onetime_pure_non_throwing && IsGuaranteedNonThrowingSubplan(plan.get()))
-		{
-			for (auto &op : onetime_pure_filters)
-				pure_filters.push_back(std::move(op));
-			onetime_pure_filters.clear();
+			pure_filters.push_back(std::move(ce));
 		}
 	}
 
@@ -1362,78 +1206,45 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		plan = std::move(filter);
 	}
 
-	plan = apply_subq_conjuncts(std::move(plan), subq_conjuncts);
-
-	if (!onetime_subq_conjuncts.empty() || !onetime_pure_filters.empty())
+	std::vector<std::unique_ptr<yaap::Expression>> rem;
+	for (auto &ce : subq_conjuncts)
 	{
-		std::unique_ptr<yaap::LogicalOperator> gate_plan =
-			std::make_unique<yaap::LogicalDummyScan>(binder.GenerateTableIndex());
-		if (!onetime_pure_filters.empty())
+		auto *top_subq = ExtractTopLevelSubquery(ce.get());
+		if (top_subq)
 		{
-			auto gflt = std::make_unique<yaap::LogicalFilter>();
-			gflt->expressions = std::move(onetime_pure_filters);
-			gflt->children.push_back(std::move(gate_plan));
-			gate_plan = std::move(gflt);
+			const bool negated = IsNotConjunction(ce.get());
+			plan = BuildDependentJoin(binder, std::move(plan), top_subq, negated, true);
+			continue;
 		}
-		if (!onetime_subq_conjuncts.empty())
-			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
-		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-		gproj->guards.is_onetime_gate = true;
-		gproj->expressions.push_back(MakeTypedBoolConst(true));
-		gproj->output_names.push_back("__yaap_onetime_gate");
-		gproj->children.push_back(std::move(gate_plan));
-
-		std::unique_ptr<yaap::LogicalOperator> *gate_slot = &plan;
-		while (*gate_slot != nullptr &&
-			   (*gate_slot)->children.size() == 1 &&
-			   (*gate_slot)->children[0] != nullptr &&
-			   ((*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_FILTER ||
-				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_ORDER ||
-				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION))
+		if (!rem.empty())
 		{
-			gate_slot = &(*gate_slot)->children[0];
+			std::vector<std::unique_ptr<yaap::Expression>> safe_early;
+			std::vector<std::unique_ptr<yaap::Expression>> deferred_throwing;
+			for (auto &re : rem)
+			{
+				if (IsGuaranteedNonThrowingExpr(re.get()))
+					safe_early.push_back(std::move(re));
+				else
+					deferred_throwing.push_back(std::move(re));
+			}
+			rem = std::move(deferred_throwing);
+			if (!safe_early.empty())
+			{
+				auto filter = std::make_unique<yaap::LogicalFilter>();
+				filter->expressions = std::move(safe_early);
+				filter->children.push_back(std::move(plan));
+				plan = std::move(filter);
+			}
 		}
-
-		auto is_explicit_onetime_gate = [](const yaap::LogicalOperator *op) noexcept {
-			return op != nullptr &&
-				   op->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
-				   static_cast<const yaap::LogicalProjection *>(op)->guards.is_onetime_gate;
-		};
-		if (*gate_slot != nullptr &&
-			(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-			(*gate_slot)->children.size() == 2 &&
-			is_explicit_onetime_gate((*gate_slot)->children[1].get()))
-		{
-			/*
-			 * An inner simple subquery without a pull-up barrier was pulled up
-			 * by PostgreSQL ahead of the outer WHERE clause, so its One-Time
-			 * Filter evaluates first and gates the outer One-Time Filter.
-			 */
-			auto *inner_gate_proj =
-				static_cast<yaap::LogicalProjection *>((*gate_slot)->children[1].get());
-			const bool combined_preserve =
-				inner_gate_proj->guards.preserve_throwing_expressions ||
-				gproj->guards.preserve_throwing_expressions;
-			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
-			gate_cp->children.push_back(std::move((*gate_slot)->children[1]));
-			gate_cp->children.push_back(std::move(gproj));
-
-			auto combined_gproj =
-				std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-			combined_gproj->guards.is_onetime_gate = true;
-			combined_gproj->guards.preserve_throwing_expressions = combined_preserve;
-			combined_gproj->expressions.push_back(MakeTypedBoolConst(true));
-			combined_gproj->output_names.push_back("__yaap_onetime_gate");
-			combined_gproj->children.push_back(std::move(gate_cp));
-			(*gate_slot)->children[1] = std::move(combined_gproj);
-		}
-		else
-		{
-			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-			cp->children.push_back(std::move(*gate_slot));
-			cp->children.push_back(std::move(gproj));
-			*gate_slot = std::move(cp);
-		}
+		PromoteScalarSubqueryExpression(ce, plan, binder);
+		rem.push_back(std::move(ce));
+	}
+	if (!rem.empty())
+	{
+		auto filter = std::make_unique<yaap::LogicalFilter>();
+		filter->expressions = std::move(rem);
+		filter->children.push_back(std::move(plan));
+		plan = std::move(filter);
 	}
 	return plan;
 }

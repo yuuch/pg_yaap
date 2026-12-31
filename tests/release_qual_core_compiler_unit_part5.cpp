@@ -1002,8 +1002,7 @@ TestSqlsmithRun52499328693Remediation()
 		if (variant == 1)
 		{
 			/* Mixed projection: expr[0] dead ref to dropped nullable side b_t,
-			 * expr[1] throwing 1 / a_t.k that must be preserved. */
-			inner_proj->guards.preserve_throwing_expressions = true;
+			 * expr[1] unreferenced throwing 1 / a_t.k (also elided under Invariant #8). */
 			inner_proj->output_names.push_back("throw_a");
 			auto div_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kDivI32Checked, "/", {LogicalType::Integer(), LogicalType::Integer()},
@@ -1031,21 +1030,8 @@ TestSqlsmithRun52499328693Remediation()
 		opts.check_types = true;
 		VerifyLogicalPlan(*out, "sqlsmith_52499328693_semi_unused_proj", opts);
 
-		/* In variant 0 & 2, the completely dead unreferenced LogicalProjection is elided outright;
-		 * in variant 1, the preserved throwing expression on a_t stays while the dead b_t
-		 * reference is replaced by a typed NULL constant. */
-		if (variant == 1)
-		{
-			assert(out->children[1]->type == LogicalOperatorType::LOGICAL_PROJECTION);
-			const auto *p = static_cast<const LogicalProjection *>(out->children[1].get());
-			assert(p->expressions.size() == 2);
-			assert(p->expressions[0]->type == ExpressionType::BOUND_CONSTANT);
-			assert(p->expressions[1]->type == ExpressionType::BOUND_FUNCTION);
-		}
-		else
-		{
-			assert(out->children[1]->type != LogicalOperatorType::LOGICAL_PROJECTION);
-		}
+		/* Under Invariant #8, the completely unreferenced LogicalProjection is elided outright. */
+		assert(out->children[1]->type != LogicalOperatorType::LOGICAL_PROJECTION);
 	}
 
 	/* 3. Narrowing DECIMAL(18, 2) -> DECIMAL(10, 2) must NOT be adopted via kCastReinterpret. */
@@ -2084,9 +2070,9 @@ TestSqlsmithRun52729176724Remediation()
 		const auto *phys_mark = static_cast<const PhysicalHashJoin *>(phys_plan.root.get());
 		assert(phys_mark->children[1]->type == PhysicalOperatorType::CROSS_PRODUCT);
 		const auto *phys_cp = static_cast<const PhysicalCrossProduct *>(phys_mark->children[1].get());
-		/* Build side MUST be left (the non-throwing delim gate) so empty guard short-circuits
-		 * the throwing regex inside the nested LEFT_DELIM_HASH_JOIN! */
-		assert(phys_cp->build_left);
+		/* Build side is chosen by cardinality (1-row LIMIT 1 inner vs 128-row delim) without
+		 * cross-side PhysicalSubtreeMayThrow error-order overrides. */
+		assert(!phys_cp->build_left);
 
 		/* Verify inner LEFT_DELIM_HASH_JOIN only has 1 correlated column (not multiplied by ref_0). */
 		const PhysicalOperator *inner_cur = phys_cp->children[1].get();
@@ -2560,6 +2546,433 @@ TestPr323ThinQueryBinderReviewFixes()
 			Value::Decimal(45000, 18, 3)));
 		assert(ConstantDecimalExprOverflows128Bit(*pow_expr));
 		assert(mock_bridge.destroyed_while_sandbox_alive);
+	}
+
+	/* 7. PropagateEmptySubtreesIfSafe empties uncorrelated JOIN_SEMI and JOIN_SINGLE
+	 *    inner subtrees (and enclosing LogicalFilter predicates) when the outer side is
+	 *    statically empty and guaranteed non-throwing (e.g. NOT NULL `id IS NULL` or
+	 *    self-comparison contradiction `id < id`), eliminating dead prosupport/throwing
+	 *    expressions before post-optimization PlanCapabilityValidator runs. */
+	{
+		BoundFunction bad_interval_fn{};
+		bad_interval_fn.provider = FunctionProviderKind::HOST_ADAPTER;
+		bad_interval_fn.host_payload = {0x02};
+		bad_interval_fn.signature.name = "interval";
+		bad_interval_fn.signature.arg_types = {LogicalType::Interval(), LogicalType::Integer()};
+		bad_interval_fn.signature.return_type = LogicalType::Interval();
+		bad_interval_fn.properties.deterministic = true;
+		bad_interval_fn.properties.default_null_behavior = true;
+		bad_interval_fn.properties.validates_const_args_on_null = true;
+
+		auto plan_contains_fn = [](const LogicalOperator *root, const char *fn_name) {
+			auto expr_has = [&](auto &&self, const Expression *e) -> bool {
+				if (!e)
+					return false;
+				if (e->type == ExpressionType::BOUND_FUNCTION)
+				{
+					const auto *bf = static_cast<const BoundFunctionExpression *>(e);
+					if (bf->function_name == fn_name)
+						return true;
+					for (const auto &c : bf->children)
+						if (self(self, c.get()))
+							return true;
+					return self(self, bf->filter_expr.get());
+				}
+				if (e->type == ExpressionType::BOUND_CONJUNCTION)
+				{
+					for (const auto &c : static_cast<const BoundConjunctionExpression *>(e)->children)
+						if (self(self, c.get()))
+							return true;
+					return false;
+				}
+				if (e->type == ExpressionType::BOUND_CASE)
+				{
+					const auto *ce = static_cast<const BoundCaseExpression *>(e);
+					for (const auto &chk : ce->case_checks)
+					{
+						if (self(self, chk.when_expr.get()) || self(self, chk.then_expr.get()))
+							return true;
+					}
+					return self(self, ce->else_expr.get());
+				}
+				if (e->type == ExpressionType::BOUND_CAST)
+					return self(self, static_cast<const BoundCastExpression *>(e)->child.get());
+				return false;
+			};
+			std::vector<const LogicalOperator *> stack{root};
+			while (!stack.empty())
+			{
+				const LogicalOperator *cur = stack.back();
+				stack.pop_back();
+				if (!cur)
+					continue;
+				if (cur->type == LogicalOperatorType::LOGICAL_GET)
+				{
+					for (const auto &f : static_cast<const LogicalGet *>(cur)->filters)
+						if (expr_has(expr_has, f.get()))
+							return true;
+				}
+				else if (cur->type == LogicalOperatorType::LOGICAL_FILTER)
+				{
+					for (const auto &f : static_cast<const LogicalFilter *>(cur)->expressions)
+						if (expr_has(expr_has, f.get()))
+							return true;
+				}
+				else if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION)
+				{
+					for (const auto &e : static_cast<const LogicalProjection *>(cur)->expressions)
+						if (expr_has(expr_has, e.get()))
+							return true;
+				}
+				else if (cur->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+				{
+					for (const auto &c : static_cast<const LogicalComparisonJoin *>(cur)->conditions)
+						if (expr_has(expr_has, c.get()))
+							return true;
+				}
+				for (const auto &ch : cur->children)
+					stack.push_back(ch.get());
+			}
+			return false;
+		};
+
+		auto make_nn_outer_get = []() {
+			auto g = std::make_unique<LogicalGet>(TableIndex{1}, 9951u, "r49589_nn");
+			g->SetBaseCardinality(8);
+			g->output_names = {"id"};
+			g->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+			g->projected_columns = {ProjectionIndex{0}};
+			return g;
+		};
+
+		auto make_bad_interval_exists_rhs = [&]() {
+			auto rhs_get = std::make_unique<LogicalGet>(TableIndex{2}, 9952u, "r49589_one");
+			rhs_get->SetBaseCardinality(1);
+			rhs_get->output_names = {"iv"};
+			rhs_get->output_types = {ColumnTypeInfo{LogicalType::Interval()}};
+			rhs_get->projected_columns = {ProjectionIndex{0}};
+
+			auto bad_iv = std::make_unique<BoundFunctionExpression>(
+				"interval", bad_interval_fn, LogicalType::Interval());
+			bad_iv->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{2}, ProjectionIndex{0}}, "r49589_one", "iv",
+				LogicalType::Interval()));
+			bad_iv->children.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(40, "40")));
+
+			BoundFunction is_nn_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Interval()},
+				LogicalType::Boolean());
+			auto is_nn = std::make_unique<BoundFunctionExpression>(
+				"is_not_null", is_nn_bf, LogicalType::Boolean());
+			is_nn->children.push_back(std::move(bad_iv));
+
+			auto rhs_flt = std::make_unique<LogicalFilter>();
+			rhs_flt->expressions.push_back(std::move(is_nn));
+			rhs_flt->children.push_back(std::move(rhs_get));
+
+			auto rhs_proj = std::make_unique<LogicalProjection>(TableIndex{3});
+			rhs_proj->output_names = {"one"};
+			rhs_proj->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(1, "1")));
+			rhs_proj->children.push_back(std::move(rhs_flt));
+
+			auto rhs_lim = std::make_unique<LogicalLimit>();
+			rhs_lim->limit_count =
+				std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+			rhs_lim->children.push_back(std::move(rhs_proj));
+			return rhs_lim;
+		};
+
+		for (bool use_self_contradiction : {false, true})
+		{
+			auto outer_flt = std::make_unique<LogicalFilter>();
+			if (!use_self_contradiction)
+			{
+				BoundFunction is_null_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kIsNull, "is_null", {LogicalType::Integer()},
+					LogicalType::Boolean());
+				auto id_ref = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "r49589_nn", "id",
+					LogicalType::Integer());
+				id_ref->not_null = true;
+				auto is_null_fn = std::make_unique<BoundFunctionExpression>(
+					"is_null", is_null_bf, LogicalType::Boolean());
+				is_null_fn->children.push_back(std::move(id_ref));
+				outer_flt->expressions.push_back(std::move(is_null_fn));
+			}
+			else
+			{
+				auto self_lt = MakeBoundComparison(
+					"<",
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "r49589_nn", "id",
+						LogicalType::Integer()),
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "r49589_nn", "id",
+						LogicalType::Integer()));
+				self_lt->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCmpI32, "<",
+					{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+				outer_flt->expressions.push_back(std::move(self_lt));
+			}
+			outer_flt->children.push_back(make_nn_outer_get());
+
+			auto semi = std::make_unique<LogicalComparisonJoin>(JOIN_SEMI, CorrelationMode::NONE);
+			semi->children.push_back(std::move(outer_flt));
+			semi->children.push_back(make_bad_interval_exists_rhs());
+
+			auto root_proj = std::make_unique<LogicalProjection>(TableIndex{4});
+			root_proj->output_names = {"c0"};
+			root_proj->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+			root_proj->children.push_back(std::move(semi));
+
+			assert(plan_contains_fn(root_proj.get(), "interval"));
+			LogicalOptimizer opt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto optimized = opt.Optimize(std::move(root_proj));
+			assert(optimized != nullptr);
+			assert(optimized->estimated_cardinality == 0);
+			assert(!plan_contains_fn(optimized.get(), "interval"));
+		}
+
+		/* Uncorrelated JOIN_SINGLE under LogicalFilter(subq.col0 IS NOT NULL) over empty outer. */
+		{
+			auto outer_flt = std::make_unique<LogicalFilter>();
+			outer_flt->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Boolean(false)));
+			outer_flt->children.push_back(make_nn_outer_get());
+
+			auto rhs_get = std::make_unique<LogicalGet>(TableIndex{2}, 9952u, "r49589_one");
+			rhs_get->SetBaseCardinality(1);
+			rhs_get->output_names = {"iv"};
+			rhs_get->output_types = {ColumnTypeInfo{LogicalType::Interval()}};
+			rhs_get->projected_columns = {ProjectionIndex{0}};
+
+			auto bad_iv = std::make_unique<BoundFunctionExpression>(
+				"interval", bad_interval_fn, LogicalType::Interval());
+			bad_iv->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{2}, ProjectionIndex{0}}, "r49589_one", "iv",
+				LogicalType::Interval()));
+			bad_iv->children.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(40, "40")));
+
+			auto rhs_proj = std::make_unique<LogicalProjection>(TableIndex{3});
+			rhs_proj->output_names = {"iv_out"};
+			rhs_proj->expressions.push_back(std::move(bad_iv));
+			rhs_proj->children.push_back(std::move(rhs_get));
+
+			auto single = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE, CorrelationMode::NONE);
+			single->children.push_back(std::move(outer_flt));
+			single->children.push_back(std::move(rhs_proj));
+
+			BoundFunction is_nn_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Interval()},
+				LogicalType::Boolean());
+			auto top_is_nn = std::make_unique<BoundFunctionExpression>(
+				"is_not_null", is_nn_bf, LogicalType::Boolean());
+			top_is_nn->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{3}, ProjectionIndex{0}}, "subq", "iv_out",
+				LogicalType::Interval()));
+
+			auto top_flt = std::make_unique<LogicalFilter>();
+			top_flt->expressions.push_back(std::move(top_is_nn));
+			top_flt->children.push_back(std::move(single));
+
+			auto root_proj = std::make_unique<LogicalProjection>(TableIndex{4});
+			root_proj->output_names = {"c0"};
+			root_proj->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+			root_proj->children.push_back(std::move(top_flt));
+
+			assert(plan_contains_fn(root_proj.get(), "interval"));
+			LogicalOptimizer opt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto optimized = opt.Optimize(std::move(root_proj));
+			assert(optimized != nullptr);
+			assert(optimized->estimated_cardinality == 0);
+			assert(!plan_contains_fn(optimized.get(), "interval"));
+		}
+
+		/* 8. Surviving JOIN_SINGLE whose scalar output becomes unreferenced after
+		 *    strict NULL folding (e.g. `SELECT NULL::int = ANY(ARRAY[(SELECT 1 / 0)])`
+		 *    and decorrelated / multi-column variants) must preserve its RHS projection
+		 *    expressions across LogicalPlanner::Normalize, LogicalOptimizer::Optimize,
+		 *    and PhysicalPlanner::CreatePlan (NormalizePhysicalPlan), while pre-normalize
+		 *    syntactically dead scalar subqueries (`allow_unsafe_single_prune=true`)
+		 *    are still pruned cleanly. */
+		auto make_div_zero_expr = []() {
+			BoundFunction div_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kDivI32Checked, "/",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			auto div_fn = std::make_unique<BoundFunctionExpression>(
+				"/", std::move(div_bf), LogicalType::Integer());
+			div_fn->children.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(1, "1")));
+			div_fn->children.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(0, "0")));
+			return div_fn;
+		};
+
+		auto phys_contains_div = [](const PhysicalOperator *root) {
+			auto expr_has_div = [](auto &&self, const Expression *e) -> bool {
+				if (!e)
+					return false;
+				if (e->type == ExpressionType::BOUND_FUNCTION)
+				{
+					const auto *bf = static_cast<const BoundFunctionExpression *>(e);
+					if (bf->function_name == "/")
+						return true;
+					for (const auto &c : bf->children)
+						if (self(self, c.get()))
+							return true;
+				}
+				return false;
+			};
+			std::vector<const PhysicalOperator *> stack{root};
+			while (!stack.empty())
+			{
+				const PhysicalOperator *cur = stack.back();
+				stack.pop_back();
+				if (!cur)
+					continue;
+				if (cur->type == PhysicalOperatorType::PROJECTION)
+				{
+					for (const Expression *e : static_cast<const PhysicalProjection *>(cur)->select_list)
+						if (expr_has_div(expr_has_div, e))
+							return true;
+				}
+				for (const auto &ch : cur->children)
+					stack.push_back(ch.get());
+			}
+			return false;
+		};
+
+		/* (a) Uncorrelated 1-col JOIN_SINGLE + ORDER BY (`pr323_sublink_scalar_array_op_evaluates_array_1`). */
+		{
+			auto outer_get = std::make_unique<LogicalGet>(TableIndex{10}, 9960u, "pr323_t");
+			outer_get->SetBaseCardinality(4);
+			outer_get->output_names = {"id", "unused_a"};
+			outer_get->output_types = {
+				ColumnTypeInfo{LogicalType::Integer()},
+				ColumnTypeInfo{LogicalType::Integer()}};
+			outer_get->projected_columns = {ProjectionIndex{0}, ProjectionIndex{1}};
+
+			auto subq_dummy = std::make_unique<LogicalDummyScan>(TableIndex{11});
+			auto subq_proj = std::make_unique<LogicalProjection>(TableIndex{12});
+			subq_proj->output_names = {"div0"};
+			subq_proj->expressions.push_back(make_div_zero_expr());
+			subq_proj->children.push_back(std::move(subq_dummy));
+
+			auto single_j = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE, CorrelationMode::NONE);
+			single_j->children.push_back(std::move(outer_get));
+			single_j->children.push_back(std::move(subq_proj));
+
+			auto ord = std::make_unique<LogicalOrder>();
+			ord->orders.push_back(OrderByNode{
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{10}, ProjectionIndex{0}}, "pr323_t", "id",
+					LogicalType::Integer()),
+				/*ascending=*/true,
+				/*nulls_first=*/false});
+			ord->children.push_back(std::move(single_j));
+
+			auto null_eq = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer())),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{12}, ProjectionIndex{0}}, "subq", "div0",
+					LogicalType::Integer()));
+			null_eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "=",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+
+			auto root_proj = std::make_unique<LogicalProjection>(TableIndex{13});
+			root_proj->output_names = {"res"};
+			root_proj->expressions.push_back(std::move(null_eq));
+			root_proj->children.push_back(std::move(ord));
+
+			LogicalPlanner lplanner(nullptr, /*verify_plan=*/true);
+			auto norm = lplanner.Normalize(std::move(root_proj));
+			assert(norm != nullptr && plan_contains_fn(norm.get(), "/"));
+
+			LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto opt_plan = lopt.Optimize(std::move(norm));
+			assert(opt_plan != nullptr && plan_contains_fn(opt_plan.get(), "/"));
+
+			PhysicalPlanner pplanner;
+			PhysicalPlan phys = pplanner.CreatePlan(std::move(opt_plan), nullptr, {}, /*verify_plan=*/true);
+			assert(phys && phys.root != nullptr);
+			assert(phys_contains_div(phys.root.get()));
+		}
+
+		/* (b) Keyed 2-col JOIN_SINGLE where join key (col 1) is referenced in conditions
+		 *     and throwing payload (col 0) becomes unreferenced after NULL folding:
+		 *     neither CompactDeadProjectionColumns nor PrunePhysicalPlanColumns may drop col 0. */
+		{
+			auto outer_get = std::make_unique<LogicalGet>(TableIndex{20}, 9961u, "pr323_o");
+			outer_get->SetBaseCardinality(4);
+			outer_get->output_names = {"id"};
+			outer_get->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+			outer_get->projected_columns = {ProjectionIndex{0}};
+
+			auto inner_get = std::make_unique<LogicalGet>(TableIndex{21}, 9962u, "pr323_i");
+			inner_get->SetBaseCardinality(4);
+			inner_get->output_names = {"id"};
+			inner_get->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+			inner_get->projected_columns = {ProjectionIndex{0}};
+
+			auto subq_proj = std::make_unique<LogicalProjection>(TableIndex{22});
+			subq_proj->output_names = {"div0", "k"};
+			subq_proj->expressions.push_back(make_div_zero_expr());
+			subq_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{21}, ProjectionIndex{0}}, "pr323_i", "id",
+				LogicalType::Integer()));
+			subq_proj->children.push_back(std::move(inner_get));
+
+			auto single_j = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE, CorrelationMode::NONE);
+			auto key_eq = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{20}, ProjectionIndex{0}}, "pr323_o", "id",
+					LogicalType::Integer()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{22}, ProjectionIndex{1}}, "subq", "k",
+					LogicalType::Integer()));
+			key_eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "=",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+			single_j->conditions.push_back(std::move(key_eq));
+			single_j->children.push_back(std::move(outer_get));
+			single_j->children.push_back(std::move(subq_proj));
+
+			auto null_eq = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer())),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{22}, ProjectionIndex{0}}, "subq", "div0",
+					LogicalType::Integer()));
+			null_eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "=",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+
+			auto root_proj = std::make_unique<LogicalProjection>(TableIndex{23});
+			root_proj->output_names = {"res"};
+			root_proj->expressions.push_back(std::move(null_eq));
+			root_proj->children.push_back(std::move(single_j));
+
+			LogicalPlanner lplanner(nullptr, /*verify_plan=*/true);
+			auto norm = lplanner.Normalize(std::move(root_proj));
+			assert(norm != nullptr && plan_contains_fn(norm.get(), "/"));
+
+			LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto opt_plan = lopt.Optimize(std::move(norm));
+			assert(opt_plan != nullptr && plan_contains_fn(opt_plan.get(), "/"));
+
+			PhysicalPlanner pplanner;
+			PhysicalPlan phys = pplanner.CreatePlan(std::move(opt_plan), nullptr, {}, /*verify_plan=*/true);
+			assert(phys && phys.root != nullptr);
+			assert(phys_contains_div(phys.root.get()));
+		}
 	}
 }
 

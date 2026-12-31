@@ -2549,6 +2549,7 @@ ExecHashJoin::MarkZeroRowBuildShortCircuit(uint64_t total_build_rows)
 {
 	if (total_build_rows == 0 &&
 	    (join_mode_ == HashJoinMatchMode::INNER ||
+	     join_mode_ == HashJoinMatchMode::RIGHT ||
 	     join_mode_ == HashJoinMatchMode::SEMI) &&
 	    shared_channel() != nullptr)
 	{
@@ -2561,6 +2562,7 @@ ExecHashJoin::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 {
 	(void) ctx;
 	return (join_mode_ == HashJoinMatchMode::INNER ||
+	        join_mode_ == HashJoinMatchMode::RIGHT ||
 	        join_mode_ == HashJoinMatchMode::SEMI) &&
 	       shared_channel() != nullptr &&
 	       pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0;

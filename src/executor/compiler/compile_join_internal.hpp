@@ -1,17 +1,8 @@
 #pragma once
 
 #include "compiler/pipeline_compiler_internal.hpp"
-#include "optimizer/physical/physical_plan_validator.hpp"
 
 namespace pg_yaap::compiler_detail {
-
-using yaap::IsPhysicalExplicitOnetimeGate;
-
-inline bool
-IsPhysicalDummyRootedGate(const PhysicalOperator &op) noexcept
-{
-	return yaap::IsPhysicalDummyGateSubtree(&op);
-}
 
 bool BuildOrderedSchemaForRefs(
 	const std::vector<ColumnRef> &refs,
@@ -41,8 +32,6 @@ bool TryBuildJoinFilterProgram(
 
 bool HasDelimScanForDelimIndex(const yaap::PhysicalOperator *op,
                                yaap::TableIndex delim_index);
-bool IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op);
-bool HasPhysicalCrossProduct(const PhysicalOperator &op);
 
 void AttachHashJoinRuntimeFilters(
 	const PhysicalHashJoin &join,

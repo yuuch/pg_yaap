@@ -843,7 +843,6 @@ TestSqlsmithRun52136697312Remediation()
 		inner_dep->children.push_back(std::move(lat_proj));
 
 		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{12});
-		top_proj->guards.preserve_throwing_expressions = true;
 		top_proj->output_names = {"c2"};
 		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 			yaap::ColumnBinding{yaap::TableIndex{9}, yaap::ProjectionIndex{0}},
@@ -864,10 +863,8 @@ TestSqlsmithRun52136697312Remediation()
 		}
 		yaap::BoundAllSemiAntiMarkUnusedBranches(plan, changed);
 		assert(plan != nullptr);
-		assert(plan->children[1]->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
-		const auto *p12 = static_cast<const yaap::LogicalProjection *>(plan->children[1].get());
 		std::set<size_t> child_exposed;
-		yaap::CollectExposedOutputTables(p12->children[0].get(), child_exposed);
+		yaap::CollectExposedOutputTables(plan->children[1].get(), child_exposed);
 		assert(child_exposed.count(3) == 1);
 	}
 
@@ -1431,48 +1428,81 @@ TestOptimizerAuditReviews1And2Remediation()
 		assert(static_cast<const yaap::LogicalComparisonJoin *>(out.get())->join_type ==
 			   yaap::JOIN_INNER);
 
-		/* (b) CSE must NOT hoist non-throwing agg subtree out of `is_onetime_gate` */
+		/* (b) CSE shares non-throwing agg subtrees freely while refusing to hoist
+		 *     throwing subtrees out of a LogicalDummyScan-gated CROSS_PRODUCT. */
 		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
 			"count", {}, true, LogicalType::Bigint());
-		auto build_gated_agg_branch = [&](size_t base_tid) {
+		auto build_gated_agg_branch = [&](size_t base_tid, bool throwing_group) {
 			auto g = make_int_get(base_tid, "big_tbl", 5000, /*ncols=*/1);
 			g->relid = 9988u;
 			auto agg = std::make_unique<yaap::LogicalAggregate>(
 				yaap::TableIndex{base_tid + 1}, yaap::TableIndex{base_tid + 2});
 			agg->group_names = {"c0"};
-			agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{yaap::TableIndex{base_tid}, yaap::ProjectionIndex{0}},
-				"big_tbl", "c0", LogicalType::Integer()));
+			std::unique_ptr<yaap::Expression> grp_expr =
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{base_tid}, yaap::ProjectionIndex{0}},
+					"big_tbl", "c0", LogicalType::Integer());
+			if (throwing_group) {
+				auto div_bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kDivI32Checked, "/",
+					{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+				auto div_e = std::make_unique<yaap::BoundFunctionExpression>(
+					"/", std::move(div_bf), LogicalType::Integer());
+				div_e->children.push_back(
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(100)));
+				div_e->children.push_back(std::move(grp_expr));
+				grp_expr = std::move(div_e);
+			}
+			agg->groups.push_back(std::move(grp_expr));
 			agg->aggregate_names = {"cnt"};
 			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
 				"count", cnt_fn, false, LogicalType::Bigint()));
 			agg->estimated_cardinality = 100;
 			agg->children.push_back(std::move(g));
 
+			auto dummy_gate = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{base_tid + 4});
+			dummy_gate->estimated_cardinality = 1;
+			auto gated_cp = std::make_unique<yaap::LogicalCrossProduct>();
+			gated_cp->estimated_cardinality = 100;
+			gated_cp->children.push_back(std::move(agg));
+			gated_cp->children.push_back(std::move(dummy_gate));
 			auto gate_proj = std::make_unique<yaap::LogicalProjection>(
 				yaap::TableIndex{base_tid + 3});
-			gate_proj->guards.is_onetime_gate = true;
 			gate_proj->output_names = {"c0"};
 			gate_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 				yaap::ColumnBinding{yaap::TableIndex{base_tid + 1}, yaap::ProjectionIndex{0}},
 				"grp", "c0", LogicalType::Integer()));
 			gate_proj->estimated_cardinality = 100;
-			gate_proj->children.push_back(std::move(agg));
+			gate_proj->children.push_back(std::move(gated_cp));
 			return gate_proj;
 		};
 
-		auto u_setop = std::make_unique<yaap::LogicalSetOperation>(
-			yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
-		u_setop->output_names = {"c0"};
-		u_setop->output_types = {LogicalType::Integer()};
-		u_setop->children.push_back(build_gated_agg_branch(100));
-		u_setop->children.push_back(build_gated_agg_branch(110));
-
-		size_t cse_next_tid = 130;
-		yaap::CommonSubplanElimination cse(&cse_next_tid);
-		auto cse_out = cse.Optimize(std::move(u_setop));
-		assert(cse_out != nullptr);
-		assert(cse_out->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+		{
+			auto u_safe = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_safe->output_names = {"c0"};
+			u_safe->output_types = {LogicalType::Integer()};
+			u_safe->children.push_back(build_gated_agg_branch(100, false));
+			u_safe->children.push_back(build_gated_agg_branch(110, false));
+			size_t cse_next_tid = 130;
+			yaap::CommonSubplanElimination cse(&cse_next_tid);
+			auto cse_safe = cse.Optimize(std::move(u_safe));
+			assert(cse_safe != nullptr);
+			assert(cse_safe->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+		}
+		{
+			auto u_throw = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_throw->output_names = {"c0"};
+			u_throw->output_types = {LogicalType::Integer()};
+			u_throw->children.push_back(build_gated_agg_branch(100, true));
+			u_throw->children.push_back(build_gated_agg_branch(110, true));
+			size_t cse_next_tid = 130;
+			yaap::CommonSubplanElimination cse(&cse_next_tid);
+			auto cse_out = cse.Optimize(std::move(u_throw));
+			assert(cse_out != nullptr);
+			assert(cse_out->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+		}
 
 		/* (c) Out-of-scope CTE_SCAN & unbound DELIM_SCAN rejected by ValidatePhysicalPlanBindings */
 		yaap::PhysicalPlanGenerator ppg;
@@ -2200,11 +2230,6 @@ TestOptimizerAuditM3Invariants()
 		p1->children.push_back(make_get2(41));
 		assert(!(yaap::ComputeLogicalPlanSignature(*p0) ==
 				 yaap::ComputeLogicalPlanSignature(*p1)));
-
-		p1->guards.preserve_throwing_expressions = true;
-		const auto sig_guard_on = yaap::ComputeLogicalPlanSignature(*p1);
-		p1->guards.preserve_throwing_expressions = false;
-		assert(!(sig_guard_on == yaap::ComputeLogicalPlanSignature(*p1)));
 	}
 }
 

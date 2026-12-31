@@ -300,28 +300,14 @@ CompileRangeJoinNode(const PhysicalRangeJoin &join,
 	lctx.builder->SetSinkPrebuilt(build_pid, rj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
 
-	const bool rj_build_is_gate =
-		build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
-	const bool rj_probe_non_throwing =
-		probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
-	const bool gate_probe_on_empty_build = !has_delim_correlation &&
-		probe_source_op != nullptr &&
-		(swap_sides || rj_build_is_gate || rj_probe_non_throwing);
-	const bool gate_probe_subpipelines = gate_probe_on_empty_build &&
-		(!rj_probe_non_throwing ||
-		 (build_source_op != nullptr &&
-		  (build_source_op->estimated_cardinality <= 1 ||
-		   rj_build_is_gate ||
-		   HasPhysicalCrossProduct(*probe_source_op))));
-
-	if (gate_probe_on_empty_build)
+	if (!has_delim_correlation && probe_source_op != nullptr)
 	{
 		for (uint32_t mpid : lctx.builder->MetaPipelineMembers(probe_pid))
 		{
 			if (mpid != build_pid)
 				lctx.builder->AddGateChannel(mpid, rj_ch_id);
 		}
-		if (gate_probe_subpipelines)
+		if (build_source_op != nullptr && build_source_op->estimated_cardinality <= 1)
 		{
 			const uint32_t probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
 			const uint32_t probe_end_pid = swap_sides ? right_end_pid : left_end_pid;

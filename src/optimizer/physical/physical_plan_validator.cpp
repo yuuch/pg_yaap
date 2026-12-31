@@ -181,13 +181,6 @@ VerifyNoUnloweredExpressions(const std::vector<Expression *> &expressions,
 }  // namespace
 
 bool
-IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
-{
-	return op.type == PhysicalOperatorType::PROJECTION &&
-		   static_cast<const PhysicalProjection &>(op).guards.is_onetime_gate;
-}
-
-bool
 IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 {
 	const PhysicalOperator *cur = op;
@@ -198,12 +191,6 @@ IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
 			case PhysicalOperatorType::DUMMY_SCAN:
 				return true;
 			case PhysicalOperatorType::PROJECTION:
-				if (static_cast<const PhysicalProjection *>(cur)->guards.is_onetime_gate)
-					return true;
-				if (cur->children.size() != 1 || cur->children[0] == nullptr)
-					return false;
-				cur = cur->children[0].get();
-				continue;
 			case PhysicalOperatorType::FILTER:
 			case PhysicalOperatorType::LIMIT:
 				if (cur->children.size() != 1 || cur->children[0] == nullptr)

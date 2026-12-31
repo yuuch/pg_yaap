@@ -341,7 +341,6 @@ CloneLogicalOperatorTree(const LogicalOperator *op)
 			auto dst = std::make_unique<LogicalProjection>(src->table_index);
 			dst->expressions = CloneDecorrelateExprList(src->expressions);
 			dst->output_names = src->output_names;
-			dst->guards = src->guards;
 			out = std::move(dst);
 			break;
 		}

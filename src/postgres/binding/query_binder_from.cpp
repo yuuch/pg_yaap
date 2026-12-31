@@ -442,11 +442,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			QueryBinder child(type_registry_, this);
 			child.cte_scopes_ = cte_scopes_;
 			const ::Query *sub_q = reinterpret_cast<const ::Query *>(rte->subquery);
-			auto subquery = child.BindQuery(
-				sub_q,
-				(binding_setop_leaf_ && preserve_targetlist_throwing_exprs_)
-					? BindQueryMode::PRESERVE_THROWING_TLIST
-					: BindQueryMode::NORMAL);
+			auto subquery = child.BindQuery(sub_q);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
 			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
@@ -936,7 +932,6 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 			return;
 		std::vector<ProducedOutput> old_outs = branch_outs;
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		proj->guards.preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
 		auto &proj_keys = shared_state_->output_semantic_keys[proj->table_index.index];
 		proj_keys.reserve(col_count);

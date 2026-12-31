@@ -272,19 +272,6 @@ HasDelimScanForDelimIndex(const yaap::PhysicalOperator *op,
 }
 
 bool
-HasPhysicalCrossProduct(const PhysicalOperator &op)
-{
-	if (op.type == yaap::PhysicalOperatorType::CROSS_PRODUCT)
-		return true;
-	for (const auto &ch : op.children)
-	{
-		if (ch != nullptr && HasPhysicalCrossProduct(*ch))
-			return true;
-	}
-	return false;
-}
-
-bool
 CompileHashJoinNode(const PhysicalHashJoin &join,
 					LoweringContext &lctx,
 					CompiledStream &out)
@@ -345,18 +332,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join && join.delim_index.has_value() &&
 			HasDelimScanForDelimIndex(join.children[1].get(), *join.delim_index);
-		/* Do not insert an unrequested full-table MATERIALIZE breaker onto an
-		 * active streaming-LIMIT probe pipeline; otherwise spool empty-outer
-		 * gates deterministically without ANALYZE row-count heuristics. */
-		const bool left_streams_into_ancestor_limit =
-			parent_streaming_limit && !effective_build_left;
-		const bool need_outer_empty_gate_spool =
-			!need_delim_spool &&
-			!right_outer_join && !full_outer_join && !right_output_semi_or_anti &&
-			(semi_or_anti_join || mark_join || single_join) &&
-			!IsPhysicalSubtreeNonThrowing(*join.children[1]) &&
-			!left_streams_into_ancestor_limit;
-		const bool need_left_spool = need_delim_spool || need_outer_empty_gate_spool;
+		const bool need_left_spool = need_delim_spool;
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};
 		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
@@ -940,22 +916,11 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	hj_desc.secondary_channel_id = probe_ch_id;
 	lctx.builder->SetSinkPrebuilt(build_pid, hj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
-	const bool hj_build_is_gate =
-		build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
-	const bool hj_probe_non_throwing =
-		probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
-	const bool hj_uncorrelated_zero_key_gate =
-		!swap_sides &&
-		join.conditions.empty() &&
-		probe_keys.empty() &&
-		build_keys.empty() &&
-		deferred_post_join_filters.empty();
 	if (!has_delim_correlation &&
 		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
 		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::RIGHT ||
 		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI) &&
-		probe_source_op != nullptr &&
-		(swap_sides || hj_build_is_gate || hj_probe_non_throwing || hj_uncorrelated_zero_key_gate))
+		probe_source_op != nullptr)
 	{
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
@@ -965,17 +930,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			if (mpid != build_pid)
 				lctx.builder->AddGateChannel(mpid, hj_ch_id);
 		}
-		/* Serialize and gate auxiliary sub-pipelines inside the probe subtree
-		 * whenever the probe subtree may throw (so 0 outer/left rows short-
-		 * circuit inner throwing pipelines), or when the build side is a gate /
-		 * estimated <= 1 row or the probe subtree contains a CROSS_PRODUCT. */
-		const bool gate_probe_subpipelines =
-			!hj_probe_non_throwing ||
-			(build_source_op != nullptr &&
-			 (build_source_op->estimated_cardinality <= 1 ||
-			  hj_build_is_gate ||
-			  HasPhysicalCrossProduct(*probe_source_op)));
-		if (gate_probe_subpipelines)
+		if (build_source_op != nullptr && build_source_op->estimated_cardinality <= 1)
 		{
 			const uint32_t gate_first_pid = swap_sides ? right_first_pid : left_first_pid;
 			const uint32_t gate_end_pid = swap_sides ? right_end_pid : left_end_pid;
@@ -1024,73 +979,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 					 deferred_post_join_filters.size());
 			return false;
 		}
-	}
-	return true;
-}
-
-bool
-IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
-{
-	if (op.type == yaap::PhysicalOperatorType::HASH_JOIN &&
-	    static_cast<const PhysicalHashJoin &>(op).join_type == yaap::JoinType::SINGLE)
-		return false;
-	if (op.type == yaap::PhysicalOperatorType::WINDOW)
-	{
-		for (const auto &we : static_cast<const PhysicalWindow &>(op).window_exprs)
-		{
-			if (we.kind == yaap::WindowFunctionKind::NTILE ||
-			    we.kind == yaap::WindowFunctionKind::NTH_VALUE ||
-			    we.kind == yaap::WindowFunctionKind::SUM ||
-			    we.kind == yaap::WindowFunctionKind::AVG)
-				return false;
-			if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
-			    (we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
-			     we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING ||
-			     we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
-			     we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING))
-				return false;
-		}
-	}
-	if (op.type == yaap::PhysicalOperatorType::LIMIT)
-	{
-		const auto &lim = static_cast<const PhysicalLimit &>(op);
-		auto is_nonneg_limit_arg = [](const Expression *e) -> bool {
-			if (e == nullptr)
-				return true;
-			if (e->type != ExpressionType::BOUND_CONSTANT)
-				return false;
-			const auto *c = static_cast<const BoundConstantExpression *>(e);
-			if (c->IsNull())
-				return true;
-			if (c->val.HasInt64())
-				return c->val.GetInt64() >= 0;
-			return false;
-		};
-		if (!is_nonneg_limit_arg(lim.limit_count) || !is_nonneg_limit_arg(lim.limit_offset))
-			return false;
-	}
-	if (op.type == yaap::PhysicalOperatorType::ORDER_BY)
-	{
-		const auto &ord = static_cast<const PhysicalOrderBy &>(op);
-		if (ord.HasLimitClause())
-		{
-			uint64_t dummy = 0;
-			if ((!yaap::core::IsNullLimitConstantExpr(ord.limit_count) &&
-			     !yaap::core::TryParseLimitConstantUInt64(ord.limit_count, dummy)) ||
-			    (!yaap::core::IsNullLimitConstantExpr(ord.limit_offset) &&
-			     !yaap::core::TryParseLimitConstantUInt64(ord.limit_offset, dummy)))
-				return false;
-		}
-	}
-	for (const auto &e : op.expression_storage)
-	{
-		if (!yaap::core::IsGuaranteedNonThrowingExpr(e.get(), true, false))
-			return false;
-	}
-	for (const auto &ch : op.children)
-	{
-		if (ch != nullptr && !IsPhysicalSubtreeNonThrowing(*ch))
-			return false;
 	}
 	return true;
 }

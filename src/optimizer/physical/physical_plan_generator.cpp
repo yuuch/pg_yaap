@@ -308,7 +308,6 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalProje
 		std::vector<Expression *>{},
 		op.output_names,
 		op.estimated_cardinality);
-	projection->guards = op.guards;
 	projection->select_list = projection->OwnExpressions(op.expressions);
 	projection->outputs.reserve(projection->select_list.size());
 	for (size_t idx = 0; idx < projection->select_list.size(); ++idx) {
