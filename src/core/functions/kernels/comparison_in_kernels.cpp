@@ -552,7 +552,7 @@ void
 RegisterComparisonKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kCmpProps{
-		true, false, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, false, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	reg.RegisterKernel(NativeKernelId::kCmpU8, "cmp.u8", detail::CmpU8KernelFn, kCmpProps, detail::CmpU8SelectFn);
 	reg.RegisterKernel(NativeKernelId::kCmpI16, "cmp.i16", detail::CmpI16KernelFn, kCmpProps, detail::CmpI16SelectFn);
 	reg.RegisterKernel(NativeKernelId::kCmpI32, "cmp.i32", detail::CmpI32KernelFn, kCmpProps, detail::CmpI32SelectFn);

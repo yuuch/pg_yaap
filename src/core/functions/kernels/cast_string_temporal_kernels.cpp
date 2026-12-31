@@ -1049,9 +1049,9 @@ void
 RegisterCastKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kPureNoThrow{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	detail::RegisterCastIntKernels(reg);
 	detail::RegisterCastFloatKernels(reg);

@@ -229,7 +229,7 @@ void
 RegisterCastIntKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kCastIntToInt, "cast.int_to_int", CastIntToIntFn, kPureThrow);
 }

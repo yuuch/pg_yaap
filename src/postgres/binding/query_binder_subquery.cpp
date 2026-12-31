@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "functions/host_runtime_bridge.hpp"
 
 namespace yaap::postgres {
 
@@ -578,7 +579,7 @@ IsStrictNonValidatingCast(const yaap::BoundCastExpression *cast) noexcept
 	const bool is_strict = cast->bound_fn.IsNative()
 		? !yaap::core::IsNativeNonStrictKernel(cast->bound_fn.native_kernel_id, cast->bound_fn.bind_data)
 		: cast->bound_fn.properties.default_null_behavior;
-	return is_strict && !cast->bound_fn.properties.validates_const_args_on_null;
+	return is_strict && !yaap::core::BoundFuncValidatesConstArgsOnNull(cast->bound_fn);
 }
 
 static bool
@@ -592,7 +593,7 @@ IsStrictNonValidatingFunction(const yaap::BoundFunctionExpression *fn) noexcept
 		: fn->bound_fn.properties.default_null_behavior;
 	const bool non_volatile = fn->bound_fn.properties.deterministic ||
 		(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) != 0;
-	return is_strict && non_volatile && !fn->bound_fn.properties.validates_const_args_on_null;
+	return is_strict && non_volatile && !yaap::core::BoundFuncValidatesConstArgsOnNull(fn->bound_fn);
 }
 
 static bool

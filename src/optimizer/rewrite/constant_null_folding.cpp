@@ -35,7 +35,7 @@ IsNonVolatileFunction(const BoundFunctionExpression *fn)
 bool
 MayValidateConstArgOnNull(const BoundFunctionExpression *fn)
 {
-	if (!fn || !fn->bound_fn.IsValid() || !fn->bound_fn.properties.validates_const_args_on_null)
+	if (!fn || !fn->bound_fn.IsValid() || !core::BoundFuncValidatesConstArgsOnNull(fn->bound_fn))
 		return false;
 	auto unwrap_const = [](const Expression *e) -> const BoundConstantExpression * {
 		while (e && e->type == ExpressionType::BOUND_CAST)

@@ -84,7 +84,25 @@ TestSqlsmithArchitecturalRemediation20261214()
 		yaap::FoldConstantNullExpr(throw_case_ptr, /*in_filter_truth_context=*/false);
 		assert(throw_case_ptr->type == yaap::ExpressionType::BOUND_CASE);
 
-		/* validates_const_args_on_null preservation vs NULL-only folding */
+		/* HostRuntimeBridge::HostFuncValidatesConstArgsOnNull preservation vs NULL-only folding */
+		struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
+			std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
+				const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
+				const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
+			bool HostFuncValidatesConstArgsOnNull(
+				const uint8_t *payload, uint32_t len) const noexcept override
+			{
+				return payload != nullptr && len > 0 && payload[0] != 0;
+			}
+		};
+		const MockProsupportBridge mock_bridge;
+		const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
+		yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
+		struct BridgeRestore {
+			const yaap::core::HostRuntimeBridge *prev;
+			~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
+		} restore_bridge{prev_bridge};
+
 		BoundFunction support_fn;
 		support_fn.provider = FunctionProviderKind::HOST_ADAPTER;
 		support_fn.host_payload = {1};
@@ -93,7 +111,6 @@ TestSqlsmithArchitecturalRemediation20261214()
 		support_fn.signature.return_type = LogicalType::Varchar();
 		support_fn.properties.deterministic = true;
 		support_fn.properties.default_null_behavior = true;
-		support_fn.properties.validates_const_args_on_null = true;
 
 		auto fn_with_const = std::make_unique<yaap::BoundFunctionExpression>("interval");
 		fn_with_const->return_type = LogicalType::Varchar();

@@ -1,5 +1,6 @@
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
+#include "functions/host_runtime_bridge.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -1134,7 +1135,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 				if (fn->bound_fn.provider == FunctionProviderKind::HOST_ADAPTER &&
 					fn->bound_fn.properties.leakproof &&
 					!fn->bound_fn.properties.can_throw_on_active_row &&
-					!fn->bound_fn.properties.validates_const_args_on_null)
+					!BoundFuncValidatesConstArgsOnNull(fn->bound_fn))
 				{
 					for (const auto &ch : fn->children)
 						if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))

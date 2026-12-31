@@ -426,7 +426,7 @@ void
 RegisterCastDecimalKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kCastIntToDec, "cast.int_to_dec", CastIntToDecFn, kPureThrow);
 	reg.RegisterKernel(NativeKernelId::kCastDecToInt, "cast.dec_to_int", CastDecToIntFn, kPureThrow);

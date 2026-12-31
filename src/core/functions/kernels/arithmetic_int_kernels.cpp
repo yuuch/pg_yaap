@@ -448,7 +448,7 @@ void
 RegisterArithmeticIntKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	/* SMALLINT (16-bit checked) */
 	reg.RegisterKernel(NativeKernelId::kAddI16Checked, "arith.add_i16_checked", IntCheckedBinaryFn<int16_t, PhysicalType::INT16, AddI16Op>, kPureThrow);

@@ -301,9 +301,9 @@ void
 RegisterCastFloatKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kPureNoThrow{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kCastIntToFloat, "cast.int_to_float", CastIntToFloatFn, kPureNoThrow);
 	reg.RegisterKernel(NativeKernelId::kCastFloatToInt, "cast.float_to_int", CastFloatToIntFn, kPureThrow);
