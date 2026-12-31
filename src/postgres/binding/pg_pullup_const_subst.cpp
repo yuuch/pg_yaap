@@ -8,20 +8,22 @@ namespace yaap::postgres {
 using namespace binder_detail;
 
 /*
- * PostgreSQL bind-time pulled-up subquery constant substitution.
+ * Bind-time pulled-up subquery constant substitution.
  *
- * Unlike relational optimizations (which live purely in src/optimizer/),
- * planner_hook receives a raw parse-tree Query* prior to standard_planner's
- * pull_up_subqueries + preprocess_expression pass. Substituting provably
- * immutable constants from non-nullable simple FROM subqueries at bind time
- * is strictly a PostgreSQL front-end boundary responsibility for two reasons:
- *   1. Dead-branch SubLink catalog ACL parity: short-circuiting unreachable
- *      BoolExpr / CaseExpr / CoalesceExpr / NullIfExpr branches before
- *      SS_process_sublinks avoids recording unreferenced catalog relations
- *      (e.g. pg_subscription under unprivileged roles) in referenced_relids_.
- *   2. Host-adapter constant folding: PostgreSQL eval_const_expressions folds
- *      arbitrary IMMUTABLE PG C functions over EXTERNAL types (ranges,
- *      geometric types, jsonb) that the zero-PG-header optimizer cannot call.
+ * The planner hook binds the raw parse tree before the host planner
+ * preprocesses it (constant folding and subquery pull-up). Substituting
+ * provably immutable constants from non-nullable simple FROM subqueries at
+ * bind time is a host front-end boundary responsibility for two reasons:
+ *   1. Dead-branch pruning for the documented Invariant #8 ACL exemption:
+ *      provably-unevaluated BoolExpr / CaseExpr / CoalesceExpr / NullIfExpr
+ *      branches are pruned before permission flattening, so only references
+ *      the query can actually execute are ACL-checked (e.g. an unprivileged
+ *      role reading pg_subscription inside a dead branch stays invisible,
+ *      matching the host's observable outcome; a dead branch never reads
+ *      data). See AGENTS.md Invariant #8 before changing this.
+ *   2. Host-adapter constant folding: immutable host C functions over
+ *      EXTERNAL types (ranges, geometric types, jsonb) can only be folded
+ *      here — the zero-PG-header optimizer cannot call them.
  */
 
 void
