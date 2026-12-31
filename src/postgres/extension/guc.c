@@ -480,7 +480,7 @@ pg_yaap_register_gucs(void)
 							 NULL);
 
 	DefineCustomStringVariable("pg_yaap.disabled_optimizers",
-							   "Comma-separated list of YAAP LogicalOptimizer pass names to skip ('all' disables all logical optimization passes).",
+							   "Comma-separated list of YAAP optimizer pass names to skip ('all' disables all optimization passes).",
 							   NULL,
 							   &pg_yaap_disabled_optimizers,
 							   "",
