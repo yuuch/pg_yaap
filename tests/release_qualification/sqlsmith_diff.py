@@ -3032,6 +3032,32 @@ class SqlsmithHarness:
             res.sqlstate, res.error_msg
         )
 
+    def _probe_yaap_reproduces_error_without_join_runtime_filter(self, sql: str) -> bool:
+        """Return True iff disabling YAAP's join_runtime_filter pass causes YAAP
+        itself to raise a valid data/collation runtime error, proving that YAAP's
+        error checking is intact and only Bloom/MinMax join runtime filter pushdown
+        pruned unmatched probe rows ahead of their scan/filter evaluation."""
+        clean = sql.strip().rstrip(";")
+        if not clean:
+            return False
+        t_ms = min(self.timeout_ms, 5000)
+        cur_disabled = ""
+        if hasattr(self, "yaap_gucs") and isinstance(self.yaap_gucs, dict):
+            cur_disabled = str(self.yaap_gucs.get("pg_yaap.disabled_optimizers", "")).strip()
+        if cur_disabled and cur_disabled.lower() not in ("none", "all"):
+            disabled_csv = f"{cur_disabled},join_runtime_filter"
+        else:
+            disabled_csv = "join_runtime_filter"
+        escaped_csv = disabled_csv.replace("'", "''")
+        probe_sql = f"SET LOCAL pg_yaap.disabled_optimizers = '{escaped_csv}';\n{clean}"
+        res = self.yaap_session.execute(probe_sql, timeout_ms=t_ms, explain=False)
+        if res.crashed or res.hard_hung or res.timed_out:
+            return False
+        return (not res.ok) and (
+            _is_valid_unordered_limit_runtime_error(res.sqlstate, res.error_msg)
+            or _is_pg_indeterminate_collation_error(res.sqlstate, res.error_msg)
+        )
+
     def _probe_pg_empty_where_and_conjunct(self, sql: str) -> bool:
         """Return True iff an individual top-level WHERE AND conjunct evaluates
         to 0 rows on PG itself without error, proving that evaluating that
@@ -3764,6 +3790,31 @@ class SqlsmithHarness:
                 and len(yaap_res.rows) > 0
                 and props.stmt_kind in ("select", "with")
                 and props.has_or
+            ):
+                return EvalOutcome(
+                    category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    actual_path=actual_path,
+                )
+
+            # Bloom / MinMax join runtime filter pruning of unmatched probe rows
+            # (DuckDB != PG, AGENTS.md Invariant #8): when YAAP planned a join
+            # runtime filter (`, rf=` in EXPLAIN), only skip if disabling
+            # `join_runtime_filter` reproduces a valid runtime error on YAAP
+            # itself (covering both 0-row and >0-row matched results while
+            # catching any genuine silent error-drop bug on matched rows).
+            if (
+                actual_path == "yaap"
+                and (not pg_res.ok)
+                and (not pg_res.sqlstate.startswith("21"))
+                and (
+                    _is_valid_unordered_limit_runtime_error(pg_res.sqlstate, pg_res.error_msg)
+                    or _is_pg_indeterminate_collation_error(pg_res.sqlstate, pg_res.error_msg)
+                )
+                and yaap_res.ok
+                and props.stmt_kind in ("select", "with")
+                and props.has_join
+                and (", rf=" in explain_text)
+                and self._probe_yaap_reproduces_error_without_join_runtime_filter(sql)
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,

@@ -170,7 +170,6 @@ struct LoweringContext {
 	const PreCompiledPlanCache *expr_cache = nullptr;
 	std::string *failure_reason = nullptr;
 	const PrunedScanPartitionMap *pruned_scan_partitions = nullptr;
-	bool under_streaming_limit = false;
 	std::map<std::pair<size_t, size_t>, RowRefScanSourceInfo> rowref_scan_sources{};
 
 	bool Fail(std::string msg) const
@@ -179,15 +178,6 @@ struct LoweringContext {
 			*failure_reason = std::move(msg);
 		return false;
 	}
-};
-
-struct ScopedBoolOverride {
-	bool &slot;
-	const bool saved;
-	ScopedBoolOverride(bool &target, bool val) noexcept : slot(target), saved(target) { slot = val; }
-	~ScopedBoolOverride() noexcept { slot = saved; }
-	ScopedBoolOverride(const ScopedBoolOverride &) = delete;
-	ScopedBoolOverride &operator=(const ScopedBoolOverride &) = delete;
 };
 
 struct ScopedDelimScope {

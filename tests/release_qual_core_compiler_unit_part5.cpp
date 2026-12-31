@@ -364,6 +364,139 @@ TestOptimizerCorrectnessAuditFixes()
 			const auto *topn = static_cast<const yaap::PhysicalTopN *>(phys.root.get());
 			assert(topn->dynamic_filter.kind == yaap::PhysicalTopNDynamicFilterKind::NONE);
 		}
+
+		/* (c) TopN HASH_AGG_PREFIX + scan pushdown ALLOWED on single-table SUM(SMALLINT) -> BIGINT
+		 *     (cannot overflow INT64 on a single PostgreSQL table), and HashJoin runtime filter
+		 *     ALLOWED across throwing probe filter (DuckDB != PG, AGENTS.md Invariant #8) unless
+		 *     enable_join_runtime_filters is disabled. */
+		{
+			auto i16_scan = std::make_unique<yaap::LogicalGet>(
+				yaap::TableIndex{1}, 12101u, "i16_topn_src");
+			i16_scan->SetBaseCardinality(100000);
+			i16_scan->estimated_cardinality = 100000;
+			i16_scan->output_names = {"g0", "v_i16"};
+			i16_scan->output_types = {
+				yaap::ColumnTypeInfo{LogicalType::Integer()},
+				yaap::ColumnTypeInfo{LogicalType::Smallint()}};
+			i16_scan->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+
+			const auto sum_i16_fn = AggregateRegistry::Instance().Resolve(
+				"sum", {LogicalType::Smallint()}, false, LogicalType::Bigint());
+			auto sum_i16_expr = std::make_unique<yaap::BoundAggregateExpression>(
+				"sum", sum_i16_fn, false, LogicalType::Bigint());
+			sum_i16_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+				"i16_topn_src", "v_i16", LogicalType::Smallint()));
+
+			auto agg_i16 = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{2}, yaap::TableIndex{3});
+			agg_i16->estimated_cardinality = 5000;
+			agg_i16->group_names = {"g0"};
+			agg_i16->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"i16_topn_src", "g0", LogicalType::Integer()));
+			agg_i16->aggregate_names = {"s"};
+			agg_i16->expressions.push_back(std::move(sum_i16_expr));
+			agg_i16->children.push_back(std::move(i16_scan));
+
+			auto ord_i16 = std::make_unique<yaap::LogicalOrder>();
+			ord_i16->estimated_cardinality = 5000;
+			ord_i16->orders.push_back(yaap::OrderByNode{
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+					"grp", "g0", LogicalType::Integer()),
+				true, false});
+			ord_i16->children.push_back(std::move(agg_i16));
+
+			auto lim_i16 = std::make_unique<yaap::LogicalLimit>();
+			lim_i16->estimated_cardinality = 5;
+			lim_i16->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(5, "5"));
+			lim_i16->children.push_back(std::move(ord_i16));
+
+			yaap::PhysicalPlanner pp;
+			auto phys_i16 = pp.CreatePlan(std::move(lim_i16), nullptr);
+			assert(phys_i16 && phys_i16.root->type == yaap::PhysicalOperatorType::TOP_N);
+			const auto *topn_i16 = static_cast<const yaap::PhysicalTopN *>(phys_i16.root.get());
+			assert(topn_i16->dynamic_filter.kind == yaap::PhysicalTopNDynamicFilterKind::HASH_AGG_PREFIX);
+			assert(topn_i16->dynamic_filter.has_scan_pushdown);
+
+			auto build_hj_with_throwing_probe = [&]() {
+				auto probe_g = make_get(1, "hj_probe", 2, 100000);
+				auto probe_flt = std::make_unique<yaap::LogicalFilter>();
+				probe_flt->estimated_cardinality = 50000;
+				probe_flt->expressions.push_back(make_checked_div_filter(1, 1));
+				probe_flt->children.push_back(std::move(probe_g));
+
+				auto build_g = make_get(2, "hj_build", 1, 16);
+				auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+				ij->estimated_cardinality = 16;
+				ij->conditions.push_back(make_native_eq(1, 0, 2, 0));
+				ij->children.push_back(std::move(probe_flt));
+				ij->children.push_back(std::move(build_g));
+				return ij;
+			};
+
+			auto phys_rf_on = pp.CreatePlan(
+				build_hj_with_throwing_probe(), nullptr, {}, /*verify_plan=*/true, /*enable_join_runtime_filters=*/true);
+			assert(phys_rf_on && phys_rf_on.root->type == yaap::PhysicalOperatorType::HASH_JOIN);
+			const auto *hj_on = static_cast<const yaap::PhysicalHashJoin *>(phys_rf_on.root.get());
+			assert(hj_on->runtime_filters.size() == 1);
+
+			auto phys_rf_off = pp.CreatePlan(
+				build_hj_with_throwing_probe(), nullptr, {}, /*verify_plan=*/true, /*enable_join_runtime_filters=*/false);
+			assert(phys_rf_off && phys_rf_off.root->type == yaap::PhysicalOperatorType::HASH_JOIN);
+			const auto *hj_off = static_cast<const yaap::PhysicalHashJoin *>(phys_rf_off.root.get());
+			assert(hj_off->runtime_filters.empty());
+
+			/* Also verify that a 1-row outer HASH_JOIN build pipeline does NOT serialize or
+			 * gate an independent inner HASH_JOIN build pipeline inside the probe subtree. */
+			auto p_outer = make_get(10, "p_base", 1, 10000);
+			auto b_inner = make_get(11, "b_inner", 1, 64);
+			auto ij_inner = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij_inner->estimated_cardinality = 1000;
+			ij_inner->conditions.push_back(make_native_eq(10, 0, 11, 0));
+			ij_inner->children.push_back(std::move(p_outer));
+			ij_inner->children.push_back(std::move(b_inner));
+
+			auto b_outer_one = make_get(12, "b_singleton", 1, 1);
+			auto ij_outer = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij_outer->estimated_cardinality = 16;
+			ij_outer->conditions.push_back(make_native_eq(10, 0, 12, 0));
+			ij_outer->children.push_back(std::move(ij_inner));
+			ij_outer->children.push_back(std::move(b_outer_one));
+
+			pg_yaap::OptimizerPlanBundle hj_chain_bundle;
+			hj_chain_bundle.physical_plan = pp.CreatePlan(
+				std::move(ij_outer), nullptr, {}, /*verify_plan=*/true);
+			assert(hj_chain_bundle.physical_plan);
+			std::vector<RuntimeParamSpec> pspecs;
+			auto frozen_chain = pg_yaap::CompileOptimizerPlan(hj_chain_bundle, nullptr, pspecs);
+			assert(!frozen_chain.empty());
+			const void *chain_base = frozen_chain.data();
+			const uint32_t chain_bytes = frozen_chain.size();
+			const auto *chain_hdr = frozen_chain.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+			const auto chain_pipes = chain_hdr->pipelines.ResolveSpan(chain_base, chain_bytes);
+			const auto chain_stages = chain_hdr->stages.ResolveSpan(chain_base, chain_bytes);
+			int32_t inner_build_pid = -1;
+			int32_t outer_build_pid = -1;
+			for (const auto &ps : chain_pipes)
+			{
+				const auto &src = chain_stages[ps.stage_offset];
+				const auto &snk = chain_stages[ps.stage_offset + ps.stage_count - 1u];
+				if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				    snk.kind == pg_yaap::pipeline::OpKind::HASH_JOIN)
+				{
+					if (src.body.seq_scan.relid == 12011u)
+						inner_build_pid = ps.pipeline_id;
+					else if (src.body.seq_scan.relid == 12012u)
+						outer_build_pid = ps.pipeline_id;
+				}
+			}
+			assert(inner_build_pid >= 0 && outer_build_pid >= 0 && inner_build_pid != outer_build_pid);
+			const auto &inner_ps = chain_pipes[static_cast<uint32_t>(inner_build_pid)];
+			assert(inner_ps.depends_on.count == 0);
+			assert(inner_ps.gate_channels.count == 0);
+		}
 	}
 
 	/* 4. Finding 6: Custom HOST_ADAPTER operators ("=", "<") must NOT trigger native

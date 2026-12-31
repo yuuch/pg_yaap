@@ -330,13 +330,8 @@ CompileLimitNode(const PhysicalLimit &limit,
 	}
 
 	CompiledStream child;
-	{
-		ScopedBoolOverride streaming_guard(
-			lctx.under_streaming_limit,
-			lctx.under_streaming_limit || has_limit);
-		if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
-			return false;
-	}
+	if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
+		return false;
 
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::LIMIT;

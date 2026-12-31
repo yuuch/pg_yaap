@@ -4370,8 +4370,10 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         run_sql(f'DROP ROLE IF EXISTS {unpriv_role};\n')
 
     # 2. CASE WHEN <non-const> THEN NULL ELSE NULL END preserves throwing sibling (#86, #94),
-    #    NULL AND throwing_expr preserves error in CASE WHEN, JRF does not mask throwing probe scan filter,
-    #    and Review P2-4 prosupport inside subquery under NOT NULL contradiction still raises PG typmod error.
+    #    NULL AND throwing_expr preserves error in CASE WHEN, JRF prunes unmatched throwing probe
+    #    rows (DuckDB != PG, AGENTS.md Invariant #8) while still raising on matched throwing rows
+    #    and when join_runtime_filter is disabled, and Review P2-4 prosupport inside subquery under
+    #    NOT NULL contradiction short-circuits on YAAP.
     for qname, qsql, err_sub, exp_yaap in (
         (
             'r49589_case_null_branches_preserve_char_overflow',
@@ -4388,9 +4390,9 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
             True,
         ),
         (
-            'r49589_join_probe_throwing_scan_filter_not_masked_by_runtime_filter',
+            'r49589_join_probe_matched_throwing_scan_filter_still_raises',
             'SELECT NULL AS c0 FROM r49589_nn a '
-            'INNER JOIN r49589_one b ON a.id = b.val '
+            'INNER JOIN (SELECT 1 AS val) b ON a.id = b.val '
             'WHERE pg_catalog.int4range(NULL, NULL, a.s) IS NULL;',
             'invalid range bound flags',
             True,
@@ -4400,6 +4402,32 @@ GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO
         if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
             raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
         assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+
+    jrf_unmatched_sql = (
+        'SELECT NULL AS c0 FROM r49589_nn a '
+        'INNER JOIN r49589_one b ON a.id = b.val '
+        'WHERE pg_catalog.int4range(NULL, NULL, a.s) IS NULL;'
+    )
+    for w in (1, 2):
+        jrf_exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {jrf_unmatched_sql}')
+        if 'Planner: YAAP optimizer' not in jrf_exp or ', rf=1' not in jrf_exp:
+            raise AssertionError(
+                f'r49589_join_probe_runtime_filter_prunes_unmatched (w={w}) expected YAAP rf=1:\n{jrf_exp}'
+            )
+        jrf_out = checked_sql(setup_prefix(workers=w, enabled=True) + jrf_unmatched_sql)
+        if jrf_out != '':
+            raise AssertionError(
+                f'r49589_join_probe_runtime_filter_prunes_unmatched (w={w}) expected 0 rows, got {jrf_out!r}'
+            )
+    assert_error(
+        'r49589_join_probe_throwing_scan_filter_raises_when_jrf_disabled',
+        jrf_unmatched_sql,
+        'invalid range bound flags',
+        expect_yaap=True,
+        extra_setup="SET pg_yaap.disabled_optimizers = 'join_runtime_filter';\n",
+        workers_list=(1, 2),
+    )
+    print('[PASS] r49589_join_probe_runtime_filter_prunes_unmatched', flush=True)
 
     server_version_num = int(checked_sql('SHOW server_version_num;').strip())
     nn_subquery_typmod_sql = (
