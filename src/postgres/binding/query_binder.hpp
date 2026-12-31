@@ -57,7 +57,6 @@ struct BinderSharedState {
 	std::vector<uint32_t> referenced_relids;
 	std::vector<uint32_t> extra_func_acls;
 	bool uses_temp_table = false;
-	bool saw_host_adapter = false;
 	int expr_depth = 0;
 	int query_depth = 0;
 	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
@@ -105,8 +104,6 @@ public:
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return shared_state_->referenced_relids; }
 	const std::vector<uint32_t> &ExtraFuncAcls() const noexcept { return shared_state_->extra_func_acls; }
 	bool UsesTempTable() const noexcept { return shared_state_->uses_temp_table; }
-	bool SawHostAdapterBound() const noexcept { return shared_state_->saw_host_adapter; }
-	void NoteHostAdapterBound() noexcept { shared_state_->saw_host_adapter = true; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
 	void CollectOuterScopeTables(std::set<size_t> &out) const;
 

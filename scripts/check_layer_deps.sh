@@ -642,11 +642,10 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and plan_time_validator.cpp" \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp)" \
   '\beval_const_expressions\s*\(' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/binding/pg_query_readonly.hpp' \
-  --glob '!src/postgres/binding/plan_time_validator.cpp' \
   src/
 
 check_zero_matches \
@@ -674,9 +673,15 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   src/
 
+check_zero_matches \
+  "Retired post-bind full-Query eval_const_expressions replay (pg_yaap_verify_plan_time_const_eval) must not be reintroduced" \
+  '\b(pg_yaap_verify_plan_time_const_eval|pg_yaap_eval_const_jointree_quals|pg_yaap_verify_const_eval_walker)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
+
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
-  local max_lines=350
+  local max_lines=220
   local line_count
   line_count="$(wc -l < "${target}" | tr -d ' ')"
   if [[ "${line_count}" -gt "${max_lines}" ]]; then

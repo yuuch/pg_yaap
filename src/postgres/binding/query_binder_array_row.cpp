@@ -471,7 +471,6 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		if (provol != PROVOLATILE_IMMUTABLE)
 			env_deps |= yaap::core::kFuncEnvDepSessionGuc;
 
-		NoteHostAdapterBound();
 		const std::string fname = saop->useOr ? ("scalar_array_any:" + opname) : ("scalar_array_all:" + opname);
 		BoundFunction bf;
 		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
@@ -605,7 +604,6 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		hdr.typalign = typalign;
 		hdr.return_codec = ret_bind.codec;
 
-		NoteHostAdapterBound();
 		BoundFunction bf;
 		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
 		bf.native_kernel_id = NativeKernelId::kNone;

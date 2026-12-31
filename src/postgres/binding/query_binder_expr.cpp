@@ -558,10 +558,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
 			return inner;
 		}
-		auto cast_res = FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
-		if (cast_res && yaap::ExprUsesHostAdapterFunction(cast_res.get()))
-			NoteHostAdapterBound();
-		return cast_res;
+		return FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
 	}
 
 	if (IsA(pg_expr, CoerceViaIO))
@@ -573,15 +570,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const Oid src_oid = coercion->arg ? SafeExprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
 		const int32 src_tm = coercion->arg ? SafeExprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
 		const Oid src_coll = coercion->arg ? SafeExprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
-		auto cio_res = FunctionBinder::BindCoerceViaIO(
+		return FunctionBinder::BindCoerceViaIO(
 			std::move(inner),
 			static_cast<uint32_t>(src_oid), src_tm, static_cast<uint32_t>(src_coll),
 			static_cast<uint32_t>(coercion->resulttype), -1,
 			static_cast<uint32_t>(coercion->resultcollid),
 			type_registry_);
-		if (cio_res && yaap::ExprUsesHostAdapterFunction(cio_res.get()))
-			NoteHostAdapterBound();
-		return cio_res;
 	}
 
 	if (IsA(pg_expr, CoerceToDomain))

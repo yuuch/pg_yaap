@@ -199,7 +199,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			translated_args.push_back(std::move(arg));
 		}
 
-		auto bound_func_expr = FunctionBinder::BindFuncExpr(
+		return FunctionBinder::BindFuncExpr(
 			static_cast<uint32_t>(func->funcid),
 			static_cast<uint32_t>(func->funcresulttype),
 			SafeExprTypmod(pg_expr),
@@ -208,14 +208,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			std::move(translated_args),
 			type_registry_,
 			static_cast<bool>(func->funcvariadic));
-		if (bound_func_expr &&
-			bound_func_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
-			static_cast<const yaap::BoundFunctionExpression *>(bound_func_expr.get())->bound_fn.provider ==
-				yaap::core::FunctionProviderKind::HOST_ADAPTER)
-		{
-			NoteHostAdapterBound();
-		}
-		return bound_func_expr;
 	}
 
 	if (IsA(pg_expr, OpExpr))
@@ -237,7 +229,7 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			args.push_back(std::move(arg));
 		}
 
-		auto bound_op_expr = FunctionBinder::BindOpExpr(
+		return FunctionBinder::BindOpExpr(
 			op_name.c_str(),
 			static_cast<uint32_t>(opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
@@ -246,14 +238,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 			static_cast<uint32_t>(op->inputcollid),
 			std::move(args),
 			type_registry_);
-		if (bound_op_expr &&
-			bound_op_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
-			static_cast<const yaap::BoundFunctionExpression *>(bound_op_expr.get())->bound_fn.provider ==
-				yaap::core::FunctionProviderKind::HOST_ADAPTER)
-		{
-			NoteHostAdapterBound();
-		}
-		return bound_op_expr;
 	}
 
 	if (IsA(pg_expr, DistinctExpr))
