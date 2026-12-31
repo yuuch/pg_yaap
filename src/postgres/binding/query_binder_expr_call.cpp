@@ -350,6 +350,11 @@ struct ProsupportSimplifyDepthGuard {
 	~ProsupportSimplifyDepthGuard() noexcept { --tls_prosupport_simplify_depth; }
 };
 
+/*
+ * Safety invariant (AGENTS.md #7): Must ONLY be called inside a
+ * RunInPgPlannerSandbox callback (pure C/POD frames), so PG_RE_THROW()
+ * on cancel/shutdown/OOM never unwinds across live C++ destructors.
+ */
 static ::Node *
 TryEvalConstArgForProsupport(::Node *raw_arg)
 {
@@ -478,9 +483,8 @@ TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
 
 
 std::unique_ptr<yaap::Expression>
-QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ctx)
+QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr)
 {
-	(void) in_filter_truth_ctx;
 	if (IsA(pg_expr, FuncExpr))
 	{
 		FuncExpr *func = reinterpret_cast<FuncExpr *>(pg_expr);

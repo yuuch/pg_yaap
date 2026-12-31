@@ -54,6 +54,7 @@ from .common import (
     git_commit_sha,
     has_yaap_engine_error_marker,
     write_json_report,
+    yaap_explain_root_is_empty,
 )
 from .corpus.deterministic_corpus import CORPUS_SCHEMA_SQL
 from .minimize_sql import ALL_OPTIMIZER_PASSES
@@ -675,19 +676,7 @@ def _is_case_guarding_indet_collation_err(props: "SqlProperties", error_msg: str
 
 
 def _yaap_explain_root_is_empty(explain_text: str) -> bool:
-    """Return True only when the YAAP physical plan's root operator itself is
-    statically empty (`EMPTY_RESULT` or `[rows=0,`), never matching an inner
-    child node such as `LIMIT [rows=0, cols=1, has_offset=true]`."""
-    marker = "YAAP Physical Plan:"
-    idx = explain_text.find(marker)
-    if idx < 0:
-        return False
-    for line in explain_text[idx + len(marker) :].splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        return "EMPTY_RESULT" in stripped or "[rows=0," in stripped
-    return False
+    return yaap_explain_root_is_empty(explain_text)
 
 
 def _has_nullif_self_arg(tokens: list[tuple[str, str]]) -> bool:

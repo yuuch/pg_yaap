@@ -756,6 +756,22 @@ def has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
 
 
+def yaap_explain_root_is_empty(explain_text: str) -> bool:
+    """Return True only when the YAAP physical plan's root operator itself is
+    statically empty (`EMPTY_RESULT` or `[rows=0,`), never matching an inner
+    child node such as `LIMIT [rows=0, cols=1, has_offset=true]`."""
+    marker = "YAAP Physical Plan:"
+    idx = explain_text.find(marker)
+    if idx < 0:
+        return False
+    for line in explain_text[idx + len(marker) :].splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        return "EMPTY_RESULT" in stripped or "[rows=0," in stripped
+    return False
+
+
 def is_valid_invariant8_eval_order_error(sqlstate: str, error_msg: str) -> bool:
     """Return True for non-internal SQL data/cast/syntax/collation/cardinality errors
     that can legitimately differ across evaluation orders (AGENTS.md Invariant #8).
@@ -776,4 +792,4 @@ def is_valid_invariant8_eval_order_error(sqlstate: str, error_msg: str) -> bool:
         return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS)
     if sqlstate == "XX000":
         return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS)
-    return sqlstate in {"3D000", "3F000", "42P01", "42704", "55000"}
+    return sqlstate in {"3D000", "3F000", "42602", "42P01", "42704", "55000"}

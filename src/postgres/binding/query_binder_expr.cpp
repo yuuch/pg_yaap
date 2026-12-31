@@ -4,7 +4,6 @@
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"
-#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/prosupport_validator.hpp"
 
@@ -468,7 +467,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		IsA(pg_expr, ArrayExpr) ||
 		IsA(pg_expr, RowCompareExpr))
 	{
-		return BindCallableOrOperatorExpr(pg_expr, in_filter_truth_ctx);
+		return BindCallableOrOperatorExpr(pg_expr);
 	}
 
 	if (IsA(pg_expr, BoolExpr))

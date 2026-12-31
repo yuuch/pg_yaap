@@ -20,6 +20,11 @@ ForceSubtreeScansEmpty(LogicalOperator *op, bool preserve_limit_barrier)
 		get->filters.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
 		return;
 	}
+	if (!preserve_limit_barrier && op->type == LogicalOperatorType::LOGICAL_VALUES)
+	{
+		static_cast<LogicalValues *>(op)->rows.clear();
+		return;
+	}
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
 		(!preserve_limit_barrier || IsSubtreeStaticallyEmpty(op)))
 	{
@@ -44,7 +49,22 @@ ForceSubtreeScansEmpty(LogicalOperator *op, bool preserve_limit_barrier)
 		}
 	}
 	for (auto &ch : op->children)
+	{
+		if (!preserve_limit_barrier && ch &&
+			ch->type == LogicalOperatorType::LOGICAL_DUMMY &&
+			op->type != LogicalOperatorType::LOGICAL_FILTER)
+		{
+			auto false_filter = std::make_unique<LogicalFilter>();
+			false_filter->estimated_cardinality = 0;
+			false_filter->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+			ch->estimated_cardinality = 0;
+			false_filter->children.push_back(std::move(ch));
+			ch = std::move(false_filter);
+			continue;
+		}
 		ForceSubtreeScansEmpty(ch.get(), preserve_limit_barrier);
+	}
 }
 
 void

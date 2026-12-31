@@ -2569,6 +2569,74 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         )
         self.assertEqual(res_rt_empty.status, STATUS_YAAP_PASS)
 
+        # Child node with [rows=0, under non-empty root must NOT count as yaap_root_empty.
+        c_child_zero = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=True,
+            yaap_exp_txt=(
+                "Planner: YAAP optimizer\nYAAP Physical Plan:\n"
+                "PROJECTION [rows=8, cols=1]\n"
+                "`- LIMIT [rows=0, cols=1, has_offset=true]"
+            ),
+        )
+        res_child_zero = run_diff_case(
+            c_child_zero,  # type: ignore[arg-type]
+            DiffCase("c5", "cat", "SELECT 1 FROM one_t WHERE a > 0 AND 1 / b = 1"),
+        )
+        self.assertEqual(res_child_zero.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        # Plain JOIN with PG runtime 22012 and non-empty YAAP root must fail; 42602 passes.
+        c_join_22012 = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=True,
+        )
+        res_join_22012 = run_diff_case(
+            c_join_22012,  # type: ignore[arg-type]
+            DiffCase("c6", "cat", "SELECT 1 FROM a JOIN b ON a.id = b.id WHERE 1 / b.x = 1"),
+        )
+        self.assertEqual(res_join_22012.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        c_join_42602 = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=False, stderr="ERROR: invalid name syntax", sqlstate="42602"),
+            yaap_out=QueryOutcome(ok=True, rows=[]),
+            pg_exp_ok=True,
+        )
+        res_join_42602 = run_diff_case(
+            c_join_42602,  # type: ignore[arg-type]
+            DiffCase("c7", "cat", "SELECT 1 FROM a JOIN b ON a.id = b.id WHERE has_column_privilege(a.s, 1, b.s)"),
+        )
+        self.assertEqual(res_join_42602.status, STATUS_YAAP_PASS)
+
+        # 4c: Single-table 0-row PG vs YAAP 22012 and plain-JOIN 21000 must fail;
+        # subquery 21000 without CASE passes.
+        c_single_4c = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=True, rows=[]),
+            yaap_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+        )
+        res_single_4c = run_diff_case(
+            c_single_4c,  # type: ignore[arg-type]
+            DiffCase("c8", "cat", "SELECT 1 / x FROM one_t WHERE x > 999"),
+        )
+        self.assertEqual(res_single_4c.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        c_join_21000 = FakeDiffCluster(
+            pg_out=QueryOutcome(ok=True, rows=[]),
+            yaap_out=QueryOutcome(ok=False, stderr="ERROR: more than one row", sqlstate="21000"),
+        )
+        res_join_21000 = run_diff_case(
+            c_join_21000,  # type: ignore[arg-type]
+            DiffCase("c9", "cat", "SELECT 1 FROM a JOIN b ON a.id = b.id"),
+        )
+        self.assertEqual(res_join_21000.status, STATUS_YAAP_ERROR_MISMATCH)
+
+        res_subq_21000 = run_diff_case(
+            c_join_21000,  # type: ignore[arg-type]
+            DiffCase("c10", "cat", "SELECT id FROM one_t WHERE id > 999 AND (SELECT id FROM chunk_2048) > 0"),
+        )
+        self.assertEqual(res_subq_21000.status, STATUS_YAAP_PASS)
+
     def test_truncated_order_by_count_error_still_checks_prefix(self) -> None:
         sql = "SELECT id FROM rq.big_t ORDER BY id"
         pg_rows = [("1",), ("2",)]
