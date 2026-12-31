@@ -370,8 +370,8 @@ std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
 struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
-	std::string semantic_key;
-	std::string raw_semantic_key;
+	BinderExprKey semantic_key;
+	BinderExprKey raw_semantic_key;
 	std::string table_name;
 	bool has_source_binding = false;
 	bool not_null = false;
@@ -419,7 +419,6 @@ std::unique_ptr<yaap::Expression> CastOrAdoptType(
     const LogicalType &target,
     TypeRegistry &reg);
 bool ExpressionContainsSubquery(const yaap::Expression *expr);
-std::string ExpressionSemanticKey(yaap::Expression *expression);
 std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
                                     const LogicalType &pg_bound_ret,

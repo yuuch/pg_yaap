@@ -24,7 +24,7 @@ MakeProducedOutput(yaap::ColumnBinding binding,
 	ProducedOutput output;
 	output.binding = binding;
 	output.name = std::move(name);
-	output.semantic_key = source_expression != nullptr ? ExpressionSemanticKey(source_expression) : std::string();
+	output.semantic_key = MakeBinderExprKey(source_expression);
 	output.table_name = std::move(table_name);
 	output.logical_type = lt;
 	if (source_expression != nullptr)
@@ -63,7 +63,7 @@ MergeRewrittenColumnType(const LogicalType &produced_lt, const LogicalType &expr
 	return produced_lt;
 }
 
-const std::vector<std::string> *
+const std::vector<BinderExprKey> *
 FindOutputSemanticKeys(const BinderSharedState *state, size_t table_index)
 {
 	if (state == nullptr)
@@ -72,7 +72,7 @@ FindOutputSemanticKeys(const BinderSharedState *state, size_t table_index)
 	return it != state->output_semantic_keys.end() ? &it->second : nullptr;
 }
 
-const std::vector<std::string> *
+const std::vector<BinderExprKey> *
 FindRawGroupKeys(const BinderSharedState *state, size_t group_index)
 {
 	if (state == nullptr)
@@ -81,7 +81,7 @@ FindRawGroupKeys(const BinderSharedState *state, size_t group_index)
 	return it != state->raw_group_keys.end() ? &it->second : nullptr;
 }
 
-const std::vector<std::string> *
+const std::vector<BinderExprKey> *
 FindRawAggregateKeys(const BinderSharedState *state, size_t aggregate_index)
 {
 	if (state == nullptr)
@@ -101,8 +101,7 @@ FindWindowSemanticKeys(const BinderSharedState *state, size_t table_index)
 
 std::unique_ptr<yaap::Expression>
 TryRewriteToProducedOutput(yaap::LogicalOperator *input,
-						   yaap::Expression *expression,
-						   const std::string &fingerprint,
+						   const yaap::Expression *expression,
 						   const BinderSharedState *state)
 {
 	if (input == nullptr || expression == nullptr)
@@ -125,7 +124,7 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 	const ProducedOutput *matched_output = nullptr;
 	if (expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
 	{
-		auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
+		auto *column = static_cast<const yaap::BoundColumnRefExpression *>(expression);
 		matched_output = find_unique([&](const ProducedOutput &output) {
 			return SameBinding(output.binding, column->binding);
 		});
@@ -139,8 +138,8 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 	if (matched_output == nullptr)
 	{
 		matched_output = find_unique([&](const ProducedOutput &output) {
-			return (!output.semantic_key.empty() && output.semantic_key == fingerprint) ||
-				   (!output.raw_semantic_key.empty() && output.raw_semantic_key == fingerprint);
+			return (output.semantic_key && BinderExprKeysEqual(output.semantic_key.get(), expression)) ||
+				   (output.raw_semantic_key && BinderExprKeysEqual(output.raw_semantic_key.get(), expression));
 		});
 	}
 	if (matched_output == nullptr)
@@ -205,8 +204,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
 					source);
-				if (proj_keys != nullptr && idx < proj_keys->size() &&
-					!(*proj_keys)[idx].empty())
+				if (proj_keys != nullptr && idx < proj_keys->size() && (*proj_keys)[idx])
 				{
 					out.raw_semantic_key = (*proj_keys)[idx];
 				}
@@ -231,7 +229,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
 					source);
-				if (group_keys != nullptr && idx < group_keys->size() && !(*group_keys)[idx].empty())
+				if (group_keys != nullptr && idx < group_keys->size() && (*group_keys)[idx])
 					out.raw_semantic_key = (*group_keys)[idx];
 				outputs.push_back(std::move(out));
 			}
@@ -247,7 +245,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
 					source);
-				if (agg_keys != nullptr && idx < agg_keys->size() && !(*agg_keys)[idx].empty())
+				if (agg_keys != nullptr && idx < agg_keys->size() && (*agg_keys)[idx])
 					out.raw_semantic_key = (*agg_keys)[idx];
 				outputs.push_back(std::move(out));
 			}
@@ -278,7 +276,7 @@ CollectProducedOutputs(yaap::LogicalOperator *input,
 				}
 				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}}, "setop", setop->output_names[idx], lt);
-				if (setop_keys != nullptr && idx < setop_keys->size() && !(*setop_keys)[idx].empty())
+				if (setop_keys != nullptr && idx < setop_keys->size() && (*setop_keys)[idx])
 					out.semantic_key = (*setop_keys)[idx];
 				outputs.push_back(std::move(out));
 			}
@@ -474,184 +472,6 @@ CollectOutputTables(yaap::LogicalOperator *op, std::set<size_t> &table_indexes)
 }
 
 std::string
-ExpressionSemanticKey(yaap::Expression *expression)
-{
-	if (!expression)
-		return "<null>";
-
-	std::stringstream ss;
-	switch (expression->type)
-	{
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-		{
-			auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
-			ss << "col:" << column->binding.table_index.index << "."
-			   << column->binding.column_index.index << ":"
-			   << column->table_name << "." << column->column_name;
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CONSTANT:
-		{
-			auto *constant = static_cast<yaap::BoundConstantExpression *>(expression);
-			ss << "const:" << constant->return_type.ToString()
-			   << ":" << constant->return_type.collation_tag
-			   << ":" << static_cast<unsigned>(constant->return_type.flags)
-			   << ":" << (constant->IsNull() ? "NULL" : constant->Text());
-			break;
-		}
-		case yaap::ExpressionType::BOUND_SQL_VALUE:
-		{
-			auto *sv = static_cast<yaap::BoundSqlValueExpression *>(expression);
-			ss << "sqlval:" << sv->name;
-			break;
-		}
-		case yaap::ExpressionType::BOUND_PARAM:
-		{
-			auto *p = static_cast<yaap::BoundParamExpression *>(expression);
-			ss << (p->IsSublink() ? "sublink_param:" : "param:") << p->param_id;
-			break;
-		}
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression);
-			ss << "fn:" << function->function_name
-			   << ":" << function->return_type.ToString()
-			   << ":" << function->return_type.collation_tag
-			   << ":" << static_cast<unsigned>(function->return_type.flags)
-			   << ":w" << function->winref
-			   << ":k" << static_cast<uint16_t>(function->bound_fn.native_kernel_id)
-			   << ":bd(" << function->bound_fn.bind_data.i64
-			   << "," << function->bound_fn.bind_data.i32
-			   << "," << static_cast<unsigned>(function->bound_fn.bind_data.sub_op)
-			   << "," << static_cast<unsigned>(function->bound_fn.bind_data.flags) << ")";
-			if (!function->bound_fn.host_payload.empty())
-			{
-				static constexpr char kHex[] = "0123456789abcdef";
-				ss << ":hp";
-				for (uint8_t b : function->bound_fn.host_payload)
-				{
-					ss << kHex[b >> 4] << kHex[b & 0x0Fu];
-				}
-			}
-			ss << "(";
-			for (size_t i = 0; i < function->children.size(); ++i)
-			{
-				if (i > 0) ss << ",";
-				ss << ExpressionSemanticKey(function->children[i].get());
-			}
-			ss << ")";
-			if (function->filter_expr)
-				ss << " filter(" << ExpressionSemanticKey(function->filter_expr.get()) << ")";
-			break;
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			auto *aggregate = static_cast<yaap::BoundAggregateExpression *>(expression);
-			ss << "agg:" << aggregate->function_name
-			   << (aggregate->is_distinct ? ":distinct" : ":all")
-			   << (aggregate->is_ordered_set ? ":ordset" : "")
-			   << (aggregate->distinct_keep_nulls ? ":keepnull" : "")
-			   << "(";
-			for (size_t i = 0; i < aggregate->children.size(); ++i)
-			{
-				if (i > 0) ss << ",";
-				ss << ExpressionSemanticKey(aggregate->children[i].get());
-			}
-			ss << ")";
-			if (aggregate->filter_expr)
-				ss << " filter(" << ExpressionSemanticKey(aggregate->filter_expr.get()) << ")";
-			if (!aggregate->order_by.empty())
-			{
-				ss << " order(";
-				for (size_t i = 0; i < aggregate->order_by.size(); ++i)
-				{
-					if (i > 0) ss << ",";
-					ss << ExpressionSemanticKey(aggregate->order_by[i].expr.get())
-					   << ":" << (aggregate->order_by[i].ascending ? "asc" : "desc")
-					   << ":" << (aggregate->order_by[i].nulls_first ? "nf" : "nl")
-					   << ":" << aggregate->order_by[i].collation_tag;
-				}
-				ss << ")";
-			}
-			if (!aggregate->direct_args.empty())
-			{
-				ss << " direct(";
-				for (size_t i = 0; i < aggregate->direct_args.size(); ++i)
-				{
-					if (i > 0) ss << ",";
-					ss << ExpressionSemanticKey(aggregate->direct_args[i].get());
-				}
-				ss << ")";
-			}
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-		{
-			auto *conjunction = static_cast<yaap::BoundConjunctionExpression *>(expression);
-			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-			for (size_t i = 0; i < conjunction->children.size(); ++i)
-			{
-				if (i > 0) ss << ",";
-				ss << ExpressionSemanticKey(conjunction->children[i].get());
-			}
-			ss << ")";
-			break;
-		}
-		case yaap::ExpressionType::BOUND_SUBQUERY:
-		{
-			auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression);
-			ss << "subquery:" << subquery->sublink_name
-			   << "[" << subquery->subplan_semantic_key << "](";
-			for (size_t i = 0; i < subquery->children.size(); ++i)
-			{
-				if (i > 0) ss << ",";
-				ss << ExpressionSemanticKey(subquery->children[i].get());
-			}
-			ss << ")";
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
-			ss << "case(";
-			for (size_t i = 0; i < c->case_checks.size(); ++i)
-			{
-				if (i > 0) ss << ",";
-				ss << "when(" << ExpressionSemanticKey(c->case_checks[i].when_expr.get())
-				   << "," << ExpressionSemanticKey(c->case_checks[i].then_expr.get()) << ")";
-			}
-			if (c->else_expr)
-				ss << ",else(" << ExpressionSemanticKey(c->else_expr.get()) << ")";
-			ss << ")";
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CAST:
-		{
-			auto *cast = static_cast<yaap::BoundCastExpression *>(expression);
-			ss << "cast:" << cast->return_type.ToString()
-			   << ":" << cast->return_type.collation_tag
-			   << ":" << static_cast<unsigned>(cast->return_type.flags)
-			   << "(" << ExpressionSemanticKey(cast->child.get()) << ")";
-			break;
-		}
-		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
-		{
-			auto *def = static_cast<BinderDeferredExpression *>(expression);
-			ss << "deferred:" << static_cast<unsigned>(def->kind) << ":" << (def->flag ? 1 : 0)
-			   << ":" << def->opfuncid << ":" << def->inputcollid << ":" << def->opname << ":" << def->row_cmptype << "(";
-			for (size_t i = 0; i < def->children.size(); ++i)
-				ss << (i > 0 ? "," : "") << ExpressionSemanticKey(def->children[i].get());
-			ss << ")";
-			break;
-		}
-		default:
-			ss << "opaque";
-			break;
-	}
-	return ss.str();
-}
-
-std::string
 DerivedColumnName(yaap::Expression *expression, size_t index)
 {
 	if (!expression)
@@ -775,7 +595,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 
 	if (eff_input != nullptr && ExprHasDynamicProducedRef(expression.get()))
 	{
-		const std::string raw_fp = ExpressionSemanticKey(expression.get());
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 		{
 			auto *setop = static_cast<yaap::LogicalSetOperation *>(eff_input);
@@ -784,7 +603,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			{
 				for (size_t idx = 0; idx < setop_keys->size() && idx < setop->output_names.size(); ++idx)
 				{
-					if (!(*setop_keys)[idx].empty() && (*setop_keys)[idx] == raw_fp)
+					if ((*setop_keys)[idx] && BinderExprKeysEqual((*setop_keys)[idx].get(), expression.get()))
 					{
 						return std::make_unique<yaap::BoundColumnRefExpression>(
 							yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
@@ -800,8 +619,9 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			const auto *agg_keys = FindRawAggregateKeys(state, agg->aggregate_index.index);
 			for (size_t idx = 0; idx < agg->groups.size(); ++idx)
 			{
-				if (ExpressionSemanticKey(agg->groups[idx].get()) == raw_fp ||
-					(group_keys != nullptr && idx < group_keys->size() && (*group_keys)[idx] == raw_fp))
+				if (BinderExprKeysEqual(agg->groups[idx].get(), expression.get()) ||
+					(group_keys != nullptr && idx < group_keys->size() && (*group_keys)[idx] &&
+					 BinderExprKeysEqual((*group_keys)[idx].get(), expression.get())))
 				{
 					auto *src = agg->groups[idx].get();
 					auto *src_ref = (src && src->type == yaap::ExpressionType::BOUND_COLUMN_REF)
@@ -818,8 +638,9 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			}
 			for (size_t idx = 0; idx < agg->expressions.size(); ++idx)
 			{
-				if (ExpressionSemanticKey(agg->expressions[idx].get()) == raw_fp ||
-					(agg_keys != nullptr && idx < agg_keys->size() && (*agg_keys)[idx] == raw_fp))
+				if (BinderExprKeysEqual(agg->expressions[idx].get(), expression.get()) ||
+					(agg_keys != nullptr && idx < agg_keys->size() && (*agg_keys)[idx] &&
+					 BinderExprKeysEqual((*agg_keys)[idx].get(), expression.get())))
 				{
 					auto *src = agg->expressions[idx].get();
 					const LogicalType lt = MergeRewrittenColumnType(
@@ -839,10 +660,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			const auto *proj_keys = FindOutputSemanticKeys(state, proj->table_index.index);
 			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 			{
-				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp ||
+				if (BinderExprKeysEqual(proj->expressions[idx].get(), expression.get()) ||
 					(proj_keys != nullptr && idx < proj_keys->size() &&
-					 !(*proj_keys)[idx].empty() &&
-					 (*proj_keys)[idx] == raw_fp))
+					 (*proj_keys)[idx] &&
+					 BinderExprKeysEqual((*proj_keys)[idx].get(), expression.get())))
 				{
 					auto *src = proj->expressions[idx].get();
 					const LogicalType lt = MergeRewrittenColumnType(
@@ -1028,8 +849,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				inspect_refs(e.get(), has_local, has_outer);
 				if (!has_local && has_outer)
 				{
-					const std::string fp = ExpressionSemanticKey(e.get());
-					if (auto rewritten = TryRewriteToProducedOutput(input, e.get(), fp, state))
+					if (auto rewritten = TryRewriteToProducedOutput(input, e.get(), state))
 					{
 						e = std::move(rewritten);
 						return;
@@ -1210,7 +1030,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 									  std::unique_ptr<yaap::Expression> expr) -> std::unique_ptr<yaap::Expression> {
 		if (!start_op || !expr)
 			return expr;
-		std::string fingerprint = ExpressionSemanticKey(expr.get());
 		yaap::LogicalOperator *cur_op = SkipTransparentOperators(start_op);
 		while (cur_op != nullptr)
 		{
@@ -1220,10 +1039,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				const auto *proj_keys = FindOutputSemanticKeys(state, proj->table_index.index);
 				for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 				{
-					if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint ||
+					if (BinderExprKeysEqual(proj->expressions[idx].get(), expr.get()) ||
 						(proj_keys != nullptr && idx < proj_keys->size() &&
-						 !(*proj_keys)[idx].empty() &&
-						 (*proj_keys)[idx] == fingerprint))
+						 (*proj_keys)[idx] &&
+						 BinderExprKeysEqual((*proj_keys)[idx].get(), expr.get())))
 					{
 						auto *src = proj->expressions[idx].get();
 						const LogicalType lt = MergeRewrittenColumnType(
@@ -1246,8 +1065,9 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				const auto *agg_keys = FindRawAggregateKeys(state, agg->aggregate_index.index);
 				for (size_t idx = 0; idx < agg->groups.size(); ++idx)
 				{
-					if (ExpressionSemanticKey(agg->groups[idx].get()) == fingerprint ||
-						(group_keys != nullptr && idx < group_keys->size() && (*group_keys)[idx] == fingerprint))
+					if (BinderExprKeysEqual(agg->groups[idx].get(), expr.get()) ||
+						(group_keys != nullptr && idx < group_keys->size() && (*group_keys)[idx] &&
+						 BinderExprKeysEqual((*group_keys)[idx].get(), expr.get())))
 					{
 						auto *src = agg->groups[idx].get();
 						auto *src_ref = (src && src->type == yaap::ExpressionType::BOUND_COLUMN_REF)
@@ -1264,8 +1084,9 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				}
 				for (size_t idx = 0; idx < agg->expressions.size(); ++idx)
 				{
-					if (ExpressionSemanticKey(agg->expressions[idx].get()) == fingerprint ||
-						(agg_keys != nullptr && idx < agg_keys->size() && (*agg_keys)[idx] == fingerprint))
+					if (BinderExprKeysEqual(agg->expressions[idx].get(), expr.get()) ||
+						(agg_keys != nullptr && idx < agg_keys->size() && (*agg_keys)[idx] &&
+						 BinderExprKeysEqual((*agg_keys)[idx].get(), expr.get())))
 					{
 						auto *src = agg->expressions[idx].get();
 						const LogicalType lt = MergeRewrittenColumnType(
@@ -1285,15 +1106,12 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			{
 				auto expr_or_key_match = [](const yaap::Expression *lhs,
 											const yaap::Expression *rhs,
-											const std::string &raw_key = std::string()) -> bool {
+											const BinderExprKey &raw_key = BinderExprKey{}) -> bool {
 					if (lhs == nullptr || rhs == nullptr)
 						return lhs == nullptr && rhs == nullptr;
-					if (lhs->Equals(*rhs))
+					if (BinderExprKeysEqual(lhs, rhs))
 						return true;
-					const std::string rkey = ExpressionSemanticKey(const_cast<yaap::Expression *>(rhs));
-					if (ExpressionSemanticKey(const_cast<yaap::Expression *>(lhs)) == rkey)
-						return true;
-					return !raw_key.empty() && raw_key == rkey;
+					return raw_key && BinderExprKeysEqual(raw_key.get(), rhs);
 				};
 
 				auto *top_window = static_cast<yaap::LogicalWindow *>(cur_op);
@@ -1334,16 +1152,16 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 										args_match = true;
 										for (size_t a = 0; a < wexpr.args.size(); ++a)
 										{
-											const std::string raw_arg_k =
-												(wsem != nullptr && a < wsem->raw_arg_keys.size()) ? wsem->raw_arg_keys[a] : std::string();
+											const BinderExprKey raw_arg_k =
+												(wsem != nullptr && a < wsem->raw_arg_keys.size()) ? wsem->raw_arg_keys[a] : BinderExprKey{};
 											if (!expr_or_key_match(wexpr.args[a].get(), function->children[a].get(), raw_arg_k))
 											{
 												args_match = false;
 												break;
 											}
 										}
-										const std::string raw_filter_k =
-											wsem != nullptr ? wsem->raw_filter_key : std::string();
+										const BinderExprKey raw_filter_k =
+											wsem != nullptr ? wsem->raw_filter_key : BinderExprKey{};
 										if (args_match && wexpr.filter_expr != nullptr &&
 											!expr_or_key_match(wexpr.filter_expr.get(), function->filter_expr.get(), raw_filter_k))
 										{
@@ -1429,7 +1247,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 					join->join_type == yaap::JOIN_SEMI ||
 					join->join_type == yaap::JOIN_ANTI)
 				{
-					if (auto produced = TryRewriteToProducedOutput(cur_op, expr.get(), fingerprint, state))
+					if (auto produced = TryRewriteToProducedOutput(cur_op, expr.get(), state))
 						return produced;
 					cur_op = SkipTransparentOperators(cur_op->children[0].get());
 					continue;
@@ -1446,7 +1264,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				{
 					for (size_t idx = 0; idx < setop_keys->size() && idx < setop->output_names.size(); ++idx)
 					{
-						if (!(*setop_keys)[idx].empty() && (*setop_keys)[idx] == fingerprint)
+						if ((*setop_keys)[idx] && BinderExprKeysEqual((*setop_keys)[idx].get(), expr.get()))
 						{
 							const LogicalType lt = MergeRewrittenColumnType(
 								idx < left_outputs.size()
@@ -1464,12 +1282,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 					if (is_setop_chain(cur_op->children[0].get()))
 					{
 						expr = self(self, cur_op->children[0].get(), std::move(expr));
-						fingerprint = ExpressionSemanticKey(expr.get());
 					}
 					if (is_setop_chain(cur_op->children[1].get()))
 					{
 						expr = self(self, cur_op->children[1].get(), std::move(expr));
-						fingerprint = ExpressionSemanticKey(expr.get());
 					}
 					left_outputs = CollectProducedOutputs(cur_op->children[0].get(), state);
 					auto right_outputs = CollectProducedOutputs(cur_op->children[1].get(), state);
@@ -1495,32 +1311,6 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							}
 						}
 					}
-					for (size_t idx = 0; idx < left_outputs.size() && idx < setop->output_names.size(); ++idx)
-					{
-						yaap::BoundColumnRefExpression lprobe(
-							left_outputs[idx].binding, "setop_child", left_outputs[idx].name);
-						if (ExpressionSemanticKey(&lprobe) == fingerprint)
-						{
-							const LogicalType lt = MergeRewrittenColumnType(
-								left_outputs[idx].logical_type, expr->return_type);
-							return std::make_unique<yaap::BoundColumnRefExpression>(
-								yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
-								"setop", setop->output_names[idx], lt);
-						}
-						if (idx < right_outputs.size())
-						{
-							yaap::BoundColumnRefExpression rprobe(
-								right_outputs[idx].binding, "setop_child", right_outputs[idx].name);
-							if (ExpressionSemanticKey(&rprobe) == fingerprint)
-							{
-								const LogicalType lt = MergeRewrittenColumnType(
-									left_outputs[idx].logical_type, expr->return_type);
-								return std::make_unique<yaap::BoundColumnRefExpression>(
-									yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
-									"setop", setop->output_names[idx], lt);
-							}
-						}
-					}
 				}
 				break;
 			}
@@ -1529,7 +1319,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		}
 		if (cur_op != nullptr)
 		{
-			if (auto produced = TryRewriteToProducedOutput(cur_op, expr.get(), fingerprint, state))
+			if (auto produced = TryRewriteToProducedOutput(cur_op, expr.get(), state))
 				return produced;
 		}
 		return expr;

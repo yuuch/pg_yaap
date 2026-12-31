@@ -582,7 +582,7 @@ QueryBinder::BindDistinct(const ::Query *pg_query, std::unique_ptr<yaap::Logical
 				out_col.binding, out_col.table_name, out_col.name, out_col.logical_type));
 			post_proj->output_names.push_back(out_col.name);
 			post_keys.push_back(
-				!out_col.raw_semantic_key.empty() ? out_col.raw_semantic_key : out_col.semantic_key);
+				out_col.raw_semantic_key ? out_col.raw_semantic_key : out_col.semantic_key);
 		}
 		post_proj->children.push_back(std::move(filter_op));
 

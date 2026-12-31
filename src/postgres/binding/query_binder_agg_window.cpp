@@ -530,7 +530,7 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 		if (!tle)
 			throw yaap::UnsupportedQueryException("Group reference not found in targetList");
 		auto group_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
-		const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
+		const BinderExprKey raw_group_key = MakeBinderExprKey(group_expr.get());
 		PromoteScalarSubqueryExpression(group_expr, input, *this);
 		aggregate->groups.push_back(std::move(group_expr));
 		shared_state_->raw_group_keys[aggregate->group_index.index].push_back(raw_group_key);
@@ -539,11 +539,11 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 	}
 
 	auto aggrefs = CollectQueryAggregates(pg_query);
-	std::set<std::string> aggregate_fingerprints;
+	BinderExprKeySet aggregate_fingerprints;
 	for (auto *aggref : aggrefs)
 	{
 		auto aggregate_expr = BindExpression(reinterpret_cast<::Node *>(aggref));
-		const std::string raw_fp = ExpressionSemanticKey(aggregate_expr.get());
+		const BinderExprKey raw_fp = MakeBinderExprKey(aggregate_expr.get());
 		if (!aggregate_fingerprints.insert(raw_fp).second)
 			continue;
 		PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
@@ -583,7 +583,7 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 		if (!candidate_vars.empty())
 		{
 			auto &agg_raw_groups = shared_state_->raw_group_keys[aggregate->group_index.index];
-			std::set<std::string> group_key_set(
+			BinderExprKeySet group_key_set(
 				agg_raw_groups.begin(), agg_raw_groups.end());
 			const auto produced_outputs = CollectProducedOutputs(input.get(), shared_state_.get());
 			for (Var *var : candidate_vars)
@@ -591,7 +591,7 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 				auto var_expr = BindExpression(reinterpret_cast<::Node *>(var));
 				if (!var_expr || var_expr->type != yaap::ExpressionType::BOUND_COLUMN_REF)
 					continue;
-				const std::string raw_key = ExpressionSemanticKey(var_expr.get());
+				const BinderExprKey raw_key = MakeBinderExprKey(var_expr.get());
 				if (group_key_set.count(raw_key) > 0)
 					continue;
 				const auto &binding = static_cast<yaap::BoundColumnRefExpression *>(var_expr.get())->binding;
@@ -865,7 +865,7 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 				if (!filter_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
 				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
-				wsem.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
+				wsem.raw_filter_key = MakeBinderExprKey(filter_expr.get());
 				PromoteScalarSubqueryExpression(filter_expr, input, *this);
 				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
 				auto guard_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
@@ -888,7 +888,7 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 			CoerceLagLeadArgs(kind, raw_args, type_registry_);
 			for (auto &arg_expr : raw_args)
 			{
-				wsem.raw_arg_keys.push_back(ExpressionSemanticKey(arg_expr.get()));
+				wsem.raw_arg_keys.push_back(MakeBinderExprKey(arg_expr.get()));
 				PromoteScalarSubqueryExpressionWithGuard(arg_expr, input, *this, win_arg_guard.get());
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr), shared_state_.get());
 				wnode.args.push_back(std::move(arg_expr));
@@ -914,8 +914,7 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 					bool all_same = true;
 					for (size_t a = 0; a < existing.args.size(); ++a)
 					{
-						if (ExpressionSemanticKey(existing.args[a].get()) !=
-							ExpressionSemanticKey(wnode.args[a].get()))
+						if (!BinderExprKeysEqual(existing.args[a].get(), wnode.args[a].get()))
 						{
 							all_same = false;
 							break;
@@ -923,8 +922,7 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 					}
 					if (all_same && existing.filter_expr != nullptr && wnode.filter_expr != nullptr)
 					{
-						if (ExpressionSemanticKey(existing.filter_expr.get()) !=
-							ExpressionSemanticKey(wnode.filter_expr.get()))
+						if (!BinderExprKeysEqual(existing.filter_expr.get(), wnode.filter_expr.get()))
 							all_same = false;
 					}
 					if (all_same) { duplicate = true; break; }

@@ -462,10 +462,14 @@ public:
 		if (other.type != ExpressionType::BOUND_SUBQUERY)
 			return false;
 		const auto &o = static_cast<const BoundSubqueryExpression &>(other);
+		const bool plan_eq =
+			(!subplan_semantic_key.empty() && !o.subplan_semantic_key.empty())
+				? (subplan_semantic_key == o.subplan_semantic_key)
+				: (subquery_plan.get() == o.subquery_plan.get());
 		if (sublink_type != o.sublink_type ||
 			sublink_name != o.sublink_name ||
 			!return_type.ExactEquals(o.return_type) ||
-			subquery_plan.get() != o.subquery_plan.get() ||
+			!plan_eq ||
 			children.size() != o.children.size())
 			return false;
 		for (size_t i = 0; i < children.size(); ++i)
@@ -489,7 +493,15 @@ public:
 		mix(static_cast<uint64_t>(sublink_type));
 		for (unsigned char c : sublink_name)
 			mix(static_cast<uint64_t>(c));
-		mix(reinterpret_cast<uintptr_t>(subquery_plan.get()));
+		if (!subplan_semantic_key.empty())
+		{
+			for (unsigned char c : subplan_semantic_key)
+				mix(static_cast<uint64_t>(c));
+		}
+		else
+		{
+			mix(reinterpret_cast<uintptr_t>(subquery_plan.get()));
+		}
 		mix(static_cast<uint64_t>(children.size()));
 		for (const auto &ch : children)
 			mix(ch ? ch->Hash() : 0ULL);
