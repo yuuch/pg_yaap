@@ -40,19 +40,16 @@ IsReorderableJoinNode(LogicalOperator *op)
 				IsOnetimeGateOperator(op->children[1].get())) {
 				return false;
 			}
-			const bool c0_empty = (op->children[0]->estimated_cardinality == 0);
-			const bool c1_empty = (op->children[1]->estimated_cardinality == 0);
-			const bool c0_throws = !IsSubplanGuaranteedNonThrowing(
-				op->children[0].get(), /*allow_single_join_if_at_most_one=*/false, true);
-			const bool c1_throws = !IsSubplanGuaranteedNonThrowing(
-				op->children[1].get(), /*allow_single_join_if_at_most_one=*/false, true);
 			const bool c0_gated = SubtreeGatedByDummyOrOnetimeGate(op->children[0].get());
 			const bool c1_gated = SubtreeGatedByDummyOrOnetimeGate(op->children[1].get());
-			if ((c0_gated || c1_gated) && (c0_throws || c1_throws)) {
-				return false;
-			}
-			if ((c0_empty && c1_throws) || (c1_empty && c0_throws)) {
-				return false;
+			if (c0_gated || c1_gated) {
+				const bool c0_throws = !IsSubplanGuaranteedNonThrowing(
+					op->children[0].get(), /*allow_single_join_if_at_most_one=*/false, true);
+				const bool c1_throws = !IsSubplanGuaranteedNonThrowing(
+					op->children[1].get(), /*allow_single_join_if_at_most_one=*/false, true);
+				if (c0_throws || c1_throws) {
+					return false;
+				}
 			}
 		}
 		return true;

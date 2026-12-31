@@ -5824,8 +5824,9 @@ TestSqlsmithRun49589314924Remediation()
 	/* 5. Review regressions:
 	 *    (a) Star-join flattening in JoinOrderOptimizer eliminates intermediate
 	 *        LOGICAL_CROSS_PRODUCT even when one dimension has a throwing filter;
-	 *    (b) Disconnected LOGICAL_CROSS_PRODUCT never hoists a later throwing
-	 *        component ahead of an earlier non-throwing component. */
+	 *    (b) Disconnected LOGICAL_CROSS_PRODUCT picks the smaller-cardinality
+	 *        component first even when it contains a throwing filter (no PG
+	 *        NestedLoop error-order veto, matching DuckDB per Invariant #8). */
 	{
 		auto d1 = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 9916u, "dim_throw");
 		d1->estimated_cardinality = 20;
@@ -5935,7 +5936,7 @@ TestSqlsmithRun49589314924Remediation()
 		       disc_out->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 		assert(disc_out->children.size() == 2);
 		assert(disc_out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
-		assert(static_cast<const yaap::LogicalGet *>(disc_out->children[0].get())->table_index.index == 10);
+		assert(static_cast<const yaap::LogicalGet *>(disc_out->children[0].get())->table_index.index == 11);
 	}
 }
 

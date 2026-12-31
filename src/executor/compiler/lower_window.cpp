@@ -763,12 +763,12 @@ CompileWindowNode(const PhysicalWindow &window,
 	}
 	else
 	{
-		/* When a window breaker consumes a multi-branch MetaPipeline
-		 * (such as UNION ALL), serialize branch completion order so tie rows
-		 * (unordered windows or constant/non-unique ORDER BY keys) emerge in
-		 * branch sequence deterministically. Their relative order is undefined
-		 * by SQL; pinning it to branch sequence keeps output reproducible
-		 * run-to-run and under differential testing. */
+		/* For unpartitioned, unordered windows (`OVER ()`) consuming a
+		 * multi-branch MetaPipeline (such as UNION ALL), serialize branch
+		 * completion order so input row sequence stays deterministic in branch
+		 * order (matching DuckDB's unpartitioned window branch preservation).
+		 * Partitioned or ordered windows keep UNION ALL branches parallel. */
+		if (part_key_indices.empty() && order_key_descs.empty())
 		{
 			const std::vector<uint32_t> members =
 				lctx.builder->MetaPipelineMembers(child.pipeline_id);

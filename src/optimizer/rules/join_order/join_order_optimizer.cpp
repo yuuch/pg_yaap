@@ -859,37 +859,14 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		}
 	}
 
-	std::vector<bool> comp_throws(n_comp, false);
-	for (size_t i = 0; i < n_comp; ++i) {
-		comp_throws[i] = !IsSubplanGuaranteedNonThrowing(
-			component_plans[i].get(), /*allow_single_join_if_at_most_one=*/false, true);
-	}
-	auto blocked_by_earlier_unused = [&](size_t cand, const std::vector<bool> &used) noexcept -> bool {
-		if (!comp_throws[cand]) {
-			return false;
-		}
-		for (size_t p = 0; p < cand; ++p) {
-			if (!used[p]) {
-				return true;
-			}
-		}
-		return false;
-	};
-
 	/*
 	 * Choose an initial component: if any pair of components satisfies a
 	 * residual filter on its own, seed from the smaller member of the lowest-
 	 * product pair so selective residual predicates fire before unrelated
-	 * disconnected cross products. For disconnected cross products, never
-	 * hoist a throwing component ahead of an earlier unused component so an
-	 * earlier runtime-empty relation still gates a later throwing lateral.
+	 * disconnected cross products.
 	 */
-	const std::vector<bool> none_used(n_comp, false);
 	size_t start_c = 0;
 	for (size_t i = 1; i < n_comp; ++i) {
-		if (blocked_by_earlier_unused(i, none_used)) {
-			continue;
-		}
 		if (component_plans[i]->estimated_cardinality < component_plans[start_c]->estimated_cardinality) {
 			start_c = i;
 		}
@@ -955,9 +932,6 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					covers_res = true;
 					break;
 				}
-			}
-			if (!covers_res && blocked_by_earlier_unused(c, comp_used)) {
-				continue;
 			}
 			const size_t card = component_plans[c]->estimated_cardinality;
 			if (best_c == n_comp ||
