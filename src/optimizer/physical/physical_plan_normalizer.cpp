@@ -1372,10 +1372,11 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			}
 			const bool scalar_child =
 			    IsScalarSubplanNode(join.children[0].get()) || IsScalarSubplanNode(join.children[1].get());
+			const bool preserve_single_rhs = (join.join_type == JoinType::SINGLE);
 			PrunePhysicalPlanColumns(*join.children[0],
 			    (scalar_child || left_req.empty()) ? nullptr : &left_req);
 			PrunePhysicalPlanColumns(*join.children[1],
-			    (scalar_child || right_req.empty()) ? nullptr : &right_req);
+			    (scalar_child || preserve_single_rhs || right_req.empty()) ? nullptr : &right_req);
 
 			if (semi_or_anti) {
 				join.outputs = right_output_semi ? join.children[1]->outputs : join.children[0]->outputs;
