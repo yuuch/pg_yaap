@@ -34,3 +34,10 @@ option(
   description: 'Target CPU architecture passed to -march= (use a portable baseline like x86-64-v2 or armv8-a for release binaries, or native for local benchmarking)',
 )
 
+option(
+  'yaap_version',
+  type: 'string',
+  value: '',
+  description: 'Override version string embedded into pg_yaap (defaults to meson project version; set from git tag in release CI)',
+)
+

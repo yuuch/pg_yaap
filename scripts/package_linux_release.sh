@@ -189,6 +189,18 @@ if [[ "$expect_static_llvm" == "true" ]] && ldd "$staged_jit_so" | grep -qi "lib
   exit 1
 fi
 
+control_file="${build_dir}/pg_yaap.control"
+if [[ ! -f "$control_file" ]]; then
+  echo "Missing generated extension control file: $control_file" >&2
+  exit 1
+fi
+sql_filename="pg_yaap--${version}.sql"
+sql_file="${build_dir}/${sql_filename}"
+if [[ ! -f "$sql_file" ]]; then
+  echo "Missing generated extension SQL file: $sql_file (ensure meson was configured with -Dyaap_version=${version})" >&2
+  exit 1
+fi
+
 tar_stem="pg_yaap-${version}-pg${pg_major}-linux-${arch}"
 tar_root="${work_dir}/${tar_stem}"
 tar_file="${output_dir}/${tar_stem}.tar.gz"
@@ -199,42 +211,42 @@ install -d -m 0755 \
 
 install -m 0644 "$staged_so" "${tar_root}/lib/pg_yaap.so"
 install -m 0644 "$staged_jit_so" "${tar_root}/lib/yaap_llvmjit.so"
-install -m 0644 "${repo_root}/pg_yaap.control" "${tar_root}/share/extension/pg_yaap.control"
-install -m 0644 "${repo_root}/pg_yaap--1.0.sql" "${tar_root}/share/extension/pg_yaap--1.0.sql"
+install -m 0644 "$control_file" "${tar_root}/share/extension/pg_yaap.control"
+install -m 0644 "$sql_file" "${tar_root}/share/extension/${sql_filename}"
 install -m 0644 "${repo_root}/README.md" "${tar_root}/README.md"
 install -m 0644 "${repo_root}/LICENSE" "${tar_root}/LICENSE"
 
-cat > "${tar_root}/install.sh" <<'EOF'
+cat > "${tar_root}/install.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-pg_config_bin=${PG_CONFIG:-pg_config}
+script_dir=\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)
+pg_config_bin=\${PG_CONFIG:-pg_config}
 
-if [[ "${1:-}" == "--pg-config" ]]; then
-  pg_config_bin=${2:?--pg-config requires a path}
+if [[ "\${1:-}" == "--pg-config" ]]; then
+  pg_config_bin=\${2:?--pg-config requires a path}
 fi
 
-command -v "$pg_config_bin" >/dev/null || {
-  echo "Cannot find pg_config: $pg_config_bin (set PG_CONFIG or pass --pg-config)" >&2
+command -v "\$pg_config_bin" >/dev/null || {
+  echo "Cannot find pg_config: \$pg_config_bin (set PG_CONFIG or pass --pg-config)" >&2
   exit 1
 }
 
-pkglibdir=$("$pg_config_bin" --pkglibdir)
-sharedir=$("$pg_config_bin" --sharedir)
+pkglibdir=\$("\$pg_config_bin" --pkglibdir)
+sharedir=\$("\$pg_config_bin" --sharedir)
 
 install_cmd=(install)
-if [[ ! -w "$pkglibdir" || ! -w "${sharedir}/extension" ]]; then
+if [[ ! -w "\$pkglibdir" || ! -w "\${sharedir}/extension" ]]; then
   install_cmd=(sudo install)
 fi
 
-"${install_cmd[@]}" -d -m 0755 "$pkglibdir" "${sharedir}/extension"
-"${install_cmd[@]}" -m 0644 "${script_dir}/lib/pg_yaap.so" "${pkglibdir}/pg_yaap.so"
-"${install_cmd[@]}" -m 0644 "${script_dir}/lib/yaap_llvmjit.so" "${pkglibdir}/yaap_llvmjit.so"
-"${install_cmd[@]}" -m 0644 "${script_dir}/share/extension/pg_yaap.control" "${sharedir}/extension/pg_yaap.control"
-"${install_cmd[@]}" -m 0644 "${script_dir}/share/extension/pg_yaap--1.0.sql" "${sharedir}/extension/pg_yaap--1.0.sql"
+"\${install_cmd[@]}" -d -m 0755 "\$pkglibdir" "\${sharedir}/extension"
+"\${install_cmd[@]}" -m 0644 "\${script_dir}/lib/pg_yaap.so" "\${pkglibdir}/pg_yaap.so"
+"\${install_cmd[@]}" -m 0644 "\${script_dir}/lib/yaap_llvmjit.so" "\${pkglibdir}/yaap_llvmjit.so"
+"\${install_cmd[@]}" -m 0644 "\${script_dir}/share/extension/pg_yaap.control" "\${sharedir}/extension/pg_yaap.control"
+"\${install_cmd[@]}" -m 0644 "\${script_dir}/share/extension/${sql_filename}" "\${sharedir}/extension/${sql_filename}"
 
-echo "Installed pg_yaap into ${pkglibdir} and ${sharedir}/extension"
+echo "Installed pg_yaap into \${pkglibdir} and \${sharedir}/extension"
 echo "Verify with: psql -d postgres -c \"LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SELECT yaap_jit_available();\""
 EOF
 chmod 0755 "${tar_root}/install.sh"

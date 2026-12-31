@@ -2,7 +2,7 @@
 
 > 返回 [README](../README.zh.md)
 
-pg_yaap 仍处于实验阶段，专注原生 PostgreSQL 堆表上的分析型 `SELECT` 查询，不替代 PostgreSQL 的存储、事务或安全机制。目前已测版本为 PostgreSQL 18.3 和 18.7，尚未覆盖全部 18.x 小版本。
+pg_yaap 仍处于实验阶段，以单一源码树兼容 **PostgreSQL 15–19**，专注原生 PostgreSQL 堆表上的分析型 `SELECT` 查询，不替代 PostgreSQL 的存储、事务或安全机制。CI 与 Linux 预编译包覆盖 PostgreSQL 15–19（`x86_64` / `aarch64`，主 CI 与默认 Docker 镜像为 PostgreSQL 19），已有基准测试记录亦包含 PostgreSQL 18.3 和 18.7；尚未覆盖全部小版本。
 
 ## 支持范围
 
@@ -14,7 +14,7 @@ pg_yaap 仍处于实验阶段，专注原生 PostgreSQL 堆表上的分析型 `S
 | **聚合与分组** | `GROUP BY`、`ROLLUP`、`CUBE`、`GROUPING SETS`、`GROUP BY DISTINCT`、裸 `HAVING`、聚合 `FILTER (WHERE ...)`、通用及多列 `DISTINCT` 聚合、`SUM`/`COUNT`/`AVG`/`MIN`/`MAX`/`BOOL_*`/`BIT_*`/`STDDEV_*`/`VAR_*`/`STRING_AGG`/`ARRAY_AGG`，以及有序集聚合（`PERCENTILE_CONT`、`PERCENTILE_DISC`、`MODE`） |
 | **窗口函数** | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LAG`/`LEAD`、`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`、`NTILE`、`PERCENT_RANK`、`CUME_DIST` 及聚合窗口函数；`ROWS`、`RANGE`（含偏移与前向帧）与 `GROUPS` 帧；`EXCLUDE` 模式；窗口 `FILTER (WHERE ...)` |
 | **子句与表达式** | `DISTINCT`、`DISTINCT ON`、`ORDER BY`、`LIMIT`（含 `0`、`NULL`/`ALL`）、`OFFSET`、`FETCH FIRST ... WITH TIES`、`TABLESAMPLE SYSTEM \| BERNOULLI`（含常量 `REPEATABLE`）、`GREATEST`/`LEAST`、`SQLValueFunction`（如 `CURRENT_DATE`、`CURRENT_TIMESTAMP`）、`RowExpr`/`RowCompareExpr`、动态 `ArrayExpr` 与 `= ANY(array)` |
-| **表与存储** | PostgreSQL 原生堆表（顺序扫描、B-tree 索引扫描与位图堆扫描）、已填充的物化视图、声明式分区表与继承表（支持静态与动态分区裁剪及多分区并行扫描）、PostgreSQL 18 `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
+| **表与存储** | PostgreSQL 原生堆表（顺序扫描、B-tree 索引扫描与位图堆扫描）、已填充的物化视图、声明式分区表与继承表（支持静态与动态分区裁剪及多分区并行扫描）、PostgreSQL 18+ `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
 | **数据类型与排序规则** | `bool`、`int2`/`int4`/`int8`/`oid`、`float4`/`float8`、`numeric`（精度最高 38 位、小数位 ≤ 18，支持 `NaN` 与 `±Infinity`）、`text`/`varchar`/`char(n)`（支持 `bpchar` 尾部空格语义及确定性排序规则下的 `MIN`/`MAX`/`ORDER BY`）、`date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`、`uuid`、`bytea`、枚举类型及一维数组 |
 
 ## 数值与执行说明

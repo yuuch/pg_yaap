@@ -2,8 +2,8 @@
 
 Multi-architecture (`linux/amd64`, `linux/arm64`) Ubuntu 24.04 images are published to GHCR (and mirrored for `amd64` to CNB when `CNB_TOKEN` is configured) by [`.github/workflows/release.yml`](../.github/workflows/release.yml) in two variants:
 
-- **Full (`:latest`, `:main`, `:vX.Y.Z`):** PostgreSQL 18 (`io_method=worker`), release `pg_yaap` (with optional LLVM JIT), `tpcgen-cli`, TPC-H (`22` queries) & TPC-DS (`99` queries / `103` statements) runners, and `pg_duckdb` (`latest`) for 3-way comparison.
-- **Slim (`:slim`, `:main-slim`, `:vX.Y.Z-slim`):** Pure PostgreSQL 18 + `pg_yaap` (no benchmark tools or `pg_duckdb`).
+- **Full (`:latest`, `:main`, `:vX.Y.Z`):** PostgreSQL 19 (`io_method=worker`), release `pg_yaap` (with optional LLVM JIT), `tpcgen-cli`, TPC-H (`22` queries) & TPC-DS (`99` queries / `103` statements) runners, and `pg_duckdb` (`latest`) for 3-way comparison.
+- **Slim (`:slim`, `:main-slim`, `:vX.Y.Z-slim`):** Pure PostgreSQL 19 + `pg_yaap` (no benchmark tools or `pg_duckdb`).
 
 ```bash
 docker pull ghcr.io/yuuch/pg_yaap:latest   # full benchmark image
@@ -12,7 +12,7 @@ docker pull ghcr.io/yuuch/pg_yaap:slim     # pure runtime image
 
 ## One-Command Benchmarks
 
-`tpch` and `tpcds` stream CSV from `tpcgen-cli --stdout` via parallel `COPY` pipes into native PG heap tables, then compare **PG 18** → **`pg_yaap`** (`--numeric-mode bounded`) → **`pg_duckdb`** with isolated restarts:
+`tpch` and `tpcds` stream CSV from `tpcgen-cli --stdout` via parallel `COPY` pipes into native PG heap tables, then compare **PG 19** → **`pg_yaap`** (`--numeric-mode bounded`) → **`pg_duckdb`** with isolated restarts:
 
 ```bash
 # 3-way comparison (use `tpcds` for TPC-DS)
@@ -37,7 +37,7 @@ docker run --rm --shm-size=4g -v pg_yaap_tpcds_data:/var/lib/postgresql/data \
 ## Persistent Server Mode
 
 ```bash
-# Pure PostgreSQL 18 + pg_yaap server
+# Pure PostgreSQL 19 + pg_yaap server
 docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
   -e POSTGRES_PASSWORD=postgres ghcr.io/yuuch/pg_yaap:slim
 
@@ -74,7 +74,7 @@ psql -h localhost -U postgres -d tpch
 
 | Target / Build Arg | Default | Description |
 |---|---|---|
-| `--target runtime` | `final` | Pure PG 18 + `pg_yaap` slim image |
+| `--target runtime` | `final` | Pure PG 19 + `pg_yaap` slim image |
 | `WITH_TPCH` / `WITH_TPCDS` / `WITH_PG_DUCKDB` | `1` | Toggle optional components (`0` or `1`) |
 | `TPCGEN_VERSION` / `PG_DUCKDB_VERSION` | `4.0.0` / `latest` | `tpcgen-cli` crate / `pg_duckdb` release tag |
 | `YAAP_MARCH` | arch default | Target `-Dmarch=...` flag (e.g. `native`) |

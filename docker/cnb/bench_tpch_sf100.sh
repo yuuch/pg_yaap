@@ -26,12 +26,12 @@ usage() {
 Usage: bench_tpch_sf100.sh [load|yaap|compare|all] [options]
 
 CNB cloud-native dev helper for large-memory TPC-H benchmarking (default: SF=100)
-on Ubuntu 24.04 + PostgreSQL 18 + pg_yaap (+ pg_duckdb).
+on Ubuntu 24.04 + PostgreSQL 19 + pg_yaap (+ pg_duckdb).
 
 Subcommands:
   load               Stream/load TPC-H data into PGDATA via tpcgen-cli (one-time)
   yaap               Run pg_yaap-only warmup + multi-run timed pass (--skip-load)
-  compare            Run 3-way restart comparison: PG 18 vs pg_yaap vs pg_duckdb
+  compare            Run 3-way restart comparison: PG 19 vs pg_yaap vs pg_duckdb
   all                Run load -> yaap -> compare sequentially (default)
 
 Options:
@@ -44,7 +44,7 @@ Options:
   --load-jobs <N>          Parallel tpcgen-cli/COPY streams (default: auto-scaled)
   --runs <N>               Timed runs per query (default: 3 for yaap, 1 for compare)
   --timeout <dur>          statement_timeout for pg_yaap/pg_duckdb (default: 180s)
-  --pg-timeout <dur>       statement_timeout for native PostgreSQL 18 (default: 60s)
+  --pg-timeout <dur>       statement_timeout for native PostgreSQL 19 (default: 60s)
   --queries <spec>         Query subset, e.g. '1,3,9' or '1-10' or 'all' (default: all)
   --numeric-mode <mode>    bounded | strict (default: bounded)
   --output-dir <dir>       Result output base directory (default: /workspace/cnb_results)

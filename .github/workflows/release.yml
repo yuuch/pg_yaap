@@ -210,7 +210,8 @@ jobs:
             -Dllvm_link_static=true \
             "-Dpg_config=${PG_CONFIG}" \
             "-Dllvm_config=${LLVM_CONFIG}" \
-            "-Dmarch=${MARCH}"
+            "-Dmarch=${MARCH}" \
+            "-Dyaap_version=${VERSION}"
           meson compile -C build
           meson test -C build --print-errorlogs
           EOF
@@ -279,6 +280,9 @@ jobs:
 
           psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
           psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_yaap;"
+          GOT_VERSION=$(psql -q -v ON_ERROR_STOP=1 -At -c "SELECT yaap_version();")
+          echo "Embedded yaap_version(): ${GOT_VERSION}"
+          test "$GOT_VERSION" = "${VERSION}"
           /usr/local/bin/python3-manylinux tests/jit_provider.py
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE release_smoke (k int, v bigint); INSERT INTO release_smoke SELECT g % 10, g FROM generate_series(1, 10000) g;"
           RESULT=$(psql -q -v ON_ERROR_STOP=1 -At \
@@ -342,6 +346,7 @@ jobs:
           provenance: false
           build-args: |
             PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
+            YAAP_VERSION=${{ needs.meta.outputs.version }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -360,6 +365,7 @@ jobs:
           tags: pg_yaap:ci-${{ matrix.arch }}
           build-args: |
             PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
+            YAAP_VERSION=${{ needs.meta.outputs.version }}
             WITH_TPCH=1
             WITH_TPCDS=1
             WITH_PG_DUCKDB=1
@@ -397,6 +403,7 @@ jobs:
           provenance: false
           build-args: |
             PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
+            YAAP_VERSION=${{ needs.meta.outputs.version }}
           outputs: type=image,name=${{ needs.meta.outputs.docker_image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
@@ -413,6 +420,7 @@ jobs:
           tags: pg_yaap:ci-slim-${{ matrix.arch }}
           build-args: |
             PG_MAJOR=${{ env.DOCKER_PG_MAJOR }}
+            YAAP_VERSION=${{ needs.meta.outputs.version }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
@@ -467,6 +475,10 @@ jobs:
             exit 1
           fi
 
+          ver=$(docker exec -i "$CID" gosu postgres psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -qAt -c "CREATE EXTENSION IF NOT EXISTS pg_yaap; SELECT yaap_version();")
+          ver=$(printf '%s\n' "$ver" | tail -n1 | tr -d '[:space:]')
+          echo "[slim-smoke] yaap_version(): '${ver}'"
+          [[ "$ver" == "${{ needs.meta.outputs.version }}" ]]
           res=$(docker exec -i "$CID" gosu postgres psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -qAt <<'SQL'
           CREATE EXTENSION IF NOT EXISTS pg_yaap;
           CREATE TABLE smoke_t AS SELECT i FROM generate_series(1, 100) AS i;

@@ -1,7 +1,7 @@
 project(
   'pg_yaap',
   ['c', 'cpp'],
-  version: '0.0.6',
+  version: '0.0.0-dev',
   default_options: [
     'cpp_std=c++20',
     'warning_level=2',
@@ -134,6 +134,37 @@ if jit_opt != 'disabled'
   endif
 endif
 
+yaap_version_opt = get_option('yaap_version').strip()
+yaap_version = yaap_version_opt != '' ? yaap_version_opt : meson.project_version()
+if yaap_version == '' or yaap_version.contains('--') or yaap_version.contains('/') or yaap_version.contains('\\') or yaap_version.contains('\'') or yaap_version.contains(' ') or yaap_version.contains('\t')
+  error('Invalid yaap_version for PostgreSQL extension version: ' + yaap_version)
+endif
+yaap_version_conf = configuration_data()
+yaap_version_conf.set_quoted('PG_YAAP_VERSION', yaap_version)
+yaap_control_conf = configuration_data()
+yaap_control_conf.set('PG_YAAP_VERSION_RAW', yaap_version)
+pg_yaap_version_h = configure_file(
+  output: 'pg_yaap_version.h',
+  configuration: yaap_version_conf,
+)
+yaap_sql_filename = 'pg_yaap--@0@.sql'.format(yaap_version)
+configure_file(
+  input: 'pg_yaap.control.in',
+  output: 'pg_yaap.control',
+  configuration: yaap_control_conf,
+  install: true,
+  install_dir: join_paths(pg_sharedir, 'extension'),
+)
+configure_file(
+  input: 'pg_yaap.sql',
+  output: yaap_sql_filename,
+  copy: true,
+  install: true,
+  install_dir: join_paths(pg_sharedir, 'extension'),
+)
+
+message('pg_yaap version: ' + yaap_version)
+message('PostgreSQL extension SQL: ' + yaap_sql_filename)
 message('Using pg_config: ' + pg_config.full_path())
 message('PostgreSQL include dir: ' + pg_includedir_server)
 message('PostgreSQL module install dir: ' + pg_pkglibdir)
@@ -309,7 +340,7 @@ yaap_executor_hot = static_library(
 
 pg_yaap = shared_module(
   'pg_yaap',
-  pg_yaap_sources,
+  pg_yaap_sources + [pg_yaap_version_h],
   include_directories: pg_yaap_inc,
   dependencies: pg_icu_dep,
   link_whole: [yaap_executor_hot],
@@ -342,13 +373,5 @@ if yaap_jit_enabled
     install_dir: pg_pkglibdir,
   )
 endif
-
-install_data(
-  [
-    'pg_yaap.control',
-    'pg_yaap--1.0.sql',
-  ],
-  install_dir: join_paths(pg_sharedir, 'extension'),
-)
 
 subdir('tests')

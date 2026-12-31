@@ -1,6 +1,6 @@
 # Standalone Quick Start
 
-This example creates and queries a persistent PostgreSQL table. It assumes pg_yaap has already been installed for the running PostgreSQL 18+ server. `LOAD` requires a database role allowed to load the library (normally a superuser). YAAP uses PostgreSQL parallel workers; `shared_preload_libraries` is not required for this session example. The server must have enough free worker slots; changing server settings such as `max_worker_processes` requires administrator access and may require a restart. See the [configuration reference](configuration.md).
+This example creates and queries a persistent PostgreSQL table. It assumes pg_yaap has already been installed for the running PostgreSQL 15–19 server. `LOAD` requires a database role allowed to load the library (normally a superuser). YAAP uses PostgreSQL parallel workers; `shared_preload_libraries` is not required for this session example. The server must have enough free worker slots; changing server settings such as `max_worker_processes` requires administrator access and may require a restart. See the [configuration reference](configuration.md).
 
 Use a persistent table to observe parallel worker execution (session `TEMP TABLE`s are supported, but automatically run in single-process leader-only mode because temporary buffers are not visible to parallel workers). Run the following in a fresh database or schema (the example creates `orders_demo`):
 

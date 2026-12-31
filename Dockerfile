@@ -17,6 +17,7 @@ FROM ubuntu:${UBUNTU_VERSION} AS builder
 ARG PG_MAJOR
 ARG TARGETARCH
 ARG YAAP_MARCH=""
+ARG YAAP_VERSION=""
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -76,6 +77,9 @@ RUN set -euo pipefail; \
     ); \
     if [ -n "$MARCH" ]; then \
       MESON_ARGS+=("-Dmarch=${MARCH}"); \
+    fi; \
+    if [ -n "${YAAP_VERSION}" ]; then \
+      MESON_ARGS+=("-Dyaap_version=${YAAP_VERSION}"); \
     fi; \
     if [ -n "$LLVM_CONFIG" ]; then \
       MESON_ARGS+=("-Dllvm_config=${LLVM_CONFIG}"); \
@@ -178,6 +182,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM ubuntu:${UBUNTU_VERSION} AS runtime
 
 ARG PG_MAJOR
+ARG YAAP_VERSION=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PG_MAJOR="${PG_MAJOR}" \
@@ -243,6 +248,7 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /opt/pg_yaap/bin/write_pg_con
 EXPOSE 5432
 
 LABEL org.opencontainers.image.title="pg_yaap" \
+      org.opencontainers.image.version="${YAAP_VERSION}" \
       org.opencontainers.image.description="PostgreSQL ${PG_MAJOR} with pg_yaap analytical execution engine on Ubuntu 24.04" \
       org.opencontainers.image.source="https://github.com/yuuch/pg_yaap" \
       org.opencontainers.image.licenses="Apache-2.0"
