@@ -3083,6 +3083,53 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			const uint64_t combine_budget = ComputeAggCombineBudgetBytes(ctx);
 			const uint64_t est_combine_bytes = EstimateAggPartitionCombineBytes(
 				global.layout, total_incoming_rows, total_incoming_bytes);
+			if (!global_part.segment_backed &&
+				ctx.control != nullptr &&
+				!TdcLayoutHasListAgg(global.layout) &&
+				total_incoming_rows >= kMinAggSubPartRows &&
+				est_combine_bytes > combine_budget)
+			{
+				const auto *flat_tdc = ResolveTdc(ctx.dsa, global_part.tdc_dp);
+				const uint32_t flat_rows = flat_tdc != nullptr
+					? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&flat_tdc->row_count))
+					: 0u;
+				if (flat_rows == 0)
+				{
+					/* Underestimated max_groups can leave global partitions flat
+					 * (segment_backed=false) even when millions of rows arrive at
+					 * Combine time. Upgrade the empty flat partition to segment-backed
+					 * so recursive sub-partitioned spilling engages cleanly instead of
+					 * growing an unspillable multi-tens-of-MiB contiguous flat TDC. */
+					EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
+					HashAggPartition upgraded{};
+					const uint32_t seg_rows = static_cast<uint32_t>(
+						std::min<uint64_t>(std::max<uint64_t>(total_incoming_rows, 256u),
+										   kMaxSegmentBackedRows));
+					if (TryInitSegmentBackedTdc(ctx, upgraded, global.layout_dp, global.layout,
+												global.partition_count, seg_rows, true, false))
+					{
+						if (DsaPointerIsValid(global_part.aht_dp))
+						{
+							DestroyAht(ctx, global_part.aht_dp);
+							global_part.aht_dp = InvalidDsaPointer;
+						}
+						if (DsaPointerIsValid(global_part.tdc_dp))
+						{
+							FreeChargedTdc(ctx, global_part.tdc_dp);
+							global_part.tdc_dp = InvalidDsaPointer;
+						}
+						global_part.segment_arena_dp = upgraded.segment_arena_dp;
+						global_part.segment_arena_id = upgraded.segment_arena_id;
+						global_part.segment_first_desc_dp = upgraded.segment_first_desc_dp;
+						global_part.segment_desc_dp = upgraded.segment_desc_dp;
+						global_part.segment_id = upgraded.segment_id;
+						global_part.segment_generation = upgraded.segment_generation;
+						global_part.segment_row_count = 0;
+						global_part.segment_backed = true;
+						global_part.tdc_dp = upgraded.tdc_dp;
+					}
+				}
+			}
 			if (global_part.segment_backed &&
 				global_part.segment_row_count == 0 &&
 				ctx.control != nullptr &&

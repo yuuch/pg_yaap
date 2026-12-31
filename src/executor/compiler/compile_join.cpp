@@ -391,8 +391,12 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
 		}
 		has_delim_correlation = need_left_spool || join.delim_join;
+		const uint32_t delim_est_rows = static_cast<uint32_t>(std::min<size_t>(
+			join.children[0] ? join.children[0]->estimated_cardinality : 0u,
+			static_cast<size_t>(UINT32_MAX)));
 		ScopedDelimScope context(lctx, need_delim_spool ? join.delim_index : std::nullopt,
-								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
+								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id,
+								 delim_est_rows);
 		right_first_pid = lctx.builder->NumPipelines();
 		{
 			ScopedBoolOverride right_limit_guard(

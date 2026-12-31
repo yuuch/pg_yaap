@@ -623,7 +623,8 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 
 	if (src.id == target.id && src.id != LogicalTypeId::DECIMAL)
 	{
-		if (src.collation_tag == target.collation_tag &&
+		if (src.ext_handle == target.ext_handle &&
+			src.collation_tag == target.collation_tag &&
 			src.capabilities == target.capabilities &&
 			src.IsSingleByteChar() == target.IsSingleByteChar() &&
 			src.fixed_byte_len == target.fixed_byte_len)
@@ -1582,6 +1583,34 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 									  LogicalType::Boolean(), KernelBindData::Cmp(kind));
 			}
 			break;
+		case F_NAMEEQ:
+		case F_NAMENE:
+			if (children.size() == 2 && IsDeterministicCollation(input_collid))
+			{
+				const bool eq = (static_cast<Oid>(func_oid) == F_NAMEEQ);
+				return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpBytesEqNe, std::move(children),
+									  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
+			}
+			break;
+		case F_NAMELT:
+		case F_NAMELE:
+		case F_NAMEGT:
+		case F_NAMEGE:
+			if (children.size() == 2 && IsCCollation(input_collid))
+			{
+				CmpKind kind = CmpKind::LT;
+				const char *sym = "<";
+				switch (static_cast<Oid>(func_oid))
+				{
+					case F_NAMELE: kind = CmpKind::LE; sym = "<="; break;
+					case F_NAMEGT: kind = CmpKind::GT; sym = ">"; break;
+					case F_NAMEGE: kind = CmpKind::GE; sym = ">="; break;
+					default: break;
+				}
+				return MakeNativeCall(sym, NativeKernelId::kCmpBytesOrder, std::move(children),
+									  LogicalType::Boolean(), KernelBindData::Cmp(kind));
+			}
+			break;
 
 		/* LIKE / string ops */
 		case F_TEXTLIKE:
@@ -2147,10 +2176,10 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	{
 		switch (static_cast<Oid>(func_oid))
 		{
-			case F_TEXT_LT: case F_BPCHARLT: bf.bind_data = KernelBindData::Cmp(CmpKind::LT); break;
-			case F_TEXT_LE: case F_BPCHARLE: bf.bind_data = KernelBindData::Cmp(CmpKind::LE); break;
-			case F_TEXT_GT: case F_BPCHARGT: bf.bind_data = KernelBindData::Cmp(CmpKind::GT); break;
-			case F_TEXT_GE: case F_BPCHARGE: bf.bind_data = KernelBindData::Cmp(CmpKind::GE); break;
+			case F_TEXT_LT: case F_BPCHARLT: case F_NAMELT: bf.bind_data = KernelBindData::Cmp(CmpKind::LT); break;
+			case F_TEXT_LE: case F_BPCHARLE: case F_NAMELE: bf.bind_data = KernelBindData::Cmp(CmpKind::LE); break;
+			case F_TEXT_GT: case F_BPCHARGT: case F_NAMEGT: bf.bind_data = KernelBindData::Cmp(CmpKind::GT); break;
+			case F_TEXT_GE: case F_BPCHARGE: case F_NAMEGE: bf.bind_data = KernelBindData::Cmp(CmpKind::GE); break;
 			default: break;
 		}
 	}

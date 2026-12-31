@@ -1833,6 +1833,151 @@ def main() -> int:
             require_yaap=False,
         )
 
+        # R11-1 (#309): RelabelType between distinct EXTERNAL handles (cidr -> inet)
+        #       in NULLIF over a window-derived cidr column must emit an explicit
+        #       kCastReinterpret rather than mutating BoundColumnRefExpression::return_type.
+        assert_diff_equal(
+            cluster,
+            "R11-1A_cidr_relabel_inet_window_nullif_null",
+            "SELECT 1 FROM ("
+            "  SELECT pg_catalog.inet_merge("
+            "    CAST(NULL AS inet), "
+            "    pg_catalog.max(CAST(NULL AS inet)) OVER (PARTITION BY id % 3)"
+            "  ) AS c16 "
+            "  FROM reg_r10_ts"
+            ") subq_0 "
+            "WHERE CAST(NULLIF(subq_0.c16, subq_0.c16) AS cidr) IS NULL;",
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R11-1B_cidr_relabel_inet_window_nullif_nonnull",
+            "SELECT count(*) FROM ("
+            "  SELECT pg_catalog.inet_merge("
+            "    CASE WHEN id % 2 = 0 THEN '10.0.0.1/32'::inet ELSE '10.0.0.2/32'::inet END, "
+            "    CASE WHEN count(*) OVER (PARTITION BY id % 3) > 0 "
+            "         THEN '10.0.0.1/32'::inet ELSE '10.0.0.3/32'::inet END"
+            "  ) AS c16 "
+            "  FROM reg_r10_ts"
+            ") subq_0 "
+            "WHERE CAST(NULLIF(subq_0.c16, '10.0.0.1/32'::inet) AS cidr) IS NOT NULL;",
+            require_yaap=True,
+        )
+
+        # R11-2 (#310): name comparisons (F_NAMEEQ..F_NAMEGE) are collatable in PG
+        #       and must honor input_collid (raising 42P22 on InvalidOid and using host
+        #       collation rules for non-C collations, while still executing C-collation
+        #       name comparisons in YAAP).
+        if alt_coll:
+            for tag, op in (("eq", "="), ("ne", "<>"), ("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")):
+                assert_diff_equal(
+                    cluster,
+                    f"R11-2_name_indet_42P22_{tag}",
+                    f"SELECT NULL FROM reg_r10_coll "
+                    f"WHERE pg_catalog.getdatabaseencoding() {op} pg_catalog.name(s_alt);",
+                    require_yaap=False,
+                )
+            assert_diff_equal(
+                cluster,
+                "R11-2_name_c_coll_parity",
+                "SELECT id FROM reg_r10_coll "
+                "WHERE pg_catalog.name(s_c) <> pg_catalog.name('Alpha'::text COLLATE \"C\") "
+                "ORDER BY id;",
+                require_yaap=True,
+            )
+
+        # R11-3 (78501eed4a3d): LATERAL LIMIT over wide TOAST rows with an uncorrelated
+        #       FALSE OneTimeFilter (LIMIT -> ... -> DUMMY_SCAN) must build the 1-row
+        #       gate rather than materializing the TOAST lateral body under tight memory_limit.
+        cluster.exec_sql(
+            "CREATE TABLE reg_r11_toast (id int, val int, big_txt text); "
+            "INSERT INTO reg_r11_toast SELECT g, g % 11, repeat(md5(g::text), 500) "
+            "FROM generate_series(1, 200) g; "
+            "CREATE TABLE reg_r11_outer (id int, grp int, payload text); "
+            "INSERT INTO reg_r11_outer SELECT g, g % 7, 'p' || g FROM generate_series(1, 1024) g; "
+            "ANALYZE reg_r11_toast; ANALYZE reg_r11_outer;"
+        )
+        assert_diff_equal(
+            cluster,
+            "R11-3_lateral_limit_dummy_gate_no_oom",
+            "SELECT subq_0.c3 AS c0 FROM reg_r11_outer AS ref_0, "
+            "LATERAL ("
+            "  SELECT pg_catalog.length(ref_1.big_txt) + ref_0.grp AS c3 "
+            "  FROM reg_r11_toast AS ref_1 "
+            "  WHERE NULLIF("
+            "    (SELECT pg_catalog.max(r_name) FROM reg_r8_region), "
+            "    COALESCE((SELECT pg_catalog.min(r_name) FROM reg_r8_region), NULL::text)"
+            "  ) < COALESCE("
+            "    (SELECT r_name FROM reg_r8_region LIMIT 1 OFFSET 1), "
+            "    (SELECT r_name FROM reg_r8_region LIMIT 1 OFFSET 2)"
+            "  ) "
+            "  LIMIT 164"
+            ") AS subq_0;",
+            extra_gucs="SET pg_yaap.memory_limit = 16; SET pg_yaap.parallel_max_workers = 2;",
+            require_yaap=True,
+        )
+
+        # R11-4 (19815eb00014):
+        #   A) bit_xor/bit_and/bit_or over int2/int4/int8 are non-throwing generic
+        #      callbacks, so an uncorrelated ELSE (SELECT bit_xor(i2) ...) inside
+        #      EXISTS does not trigger an 8M-row branch-guarded LEFT_DELIM_HASH_JOIN.
+        #   B) Even when the ELSE subquery genuinely may throw (sum(i2)::int2) and
+        #      a large LEFT_DELIM_HASH_JOIN + HashAggregate runs under tight memory_limit
+        #      with 4 workers, HashAggregate Combine upgrades flat partitions to
+        #      segment-backed recursive sub-partition spilling without DSA OOM.
+        cluster.exec_sql(
+            "CREATE TABLE reg_r11_ext (i2 int2); "
+            "INSERT INTO reg_r11_ext VALUES (-32768), (-1), (0), (1), (42), (32767); "
+            "CREATE TABLE reg_r11_a (val int); "
+            "INSERT INTO reg_r11_a SELECT g FROM generate_series(1, 1025) g; "
+            "CREATE TABLE reg_r11_b (val int); "
+            "INSERT INTO reg_r11_b SELECT g FROM generate_series(1, 512) g; "
+            "ANALYZE reg_r11_ext; ANALYZE reg_r11_a; ANALYZE reg_r11_b;"
+        )
+        assert_diff_equal(
+            cluster,
+            "R11-4A_bit_xor_nonthrowing_no_delim_explosion",
+            "SELECT count(*) FROM ("
+            "  SELECT NULL AS c0 FROM reg_r11_a AS ref_0 "
+            "  WHERE EXISTS ("
+            "    SELECT FROM reg_r11_b AS ref_1 "
+            "    WHERE ref_1.val <= ref_0.val "
+            "       OR CASE WHEN (SELECT i2 FROM reg_r11_ext LIMIT 1) >= ref_0.val "
+            "               THEN NULL "
+            "               ELSE (SELECT pg_catalog.bit_xor(i2) FROM reg_r11_ext) "
+            "          END <> (SELECT i2 FROM reg_r11_ext LIMIT 1 OFFSET 2)"
+            "  )"
+            ") t;",
+            extra_gucs=(
+                "SET pg_yaap.memory_limit = 64; "
+                "SET pg_yaap.parallel_max_workers = 4; "
+                "SET pg_yaap.jit = 'off'; "
+                "SET statement_timeout = '5000';"
+            ),
+            require_yaap=True,
+        )
+        assert_diff_equal(
+            cluster,
+            "R11-4B_delim_hashagg_combine_subpart_spill_no_oom",
+            "SELECT count(*) FROM ("
+            "  SELECT NULL AS c0 FROM reg_r11_a AS ref_0 "
+            "  WHERE EXISTS ("
+            "    SELECT FROM reg_r11_b AS ref_1 "
+            "    WHERE ref_1.val <= ref_0.val "
+            "       OR CASE WHEN (SELECT i2 FROM reg_r11_ext LIMIT 1) >= ref_0.val "
+            "               THEN NULL "
+            "               ELSE (SELECT pg_catalog.sum(i2)::int2 FROM reg_r11_ext) "
+            "          END <> (SELECT i2 FROM reg_r11_ext LIMIT 1 OFFSET 2)"
+            "  )"
+            ") t;",
+            extra_gucs=(
+                "SET pg_yaap.memory_limit = 32; "
+                "SET pg_yaap.parallel_max_workers = 4; "
+                "SET pg_yaap.jit = 'off';"
+            ),
+            require_yaap=True,
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

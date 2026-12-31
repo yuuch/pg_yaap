@@ -308,7 +308,8 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 			RetireDelimSegmentChain(ctx, global.partitions[local.source_partition]);
 			local.segment_backed = false;
 		}
-		if (local.tdc == nullptr || local.source_cursor >= local.row_count)
+		if (!DsaPointerIsValid(local.segment_desc_dp) &&
+		    (local.tdc == nullptr || local.source_cursor >= local.row_count))
 		{
 			local.ResetReload();
 			const uint32_t claimed = pg_atomic_fetch_add_u32(&global.payload->source_partition_next, 1);

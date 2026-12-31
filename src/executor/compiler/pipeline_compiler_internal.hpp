@@ -138,6 +138,7 @@ struct DelimScopeEntry {
 	uint32_t producer_pipeline_id = kInvalidDraftPipeline;
 	yaap::core::RelOffset layout_off{};
 	pipeline::SharedChannelId channel_id = pipeline::kInvalidRuntimeId;
+	uint32_t producer_estimated_rows = 0;
 	DelimScopeEntry *previous = nullptr;
 };
 
@@ -198,9 +199,11 @@ struct ScopedDelimScope {
 	                 const CompiledStream *stream,
 	                 uint32_t producer_pipeline_id,
 	                 yaap::core::RelOffset layout_off,
-	                 pipeline::SharedChannelId channel_id)
+	                 pipeline::SharedChannelId channel_id,
+	                 uint32_t producer_estimated_rows = 0)
 		: lctx(ctx),
-		  entry{delim_index, stream, producer_pipeline_id, layout_off, channel_id, ctx.delim_head}
+		  entry{delim_index, stream, producer_pipeline_id, layout_off, channel_id,
+		        producer_estimated_rows, ctx.delim_head}
 	{
 		lctx.delim_head = &entry;
 	}

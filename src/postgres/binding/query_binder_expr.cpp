@@ -117,7 +117,7 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 	}
 	if (IsPlanTimeNullBoundExpr(expr.get()))
 		return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(target));
-	if (expr->return_type.id == target.id &&
+	if (expr->return_type.SameLogicalKind(target) &&
 		expr->return_type.scale == target.scale &&
 		expr->return_type.StoragePhysicalType() == target.StoragePhysicalType() &&
 		expr->return_type.TrimsTrailingSpaces() == target.TrimsTrailingSpaces())
@@ -716,7 +716,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			return inner;
 		if (IsPlanTimeNullBoundExpr(inner.get()) && dst.IsValid())
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
-		if (inner->return_type.id == dst.id &&
+		if (inner->return_type.SameLogicalKind(dst) &&
 			inner->return_type.physical_type == dst.physical_type)
 		{
 			inner->return_type = dst;
