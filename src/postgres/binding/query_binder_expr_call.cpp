@@ -5,7 +5,6 @@
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
-#include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
 #include "utils/fmgroids.h"
@@ -400,13 +399,6 @@ WalkPgLiveExprChildren(::Node *node,
 }  // namespace binder_detail
 
 
-static thread_local int tls_prosupport_simplify_depth = 0;
-
-struct ProsupportSimplifyDepthGuard {
-	ProsupportSimplifyDepthGuard() noexcept { ++tls_prosupport_simplify_depth; }
-	~ProsupportSimplifyDepthGuard() noexcept { --tls_prosupport_simplify_depth; }
-};
-
 static bool
 VerifyPgOuterConstEvalAtBind(const ::Node *raw_expr,
 							 ErrorData **out_rethrow_edata) noexcept
@@ -438,102 +430,6 @@ EnsurePgOuterConstEvalValid(const ::Node *raw_expr)
 }
 
 }  // namespace binder_detail
-
-static bool
-TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
-									  Oid result_type,
-									  Oid result_collid,
-									  Oid input_collid,
-									  bool funcvariadic,
-									  ::List *effective_args,
-									  bool allow_rewrite,
-									  ::Node **out_simplified,
-									  ErrorData **out_rethrow_edata)
-{
-	if (out_simplified != nullptr)
-		*out_simplified = nullptr;
-	if (out_rethrow_edata != nullptr)
-		*out_rethrow_edata = nullptr;
-	if (!OidIsValid(funcid) || effective_args == NIL)
-		return true;
-
-	bool has_foldable_const_arg = false;
-	const ListCell *clc = nullptr;
-	foreach(clc, effective_args)
-	{
-		const ::Node *arg = static_cast<const ::Node *>(lfirst(clc));
-		if (arg != nullptr &&
-			(IsA(arg, Const) || PgNodeIsImmutableConstTree(arg, /*allow_builtin_stable=*/false)))
-		{
-			has_foldable_const_arg = true;
-			break;
-		}
-	}
-	if (!has_foldable_const_arg)
-		return true;
-
-	auto make_call_copy = [&](::List *arg_list) -> ::FuncExpr * {
-		FuncExpr *call_copy = makeNode(FuncExpr);
-		call_copy->funcid = funcid;
-		call_copy->funcresulttype = result_type;
-		call_copy->funcretset = false;
-		call_copy->funcvariadic = funcvariadic;
-		call_copy->funcformat = COERCE_EXPLICIT_CALL;
-		call_copy->funccollid = result_collid;
-		call_copy->inputcollid = input_collid;
-		call_copy->args = arg_list;
-		call_copy->location = -1;
-		return call_copy;
-	};
-
-	const bool want_rewrite = (allow_rewrite && out_simplified != nullptr);
-	return RunPgProsupportInSandbox(
-		static_cast<uint32_t>(funcid),
-		[&]() -> ::FuncExpr * {
-			::List *arg_list = NIL;
-			int param_idx = 1;
-			const ListCell *alc = nullptr;
-			foreach(alc, effective_args)
-			{
-				::Node *raw_arg = static_cast<::Node *>(lfirst(alc));
-				::Node *arg_node = nullptr;
-				if (raw_arg != nullptr && IsA(raw_arg, Const))
-				{
-					arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
-				}
-				else if (raw_arg != nullptr &&
-						 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
-				{
-					::Node *folded = PgEvalConstExprReadOnly(raw_arg);
-					if (folded != nullptr && IsA(folded, Const))
-						arg_node = folded;
-				}
-				if (arg_node == nullptr)
-				{
-					if (want_rewrite)
-					{
-						if (raw_arg != nullptr)
-							arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
-					}
-					else
-					{
-						Param *prm = makeNode(Param);
-						prm->paramkind = PARAM_EXTERN;
-						prm->paramid = param_idx++;
-						prm->paramtype = raw_arg != nullptr ? exprType(raw_arg) : UNKNOWNOID;
-						prm->paramtypmod = raw_arg != nullptr ? exprTypmod(raw_arg) : -1;
-						prm->paramcollid = raw_arg != nullptr ? exprCollation(raw_arg) : InvalidOid;
-						prm->location = -1;
-						arg_node = reinterpret_cast<::Node *>(prm);
-					}
-				}
-				arg_list = lappend(arg_list, arg_node);
-			}
-			return make_call_copy(arg_list);
-		},
-		want_rewrite ? out_simplified : nullptr,
-		out_rethrow_edata);
-}
 
 
 std::unique_ptr<yaap::Expression>
@@ -581,42 +477,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 				CollectNodeFuncAcls(reinterpret_cast<const ::Node *>(effective_args), shared_state_->extra_func_acls);
 			}
 			proc_tup.Reset();
-		}
-
-		{
-			const bool can_rw_prosupport =
-				tls_prosupport_simplify_depth < 8 &&
-				!InvokePgKernelCall([effective_args]() {
-					return ContainsPgSubLinkOnlyWalker(reinterpret_cast<::Node *>(effective_args), nullptr);
-				});
-			::Node *simplified_node = nullptr;
-			ErrorData *prosupport_rethrow = nullptr;
-			const bool prosupport_ok = TrySimplifyOrVerifyPgProsupportAtBind(
-				func->funcid,
-				func->funcresulttype,
-				func->funccollid,
-				func->inputcollid,
-				static_cast<bool>(func->funcvariadic),
-				effective_args,
-				can_rw_prosupport,
-				&simplified_node,
-				&prosupport_rethrow);
-			if (prosupport_rethrow != nullptr)
-				throw yaap::postgres::PgKernelErrorException(prosupport_rethrow);
-			if (!prosupport_ok)
-				throw yaap::UnsupportedQueryException(
-					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
-			if (simplified_node != nullptr)
-			{
-				if (IsA(simplified_node, Const))
-				{
-					ListCell *vlc = nullptr;
-					foreach(vlc, effective_args)
-						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
-				}
-				ProsupportSimplifyDepthGuard depth_guard;
-				return BindExpression(simplified_node);
-			}
 		}
 
 		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, effective_args))
@@ -822,42 +682,6 @@ QueryBinder::BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ct
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
 		const Oid opfuncid = InvokePgKernelCall([&]() { return LookupOpFuncIdReadOnly(op); });
-
-		{
-			const bool can_rw_prosupport =
-				tls_prosupport_simplify_depth < 8 &&
-				!InvokePgKernelCall([op_args = op->args]() {
-					return ContainsPgSubLinkOnlyWalker(reinterpret_cast<::Node *>(op_args), nullptr);
-				});
-			::Node *simplified_node = nullptr;
-			ErrorData *prosupport_rethrow = nullptr;
-			const bool prosupport_ok = TrySimplifyOrVerifyPgProsupportAtBind(
-				opfuncid,
-				op->opresulttype,
-				op->opcollid,
-				op->inputcollid,
-				false,
-				op->args,
-				can_rw_prosupport,
-				&simplified_node,
-				&prosupport_rethrow);
-			if (prosupport_rethrow != nullptr)
-				throw yaap::postgres::PgKernelErrorException(prosupport_rethrow);
-			if (!prosupport_ok)
-				throw yaap::UnsupportedQueryException(
-					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
-			if (simplified_node != nullptr)
-			{
-				if (IsA(simplified_node, Const))
-				{
-					ListCell *vlc = nullptr;
-					foreach(vlc, op->args)
-						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
-				}
-				ProsupportSimplifyDepthGuard depth_guard;
-				return BindExpression(simplified_node);
-			}
-		}
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		const bool op_strict_nonvol = InvokePgKernelCall([fid = opfuncid]() {

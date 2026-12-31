@@ -17,20 +17,17 @@ extern "C" {
 #include "postgres/functions/prosupport_validator.hpp"
 
 #include <cstring>
+#include <functional>
 
 namespace yaap::postgres {
 
+namespace {
+
 bool
-RunPgProsupportInSandbox(
+RunPgProsupportVerifyInSandbox(
 	uint32_t func_oid,
-	const std::function<::FuncExpr *()> &build_fcall,
-	::Node **out_simplified,
-	::ErrorData **out_rethrow_edata)
+	const std::function<::FuncExpr *()> &build_fcall)
 {
-	if (out_simplified != nullptr)
-		*out_simplified = nullptr;
-	if (out_rethrow_edata != nullptr)
-		*out_rethrow_edata = nullptr;
 	if (!OidIsValid(static_cast<Oid>(func_oid)))
 		return true;
 
@@ -40,11 +37,10 @@ RunPgProsupportInSandbox(
 	if (!OidIsValid(prosupport))
 		return true;
 
-	::Node *simplified_copy = nullptr;
 	::ErrorData *rethrow_edata = nullptr;
 	const bool ok = RunInPgPlannerSandbox(
-		out_simplified != nullptr ? "yaap_prosupport_rw" : "yaap_prosupport_verify",
-		[&](MemoryContext saved_mcxt) {
+		"yaap_prosupport_verify",
+		[&](MemoryContext /*saved_mcxt*/) {
 			FuncExpr *fcall = build_fcall();
 			if (fcall == nullptr)
 				return;
@@ -52,29 +48,16 @@ RunPgProsupportInSandbox(
 			req.type = T_SupportRequestSimplify;
 			req.root = nullptr;
 			req.fcall = fcall;
-			Expr *simp = reinterpret_cast<Expr *>(
-				DatumGetPointer(OidFunctionCall1(prosupport, PointerGetDatum(&req))));
-			if (out_simplified != nullptr &&
-				simp != nullptr &&
-				reinterpret_cast<::Node *>(simp) != reinterpret_cast<::Node *>(fcall))
-			{
-				MemoryContextSwitchTo(saved_mcxt);
-				simplified_copy = static_cast<::Node *>(copyObjectImpl(simp));
-			}
+			(void) OidFunctionCall1(prosupport, PointerGetDatum(&req));
 		},
 		&rethrow_edata);
 
 	if (rethrow_edata != nullptr)
-	{
-		if (out_rethrow_edata != nullptr)
-			*out_rethrow_edata = rethrow_edata;
-		else
-			throw PgKernelErrorException(rethrow_edata);
-	}
-	if (ok && out_simplified != nullptr && simplified_copy != nullptr)
-		*out_simplified = simplified_copy;
+		throw PgKernelErrorException(rethrow_edata);
 	return ok;
 }
+
+}  // namespace
 
 bool
 VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
@@ -153,7 +136,7 @@ VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 		return true;
 
 	const size_t nargs = fn.children.size();
-	return RunPgProsupportSimplifyInSandbox(
+	return RunPgProsupportVerifyInSandbox(
 		payload.func_oid,
 		[&]() -> ::FuncExpr * {
 			List *arg_list = NIL;
@@ -202,8 +185,7 @@ VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 				COERCE_EXPLICIT_CALL);
 			fexpr->funcvariadic = (payload.fn_variadic != 0);
 			return fexpr;
-		},
-		nullptr);
+		});
 }
 
 }  // namespace yaap::postgres

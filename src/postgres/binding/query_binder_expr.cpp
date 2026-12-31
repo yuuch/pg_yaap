@@ -6,7 +6,6 @@
 #include "postgres/binding/plan_time_validator.h"
 #include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
-#include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
 #include "access/transam.h"

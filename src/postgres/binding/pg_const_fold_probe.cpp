@@ -1,6 +1,5 @@
 #include "postgres/binding/pg_const_fold_probe.hpp"
 #include "postgres/compat/pg_planner_sandbox.hpp"
-#include "postgres/functions/prosupport_validator.hpp"
 
 extern "C" {
 #include "nodes/nodeFuncs.h"

@@ -661,6 +661,14 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   src/
 
+check_zero_matches \
+  "Bind-time PG prosupport AST rewriting is forbidden (only post-optimization read-only VerifyBoundFuncProsupportSimplify in plan_capability_validator.cpp is allowed)" \
+  '(prosupport_validator\.hpp|\bTrySimplifyOrVerifyPgProsupportAtBind\b|\bRunPgProsupportInSandbox\b)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/binding/plan_capability_validator.cpp' \
+  --glob '!src/postgres/functions/prosupport_validator.*' \
+  src/
+
 check_plan_time_validator_budget() {
   local target="src/postgres/binding/plan_time_validator.cpp"
   local max_lines=350
