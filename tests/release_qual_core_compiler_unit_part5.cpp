@@ -1938,6 +1938,24 @@ TestSqlsmithRun52729176724Remediation()
 		return g;
 	};
 
+	struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
+		std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
+			const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
+			const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
+		bool HostFuncValidatesConstArgsOnNull(
+			const uint8_t *payload, uint32_t len) const noexcept override
+		{
+			return payload != nullptr && len > 0 && payload[0] != 0;
+		}
+	};
+	const MockProsupportBridge mock_bridge;
+	const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
+	yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
+	struct BridgeRestore {
+		const yaap::core::HostRuntimeBridge *prev;
+		~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
+	} restore_bridge{prev_bridge};
+
 	auto make_host_bool_fn = [](const char *name, bool can_throw, bool validates_const_on_null, bool leakproof = false) {
 		BoundFunction bf{};
 		bf.provider = FunctionProviderKind::HOST_ADAPTER;
@@ -1950,7 +1968,8 @@ TestSqlsmithRun52729176724Remediation()
 		bf.properties.default_null_behavior = true;
 		bf.properties.can_throw_on_active_row = can_throw;
 		bf.properties.leakproof = leakproof;
-		bf.properties.validates_const_args_on_null = validates_const_on_null;
+		if (validates_const_on_null)
+			bf.host_payload = {1};
 		return bf;
 	};
 
@@ -2554,6 +2573,24 @@ TestPr323ThinQueryBinderReviewFixes()
 	 *    self-comparison contradiction `id < id`), eliminating dead prosupport/throwing
 	 *    expressions before post-optimization PlanCapabilityValidator runs. */
 	{
+		struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
+			std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
+				const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
+				const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
+			bool HostFuncValidatesConstArgsOnNull(
+				const uint8_t *payload, uint32_t len) const noexcept override
+			{
+				return payload != nullptr && len > 0 && payload[0] != 0;
+			}
+		};
+		const MockProsupportBridge mock_bridge;
+		const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
+		yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
+		struct BridgeRestore {
+			const yaap::core::HostRuntimeBridge *prev;
+			~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
+		} restore_bridge{prev_bridge};
+
 		BoundFunction bad_interval_fn{};
 		bad_interval_fn.provider = FunctionProviderKind::HOST_ADAPTER;
 		bad_interval_fn.host_payload = {0x02};
@@ -2562,7 +2599,6 @@ TestPr323ThinQueryBinderReviewFixes()
 		bad_interval_fn.signature.return_type = LogicalType::Interval();
 		bad_interval_fn.properties.deterministic = true;
 		bad_interval_fn.properties.default_null_behavior = true;
-		bad_interval_fn.properties.validates_const_args_on_null = true;
 
 		auto plan_contains_fn = [](const LogicalOperator *root, const char *fn_name) {
 			auto expr_has = [&](auto &&self, const Expression *e) -> bool {

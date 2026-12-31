@@ -1029,7 +1029,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.properties.can_throw_on_active_row =
 		!(is_strict && !has_support && IsPgNonThrowingTemporalCmp(static_cast<Oid>(func_oid)));
 	bf.properties.leakproof = is_leakproof;
-	bf.properties.validates_const_args_on_null = has_support;
 	/* PostgreSQL parallel workers inherit the session execution environment. */
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
 

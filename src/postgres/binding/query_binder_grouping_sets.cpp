@@ -390,7 +390,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 
 	std::vector<Index> group_refs;
 	std::vector<std::unique_ptr<yaap::Expression>> group_exprs;
-	std::vector<std::string> raw_group_keys;
+	std::vector<BinderExprKey> raw_group_keys;
 	std::vector<std::string> group_names;
 	std::vector<LogicalType> group_types;
 
@@ -402,7 +402,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 		if (!tle)
 			throw yaap::UnsupportedQueryException("Group reference not found in targetList");
 		auto group_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
-		const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
+		const BinderExprKey raw_group_key = MakeBinderExprKey(group_expr.get());
 		PromoteScalarSubqueryExpression(group_expr, input, *this);
 		group_refs.push_back(sgc->tleSortGroupRef);
 		group_names.push_back(
@@ -413,14 +413,14 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 	}
 
 	auto aggrefs = CollectQueryAggregates(pg_query);
-	std::set<std::string> aggregate_fingerprints;
+	BinderExprKeySet aggregate_fingerprints;
 	std::vector<std::unique_ptr<yaap::Expression>> agg_exprs;
-	std::vector<std::string> raw_agg_keys;
+	std::vector<BinderExprKey> raw_agg_keys;
 	std::vector<std::string> agg_names;
 	for (auto *aggref : aggrefs)
 	{
 		auto aggregate_expr = BindExpression(reinterpret_cast<::Node *>(aggref));
-		const std::string raw_fp = ExpressionSemanticKey(aggregate_expr.get());
+		const BinderExprKey raw_fp = MakeBinderExprKey(aggregate_expr.get());
 		if (!aggregate_fingerprints.insert(raw_fp).second)
 			continue;
 		PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
@@ -431,15 +431,15 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 
 	struct UniqueGroupingFunc {
 		std::vector<Index> refs;
-		std::string raw_key;
+		BinderExprKey raw_key;
 		std::string name;
 	};
 	std::vector<UniqueGroupingFunc> unique_gfuncs;
-	std::set<std::string> gfunc_seen;
+	BinderExprKeySet gfunc_seen;
 	for (auto *gf : raw_gfuncs)
 	{
 		auto gf_expr = BindExpression(reinterpret_cast<::Node *>(gf));
-		const std::string raw_key = ExpressionSemanticKey(gf_expr.get());
+		const BinderExprKey raw_key = MakeBinderExprKey(gf_expr.get());
 		if (!gfunc_seen.insert(raw_key).second)
 			continue;
 		UniqueGroupingFunc entry;
@@ -508,7 +508,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 	};
 
 	std::vector<std::string> unified_names;
-	std::vector<std::string> unified_keys;
+	std::vector<BinderExprKey> unified_keys;
 	for (size_t g = 0; g < group_exprs.size(); ++g)
 	{
 		unified_names.push_back(group_names[g]);
@@ -528,7 +528,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 	if (need_dummy_col)
 	{
 		unified_names.push_back("__dummy");
-		unified_keys.push_back("");
+		unified_keys.push_back(BinderExprKey{});
 	}
 
 	auto record_grouping_set_ref_bindings = [&](const yaap::LogicalOperator *out_op) {
@@ -647,10 +647,10 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 						cnt_expr->children.push_back(CloneExprWithBindingMap(orig->children[0].get(), empty_bmap));
 						sum_expr->children.push_back(std::move(orig->children[0]));
 						agg_l->expressions.push_back(std::move(sum_expr));
-						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__sum");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(BinderExprKey{});
 						agg_l->aggregate_names.push_back(agg_names[a] + "__sum");
 						agg_l->expressions.push_back(std::move(cnt_expr));
-						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__cnt");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(BinderExprKey{});
 						agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
 					}
 					else
@@ -697,7 +697,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 						plan.sum_type));
 					agg_l->expressions.push_back(std::move(comb));
 					shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(
-						plan.is_avg ? (raw_agg_keys[a] + "__sum") : raw_agg_keys[a]);
+						plan.is_avg ? BinderExprKey{} : raw_agg_keys[a]);
 					agg_l->aggregate_names.push_back(
 						plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a]);
 					if (plan.is_avg)
@@ -712,7 +712,7 @@ QueryBinder::BindGroupingSetsAggregate(const ::Query *pg_query,
 							agg_names[a] + "__cnt",
 							LogicalType::Bigint()));
 						agg_l->expressions.push_back(std::move(cnt_comb));
-						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(raw_agg_keys[a] + "__cnt");
+						shared_state_->raw_aggregate_keys[agg_l->aggregate_index.index].push_back(BinderExprKey{});
 						agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
 					}
 				}

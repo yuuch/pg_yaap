@@ -1040,9 +1040,9 @@ void
 RegisterControlKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kStrictProps{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kNullAwareProps{
-		true, false, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, false, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kBoolAnd, "ctrl.bool_and", ExecuteBoolAndOr<false>, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kBoolOr, "ctrl.bool_or", ExecuteBoolAndOr<true>, kNullAwareProps);

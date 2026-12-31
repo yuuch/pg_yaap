@@ -254,9 +254,9 @@ void
 RegisterArithmeticFloatKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kPureNoThrow{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	/* REAL (FLOAT32 checked for overflow / underflow / div0) */
 	reg.RegisterKernel(NativeKernelId::kAddF32, "arith.add_f32", Float32BinaryFn<AddF32Op>, kPureThrow);

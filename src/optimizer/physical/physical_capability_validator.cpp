@@ -2,7 +2,6 @@
 #include "optimizer/analysis/expression_properties.hpp"
 
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
-#include "optimizer/physical/physical_bigint_lineage.hpp"
 #include "types/decimal.hpp"
 
 #include <algorithm>
@@ -119,9 +118,6 @@ ConditionSeparatesSides(const Expression *expr,
 	       (IsSubsetTables(lt, right_tables) && IsSubsetTables(rt, left_tables));
 }
 
-constexpr int64_t kVarianceSafeBigintCap = INT64_C(70000000000);
-constexpr int64_t kStddevSafeBigintCap = (INT64_C(1) << 53);
-
 PhysicalCapabilityResult
 ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 {
@@ -130,6 +126,9 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 	}
 	if (expr->type == ExpressionType::BOUND_SUBQUERY) {
 		return Reject("unsupported expression type (BOUND_SUBQUERY)");
+	}
+	if (expr->type == ExpressionType::BOUND_BINDER_DEFERRED) {
+		return Reject("un-expanded binder-deferred expression");
 	}
 	if (!expr->return_type.IsValid()) {
 		return Reject("expression missing bound LogicalType");
@@ -158,9 +157,6 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			const auto &fn = static_cast<const BoundFunctionExpression &>(*expr);
 			if (fn.winref != 0) {
 				return Reject("unresolved window function expression: " + fn.function_name);
-			}
-			if (fn.function_name.rfind("__deferred_", 0) == 0) {
-				return Reject("un-expanded deferred expression: " + fn.function_name);
 			}
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid()) {
 				return Reject("unbound scalar function: " + fn.function_name);
@@ -563,10 +559,7 @@ ValidatePhysicalTableScan(const PhysicalTableScan &scan)
 }
 
 PhysicalCapabilityResult
-ValidateHashAggregate(const PhysicalHashAggregate &agg,
-                      const PhysicalBigintLineageMap &bigint_lineage,
-                      TableScanBigintCapCheckFn scan_col_exceeds_cap,
-                      void *cap_ctx)
+ValidateHashAggregate(const PhysicalHashAggregate &agg)
 {
 	for (const auto &pp : agg.pre_projections) {
 		if (!pp.logical_type.IsValid()) {
@@ -672,21 +665,6 @@ ValidateHashAggregate(const PhysicalHashAggregate &agg,
 			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
 			     ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
 			    ba.return_type.id == LogicalTypeId::DECIMAL &&
-			    ba.children[0]->return_type.id == LogicalTypeId::BIGINT) {
-				const bool is_variance = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp());
-				const int64_t safe_cap = is_variance ? kVarianceSafeBigintCap : kStddevSafeBigintCap;
-				if (PhysicalExprBigintExceedsCap(
-						ba.children[0].get(), safe_cap, bigint_lineage, scan_col_exceeds_cap, cap_ctx)) {
-					return Reject(is_variance
-						? ("BIGINT variance aggregate '" + ba.function_name +
-						   "' magnitude can exceed 128-bit fixed-point capacity")
-						: ("BIGINT stddev aggregate '" + ba.function_name +
-						   "' magnitude can exceed 53-bit float64 precision bound"));
-				}
-			}
-			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
-			     ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
-			    ba.return_type.id == LogicalTypeId::DECIMAL &&
 			    ba.children[0]->return_type.id == LogicalTypeId::DECIMAL) {
 				const auto &in_lt = ba.children[0]->return_type;
 				int in_int_digits = 0;
@@ -767,10 +745,7 @@ ValidateHashAggregate(const PhysicalHashAggregate &agg,
 }
 
 PhysicalCapabilityResult
-ValidateNode(const PhysicalOperator &op,
-             const PhysicalBigintLineageMap &bigint_lineage,
-             TableScanBigintCapCheckFn scan_col_exceeds_cap,
-             void *cap_ctx)
+ValidateNode(const PhysicalOperator &op)
 {
 	switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN:
@@ -894,10 +869,7 @@ ValidateNode(const PhysicalOperator &op,
 				return Reject("HASH_GROUP_BY requires one non-null child");
 			}
 			auto r = ValidateHashAggregate(
-				static_cast<const PhysicalHashAggregate &>(op),
-				bigint_lineage,
-				scan_col_exceeds_cap,
-				cap_ctx);
+				static_cast<const PhysicalHashAggregate &>(op));
 			if (!r.supported) {
 				return r;
 			}
@@ -1200,7 +1172,7 @@ ValidateNode(const PhysicalOperator &op,
 		if (!ch) {
 			return Reject("physical operator has null child");
 		}
-		auto r = ValidateNode(*ch, bigint_lineage, scan_col_exceeds_cap, cap_ctx);
+		auto r = ValidateNode(*ch);
 		if (!r.supported) {
 			return r;
 		}
@@ -1235,9 +1207,7 @@ ValidateWithTiesLimits(const PhysicalOperator &op)
 }  // namespace
 
 PhysicalCapabilityResult
-PhysicalCapabilityValidator::Validate(const PhysicalPlan &plan,
-                                      TableScanBigintCapCheckFn scan_col_exceeds_cap,
-                                      void *cap_ctx)
+PhysicalCapabilityValidator::Validate(const PhysicalPlan &plan)
 {
 	if (plan.Empty()) {
 		return Reject("null physical plan");
@@ -1247,9 +1217,7 @@ PhysicalCapabilityValidator::Validate(const PhysicalPlan &plan,
 	if (!ties.supported) {
 		return ties;
 	}
-	PhysicalBigintLineageMap bigint_lineage;
-	CollectPhysicalBigintColumnLineage(root, bigint_lineage);
-	return ValidateNode(root, bigint_lineage, scan_col_exceeds_cap, cap_ctx);
+	return ValidateNode(root);
 }
 
 }  // namespace yaap

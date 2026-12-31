@@ -518,6 +518,34 @@ GatherImpl(const TupleDataLayout *layout,
 									  agg.kind == TdcAggKind::VAR_POP);
 			const bool is_sample = (agg.kind == TdcAggKind::STDDEV_SAMP ||
 									agg.kind == TdcAggKind::VAR_SAMP);
+			if (agg.output_phys == yaap::core::PhysicalType::STRING ||
+				agg.output_phys == yaap::core::PhysicalType::VAR_BYTES)
+			{
+				bool has_val = false;
+				uint8_t wire_buf[64];
+				uint32_t wire_len = 0;
+				if (!yaap::core::agg_kernels::WelfordStddevStateOps::FinalizeVarNumeric(
+						row_ptr + agg.offset,
+						agg.input_numeric_scale,
+						is_variance,
+						is_sample,
+						has_val,
+						wire_buf,
+						wire_len))
+					YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for variance/stddev aggregate");
+				if (has_val)
+				{
+					chunk.string_col(out_col)[row_idx] = chunk.store_column_string_bytes(
+						out_col, reinterpret_cast<const char *>(wire_buf), wire_len);
+					chunk.set_valid(out_col, row_idx);
+				}
+				else
+				{
+					chunk.string_col(out_col)[row_idx] = {};
+					chunk.set_null(out_col, row_idx);
+				}
+				continue;
+			}
 			bool has_val = false;
 			bool is_special = false;
 			NumericWideInt widened = WideIntFromInt64(0);

@@ -23,7 +23,6 @@ struct PgPlanHostMetadata {
 	std::vector<uint32_t> inval_collation_oids;
 	PlanCompileTimings timings{};
 	uint8_t compiled_numeric_mode = 0;
-	bool transient_plan = false;
 };
 
 struct RegisteredOptimizerPlan {

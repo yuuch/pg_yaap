@@ -22,6 +22,7 @@ extern "C" {
 
 #include "compiler/optimizer_plan_bundle.hpp"
 #include "compiler/pipeline_compiler.hpp"
+#include "optimizer/physical/physical_plan_cost.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
@@ -371,8 +372,6 @@ TryBuildOptimizerPlanCpp(const Query *parse,
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
-		if (cap.used_live_heap_sample)
-			host_meta.transient_plan = true;
 		MemoryContext plan_cache_mcxt = GetOptimizerPlanCacheMemoryContext();
 		plan_cache_reset_guard.active = true;
 		const auto plan_cache_res = yaap::core::ChunkMemoryResource::FromOps(
@@ -759,22 +758,6 @@ pg_yaap_check_optimizer_plan_acls(uint64 plan_id)
 	});
 }
 
-bool
-pg_yaap_optimizer_plan_is_transient(uint64 plan_id)
-{
-	if (plan_id == 0)
-		return false;
-	try
-	{
-		const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
-		return registered != nullptr && registered->host_meta.transient_plan;
-	}
-	catch (...)
-	{
-		return false;
-	}
-}
-
 double
 pg_yaap_optimizer_plan_estimated_rows(uint64 plan_id)
 {
@@ -846,6 +829,38 @@ pg_yaap_optimizer_plan_estimated_width(uint64 plan_id)
 	{
 		return 0;
 	}
+}
+
+void
+pg_yaap_optimizer_plan_estimated_cost(uint64 plan_id,
+									  double *out_startup_cost,
+									  double *out_total_cost)
+{
+	double startup = 0.0;
+	double total = 0.01;
+	if (plan_id != 0)
+	{
+		try
+		{
+			const auto *registered = pg_yaap::LookupRegisteredOptimizerPlanById(plan_id);
+			if (registered != nullptr && !registered->bundle.physical_plan.Empty())
+			{
+				const auto est = yaap::EstimatePhysicalPlanCost(
+					registered->bundle.physical_plan);
+				startup = est.startup;
+				total = est.total;
+			}
+		}
+		catch (...)
+		{
+			startup = 0.0;
+			total = 0.01;
+		}
+	}
+	if (out_startup_cost != nullptr)
+		*out_startup_cost = startup;
+	if (out_total_cost != nullptr)
+		*out_total_cost = total;
 }
 
 bool

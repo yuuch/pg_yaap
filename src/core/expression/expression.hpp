@@ -48,7 +48,8 @@ enum class ExpressionType {
 	BOUND_CONJUNCTION,
 	BOUND_CASE,
 	BOUND_CAST,
-	BOUND_SUBQUERY
+	BOUND_SUBQUERY,
+	BOUND_BINDER_DEFERRED
 };
 
 struct TableIndex {

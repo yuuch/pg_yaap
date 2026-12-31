@@ -226,20 +226,11 @@ VerifyExpression(const Expression *expr,
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			if (is_executable)
+			if (is_executable && fn->winref != 0)
 			{
-				if (fn->winref != 0)
-				{
-					ThrowInvariant(ctx.stage_name,
-								   std::string("unlowered window function (winref != 0) '") +
-									   fn->function_name + "' in " + op_label);
-				}
-				if (fn->function_name.rfind("__deferred_", 0) == 0)
-				{
-					ThrowInvariant(ctx.stage_name,
-								   std::string("unlowered deferred function '") +
-									   fn->function_name + "' in " + op_label);
-				}
+				ThrowInvariant(ctx.stage_name,
+							   std::string("unlowered window function (winref != 0) '") +
+								   fn->function_name + "' in " + op_label);
 			}
 			for (const auto &ch : fn->children)
 			{
@@ -333,6 +324,13 @@ VerifyExpression(const Expression *expr,
 			}
 			return;
 		}
+		case ExpressionType::BOUND_BINDER_DEFERRED:
+			if (is_executable)
+			{
+				ThrowInvariant(ctx.stage_name,
+							   std::string("unlowered BOUND_BINDER_DEFERRED expression in ") + op_label);
+			}
+			return;
 		default:
 			return;
 	}

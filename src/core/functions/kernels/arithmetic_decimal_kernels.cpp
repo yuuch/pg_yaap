@@ -1361,7 +1361,7 @@ void
 RegisterArithmeticKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	RegisterArithmeticIntKernels(reg);
 	RegisterArithmeticFloatKernels(reg);

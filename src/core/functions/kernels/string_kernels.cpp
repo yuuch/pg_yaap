@@ -1126,9 +1126,9 @@ void
 RegisterStringKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kStrNoThrow{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kStrThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kChar1ByteToStr, "str.char1_to_str", Char1ByteToStrKernelFn, kStrNoThrow);
 	reg.RegisterKernel(NativeKernelId::kStrLike, "str.like", LikeKernelFn<false, false>, kStrThrow,

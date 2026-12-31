@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,9 +48,46 @@ struct ActiveRecursiveCteEntry {
 	bool is_self_scope = false;
 };
 
+using BinderExprKey = std::shared_ptr<const yaap::Expression>;
+
+/*
+ * Clones an expression tree into an immutable key suitable for binder-stage
+ * semantic matching and deduplication. Unlike Expression::Copy(), live
+ * BoundSubqueryExpression nodes are cloned as key-only shells (preserving
+ * subplan_semantic_key with subquery_plan = nullptr) so pre-promotion
+ * expressions containing SubLinks never trip BoundSubqueryExpression::Copy().
+ */
+BinderExprKey MakeBinderExprKey(const yaap::Expression *expr);
+
+inline bool
+BinderExprKeysEqual(const yaap::Expression *lhs, const yaap::Expression *rhs)
+{
+	if (lhs == rhs)
+		return true;
+	if (lhs == nullptr || rhs == nullptr)
+		return false;
+	return lhs->Equals(*rhs);
+}
+
+struct BinderExprKeyHash {
+	size_t operator()(const BinderExprKey &k) const noexcept
+	{
+		return k != nullptr ? static_cast<size_t>(k->Hash()) : 0u;
+	}
+};
+
+struct BinderExprKeyEqual {
+	bool operator()(const BinderExprKey &a, const BinderExprKey &b) const
+	{
+		return BinderExprKeysEqual(a.get(), b.get());
+	}
+};
+
+using BinderExprKeySet = std::unordered_set<BinderExprKey, BinderExprKeyHash, BinderExprKeyEqual>;
+
 struct WindowSemanticKeys {
-	std::vector<std::string> raw_arg_keys;
-	std::string raw_filter_key;
+	std::vector<BinderExprKey> raw_arg_keys;
+	BinderExprKey raw_filter_key;
 };
 
 struct BinderSharedState {
@@ -59,9 +97,9 @@ struct BinderSharedState {
 	bool uses_temp_table = false;
 	int expr_depth = 0;
 	int query_depth = 0;
-	std::unordered_map<size_t, std::vector<std::string>> output_semantic_keys;
-	std::unordered_map<size_t, std::vector<std::string>> raw_group_keys;
-	std::unordered_map<size_t, std::vector<std::string>> raw_aggregate_keys;
+	std::unordered_map<size_t, std::vector<BinderExprKey>> output_semantic_keys;
+	std::unordered_map<size_t, std::vector<BinderExprKey>> raw_group_keys;
+	std::unordered_map<size_t, std::vector<BinderExprKey>> raw_aggregate_keys;
 	std::unordered_map<size_t, std::vector<WindowSemanticKeys>> window_semantic_keys;
 
 	void RollbackTableIndexesFrom(size_t threshold) noexcept

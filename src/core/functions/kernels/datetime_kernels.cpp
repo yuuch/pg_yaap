@@ -727,9 +727,9 @@ void
 RegisterDatetimeKernels(FunctionRegistry &reg)
 {
 	static constexpr FunctionProperties kPureThrow{
-		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 	static constexpr FunctionProperties kPureNoThrow{
-		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+		true, true, false, true, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kDateAddDays, "dt.date_add_days", DateAddSubDaysFn<DateAddOp>, kPureThrow);
 	reg.RegisterKernel(NativeKernelId::kDateSubDays, "dt.date_sub_days", DateAddSubDaysFn<DateSubOp>, kPureThrow);

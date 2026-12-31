@@ -27,9 +27,11 @@ char *pg_yaap_describe_optimizer_plan(uint64 plan_id);
 void pg_yaap_check_explain_table_permissions(const Query *parse);
 void pg_yaap_check_optimizer_plan_acls(uint64 plan_id);
 void pg_yaap_verify_optimizer_plan_gucs(uint64 plan_id);
-bool pg_yaap_optimizer_plan_is_transient(uint64 plan_id);
 double pg_yaap_optimizer_plan_estimated_rows(uint64 plan_id);
 int pg_yaap_optimizer_plan_estimated_width(uint64 plan_id);
+void pg_yaap_optimizer_plan_estimated_cost(uint64 plan_id,
+										   double *out_startup_cost,
+										   double *out_total_cost);
 
 static inline bool
 pg_yaap_plannedstmt_has_targetlist(const PlannedStmt *plannedstmt)

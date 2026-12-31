@@ -90,6 +90,10 @@ public:
 	bool RunSandboxedConstantEval(
 		const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
 		bool *out_numeric_overflow = nullptr) const override;
+
+	bool HostFuncValidatesConstArgsOnNull(
+		const uint8_t *host_payload,
+		uint32_t host_payload_len) const noexcept override;
 };
 
 }  // namespace yaap::postgres

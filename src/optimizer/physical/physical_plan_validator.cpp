@@ -93,7 +93,8 @@ ExpressionContainsUnloweredNode(const Expression *expression)
 	if (expression == nullptr) {
 		return false;
 	}
-	if (expression->type == ExpressionType::BOUND_SUBQUERY) {
+	if (expression->type == ExpressionType::BOUND_SUBQUERY ||
+		expression->type == ExpressionType::BOUND_BINDER_DEFERRED) {
 		return true;
 	}
 	if (expression->type == ExpressionType::BOUND_PARAM) {
@@ -124,7 +125,7 @@ ExpressionContainsUnloweredNode(const Expression *expression)
 	}
 	if (expression->type == ExpressionType::BOUND_FUNCTION) {
 		const auto *function = static_cast<const BoundFunctionExpression *>(expression);
-		if (function->winref != 0 || function->function_name.rfind("__deferred_", 0) == 0) {
+		if (function->winref != 0) {
 			return true;
 		}
 		for (const auto &child : function->children) {

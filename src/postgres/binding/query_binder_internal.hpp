@@ -259,6 +259,105 @@ struct RowComparePairMeta {
 	uint32_t last_opno = 0;
 	uint32_t last_func = 0;
 	uint32_t input_collid = 0;
+
+	bool operator==(const RowComparePairMeta &o) const noexcept
+	{
+		return lt_opno == o.lt_opno && lt_func == o.lt_func &&
+		       gt_opno == o.gt_opno && gt_func == o.gt_func &&
+		       eq_opno == o.eq_opno && eq_func == o.eq_func &&
+		       last_opno == o.last_opno && last_func == o.last_func &&
+		       input_collid == o.input_collid;
+	}
+};
+
+enum class BinderDeferredKind : uint8_t {
+	NULLIF,
+	SCALAR_ARRAY_OP,
+	DISTINCT_FROM,
+	ROW_COMPARE,
+};
+
+/*
+ * Binder-private typed AST placeholder for constructs (NULLIF, ScalarArrayOp,
+ * DistinctExpr, RowCompareExpr) whose operands contain subqueries and must wait
+ * until subquery lowering runs before expanding into CASE / boolean trees.
+ */
+class BinderDeferredExpression : public yaap::Expression {
+public:
+	BinderDeferredKind kind;
+	std::vector<std::unique_ptr<yaap::Expression>> children;
+
+	/* NULLIF (reconcile_untyped) / SCALAR_ARRAY_OP (use_or) metadata */
+	bool flag = false;
+	uint32_t opfuncid = 0;
+	uint32_t inputcollid = 0;
+	std::string opname;
+
+	/* ROW_COMPARE metadata */
+	int32_t row_cmptype = 0;
+	std::vector<RowComparePairMeta> row_pairs;
+
+	BinderDeferredExpression(BinderDeferredKind kind, LogicalType ret_type)
+		: yaap::Expression(yaap::ExpressionType::BOUND_BINDER_DEFERRED, ret_type),
+		  kind(kind) {}
+
+	std::unique_ptr<yaap::Expression> Copy() const override
+	{
+		auto copy = std::make_unique<BinderDeferredExpression>(kind, return_type);
+		copy->flag = flag;
+		copy->opfuncid = opfuncid;
+		copy->inputcollid = inputcollid;
+		copy->opname = opname;
+		copy->row_cmptype = row_cmptype;
+		copy->row_pairs = row_pairs;
+		copy->children.reserve(children.size());
+		for (const auto &ch : children)
+			copy->children.push_back(ch ? ch->Copy() : nullptr);
+		return copy;
+	}
+
+	bool Equals(const yaap::Expression &other) const override
+	{
+		if (other.type != yaap::ExpressionType::BOUND_BINDER_DEFERRED)
+			return false;
+		const auto &o = static_cast<const BinderDeferredExpression &>(other);
+		if (kind != o.kind || flag != o.flag || opfuncid != o.opfuncid ||
+			inputcollid != o.inputcollid || opname != o.opname ||
+			row_cmptype != o.row_cmptype || row_pairs != o.row_pairs ||
+			!return_type.ExactEquals(o.return_type) ||
+			children.size() != o.children.size())
+		{
+			return false;
+		}
+		for (size_t i = 0; i < children.size(); ++i)
+		{
+			if ((children[i] == nullptr) != (o.children[i] == nullptr))
+				return false;
+			if (children[i] != nullptr && !children[i]->Equals(*o.children[i]))
+				return false;
+		}
+		return true;
+	}
+
+	uint64_t Hash() const override
+	{
+		uint64_t h = 14695981039346656037ULL;
+		auto mix = [&h](uint64_t v) {
+			h ^= v;
+			h *= 1099511628211ULL;
+		};
+		mix(static_cast<uint64_t>(yaap::ExpressionType::BOUND_BINDER_DEFERRED));
+		mix(static_cast<uint64_t>(kind));
+		mix(flag ? 1ULL : 0ULL);
+		mix(opfuncid);
+		mix(inputcollid);
+		mix(std::hash<std::string>{}(opname));
+		mix(static_cast<uint64_t>(row_cmptype));
+		mix(row_pairs.size());
+		for (const auto &ch : children)
+			mix(ch ? ch->Hash() : 0ULL);
+		return h;
+	}
 };
 
 std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
@@ -271,13 +370,24 @@ std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
 struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
-	std::string semantic_key;
-	std::string raw_semantic_key;
+	const yaap::Expression *source_expr = nullptr;
+	BinderExprKey semantic_key;
+	BinderExprKey raw_semantic_key;
 	std::string table_name;
 	bool has_source_binding = false;
 	bool not_null = false;
 	LogicalType logical_type = LogicalType::Invalid();
 	yaap::ColumnBinding source_binding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+
+	const yaap::Expression *SemanticKeyExpr() const noexcept
+	{
+		return semantic_key ? semantic_key.get() : source_expr;
+	}
+
+	BinderExprKey PersistSemanticKey() const
+	{
+		return semantic_key ? semantic_key : MakeBinderExprKey(source_expr);
+	}
 };
 
 inline bool
@@ -320,7 +430,6 @@ std::unique_ptr<yaap::Expression> CastOrAdoptType(
     const LogicalType &target,
     TypeRegistry &reg);
 bool ExpressionContainsSubquery(const yaap::Expression *expr);
-std::string ExpressionSemanticKey(yaap::Expression *expression);
 std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
                                     const LogicalType &pg_bound_ret,

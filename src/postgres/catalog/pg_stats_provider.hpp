@@ -17,18 +17,6 @@ public:
 
 	static size_t EstimatePartitionLeafCardinality(uint32_t relid);
 
-	static bool RelAttrBigintExceedsCap(
-		uint32_t relid,
-		int16_t attnum,
-		bool inh,
-		int64_t cap,
-		bool &out_found_stats);
-
-	static bool UnanalyzedRelAttrBigintExceedsCap(
-		uint32_t relid,
-		int16_t attnum,
-		int64_t cap);
-
 	static bool InspectBareNumericAttrStats(
 		uint32_t relid,
 		int16_t attnum,
