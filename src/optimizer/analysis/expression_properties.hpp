@@ -67,4 +67,21 @@ bool ExpressionsReferenceOnlyAllowedTables(
 	const std::vector<std::unique_ptr<Expression>> &expressions,
 	const std::set<size_t> &allowed_tables);
 
+/*
+ * Host-neutral constant expression evaluation via YAAP's ExprCompiler +
+ * ExprExecutor (using the registered HostRuntimeBridge for HOST_ADAPTER nodes).
+ * Returns false on compilation/runtime evaluation failure without throwing
+ * (except std::bad_alloc), optionally flagging NUMERIC_OUT_OF_RANGE.
+ */
+bool TryEvaluateConstantExpr(const Expression *expr,
+							 core::Value &out_val,
+							 bool *out_numeric_overflow = nullptr);
+
+/*
+ * Return true if `fn` is a native constant DECIMAL arithmetic expression
+ * (kAddDec/kSubDec/kMulDec/kNegDec/kAbsDec) whose exact evaluation overflows
+ * YAAP's 128-bit fixed-point range (NUMERIC_OUT_OF_RANGE).
+ */
+bool ConstantDecimalArithOverflows128Bit(const BoundFunctionExpression &fn);
+
 }  // namespace yaap

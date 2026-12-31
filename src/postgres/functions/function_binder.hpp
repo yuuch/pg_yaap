@@ -145,7 +145,8 @@ public:
 		const std::vector<yaap::core::LogicalType> &arg_types,
 		yaap::core::TypeRegistry &reg,
 		bool force_cstring_return = false,
-		bool func_variadic = false);
+		bool func_variadic = false,
+		bool skip_acl_check = false);
 
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;

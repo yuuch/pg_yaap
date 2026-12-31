@@ -934,10 +934,13 @@ PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan
 		}
 	}
 
-	if (!dependent_join->has_branch_guard &&
+	const bool single_guard_uncorrelated =
+		(join->join_type == JOIN_SINGLE && join->conditions.empty());
+	if ((!dependent_join->has_branch_guard || single_guard_uncorrelated) &&
 		join->join_type != JOIN_MARK &&
 		!SubtreeReferencesAnyTable(plan->children[1].get(), exposed_left_tables)) {
 		join->correlation_mode = CorrelationMode::NONE;
+		dependent_join->has_branch_guard = false;
 		dependent_join->correlated_columns.clear();
 		if (join->join_type == JOIN_INNER && join->conditions.empty()) {
 			auto cp = std::make_unique<LogicalCrossProduct>();

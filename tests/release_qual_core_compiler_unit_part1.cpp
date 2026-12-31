@@ -717,8 +717,8 @@ TestOptimizerRewriteInvariants()
 	}
 
 	/* 5. Projection strict-NULL folding & non-strict preservation:
-	 *    - Non-throwing strict expr `c0 * CAST(NULL AS INT)` folds to NULL;
-	 *    - Potentially-throwing strict expr `(c0 / 0) * CAST(NULL AS INT)` preserves the throwing child;
+	 *    - Strict exprs with constant NULL (`c0 * CAST(NULL AS INT)` and `(c0 / 0) * CAST(NULL AS INT)`)
+	 *      fold to NULL (matching PostgreSQL and DuckDB);
 	 *    - `COALESCE(NULL, c0)` simplifies to `c0`; `COALESCE(c0, 1)` stays non-strict; `(NULL IS NULL)` folds to TRUE. */
 	{
 		auto g = make_get(1, "big_fact", 1);
@@ -782,8 +782,9 @@ TestOptimizerRewriteInvariants()
 		assert(op_proj->expressions[2]->type == yaap::ExpressionType::BOUND_FUNCTION);
 		assert(op_proj->expressions[3]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(!static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[3].get())->IsNull());
-		/* Throwing (c0 / 0) * NULL is NOT erased by optimizer NULL folding */
-		assert(op_proj->expressions[4]->type == yaap::ExpressionType::BOUND_FUNCTION);
+		/* Strict operator with pure constant NULL folds `(c0 / 0) * NULL` to NULL (matching PG & DuckDB) */
+		assert(op_proj->expressions[4]->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[4].get())->IsNull());
 	}
 
 	/* 6. Non-inner joins (JOIN_MARK and JOIN_ANTI for NULL NOT IN (SELECT ...))

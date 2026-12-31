@@ -906,7 +906,7 @@ QueryBinder::BindQuery(const ::Query *pg_query, BindQueryMode mode)
 
 	if (pg_query->jointree->quals != nullptr)
 	{
-		auto filter_expr = BindFilterExpression(pg_query->jointree->quals);
+		auto filter_expr = BindExpression(pg_query->jointree->quals);
 		if (!filter_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
 		plan = BindFilterWithSubqueries(

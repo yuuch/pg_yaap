@@ -1,10 +1,9 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "optimizer/analysis/decimal_bounds_analysis.hpp"
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/binding/plan_time_validator.h"
-#include "postgres/compat/pg_planner_sandbox.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
 extern "C" {
@@ -283,19 +282,6 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 							uintptr_t datum_bits,
 							bool is_null)
 {
-	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT && !is_null && typmod < VARHDRSZ)
-	{
-		const Oid raw_oid = static_cast<Oid>(type_oid);
-		const Oid base_oid = (raw_oid == NUMERICOID || raw_oid < FirstNormalObjectId)
-			? raw_oid
-			: InvokePgKernelCall([raw_oid]() { return getBaseType(raw_oid); });
-		if (base_oid == NUMERICOID &&
-			!PgNumericDatumFits128Bit(static_cast<Datum>(datum_bits), true))
-		{
-			throw yaap::UnsupportedQueryException(
-				"NUMERIC constant literal exceeds 128-bit fixed-point capacity");
-		}
-	}
 	yaap::core::Value val;
 	std::string err;
 	if (!yaap::postgres::PgEdgeCodec::DatumToValue(
@@ -328,18 +314,6 @@ QueryBinder::BindConstNode(const ::Const *con)
 }
 
 std::unique_ptr<yaap::Expression>
-QueryBinder::BindFilterExpression(::Node *pg_expr)
-{
-	struct FilterRootGuard {
-		bool &flag;
-		bool prev;
-		explicit FilterRootGuard(bool &f) : flag(f), prev(f) { f = true; }
-		~FilterRootGuard() { flag = prev; }
-	} root_guard(in_filter_truth_context_);
-	return BindExpression(pg_expr);
-}
-
-std::unique_ptr<yaap::Expression>
 QueryBinder::BindExpression(::Node *pg_expr)
 {
 	if (!pg_expr)
@@ -352,14 +326,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	} expr_depth_guard(shared_state_->expr_depth);
 	if (shared_state_->expr_depth > 256)
 		throw yaap::UnsupportedQueryException("Expression nesting depth exceeds YAAP binder limit");
-
-	const bool in_filter_truth_ctx = in_filter_truth_context_;
-	struct FilterTruthResetGuard {
-		bool &flag;
-		bool prev;
-		explicit FilterTruthResetGuard(bool &f) : flag(f), prev(f) { f = false; }
-		~FilterTruthResetGuard() { flag = prev; }
-	} filter_truth_guard(in_filter_truth_context_);
 
 	if (IsA(pg_expr, Var))
 	{
@@ -457,7 +423,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		IsA(pg_expr, ArrayExpr) ||
 		IsA(pg_expr, RowCompareExpr))
 	{
-		return BindCallableOrOperatorExpr(pg_expr, in_filter_truth_ctx);
+		return BindCallableOrOperatorExpr(pg_expr);
 	}
 
 	if (IsA(pg_expr, BoolExpr))
@@ -473,112 +439,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Unsupported BoolExpr operator");
 		}
 		auto bool_expr = std::make_unique<yaap::BoundConjunctionExpression>(kind);
-		if (kind == yaap::ConjunctionKind::AND || kind == yaap::ConjunctionKind::OR)
+		bool_expr->children.reserve(static_cast<size_t>(std::max(0, list_length(b->args))));
+		ListCell *lc;
+		foreach(lc, b->args)
 		{
-			const bool is_or = (kind == yaap::ConjunctionKind::OR);
-			std::vector<::Node *> raw_args;
-			std::vector<bool> arg_has_sublink;
-			ListCell *lc;
-			foreach(lc, b->args)
-			{
-				::Node *an = static_cast<::Node *>(lfirst(lc));
-				raw_args.push_back(an);
-				const bool has_sl = InvokePgKernelCall([an]() {
-					return ContainsPgSubLinkOnlyWalker(an, nullptr);
-				});
-				arg_has_sublink.push_back(has_sl);
-			}
-			std::vector<std::unique_ptr<yaap::Expression>> slots(raw_args.size());
-			/*
-			 * Match PostgreSQL's simplify_and_arguments / simplify_or_arguments:
-			 * evaluate non-SubLink arguments left-to-right (SubLinks themselves
-			 * are not entered by eval_const_expressions until SS_process_sublinks)
-			 * and stop immediately once a plan-time FALSE (AND) or TRUE (OR)
-			 * short-circuits all non-volatile siblings.
-			 */
-			for (size_t i = 0; i < raw_args.size(); ++i)
-			{
-				if (arg_has_sublink[i])
-					continue;
-				in_filter_truth_context_ = in_filter_truth_ctx;
-				slots[i] = BindExpression(raw_args[i]);
-				in_filter_truth_context_ = false;
-				if (!slots[i])
-					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
-				bool cn = false, cv = false;
-				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) ||
-					TryEvalStaticPgBool3Val(raw_args[i], cn, cv))
-				{
-					const bool short_circuited_from_filter_null = (in_filter_truth_ctx && cn);
-					if (short_circuited_from_filter_null)
-					{
-						cn = false;
-						cv = false;
-						slots[i] = MakeTypedBoolConst(false);
-					}
-					if (!cn && cv == is_or)
-					{
-						bool other_volatile = false;
-						for (size_t j = 0; j < raw_args.size(); ++j)
-						{
-							if (j == i)
-								continue;
-							if (InvokePgKernelCall([n = raw_args[j]]() {
-									return PgExprContainsVolatileReadOnly(n);
-								}))
-							{
-								other_volatile = true;
-								break;
-							}
-						}
-						if (!other_volatile)
-						{
-							const size_t check_limit =
-								short_circuited_from_filter_null ? raw_args.size() : i;
-							for (size_t j = 0; j < check_limit; ++j)
-							{
-								if (j != i && !slots[j])
-									EnsurePgOuterConstEvalValid(raw_args[j]);
-							}
-							return MakeTypedBoolConst(is_or);
-						}
-					}
-				}
-			}
-			bool_expr->children.reserve(raw_args.size());
-			for (size_t i = 0; i < raw_args.size(); ++i)
-			{
-				if (!slots[i])
-				{
-					in_filter_truth_context_ = in_filter_truth_ctx;
-					slots[i] = BindExpression(raw_args[i]);
-					in_filter_truth_context_ = false;
-					if (!slots[i])
-						throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
-				}
-				bool_expr->children.push_back(std::move(slots[i]));
-			}
-		}
-		else
-		{
-			ListCell *lc;
-			foreach(lc, b->args)
-			{
-				auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
-				if (!ch)
-					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
-				bool_expr->children.push_back(std::move(ch));
-			}
-		}
-		bool cn = false, cv = false;
-		if (TryEvalStaticBool3Val(bool_expr.get(), cn, cv))
-		{
-			if (in_filter_truth_ctx && cn)
-				return MakeTypedBoolConst(false);
-			return cn
-				? std::make_unique<yaap::BoundConstantExpression>(
-					  yaap::core::Value::Null(LogicalType::Boolean()))
-				: MakeTypedBoolConst(cv);
+			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
+			if (!ch)
+				throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
+			bool_expr->children.push_back(std::move(ch));
 		}
 		return bool_expr;
 	}
@@ -623,12 +491,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto child_expr = BindExpression(reinterpret_cast<::Node *>(test->arg));
 		if (!child_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind NullTest operand");
-		if (child_expr->type == yaap::ExpressionType::BOUND_CONSTANT)
-		{
-			const auto *c = static_cast<const yaap::BoundConstantExpression *>(child_expr.get());
-			const bool want_not_null = (test->nulltesttype != IS_NULL);
-			return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
-		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}
 
@@ -664,9 +526,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, RelabelType))
 	{
 		RelabelType *relabel = reinterpret_cast<RelabelType *>(pg_expr);
-		in_filter_truth_context_ = in_filter_truth_ctx;
 		auto inner = BindExpression(reinterpret_cast<::Node *>(relabel->arg));
-		in_filter_truth_context_ = false;
 		if (!inner)
 			return nullptr;
 		const LogicalType dst = TypeBinder::BindType(
@@ -710,17 +570,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(coercion->arg));
 		if (!inner)
 			return nullptr;
-		if (IsPlanTimeNullBoundExpr(inner.get()) &&
-			!InvokePgKernelCall([pg_expr]() { return PgExprContainsVolatileReadOnly(pg_expr); }))
-		{
-			const LogicalType dst = TypeBinder::BindType(
-				static_cast<uint32_t>(coercion->resulttype),
-				-1,
-				static_cast<uint32_t>(coercion->resultcollid),
-				type_registry_).logical_type;
-			if (dst.IsValid())
-				return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
-		}
 		const Oid src_oid = coercion->arg ? SafeExprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
 		const int32 src_tm = coercion->arg ? SafeExprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
 		const Oid src_coll = coercion->arg ? SafeExprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
@@ -732,7 +581,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_);
 		if (cio_res && yaap::ExprUsesHostAdapterFunction(cio_res.get()))
 			NoteHostAdapterBound();
-		VerifyImmutableConstExprNode(pg_expr, static_cast<uint32_t>(coercion->resulttype));
 		return cio_res;
 	}
 
@@ -749,6 +597,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			ctd->resulttypmod,
 			static_cast<uint32_t>(ctd->resultcollid),
 			type_registry_).logical_type;
+		if ((inner->return_type.id == LogicalTypeId::DECIMAL ||
+			 inner->return_type.id == LogicalTypeId::VARNUMERIC) &&
+			ctd->resulttypmod < VARHDRSZ &&
+			(dst.id == LogicalTypeId::DECIMAL || dst.id == LogicalTypeId::VARNUMERIC))
+			return inner;
 		return CastOrAdoptType(std::move(inner), dst, type_registry_);
 	}
 
@@ -785,28 +638,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		ClearIndeterminateCollationCaps(coalesce_expr->coalescetype, coalesce_expr->coalescecollid, ret_lt);
 
 		std::vector<std::unique_ptr<yaap::Expression>> raw_children;
-		std::vector<std::unique_ptr<yaap::Expression>> dropped_null_branches;
 		std::vector<const yaap::Expression *> branch_ptrs;
 		ListCell *lc;
 		foreach(lc, coalesce_expr->args)
 		{
-			::Node *raw_arg = static_cast<::Node *>(lfirst(lc));
-			auto arg = BindExpression(raw_arg);
+			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!arg)
 				throw yaap::UnsupportedQueryException("Failed to bind CoalesceExpr argument");
 			branch_ptrs.push_back(arg.get());
-			if (IsPlanTimeNullBoundExpr(arg.get()))
-			{
-				dropped_null_branches.push_back(std::move(arg));
-				continue;
-			}
-			const bool stop_after_const =
-				(arg->type == yaap::ExpressionType::BOUND_CONSTANT &&
-				 !static_cast<const yaap::BoundConstantExpression *>(arg.get())->IsNull()) ||
-				TryEvalStaticPgNonNullConst(raw_arg);
 			raw_children.push_back(std::move(arg));
-			if (stop_after_const)
-				break;
 		}
 		if (coal_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
@@ -877,54 +717,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		std::vector<RawWhen> raw_whens;
 		std::vector<const yaap::Expression *> branch_ptrs;
 		std::unique_ptr<yaap::Expression> else_expr;
-		bool matched_static_true = false;
 		ListCell *lc;
 		foreach(lc, case_expr->args)
 		{
 			CaseWhen *when = static_cast<CaseWhen *>(lfirst(lc));
-			bool pre_static_truth = false;
-			if (TryEvalStaticPgBoolWhen(
-					reinterpret_cast<const ::Node *>(when->expr),
-					pre_static_truth,
-					reinterpret_cast<const ::Node *>(case_expr->arg)))
-			{
-				if (!pre_static_truth)
-					continue;
-				auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
-				if (!res_expr)
-					throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
-				branch_ptrs.push_back(res_expr.get());
-				else_expr = std::move(res_expr);
-				matched_static_true = true;
-				break;
-			}
 			auto cond_expr = BindExpression(reinterpret_cast<::Node *>(when->expr));
 			if (!cond_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr condition");
-			bool static_truth = false;
-			if (TryEvalStaticBoolWhen(cond_expr.get(), static_truth))
-			{
-				if (!static_truth)
-				{
-					/* Prune unreachable WHEN FALSE / WHEN NULL branch without
-					 * evaluating its THEN result (matching PostgreSQL eval_const_expressions). */
-					continue;
-				}
-				auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
-				if (!res_expr)
-					throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
-				branch_ptrs.push_back(res_expr.get());
-				else_expr = std::move(res_expr);
-				matched_static_true = true;
-				break;
-			}
 			auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
 			if (!res_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
 			branch_ptrs.push_back(res_expr.get());
 			raw_whens.push_back(RawWhen{std::move(cond_expr), std::move(res_expr)});
 		}
-		if (!matched_static_true && case_expr->defresult != nullptr)
+		if (case_expr->defresult != nullptr)
 		{
 			else_expr = BindExpression(reinterpret_cast<::Node *>(case_expr->defresult));
 			if (!else_expr)

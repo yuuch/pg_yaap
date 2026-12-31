@@ -119,16 +119,8 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(const ::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
-	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr, bool in_filter_truth_ctx);
+	std::unique_ptr<yaap::Expression> BindCallableOrOperatorExpr(::Node *pg_expr);
 	std::unique_ptr<yaap::Expression> BindArrayOrRowExpr(::Node *pg_expr);
-	std::unique_ptr<yaap::Expression> BindFilterExpression(::Node *pg_expr);
-	void VerifyImmutableConstNumericFits128Bit(
-		::Node *pg_expr,
-		uint32_t func_oid,
-		uint32_t result_type_oid,
-		const ::List *args,
-		bool delegate_eval_error);
-	void VerifyImmutableConstExprNode(::Node *pg_expr, uint32_t result_type_oid);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
@@ -175,7 +167,6 @@ private:
 	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
-	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
 	struct GroupingSetRefBinding {
 		yaap::ColumnBinding binding;
@@ -183,10 +174,8 @@ private:
 		yaap::core::LogicalType type;
 	};
 	std::unordered_map<Index, GroupingSetRefBinding> grouping_set_ref_bindings_;
-	std::set<const ::Node *> verified_const_numeric_nodes_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
-	int in_values_expr_depth_ = 0;
 };
 
 }  // namespace yaap::postgres

@@ -2455,12 +2455,12 @@ TestSqlsmithRun49517828515Remediation()
 
 		std::unique_ptr<yaap::Expression> e = std::move(outer_call);
 		yaap::FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
-		/* RHS CASE folded to NULL, and outer_call must NOT erase throwing_lhs. */
+		/* Calling FoldConstantNullExpr a second time must still preserve throwing_lhs. */
+		yaap::FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
 		assert(e != nullptr && e->type == yaap::ExpressionType::BOUND_FUNCTION);
 		const auto *kept_fn = static_cast<const yaap::BoundFunctionExpression *>(e.get());
 		assert(kept_fn->children.size() == 2);
-		assert(kept_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
-		assert(static_cast<const yaap::BoundConstantExpression *>(kept_fn->children[1].get())->IsNull());
+		assert(kept_fn->children[1]->type == yaap::ExpressionType::BOUND_CASE);
 
 		/* NULLIF equality (kFuncEnvDepNullIfEq) with plan-time NULL LHS and throwing RHS
 		 * must also preserve the throwing RHS. */

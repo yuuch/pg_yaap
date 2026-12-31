@@ -3944,13 +3944,36 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
                 raise AssertionError(f'r49773_self_contradiction_short_circuits (w={w}) expected empty output, got {out!r}')
         print('[PASS] r49773_self_contradiction_short_circuits', flush=True)
 
+        # DuckDB arbitration (AGENTS.md Invariant #8): constant propagation + folding turns
+        # `sub.k < 0` (`1 < 0`) into statically false `Empty Result` (0 rows on DuckDB and YAAP,
+        # whereas PG refuses subquery pullup across LIMIT). Verify 0 rows on `sub.k < 0` and
+        # error parity on the live `sub.k > 0` predicate.
+        limit_const_false_sql = (
+            'SELECT sub.k, sub.r FROM ('
+            '  SELECT 1 AS k, pg_catalog.int4range(NULL, NULL, a.bad_flags) AS r '
+            '  FROM r49773_base a LIMIT 1'
+            ') sub WHERE sub.k < 0;'
+        )
+        for w in (1, 2):
+            exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {limit_const_false_sql}')
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(
+                    f'r49773_limit_const_false_short_circuits (w={w}) expected YAAP:\n{exp}'
+                )
+            out = checked_sql(setup_prefix(workers=w, enabled=True) + limit_const_false_sql)
+            if out != '':
+                raise AssertionError(
+                    f'r49773_limit_const_false_short_circuits (w={w}) expected empty output, got {out!r}'
+                )
+        print('[PASS] r49773_limit_const_false_short_circuits', flush=True)
+
         for qname, qsql, err_sub, exp_yaap in (
             (
-                'r49773_limit_barrier_constant_prop_preserves_subquery_error',
+                'r49773_limit_live_predicate_preserves_subquery_error',
                 'SELECT sub.k, sub.r FROM ('
                 '  SELECT 1 AS k, pg_catalog.int4range(NULL, NULL, a.bad_flags) AS r '
                 '  FROM r49773_base a LIMIT 1'
-                ') sub WHERE sub.k < 0;',
+                ') sub WHERE sub.k > 0;',
                 'invalid range bound flags',
                 True,
             ),
@@ -5372,11 +5395,25 @@ ANALYZE r50510_inner;
         extra_setup=force_strict,
         workers_list=(1, 2),
     )
+    # Without bind-time PG AST CaseExpr pruning, volatile pg_catalog.random() in a dead
+    # branch cleanly delegates to PG before registration, while bindable dead branches still
+    # prune and fold strict NULL in LogicalOptimizer.
     assert_parity(
-        'r50612_dead_case_volatile_branch_allows_strict_null_fold',
+        'r50612_dead_case_volatile_branch_delegates_cleanly',
         'SELECT id, '
         '       CAST(NULL AS int) + '
         '         CASE WHEN FALSE THEN (pg_catalog.random() * 10)::int '
+        '              ELSE 1 / (id - id) END AS c1 '
+        'FROM r50510_outer ORDER BY id;',
+        expect_yaap=False,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50612_dead_case_throwing_branch_allows_strict_null_fold',
+        'SELECT id, '
+        '       CAST(NULL AS int) + '
+        '         CASE WHEN FALSE THEN 1 / 0 '
         '              ELSE 1 / (id - id) END AS c1 '
         'FROM r50510_outer ORDER BY id;',
         expect_yaap=True,

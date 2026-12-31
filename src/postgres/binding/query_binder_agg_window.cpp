@@ -1,4 +1,4 @@
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/binding/query_binder_internal.hpp"
 
 namespace yaap::postgres {
@@ -32,7 +32,7 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 	}
 	if (IsA(node, SubLink))
 		return CollectAggrefNodesWalker(reinterpret_cast<SubLink *>(node)->testexpr, context);
-	return WalkPgLiveExprChildren(node, CollectAggrefNodesWalker, context, ctx->cpp_exc);
+	return PG_YAAP_EXPR_TREE_WALKER(node, CollectAggrefNodesWalker, context);
 }
 
 struct UngroupedVarWalkContext {
@@ -214,7 +214,7 @@ pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
 	}
 	const bool saved_at_top = ctx->at_top;
 	ctx->at_top = saved_at_top && IsA(node, RelabelType);
-	const bool stop = WalkPgLiveExprChildren(node, pg_yaap_collect_window_funcs_walker, cptr, ctx->cpp_exc);
+	const bool stop = PG_YAAP_EXPR_TREE_WALKER(node, pg_yaap_collect_window_funcs_walker, cptr);
 	ctx->at_top = saved_at_top;
 	return stop;
 }
@@ -626,7 +626,7 @@ QueryBinder::BindHaving(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 	if (pg_query->havingQual == nullptr)
 		return input;
 
-	auto having_expr = BindFilterExpression(pg_query->havingQual);
+	auto having_expr = BindExpression(pg_query->havingQual);
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr), shared_state_.get());

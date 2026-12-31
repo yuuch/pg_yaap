@@ -1,5 +1,5 @@
 #include "postgres/compat/pg_catalog_raii.hpp"
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
 

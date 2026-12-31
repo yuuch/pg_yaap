@@ -1,4 +1,4 @@
-#include "postgres/binding/pg_const_fold_probe.hpp"
+#include "postgres/binding/pg_query_readonly.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/binding/query_binder_internal.hpp"
@@ -566,12 +566,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (n_cols == 0)
 				throw yaap::UnsupportedQueryException("Unsupported zero-column VALUES RTE");
 
-			struct ValuesExprDepthGuard {
-				int &depth;
-				explicit ValuesExprDepthGuard(int &d) noexcept : depth(d) { ++depth; }
-				~ValuesExprDepthGuard() noexcept { --depth; }
-			} values_guard(in_values_expr_depth_);
-
 			std::vector<std::vector<std::unique_ptr<yaap::Expression>>> bound_rows;
 			bound_rows.reserve(static_cast<size_t>(list_length(rte->values_lists)));
 			ListCell *rlc;
@@ -756,7 +750,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->children.push_back(std::move(right_child));
 			if (jexpr->quals != nullptr)
 			{
-				auto join_cond = BindFilterExpression(jexpr->quals);
+				auto join_cond = BindExpression(jexpr->quals);
 				if (!join_cond)
 					throw yaap::UnsupportedQueryException("Failed to bind LATERAL JoinExpr quals");
 				if (ExpressionContainsSubquery(join_cond.get()))
@@ -783,7 +777,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (jexpr->quals != nullptr)
 		{
-			auto join_cond = BindFilterExpression(jexpr->quals);
+			auto join_cond = BindExpression(jexpr->quals);
 			if (!join_cond)
 				throw yaap::UnsupportedQueryException("Failed to bind JoinExpr quals");
 			join_op->conditions.push_back(std::move(join_cond));

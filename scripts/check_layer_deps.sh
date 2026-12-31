@@ -642,11 +642,10 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and sandbox-copied pg_const_fold_probe.cpp / plan_time_validator.cpp" \
+  "Direct eval_const_expressions() calls are restricted to PgEvalConstExprReadOnly (pg_query_readonly.hpp) and plan_time_validator.cpp" \
   '\beval_const_expressions\s*\(' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/binding/pg_query_readonly.hpp' \
-  --glob '!src/postgres/binding/pg_const_fold_probe.cpp' \
   --glob '!src/postgres/binding/plan_time_validator.cpp' \
   src/
 
@@ -667,6 +666,12 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/binding/plan_capability_validator.cpp' \
   --glob '!src/postgres/functions/prosupport_validator.*' \
+  src/
+
+check_zero_matches \
+  "Retired bind-time PG const-folding probe (pg_const_fold_probe) must not be reintroduced (fold constants in LogicalOptimizer)" \
+  '\b(pg_const_fold_probe|FoldAndCopyConstNodeInPgTry|TryEvalStaticPgBool|TryEvalStaticPgNonNullConst|TryFoldImmutableHostConstToExpr|VerifyImmutableConstNumericFits128Bit|VerifyImmutableConstExprNode|EnsurePgOuterConstEvalValid|WalkPgLiveExprChildren)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
   src/
 
 check_plan_time_validator_budget() {
@@ -749,7 +754,6 @@ check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatte
 check_module_line_budget "src/optimizer/physical/physical_bigint_lineage.cpp" 500
 check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
-check_module_line_budget "src/postgres/binding/pg_const_fold_probe.cpp" 900
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
 check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
 check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
@@ -778,7 +782,6 @@ check_zero_matches \
   --glob '!src/postgres/types/type_binder.cpp' \
   --glob '!src/postgres/functions/function_binder.cpp' \
   --glob '!src/postgres/binding/query_binder_expr.cpp' \
-  --glob '!src/postgres/binding/query_binder_expr_call.cpp' \
   --glob '!src/postgres/binding/query_binder_array_row.cpp' \
   src/
 
@@ -1416,7 +1419,6 @@ guard_open = re.compile(r'\b(' + '|'.join(guard_names) + r')\s*\(')
 # RunInPgPlannerSandbox / InvokePgKernelCall frame (must never nest
 # InvokePgKernelCall inside PG_TRY()).
 sandbox_only_helpers = {
-    ("src/postgres/binding/pg_const_fold_probe.cpp", "EvalShallowConstOrStableNode"),
     ("src/postgres/binding/pg_query_readonly.cpp", "CheckFunctionsInNodeReadOnly"),
 }
 
