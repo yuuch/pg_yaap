@@ -9,7 +9,9 @@ extern "C" {
 #include "nodes/primnodes.h"
 #include "utils/acl.h"
 #include "utils/elog.h"
+#include "utils/errcodes.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 }
 
 #include "postgres/compat/pg_compat.h"
@@ -953,6 +955,124 @@ PgHostRuntimeBridge::CompareTextCollation(const char *a,
 {
 	return PgEdgeCodec::CompareTextCollation(
 		a, alen, b, blen, static_cast<Oid>(collation_tag));
+}
+
+bool
+PgHostRuntimeBridge::RunSandboxedConstantEval(
+	const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
+	bool *out_numeric_overflow) const
+{
+	if (out_numeric_overflow != nullptr)
+		*out_numeric_overflow = false;
+	if (!fn)
+		return false;
+
+	auto is_fatal_errcode = [](int code) noexcept -> bool {
+		return code == ERRCODE_QUERY_CANCELED ||
+			   code == ERRCODE_ADMIN_SHUTDOWN ||
+			   code == ERRCODE_CRASH_SHUTDOWN ||
+			   code == ERRCODE_CANNOT_CONNECT_NOW ||
+			   code == ERRCODE_OUT_OF_MEMORY;
+	};
+
+	MemoryContext saved_mcxt = CurrentMemoryContext;
+	ResourceOwner saved_resowner = CurrentResourceOwner;
+	const int saved_scratch_depth = TransientScratchContextDepth();
+	MemoryContext bind_mcxt = nullptr;
+	MemoryContext eval_mcxt = nullptr;
+	ResourceOwner tmp_resowner = nullptr;
+
+	struct ScopedSandboxGuard {
+		MemoryContext saved_mcxt;
+		ResourceOwner saved_resowner;
+		int saved_scratch_depth;
+		MemoryContext &bind_mcxt;
+		MemoryContext &eval_mcxt;
+		ResourceOwner &tmp_resowner;
+
+		~ScopedSandboxGuard() noexcept
+		{
+			CurrentResourceOwner = saved_resowner;
+			TransientScratchContextDepth() = saved_scratch_depth;
+			MemoryContextSwitchTo(saved_mcxt);
+			ResourceOwner ro = tmp_resowner;
+			tmp_resowner = nullptr;
+			MemoryContext mc = bind_mcxt;
+			bind_mcxt = nullptr;
+			eval_mcxt = nullptr;
+			if (ro != nullptr || mc != nullptr)
+			{
+				InvokePgCleanupNoThrow([ro, mc]() {
+					if (ro != nullptr)
+					{
+						ResourceOwnerRelease(ro, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+						ResourceOwnerRelease(ro, RESOURCE_RELEASE_LOCKS, false, false);
+						ResourceOwnerRelease(ro, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+						ResourceOwnerDelete(ro);
+					}
+					if (mc != nullptr)
+						MemoryContextDelete(mc);
+				});
+			}
+		}
+	} sandbox_guard{
+		saved_mcxt, saved_resowner, saved_scratch_depth,
+		bind_mcxt, eval_mcxt, tmp_resowner};
+
+	bool overflow_seen = false;
+	bool ok = false;
+	try
+	{
+		InvokePgKernelCall([&]() {
+			bind_mcxt = AllocSetContextCreate(
+				saved_mcxt, "yaap_const_eval_bind", ALLOCSET_SMALL_SIZES);
+			eval_mcxt = AllocSetContextCreate(
+				bind_mcxt, "yaap_const_eval_scratch", ALLOCSET_SMALL_SIZES);
+			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_eval");
+		});
+		CurrentResourceOwner = tmp_resowner;
+		ok = fn(bind_mcxt, eval_mcxt);
+	}
+	catch (const CoreEvalError &e)
+	{
+		if (is_fatal_errcode(e.host_sqlstate()))
+			throw;
+		if (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE ||
+			e.host_sqlstate() == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+		{
+			overflow_seen = true;
+		}
+		ok = false;
+	}
+	catch (const PgKernelErrorException &e)
+	{
+		const int code = e.sqlerrcode();
+		if (is_fatal_errcode(code))
+			throw;
+		if (code == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+			overflow_seen = true;
+		ok = false;
+	}
+	catch (const YaapPgError &e)
+	{
+		if (is_fatal_errcode(e.sqlstate()))
+			throw;
+		if (e.sqlstate() == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+			overflow_seen = true;
+		ok = false;
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (...)
+	{
+		ok = false;
+	}
+
+	if (out_numeric_overflow != nullptr && overflow_seen)
+		*out_numeric_overflow = true;
+	return ok;
 }
 
 void

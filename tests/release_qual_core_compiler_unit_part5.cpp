@@ -2239,3 +2239,327 @@ TestSqlsmithRun52790298479Remediation()
 	}
 }
 
+void
+TestPr323ThinQueryBinderReviewFixes()
+{
+	using namespace yaap;
+
+	/* 1. CanonicalizeExpr (AppendCanonicalLiteralKey) must serialize typed Value
+	 *    payloads even when BoundConstantExpression::Text() is empty or formatted
+	 *    differently (e.g., DatumToValue without text vs folded Value::Date). */
+	{
+		const std::map<size_t, size_t> empty_map{};
+		bool ok1 = true, ok2 = true, ok3 = true;
+		Value raw_i42;
+		raw_i42.SetType(LogicalType::Integer());
+		raw_i42.SetNull(false);
+		raw_i42.SetInt64(42);
+		Value raw_i99;
+		raw_i99.SetType(LogicalType::Integer());
+		raw_i99.SetNull(false);
+		raw_i99.SetInt64(99);
+		BoundConstantExpression i42_no_text(std::move(raw_i42));
+		BoundConstantExpression i42_with_text(Value::Integer(42, "42"));
+		BoundConstantExpression i99_no_text(std::move(raw_i99));
+		assert(i42_no_text.Text().empty());
+		assert(i99_no_text.Text().empty());
+		const std::string k42a = CanonicalizeExpr(&i42_no_text, empty_map, ok1);
+		const std::string k42b = CanonicalizeExpr(&i42_with_text, empty_map, ok2);
+		const std::string k99 = CanonicalizeExpr(&i99_no_text, empty_map, ok3);
+		assert(ok1 && ok2 && ok3);
+		assert(k42a == k42b);
+		assert(k42a != k99);
+
+		bool ok_dt1 = true, ok_dt2 = true;
+		BoundConstantExpression dt_iso(Value::Date(42, "2000-02-12"));
+		BoundConstantExpression dt_folded(Value::Date(42));
+		assert(dt_iso.Text() != dt_folded.Text());
+		assert(CanonicalizeExpr(&dt_iso, empty_map, ok_dt1) ==
+			   CanonicalizeExpr(&dt_folded, empty_map, ok_dt2));
+		assert(ok_dt1 && ok_dt2);
+
+		bool ok_d1 = true, ok_d2 = true;
+		BoundConstantExpression dec_a(Value::Decimal(123, 10, 2));
+		BoundConstantExpression dec_b(Value::Decimal(456, 10, 2));
+		assert(CanonicalizeExpr(&dec_a, empty_map, ok_d1) !=
+			   CanonicalizeExpr(&dec_b, empty_map, ok_d2));
+		assert(ok_d1 && ok_d2);
+
+		bool ok_f1 = true, ok_f2 = true, ok_f3 = true;
+		BoundConstantExpression f_neg_zero(Value::Double(-0.0));
+		BoundConstantExpression f_pos_zero(Value::Double(+0.0));
+		BoundConstantExpression f_one(Value::Double(1.0));
+		assert(CanonicalizeExpr(&f_neg_zero, empty_map, ok_f1) ==
+			   CanonicalizeExpr(&f_pos_zero, empty_map, ok_f2));
+		assert(CanonicalizeExpr(&f_pos_zero, empty_map, ok_f2) !=
+			   CanonicalizeExpr(&f_one, empty_map, ok_f3));
+		assert(ok_f1 && ok_f2 && ok_f3);
+	}
+
+	/* 2. FoldConstantNullExpr must reduce DATE <op> Const(TIMESTAMP) comparisons
+	 *    to native kCmpI32(DATE, Const(DATE)) after constant folding. */
+	{
+		constexpr int64_t kUsecsPerDay = 86400000000LL;
+		BoundFunction host_lt{};
+		host_lt.provider = FunctionProviderKind::HOST_ADAPTER;
+		host_lt.signature.name = "date_lt_timestamp";
+		host_lt.signature.arg_types = {LogicalType::Date(), LogicalType::Timestamp()};
+		host_lt.signature.return_type = LogicalType::Boolean();
+		host_lt.bind_data = KernelBindData::Cmp(CmpKind::LT);
+		host_lt.properties.deterministic = true;
+
+		auto cmp = std::make_unique<BoundFunctionExpression>(
+			"<", host_lt, LogicalType::Boolean());
+		cmp->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "dt", LogicalType::Date()));
+		cmp->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::Timestamp(10 * kUsecsPerDay + 3600000000LL)));
+		std::unique_ptr<Expression> expr = std::move(cmp);
+		FoldConstantNullExpr(expr, /*in_filter_truth_context=*/true);
+		assert(expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION);
+		const auto *reduced = static_cast<const BoundFunctionExpression *>(expr.get());
+		assert(reduced->bound_fn.IsNative());
+		assert(reduced->bound_fn.native_kernel_id == NativeKernelId::kCmpI32);
+		assert(reduced->bound_fn.bind_data.AsCmpKind() == CmpKind::LE);
+		assert(reduced->children.size() == 2);
+		assert(reduced->children[1]->type == ExpressionType::BOUND_CONSTANT);
+		const auto *rhs_date = static_cast<const BoundConstantExpression *>(reduced->children[1].get());
+		assert(rhs_date->return_type.id == LogicalTypeId::DATE);
+		assert(rhs_date->val.GetInt64() == 10);
+
+		/* Reversed order: Const(TIMESTAMP: day 10 + 1h) <= DATE -> DATE >= ts -> DATE > 10. */
+		BoundFunction host_le = host_lt;
+		host_le.signature.name = "timestamp_le_date";
+		host_le.signature.arg_types = {LogicalType::Timestamp(), LogicalType::Date()};
+		host_le.bind_data = KernelBindData::Cmp(CmpKind::LE);
+		auto rev_cmp = std::make_unique<BoundFunctionExpression>(
+			"<=", host_le, LogicalType::Boolean());
+		rev_cmp->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::Timestamp(10 * kUsecsPerDay + 3600000000LL)));
+		rev_cmp->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "dt", LogicalType::Date()));
+		std::unique_ptr<Expression> rev_expr = std::move(rev_cmp);
+		FoldConstantNullExpr(rev_expr, /*in_filter_truth_context=*/true);
+		assert(rev_expr != nullptr && rev_expr->type == ExpressionType::BOUND_FUNCTION);
+		const auto *rev_red = static_cast<const BoundFunctionExpression *>(rev_expr.get());
+		assert(rev_red->bound_fn.IsNative());
+		assert(rev_red->bound_fn.native_kernel_id == NativeKernelId::kCmpI32);
+		assert(rev_red->bound_fn.bind_data.AsCmpKind() == CmpKind::GT);
+	}
+
+	/* 3. allow_all_null_case_fold must propagate through nested CASE/COALESCE/NOT
+	 *    so a throwing sibling is not suppressed by premature NULL folding. */
+	{
+		auto make_nested_all_null_case = []() -> std::unique_ptr<Expression> {
+			auto col = std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "b", LogicalType::Boolean());
+			auto inner = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+			inner->case_checks.push_back(CaseCheck{
+				col->Copy(),
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+			inner->else_expr =
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer()));
+
+			auto outer = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
+			outer->case_checks.push_back(CaseCheck{std::move(col), std::move(inner)});
+			outer->else_expr =
+				std::make_unique<BoundConstantExpression>(Value::Null(LogicalType::Integer()));
+			return outer;
+		};
+
+		BoundFunction div_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "/", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Integer());
+		auto div_zero = std::make_unique<BoundFunctionExpression>("/", div_bf, LogicalType::Integer());
+		div_zero->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+		div_zero->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+
+		BoundFunction add_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kAddI32Checked, "+", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Integer());
+		auto sum_throwing = std::make_unique<BoundFunctionExpression>("+", add_bf, LogicalType::Integer());
+		sum_throwing->children.push_back(make_nested_all_null_case());
+		sum_throwing->children.push_back(std::move(div_zero));
+
+		std::unique_ptr<Expression> expr_throw = std::move(sum_throwing);
+		FoldConstantNullExpr(expr_throw, /*in_filter_truth_context=*/false);
+		/* Must NOT collapse the entire sum to NULL while 1/0 sibling may throw. */
+		assert(expr_throw != nullptr && expr_throw->type == ExpressionType::BOUND_FUNCTION);
+	}
+
+	/* 4. Dead-branch LOGICAL_WINDOW: statically empty child makes LOGICAL_WINDOW
+	 *    guaranteed non-throwing and at-most-one-row, and unreferenced LOGICAL_WINDOW
+	 *    with rank_limit == 0 is pruned even if its frame offset could throw on rows. */
+	{
+		auto dummy = std::make_unique<LogicalDummyScan>(TableIndex{10});
+		auto flt = std::make_unique<LogicalFilter>();
+		flt->expressions.push_back(std::make_unique<BoundConstantExpression>(Value::Boolean(false)));
+		flt->children.push_back(std::move(dummy));
+
+		auto make_throwing_win = [](std::unique_ptr<LogicalOperator> child) {
+			auto win = std::make_unique<LogicalWindow>(TableIndex{11});
+			WindowExprNode we;
+			we.function_name = "sum";
+			we.kind = WindowFunctionKind::SUM;
+			we.return_type = LogicalType::Bigint();
+			we.output_name = "w";
+			we.frame_mode = WindowFrameMode::ROWS;
+			we.frame_start = WindowFrameBound::OFFSET_PRECEDING;
+			we.frame_end = WindowFrameBound::CURRENT_ROW;
+			we.start_offset = -1; /* negative offset throws if evaluated on live rows */
+			we.args.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+			win->function_names.push_back("sum");
+			win->output_names.push_back("w");
+			win->window_exprs.push_back(std::move(we));
+			win->children.push_back(std::move(child));
+			return win;
+		};
+
+		auto empty_win = make_throwing_win(std::move(flt));
+		assert(IsSubplanProvablyAtMostOneRow(empty_win.get()));
+		assert(IsSubplanGuaranteedNonThrowing(empty_win.get(), /*allow_single_join_if_at_most_one=*/true));
+
+		auto live_dummy = std::make_unique<LogicalDummyScan>(TableIndex{12});
+		auto unused_win = make_throwing_win(std::move(live_dummy));
+		auto root_proj = std::make_unique<LogicalProjection>(TableIndex{13});
+		root_proj->expressions.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(7)));
+		root_proj->output_names.push_back("c0");
+		root_proj->children.push_back(std::move(unused_win));
+
+		auto pruned = PruneUnusedColumnsInPlan(std::move(root_proj));
+		assert(pruned != nullptr && pruned->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(pruned->children.size() == 1 &&
+			   pruned->children[0]->type == LogicalOperatorType::LOGICAL_DUMMY);
+	}
+
+	/* 5. ConstantDecimalExprOverflows128Bit detects constant kDivDec overflow and
+	 *    constant unconstrained BOUND_CAST overflow while leaving explicit typmod casts
+	 *    to throw PG numeric field overflow at runtime. */
+	{
+		LogicalType unc_dec38_3 = LogicalType::Decimal(38, 3);
+		unc_dec38_3.flags |= kFlagUnconstrainedDecimal;
+
+		/* 10^35 / 0.00001 = 10^40 > 128-bit DECIMAL(38, 3). */
+		NumericWideInt p35 = 1;
+		for (int i = 0; i < 38; ++i) /* 10^35 scaled by 10^3 */
+			p35 *= 10;
+		BoundFunction div_dec = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kDivDec, "/",
+			{LogicalType::Decimal(38, 3), LogicalType::Decimal(18, 5)},
+			unc_dec38_3);
+		auto div_expr = std::make_unique<BoundFunctionExpression>("/", div_dec, unc_dec38_3);
+		div_expr->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::DecimalWide(p35, 38, 3)));
+		div_expr->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::Decimal(1, 18, 5)));
+		assert(ConstantDecimalExprOverflows128Bit(*div_expr));
+
+		const std::string huge_str = "1" + std::string(44, '0');
+		BoundFunction unc_cast_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToDec, "cast", {LogicalType::Varchar()}, unc_dec38_3,
+			KernelBindData::None());
+		BoundCastExpression unc_cast(
+			std::make_unique<BoundConstantExpression>(Value::Varchar(huge_str)),
+			unc_dec38_3, unc_cast_bf, false);
+		assert(ConstantDecimalExprOverflows128Bit(unc_cast));
+
+		const LogicalType constrained_dec = LogicalType::Decimal(20, 2);
+		BoundFunction con_cast_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToDec, "cast", {LogicalType::Varchar()}, constrained_dec,
+			KernelBindData::NumericTypmod(20, 2));
+		BoundCastExpression con_cast(
+			std::make_unique<BoundConstantExpression>(Value::Varchar(huge_str)),
+			constrained_dec, con_cast_bf, false);
+		assert(!ConstantDecimalExprOverflows128Bit(con_cast));
+
+		/* 6. HostScalarFunction throwing CoreEvalError(NUMERIC_OUT_OF_RANGE) inside
+		 *    TryEvaluateConstantExpr must destroy resolved bindings BEFORE
+		 *    RunSandboxedConstantEval tears down bind_memory_ctx (no UAF) and
+		 *    report overflow = true. */
+		struct ScopedBridgeRestore {
+			const HostRuntimeBridge *prev = GetHostRuntimeBridge();
+			~ScopedBridgeRestore() { RegisterHostRuntimeBridge(prev); }
+		} restore_guard;
+
+		class ThrowingSandboxBridge final : public HostRuntimeBridge {
+		public:
+			mutable bool sandbox_alive = false;
+			mutable bool destroyed_while_sandbox_alive = false;
+
+			std::unique_ptr<HostScalarFunction> RebindScalarFunction(
+				const uint8_t *,
+				uint32_t,
+				const FunctionSignature &,
+				const FunctionProperties &props,
+				void *bind_ctx) const override
+			{
+				assert(sandbox_alive && bind_ctx != nullptr);
+				class OverflowHostFn final : public HostScalarFunction {
+				public:
+					const ThrowingSandboxBridge &owner;
+					OverflowHostFn(FunctionProperties p, const ThrowingSandboxBridge &o)
+						: HostScalarFunction(p), owner(o) {}
+					~OverflowHostFn() override
+					{
+						assert(owner.sandbox_alive);
+						owner.destroyed_while_sandbox_alive = true;
+					}
+					void Execute(EvalCtx &,
+								 EvalBatch &,
+								 const SerializedExprStep &,
+								 const ExprProgram &) const override
+					{
+						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+											"128-bit DECIMAL overflow in host power()");
+					}
+				};
+				return std::make_unique<OverflowHostFn>(props, *this);
+			}
+
+			bool RunSandboxedConstantEval(
+				const std::function<bool(void *, void *)> &fn,
+				bool *out_numeric_overflow) const override
+			{
+				if (out_numeric_overflow)
+					*out_numeric_overflow = false;
+				int dummy_arena = 1;
+				sandbox_alive = true;
+				bool ok = false;
+				try
+				{
+					ok = fn(&dummy_arena, &dummy_arena);
+				}
+				catch (const CoreEvalError &e)
+				{
+					if (out_numeric_overflow &&
+						e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE)
+						*out_numeric_overflow = true;
+					ok = false;
+				}
+				sandbox_alive = false;
+				return ok;
+			}
+		};
+
+		ThrowingSandboxBridge mock_bridge;
+		RegisterHostRuntimeBridge(&mock_bridge);
+
+		BoundFunction host_pow{};
+		host_pow.provider = FunctionProviderKind::HOST_ADAPTER;
+		host_pow.host_payload = {0x01};
+		host_pow.signature.name = "power";
+		host_pow.signature.arg_types = {unc_dec38_3, unc_dec38_3};
+		host_pow.signature.return_type = unc_dec38_3;
+		host_pow.properties.deterministic = true;
+		host_pow.properties.default_null_behavior = true;
+
+		auto pow_expr = std::make_unique<BoundFunctionExpression>("power", host_pow, unc_dec38_3);
+		pow_expr->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::Decimal(10000, 18, 3)));
+		pow_expr->children.push_back(std::make_unique<BoundConstantExpression>(
+			Value::Decimal(45000, 18, 3)));
+		assert(ConstantDecimalExprOverflows128Bit(*pow_expr));
+		assert(mock_bridge.destroyed_while_sandbox_alive);
+	}
+}
+

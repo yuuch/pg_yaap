@@ -401,7 +401,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			 var_lt.id == LogicalTypeId::VARNUMERIC))
 		{
 			LogicalType reg_lt;
-			if (TryLookupRegisteredColumnType(var, reg_lt) && reg_lt.id == LogicalTypeId::DECIMAL)
+			if (TryLookupRegisteredColumnType(var, reg_lt) &&
+				(reg_lt.id == LogicalTypeId::DECIMAL ||
+				 reg_lt.id == LogicalTypeId::VARNUMERIC))
 				var_lt = reg_lt;
 		}
 
@@ -544,9 +546,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		 * integer at another scale (values off by a power of ten), and rescaling
 		 * would round away digits beyond scale 3.
 		 */
-		if (inner->return_type.id == LogicalTypeId::DECIMAL &&
-			(dst.id == LogicalTypeId::DECIMAL ||
-			 (dst.id == LogicalTypeId::VARNUMERIC && relabel->resulttypmod < VARHDRSZ)))
+		if ((inner->return_type.id == LogicalTypeId::DECIMAL &&
+			 (dst.id == LogicalTypeId::DECIMAL ||
+			  (dst.id == LogicalTypeId::VARNUMERIC && relabel->resulttypmod < VARHDRSZ))) ||
+			(inner->return_type.id == LogicalTypeId::VARNUMERIC &&
+			 relabel->resulttypmod < VARHDRSZ &&
+			 (dst.id == LogicalTypeId::DECIMAL || dst.id == LogicalTypeId::VARNUMERIC)))
 			return inner;
 		if (IsPlanTimeNullBoundExpr(inner.get()) && dst.IsValid())
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
@@ -774,7 +779,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if ((fname_lower == "min" || fname_lower == "max") &&
 			IsIndeterminateCollatableType(agg->aggtype, agg->inputcollid))
 			throw yaap::UnsupportedQueryException("Unsupported indeterminate collation in MIN/MAX aggregate");
-		const LogicalType ret_lt = TypeBinder::BindType(
+		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(agg->aggtype),
 			-1,
 			static_cast<uint32_t>(eff_coll),
@@ -885,6 +890,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
+		if (ret_lt.id == LogicalTypeId::DECIMAL &&
+			!arg_types.empty() && arg_types[0].id == LogicalTypeId::VARNUMERIC)
+		{
+			ret_lt = LogicalType::VarNumeric();
+		}
+
 		bool found_agg = false;
 		yaap::core::BoundAggregateFunction bound_agg =
 			yaap::core::AggregateRegistry::Instance().Resolve(
@@ -906,6 +917,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			!aggregate->children.empty() && aggregate->children[0] != nullptr)
 		{
 			const LogicalType ct = aggregate->children[0]->return_type;
+			if (ct.id == LogicalTypeId::VARNUMERIC)
+			{
+				aggregate->return_type = LogicalType::VarNumeric();
+				aggregate->bound_agg.return_type = aggregate->return_type;
+				return aggregate;
+			}
 			const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
 			if (aggregate->bound_agg.IsSum())
 			{
@@ -1127,7 +1144,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				auto sub_outputs = CollectProducedOutputs(plan.get(), shared_state_.get());
 				if (sub_outputs.size() == 1 &&
-					sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL)
+					(sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL ||
+					 sub_outputs[0].logical_type.id == LogicalTypeId::VARNUMERIC))
 				{
 					sublink_lt = sub_outputs[0].logical_type;
 					subquery_expr->return_type = sublink_lt;
@@ -1159,6 +1177,26 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 		if (sublink->testexpr != nullptr)
 		{
+			std::vector<LogicalType> sub_param_types;
+			if (subquery_expr->subquery_plan)
+			{
+				auto sub_outputs = CollectProducedOutputs(
+					subquery_expr->subquery_plan.get(), shared_state_.get());
+				sub_param_types.reserve(sub_outputs.size());
+				for (const auto &out : sub_outputs)
+					sub_param_types.push_back(out.logical_type);
+			}
+			struct SublinkParamTypesGuard {
+				std::vector<std::vector<LogicalType>> &stack;
+				SublinkParamTypesGuard(std::vector<std::vector<LogicalType>> &s,
+									   std::vector<LogicalType> types)
+					: stack(s)
+				{
+					stack.push_back(std::move(types));
+				}
+				~SublinkParamTypesGuard() { stack.pop_back(); }
+			} param_guard(sublink_param_types_stack_, std::move(sub_param_types));
+
 			auto testexpr = BindExpression(sublink->testexpr);
 			if (!testexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink test expression");
@@ -1273,11 +1311,22 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		Param *param = reinterpret_cast<Param *>(pg_expr);
 		if (param->paramkind == PARAM_SUBLINK)
 		{
-			const LogicalType plt = TypeBinder::BindType(
+			LogicalType plt = TypeBinder::BindType(
 				static_cast<uint32_t>(param->paramtype),
 				param->paramtypmod,
 				static_cast<uint32_t>(param->paramcollid),
 				type_registry_).logical_type;
+			if (!sublink_param_types_stack_.empty() &&
+				param->paramid >= 1 &&
+				static_cast<size_t>(param->paramid) <= sublink_param_types_stack_.back().size() &&
+				param->paramtypmod < VARHDRSZ &&
+				(plt.id == LogicalTypeId::DECIMAL || plt.id == LogicalTypeId::VARNUMERIC))
+			{
+				const LogicalType &sub_lt =
+					sublink_param_types_stack_.back()[static_cast<size_t>(param->paramid - 1)];
+				if (sub_lt.id == LogicalTypeId::DECIMAL || sub_lt.id == LogicalTypeId::VARNUMERIC)
+					plt = sub_lt;
+			}
 			return yaap::BoundParamExpression::MakeSublink(
 				static_cast<uint32_t>(param->paramid),
 				static_cast<uint32_t>(param->paramtype),

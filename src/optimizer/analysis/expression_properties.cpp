@@ -1442,12 +1442,12 @@ TryEvaluateConstantExpr(const Expression *expr,
 	if (!expr || !expr->return_type.IsValid())
 		return false;
 	const core::LogicalType target_lt = expr->return_type;
+	core::ExprProgram program;
+	core::ExprCompileResult compiled{};
+	uint16_t next_out_slot = 0;
 	try
 	{
-		core::ExprProgram program;
-		uint16_t next_out_slot = 0;
 		const std::vector<core::ExprInputColumn> no_inputs;
-		core::ExprCompileResult compiled{};
 		if (!core::CompileExpr(expr, program, next_out_slot, no_inputs, nullptr, compiled,
 							   /*force_new_output_slot=*/true))
 		{
@@ -1465,12 +1465,74 @@ TryEvaluateConstantExpr(const Expression *expr,
 		{
 			return false;
 		}
+	}
+	catch (const std::bad_alloc &)
+	{
+		throw;
+	}
+	catch (const std::exception &)
+	{
+		return false;
+	}
 
-		program.ResolveBindings(core::GetHostRuntimeBridge(), nullptr);
+	const core::HostRuntimeBridge *bridge = core::GetHostRuntimeBridge();
+	bool needs_host_sandbox = false;
+	for (const auto &fb : program.FuncBindingsView())
+	{
+		if (fb.provider == core::FunctionProviderKind::HOST_ADAPTER)
+		{
+			needs_host_sandbox = true;
+			break;
+		}
+	}
+	if (!needs_host_sandbox)
+	{
+		for (const auto &st : program.StepsView())
+		{
+			if (st.out.type.collation_tag != 0)
+			{
+				needs_host_sandbox = true;
+				break;
+			}
+			const uint8_t n_in =
+				st.n_args < core::kExprStepInlineArgs ? st.n_args : core::kExprStepInlineArgs;
+			for (uint8_t i = 0; i < n_in; ++i)
+			{
+				if (st.inline_args[i].type.collation_tag != 0)
+				{
+					needs_host_sandbox = true;
+					break;
+				}
+			}
+			if (needs_host_sandbox)
+				break;
+		}
+	}
+	if (!needs_host_sandbox)
+	{
+		for (const auto &op : program.ExtraArgsView())
+		{
+			if (op.type.collation_tag != 0)
+			{
+				needs_host_sandbox = true;
+				break;
+			}
+		}
+	}
 
-		core::DataChunk<core::kDefaultChunkCapacity> chunk;
+	auto run_eval = [&](void *bind_mcxt, void *scratch_mcxt) -> bool {
+		struct ScopedResolvedBindingsCleanup {
+			core::ExprProgram &prog;
+			~ScopedResolvedBindingsCleanup() noexcept { prog.ClearResolvedBindings(); }
+		} bindings_cleanup{program};
+		program.ResolveBindings(bridge, bind_mcxt);
+
+		const core::ChunkAllocatorOps *alloc_ops = core::GetDefaultChunkAllocatorOps();
+		core::DataChunk<core::kDefaultChunkCapacity> chunk(alloc_ops, bind_mcxt);
+		if (next_out_slot > 0)
+			chunk.EnsureColumnSlots(next_out_slot);
 		chunk.count = 1;
-		core::ExprScratchBank scratch;
+		core::ExprScratchBank scratch(alloc_ops, bind_mcxt);
 		const uint16_t scratch_slots = program.ComputeMaxScratchSlots();
 		if (scratch_slots > 0)
 			scratch.ReserveSlots(scratch_slots);
@@ -1481,6 +1543,7 @@ TryEvaluateConstantExpr(const Expression *expr,
 		batch.arena = &arena;
 		core::EvalCtx ctx{};
 		ctx.mask_frame_pool = &scratch.mask_frame_pool;
+		ctx.host_scratch_context = scratch_mcxt;
 		ctx.decimal_special_seen = true;
 
 		uint32_t dec_special_flag = 1;
@@ -1488,6 +1551,18 @@ TryEvaluateConstantExpr(const Expression *expr,
 		core::ExprExecutor::Execute(ctx, batch, program);
 
 		return ExtractFoldedRow0Value(arena.Col(compiled.slot), target_lt, out_val);
+	};
+
+	if (needs_host_sandbox)
+	{
+		if (bridge == nullptr)
+			return false;
+		return bridge->RunSandboxedConstantEval(run_eval, out_numeric_overflow);
+	}
+
+	try
+	{
+		return run_eval(nullptr, nullptr);
 	}
 	catch (const core::CoreEvalError &e)
 	{
@@ -1509,35 +1584,97 @@ TryEvaluateConstantExpr(const Expression *expr,
 }
 
 bool
-ConstantDecimalArithOverflows128Bit(const BoundFunctionExpression &fn)
+ConstantDecimalExprOverflows128Bit(const Expression &expr)
 {
-	if (!fn.bound_fn.IsValid() || !fn.bound_fn.IsNative() ||
-		fn.return_type.id != core::LogicalTypeId::DECIMAL ||
-		fn.children.empty())
+	if (expr.type == ExpressionType::BOUND_FUNCTION)
 	{
-		return false;
-	}
-	const auto kid = fn.bound_fn.native_kernel_id;
-	if (kid != core::NativeKernelId::kAddDec &&
-		kid != core::NativeKernelId::kSubDec &&
-		kid != core::NativeKernelId::kMulDec &&
-		kid != core::NativeKernelId::kNegDec &&
-		kid != core::NativeKernelId::kAbsDec)
-	{
-		return false;
-	}
-	for (const auto &ch : fn.children)
-	{
-		if (!ch || ch->type != ExpressionType::BOUND_CONSTANT ||
-			static_cast<const BoundConstantExpression *>(ch.get())->IsNull())
+		const auto &fn = static_cast<const BoundFunctionExpression &>(expr);
+		if (fn.winref != 0 || fn.filter_expr != nullptr ||
+			!fn.bound_fn.IsValid() ||
+			fn.return_type.id != core::LogicalTypeId::DECIMAL ||
+			fn.children.empty())
 		{
 			return false;
 		}
+		if (!fn.bound_fn.properties.deterministic ||
+			(fn.bound_fn.properties.env_deps &
+			 (core::kFuncEnvDepSessionGuc | core::kFuncEnvDepTimezone)) != 0)
+		{
+			return false;
+		}
+		if (fn.bound_fn.IsNative())
+		{
+			const auto kid = fn.bound_fn.native_kernel_id;
+			if (kid != core::NativeKernelId::kAddDec &&
+				kid != core::NativeKernelId::kSubDec &&
+				kid != core::NativeKernelId::kMulDec &&
+				kid != core::NativeKernelId::kDivDec &&
+				kid != core::NativeKernelId::kModDec &&
+				kid != core::NativeKernelId::kNegDec &&
+				kid != core::NativeKernelId::kAbsDec &&
+				kid != core::NativeKernelId::kRoundDec &&
+				kid != core::NativeKernelId::kFloorDec &&
+				kid != core::NativeKernelId::kCeilDec)
+			{
+				return false;
+			}
+		}
+		else if (fn.bound_fn.IsHost())
+		{
+			if (!fn.return_type.IsUnconstrainedDecimal() ||
+				core::GetHostRuntimeBridge() == nullptr)
+			{
+				return false;
+			}
+		}
+		else
+		{
+			return false;
+		}
+		for (const auto &ch : fn.children)
+		{
+			if (!ch || ch->type != ExpressionType::BOUND_CONSTANT ||
+				static_cast<const BoundConstantExpression *>(ch.get())->IsNull())
+			{
+				return false;
+			}
+		}
+		core::Value dummy;
+		bool overflowed = false;
+		(void) TryEvaluateConstantExpr(&fn, dummy, &overflowed);
+		return overflowed;
 	}
-	core::Value dummy;
-	bool overflowed = false;
-	(void) TryEvaluateConstantExpr(&fn, dummy, &overflowed);
-	return overflowed;
+
+	if (expr.type == ExpressionType::BOUND_CAST)
+	{
+		const auto &cast = static_cast<const BoundCastExpression &>(expr);
+		if (cast.try_cast || !cast.bound_fn.IsValid() ||
+			cast.return_type.id != core::LogicalTypeId::DECIMAL ||
+			!cast.return_type.IsUnconstrainedDecimal() ||
+			!cast.child || cast.child->type != ExpressionType::BOUND_CONSTANT ||
+			static_cast<const BoundConstantExpression *>(cast.child.get())->IsNull())
+		{
+			return false;
+		}
+		if (cast.bound_fn.IsNative() &&
+			cast.bound_fn.bind_data.AsNumericTypmodPrecision() >= 1)
+		{
+			return false;
+		}
+		if (!cast.bound_fn.properties.deterministic ||
+			(cast.bound_fn.properties.env_deps &
+			 (core::kFuncEnvDepSessionGuc | core::kFuncEnvDepTimezone)) != 0 ||
+			(cast.bound_fn.IsHost() && core::GetHostRuntimeBridge() == nullptr))
+		{
+			return false;
+		}
+		core::Value dummy;
+		bool overflowed = false;
+		(void) TryEvaluateConstantExpr(&cast, dummy, &overflowed);
+		return overflowed;
+	}
+
+	return false;
 }
 
 }  // namespace yaap

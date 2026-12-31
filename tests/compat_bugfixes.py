@@ -4162,6 +4162,7 @@ def main():
         test_storage_bridge_review_fixes()
         test_pr300_compat_review_followups()
         test_pr320_parse_tree_immutability()
+        test_pr323_thin_query_binder_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -7450,6 +7451,216 @@ ANALYZE pr320_t;
         expect_yaap=False,
         extra_setup=verify_setup,
         workers_list=(1,),
+    )
+
+
+def test_pr323_thin_query_binder_review_fixes():
+    """Regression coverage for PR #323 thin QueryBinder & constant-folding review fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr323_t (
+  id int PRIMARY KEY,
+  a int,
+  b int,
+  dt date,
+  s text,
+  n numeric
+);
+INSERT INTO pr323_t VALUES
+  (1, 1, 10, DATE '2026-03-15', '1', 12.5),
+  (2, 2, 2,  DATE '2026-04-01', '20', 100.25),
+  (3, NULL, 5, DATE '2026-02-28', '3', NULL),
+  (4, 15, 5, DATE '2026-03-31', '15', -7.5);
+ANALYZE pr323_t;
+""")
+
+    huge = '1000000000000000000000000000000000000000000000'  # 10^45 (>128-bit)
+    for num_mode in ('bounded', 'strict'):
+        mode_setup = (
+            f"SET pg_yaap.numeric_mode = '{num_mode}';\n"
+            "SET pg_yaap.verify_optimizer = on;\n"
+        )
+
+        # 1. >128-bit VARNUMERIC literal propagation across arithmetic, host builtins,
+        #    CASE/COALESCE, VALUES, UNION ALL/UNION, aggregates, windows, and SubLinks.
+        assert_parity(
+            f'pr323_varnumeric_exprs_and_aggs_{num_mode}',
+            f"SELECT ({huge} + 1)::text, abs(-{huge})::text, "
+            f"round({huge} + 0.6, 0)::text, trunc({huge} + 0.9)::text, "
+            f"COALESCE(NULL, {huge})::text, "
+            f"CASE WHEN id = 1 THEN {huge} ELSE n END > 1000, "
+            f"(SELECT {huge} FROM pr323_t WHERE id = 1)::text, "
+            f"(n IN (SELECT {huge} + id - 1 FROM pr323_t WHERE id = 1)) "
+            f"FROM pr323_t ORDER BY id;",
+            expect_yaap=True,
+            extra_setup=mode_setup,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr323_varnumeric_values_union_sum_{num_mode}',
+            f"SELECT SUM(v)::text, MIN(v)::text, MAX(v)::text FROM ("
+            f"  SELECT v FROM (VALUES ({huge}), (1::numeric)) AS t(v) "
+            f"  UNION ALL "
+            f"  SELECT {huge} + 2 FROM pr323_t WHERE id = 1"
+            f") u;",
+            expect_yaap=True,
+            extra_setup=mode_setup,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr323_varnumeric_window_minmax_lag_{num_mode}',
+            f"SELECT id, "
+            f"(MIN(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text, "
+            f"(MAX(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text, "
+            f"(LAG(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text "
+            f"FROM pr323_t ORDER BY id;",
+            expect_yaap=True,
+            extra_setup=mode_setup,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            f'pr323_varnumeric_window_sum_delegates_{num_mode}',
+            f"SELECT id, (SUM(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text "
+            f"FROM pr323_t ORDER BY id;",
+            expect_yaap=False,
+            extra_setup=mode_setup,
+            workers_list=(1,),
+        )
+
+    # 2. Constant 128-bit DECIMAL overflow in bounded mode delegates cleanly to PG
+    #    instead of throwing a false 128-bit numeric field overflow, while explicit
+    #    ::numeric(p, s) casts still raise numeric field overflow.
+    for num_mode in ('bounded',):
+        mode_setup = (
+            f"SET pg_yaap.numeric_mode = '{num_mode}';\n"
+            "SET pg_yaap.verify_optimizer = on;\n"
+        )
+        assert_parity(
+            f'pr323_const_div_128bit_overflow_delegates_{num_mode}',
+            'SELECT (100000000000000000000000000000000000.0 / 0.00001)::text FROM pr323_t WHERE id = 1;',
+            expect_yaap=False,
+            extra_setup=mode_setup,
+            workers_list=(1,),
+        )
+        assert_parity(
+            f'pr323_const_power_128bit_overflow_delegates_{num_mode}',
+            'SELECT power(10::numeric, 45)::text FROM pr323_t WHERE id = 1;',
+            expect_yaap=False,
+            extra_setup=mode_setup,
+            workers_list=(1,),
+        )
+        assert_parity(
+            f'pr323_const_str_cast_128bit_overflow_delegates_{num_mode}',
+            "SELECT ('1' || repeat('0', 45))::numeric::text FROM pr323_t WHERE id = 1;",
+            expect_yaap=False,
+            extra_setup=mode_setup,
+            workers_list=(1,),
+        )
+        assert_error(
+            f'pr323_explicit_typmod_cast_still_throws_{num_mode}',
+            "SELECT ('1' || repeat('0', 45))::numeric(20, 2) FROM pr323_t WHERE id = 1;",
+            'overflow',
+            expect_yaap=True,
+            extra_setup=mode_setup,
+            workers_list=(1,),
+        )
+
+    verify_setup = 'SET pg_yaap.verify_optimizer = on;\n'
+
+    # 3. SubLink zero-column constant short-circuiting vs column non-short-circuiting.
+    for idx, q in enumerate([
+        'SELECT (SELECT 1 / 0) + NULL::int FROM pr323_t ORDER BY id;',
+        'SELECT NULL::int + (SELECT 1 / 0) FROM pr323_t ORDER BY id;',
+        'SELECT FALSE AND ((SELECT 1 / 0) = 1) FROM pr323_t ORDER BY id;',
+        'SELECT ((SELECT 1 / 0) = 1) AND FALSE FROM pr323_t ORDER BY id;',
+        'SELECT TRUE OR ((SELECT 1 / 0) = 1) FROM pr323_t ORDER BY id;',
+        'SELECT ((SELECT 1 / 0) = 1) OR TRUE FROM pr323_t ORDER BY id;',
+        'SELECT NULLIF(NULL::int, (SELECT 1 / 0)) FROM pr323_t ORDER BY id;',
+        'SELECT 1 WHERE FALSE AND EXISTS (SELECT 1 / 0);',
+        'SELECT id FROM pr323_t WHERE FALSE AND EXISTS (SELECT 1 / 0);',
+        'SELECT CASE WHEN FALSE THEN 1 IN (1, (SELECT 1 / 0)) ELSE FALSE END FROM pr323_t ORDER BY id;',
+    ]):
+        assert_parity(
+            f'pr323_sublink_zerocol_shortcircuit_{idx}',
+            q,
+            expect_yaap=True,
+            extra_setup=verify_setup,
+            workers_list=(1, 2),
+        )
+
+    for idx_arr, q_arr in enumerate([
+        'SELECT 1 IN (1, (SELECT 1 / 0)) FROM pr323_t ORDER BY id;',
+        'SELECT NULL::int = ANY(ARRAY[(SELECT 1 / 0)]) FROM pr323_t ORDER BY id;',
+        'SELECT NULL::int IN (2, (SELECT 1 / 0)) FROM pr323_t ORDER BY id;',
+    ]):
+        pg_arr = run_sql(setup_prefix(workers=1, enabled=False, extra=verify_setup) + q_arr)
+        assert pg_arr.returncode != 0 and 'division by zero' in pg_arr.stderr.lower(), pg_arr.stderr
+        assert_error(
+            f'pr323_sublink_scalar_array_op_evaluates_array_{idx_arr}',
+            q_arr,
+            'division by zero',
+            expect_yaap=True,
+            extra_setup=verify_setup,
+            workers_list=(1, 2),
+        )
+
+    assert_error(
+        'pr323_sublink_column_null_does_not_shortcircuit',
+        'SELECT a + (SELECT 1 / (b - b) FROM pr323_t WHERE id = 1) FROM pr323_t WHERE id = 3;',
+        'division by zero',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 4. DATE <op> (DATE +/- INTERVAL) folds to native DATE kCmpI32 (no host date_*_timestamp).
+    date_q1 = "SELECT id, dt FROM pr323_t WHERE dt < (DATE '2026-03-01' + INTERVAL '1 month') ORDER BY id;"
+    date_q2 = "SELECT id, dt FROM pr323_t WHERE (DATE '2026-03-15' + INTERVAL '12 hours') <= dt ORDER BY id;"
+    assert_parity('pr323_date_interval_fold_lt', date_q1, expect_yaap=True, extra_setup=verify_setup)
+    assert_parity('pr323_date_interval_fold_rev_le', date_q2, expect_yaap=True, extra_setup=verify_setup)
+    for tag, dq in (('lt', date_q1), ('rev_le', date_q2)):
+        vexp = checked_sql(setup_prefix(workers=1, enabled=True, extra=verify_setup) + f'EXPLAIN (VERBOSE, COSTS OFF) {dq}')
+        if 'date_lt_timestamp' in vexp or 'timestamp_le_date' in vexp:
+            raise AssertionError(f'pr323_date_interval_{tag} retained host timestamp comparison:\n{vexp}')
+
+    # 5. Dead-branch & unreferenced LOGICAL_WINDOW pruning.
+    assert_parity(
+        'pr323_unused_window_pruned',
+        'SELECT id FROM (SELECT id, ntile(-1) OVER (ORDER BY id) AS unused_w FROM pr323_t) s ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr323_dead_branch_window_pruned',
+        'SELECT id, w FROM (SELECT id, ntile(-1) OVER (ORDER BY id) AS w FROM pr323_t WHERE false) s;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr323_dead_branch_sublink_window_pruned',
+        'SELECT CASE WHEN FALSE THEN (SELECT ntile(-1) OVER (ORDER BY id) FROM pr323_t) ELSE 0 END '
+        'FROM pr323_t ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 6. Non-constant ArrayCoerceExpr(ArrayExpr) inside IN / ANY / ALL.
+    assert_parity(
+        'pr323_array_coerce_nonconst_numeric_in',
+        'SELECT id FROM pr323_t WHERE a::numeric IN (b, b + 10) ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr323_array_coerce_nonconst_not_in_with_null',
+        'SELECT id, (a::numeric NOT IN (b, b + 10)) FROM pr323_t ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
     )
 
 

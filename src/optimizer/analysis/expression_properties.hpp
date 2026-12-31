@@ -77,10 +77,10 @@ bool TryEvaluateConstantExpr(const Expression *expr,
 							 bool *out_numeric_overflow = nullptr);
 
 /*
- * Return true if `fn` is a native constant DECIMAL arithmetic expression
- * (kAddDec/kSubDec/kMulDec/kNegDec/kAbsDec) whose exact evaluation overflows
- * YAAP's 128-bit fixed-point range (NUMERIC_OUT_OF_RANGE).
+ * Return true if `expr` is a deterministic constant DECIMAL expression or
+ * unconstrained DECIMAL cast whose exact evaluation overflows YAAP's 128-bit
+ * fixed-point range (NUMERIC_OUT_OF_RANGE).
  */
-bool ConstantDecimalArithOverflows128Bit(const BoundFunctionExpression &fn);
+bool ConstantDecimalExprOverflows128Bit(const Expression &expr);
 
 }  // namespace yaap

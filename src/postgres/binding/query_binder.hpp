@@ -161,6 +161,7 @@ private:
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<ActiveRecursiveCteEntry> active_recursive_ctes_;
 	std::vector<::Node *> case_test_arg_stack_;
+	std::vector<std::vector<yaap::core::LogicalType>> sublink_param_types_stack_;
 	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;

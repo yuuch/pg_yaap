@@ -165,8 +165,8 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid()) {
 				return Reject("unbound scalar function: " + fn.function_name);
 			}
-			if (ConstantDecimalArithOverflows128Bit(fn)) {
-				return Reject("constant DECIMAL arithmetic exceeds 128-bit fixed-point capacity");
+			if (ConstantDecimalExprOverflows128Bit(fn)) {
+				return Reject("constant DECIMAL expression exceeds 128-bit fixed-point capacity");
 			}
 			for (const auto &ch : fn.children) {
 				auto r = ValidateExpression(ch.get(), false);
@@ -250,6 +250,9 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 			const auto &cast = static_cast<const BoundCastExpression &>(*expr);
 			if (!cast.bound_fn.IsValid()) {
 				return Reject("unbound cast expression");
+			}
+			if (ConstantDecimalExprOverflows128Bit(cast)) {
+				return Reject("constant DECIMAL cast exceeds 128-bit fixed-point capacity");
 			}
 			return ValidateExpression(cast.child.get(), false);
 		}

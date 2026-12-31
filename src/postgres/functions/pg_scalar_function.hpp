@@ -10,6 +10,7 @@ extern "C" {
 }
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace yaap::postgres {
@@ -85,6 +86,10 @@ public:
 		const char *b,
 		uint32_t blen,
 		uint32_t collation_tag) const override;
+
+	bool RunSandboxedConstantEval(
+		const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
+		bool *out_numeric_overflow = nullptr) const override;
 };
 
 }  // namespace yaap::postgres

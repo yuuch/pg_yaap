@@ -673,9 +673,13 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							}
 						}
 					}
-					if (!saw_varnum && saw_dec &&
-						(col_lt.id != LogicalTypeId::VARNUMERIC ||
-						 (max_scale >= 0 && max_scale <= 18 && (max_int_digits + static_cast<int>(max_scale)) <= 38)))
+					if (saw_varnum)
+					{
+						col_lt = LogicalType::VarNumeric();
+					}
+					else if (saw_dec &&
+							 (col_lt.id != LogicalTypeId::VARNUMERIC ||
+							  (max_scale >= 0 && max_scale <= 18 && (max_int_digits + static_cast<int>(max_scale)) <= 38)))
 					{
 						if ((max_int_digits + static_cast<int>(max_scale)) > 18 || max_scale > 6)
 							wide = true;
@@ -849,8 +853,12 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
 			ClearIndeterminateCollationCaps(col_oid, col_coll, common);
 			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
-				left_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC &&
-				right_outputs[idx].logical_type.id != yaap::core::LogicalTypeId::VARNUMERIC)
+				(left_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC ||
+				 right_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::VARNUMERIC))
+			{
+				common = LogicalType::VarNumeric();
+			}
+			else if (col_oid == NUMERICOID && col_typmod < VARHDRSZ)
 			{
 				auto branch_dec_digits = [](const LogicalType &t, int &out_int, int8_t &out_scale) -> bool {
 					if (t.id == yaap::core::LogicalTypeId::DECIMAL)

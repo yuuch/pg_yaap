@@ -963,15 +963,25 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	}
 	else
 	{
+		const bool any_varnum_arg = std::any_of(
+			arg_types.begin(), arg_types.end(),
+			[](const LogicalType &t) { return t.id == LogicalTypeId::VARNUMERIC; });
 		ret_bind = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg);
 		/*
 		 * Host functions returning an unconstrained NUMERIC (e.g. factorial,
 		 * to_number, power, round on +/-Infinity) can produce magnitudes >= 10^15
 		 * or special +/-Infinity/NaN values even when all inputs are non-wide
 		 * integers, strings, or narrow decimals; always use the 128-bit bank.
+		 * When any input is already VARNUMERIC (>128-bit), preserve VARNUMERIC
+		 * even in bounded/fast numeric mode.
 		 */
-		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
-			ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
+		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ && any_varnum_arg)
+		{
+			ret_bind.logical_type = LogicalType::VarNumeric();
+			ret_bind.codec = BuildColumnCodecSpec(ret_bind.logical_type, reg);
+		}
+		else if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
+				 ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
 		{
 			ret_bind = TypeBinder::BindType(
 				NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
@@ -1880,7 +1890,11 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			"Unsupported query shape: PG numeric " + fname +
 			"() depends on dynamic arbitrary-precision scale");
 	}
+	const bool any_varnum_arg = std::any_of(
+		arg_types.begin(), arg_types.end(),
+		[](const LogicalType &t) { return t.id == LogicalTypeId::VARNUMERIC; });
 	if (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT &&
+		!any_varnum_arg &&
 		is_builtin_pg_func &&
 		static_cast<Oid>(result_type_oid) == NUMERICOID &&
 		host_result_typmod < VARHDRSZ)
@@ -2173,6 +2187,38 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	BoundFunction bf = MakeHostScalarBinding(
 		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
 		arg_types, reg, /*force_cstring_return=*/false, func_variadic);
+	if (children.size() == 2)
+	{
+		switch (static_cast<Oid>(func_oid))
+		{
+			case F_DATE_EQ_TIMESTAMP:
+			case F_TIMESTAMP_EQ_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+				break;
+			case F_DATE_NE_TIMESTAMP:
+			case F_TIMESTAMP_NE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::NE);
+				break;
+			case F_DATE_LT_TIMESTAMP:
+			case F_TIMESTAMP_LT_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::LT);
+				break;
+			case F_DATE_LE_TIMESTAMP:
+			case F_TIMESTAMP_LE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::LE);
+				break;
+			case F_DATE_GT_TIMESTAMP:
+			case F_TIMESTAMP_GT_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::GT);
+				break;
+			case F_DATE_GE_TIMESTAMP:
+			case F_TIMESTAMP_GE_DATE:
+				bf.bind_data = KernelBindData::Cmp(CmpKind::GE);
+				break;
+			default:
+				break;
+		}
+	}
 	if (children.size() == 2 && IsDeterministicCollation(input_collid))
 	{
 		switch (static_cast<Oid>(func_oid))

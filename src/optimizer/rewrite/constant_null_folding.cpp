@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -230,6 +232,161 @@ CanFoldConstantFunction(const BoundFunctionExpression *fn) noexcept
 		   n == "is_distinct" || n == "is_not_distinct";
 }
 
+std::unique_ptr<Expression>
+TryReduceDateConstTimestampComparison(BoundFunctionExpression *fn)
+{
+	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr ||
+		fn->children.size() != 2 || !fn->children[0] || !fn->children[1] ||
+		fn->return_type.id != core::LogicalTypeId::BOOLEAN)
+	{
+		return nullptr;
+	}
+
+	size_t date_idx = 0;
+	if (fn->children[0]->return_type.id == core::LogicalTypeId::DATE &&
+		fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
+		fn->children[1]->return_type.id == core::LogicalTypeId::TIMESTAMP)
+	{
+		date_idx = 0;
+	}
+	else if (fn->children[1]->return_type.id == core::LogicalTypeId::DATE &&
+			 fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+			 fn->children[0]->return_type.id == core::LogicalTypeId::TIMESTAMP)
+	{
+		date_idx = 1;
+	}
+	else
+	{
+		return nullptr;
+	}
+
+	core::CmpKind cmp_kind = core::CmpKind::EQ;
+	if (fn->bound_fn.IsValid())
+	{
+		if (fn->bound_fn.bind_data.kind != core::BindDataKind::CMP ||
+			!fn->bound_fn.properties.deterministic ||
+			(fn->bound_fn.properties.env_deps &
+			 (core::kFuncEnvDepTimezone | core::kFuncEnvDepSessionGuc | core::kFuncEnvDepNullIfEq)) != 0)
+		{
+			return nullptr;
+		}
+		cmp_kind = fn->bound_fn.bind_data.AsCmpKind();
+		if (cmp_kind != core::CmpKind::EQ && cmp_kind != core::CmpKind::NE &&
+			cmp_kind != core::CmpKind::LT && cmp_kind != core::CmpKind::LE &&
+			cmp_kind != core::CmpKind::GT && cmp_kind != core::CmpKind::GE)
+		{
+			return nullptr;
+		}
+	}
+	else
+	{
+		const std::string &n = fn->function_name;
+		if (n == "=") cmp_kind = core::CmpKind::EQ;
+		else if (n == "<>" || n == "!=") cmp_kind = core::CmpKind::NE;
+		else if (n == "<") cmp_kind = core::CmpKind::LT;
+		else if (n == "<=") cmp_kind = core::CmpKind::LE;
+		else if (n == ">") cmp_kind = core::CmpKind::GT;
+		else if (n == ">=") cmp_kind = core::CmpKind::GE;
+		else return nullptr;
+	}
+
+	if (date_idx == 1)
+	{
+		switch (cmp_kind)
+		{
+			case core::CmpKind::LT: cmp_kind = core::CmpKind::GT; break;
+			case core::CmpKind::LE: cmp_kind = core::CmpKind::GE; break;
+			case core::CmpKind::GT: cmp_kind = core::CmpKind::LT; break;
+			case core::CmpKind::GE: cmp_kind = core::CmpKind::LE; break;
+			default: break;
+		}
+	}
+
+	auto cmp_sym = [](core::CmpKind k) noexcept -> const char * {
+		switch (k)
+		{
+			case core::CmpKind::EQ: return "=";
+			case core::CmpKind::NE: return "<>";
+			case core::CmpKind::LT: return "<";
+			case core::CmpKind::LE: return "<=";
+			case core::CmpKind::GT: return ">";
+			case core::CmpKind::GE: return ">=";
+			default:                return "=";
+		}
+	};
+
+	const auto *ts_const =
+		static_cast<const BoundConstantExpression *>(fn->children[1u - date_idx].get());
+	if (ts_const->IsNull())
+	{
+		core::BoundFunction bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+			core::NativeKernelId::kCmpI32,
+			cmp_sym(cmp_kind),
+			{core::LogicalType::Date(), core::LogicalType::Date()},
+			core::LogicalType::Boolean(),
+			core::KernelBindData::Cmp(cmp_kind));
+		auto out = std::make_unique<BoundFunctionExpression>(
+			cmp_sym(cmp_kind), std::move(bf), core::LogicalType::Boolean());
+		out->children.push_back(std::move(fn->children[date_idx]));
+		out->children.push_back(
+			std::make_unique<BoundConstantExpression>(core::Value::Null(core::LogicalType::Date())));
+		return out;
+	}
+	if (!ts_const->val.HasInt64())
+		return nullptr;
+
+	const int64_t ts = ts_const->val.GetInt64();
+	int32_t target_day = 0;
+	core::CmpKind eff_cmp = cmp_kind;
+	if (ts == std::numeric_limits<int64_t>::min())
+	{
+		target_day = std::numeric_limits<int32_t>::min();
+	}
+	else if (ts == std::numeric_limits<int64_t>::max())
+	{
+		target_day = std::numeric_limits<int32_t>::max();
+	}
+	else
+	{
+		constexpr int64_t kUsecsPerDay = 86400000000LL;
+		int64_t day64 = ts / kUsecsPerDay;
+		int64_t rem = ts % kUsecsPerDay;
+		if (rem < 0)
+		{
+			rem += kUsecsPerDay;
+			--day64;
+		}
+		if (day64 <= std::numeric_limits<int32_t>::min() ||
+			day64 >= std::numeric_limits<int32_t>::max())
+		{
+			return nullptr;
+		}
+		if (rem > 0)
+		{
+			if (eff_cmp == core::CmpKind::EQ || eff_cmp == core::CmpKind::NE)
+				return nullptr;
+			if (eff_cmp == core::CmpKind::LT)
+				eff_cmp = core::CmpKind::LE;
+			else if (eff_cmp == core::CmpKind::GE)
+				eff_cmp = core::CmpKind::GT;
+		}
+		target_day = static_cast<int32_t>(day64);
+	}
+
+	core::BoundFunction bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		core::NativeKernelId::kCmpI32,
+		cmp_sym(eff_cmp),
+		{core::LogicalType::Date(), core::LogicalType::Date()},
+		core::LogicalType::Boolean(),
+		core::KernelBindData::Cmp(eff_cmp));
+	auto out = std::make_unique<BoundFunctionExpression>(
+		cmp_sym(eff_cmp), std::move(bf), core::LogicalType::Boolean());
+	out->children.push_back(std::move(fn->children[date_idx]));
+	out->children.push_back(
+		std::make_unique<BoundConstantExpression>(core::Value::Date(target_day)));
+	return out;
+}
+
 void
 AdoptFoldedReturnType(std::unique_ptr<Expression> &e, const core::LogicalType &dst)
 {
@@ -347,7 +504,8 @@ void
 FoldNotIntoExpr(std::unique_ptr<Expression> &out_expr,
 				std::unique_ptr<Expression> child,
 				bool in_filter_truth_context,
-				const FoldTablesContext &tables)
+				const FoldTablesContext &tables,
+				bool allow_all_null_case_fold)
 {
 	if (!child)
 		return;
@@ -387,7 +545,8 @@ FoldNotIntoExpr(std::unique_ptr<Expression> &out_expr,
 				rebuilt->children.push_back(std::move(neg));
 			}
 			out_expr = std::move(rebuilt);
-			FoldConstantNullExprImpl(out_expr, in_filter_truth_context, tables);
+			FoldConstantNullExprImpl(
+				out_expr, in_filter_truth_context, tables, allow_all_null_case_fold);
 			return;
 		}
 	}
@@ -460,7 +619,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			for (size_t ci = 0; ci < c->case_checks.size(); ++ci)
 			{
 				auto &chk = c->case_checks[ci];
-				FoldConstantNullExprImpl(chk.when_expr, /*in_filter_truth_context=*/false, tables);
+				FoldConstantNullExprImpl(
+					chk.when_expr, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
 				if (IsNullConstantExpr(chk.when_expr.get()))
 					continue;
 				bool bval = false;
@@ -468,16 +628,21 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				{
 					if (!bval)
 						continue;
-					FoldConstantNullExprImpl(chk.then_expr, /*in_filter_truth_context=*/false, tables);
+					FoldConstantNullExprImpl(
+						chk.then_expr, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
 					c->else_expr = std::move(chk.then_expr);
 					matched_static_true = true;
 					break;
 				}
-				FoldConstantNullExprImpl(chk.then_expr, /*in_filter_truth_context=*/false, tables);
+				FoldConstantNullExprImpl(
+					chk.then_expr, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
 				kept_checks.push_back(std::move(chk));
 			}
 			if (!matched_static_true)
-				FoldConstantNullExprImpl(c->else_expr, /*in_filter_truth_context=*/false, tables);
+			{
+				FoldConstantNullExprImpl(
+					c->else_expr, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
+			}
 			if (allow_all_null_case_fold &&
 				!kept_checks.empty() && c->return_type.IsValid() &&
 				(c->else_expr == nullptr || IsNullConstantExpr(c->else_expr.get())))
@@ -559,7 +724,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				kept.reserve(fn->children.size());
 				for (auto &ch : fn->children)
 				{
-					FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, tables);
+					FoldConstantNullExprImpl(
+						ch, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
 					if (IsNullConstantExpr(ch.get()))
 						continue;
 					const bool is_non_null_const =
@@ -636,7 +802,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (IsBoolNotFunctionExpr(fn))
 				{
 					auto child = std::move(fn->children[0]);
-					FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, tables);
+					FoldNotIntoExpr(
+						expr, std::move(child), in_filter_truth_context, tables, allow_all_null_case_fold);
 					return;
 				}
 				const bool is_bound = fn->bound_fn.IsValid();
@@ -823,6 +990,13 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					return;
 				}
 			}
+			if (auto reduced_date_ts = TryReduceDateConstTimestampComparison(fn))
+			{
+				expr = std::move(reduced_date_ts);
+				FoldConstantNullExprImpl(
+					expr, in_filter_truth_context, tables, allow_all_null_case_fold);
+				return;
+			}
 			if (CanFoldConstantFunction(fn))
 			{
 				core::Value folded_val;
@@ -836,11 +1010,15 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			if (conj->conjunction_kind == ConjunctionKind::NOT)
 			{
 				for (auto &ch : conj->children)
-					FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, tables);
+				{
+					FoldConstantNullExprImpl(
+						ch, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
+				}
 				if (conj->children.size() == 1)
 				{
 					auto child = std::move(conj->children[0]);
-					FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, tables);
+					FoldNotIntoExpr(
+						expr, std::move(child), in_filter_truth_context, tables, allow_all_null_case_fold);
 				}
 				return;
 			}

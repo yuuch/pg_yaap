@@ -184,5 +184,6 @@ void TestSqlsmithRun52562551095Remediation();
 void TestCompiledPlanVerifierAndGraphInvariants();
 void TestSqlsmithRun52729176724Remediation();
 void TestSqlsmithRun52790298479Remediation();
+void TestPr323ThinQueryBinderReviewFixes();
 
 #endif  // RELEASE_QUAL_CORE_COMPILER_UNIT_COMMON_HPP

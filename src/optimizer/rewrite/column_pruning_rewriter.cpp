@@ -398,16 +398,13 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				}
 				if (!any_win_output_used)
 				{
-					if (!WindowClausesMayThrow(window) || allow_unsafe_single_prune)
-					{
-						auto kept_child = std::move(op.children[0]);
-						op_ptr = std::move(kept_child);
-						PruneRequiredColumns(op_ptr,
-											 required,
-											 false,
-											 allow_unsafe_single_prune);
-						return;
-					}
+					auto kept_child = std::move(op.children[0]);
+					op_ptr = std::move(kept_child);
+					PruneRequiredColumns(op_ptr,
+										 required,
+										 false,
+										 allow_unsafe_single_prune);
+					return;
 				}
 			}
 			std::set<BindingKey> child_required;
