@@ -33,6 +33,7 @@ TESTS_DIR = ROOT / 'tests'
 
 # 1. Pure Python unit tests (no running PostgreSQL server required).
 UNIT_SUITE = [
+    ('test_pg_boundary_ratchet_unit.py', []),
     ('test_rq_issue_reporter_unit.py', []),
     ('test_sqlsmith_diff_unit.py', []),
 ]

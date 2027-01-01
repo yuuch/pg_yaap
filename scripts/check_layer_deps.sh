@@ -1613,4 +1613,6 @@ PYEOF
 
 check_no_bare_mcxt_delete_or_switch_in_operators
 
+python3 "${ROOT_DIR}/scripts/check_pg_boundary_ratchet.py" --root-dir "${ROOT_DIR}"
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."
