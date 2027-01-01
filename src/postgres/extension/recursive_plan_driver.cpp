@@ -15,6 +15,7 @@ extern "C" {
 #include <vector>
 
 #include "compiler/lower_recursive_cte.hpp"
+#include "pipeline_leader.hpp"
 #include "plan_partition_locks.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/operator_factory.hpp"
@@ -396,12 +397,10 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 		}
 		return true;
 	};
-	return pipeline::recursive::RunRecursiveExecutionSession(
-		queryDesc,
-		state,
-		spool_ops,
-		run_session,
-		failure_reason);
+	auto driver = [&](pipeline::PipelineEpochRunner &runner) -> bool {
+		return pipeline::recursive::RunRecursiveExecutionSession(runner, spool_ops, run_session);
+	};
+	return pipeline::PgYaapPipelineRunWithDriver(queryDesc, state, driver, failure_reason);
 }
 
 }  // namespace pg_yaap

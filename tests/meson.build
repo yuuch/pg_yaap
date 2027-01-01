@@ -68,17 +68,48 @@ test('pg_yaap_executor_infra_unit', executor_infra_unit_test, timeout: 30)
 pipeline_task_queue_test = executable('pipeline_task_queue_test',
   files('pipeline_task_queue.cpp'),
   include_directories: pg_yaap_inc,
-  link_with: [yaap_executor_operators, yaap_executor_storage, yaap_core],
+  link_with: [yaap_executor_runtime, yaap_executor_storage, yaap_core],
   cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
   install: false)
 test('pg_yaap_pipeline_task_queue', pipeline_task_queue_test, timeout: 40)
+
+execution_trace_unit_test = executable('execution_trace_unit_test',
+  files('execution_trace_unit.cpp'),
+  include_directories: pg_yaap_inc,
+  link_with: [yaap_executor_runtime, yaap_executor_operators, yaap_executor_storage, yaap_core],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
+
+pipeline_event_dag_test = executable('pipeline_event_dag_test',
+  files('pipeline_event_dag.cpp'),
+  include_directories: pg_yaap_inc,
+  link_with: [yaap_executor_runtime, yaap_executor_operators, yaap_executor_compiler, yaap_executor_storage, yaap_core],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
+
+data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
+  files('data_chunk_vector_unit.cpp'),
+  include_directories: pg_yaap_inc,
+  link_with: [yaap_executor_runtime, yaap_executor_operators, yaap_executor_storage, yaap_core],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)
 
 # Force whole-archive linkage of every standalone TU against standard C/C++
 # libraries only (no `-bundle_loader postgres` or PG headers/libs) so any
 # hidden `extern "C"` forward declaration of a PG symbol fails at link time.
 yaap_standalone_link_verify = executable('yaap_standalone_link_verify',
   files('standalone_link_verify.cpp'),
-  link_whole: [yaap_core, yaap_optimizer, yaap_executor_compiler, yaap_executor_storage, yaap_executor_operators],
+  link_whole: [
+    yaap_core,
+    yaap_optimizer,
+    yaap_executor_compiler,
+    yaap_executor_storage,
+    yaap_executor_operators,
+    yaap_executor_runtime,
+  ],
   cpp_args: yaap_core_cpp_args,
   install: false)
 test('pg_yaap_standalone_link_verify', yaap_standalone_link_verify, timeout: 15)
@@ -97,35 +128,6 @@ if llvm_config.found()
 endif
 
 if not standalone_no_pg
-  # Execution trace unit tests exercise shared-memory per-worker buffers,
-  # overflow accounting, abnormal exit handling, and Chrome Trace JSON export.
-  execution_trace_unit_test = executable('execution_trace_unit_test',
-    [files('execution_trace_unit.cpp'), yaap_test_execution_trace_src],
-    include_directories: pg_yaap_inc,
-    link_with: [yaap_executor_storage],
-    cpp_args: pg_yaap_optimize_args + ['-UNDEBUG'] + pg_cppflags_sys + pg_sys_inc_args + [
-               '-include', 'postgres/compat/pg_yaap_postgres.h'],
-    install: false)
-  test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
-
-  pipeline_event_dag_test = executable('pipeline_event_dag_test',
-    [files('pipeline_event_dag.cpp'), yaap_test_event_dag_srcs],
-    include_directories: pg_yaap_inc,
-    link_with: [yaap_executor_operators, yaap_executor_storage, yaap_core],
-    cpp_args: pg_yaap_optimize_args + ['-UNDEBUG'] + pg_cppflags_sys + pg_sys_inc_args + [
-               '-include', 'postgres/compat/pg_yaap_postgres.h'],
-    install: false)
-  test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
-
-  data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
-    files('data_chunk_vector_unit.cpp'),
-    include_directories: pg_yaap_inc,
-    link_with: [yaap_executor_operators, yaap_executor_storage, yaap_core],
-    cpp_args: pg_yaap_optimize_args + ['-UNDEBUG'] + pg_cppflags_sys + pg_sys_inc_args + [
-               '-include', 'postgres/compat/pg_yaap_postgres.h'],
-    install: false)
-  test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)
-
   test_pg_cpp_args = pg_yaap_optimize_args + ['-UNDEBUG'] + pg_cppflags_sys + pg_sys_inc_args + [
     '-include', 'postgres/compat/pg_yaap_postgres.h']
 
@@ -166,6 +168,7 @@ boundary_ratchet_deps = [
   yaap_executor_storage_hot,
   yaap_executor_operators,
   yaap_executor_operators_hot,
+  yaap_executor_runtime,
 ]
 if llvm_config.found()
   boundary_ratchet_deps += [yaap_llvmjit]

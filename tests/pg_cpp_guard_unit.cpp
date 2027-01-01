@@ -21,9 +21,9 @@
 
 #include "common/pipeline_types.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/extension/pg_runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/runtime_dsm.hpp"
 
 using namespace pg_yaap::pipeline;
 
@@ -396,6 +396,26 @@ TestPgCppGuardHoldoffAndContextRestore()
 	assert(InterruptHoldoffCount == 3);
 	assert(QueryCancelHoldoffCount == 2);
 	assert(CurrentMemoryContext == &caller_mcxt);
+
+	{
+		MemoryContextData child_ctx{};
+		bool caught_inner = false;
+		try
+		{
+			yaap::postgres::InvokePgKernelCall([&]() {
+				++yaap::postgres::TransientScratchContextDepth();
+				MemoryContextSwitchTo(&child_ctx);
+				throw std::runtime_error("cpp exc inside InvokePgKernelCall");
+			});
+		}
+		catch (const std::runtime_error &)
+		{
+			caught_inner = true;
+		}
+		assert(caught_inner);
+		assert(CurrentMemoryContext == &caller_mcxt);
+		assert(!yaap::postgres::InTransientScratchContext());
+	}
 
 	yaap::postgres::InvokePgCleanupNoThrow([&]() {
 		CurrentMemoryContext = ErrorContext;

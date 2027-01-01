@@ -5,18 +5,15 @@
  *
  * Process-local id -> object resolver. TaskDescriptor carries u32 ids
  * (event_id, pipeline_id) instead of non-portable C++ pointers; each process
- * resolves ids into local objects via this map in its per-query MemoryContext.
+ * resolves ids into local objects via this map in its per-query memory context.
  * Non-owning: stored T* are owned by MetaPipelineBundle / TaskScheduler.
  */
 
 #include <cstdint>
 #include <unordered_map>
 
-extern "C" {
-#include "postgres.h"
-}
-
 #include "common/memory.hpp"
+#include "common/yaap_atomics.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -32,7 +29,7 @@ public:
 		std::equal_to<uint32_t>,
 		PgMemoryContextAllocator<std::pair<const uint32_t, T *>>>;
 
-	explicit PipelineDsmLookup(MemoryContext mcxt)
+	explicit PipelineDsmLookup(YaapMemoryContext mcxt)
 	    : map_(0,
 	           std::hash<uint32_t>(),
 	           std::equal_to<uint32_t>(),
@@ -45,8 +42,8 @@ public:
 	void
 	Register(uint32_t id, T *obj)
 	{
-		Assert(obj != nullptr);
-		Assert(map_.find(id) == map_.end());
+		YAAP_ASSERT(obj != nullptr);
+		YAAP_ASSERT(map_.find(id) == map_.end());
 		map_.emplace(id, obj);
 	}
 

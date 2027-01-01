@@ -28,9 +28,9 @@ extern "C" {
 #include "postgres/compat/pg_server_priv.h"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/pg_scalar_function.hpp"
+#include "pg_runtime_dsm.hpp"
+#include "pipeline_leader.hpp"
 #include "recursive_plan_driver.hpp"
-#include "runtime/pipeline_leader.hpp"
-#include "runtime/runtime_dsm.hpp"
 #include "runtime_param_publisher.hpp"
 
 extern "C" void

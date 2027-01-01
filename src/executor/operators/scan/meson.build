@@ -1,3 +1,7 @@
+pg_yaap_sources += files(
+  'edge_scan_factory.cpp',
+)
+
 pg_yaap_hot_sources += files(
   'exec_seq_scan.cpp',
   'exec_seq_scan_read_stream.cpp',

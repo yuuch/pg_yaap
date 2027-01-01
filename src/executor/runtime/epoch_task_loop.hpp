@@ -8,18 +8,10 @@
  * active) and background parallel workers.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "miscadmin.h"
-#include "storage/latch.h"
-#include "utils/dsa.h"
-#include "utils/elog.h"
-#include "utils/errcodes.h"
-}
-
 #include <cstdint>
 
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_trace.hpp"
@@ -33,21 +25,21 @@ namespace pipeline {
 
 inline void
 BindRuntimeParamsToExecCtx(ExecCtx &exec_ctx,
-                           dsa_area *dsa,
+                           YaapShmemArea *dsa,
                            const PipelineSharedControl *ctl) noexcept
 {
 	if (dsa != nullptr && ctl != nullptr &&
 	    ctl->num_runtime_params > 0 &&
-	    DsaPointerIsValid(ctl->runtime_params_root))
+	    ShmemPtrIsValid(ctl->runtime_params_root))
 	{
 		exec_ctx.runtime_params.entries = static_cast<const yaap::core::RuntimeParamEntry *>(
-			dsa_get_address(dsa, ctl->runtime_params_root));
+			YaapShmemGetAddress(dsa, ctl->runtime_params_root));
 		exec_ctx.runtime_params.count = ctl->num_runtime_params;
 		if (ctl->runtime_param_str_bytes > 0 &&
-		    DsaPointerIsValid(ctl->runtime_param_str_root))
+		    ShmemPtrIsValid(ctl->runtime_param_str_root))
 		{
 			exec_ctx.runtime_params.str_blob = static_cast<const char *>(
-				dsa_get_address(dsa, ctl->runtime_param_str_root));
+				YaapShmemGetAddress(dsa, ctl->runtime_param_str_root));
 			exec_ctx.runtime_params.str_blob_len = ctl->runtime_param_str_bytes;
 		}
 	}
@@ -121,38 +113,43 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 		desc.task_index,
 		YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id,
 		                     YaapTraceTaskOutcome::OK));
-	PG_TRY();
+	try
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-			if (ExecutePoppedTaskBody(desc, pipeline, &rt) != TaskExecutionResult::TASK_FINISHED)
-				YAAP_ERROR("pg_yaap: pipeline task failed on pipeline %u", desc.pipeline_id);
-			const YaapTraceTaskOutcome outcome = hooks.IsCancelled()
-				? YaapTraceTaskOutcome::CANCELLED
-				: YaapTraceTaskOutcome::OK;
-			YaapTraceEnd(&task_trace_scope,
-			             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
-			YaapTraceClearCurrentTask();
-			if (unlikely(InterruptPending))
-				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-			if (!hooks.IsCancelled())
-			{
-				scheduler.CompleteTask(desc.event_id);
-				hooks.OnTaskCompleted();
-			}
-		});
+		if (ExecutePoppedTaskBody(desc, pipeline, &rt) != TaskExecutionResult::TASK_FINISHED)
+			YaapThrowInternalError("pg_yaap: pipeline task failed on pipeline %u", desc.pipeline_id);
+		const YaapTraceTaskOutcome outcome = hooks.IsCancelled()
+			? YaapTraceTaskOutcome::CANCELLED
+			: YaapTraceTaskOutcome::OK;
+		YaapTraceEnd(&task_trace_scope,
+		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
+		YaapTraceClearCurrentTask();
+		YaapCheckForInterrupts();
+		if (!hooks.IsCancelled())
+		{
+			scheduler.CompleteTask(desc.event_id);
+			hooks.OnTaskCompleted();
+		}
 	}
-	PG_CATCH();
+	catch (const YaapExecError &e)
 	{
-		const YaapTraceTaskOutcome outcome = (geterrcode() == ERRCODE_QUERY_CANCELED)
+		const YaapTraceTaskOutcome outcome = (e.sqlstate() == YaapSqlState::kQueryCanceled)
 			? YaapTraceTaskOutcome::CANCELLED
 			: YaapTraceTaskOutcome::FAILED;
 		YaapTraceEnd(&task_trace_scope,
 		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
 		YaapTraceClearCurrentTask();
 		hooks.OnTaskException();
-		PG_RE_THROW();
+		throw;
 	}
-	PG_END_TRY();
+	catch (...)
+	{
+		YaapTraceEnd(&task_trace_scope,
+		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id,
+		                                  YaapTraceTaskOutcome::FAILED));
+		YaapTraceClearCurrentTask();
+		hooks.OnTaskException();
+		throw;
+	}
 }
 
 template <typename Hooks>
@@ -162,25 +159,24 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
                        PipelineDsmLookup<Pipeline> &lookup,
                        TaskScheduler &scheduler,
                        uint32_t worker_slot,
-                       uint32 wait_event_id,
+                       uint32_t wait_event_id,
                        Hooks &&hooks)
 {
+	const auto &host_ops = GetExecHostRuntimeOps();
 	for (;;)
 	{
-		ResetLatch(MyLatch);
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+		host_ops.reset_local_latch();
+		YaapCheckForInterrupts();
 		if (hooks.PollAndShouldStop())
 			break;
 
-		const bool advanced = yaap::postgres::InvokePgKernelCall([&]() {
-			return scheduler.Advance();
-		});
+		const bool advanced = scheduler.Advance();
 		if (hooks.ShouldAbortBeforeDequeue())
 			break;
 		TaskDescriptor desc;
 		if (!queue.TryPop(&desc))
 		{
-			if (advanced || yaap::postgres::InvokePgKernelCall([&]() { return scheduler.Advance(); }))
+			if (advanced || scheduler.Advance())
 				continue;
 			if (hooks.PollWhileEmptyAndShouldStop())
 				break;
@@ -193,24 +189,20 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 					queue.WakeIdleWorkers(1);
 				break;
 			}
-			if (queue.HasPendingTasks() ||
-			    yaap::postgres::InvokePgKernelCall([&]() { return scheduler.Advance(); }))
+			if (queue.HasPendingTasks() || scheduler.Advance())
 			{
 				queue.SetWorkerSleeping(worker_slot, false);
 				continue;
 			}
 
-			int rc;
+			bool postmaster_died = false;
 			{
 				YaapTraceScoped idle_scope(YaapTraceEventType::WORKER_IDLE,
 				                           YaapTraceCategory::SCHEDULER);
-				rc = WaitLatch(MyLatch,
-				               WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-				               1000,
-				               wait_event_id);
+				postmaster_died = host_ops.wait_local_latch(1000L, wait_event_id);
 			}
 			queue.SetWorkerSleeping(worker_slot, false);
-			if ((rc & WL_POSTMASTER_DEATH) && hooks.OnPostmasterDeath())
+			if (postmaster_died && hooks.OnPostmasterDeath())
 				break;
 			if (hooks.PollAndShouldStop())
 				break;
@@ -225,12 +217,10 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 
 		Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
 		if (pipeline == nullptr)
-			YAAP_ERROR("pg_yaap executor slot %u: unknown pipeline_id %u",
-			           worker_slot, desc.pipeline_id);
+			YaapThrowInternalError("pg_yaap executor slot %u: unknown pipeline_id %u",
+			                       worker_slot, desc.pipeline_id);
 
-		yaap::postgres::InvokePgKernelCall([&]() {
-			ExecuteSinglePoppedTask(desc, pipeline, rt, scheduler, hooks);
-		});
+		ExecuteSinglePoppedTask(desc, pipeline, rt, scheduler, hooks);
 	}
 	queue.SetWorkerSleeping(worker_slot, false);
 }

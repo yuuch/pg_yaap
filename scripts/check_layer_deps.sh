@@ -310,7 +310,7 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#\s*include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|plan_partition_locks\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|execute\.h|state\.h)")' \
+  '(postgres/extension/|#\s*include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|plan_partition_locks\.hpp|runtime_param_publisher\.hpp|recursive_plan_driver\.hpp|pg_runtime_dsm\.hpp|pipeline_leader\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
@@ -574,8 +574,6 @@ for dp, dirnames, fns in os.walk("src/executor"):
         if not fn.endswith((".h", ".hpp", ".cpp")):
             continue
         rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
-        if rel == "src/executor/runtime/pipeline_worker_main.cpp":
-            continue
         src = open(rel, "r", encoding="utf-8", errors="replace").read()
         def blank_comment(m):
             return re.sub(r'[^\n]', ' ', m.group(0))
@@ -585,7 +583,7 @@ for dp, dirnames, fns in os.walk("src/executor"):
                 violations.append(f"{rel}:{lineno}:{src.splitlines()[lineno - 1]}")
 
 if violations:
-    sys.stderr.write("FAIL: Raw ereport(ERROR)/elog(ERROR) across C++ frames is forbidden in src/executor/ (use YAAP_ERROR / YAAP_ERROR_CODE; only C-entry checks in pipeline_worker_main.cpp are exempt)\n")
+    sys.stderr.write("FAIL: Raw ereport(ERROR)/elog(ERROR) across C++ frames is forbidden in src/executor/ (use YAAP_ERROR / YAAP_ERROR_CODE in edge modules or standard C++ exceptions in standalone modules)\n")
     for v in violations:
         sys.stderr.write(v + "\n")
     sys.exit(1)
@@ -595,13 +593,9 @@ PYEOF
 check_no_raw_executor_ereport
 
 check_zero_matches \
-  "PG_RE_THROW() in src/executor/ is restricted to top-level runtime boundaries (use InvokePgTryWithCleanup / InvokePgKernelCall in operators and lower modules)" \
+  "PG_RE_THROW() is forbidden in src/executor/ (use InvokePgTryWithCleanup / InvokePgKernelCall in edge modules and standard C++ exceptions in standalone modules)" \
   '\bPG_RE_THROW\s*\(' \
   --glob '*.{h,hpp,cpp}' \
-  --glob '!src/executor/runtime/epoch_task_loop.hpp' \
-  --glob '!src/executor/runtime/pipeline_worker_main.cpp' \
-  --glob '!src/executor/runtime/runtime_dsm.cpp' \
-  --glob '!src/executor/runtime/task_scheduler.cpp' \
   src/executor/
 
 check_zero_matches \
@@ -860,7 +854,7 @@ check_zero_matches \
   src/executor/compiler/
 
 check_zero_matches \
-  "src/executor/{common,buffer_manager,row_store,compiler}/, non-leaf operators/{source,filter_proj,join,aggregate,sort_window}/, and src/executor/runtime/plan/ must have ZERO PostgreSQL headers, typedefs, or macros" \
+  "src/executor/{common,buffer_manager,row_store,compiler,runtime}/ and non-leaf operators/{source,filter_proj,join,aggregate,sort_window}/ must have ZERO PostgreSQL headers, typedefs, or macros" \
   '(postgres\.h|pg_yaap_postgres\.h|utils/dsa\.h|utils/errcodes\.h|PG_VERSION_NUM|\bOid\b|\bInvalidOid\b|\bOidIsValid\b|\bRegProcedure\b|\bdsa_pointer\b|\bInvalidDsaPointer\b|\bDsaPointerIsValid\b|\bDatum\b|\bBlockNumber\b|\bOffsetNumber\b|\bFLEXIBLE_ARRAY_MEMBER\b|\bAssert\b|ERRCODE_|\bYAAP_ERROR\b|\bYAAP_ERROR_CODE\b|\bInvokePgKernelCall\b)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ \
@@ -872,7 +866,7 @@ check_zero_matches \
   src/executor/operators/join/ \
   src/executor/operators/aggregate/ \
   src/executor/operators/sort_window/ \
-  src/executor/runtime/plan/
+  src/executor/runtime/
 
 check_zero_matches \
   "Host-neutral contract headers (common/codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
@@ -907,56 +901,6 @@ STD_SYSTEM_HEADERS = {
 PROJECT_INCLUDE_ROOTS = ("src", "src/executor", "src/optimizer", "src/core")
 
 ZERO_PG_ALLOWED_HEADERS = set()
-
-RUNTIME_ALLOWED_PG_HEADERS = {
-    "access/parallel.h",
-    "access/xact.h",
-    "catalog/namespace.h",
-    "executor/execdesc.h",
-    "executor/instrument.h",
-    "libpq/pqsignal.h",
-    "miscadmin.h",
-    "pgstat.h",
-    "port/atomics.h",
-    "portability/instr_time.h",
-    "postgres.h",
-    "postgres/compat/pg_chunk_allocator.hpp",
-    "postgres/compat/pg_cpp_guard.hpp",
-    "postgres/compat/pg_dsm_compat.h",
-    "postgres/compat/pg_yaap_postgres.h",
-    "postmaster/bgworker.h",
-    "storage/dsm.h",
-    "storage/fd.h",
-    "storage/ipc.h",
-    "storage/latch.h",
-    "storage/lwlock.h",
-    "storage/proc.h",
-    "storage/procarray.h",
-    "storage/s_lock.h",
-    "storage/sharedfileset.h",
-    "storage/shm_toc.h",
-    "storage/spin.h",
-    "tcop/dest.h",
-    "tcop/tcopprot.h",
-    "utils/dsa.h",
-    "utils/elog.h",
-    "utils/errcodes.h",
-    "utils/guc.h",
-    "utils/inval.h",
-    "utils/memutils.h",
-    "utils/snapmgr.h",
-    "utils/timestamp.h",
-    "utils/wait_event.h",
-}
-
-RUNTIME_RECURSIVE_ALLOWED_PG_HEADERS = {
-    "executor/executor.h",
-    "miscadmin.h",
-    "postgres.h",
-    "postgres/compat/pg_cpp_guard.hpp",
-    "utils/dsa.h",
-    "utils/memutils.h",
-}
 
 EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "access/amapi.h",
@@ -1038,7 +982,7 @@ def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
 
 TIERS = [
     (
-        "pure-C++ executor base, storage, non-leaf operators, plan & compiler modules",
+        "pure-C++ executor base, storage, non-leaf operators, runtime & compiler modules",
         ZERO_PG_ALLOWED_HEADERS,
         [
             "src/executor/common",
@@ -1052,19 +996,9 @@ TIERS = [
             "src/executor/operators/join",
             "src/executor/operators/aggregate",
             "src/executor/operators/sort_window",
-            "src/executor/runtime/plan",
+            "src/executor/runtime",
             "src/postgres/types/pg_codec_spec.hpp",
         ],
-    ),
-    (
-        "executor runtime orchestrator (src/executor/runtime excluding plan/ and recursive/)",
-        RUNTIME_ALLOWED_PG_HEADERS,
-        ["src/executor/runtime"],
-    ),
-    (
-        "executor recursive runtime (src/executor/runtime/recursive)",
-        RUNTIME_RECURSIVE_ALLOWED_PG_HEADERS,
-        ["src/executor/runtime/recursive"],
     ),
     (
         "edge executor modules (vector excluding yaap_llvmjit.cpp, operators/scan, operators/sink)",
@@ -1085,11 +1019,6 @@ for tier_name, allowed_pg, targets in TIERS:
         else:
             candidate_files = []
             for dp, dirnames, fns in os.walk(target):
-                norm_dp = os.path.normpath(dp).replace(os.sep, "/")
-                if target == "src/executor/runtime" and norm_dp == "src/executor/runtime":
-                    for skip_sub in ("plan", "recursive"):
-                        if skip_sub in dirnames:
-                            dirnames.remove(skip_sub)
                 dirnames.sort()
                 for fn in sorted(fns):
                     if fn.endswith((".h", ".hpp", ".c", ".cpp")):

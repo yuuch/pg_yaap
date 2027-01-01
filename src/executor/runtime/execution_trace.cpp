@@ -1,15 +1,12 @@
 #include "runtime/execution_trace.hpp"
 
-extern "C" {
-#include "utils/dsa.h"
-#include "utils/elog.h"
-}
-
-#include "common/exec_runtime_config.hpp"
-
 #include <algorithm>
+#include <cstdint>
 #include <sys/resource.h>
 
+#include "common/exec_host_runtime.hpp"
+#include "common/exec_runtime_config.hpp"
+#include "common/yaap_atomics.hpp"
 #include "runtime/dsm_control.hpp"
 
 namespace pg_yaap {
@@ -18,13 +15,19 @@ namespace pipeline {
 namespace {
 
 /* Hard safety ceiling across all processes in one query (64 MB). */
-static constexpr uint64_t kTraceHardMaxTotalBytes = UINT64CONST(64) * 1024u * 1024u;
+static constexpr uint64_t kTraceHardMaxTotalBytes = UINT64_C(64) * 1024u * 1024u;
 
 /* Monotonically increasing per-backend sequence for unique execution IDs. */
 static uint64_t g_local_execution_seq = 0;
 
 /* Static process-local state storage (no heap allocation on attach/detach). */
 static YaapTraceLocalState g_trace_local_storage{};
+
+static inline constexpr uint64_t
+AlignToCacheLine(uint64_t bytes) noexcept
+{
+	return (bytes + (kYaapCacheLineSize - 1u)) & ~uint64_t(kYaapCacheLineSize - 1u);
+}
 
 static inline uint32_t
 SlotForWorker(int worker_index) noexcept
@@ -95,25 +98,25 @@ FlushRusageDelta(YaapTraceLocalState *local) noexcept
 }
 
 /*
- * Allocate a cache-line-aligned region inside DSA without raising ERROR on OOM.
- * Returns InvalidDsaPointer if DSA cannot satisfy the allocation.
+ * Allocate a cache-line-aligned region inside shared memory without throwing on OOM.
+ * Returns kInvalidShmemPtr if the allocation cannot be satisfied.
  */
-static dsa_pointer
-AlignedTraceDsaAllocNoOom(dsa_area *dsa, size_t bytes, dsa_pointer *raw_out)
+static YaapShmemPtr
+AlignedTraceDsaAllocNoOom(YaapShmemArea *dsa, size_t bytes, YaapShmemPtr *raw_out)
 {
 	if (raw_out != nullptr)
-		*raw_out = InvalidDsaPointer;
-	if (bytes > SIZE_MAX - PG_CACHE_LINE_SIZE)
-		return InvalidDsaPointer;
-	const size_t padded = bytes + PG_CACHE_LINE_SIZE;
-	dsa_pointer raw = dsa_allocate_extended(dsa, padded, DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-	if (!DsaPointerIsValid(raw))
-		return InvalidDsaPointer;
+		*raw_out = kInvalidShmemPtr;
+	if (bytes > SIZE_MAX - kYaapCacheLineSize)
+		return kInvalidShmemPtr;
+	const size_t padded = bytes + kYaapCacheLineSize;
+	YaapShmemPtr raw = YaapShmemAlloc(dsa, padded, kShmemAllocZero | kShmemAllocNoOom);
+	if (!ShmemPtrIsValid(raw))
+		return kInvalidShmemPtr;
 	if (raw_out != nullptr)
 		*raw_out = raw;
-	uintptr_t addr = reinterpret_cast<uintptr_t>(dsa_get_address(dsa, raw));
-	uintptr_t delta = (-addr) & (PG_CACHE_LINE_SIZE - 1u);
-	return raw + static_cast<dsa_pointer>(delta);
+	uintptr_t addr = reinterpret_cast<uintptr_t>(YaapShmemGetAddress(dsa, raw));
+	uintptr_t delta = (-addr) & (kYaapCacheLineSize - 1u);
+	return raw + static_cast<YaapShmemPtr>(delta);
 }
 
 static inline YaapTraceLevel
@@ -124,42 +127,50 @@ GucTraceModeToLevel(int guc_mode) noexcept
 		case static_cast<int>(pg_yaap::ExecTraceMode::BASIC):  return YaapTraceLevel::BASIC;
 		case static_cast<int>(pg_yaap::ExecTraceMode::DETAIL): return YaapTraceLevel::DETAIL;
 		case static_cast<int>(pg_yaap::ExecTraceMode::OFF):
-		default:                return YaapTraceLevel::OFF;
+		default:                                               return YaapTraceLevel::OFF;
 	}
 }
 
 }  /* namespace */
 
 YaapTraceSharedHeader *
-YaapTraceResolveSharedHeader(PipelineSharedControl *control, dsa_area *dsa) noexcept
+YaapTraceResolveSharedHeader(PipelineSharedControl *control, YaapShmemArea *dsa) noexcept
 {
 	if (control == nullptr || dsa == nullptr ||
 		YaapAtomicRead(&control->trace_mode) == 0 ||
-		!DsaPointerIsValid(control->trace_root))
+		!ShmemPtrIsValid(control->trace_root))
 		return nullptr;
 	return static_cast<YaapTraceSharedHeader *>(
-		dsa_get_address(dsa, control->trace_root));
+		YaapShmemGetAddress(dsa, control->trace_root));
 }
 
 YaapTraceBufferHeader *
-YaapTraceResolveBufferHeader(YaapTraceSharedHeader *shared, dsa_area *dsa, uint32_t slot) noexcept
+YaapTraceResolveBufferHeader(YaapTraceSharedHeader *shared, YaapShmemArea *dsa, uint32_t slot) noexcept
 {
-	char *base = static_cast<char *>(dsa_get_address(dsa, shared->headers_dp));
+	char *base = static_cast<char *>(
+		YaapShmemGetAddress(dsa, shared->headers_raw_dp != 0 ? shared->headers_raw_dp : shared->headers_dp));
+	if (base == nullptr)
+		return nullptr;
+	base += shared->headers_align_pad;
 	return reinterpret_cast<YaapTraceBufferHeader *>(
 		base + static_cast<size_t>(slot) * shared->header_stride);
 }
 
 YaapTraceEvent *
-YaapTraceResolveBufferEvents(YaapTraceSharedHeader *shared, dsa_area *dsa, uint32_t slot) noexcept
+YaapTraceResolveBufferEvents(YaapTraceSharedHeader *shared, YaapShmemArea *dsa, uint32_t slot) noexcept
 {
-	char *base = static_cast<char *>(dsa_get_address(dsa, shared->events_dp));
+	char *base = static_cast<char *>(
+		YaapShmemGetAddress(dsa, shared->events_raw_dp != 0 ? shared->events_raw_dp : shared->events_dp));
+	if (base == nullptr)
+		return nullptr;
+	base += shared->events_align_pad;
 	return reinterpret_cast<YaapTraceEvent *>(
 		base + static_cast<uint64_t>(slot) * shared->events_stride);
 }
 
 bool
 YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
-                             dsa_area *dsa,
+                             YaapShmemArea *dsa,
                              uint32_t num_workers,
                              YaapTraceLevel mode,
                              uint32_t capacity_per_slot,
@@ -170,17 +181,17 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 	if (control == nullptr || dsa == nullptr)
 		return false;
 
-	control->trace_root = InvalidDsaPointer;
+	control->trace_root = kInvalidShmemPtr;
 	YaapAtomicWrite(&control->trace_mode, 0u);
 
 	if (mode == YaapTraceLevel::OFF || capacity_per_slot == 0)
 		return false;
 
 	const uint32_t num_slots = num_workers + 1u;
-	const uint32_t header_stride = static_cast<uint32_t>(CACHELINEALIGN(sizeof(YaapTraceBufferHeader)));
+	const uint32_t header_stride = static_cast<uint32_t>(AlignToCacheLine(sizeof(YaapTraceBufferHeader)));
 	const uint64_t header_total_bytes = static_cast<uint64_t>(num_slots) * header_stride;
 	const uint64_t overhead_bytes = sizeof(YaapTraceSharedHeader) + header_total_bytes +
-		static_cast<uint64_t>(num_slots) * PG_CACHE_LINE_SIZE + 2u * PG_CACHE_LINE_SIZE;
+		static_cast<uint64_t>(num_slots) * kYaapCacheLineSize + 2u * kYaapCacheLineSize;
 
 	uint64_t effective_limit = std::min(max_total_bytes, kTraceHardMaxTotalBytes);
 	if (control->dsa_limit_bytes > 0)
@@ -188,7 +199,7 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 
 	if (effective_limit <= overhead_bytes)
 	{
-		elog(WARNING, "pg_yaap[trace] query DSA budget too small for trace buffers; trace disabled");
+		YaapLogWarningf("pg_yaap[trace] query DSA budget too small for trace buffers; trace disabled");
 		return false;
 	}
 
@@ -198,60 +209,61 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 		std::min<uint64_t>(per_slot_budget / sizeof(YaapTraceEvent), UINT32_MAX));
 	if (max_capacity == 0)
 	{
-		elog(WARNING, "pg_yaap[trace] insufficient memory for trace events; trace disabled");
+		YaapLogWarningf("pg_yaap[trace] insufficient memory for trace events; trace disabled");
 		return false;
 	}
 
 	uint32_t actual_capacity = std::min(capacity_per_slot, max_capacity);
 	if (actual_capacity < capacity_per_slot)
 	{
-		elog(WARNING,
-		     "pg_yaap[trace] clamped per-process trace capacity from %u to %u events to respect memory cap",
-		     capacity_per_slot, actual_capacity);
+		YaapLogWarningf(
+			"pg_yaap[trace] clamped per-process trace capacity from %u to %u events to respect memory cap",
+			capacity_per_slot, actual_capacity);
 	}
 
-	const uint64_t events_stride = CACHELINEALIGN(
+	const uint64_t events_stride = AlignToCacheLine(
 		static_cast<uint64_t>(actual_capacity) * sizeof(YaapTraceEvent));
 	const uint64_t events_total_bytes = static_cast<uint64_t>(num_slots) * events_stride;
 
-	if (header_total_bytes > SIZE_MAX - PG_CACHE_LINE_SIZE ||
-		events_total_bytes > SIZE_MAX - PG_CACHE_LINE_SIZE)
+	if (header_total_bytes > SIZE_MAX - kYaapCacheLineSize ||
+		events_total_bytes > SIZE_MAX - kYaapCacheLineSize)
 	{
-		elog(WARNING, "pg_yaap[trace] trace buffer size exceeds addressable size; trace disabled");
+		YaapLogWarningf("pg_yaap[trace] trace buffer size exceeds addressable size; trace disabled");
 		return false;
 	}
 
-	dsa_pointer shared_dp = dsa_allocate_extended(dsa, sizeof(YaapTraceSharedHeader),
-	                                              DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-	if (!DsaPointerIsValid(shared_dp))
+	YaapShmemPtr shared_dp = YaapShmemAlloc(
+		dsa, sizeof(YaapTraceSharedHeader), kShmemAllocZero | kShmemAllocNoOom);
+	if (!ShmemPtrIsValid(shared_dp))
 	{
-		elog(WARNING, "pg_yaap[trace] failed to allocate trace header in DSA; trace disabled");
+		YaapLogWarningf("pg_yaap[trace] failed to allocate trace header in DSA; trace disabled");
 		return false;
 	}
 
-	dsa_pointer raw_headers_dp = InvalidDsaPointer;
-	dsa_pointer headers_dp = AlignedTraceDsaAllocNoOom(
+	YaapShmemPtr raw_headers_dp = kInvalidShmemPtr;
+	YaapShmemPtr headers_dp = AlignedTraceDsaAllocNoOom(
 		dsa, static_cast<size_t>(header_total_bytes), &raw_headers_dp);
-	if (!DsaPointerIsValid(headers_dp))
+	if (!ShmemPtrIsValid(headers_dp))
 	{
-		dsa_free(dsa, shared_dp);
-		elog(WARNING, "pg_yaap[trace] failed to allocate trace buffer headers in DSA; trace disabled");
+		YaapShmemFree(dsa, shared_dp);
+		YaapLogWarningf("pg_yaap[trace] failed to allocate trace buffer headers in DSA; trace disabled");
 		return false;
 	}
 
-	dsa_pointer raw_events_dp = InvalidDsaPointer;
-	dsa_pointer events_dp = AlignedTraceDsaAllocNoOom(
+	YaapShmemPtr raw_events_dp = kInvalidShmemPtr;
+	YaapShmemPtr events_dp = AlignedTraceDsaAllocNoOom(
 		dsa, static_cast<size_t>(events_total_bytes), &raw_events_dp);
-	if (!DsaPointerIsValid(events_dp))
+	if (!ShmemPtrIsValid(events_dp))
 	{
-		dsa_free(dsa, raw_headers_dp);
-		dsa_free(dsa, shared_dp);
-		elog(WARNING, "pg_yaap[trace] failed to allocate trace event buffers (%llu bytes) in DSA; trace disabled",
-		     static_cast<unsigned long long>(events_total_bytes));
+		YaapShmemFree(dsa, raw_headers_dp);
+		YaapShmemFree(dsa, shared_dp);
+		YaapLogWarningf(
+			"pg_yaap[trace] failed to allocate trace event buffers (%llu bytes) in DSA; trace disabled",
+			static_cast<unsigned long long>(events_total_bytes));
 		return false;
 	}
 
-	auto *shared = static_cast<YaapTraceSharedHeader *>(dsa_get_address(dsa, shared_dp));
+	auto *shared = static_cast<YaapTraceSharedHeader *>(YaapShmemGetAddress(dsa, shared_dp));
 	shared->format_version    = YAAP_TRACE_FORMAT_VERSION;
 	shared->trace_mode        = static_cast<uint32_t>(mode);
 	shared->num_slots         = num_slots;
@@ -265,6 +277,10 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 	shared->events_stride     = events_stride;
 	shared->headers_dp        = headers_dp;
 	shared->events_dp         = events_dp;
+	shared->headers_raw_dp    = raw_headers_dp;
+	shared->events_raw_dp     = raw_events_dp;
+	shared->headers_align_pad = static_cast<uint32_t>(headers_dp - raw_headers_dp);
+	shared->events_align_pad  = static_cast<uint32_t>(events_dp - raw_events_dp);
 
 	for (uint32_t slot = 0; slot < num_slots; ++slot)
 	{
@@ -289,7 +305,7 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 	}
 
 	control->trace_root = shared_dp;
-	pg_write_barrier();
+	YaapWriteBarrier();
 	YaapAtomicWrite(&control->trace_mode, static_cast<uint32_t>(mode));
 
 	return YaapTraceAttachProcess(control, dsa, LEADER_WORKER_INDEX, control->leader_pid);
@@ -297,7 +313,7 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 
 bool
 YaapTraceInitQuery(PipelineSharedControl *control,
-                   dsa_area *dsa,
+                   YaapShmemArea *dsa,
                    uint32_t num_workers)
 {
 	const YaapTraceLevel mode = GucTraceModeToLevel(static_cast<int>(pg_yaap::GetExecRuntimeConfig().trace_mode));
@@ -307,7 +323,7 @@ YaapTraceInitQuery(PipelineSharedControl *control,
 		g_yaap_trace_detail_local = nullptr;
 		if (control != nullptr)
 		{
-			control->trace_root = InvalidDsaPointer;
+			control->trace_root = kInvalidShmemPtr;
 			YaapAtomicWrite(&control->trace_mode, 0u);
 		}
 		return false;
@@ -325,15 +341,10 @@ YaapTraceInitQuery(PipelineSharedControl *control,
 
 bool
 YaapTraceAttachProcess(PipelineSharedControl *control,
-                       dsa_area *dsa,
+                       YaapShmemArea *dsa,
                        int worker_index,
                        int pid) noexcept
 {
-	/*
-	 * If switching slots within the same OS process (leader_participates),
-	 * flush the previous slot's rusage delta before switching, leaving the
-	 * previous slot's state ACTIVE so it can be re-attached later.
-	 */
 	if (g_yaap_trace_local != nullptr)
 		FlushRusageDelta(g_yaap_trace_local);
 
@@ -345,7 +356,7 @@ YaapTraceAttachProcess(PipelineSharedControl *control,
 	const uint32_t raw_mode = YaapAtomicRead(&control->trace_mode);
 	if (raw_mode == 0)
 		return false;
-	pg_read_barrier();
+	YaapReadBarrier();
 
 	YaapTraceSharedHeader *shared = YaapTraceResolveSharedHeader(control, dsa);
 	if (shared == nullptr || shared->format_version != YAAP_TRACE_FORMAT_VERSION)
@@ -387,7 +398,7 @@ YaapTraceAttachProcess(PipelineSharedControl *control,
 	hdr->pid = pid;
 	hdr->worker_id = worker_index;
 	hdr->state = static_cast<uint32_t>(YaapTraceBufferState::ACTIVE);
-	pg_write_barrier();
+	YaapWriteBarrier();
 
 	const YaapTraceLevel mode = static_cast<YaapTraceLevel>(shared->trace_mode);
 
@@ -417,10 +428,10 @@ YaapTraceDetachProcess(bool aborted) noexcept
 	if (local->header != nullptr)
 	{
 		FlushRusageDelta(local);
-		pg_write_barrier();
+		YaapWriteBarrier();
 		local->header->state = static_cast<uint32_t>(
 			aborted ? YaapTraceBufferState::ABORTED : YaapTraceBufferState::FINALIZED);
-		pg_write_barrier();
+		YaapWriteBarrier();
 	}
 	g_yaap_trace_local = nullptr;
 	g_yaap_trace_detail_local = nullptr;

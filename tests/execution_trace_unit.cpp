@@ -1,6 +1,6 @@
-#include "postgres/compat/pg_yaap_postgres.h"
 /*
- * Unit tests for Execution Trace & Cross-Platform Profiling (BASIC + DETAIL):
+ * Standalone PG-free unit tests for Execution Trace & Cross-Platform Profiling
+ * (BASIC + DETAIL):
  *   - Struct size/alignment contracts (64B YaapTraceEvent, cache-line header)
  *   - OFF / BASIC / DETAIL dual-pointer gating (WAIT_EVENT skipped in BASIC)
  *   - Monotonic wall + CLOCK_THREAD_CPUTIME_ID + getrusage export
@@ -10,15 +10,8 @@
  *   - Abnormal worker exit preservation of published event prefix
  *   - Graceful OOM degradation
  */
-extern "C" {
-#include "postgres.h"
-#include "storage/fd.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
 
 #include <cassert>
-#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,200 +21,63 @@ extern "C" {
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "postgres/compat/pg_yaap_guc.h"
+#include "common/exec_host_runtime.hpp"
+#include "common/exec_runtime_config.hpp"
+#include "common/yaap_atomics.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_trace.hpp"
+
 using namespace pg_yaap;
+using namespace pg_yaap::pipeline;
 
-/* ---- Minimal PostgreSQL backend stubs ---- */
-
-sigjmp_buf *PG_exception_stack = nullptr;
-ErrorContextCallback *error_context_stack = nullptr;
-MemoryContext CurrentMemoryContext = nullptr;
-MemoryContext ErrorContext = nullptr;
-MemoryContext TopMemoryContext = nullptr;
-volatile uint32 InterruptHoldoffCount = 0;
-volatile uint32 QueryCancelHoldoffCount = 0;
-
-extern "C" {
-
-int   pg_yaap_trace_mode = YAAP_TRACE_OFF;
-int   pg_yaap_trace_buffer_mb = 1;
-char *pg_yaap_trace_output_dir = const_cast<char *>("");
-
-void *palloc(Size size) { return std::malloc(size ? size : 1); }
-void pfree(void *ptr) { std::free(ptr); }
-void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
-void *MemoryContextAllocZero(MemoryContext, Size size) { return std::calloc(1, size ? size : 1); }
-void *MemoryContextAllocExtended(MemoryContext, Size size, int flags)
-{
-	if (flags & MCXT_ALLOC_ZERO)
-		return std::calloc(1, size ? size : 1);
-	return std::malloc(size ? size : 1);
-}
-void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
-{
-	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
-	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
-	void *ptr = nullptr;
-	if (posix_memalign(&ptr, align, rounded) != 0)
-		return (flags & MCXT_ALLOC_NO_OOM) ? nullptr : (std::abort(), nullptr);
-	if (flags & MCXT_ALLOC_ZERO)
-		std::memset(ptr, 0, rounded);
-	return ptr;
-}
-char *pstrdup(const char *in)
-{
-	const size_t n = std::strlen(in) + 1;
-	char *out = static_cast<char *>(palloc(n));
-	std::memcpy(out, in, n);
-	return out;
-}
-MemoryContext
-AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
-{
-	return nullptr;
-}
-#if PG_VERSION_NUM >= 160000
-MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
-#endif
-void MemoryContextSetParent(MemoryContext, MemoryContext) {}
-void MemoryContextDelete(MemoryContext) {}
-void FreeErrorData(ErrorData *edata) { std::free(edata); }
-void ReThrowError(ErrorData *) { std::abort(); }
-ErrorData *CopyErrorData(void) { return nullptr; }
-int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
-int errcode(int) { return 0; }
+namespace {
 
 struct FakeDsaHeader {
 	YaapAtomicU64 offset;
-	size_t           capacity;
+	size_t        capacity;
 };
 
-static char *g_dsa_base = nullptr;
+static char    *g_dsa_base = nullptr;
+static uint32_t g_dsa_free_calls = 0;
 
-dsa_pointer
-dsa_allocate_extended(dsa_area *, size_t size, int flags)
+YaapShmemPtr
+MockShmemAlloc(YaapShmemArea *, size_t size, uint32_t flags)
 {
 	assert(g_dsa_base != nullptr);
 	auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-	const size_t aligned = MAXALIGN(size ? size : 8);
+	const size_t aligned = YaapAlignToMax(size ? size : 8u);
 	uint64_t cur = YaapAtomicRead(&hdr->offset);
 	for (;;)
 	{
 		if (cur + aligned > hdr->capacity)
 		{
-			if (flags & DSA_ALLOC_NO_OOM)
-				return InvalidDsaPointer;
+			if ((flags & kShmemAllocNoOom) != 0)
+				return kInvalidShmemPtr;
 			std::abort();
 		}
 		if (YaapAtomicCompareExchange(&hdr->offset, &cur, cur + aligned))
 			break;
 	}
-	if (flags & DSA_ALLOC_ZERO)
+	if ((flags & kShmemAllocZero) != 0)
 		std::memset(g_dsa_base + cur, 0, aligned);
-	return static_cast<dsa_pointer>(cur);
+	return static_cast<YaapShmemPtr>(cur);
 }
 
 void *
-dsa_get_address(dsa_area *, dsa_pointer dp)
+MockShmemGetAddress(YaapShmemArea *, YaapShmemPtr dp) noexcept
 {
-	if (!DsaPointerIsValid(dp))
+	if (!ShmemPtrIsValid(dp))
 		return nullptr;
 	return g_dsa_base + dp;
 }
 
-static uint32_t g_dsa_free_calls = 0;
-
 void
-dsa_free(dsa_area *, dsa_pointer dp)
+MockShmemFree(YaapShmemArea *, YaapShmemPtr dp) noexcept
 {
-	assert(DsaPointerIsValid(dp));
+	assert(ShmemPtrIsValid(dp));
 	++g_dsa_free_calls;
 }
-
-bool superuser(void) { return true; }
-Oid GetUserId(void) { return 10; }
-bool has_privs_of_role(Oid, Oid) { return true; }
-void FlushErrorState(void) {}
-
-int
-OpenTransientFilePerm(const char *fileName, int fileFlags, mode_t fileMode)
-{
-	return ::open(fileName, fileFlags, fileMode);
-}
-
-int
-CloseTransientFile(int fd)
-{
-	return ::close(fd);
-}
-
-#if !defined(HAVE_STRLCPY) && !defined(strlcpy)
-size_t
-strlcpy(char *dst, const char *src, size_t siz)
-{
-	const size_t len = std::strlen(src);
-	if (siz > 0)
-	{
-		const size_t copy = len >= siz ? siz - 1 : len;
-		std::memcpy(dst, src, copy);
-		dst[copy] = '\0';
-	}
-	return len;
-}
-#endif
-
-#undef fprintf
-#undef printf
-#undef snprintf
-#undef vsnprintf
-
-int
-pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
-{
-	return ::vsnprintf(str, count, fmt, args);
-}
-
-int
-pg_snprintf(char *str, size_t count, const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	int r = ::vsnprintf(str, count, fmt, ap);
-	va_end(ap);
-	return r;
-}
-
-void
-#if PG_VERSION_NUM >= 160000
-ExceptionalCondition(const char *cond, const char *file, int line)
-#else
-ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line)
-#endif
-{
-#if PG_VERSION_NUM < 160000
-	(void) errorType;
-#endif
-	::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
-	std::abort();
-}
-
-void pg_re_throw(void) { std::abort(); }
-bool errstart(int, const char *) { return false; }
-bool errstart_cold(int, const char *) { return false; }
-int errmsg_internal(const char *, ...) { return 0; }
-int errmsg(const char *, ...) { return 0; }
-int errdetail(const char *, ...) { return 0; }
-int errhint(const char *, ...) { return 0; }
-void errfinish(const char *, int, const char *) {}
-
-}  /* extern "C" */
-
-using namespace pg_yaap::pipeline;
-
-namespace {
 
 struct SharedTestRegion {
 	void                  *mem = nullptr;
@@ -230,7 +86,7 @@ struct SharedTestRegion {
 
 	explicit SharedTestRegion(size_t dsa_bytes = 4 * 1024 * 1024)
 	{
-		total_bytes = MAXALIGN(sizeof(PipelineSharedControl)) + dsa_bytes;
+		total_bytes = YaapAlignToMax(sizeof(PipelineSharedControl)) + dsa_bytes;
 		mem = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
 		             MAP_SHARED | MAP_ANON, -1, 0);
 		assert(mem != MAP_FAILED);
@@ -238,16 +94,16 @@ struct SharedTestRegion {
 		control = new (ptr) PipelineSharedControl();
 		control->leader_pid = ::getpid();
 		control->num_pipelines = 2;
-		control->plan_image_root = InvalidDsaPointer;
+		control->plan_image_root = kInvalidShmemPtr;
 		control->plan_image_bytes = 0;
 		control->plan_image_align_pad = 0;
 		control->dsa_limit_bytes = dsa_bytes;
 		YaapAtomicInit(&control->trace_mode, 0);
-		control->trace_root = InvalidDsaPointer;
+		control->trace_root = kInvalidShmemPtr;
 
-		g_dsa_base = ptr + MAXALIGN(sizeof(PipelineSharedControl));
+		g_dsa_base = ptr + YaapAlignToMax(sizeof(PipelineSharedControl));
 		auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-		YaapAtomicInit(&hdr->offset, MAXALIGN(sizeof(FakeDsaHeader)));
+		YaapAtomicInit(&hdr->offset, YaapAlignToMax(sizeof(FakeDsaHeader)));
 		hdr->capacity = dsa_bytes;
 	}
 
@@ -267,7 +123,7 @@ ExportToString(PipelineSharedControl *control,
 	char tmpl[] = "/tmp/yaap_trace_unit_XXXXXX";
 	int fd = ::mkstemp(tmpl);
 	assert(fd >= 0);
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	const bool ok = YaapTraceWriteChromeJsonToFd(control, fake_dsa, query_succeeded, fd, summary);
 	assert(ok);
 	assert(::lseek(fd, 0, SEEK_SET) == 0);
@@ -285,12 +141,12 @@ static void
 TestDisabledFastPath()
 {
 	SharedTestRegion region;
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 2,
 	                                     YaapTraceLevel::OFF, 64, 1024 * 1024));
 	assert(!YaapTraceIsEnabled());
 	assert(!YaapTraceIsDetailEnabled());
-	assert(!DsaPointerIsValid(region.control->trace_root));
+	assert(!ShmemPtrIsValid(region.control->trace_root));
 	YaapTraceInstant(YaapTraceEventType::WORKER_START);
 	{
 		YaapTraceScoped scope(YaapTraceEventType::QUERY_EXECUTE);
@@ -308,10 +164,9 @@ TestDisabledFastPath()
 static void
 TestBasicVsDetailGating()
 {
-	/* BASIC mode: g_yaap_trace_local != nullptr, g_yaap_trace_detail_local == nullptr. */
 	{
 		SharedTestRegion region;
-		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 		assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
 		                                    YaapTraceLevel::BASIC, 64, 1024 * 1024));
 		assert(YaapTraceIsEnabled());
@@ -337,10 +192,9 @@ TestBasicVsDetailGating()
 		assert(json.find("Wait: Spill Write") == std::string::npos);
 	}
 
-	/* DETAIL mode: both pointers non-null; wait inherits current pipeline_id & task_id. */
 	{
 		SharedTestRegion region;
-		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 		assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
 		                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
 		assert(YaapTraceIsEnabled());
@@ -374,25 +228,8 @@ TestBasicVsDetailGating()
 static void
 TestOfflineNestedWaitExclusiveAttribution()
 {
-	/*
-	 * Deterministic synthetic timeline on Worker 0 (Pipeline 0, Task 0):
-	 *   Task:         wall=[1000, 11000] (dur=10000), cpu=[100, 3100] (dur=3000)
-	 *                 => total off_cpu_budget = 7000
-	 *   Outer wait:   MEMORY_EVICT wall=[2000, 8000] (dur=6000), cpu=[500, 1500] (dur=1000)
-	 *   Inner wait:   SPILL_WRITE  wall=[3000, 7000] (dur=4000), cpu=[700, 1000] (dur=300)
-	 *
-	 * Expected exclusive attribution:
-	 *   Inner (SPILL_WRITE):  excl_wall = 4000, excl_cpu = 300  => off_cpu = 3700
-	 *   Outer (MEMORY_EVICT): excl_wall = 6000 - 4000 = 2000,
-	 *                         excl_cpu  = 1000 - 300  = 700  => off_cpu = 1300
-	 *   wait_cpu    = 300 + 700 = 1000
-	 *   compute_cpu = 3000 - 1000 = 2000
-	 *   unattributed_off_cpu = 7000 - (3700 + 1300) = 2000
-	 *   Sum check: compute_cpu(2000) + wait_cpu(1000) + spill_write(3700)
-	 *              + memory_evict(1300) + unattributed_off_cpu(2000) == 10000 == task_wall!
-	 */
 	SharedTestRegion region;
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
 	                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
 	assert(YaapTraceAttachProcess(region.control, fake_dsa, 0, ::getpid()));
@@ -408,7 +245,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 		return p;
 	};
 
-	/* Record inner wait, then outer wait, then task (mirrors real execution end order). */
 	YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
 	                            YaapTraceCategory::IO,
 	                            0, 0,
@@ -439,14 +275,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 	assert(json.find("\"memory_evict\":1300") != std::string::npos);
 	assert(json.find("\"unattributed_off_cpu_ns\":2000") != std::string::npos);
 
-	/*
-	 * Same-tick tie-breaker test (e.g. ARM64 41.67ns clock tick where outer
-	 * MEMORY_EVICT and inner SPILL_WRITE share identical start_ns & duration_ns,
-	 * plus nested vs top-level OUTPUT_EMIT CPU accounting):
-	 *   Inner SPILL_WRITE recorded first (smaller event_idx), outer MEMORY_EVICT
-	 *   recorded second (larger event_idx). Entire wait must attribute to inner
-	 *   SPILL_WRITE (excl_wall=4000, off_cpu=3600) and 0 to outer MEMORY_EVICT!
-	 */
 	{
 		SharedTestRegion tick_region;
 		assert(YaapTraceInitQueryWithConfig(tick_region.control, fake_dsa, 1,
@@ -461,7 +289,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 			p.cpu_valid    = true;
 			return p;
 		};
-		/* Inner SPILL_WRITE ends first, outer MEMORY_EVICT ends second on same tick. */
 		YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
 		                            YaapTraceCategory::IO, 0, 0,
 		                            mk(2000, 500), mk(6000, 900),
@@ -470,7 +297,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 		                            YaapTraceCategory::MEMORY, 0, 0,
 		                            mk(2000, 500), mk(6000, 900),
 		                            4096, YaapTraceWaitKind::MEMORY_EVICT);
-		/* Nested OUTPUT_EMIT inside TASK_EXECUTE must NOT double-count query_cpu_ns. */
 		YaapTraceRecordDurationImpl(YaapTraceEventType::OUTPUT_EMIT,
 		                            YaapTraceCategory::EXECUTION, 0, 0,
 		                            mk(6500, 1000), mk(7500, 1500), 0);
@@ -478,7 +304,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 		                            YaapTraceCategory::EXECUTION, 0, 0,
 		                            mk(1000, 100), mk(8000, 2100),
 		                            YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
-		/* Top-level OUTPUT_EMIT outside TASK_EXECUTE MUST add 600ns to query_cpu_ns. */
 		YaapTraceRecordDurationImpl(YaapTraceEventType::OUTPUT_EMIT,
 		                            YaapTraceCategory::EXECUTION, 0, 0,
 		                            mk(8500, 2200), mk(9500, 2800), 0);
@@ -487,7 +312,6 @@ TestOfflineNestedWaitExclusiveAttribution()
 		YaapTraceExportSummary tick_summary{};
 		const std::string tick_json = ExportToString(tick_region.control, true, &tick_summary);
 		assert(tick_summary.exported);
-		/* task_cpu = 2000, nested emit (500) ignored, top-level emit (600) added => 2600. */
 		assert(tick_summary.query_cpu_ns == 2600);
 		assert(tick_json.find("\"wait_off_cpu_by_kind_ns\":{\"spill_write\":3600}") != std::string::npos);
 	}
@@ -497,14 +321,13 @@ static void
 TestLeaderParticipatesDualSlot()
 {
 	SharedTestRegion region;
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
 	                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
 
 	const pid_t self_pid = ::getpid();
 	YaapTraceScope query_scope = YaapTraceBegin(YaapTraceEventType::QUERY_EXECUTE);
 
-	/* Switch to Worker 0 slot (leader_participates) with the same OS PID. */
 	assert(YaapTraceAttachProcess(region.control, fake_dsa, 0, self_pid));
 	YaapTraceInstant(YaapTraceEventType::WORKER_START);
 	{
@@ -519,12 +342,10 @@ TestLeaderParticipatesDualSlot()
 	                 YAAP_TRACE_INVALID_ID, YAAP_TRACE_INVALID_ID, 0);
 	YaapTraceDetachProcess(false);
 
-	/* Re-attach Leader Slot 0 and finish query. */
 	assert(YaapTraceAttachProcess(region.control, fake_dsa, LEADER_WORKER_INDEX, self_pid));
 	YaapTraceEnd(&query_scope);
 	YaapTraceDetachProcess(false);
 
-	/* Verify Slot 0 and Worker 0 share identical cpu_origin_ns on the same OS PID. */
 	YaapTraceSharedHeader *shared = YaapTraceResolveSharedHeader(region.control, fake_dsa);
 	assert(shared != nullptr);
 	YaapTraceBufferHeader *slot0 = YaapTraceResolveBufferHeader(shared, fake_dsa, 0);
@@ -542,7 +363,6 @@ TestLeaderParticipatesDualSlot()
 	assert(json.find("\"tid\":100") != std::string::npos);
 	assert(json.find("\"rusage\":{") != std::string::npos);
 
-	/* Simulate abort while attached to Worker 0: same OS PID must count as 1 abnormal process. */
 	{
 		SharedTestRegion ab_region;
 		assert(YaapTraceInitQueryWithConfig(ab_region.control, fake_dsa, 1,
@@ -562,8 +382,7 @@ static void
 TestNestedScopesAndOverflow()
 {
 	SharedTestRegion region;
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
-	/* Tiny capacity of 4 events to deterministically exercise buffer overflow. */
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
 	                                    YaapTraceLevel::BASIC, 4, 1024 * 1024));
 	assert(YaapTraceIsEnabled());
@@ -576,7 +395,6 @@ TestNestedScopesAndOverflow()
 			YaapTraceInstant(YaapTraceEventType::PIPELINE_SCHEDULE, YaapTraceCategory::SCHEDULER, 0,
 			                 YAAP_TRACE_INVALID_ID, 2);
 		}
-		/* 3 events recorded so far; outer adds 4th. Now emit 2 more -> dropped! */
 		YaapTraceInstant(YaapTraceEventType::PIPELINE_FINISH, YaapTraceCategory::EXECUTION, 0);
 		YaapTraceInstant(YaapTraceEventType::EVENT_FINISH, YaapTraceCategory::SCHEDULER, 0, 2,
 		                 YaapTracePackEventArg(static_cast<uint8_t>(EventAction::SINK_FINALIZE), 1));
@@ -599,7 +417,7 @@ TestMultiprocessAndAbnormalWorkerExit()
 {
 	constexpr int kWorkers = 4;
 	SharedTestRegion region;
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, kWorkers,
 	                                    YaapTraceLevel::BASIC, 128, 4 * 1024 * 1024));
 
@@ -629,10 +447,7 @@ TestMultiprocessAndAbnormalWorkerExit()
 				::usleep(1000);
 			}
 			if (w == kWorkers - 1)
-			{
-				/* Simulate abrupt crash without calling YaapTraceDetachProcess. */
 				::_exit(1);
-			}
 			YaapTraceInstant(YaapTraceEventType::WORKER_EXIT, YaapTraceCategory::EXECUTION,
 			                 YAAP_TRACE_INVALID_ID, YAAP_TRACE_INVALID_ID, 0);
 			YaapTraceDetachProcess(false);
@@ -658,7 +473,6 @@ TestMultiprocessAndAbnormalWorkerExit()
 
 	YaapTraceExportSummary summary{};
 	const std::string json = ExportToString(region.control, true, &summary);
-	/* Leader: 1 event. Workers 0..2: 4 events each (12). Worker 3 (abrupt): 3 published events. Total = 16. */
 	assert(summary.total_events == 16);
 	assert(summary.dropped_events == 0);
 	assert(summary.abnormal_processes == 1);
@@ -673,22 +487,19 @@ TestMultiprocessAndAbnormalWorkerExit()
 static void
 TestGracefulOomDegradation()
 {
-	/* 1. Tiny DSA area (256 bytes) rejected by budget check before allocation. */
 	{
 		SharedTestRegion region(256);
-		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 		assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 4,
 		                                     YaapTraceLevel::DETAIL, 1024, 1024 * 1024));
 		assert(!YaapTraceIsEnabled());
 		assert(!YaapTraceIsDetailEnabled());
 		assert(YaapAtomicRead(&region.control->trace_mode) == 0);
 	}
-	/* 2. Mid-init OOM on events_dp rolls back shared_dp and raw_headers_dp via dsa_free. */
 	{
 		SharedTestRegion region(64 * 1024);
-		/* Inflate dsa_limit_bytes so budget check passes, then physical 64KB mmap OOMs on events_dp. */
 		region.control->dsa_limit_bytes = 16 * 1024 * 1024;
-		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		YaapShmemArea *fake_dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 		g_dsa_free_calls = 0;
 		assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 2,
 		                                     YaapTraceLevel::DETAIL, 2048, 16 * 1024 * 1024));
@@ -704,6 +515,14 @@ int
 main()
 {
 	::alarm(30);
+	ExecHostRuntimeOps ops{};
+	ops.shmem_alloc = MockShmemAlloc;
+	ops.shmem_get_address = MockShmemGetAddress;
+	ops.shmem_free = MockShmemFree;
+	ops.log_warning = [](const char *) noexcept {};
+	ops.log_notice = [](const char *) noexcept {};
+	RegisterExecHostRuntimeOps(ops);
+
 	TestDisabledFastPath();
 	TestBasicVsDetailGating();
 	TestOfflineNestedWaitExclusiveAttribution();

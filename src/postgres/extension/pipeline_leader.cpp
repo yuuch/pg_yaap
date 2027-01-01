@@ -44,10 +44,10 @@ extern "C" {
 #include "runtime/plan/compiled_plan_header.hpp"
 #include "runtime/plan_publication.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
-#include "runtime/pipeline_leader.hpp"
-#include "runtime/execution_trace.hpp"
 #include "common/query_state.hpp"
-#include "runtime/runtime_dsm.hpp"
+#include "pg_runtime_dsm.hpp"
+#include "pipeline_leader.hpp"
+#include "runtime/execution_trace.hpp"
 #include "runtime/task.hpp"
 #include "runtime/task_scheduler.hpp"
 #include "common/pipeline_types.hpp"
@@ -501,8 +501,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			uint32_t output_meta_pipeline_id = 0;
 			const SchemaDescriptor *out_schema = nullptr;
 			const TupleDataLayout *out_layout = nullptr;
-			dsa_pointer out_layout_dp = InvalidDsaPointer;
-			dsa_pointer out_payload_dp = InvalidDsaPointer;
+			YaapShmemPtr out_layout_dp = kInvalidShmemPtr;
+			YaapShmemPtr out_payload_dp = kInvalidShmemPtr;
 			if (FindPublishedOutputSink(dsa, control,
 			                            output_meta_pipeline_id,
 			                            out_schema,
@@ -734,8 +734,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					uint32_t output_meta_pipeline_id = 0;
 					const SchemaDescriptor *out_schema = nullptr;
 					const TupleDataLayout *out_layout = nullptr;
-					dsa_pointer out_layout_dp = InvalidDsaPointer;
-					dsa_pointer out_payload_dp = InvalidDsaPointer;
+					YaapShmemPtr out_layout_dp = kInvalidShmemPtr;
+					YaapShmemPtr out_payload_dp = kInvalidShmemPtr;
 					if (FindPublishedOutputSink(dsa_val, control,
 					                            output_meta_pipeline_id,
 					                            out_schema,

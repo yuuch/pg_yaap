@@ -1,10 +1,6 @@
 #include "runtime/recursive/recursive_iteration.hpp"
 
-extern "C" {
-#include "miscadmin.h"
-}
-
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/recursive/recursive_seen_set.hpp"
 #include "vector/chunk_pool.hpp"
@@ -12,25 +8,25 @@ extern "C" {
 namespace pg_yaap::pipeline::recursive {
 
 void
-RecursiveSpoolTracker::TrackDsaAlloc(dsa_pointer dp)
+RecursiveSpoolTracker::TrackDsaAlloc(YaapShmemPtr dp)
 {
-	if (DsaPointerIsValid(dp))
+	if (ShmemPtrIsValid(dp))
 		tracked_dsa_allocs_.push_back(dp);
 }
 
-dsa_pointer
+YaapShmemPtr
 RecursiveSpoolTracker::AllocRetainedSpool(bool owns_segments)
 {
-	dsa_area *dsa = runner_.dsa();
-	const dsa_pointer dp = ops_.create_retained_spool(dsa);
-	if (!DsaPointerIsValid(dp))
-		return InvalidDsaPointer;
+	YaapShmemArea *dsa = runner_.dsa();
+	const YaapShmemPtr dp = ops_.create_retained_spool(dsa);
+	if (!ShmemPtrIsValid(dp))
+		return kInvalidShmemPtr;
 	tracked_spools_.push_back(TrackedSpool{dp, owns_segments});
 	return dp;
 }
 
 void
-RecursiveSpoolTracker::MarkSpoolBorrowedSegments(dsa_pointer dp)
+RecursiveSpoolTracker::MarkSpoolBorrowedSegments(YaapShmemPtr dp)
 {
 	for (auto &ts : tracked_spools_)
 	{
@@ -43,11 +39,11 @@ RecursiveSpoolTracker::MarkSpoolBorrowedSegments(dsa_pointer dp)
 }
 
 void
-RecursiveSpoolTracker::RetireSpoolNow(dsa_pointer dp)
+RecursiveSpoolTracker::RetireSpoolNow(YaapShmemPtr dp)
 {
-	if (!DsaPointerIsValid(dp))
+	if (!ShmemPtrIsValid(dp))
 		return;
-	dsa_area *dsa = runner_.dsa();
+	YaapShmemArea *dsa = runner_.dsa();
 	bool owns_segments = true;
 	for (size_t i = 0; i < tracked_spools_.size(); ++i)
 	{
@@ -62,38 +58,32 @@ RecursiveSpoolTracker::RetireSpoolNow(dsa_pointer dp)
 		ops_.retire_spool_segments(runner_.leader_ctx(), dp);
 	else
 		ops_.free_chain_nodes_only(dsa, dp);
-	yaap::postgres::InvokePgKernelCall([&]() { dsa_free(dsa, dp); });
+	YaapShmemFree(dsa, dp);
 }
 
 void
 RecursiveSpoolTracker::RetireAllTracked() noexcept
 {
-	dsa_area *dsa = runner_.dsa();
+	YaapShmemArea *dsa = runner_.dsa();
 	for (size_t i = tracked_spools_.size(); i-- > 0;)
 	{
 		const auto &ts = tracked_spools_[i];
-		if (!DsaPointerIsValid(ts.payload_dp))
+		if (!ShmemPtrIsValid(ts.payload_dp))
 			continue;
-		try
-		{
-			yaap::postgres::InvokePgCleanupNoThrow([&]() {
-				if (ts.owns_segments)
-					ops_.retire_spool_segments(runner_.leader_ctx(), ts.payload_dp);
-				else
-					ops_.free_chain_nodes_only(dsa, ts.payload_dp);
-				dsa_free(dsa, ts.payload_dp);
-			});
-		}
-		catch (...)
-		{
-		}
+		RunCleanupNoThrow([&]() {
+			if (ts.owns_segments)
+				ops_.retire_spool_segments(runner_.leader_ctx(), ts.payload_dp);
+			else
+				ops_.free_chain_nodes_only(dsa, ts.payload_dp);
+			YaapShmemFree(dsa, ts.payload_dp);
+		});
 	}
 	tracked_spools_.clear();
 	for (size_t i = tracked_dsa_allocs_.size(); i-- > 0;)
 	{
-		const dsa_pointer dp = tracked_dsa_allocs_[i];
-		if (DsaPointerIsValid(dp))
-			yaap::postgres::InvokePgCleanupNoThrow([dsa, dp]() { dsa_free(dsa, dp); });
+		const YaapShmemPtr dp = tracked_dsa_allocs_[i];
+		if (ShmemPtrIsValid(dp))
+			YaapShmemFree(dsa, dp);
 	}
 	tracked_dsa_allocs_.clear();
 }
@@ -102,24 +92,24 @@ bool
 ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
                          RecursiveSpoolTracker &tracker,
                          const RecursiveFixpointCallbacks &callbacks,
-                         dsa_pointer &out_accum_spool_dp)
+                         YaapShmemPtr &out_accum_spool_dp)
 {
-	out_accum_spool_dp = InvalidDsaPointer;
-	if (spec.scan_layout == nullptr || !DsaPointerIsValid(spec.scan_layout_dp))
+	out_accum_spool_dp = kInvalidShmemPtr;
+	if (spec.scan_layout == nullptr || !ShmemPtrIsValid(spec.scan_layout_dp))
 		return false;
 
 	PipelineEpochRunner &runner = tracker.runner();
 	const RecursiveSpoolOps &ops = tracker.ops();
-	dsa_area *dsa = runner.dsa();
+	YaapShmemArea *dsa = runner.dsa();
 	ExecCtx &leader_ctx = runner.leader_ctx();
 
-	const dsa_pointer accum_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
-	if (!DsaPointerIsValid(accum_dp))
+	const YaapShmemPtr accum_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
+	if (!ShmemPtrIsValid(accum_dp))
 		return false;
 
 	/* Round 0: materialize non-recursive anchor term. */
-	const dsa_pointer round0_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
-	if (!DsaPointerIsValid(round0_dp))
+	const YaapShmemPtr round0_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
+	if (!ShmemPtrIsValid(round0_dp))
 		return false;
 	if (!callbacks.run_anchor_epoch(round0_dp))
 		return false;
@@ -149,11 +139,11 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 
 	if (spec.union_all)
 	{
-		dsa_pointer working_dp = round0_dp;
+		YaapShmemPtr working_dp = round0_dp;
 		yaap::core::FrozenCompiledPlan recursive_plan;
 		for (;;)
 		{
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 			const uint64_t r_rows = ops.get_total_rows(dsa, working_dp);
 			if (r_rows == 0 || (spec.has_outer_row_cap && accum_rows_emitted >= spec.outer_row_cap))
 			{
@@ -193,8 +183,8 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 				}
 			}
 
-			const dsa_pointer next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
-			if (!DsaPointerIsValid(next_raw_dp))
+			const YaapShmemPtr next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
+			if (!ShmemPtrIsValid(next_raw_dp))
 				return false;
 
 			const bool ok = callbacks.run_recursive_epoch(recursive_plan, next_raw_dp);
@@ -208,31 +198,20 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 	}
 	else
 	{
-		MemoryContext dedup_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
-			return AllocSetContextCreate(
-				runner.leader_mcxt(),
-				"pg_yaap recursive union dedup",
-				ALLOCSET_DEFAULT_SIZES);
-		});
-		struct DedupMcxtGuard {
-			MemoryContext ctx = nullptr;
-			~DedupMcxtGuard() noexcept
-			{
-				if (ctx != nullptr)
-					yaap::postgres::InvokePgCleanupNoThrow([mc = ctx]() { MemoryContextDelete(mc); });
-			}
-		} dedup_guard{dedup_mcxt};
+		ScopedHostMemoryContext dedup_mcxt = ScopedHostMemoryContext::Create(
+			runner.leader_mcxt(),
+			"pg_yaap recursive union dedup");
 
 		bool loop_ok = true;
 		{
-			RecursiveSeenSet seen(dedup_mcxt, spec.scan_layout, spec.scan_layout_dp, &leader_ctx);
-			dsa_pointer raw_round_dp = round0_dp;
+			RecursiveSeenSet seen(dedup_mcxt.get(), spec.scan_layout, spec.scan_layout_dp, &leader_ctx);
+			YaapShmemPtr raw_round_dp = round0_dp;
 			ChunkLease novel_lease = chunk_pool.Acquire();
 			yaap::core::FrozenCompiledPlan recursive_plan;
 
 			for (;;)
 			{
-				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				YaapCheckForInterrupts();
 				const uint64_t r_rows = ops.get_total_rows(dsa, raw_round_dp);
 				if (r_rows == 0)
 				{
@@ -240,8 +219,8 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 					break;
 				}
 
-				const dsa_pointer next_working_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
-				if (!DsaPointerIsValid(next_working_dp))
+				const YaapShmemPtr next_working_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
+				if (!ShmemPtrIsValid(next_working_dp))
 				{
 					loop_ok = false;
 					break;
@@ -266,7 +245,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 						for (uint16_t r = 0; r < in_chunk.count; ++r)
 						{
 							if ((r & 63u) == 0)
-								yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+								YaapCheckForInterrupts();
 							TupleDataCollection *blk = nullptr;
 							const uint8_t *row_ptr = nullptr;
 							if (seen.InsertIfNovel(in_chunk, r, &blk, &row_ptr))
@@ -308,8 +287,8 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 					}
 				}
 
-				const dsa_pointer next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
-				if (!DsaPointerIsValid(next_raw_dp))
+				const YaapShmemPtr next_raw_dp = tracker.AllocRetainedSpool(/*owns_segments=*/true);
+				if (!ShmemPtrIsValid(next_raw_dp))
 				{
 					loop_ok = false;
 					break;

@@ -3,22 +3,17 @@
 #include <algorithm>
 #include <cstdint>
 
-extern "C" {
-#include "utils/dsa.h"
-#include "miscadmin.h"
-#include "portability/instr_time.h"
-#include "storage/s_lock.h"
-}
-
-#include "postgres/compat/pg_cpp_guard.hpp"
-#include "vector/pipeline_chunk.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/trace_probe.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
-#include "runtime/runtime_dsm.hpp"
+#include "runtime/runtime_memory_budget.hpp"
 #include "runtime/shared_channel_state.hpp"
+#include "vector/pipeline_chunk.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -28,8 +23,8 @@ namespace {
 [[noreturn]] void
 RaiseBlockedForbidden()
 {
-	Assert(false);
-	YAAP_ERROR("pg_yaap pipeline returned BLOCKED (forbidden)");
+	YAAP_ASSERT(false);
+	YaapThrowInternalError("pg_yaap pipeline returned BLOCKED (forbidden)");
 }
 
 bool
@@ -64,8 +59,8 @@ InitRunLocalStates(RunTaskExecState &run,
                    Pipeline &pipeline,
                    ExecCtx &ctx)
 {
-	Assert(shared.global_source != nullptr);
-	Assert(shared.global_sink != nullptr);
+	YAAP_ASSERT(shared.global_source != nullptr);
+	YAAP_ASSERT(shared.global_sink != nullptr);
 	run.local_source = pipeline.source->GetLocalSourceState(ctx, *shared.global_source);
 	run.local_sink = pipeline.sink->GetLocalSinkState(ctx, *shared.global_sink);
 	run.local_ops.clear();
@@ -99,9 +94,7 @@ EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline
 		if (non_inplace_count > 0)
 		{
 			const uint64_t bytes = non_inplace_count * sizeof(PipelineChunk);
-			yaap::postgres::InvokePgKernelCall([&]() {
-				RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
-			});
+			RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
 			run.run_op_output_bytes = bytes;
 		}
 		run.run_op_outputs.resize(n_ops);
@@ -192,14 +185,14 @@ public:
 		: ctx_(ctx), previous_partial_slot_(ctx.partial_slot_index), slot_(fallback_slot)
 	{
 		if (control != nullptr &&
-		    DsaPointerIsValid(control->meta_pipeline_states_root) &&
-		    DsaPointerIsValid(control->meta_slot_locks_root) &&
+		    ShmemPtrIsValid(control->meta_pipeline_states_root) &&
+		    ShmemPtrIsValid(control->meta_slot_locks_root) &&
 		    meta_pipeline_id < control->meta_pipeline_count)
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
-				dsa_get_address(ctx.dsa, control->meta_pipeline_states_root));
+				YaapShmemGetAddress(ctx.dsa, control->meta_pipeline_states_root));
 			auto *all_locks = static_cast<YaapAtomicU32 *>(
-				dsa_get_address(ctx.dsa, control->meta_slot_locks_root));
+				YaapShmemGetAddress(ctx.dsa, control->meta_slot_locks_root));
 			MetaPipelineShmState &meta = metas[meta_pipeline_id];
 			const uint32_t cap = std::max<uint32_t>(1u, meta.slot_capacity);
 			YaapAtomicU32 *locks = all_locks + meta.slot_locks_offset;
@@ -225,14 +218,14 @@ public:
 				}
 				if (acquired)
 					break;
-				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				YaapCheckForInterrupts();
 				++spin_iters;
 				if (spin_iters < 64u)
-					pg_spin_delay();
+					YaapCpuRelax();
 				else if (spin_iters < 256u)
-					pg_usleep(100L);
+					YaapSleepMicros(100L);
 				else
-					pg_usleep(1000L);
+					YaapSleepMicros(1000L);
 			}
 			if (acquired_)
 			{
@@ -281,16 +274,16 @@ RecordOpStatsShared(ExecCtx &ctx,
                     const ExecOperator *op,
                     uint64_t rows,
                     bool has_start,
-                    const instr_time &start)
+                    uint64_t start_ns)
 {
 	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
 		return;
-	if (!DsaPointerIsValid(ctx.control->stage_slots_root))
+	if (!ShmemPtrIsValid(ctx.control->stage_slots_root))
 		return;
 	if (op == nullptr || op->stage_id() >= ctx.control->num_stages)
 		return;
 	auto *slots = static_cast<StageExecSlot *>(
-		dsa_get_address(ctx.dsa, ctx.control->stage_slots_root));
+		YaapShmemGetAddress(ctx.dsa, ctx.control->stage_slots_root));
 	if (slots == nullptr)
 		return;
 	OpRuntimeStats &stats = slots[op->stage_id()].stats;
@@ -299,11 +292,9 @@ RecordOpStatsShared(ExecCtx &ctx,
 		YaapAtomicFetchAdd(&stats.rows_out, rows);
 	if (has_start)
 	{
-		instr_time end;
-		INSTR_TIME_SET_CURRENT(end);
-		INSTR_TIME_SUBTRACT(end, start);
-		YaapAtomicFetchAdd(&stats.elapsed_ns,
-		                        static_cast<uint64_t>(PG_YAAP_INSTR_TIME_GET_NANOSEC(end)));
+		const uint64_t end_ns = YaapTraceNow();
+		if (end_ns > start_ns)
+			YaapAtomicFetchAdd(&stats.elapsed_ns, end_ns - start_ns);
 	}
 }
 
@@ -313,7 +304,7 @@ RecordOpStatsLocal(ExecCtx &ctx,
                    const ExecOperator *op,
                    uint64_t rows,
                    bool has_start,
-                   const instr_time &start)
+                   uint64_t start_ns)
 {
 	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
 		return;
@@ -324,10 +315,9 @@ RecordOpStatsLocal(ExecCtx &ctx,
 	delta.rows_out += rows;
 	if (has_start)
 	{
-		instr_time end;
-		INSTR_TIME_SET_CURRENT(end);
-		INSTR_TIME_SUBTRACT(end, start);
-		delta.elapsed_ns += static_cast<uint64_t>(PG_YAAP_INSTR_TIME_GET_NANOSEC(end));
+		const uint64_t end_ns = YaapTraceNow();
+		if (end_ns > start_ns)
+			delta.elapsed_ns += (end_ns - start_ns);
 	}
 }
 
@@ -351,10 +341,10 @@ public:
 		if (!active_)
 			return;
 		active_ = false;
-		if (ctx_.control == nullptr || !DsaPointerIsValid(ctx_.control->stage_slots_root))
+		if (ctx_.control == nullptr || !ShmemPtrIsValid(ctx_.control->stage_slots_root))
 			return;
 		auto *slots = static_cast<StageExecSlot *>(
-			dsa_get_address(ctx_.dsa, ctx_.control->stage_slots_root));
+			YaapShmemGetAddress(ctx_.dsa, ctx_.control->stage_slots_root));
 		if (slots == nullptr)
 			return;
 		const size_t limit = std::min<size_t>(run_.local_stage_stats.size(), ctx_.control->num_stages);
@@ -434,12 +424,10 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 			{
 				OperatorSinkInput sink_in{*shared.global_sink, *run.local_sink};
 				const uint64_t in_rows = cur_chunk->logical_count();
-				instr_time start{};
-				if (timing)
-					INSTR_TIME_SET_CURRENT(start);
+				const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 				const SinkResultType kres = pipeline.sink->SinkChunk(ctx, *cur_chunk, sink_in);
 				if (inst)
-					RecordOpStatsLocal(ctx, run, pipeline.sink, in_rows, timing, start);
+					RecordOpStatsLocal(ctx, run, pipeline.sink, in_rows, timing, start_ns);
 				if (kres == SinkResultType::BLOCKED)
 					RaiseBlockedForbidden();
 				if (kres == SinkResultType::FINISHED)
@@ -469,15 +457,13 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 		OperatorState &op_state = *run.local_ops[cur_idx];
 		if (op->SupportsInPlace())
 		{
-			instr_time start{};
-			if (timing)
-				INSTR_TIME_SET_CURRENT(start);
+			const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 			const OperatorResultType ores = op->ExecuteInPlace(ctx, *cur_chunk, op_state);
 			if (inst)
 			{
 				const uint64_t rows =
 					(ores == OperatorResultType::HAVE_MORE_OUTPUT) ? cur_chunk->logical_count() : 0;
-				RecordOpStatsLocal(ctx, run, op, rows, timing, start);
+				RecordOpStatsLocal(ctx, run, op, rows, timing, start_ns);
 			}
 			if (ores == OperatorResultType::BLOCKED)
 				RaiseBlockedForbidden();
@@ -502,20 +488,18 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 			continue;
 		}
 
-		Assert(cur_idx < run.run_op_outputs.size() && run.run_op_outputs[cur_idx].IsValid());
+		YAAP_ASSERT(cur_idx < run.run_op_outputs.size() && run.run_op_outputs[cur_idx].IsValid());
 		PipelineChunk *out = run.run_op_outputs[cur_idx].chunk;
-		Assert(out != nullptr && out != cur_chunk);
+		YAAP_ASSERT(out != nullptr && out != cur_chunk);
 		run.stage_inputs[cur_idx] = cur_chunk;
 		out->reset();
-		instr_time start{};
-		if (timing)
-			INSTR_TIME_SET_CURRENT(start);
+		const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 		const OperatorResultType ores = op->Execute(ctx, *cur_chunk, *out, op_state);
 		if (inst)
 		{
 			const uint64_t rows =
 				(ores == OperatorResultType::HAVE_MORE_OUTPUT) ? out->logical_count() : 0;
-			RecordOpStatsLocal(ctx, run, op, rows, timing, start);
+			RecordOpStatsLocal(ctx, run, op, rows, timing, start_ns);
 		}
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
@@ -574,22 +558,22 @@ PipelineRunTask::Execute()
 
 	auto mark_sink_saturated = [&]() {
 		if (rt.control != nullptr &&
-		    DsaPointerIsValid(rt.control->meta_pipeline_states_root) &&
+		    ShmemPtrIsValid(rt.control->meta_pipeline_states_root) &&
 		    pipeline_->meta_pipeline_id < rt.control->meta_pipeline_count)
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
-				dsa_get_address(ctx.dsa, rt.control->meta_pipeline_states_root));
+				YaapShmemGetAddress(ctx.dsa, rt.control->meta_pipeline_states_root));
 			YaapAtomicWrite(&metas[pipeline_->meta_pipeline_id].sink_saturated, 1);
 		}
 	};
 
 	auto is_sink_saturated = [&]() -> bool {
 		if (rt.control != nullptr &&
-		    DsaPointerIsValid(rt.control->meta_pipeline_states_root) &&
+		    ShmemPtrIsValid(rt.control->meta_pipeline_states_root) &&
 		    pipeline_->meta_pipeline_id < rt.control->meta_pipeline_count)
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
-				dsa_get_address(ctx.dsa, rt.control->meta_pipeline_states_root));
+				YaapShmemGetAddress(ctx.dsa, rt.control->meta_pipeline_states_root));
 			if (YaapAtomicRead(&metas[pipeline_->meta_pipeline_id].sink_saturated) != 0)
 				return true;
 		}
@@ -598,22 +582,22 @@ PipelineRunTask::Execute()
 
 	auto mark_pipeline_finished = [&]() {
 		if (rt.control != nullptr &&
-		    DsaPointerIsValid(rt.control->event_states_root) &&
+		    ShmemPtrIsValid(rt.control->event_states_root) &&
 		    event_id_ < rt.control->event_count)
 		{
 			auto *events = static_cast<EventShmState *>(
-				dsa_get_address(ctx.dsa, rt.control->event_states_root));
+				YaapShmemGetAddress(ctx.dsa, rt.control->event_states_root));
 			YaapAtomicWrite(&events[event_id_].pipeline_early_finished, 1);
 		}
 	};
 
 	auto is_pipeline_finished = [&]() -> bool {
 		if (rt.control != nullptr &&
-		    DsaPointerIsValid(rt.control->event_states_root) &&
+		    ShmemPtrIsValid(rt.control->event_states_root) &&
 		    event_id_ < rt.control->event_count)
 		{
 			auto *events = static_cast<EventShmState *>(
-				dsa_get_address(ctx.dsa, rt.control->event_states_root));
+				YaapShmemGetAddress(ctx.dsa, rt.control->event_states_root));
 			if (YaapAtomicRead(&events[event_id_].pipeline_early_finished) != 0)
 				return true;
 		}
@@ -651,7 +635,7 @@ PipelineRunTask::Execute()
 		RunTaskExecState &run_ref;
 		~RunChunksReleaseGuard() noexcept
 		{
-			yaap::postgres::InvokePgCleanupNoThrow([this]() {
+			RunCleanupNoThrow([this]() {
 				ReleaseRunChunks(rt_ref, run_ref);
 			});
 		}
@@ -667,12 +651,10 @@ PipelineRunTask::Execute()
 		if (rt.control == nullptr || YaapAtomicRead(&rt.control->shutdown_requested) == 0)
 		{
 			OperatorSinkCombineInput local{run.local_sink.get(), *shared.global_sink, UINT32_MAX};
-			instr_time start{};
-			if (timing)
-				INSTR_TIME_SET_CURRENT(start);
+			const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 			const SinkCombineResultType cres = pipeline_->sink->FinishLocalSink(ctx, local);
 			if (inst)
-				RecordOpStatsLocal(ctx, run, pipeline_->sink, 0, timing, start);
+				RecordOpStatsLocal(ctx, run, pipeline_->sink, 0, timing, start_ns);
 			if (cres != SinkCombineResultType::FINISHED)
 				RaiseBlockedForbidden();
 		}
@@ -692,8 +674,7 @@ PipelineRunTask::Execute()
 		if (rt.control != nullptr &&
 		    YaapAtomicRead(&rt.control->shutdown_requested) != 0)
 			return finish_run();
-		if (unlikely(InterruptPending))
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+		YaapCheckForInterrupts();
 		if (rt.poll_leader_hook != nullptr)
 			rt.poll_leader_hook(rt.poll_leader_arg);
 		if (is_sink_saturated() || is_pipeline_finished())
@@ -709,16 +690,14 @@ PipelineRunTask::Execute()
 				return finish_run();
 			ExecOperator *op = pipeline_->ops[run.final_op_index];
 			src_chunk.reset();
-			instr_time start{};
-			if (timing)
-				INSTR_TIME_SET_CURRENT(start);
+			const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 			const OperatorResultType ores = op->FinalExecute(
 				ctx, src_chunk, *run.local_ops[run.final_op_index]);
 			if (inst)
 			{
 				const uint64_t rows =
 					(ores == OperatorResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-				RecordOpStatsLocal(ctx, run, op, rows, timing, start);
+				RecordOpStatsLocal(ctx, run, op, rows, timing, start_ns);
 			}
 			if (ores == OperatorResultType::BLOCKED)
 				RaiseBlockedForbidden();
@@ -744,15 +723,13 @@ PipelineRunTask::Execute()
 
 		OperatorSourceInput src_in{*shared.global_source, *run.local_source};
 		src_chunk.reset();
-		instr_time start{};
-		if (timing)
-			INSTR_TIME_SET_CURRENT(start);
+		const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 		const SourceResultType sres = pipeline_->source->GetData(ctx, src_chunk, src_in);
 		if (inst)
 		{
 			const uint64_t rows =
 				(sres == SourceResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-			RecordOpStatsLocal(ctx, run, pipeline_->source, rows, timing, start);
+			RecordOpStatsLocal(ctx, run, pipeline_->source, rows, timing, start_ns);
 		}
 		if (sres == SourceResultType::BLOCKED)
 			RaiseBlockedForbidden();
@@ -809,7 +786,7 @@ OperatorWorkTask::Execute()
 			target = pipeline_->source;
 			break;
 		case EventStageRole::MID_OP:
-			Assert(stage_op_idx_ < pipeline_->ops.size());
+			YAAP_ASSERT(stage_op_idx_ < pipeline_->ops.size());
 			target = pipeline_->ops[stage_op_idx_];
 			break;
 		case EventStageRole::SINK:
@@ -821,12 +798,10 @@ OperatorWorkTask::Execute()
 
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
 	const bool timing = inst && (ctx.control->instrument_timing != 0);
-	instr_time start{};
-	if (timing)
-		INSTR_TIME_SET_CURRENT(start);
+	const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 	target->ExecuteOperatorWorkTask(ctx, op_work_kind_, generation_, task_index_, partition_id_);
 	if (inst)
-		RecordOpStatsShared(ctx, target, 0, timing, start);
+		RecordOpStatsShared(ctx, target, 0, timing, start_ns);
 	return TaskExecutionResult::TASK_FINISHED;
 }
 
@@ -852,12 +827,10 @@ PipelineCombineTask::Execute()
 	OperatorSinkCombineInput in{nullptr, *shared.global_sink, partition_id_};
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
 	const bool timing = inst && (ctx.control->instrument_timing != 0);
-	instr_time start{};
-	if (timing)
-		INSTR_TIME_SET_CURRENT(start);
+	const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 	const SinkCombineResultType cres = pipeline_->sink->Combine(ctx, in);
 	if (inst)
-		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start);
+		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start_ns);
 	if (cres == SinkCombineResultType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;
@@ -884,14 +857,12 @@ PipelineFinalizeTask::Execute()
 
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
 	const bool timing = inst && (ctx.control->instrument_timing != 0);
-	instr_time start{};
-	if (timing)
-		INSTR_TIME_SET_CURRENT(start);
+	const uint64_t start_ns = timing ? YaapTraceNow() : 0u;
 	const SinkFinalizeType fres = (partition_id_ != UINT32_MAX)
 		? pipeline_->sink->FinalizePartition(ctx, *shared.global_sink, partition_id_)
 		: pipeline_->sink->Finalize(ctx, *shared.global_sink);
 	if (inst)
-		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start);
+		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start_ns);
 	if (fres == SinkFinalizeType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;

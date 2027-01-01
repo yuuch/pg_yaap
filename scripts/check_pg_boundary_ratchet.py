@@ -17,8 +17,10 @@ Enforces four physical / structural defenses that complement
      declarations in standalone tiers and forbids PG AST mutators / `makeNode` /
      unguarded `copyObject` / PG-node `const_cast` in `src/postgres/binding/`.
   4. Static Archive Undefined-Symbol Audit (`--build-dir`): inspects `nm -u` on
-     `libyaap_core.a`, `libyaap_optimizer.a`, `libyaap_executor_compiler.a`, and
-     `libyaap_llvmjit.a` to block C or C++ references to PostgreSQL / host symbols.
+     `libyaap_core.a`, `libyaap_optimizer.a`, `libyaap_executor_compiler.a`,
+     `libyaap_executor_storage*.a`, `libyaap_executor_operators*.a`,
+     `libyaap_executor_runtime.a`, and `libyaap_llvmjit.a` to block C or C++
+     references to PostgreSQL / host symbols.
   5. Monotonic PR Diff Ratchet (`--diff-base <git-ref>`): blocks PRs that silently
      raise line budgets, add allowlist exemptions in `check_layer_deps.sh`, expand
      `pg_boundary_ratchet.json`, add new files under `src/postgres/binding/`, or
@@ -75,7 +77,7 @@ STANDALONE_NO_EXTERN_C_DIRS = [
     "src/executor/operators/join",
     "src/executor/operators/aggregate",
     "src/executor/operators/sort_window",
-    "src/executor/runtime/plan",
+    "src/executor/runtime",
 ]
 
 GUARDRAIL_WATCH_FILES = {
@@ -401,7 +403,7 @@ def check_source_invariants(root_dir):
     if extern_c_hits:
         errors.append(
             'extern "C" declarations are forbidden in standalone engine modules '
-            "(src/core, src/optimizer, src/executor/compiler, src/executor/runtime/plan):\n  "
+            "(src/core, src/optimizer, src/executor/{common,buffer_manager,row_store,compiler,runtime}, non-leaf operators):\n  "
             + "\n  ".join(extern_c_hits)
         )
 
@@ -480,6 +482,7 @@ STANDALONE_ARCHIVE_SPECS = [
     ("libyaap_executor_storage_hot.a", "libyaap_executor_storage_hot.a", True),
     ("libyaap_executor_operators.a", "libyaap_executor_operators.a", True),
     ("libyaap_executor_operators_hot.a", "libyaap_executor_operators_hot.a", True),
+    ("libyaap_executor_runtime.a", "libyaap_executor_runtime.a", True),
     ("libyaap_llvmjit.a", "libyaap_llvmjit.a", False),
 ]
 

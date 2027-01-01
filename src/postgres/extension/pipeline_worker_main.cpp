@@ -42,14 +42,15 @@ extern "C" {
 #include "common/exec_runtime_config.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
 #include "runtime/cancel.hpp"
+#include "host_adapter_init.h"
+#include "pg_runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
 #include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/plan_publication.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
-#include "runtime/runtime_dsm.hpp"
+#include "runtime/plan_publication.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "runtime/execution_trace.hpp"
 #include "runtime/task.hpp"
@@ -376,6 +377,7 @@ extern "C" PGDLLEXPORT void
 pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
 {
     (void) parallel_seg;
+    pg_yaap_init_host_adapter();
     yaap::postgres::RegisterPgChunkAllocator();
     dsm_handle handle = *static_cast<dsm_handle *>(shm_toc_lookup(parallel_toc, kRuntimeDsmTocKey, false));
     dsm_segment *seg = dsm_attach(handle);

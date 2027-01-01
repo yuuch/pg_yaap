@@ -35,6 +35,12 @@ void         ClearSharedPayloadOnDescriptor(const ExecOperator *op);
 YaapShmemPtr SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, YaapShmemArea *dsa);
 YaapShmemPtr CloneTupleDataLayoutInDsa(const TupleDataLayout *src, YaapShmemArea *dsa);
 
+bool PublishEvaluatedRuntimeParamsInShmem(YaapShmemArea *dsa,
+                                          PipelineSharedControl *control,
+                                          const yaap::core::RuntimeParamSpec *specs,
+                                          const yaap::core::Value *values,
+                                          size_t count);
+
 bool PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
                                    const yaap::core::RuntimeParamSpec *specs,
                                    const yaap::core::Value *values,

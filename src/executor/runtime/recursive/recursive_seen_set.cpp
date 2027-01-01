@@ -2,15 +2,15 @@
 
 #include <stdexcept>
 
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
 #include "row_store/tuple_data_ops.hpp"
-#include "runtime/runtime_dsm.hpp"
+#include "runtime/runtime_memory_budget.hpp"
 
 namespace pg_yaap::pipeline::recursive {
 
-RecursiveSeenSet::RecursiveSeenSet(MemoryContext mcxt,
+RecursiveSeenSet::RecursiveSeenSet(YaapMemoryContext mcxt,
                                    const TupleDataLayout *layout,
-                                   dsa_pointer layout_dp,
+                                   YaapShmemPtr layout_dp,
                                    ExecCtx *budget_ctx)
 	: mcxt_(mcxt),
 	  layout_(layout),
@@ -30,7 +30,7 @@ RecursiveSeenSet::RecursiveSeenSet(MemoryContext mcxt,
 			const uint64_t bytes = charged_bytes_;
 			charged_bytes_ = 0;
 			table_charged_bytes_ = 0;
-			yaap::postgres::InvokePgCleanupNoThrow([this, bytes]() {
+			RunCleanupNoThrow([this, bytes]() {
 				RuntimeReleaseExternalBytes(*budget_ctx_, bytes);
 			});
 		}
@@ -45,7 +45,7 @@ RecursiveSeenSet::~RecursiveSeenSet()
 		const uint64_t bytes = charged_bytes_;
 		charged_bytes_ = 0;
 		table_charged_bytes_ = 0;
-		yaap::postgres::InvokePgCleanupNoThrow([this, bytes]() {
+		RunCleanupNoThrow([this, bytes]() {
 			RuntimeReleaseExternalBytes(*budget_ctx_, bytes);
 		});
 	}
@@ -131,10 +131,11 @@ RecursiveSeenSet::EnsureBlockCapacity(uint32_t req_heap)
 		row_cap, layout_->row_width, heap_cap);
 
 	ChargeBytes(alloc_bytes, "recursive UNION dedup block");
-	auto *blk = yaap::postgres::InvokePgKernelCall([&]() {
-		return static_cast<TupleDataCollection *>(
-			MemoryContextAllocZero(mcxt_, alloc_bytes));
-	});
+	auto *blk = static_cast<TupleDataCollection *>(
+		YaapMcxtAllocZero(mcxt_, alloc_bytes));
+	if (blk == nullptr)
+		YaapThrowError(YaapSqlState::kOutOfMemory,
+		               "pg_yaap: out of memory allocating recursive UNION dedup block");
 	TupleDataCollectionInit(
 		blk, row_cap, layout_->row_width, layout_dp_, heap_cap);
 	blocks_.push_back(blk);

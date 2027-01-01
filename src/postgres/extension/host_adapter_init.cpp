@@ -6,15 +6,18 @@ extern "C" {
 }
 
 #include "common/exec_host_ops.hpp"
+#include "host_adapter_init.h"
+#include "operators/scan/edge_scan_factory.hpp"
+#include "operators/sink/edge_sink_factory.hpp"
+#include "optimizer/trace_logger.hpp"
+#include "pg_exec_host_runtime.hpp"
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/pg_scalar_function.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
-#include "host_adapter_init.h"
-#include "optimizer/trace_logger.hpp"
-#include "pg_exec_host_runtime.hpp"
+#include "runtime/operator_factory.hpp"
 
 #include <cstring>
 #include <vector>
@@ -266,4 +269,9 @@ pg_yaap_init_host_adapter(void)
 	host_ops.div_varnumeric_payload_by_count = HostDivVarNumericPayloadByCount;
 	host_ops.build_array_1d_bytes = HostBuildArray1DBytes;
 	pg_yaap::RegisterExecHostTypeOps(host_ops);
+
+	pg_yaap::pipeline::EdgeOperatorFactoryOps edge_factory_ops{};
+	pg_yaap::pipeline::PopulatePgEdgeScanFactoryOps(edge_factory_ops);
+	pg_yaap::pipeline::PopulatePgEdgeSinkFactoryOps(edge_factory_ops);
+	pg_yaap::pipeline::RegisterEdgeOperatorFactoryOps(edge_factory_ops);
 }
