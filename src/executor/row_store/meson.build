@@ -1,10 +1,7 @@
-yaap_test_row_store_tdc_srcs = files(
+yaap_executor_storage_hot_sources += files(
   'tuple_data_layout.cpp',
   'tuple_data_collection.cpp',
   'yaap_segmented_tdc.cpp',
-)
-
-pg_yaap_hot_sources += yaap_test_row_store_tdc_srcs + files(
   'prefix_sort.cpp',
   'tuple_data_ops.cpp',
   'tuple_data_ops_hash_cmp.cpp',

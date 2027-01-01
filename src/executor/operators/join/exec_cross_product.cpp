@@ -1,12 +1,10 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/exec_host_ops.hpp"
 #include "common/dsa_allocation.hpp"
 #include "operators/join/exec_cross_product.hpp"
 #include "common/trace_probe.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "miscadmin.h"
-#include "utils/elog.h"
-}
 
 #include "common/exec_runtime_config.hpp"
 
@@ -14,7 +12,6 @@ extern "C" {
 #include <cstring>
 
 #include "runtime/cancel.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
@@ -41,43 +38,41 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 }
 
 static CrossProductSharedPayload *
-ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
+ResolvePayload(YaapShmemArea *dsa, YaapShmemPtr payload_dp)
 {
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return nullptr;
-	return static_cast<CrossProductSharedPayload *>(dsa_get_address(dsa, payload_dp));
+	return static_cast<CrossProductSharedPayload *>(YaapShmemGetAddress(dsa, payload_dp));
 }
 
-
-
 static TupleDataCollection *
-ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
+ResolveTdc(YaapShmemArea *dsa, YaapShmemPtr tdc_dp)
 {
-	if (!DsaPointerIsValid(tdc_dp))
+	if (!ShmemPtrIsValid(tdc_dp))
 		return nullptr;
-	return static_cast<TupleDataCollection *>(dsa_get_address(dsa, tdc_dp));
+	return static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, tdc_dp));
 }
 
 static buffer::YaapBufferSharedState *
 ResolveBufferState(const ExecCtx &ctx)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->buffer_state_root))
+	if (ctx.control == nullptr || !ShmemPtrIsValid(ctx.control->buffer_state_root))
 		return nullptr;
 	return static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+		YaapShmemGetAddress(ctx.dsa, ctx.control->buffer_state_root));
 }
 
 static bool
 CrossProductSegmentFits(const ExecCtx &ctx, const TupleDataLayout *layout,
-							uint32_t row_capacity, dsa_pointer *arena_dp)
+							uint32_t row_capacity, YaapShmemPtr *arena_dp)
 {
 	if (ctx.control == nullptr || layout == nullptr || arena_dp == nullptr ||
-		!DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+		!ShmemPtrIsValid(ctx.control->shared_segment_arena_root))
 		return false;
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout, row_capacity);
 	const uint64_t required = offsetof(TupleDataCollection, rows) +
 		static_cast<uint64_t>(row_capacity) * layout->row_width + heap_capacity;
-	dsa_pointer candidate = ctx.control->shared_segment_arena_root;
+	YaapShmemPtr candidate = ctx.control->shared_segment_arena_root;
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, candidate);
 	if (arena == nullptr || required > arena->segment_size)
 	{
@@ -92,21 +87,21 @@ CrossProductSegmentFits(const ExecCtx &ctx, const TupleDataLayout *layout,
 
 static void
 InitCrossProductGlobalSegment(ExecCtx &ctx, CrossProductSharedPayload *payload,
-								  dsa_pointer layout_dp, const TupleDataLayout *layout,
+								  YaapShmemPtr layout_dp, const TupleDataLayout *layout,
 								  uint32_t row_capacity)
 {
 	auto *state = ResolveBufferState(ctx);
-	dsa_pointer arena_dp = InvalidDsaPointer;
+	YaapShmemPtr arena_dp = kInvalidShmemPtr;
 	if (state == nullptr || !CrossProductSegmentFits(ctx, layout, row_capacity, &arena_dp))
 		return;
-	const auto handle = yaap::postgres::InvokePgKernelCall([&]() {
+	const auto handle = ([&]() {
 		return buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, state, arena_dp,
 			ExecutionTaskSlot(ctx));
-	});
+	})();
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, handle);
 	if (segment == nullptr)
-		YAAP_ERROR("pg_yaap: cross product segment allocation failed");
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, segment->payload_dp));
+		YaapThrowInternalError("pg_yaap: cross product segment allocation failed");
+	auto *tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(ctx.dsa, segment->payload_dp));
 	TupleDataCollectionInit(tdc, row_capacity, layout->row_width, layout_dp,
 		TupleDataCollectionDefaultHeapCapacity(layout, row_capacity));
 	payload->segment_arena_dp = arena_dp;
@@ -125,20 +120,20 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 							   buffer::YaapSharedSegmentReadLease *lease)
 {
 	if (payload == nullptr || segment == nullptr || lease == nullptr ||
-		!DsaPointerIsValid(payload->segment_arena_dp))
-		YAAP_ERROR("pg_yaap: cross product segment is missing");
-	const dsa_pointer arena_dp = payload->segment_arena_dp;
+		!ShmemPtrIsValid(payload->segment_arena_dp))
+		YaapThrowInternalError("pg_yaap: cross product segment is missing");
+	const YaapShmemPtr arena_dp = payload->segment_arena_dp;
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
 	auto *budget = ResolveBufferState(ctx);
-	const dsa_pointer large_arena_dp = ctx.control != nullptr
+	const YaapShmemPtr large_arena_dp = ctx.control != nullptr
 		? ctx.control->large_shared_segment_arena_root
-		: InvalidDsaPointer;
-	const dsa_pointer std_arena_dp = ctx.control != nullptr
+		: kInvalidShmemPtr;
+	const YaapShmemPtr std_arena_dp = ctx.control != nullptr
 		? ctx.control->shared_segment_arena_root
-		: InvalidDsaPointer;
-	SharedFileSet *spill_fs = ctx.control != nullptr
-		? &ctx.control->spill_fileset
+		: kInvalidShmemPtr;
+	YaapSpillFileSet *spill_fs = ctx.control != nullptr
+		? ctx.control->spill_fileset_ptr()
 		: nullptr;
 
 	buffer::YaapSegmentAcquireReadOrReload(
@@ -153,26 +148,26 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 		handle,
 		lease,
 		[&]() {
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 			if (PipelineCancelRequested(ctx))
-				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: cross product segment reload canceled");
+				YaapThrowError(YaapSqlState::kQueryCanceled, "pg_yaap: cross product segment reload canceled");
 			ctx.PollLeaderWork();
-			pg_usleep(100L);
+			YaapSleepMicros(100L);
 		},
 		"cross product segment",
 		20000u,
 		[&]() -> bool {
 			if (spill_fs == nullptr)
 				return false;
-			for (dsa_pointer sdp = payload->segment_first_desc_dp; DsaPointerIsValid(sdp);)
+			for (YaapShmemPtr sdp = payload->segment_first_desc_dp; ShmemPtrIsValid(sdp);)
 			{
 				auto *other = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, sdp));
+					YaapShmemGetAddress(ctx.dsa, sdp));
 				if (other == nullptr)
 					break;
-				const dsa_pointer next_seg = other->chain_next_dp;
+				const YaapShmemPtr next_seg = other->chain_next_dp;
 				if (other != segment &&
-				    pg_atomic_read_u32(&other->readers) == 0 &&
+				    YaapAtomicRead(&other->readers) == 0 &&
 				    buffer::YaapSegmentSpillSingleIfPublished(
 						ctx.dsa, budget, arena_dp, other,
 						spill_fs, ctx.mcxt, "crossproduct"))
@@ -186,26 +181,25 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 }
 
 static CrossProductLocalBuildRegistryEntry *
-ResolveLocalBuildRegistry(dsa_area *dsa, CrossProductSharedPayload *payload)
+ResolveLocalBuildRegistry(YaapShmemArea *dsa, CrossProductSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_build_registry_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->local_build_registry_dp))
 		return nullptr;
 	return static_cast<CrossProductLocalBuildRegistryEntry *>(
-		dsa_get_address(dsa, payload->local_build_registry_dp));
+		YaapShmemGetAddress(dsa, payload->local_build_registry_dp));
 }
 
 static void
-FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
+FreeDsaPointerIfValid(YaapShmemArea *dsa, YaapShmemPtr *dp)
 {
-	if (dp != nullptr && DsaPointerIsValid(*dp))
+	if (dp != nullptr && ShmemPtrIsValid(*dp))
 	{
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(dsa, *dp);
-		});
-		*dp = InvalidDsaPointer;
+		([&]() {
+			YaapShmemFree(dsa, *dp);
+		})();
+		*dp = kInvalidShmemPtr;
 	}
 }
-
 
 static inline void
 CopyBuildRow(const TupleDataLayout *layout,
@@ -239,7 +233,7 @@ TdcNeedsGrowForStoredRow(const TupleDataLayout *layout,
 		TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row));
 }
 
-static dsa_pointer
+static YaapShmemPtr
 AllocateChargedCrossProductTdc(ExecCtx &ctx,
                                uint32_t row_capacity,
                                uint32_t row_width,
@@ -250,12 +244,12 @@ AllocateChargedCrossProductTdc(ExecCtx &ctx,
 	const uint64_t bytes = YaapDsaSafeAllocBytes(TupleDataCollectionCheckedAllocSize(
 		row_capacity, row_width, heap_capacity));
 	RuntimeAcquireExternalBytes(ctx, bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
+	YaapShmemPtr dp = kInvalidShmemPtr;
 	try
 	{
-		dp = yaap::postgres::InvokePgKernelCall([&]() {
+		dp = ([&]() {
 			return TupleDataCollectionAllocate(ctx.dsa, row_capacity, row_width, heap_capacity);
-		});
+		})();
 	}
 	catch (...)
 	{
@@ -270,16 +264,16 @@ AllocateChargedCrossProductTdc(ExecCtx &ctx,
 static TupleDataCollection *
 GrowTdcCopyRows(ExecCtx &ctx,
 	           const TupleDataLayout *layout,
-	           dsa_pointer layout_dp,
+	           YaapShmemPtr layout_dp,
 	           TupleDataCollection *old_tdc,
 	           uint32_t minimum_row_capacity,
 	           uint32_t required_heap_bytes,
-	           dsa_pointer *root_dp,
+	           YaapShmemPtr *root_dp,
 	           uint64_t *charged_bytes)
 {
 	if (layout == nullptr || old_tdc == nullptr)
-		YAAP_ERROR("pg_yaap: cross product grow TDC missing layout/state");
-	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
+		YaapThrowInternalError("pg_yaap: cross product grow TDC missing layout/state");
+	const uint32_t row_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t old_capacity = old_tdc->row_capacity;
 	uint32_t new_capacity = old_capacity;
 	if (row_count >= old_capacity || minimum_row_capacity > old_capacity)
@@ -295,9 +289,9 @@ GrowTdcCopyRows(ExecCtx &ctx,
 		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, required_heap_bytes)
 		: 0;
 	if (new_capacity == old_tdc->row_capacity && heap_capacity == old_tdc->heap_capacity)
-		YAAP_ERROR("pg_yaap: cross product TDC cannot grow further");
+		YaapThrowInternalError("pg_yaap: cross product TDC cannot grow further");
 	uint64_t new_bytes = 0;
-	dsa_pointer new_tdc_dp = AllocateChargedCrossProductTdc(ctx,
+	YaapShmemPtr new_tdc_dp = AllocateChargedCrossProductTdc(ctx,
 		new_capacity,
 		layout->row_width,
 		heap_capacity,
@@ -312,26 +306,26 @@ GrowTdcCopyRows(ExecCtx &ctx,
 			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
 			uint8_t *dst = nullptr;
 			if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-				YAAP_ERROR("pg_yaap: cross product grow TDC capacity copy failed");
+				YaapThrowInternalError("pg_yaap: cross product grow TDC capacity copy failed");
 			CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
 		}
 	}
 	catch (...)
 	{
-		yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, new_tdc_dp); });
+		([&]() { YaapShmemFree(ctx.dsa, new_tdc_dp); })();
 		RuntimeReleaseExternalBytes(ctx, new_bytes);
 		throw;
 	}
-	const dsa_pointer old_dp = *root_dp;
+	const YaapShmemPtr old_dp = *root_dp;
 	const uint64_t old_bytes = charged_bytes != nullptr ? *charged_bytes : 0;
 	*root_dp = new_tdc_dp;
 	if (charged_bytes != nullptr)
 		*charged_bytes = new_bytes;
-	if (DsaPointerIsValid(old_dp))
+	if (ShmemPtrIsValid(old_dp))
 	{
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(ctx.dsa, old_dp);
-		});
+		([&]() {
+			YaapShmemFree(ctx.dsa, old_dp);
+		})();
 	}
 	RuntimeReleaseExternalBytes(ctx, old_bytes);
 	return new_tdc;
@@ -339,7 +333,7 @@ GrowTdcCopyRows(ExecCtx &ctx,
 
 class CrossProductOperatorState final : public OperatorState {
 public:
-	explicit CrossProductOperatorState(MemoryContext mcxt)
+	explicit CrossProductOperatorState(YaapMemoryContext mcxt)
 		: output_state(mcxt)
 	{
 	}
@@ -348,7 +342,7 @@ public:
 	bool current_input_drained = false;
 	uint16_t probe_row_idx = 0;
 	uint32_t build_row_idx = 0;
-	dsa_pointer segment_desc_dp = InvalidDsaPointer;
+	YaapShmemPtr segment_desc_dp = kInvalidShmemPtr;
 	uint32_t segment_row_idx = 0;
 	HashJoinFastProbeState output_state;
 };
@@ -366,15 +360,14 @@ ExecCrossProduct::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 int
 ExecCrossProduct::MaxThreads(ExecCtx &ctx) const
 {
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return 1;
 	return std::max(1, static_cast<int>(payload->local_state_slot_count));
 }
 
-
-dsa_pointer
+YaapShmemPtr
 ExecCrossProduct::shared_payload_dp() const
 {
 	return shared_channel() != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
@@ -385,27 +378,27 @@ ExecCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 {
 	const TupleDataLayout *right_layout = right_payload_layout_;
 	if (right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: cross product missing build-side payload layout");
+		YaapThrowInternalError("pg_yaap: cross product missing build-side payload layout");
 
-	dsa_pointer payload_dp = shared_payload_dp();
-	if (!DsaPointerIsValid(payload_dp))
+	YaapShmemPtr payload_dp = shared_payload_dp();
+	if (!ShmemPtrIsValid(payload_dp))
 		payload_dp = LoadSharedPayloadFromDescriptor(this);
-	if (DsaPointerIsValid(payload_dp))
+	if (ShmemPtrIsValid(payload_dp))
 		return;
 
-	payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa, sizeof(CrossProductSharedPayload));
-	});
+	payload_dp = ([&]() {
+		return YaapDsaAllocateZero(ctx.dsa, sizeof(CrossProductSharedPayload));
+	})();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	payload->finalized = false;
-	pg_atomic_init_u32(&payload->release_state, 0);
+	YaapAtomicInit(&payload->release_state, 0);
 	payload->combined_row_count = 0;
-	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-	payload->local_build_registry_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa,
+	YaapRwLockInit(&payload->mutex);
+	payload->local_build_registry_dp = ([&]() {
+		return YaapDsaAllocateZero(ctx.dsa,
 			static_cast<size_t>(payload->local_state_slot_count) * sizeof(CrossProductLocalBuildRegistryEntry));
-	});
+	})();
 	const uint32_t global_row_capacity =
 		TupleDataCollectionInitialRowCapacity(max_rows_, 1u, kInitialCrossProductRows);
 	InitCrossProductGlobalSegment(ctx, payload, right_payload_layout_dp_,
@@ -436,19 +429,19 @@ ExecCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 	state->dsa = ctx.dsa;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
-	if (!DsaPointerIsValid(state->shared_payload_dp))
+	if (!ShmemPtrIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	state->right_layout = right_payload_layout_;
 	if (state->right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: cross product missing build-side payload layout");
+		YaapThrowInternalError("pg_yaap: cross product missing build-side payload layout");
 
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 	if (state->payload == nullptr)
-		YAAP_ERROR("pg_yaap: cross product shared payload missing");
+		YaapThrowInternalError("pg_yaap: cross product shared payload missing");
 	state->build_rows = state->payload->segment_backed ? nullptr :
 		ResolveTdc(ctx.dsa, state->payload->build_rows_dp);
 	if (!state->payload->segment_backed && state->build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: cross product global build rows missing");
+		YaapThrowInternalError("pg_yaap: cross product global build rows missing");
 	return state;
 }
 
@@ -457,23 +450,23 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<CrossProductGlobalSinkState &>(gstate);
 	if (global.payload == nullptr || global.right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: cross product local sink state missing global payload");
+		YaapThrowInternalError("pg_yaap: cross product local sink state missing global payload");
 
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		YAAP_ERROR("pg_yaap: cross product local build registry missing");
+		YaapThrowInternalError("pg_yaap: cross product local build registry missing");
 
 	auto state = MakePgUnique<CrossProductLocalSinkState>(ctx.mcxt);
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
-	if (DsaPointerIsValid(registry[slot].build_rows_dp))
+	if (ShmemPtrIsValid(registry[slot].build_rows_dp))
 	{
 		state->build_rows_dp = registry[slot].build_rows_dp;
 		state->charged_bytes = registry[slot].charged_bytes;
 		state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 		if (state->build_rows == nullptr)
-			YAAP_ERROR("pg_yaap: cross product registered local build rows missing");
+			YaapThrowInternalError("pg_yaap: cross product registered local build rows missing");
 		return state;
 	}
 
@@ -495,7 +488,7 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->build_layout_dp,
 		heap_capacity);
 	if (state->build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: cross product local build rows allocation failed");
+		YaapThrowInternalError("pg_yaap: cross product local build rows allocation failed");
 
 	registry[slot].build_rows_dp = state->build_rows_dp;
 	registry[slot].charged_bytes = state->charged_bytes;
@@ -508,7 +501,7 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	(void) ctx;
 	auto &local = static_cast<CrossProductLocalSinkState &>(input.local_state);
 	if (local.build_rows == nullptr || local.build_layout == nullptr)
-		YAAP_ERROR("pg_yaap: cross product sink missing build rows/layout");
+		YaapThrowInternalError("pg_yaap: cross product sink missing build rows/layout");
 
 	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
 	{
@@ -516,7 +509,7 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		{
 			const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
 				local.build_layout, in, row_idx);
-			const uint32_t cur_rows = pg_atomic_read_u32(&local.build_rows->row_count);
+			const uint32_t cur_rows = YaapAtomicRead(&local.build_rows->row_count);
 			local.build_rows = GrowTdcCopyRows(ctx, local.build_layout, local.build_layout_dp,
 				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp,
 				&local.charged_bytes);
@@ -524,13 +517,13 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 			const uint32_t slot = ExecutionPartialSlot(ctx);
 			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-				YAAP_ERROR("pg_yaap: cross product local registry missing after growth");
+				YaapThrowInternalError("pg_yaap: cross product local registry missing after growth");
 			registry[slot].build_rows_dp = local.build_rows_dp;
 			registry[slot].charged_bytes = local.charged_bytes;
 		}
 		uint8_t *row_ptr = nullptr;
 		if (TupleDataCollectionAppendRow(local.build_rows, &row_ptr) == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: cross product local build row capacity exceeded");
+			YaapThrowInternalError("pg_yaap: cross product local build row capacity exceeded");
 		ScatterGroupOnly(local.build_layout, local.build_rows, row_ptr, in, row_idx);
 	}
 
@@ -543,18 +536,18 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<CrossProductGlobalSinkState &>(input.global_state);
 	if (input.local_state == nullptr)
-		YAAP_ERROR("pg_yaap: cross product combine local state missing");
+		YaapThrowInternalError("pg_yaap: cross product combine local state missing");
 	auto &local = static_cast<CrossProductLocalSinkState &>(*input.local_state);
 	if (local.build_rows == nullptr || global.payload == nullptr)
-		YAAP_ERROR("pg_yaap: cross product combine build rows missing");
+		YaapThrowInternalError("pg_yaap: cross product combine build rows missing");
 
-	const uint32_t local_row_count = pg_atomic_read_u32(&local.build_rows->row_count);
+	const uint32_t local_row_count = YaapAtomicRead(&local.build_rows->row_count);
 	if (global.payload->segment_backed)
 	{
 		if (local_row_count == 0)
 			return SinkCombineResultType::FINISHED;
-		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
-		yaap::postgres::InvokePgTryWithCleanup(
+		YaapRwLockAcquireTraced(&global.payload->mutex, YaapRwLockMode::EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
+		RunWithErrorCleanup(
 			[&]() {
 				const uint32_t fallback_row_cap = std::min<uint32_t>(
 					std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
@@ -583,12 +576,12 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					uint8_t *dst_row = nullptr;
 					const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
 						global.right_layout, local.build_rows, src_row);
-					const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
+					const bool appended = ([&]() {
 						return buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, ResolveBufferState(ctx),
 							&writer, req_heap, &handle, &dst_store, &dst_row);
-					});
+					})();
 					if (!appended)
-						YAAP_ERROR("pg_yaap: cross product segmented build append failed");
+						YaapThrowInternalError("pg_yaap: cross product segmented build append failed");
 					CopyBuildRow(global.right_layout, local.build_rows, src_row, dst_store, dst_row);
 					++global.payload->segment_row_count;
 				}
@@ -601,11 +594,11 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			
 					},
 			[&]() {
-			LWLockRelease(&global.payload->mutex);
+			YaapRwLockRelease(&global.payload->mutex);
 					});
-		LWLockRelease(&global.payload->mutex);
-		pg_atomic_write_u32(&local.build_rows->row_count, 0);
-		pg_atomic_write_u32(&local.build_rows->heap_used, 0);
+		YaapRwLockRelease(&global.payload->mutex);
+		YaapAtomicWrite(&local.build_rows->row_count, 0);
+		YaapAtomicWrite(&local.build_rows->heap_used, 0);
 		return SinkCombineResultType::FINISHED;
 	}
 	volatile uint32_t row_idx = 0;
@@ -614,8 +607,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (PipelineCancelRequested(ctx))
 			return SinkCombineResultType::FINISHED;
 		const uint32_t batch_end = std::min(static_cast<uint32_t>(row_idx) + 64u, local_row_count);
-		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
-		yaap::postgres::InvokePgTryWithCleanup(
+		YaapRwLockAcquireTraced(&global.payload->mutex, YaapRwLockMode::EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
+		RunWithErrorCleanup(
 			[&]() {
 				/* Another completed RUN may have grown the shared TDC. The shared
 				 * root is authoritative, not this task's earlier wrapper snapshot. */
@@ -631,7 +624,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					{
 						const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
 							global.right_layout, local.build_rows, src_row);
-						const uint32_t cur_rows = pg_atomic_read_u32(&global.build_rows->row_count);
+						const uint32_t cur_rows = YaapAtomicRead(&global.build_rows->row_count);
 						global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
 							global.build_rows, cur_rows + 1u, req_heap,
 							&global.payload->build_rows_dp,
@@ -639,19 +632,19 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					}
 					uint8_t *dst_row = nullptr;
 					if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
-						YAAP_ERROR("pg_yaap: cross product global build row capacity exceeded during combine");
+						YaapThrowInternalError("pg_yaap: cross product global build row capacity exceeded during combine");
 					CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
 				}
 				row_idx = batch_end;
 			
 					},
 			[&]() {
-			LWLockRelease(&global.payload->mutex);
+			YaapRwLockRelease(&global.payload->mutex);
 					});
-		LWLockRelease(&global.payload->mutex);
+		YaapRwLockRelease(&global.payload->mutex);
 	}
-	pg_atomic_write_u32(&local.build_rows->row_count, 0);
-	pg_atomic_write_u32(&local.build_rows->heap_used, 0);
+	YaapAtomicWrite(&local.build_rows->row_count, 0);
+	YaapAtomicWrite(&local.build_rows->heap_used, 0);
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -666,30 +659,30 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<CrossProductGlobalSinkState &>(gstate);
 	if (global.payload == nullptr || (!global.payload->segment_backed && global.build_rows == nullptr))
-		YAAP_ERROR("pg_yaap: cross product finalize missing global state");
+		YaapThrowInternalError("pg_yaap: cross product finalize missing global state");
 	global.payload->combined_row_count = global.payload->segment_backed
 		? global.payload->segment_row_count
-		: pg_atomic_read_u32(&global.build_rows->row_count);
+		: YaapAtomicRead(&global.build_rows->row_count);
 	if (global.payload->segment_backed)
 	{
-		for (dsa_pointer desc_dp = global.payload->segment_first_desc_dp;
-			 DsaPointerIsValid(desc_dp);)
+		for (YaapShmemPtr desc_dp = global.payload->segment_first_desc_dp;
+			 ShmemPtrIsValid(desc_dp);)
 		{
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, desc_dp));
+				YaapShmemGetAddress(ctx.dsa, desc_dp));
 			if (segment == nullptr)
-				YAAP_ERROR("pg_yaap: cross product segment missing during finalize");
-			const dsa_pointer next_dp = segment->chain_next_dp;
-			const uint32_t seg_state = pg_atomic_read_u32(&segment->state);
+				YaapThrowInternalError("pg_yaap: cross product segment missing during finalize");
+			const YaapShmemPtr next_dp = segment->chain_next_dp;
+			const uint32_t seg_state = YaapAtomicRead(&segment->state);
 			if (seg_state ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 			{
-				if (!DsaPointerIsValid(segment->payload_dp))
-					YAAP_ERROR("pg_yaap: cross product segment missing payload during finalize");
-				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
+				if (!ShmemPtrIsValid(segment->payload_dp))
+					YaapThrowInternalError("pg_yaap: cross product segment missing payload during finalize");
+				auto *tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(ctx.dsa,
 					segment->payload_dp));
-				const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
-				const uint32_t heap_used = pg_atomic_read_u32(&tdc->heap_used);
+				const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
+				const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 				const uint64_t used = offsetof(TupleDataCollection, rows) +
 					static_cast<uint64_t>(heap_used > 0 ? tdc->row_capacity : row_count) *
 						tdc->row_width +
@@ -712,30 +705,29 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.payload->segment_backed)
 	{
 		if (ctx.control == nullptr)
-			YAAP_ERROR("pg_yaap: cross product spill control missing");
+			YaapThrowInternalError("pg_yaap: cross product spill control missing");
 		(void) buffer::YaapSegmentSpillPublishedChain(
 			ctx.dsa,
 			buffer_state,
 			global.payload->segment_arena_dp,
 			global.payload->segment_first_desc_dp,
-			&ctx.control->spill_fileset,
+			ctx.control->spill_fileset_ptr(),
 			ctx.mcxt,
 			"crossproduct_global",
 			/*force=*/true,
 			/*stop_when_under_soft_limit=*/false);
 	}
-	pg_write_barrier();
+	YaapWriteBarrier();
 	global.payload->finalized = true;
 	if (global.payload->combined_row_count == 0 && shared_channel() != nullptr)
-		pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
+		YaapAtomicWrite(&shared_channel()->short_circuited_empty, 1);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 	{
-		yaap::postgres::InvokePgKernelCall([&]() {
-			ereport(DEBUG1,
-				(errmsg("pg_yaap crossproduct finalize build_rows=%u payload_width=%u",
+		([&]() {
+			pg_yaap::host_ops::TraceLogf("pg_yaap crossproduct finalize build_rows=%u payload_width=%u",
 					global.payload->combined_row_count,
-					global.right_layout != nullptr ? global.right_layout->row_width : 0)));
-		});
+					global.right_layout != nullptr ? global.right_layout->row_width : 0);
+		})();
 	}
 	(void) ctx;
 	return SinkFinalizeType::READY;
@@ -745,12 +737,12 @@ bool
 ExecCrossProduct::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 {
 	if (shared_channel() != nullptr &&
-	    pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0)
+	    YaapAtomicRead(&shared_channel()->short_circuited_empty) != 0)
 		return true;
 	const CrossProductSharedPayload *p = ResolvePayload(ctx.dsa, shared_payload_dp());
 	if (p == nullptr || !p->finalized)
 		return false;
-	pg_read_barrier();
+	YaapReadBarrier();
 	return p->segment_backed ? (p->segment_row_count == 0) : (p->combined_row_count == 0);
 }
 
@@ -763,16 +755,16 @@ ExecCrossProduct::GetOperatorState(ExecCtx &ctx)
 void
 ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 {
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return;
 	if (!force_at_query_end && shared_channel() != nullptr)
 	{
-		uint32 cur = pg_atomic_read_u32(&shared_channel()->remaining_consumers);
+		uint32_t cur = YaapAtomicRead(&shared_channel()->remaining_consumers);
 		while (cur > 0)
 		{
-			if (pg_atomic_compare_exchange_u32(&shared_channel()->remaining_consumers, &cur, cur - 1))
+			if (YaapAtomicCompareExchange(&shared_channel()->remaining_consumers, &cur, cur - 1))
 			{
 				if (cur > 1)
 					return;
@@ -781,8 +773,8 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		}
 	}
 
-	uint32 expected = 0;
-	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
+	uint32_t expected = 0;
+	if (!YaapAtomicCompareExchange(&payload->release_state, &expected, 1))
 		return;
 
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
@@ -809,8 +801,7 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			/*max_attempts_per_segment=*/50000,
 			"cross product build chain");
 		if (unretired > 0)
-			elog(WARNING,
-			     "pg_yaap: cross product build cleanup left %u pinned segment(s) unretired",
+			YaapLogWarningf("pg_yaap: cross product build cleanup left %u pinned segment(s) unretired",
 			     unretired);
 	}
 	else
@@ -821,11 +812,11 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		RuntimeReleaseExternalBytes(ctx, gbytes);
 	}
 	ClearSharedPayloadOnDescriptor(this);
-	shared_payload_dp_ = InvalidDsaPointer;
-	pg_atomic_write_u32(&payload->release_state, 2);
-	yaap::postgres::InvokePgKernelCall([&]() {
-		dsa_free(ctx.dsa, payload_dp);
-	});
+	shared_payload_dp_ = kInvalidShmemPtr;
+	YaapAtomicWrite(&payload->release_state, 2);
+	([&]() {
+		YaapShmemFree(ctx.dsa, payload_dp);
+	})();
 }
 
 void
@@ -857,23 +848,23 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
-		YAAP_ERROR("pg_yaap: cross product probe ran before build/finalize completed");
-	if (pg_atomic_read_u32(&payload->release_state) != 0)
-		YAAP_ERROR("pg_yaap: cross product payload used after release");
+		YaapThrowInternalError("pg_yaap: cross product probe ran before build/finalize completed");
+	if (YaapAtomicRead(&payload->release_state) != 0)
+		YaapThrowInternalError("pg_yaap: cross product payload used after release");
 	TupleDataCollection *build_rows = payload->segment_backed ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	if (!payload->segment_backed && build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: cross product probe missing finalized build rows");
+		YaapThrowInternalError("pg_yaap: cross product probe missing finalized build rows");
 	const TupleDataLayout *build_row_layout = right_payload_layout_;
 	if (build_row_layout == nullptr)
-		YAAP_ERROR("pg_yaap: cross product probe missing build payload layout");
+		YaapThrowInternalError("pg_yaap: cross product probe missing build payload layout");
 	const HashJoinOutputColumnDesc *output_columns = output_columns_;
 	const uint16_t output_column_count = output_column_count_;
 	if (output_columns == nullptr || output_column_count == 0)
-		YAAP_ERROR("pg_yaap: cross product probe missing output column mapping");
+		YaapThrowInternalError("pg_yaap: cross product probe missing output column mapping");
 
 	InitializeHashJoinFastProbeState(op_state.output_state,
 		output_columns,
@@ -885,8 +876,8 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		false);
 	const uint16_t *probe_sel = in.has_selection ? in.sel_rows() : nullptr;
 	struct SegmentReadLeaseGuard {
-		dsa_area *dsa = nullptr;
-		dsa_pointer arena_dp = InvalidDsaPointer;
+		YaapShmemArea *dsa = nullptr;
+		YaapShmemPtr arena_dp = kInvalidShmemPtr;
 		buffer::YaapSharedSegmentReadLease lease{};
 		bool active = false;
 		~SegmentReadLeaseGuard()
@@ -906,18 +897,18 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	if (payload->segment_backed)
 	{
 		out.reset();
-		if (DsaPointerIsValid(payload->segment_first_desc_dp))
+		if (ShmemPtrIsValid(payload->segment_first_desc_dp))
 		{
 			auto *first_seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, payload->segment_first_desc_dp));
-			if (first_seg != nullptr && !DsaPointerIsValid(first_seg->chain_next_dp))
+				YaapShmemGetAddress(ctx.dsa, payload->segment_first_desc_dp));
+			if (first_seg != nullptr && !ShmemPtrIsValid(first_seg->chain_next_dp))
 			{
 				SegmentReadLeaseGuard lease_guard{ctx.dsa, payload->segment_arena_dp, {}, false};
 				AcquireCrossProductSegmentRead(ctx, payload, first_seg, &lease_guard.lease);
 				lease_guard.active = true;
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
 					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
-				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&segment_tdc->row_count);
 				uint16_t batch_count = 0;
 				uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const uint8_t *matched_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -960,7 +951,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				if (op_state.probe_row_idx >= probe_logical_count)
 				{
 					op_state.probe_row_idx = 0;
-					op_state.segment_desc_dp = InvalidDsaPointer;
+					op_state.segment_desc_dp = kInvalidShmemPtr;
 					op_state.segment_row_idx = 0;
 					op_state.current_input_drained = out.count > 0;
 				}
@@ -973,24 +964,24 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
 				break;
-			if (!DsaPointerIsValid(op_state.segment_desc_dp))
+			if (!ShmemPtrIsValid(op_state.segment_desc_dp))
 				op_state.segment_desc_dp = payload->segment_first_desc_dp;
 			const uint16_t phys_probe_row =
 				(probe_sel != nullptr) ? probe_sel[op_state.probe_row_idx] : op_state.probe_row_idx;
-			while (DsaPointerIsValid(op_state.segment_desc_dp) &&
+			while (ShmemPtrIsValid(op_state.segment_desc_dp) &&
 				   out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 				   (out.count == 0 || !out.string_budget_reached()))
 			{
 				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, op_state.segment_desc_dp));
+					YaapShmemGetAddress(ctx.dsa, op_state.segment_desc_dp));
 				if (segment == nullptr)
-					YAAP_ERROR("pg_yaap: cross product probe segment missing");
+					YaapThrowInternalError("pg_yaap: cross product probe segment missing");
 				SegmentReadLeaseGuard lease_guard{ctx.dsa, payload->segment_arena_dp, {}, false};
 				AcquireCrossProductSegmentRead(ctx, payload, segment, &lease_guard.lease);
 				lease_guard.active = true;
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
 					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
-				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&segment_tdc->row_count);
 				if (op_state.segment_row_idx >= row_count)
 				{
 					lease_guard.Release();
@@ -1025,7 +1016,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					op_state.segment_row_idx = 0;
 				}
 			}
-			if (!DsaPointerIsValid(op_state.segment_desc_dp))
+			if (!ShmemPtrIsValid(op_state.segment_desc_dp))
 			{
 				op_state.probe_row_idx++;
 				op_state.segment_row_idx = 0;
@@ -1034,7 +1025,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		if (op_state.probe_row_idx >= probe_logical_count)
 		{
 			op_state.probe_row_idx = 0;
-			op_state.segment_desc_dp = InvalidDsaPointer;
+			op_state.segment_desc_dp = kInvalidShmemPtr;
 			op_state.segment_row_idx = 0;
 			op_state.current_input_drained = out.count > 0;
 		}
@@ -1042,7 +1033,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 
 	out.reset();
-	const uint32_t build_row_count = pg_atomic_read_u32(&build_rows->row_count);
+	const uint32_t build_row_count = YaapAtomicRead(&build_rows->row_count);
 	while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 	       (out.count == 0 || !out.string_budget_reached()))
 	{
@@ -1091,12 +1082,11 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 
 	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(DEBUG1,
-			(errmsg("pg_yaap crossproduct execute worker=%d probe_rows=%u out_rows=%u build_rows=%u",
+		pg_yaap::host_ops::TraceLogf("pg_yaap crossproduct execute worker=%d probe_rows=%u out_rows=%u build_rows=%u",
 				ctx.worker_index,
 				in.count,
 				out.count,
-				build_row_count)));
+				build_row_count);
 	return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
 }
 

@@ -8,18 +8,16 @@
 #include <cstdint>
 #include <memory>
 
-extern "C" {
-#include "postgres.h"
-}
-
+#include "common/exec_host_runtime.hpp"
 #include "common/memory.hpp"
-#include "vector/pipeline_chunk.hpp"
-#include "vector/chunk_pool.hpp"
+#include "common/pipeline_types.hpp"
+#include "common/yaap_atomics.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/operator.hpp"
 #include "runtime/sink.hpp"
 #include "runtime/source.hpp"
-#include "common/pipeline_types.hpp"
+#include "vector/chunk_pool.hpp"
+#include "vector/pipeline_chunk.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -29,7 +27,7 @@ struct PipelineSharedControl;
 
 /* Process-local views over shared pipeline state (reusable across tasks). */
 struct ProcessPipelineSharedState : PgMemoryContextObject {
-	explicit ProcessPipelineSharedState(MemoryContext mcxt)
+	explicit ProcessPipelineSharedState(YaapMemoryContext mcxt)
 		: global_ops(PgMemoryContextAllocator<std::unique_ptr<GlobalOperatorState>>(mcxt))
 	{
 	}
@@ -47,7 +45,7 @@ struct LocalStageStatDelta {
 
 /* Private execution state owned exclusively by one claimed PIPELINE_RUN task. */
 struct RunTaskExecState : PgMemoryContextObject {
-	explicit RunTaskExecState(MemoryContext mcxt)
+	explicit RunTaskExecState(YaapMemoryContext mcxt)
 		: local_ops(PgMemoryContextAllocator<std::unique_ptr<OperatorState>>(mcxt)),
 		  run_op_outputs(PgMemoryContextAllocator<ChunkLease>(mcxt)),
 		  stage_inputs(PgMemoryContextAllocator<PipelineChunk *>(mcxt)),
@@ -89,7 +87,7 @@ struct WorkerTaskRuntime {
 
 	ProcessPipelineSharedState &GetOrCreatePipelineState(PipelineId pipeline_id)
 	{
-		Assert(pipeline_id != INVALID_PIPELINE_ID);
+		YAAP_ASSERT(pipeline_id != INVALID_PIPELINE_ID);
 		const size_t idx = static_cast<size_t>(pipeline_id);
 		if (per_pipeline.size() <= idx)
 			per_pipeline.resize(idx + 1);

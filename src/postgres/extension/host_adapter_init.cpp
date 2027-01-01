@@ -6,14 +6,18 @@ extern "C" {
 }
 
 #include "common/exec_host_ops.hpp"
+#include "host_adapter_init.h"
+#include "operators/scan/edge_scan_factory.hpp"
+#include "operators/sink/edge_sink_factory.hpp"
+#include "optimizer/trace_logger.hpp"
+#include "pg_exec_host_runtime.hpp"
 #include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/pg_scalar_function.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
-#include "host_adapter_init.h"
-#include "optimizer/trace_logger.hpp"
+#include "runtime/operator_factory.hpp"
 
 #include <cstring>
 #include <vector>
@@ -36,6 +40,17 @@ HostTraceLog(const char *msg) noexcept
 	catch (...)
 	{
 	}
+}
+
+void
+HostExecTraceLog(const char *msg) noexcept
+{
+	if (msg == nullptr)
+		return;
+	const int elevel = pg_yaap_debug_path_enabled() ? DEBUG1 : DEBUG2;
+	yaap::postgres::InvokePgCleanupNoThrow([elevel, msg]() {
+		elog(elevel, "%s", msg);
+	});
 }
 
 bool
@@ -100,6 +115,9 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 
 	Datum d = 0;
 	bool isnull = false;
+	const uint8_t *raw_ptr = nullptr;
+	size_t raw_len = 0;
+	struct varlena *detoasted_to_free = nullptr;
 	const bool ok = yaap::postgres::InvokePgKernelCall([&]() -> bool {
 		if (!yaap::postgres::PgEdgeCodec::ValueToDatum(
 				val, static_cast<Oid>(rhs_type_oid), rhs_typmod, reg, d, isnull))
@@ -111,8 +129,8 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 			return false;
 		if (typlen > 0)
 		{
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-			                     reinterpret_cast<const uint8_t *>(ptr) + typlen);
+			raw_ptr = reinterpret_cast<const uint8_t *>(ptr);
+			raw_len = static_cast<size_t>(typlen);
 			return true;
 		}
 		if (typlen == -1)
@@ -121,24 +139,25 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 			struct varlena *detoasted = VARATT_IS_EXTERNAL(vl)
 				? pg_detoast_datum(const_cast<struct varlena *>(vl))
 				: const_cast<struct varlena *>(vl);
-			const size_t vlen = VARSIZE_ANY(detoasted);
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(detoasted),
-			                     reinterpret_cast<const uint8_t *>(detoasted) + vlen);
 			if (detoasted != vl)
-				pfree(detoasted);
+				detoasted_to_free = detoasted;
+			raw_ptr = reinterpret_cast<const uint8_t *>(detoasted);
+			raw_len = VARSIZE_ANY(detoasted);
 			return true;
 		}
 		if (typlen == -2)
 		{
-			const size_t slen = std::strlen(ptr) + 1;
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-			                     reinterpret_cast<const uint8_t *>(ptr) + slen);
+			raw_ptr = reinterpret_cast<const uint8_t *>(ptr);
+			raw_len = std::strlen(ptr) + 1;
 			return true;
 		}
 		return false;
 	});
+	yaap::postgres::ScopedPallocPtr<struct varlena> detoast_guard(detoasted_to_free);
 	if (!ok)
 		return false;
+	if (!isnull && !typbyval && raw_ptr != nullptr && raw_len > 0)
+		out_raw_bytes.assign(raw_ptr, raw_ptr + raw_len);
 	out_isnull = isnull;
 	if (!isnull && typbyval)
 		out_inline_datum = static_cast<uint64_t>(d);
@@ -235,11 +254,12 @@ pg_yaap_init_host_adapter(void)
 {
 	static const yaap::postgres::PgHostRuntimeBridge bridge;
 	yaap::postgres::RegisterPgChunkAllocator();
+	yaap::postgres::RegisterPgExecHostRuntime();
 	yaap::core::RegisterHostRuntimeBridge(&bridge);
 	yaap::SetOptimizerTraceLogger(HostTraceLog, HostTraceEnabled);
 
 	pg_yaap::ExecHostTypeOps host_ops{};
-	host_ops.trace_log = HostTraceLog;
+	host_ops.trace_log = HostExecTraceLog;
 	host_ops.build_column_codec_spec = yaap::postgres::BuildColumnCodecSpec;
 	host_ops.element_oid_for_array_oid = HostElementOidForArrayOid;
 	host_ops.bind_logical_type_fallback = HostBindLogicalTypeFallback;
@@ -253,4 +273,9 @@ pg_yaap_init_host_adapter(void)
 	host_ops.div_varnumeric_payload_by_count = HostDivVarNumericPayloadByCount;
 	host_ops.build_array_1d_bytes = HostBuildArray1DBytes;
 	pg_yaap::RegisterExecHostTypeOps(host_ops);
+
+	pg_yaap::pipeline::EdgeOperatorFactoryOps edge_factory_ops{};
+	pg_yaap::pipeline::PopulatePgEdgeScanFactoryOps(edge_factory_ops);
+	pg_yaap::pipeline::PopulatePgEdgeSinkFactoryOps(edge_factory_ops);
+	pg_yaap::pipeline::RegisterEdgeOperatorFactoryOps(edge_factory_ops);
 }

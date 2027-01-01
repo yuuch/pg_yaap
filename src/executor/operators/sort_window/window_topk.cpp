@@ -1,9 +1,9 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
 #include "operators/sort_window/window_topk.hpp"
 #include "operators/sort_window/window_partition.hpp"
 
 #include "row_store/prefix_sort.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap::pipeline::window_detail {
 
 static inline int
@@ -345,13 +345,12 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 	buf.next_prune_at = std::max<size_t>(base_thresh, keep.size() * 2u);
 }
 
-
 void
 FlushLocalTopKBufferToWriter(ExecCtx &ctx,
                              const WindowGlobalSinkState &global,
                              WindowLocalSinkState &local,
                              uint32_t part,
-                             dsa_pointer arena_dp,
+                             YaapShmemPtr arena_dp,
                              buffer::YaapBufferSharedState *budget)
 {
 	auto &buf = local.topk_bufs[part];
@@ -393,7 +392,7 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 				const char *p = TdcStringRefDataPtr(ref, heap_base);
 				TdcStringRef stored{};
 				if (!TupleDataCollectionStoreStringBytes(store, p, ref.len, &stored))
-					YAAP_ERROR("pg_yaap: window top-k string flush failed (len=%u)", ref.len);
+					YaapThrowInternalError("pg_yaap: window top-k string flush failed (len=%u)", ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
 			}
 		}
@@ -408,6 +407,5 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 		buf.str_heap.clear();
 	buf.row_count = 0;
 }
-
 
 }  // namespace pg_yaap::pipeline::window_detail

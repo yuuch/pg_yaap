@@ -2,16 +2,12 @@
 #include "common/dsa_allocation.hpp"
 #include "common/memory.hpp"
 #include "functions/kernels/kernel_common.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
 
-extern "C" {
-#include "utils/errcodes.h"
-}
 
 #include <algorithm>
 #include <cmath>
@@ -447,7 +443,7 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 			break;
 		}
 		default:
-			YAAP_ERROR("pg_yaap: unsupported LIST_AGG output bank %u",
+			YaapThrowInternalError("pg_yaap: unsupported LIST_AGG output bank %u",
 			           static_cast<unsigned>(in_bank));
 	}
 }
@@ -587,8 +583,8 @@ void
 InitAggListState(uint8_t *state)
 {
 	AggListState st{};
-	st.head_block_dp = InvalidDsaPointer;
-	st.tail_block_dp = InvalidDsaPointer;
+	st.head_block_dp = kInvalidShmemPtr;
+	st.tail_block_dp = kInvalidShmemPtr;
 	st.count = 0;
 	st.direct_f64 = 0.0;
 	st.direct_seen = 0;
@@ -601,11 +597,11 @@ UpdateAggListState(const TupleDataLayout *layout,
                    uint8_t *row_ptr,
                    const PipelineChunk &chunk,
                    uint16_t row_idx,
-                   dsa_area *dsa,
+                   YaapShmemArea *dsa,
                    buffer::YaapBufferSharedState *buffer_state)
 {
 	if (dsa == nullptr)
-		YAAP_ERROR("pg_yaap: UpdateAggListState requires valid dsa_area");
+		YaapThrowInternalError("pg_yaap: UpdateAggListState requires valid dsa_area");
 
 	AggListState st{};
 	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
@@ -660,8 +656,8 @@ UpdateAggListState(const TupleDataLayout *layout,
 	}
 
 	AggListBlock *tail_blk = nullptr;
-	if (DsaPointerIsValid(st.tail_block_dp))
-		tail_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, st.tail_block_dp));
+	if (ShmemPtrIsValid(st.tail_block_dp))
+		tail_blk = static_cast<AggListBlock *>(YaapShmemGetAddress(dsa, st.tail_block_dp));
 
 	/* O(1) in-block partial-sum compaction for unordered VARNUMERIC SUM/AVG over STRING_REF */
 	if (tail_blk != nullptr && static_cast<uint64_t>(tail_blk->used) + need > tail_blk->capacity &&
@@ -722,12 +718,10 @@ UpdateAggListState(const TupleDataLayout *layout,
 		const uint64_t charged_sz = YaapDsaSafeAllocBytes(raw_alloc_sz);
 		if (buffer_state != nullptr)
 			buffer::YaapBufferChargeExternalBytes(buffer_state, charged_sz, "agg_list_block");
-		dsa_pointer new_dp = InvalidDsaPointer;
+		YaapShmemPtr new_dp = kInvalidShmemPtr;
 		try
 		{
-			new_dp = yaap::postgres::InvokePgKernelCall([&]() {
-				return YaapDsaAllocateZero(dsa, charged_sz);
-			});
+			new_dp = YaapDsaAllocateZero(dsa, charged_sz);
 		}
 		catch (...)
 		{
@@ -735,13 +729,13 @@ UpdateAggListState(const TupleDataLayout *layout,
 				buffer::YaapBufferReleaseExternalBytes(buffer_state, charged_sz);
 			throw;
 		}
-		auto *new_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, new_dp));
-		new_blk->next_dp = InvalidDsaPointer;
+		auto *new_blk = static_cast<AggListBlock *>(YaapShmemGetAddress(dsa, new_dp));
+		new_blk->next_dp = kInvalidShmemPtr;
 		new_blk->used = static_cast<uint32_t>(sizeof(AggListBlock));
 		new_blk->capacity = charged_sz;
 		new_blk->entry_cnt = 0;
 
-		if (!DsaPointerIsValid(st.head_block_dp))
+		if (!ShmemPtrIsValid(st.head_block_dp))
 			st.head_block_dp = new_dp;
 		else if (tail_blk != nullptr)
 			tail_blk->next_dp = new_dp;
@@ -767,11 +761,11 @@ UpdateAggListState(const TupleDataLayout *layout,
 		AppendSerializedSlot(dst, ok.col_kind, chunk, ok.src_col_idx, row_idx,
 			chunk.is_null(ok.src_col_idx, row_idx));
 	}
-	Assert(static_cast<uint32_t>(dst - start_dst) == need);
+	YAAP_ASSERT(static_cast<uint32_t>(dst - start_dst) == need);
 	(void) start_dst;
 
 	if (static_cast<uint64_t>(tail_blk->used) + need > UINT32_MAX)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded,
 			"pg_yaap: aggregate list block offset exceeds uint32 range");
 	tail_blk->used += need;
 	tail_blk->entry_cnt += 1;
@@ -780,7 +774,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 }
 
 void
-CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa)
+CombineAggListState(uint8_t *dst_state, uint8_t *src_state, YaapShmemArea *dsa)
 {
 	AggListState dst{};
 	AggListState src{};
@@ -793,11 +787,11 @@ CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa)
 		dst.direct_f64 = src.direct_f64;
 	}
 
-	if (DsaPointerIsValid(src.head_block_dp))
+	if (ShmemPtrIsValid(src.head_block_dp))
 	{
 		if (dsa == nullptr)
-			YAAP_ERROR("pg_yaap: CombineAggListState requires valid dsa_area");
-		if (!DsaPointerIsValid(dst.head_block_dp))
+			YaapThrowInternalError("pg_yaap: CombineAggListState requires valid dsa_area");
+		if (!ShmemPtrIsValid(dst.head_block_dp))
 		{
 			dst.head_block_dp = src.head_block_dp;
 			dst.tail_block_dp = src.tail_block_dp;
@@ -805,13 +799,13 @@ CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa)
 		else
 		{
 			auto *dst_tail = static_cast<AggListBlock *>(
-				dsa_get_address(dsa, dst.tail_block_dp));
+				YaapShmemGetAddress(dsa, dst.tail_block_dp));
 			dst_tail->next_dp = src.head_block_dp;
 			dst.tail_block_dp = src.tail_block_dp;
 		}
 		dst.count += src.count;
-		src.head_block_dp = InvalidDsaPointer;
-		src.tail_block_dp = InvalidDsaPointer;
+		src.head_block_dp = kInvalidShmemPtr;
+		src.tail_block_dp = kInvalidShmemPtr;
 		src.count = 0;
 		std::memcpy(src_state, &src, sizeof(src));
 	}
@@ -826,7 +820,7 @@ GatherAggListState(const TupleDataLayout *layout,
                    PipelineChunk &chunk,
                    uint16_t out_col,
                    uint16_t row_idx,
-                   dsa_area *dsa,
+                   YaapShmemArea *dsa,
                    const yaap::core::RuntimeParamTableView *runtime_params)
 {
 	AggListState st{};
@@ -869,17 +863,17 @@ GatherAggListState(const TupleDataLayout *layout,
 			return;
 		}
 		if (std::isnan(resolved_p) || resolved_p < 0.0 || resolved_p > 1.0)
-			YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+			YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 			                "percentile value %g is not between 0 and 1", resolved_p);
 	}
 
-	if (st.count == 0 || !DsaPointerIsValid(st.head_block_dp))
+	if (st.count == 0 || !ShmemPtrIsValid(st.head_block_dp))
 	{
 		WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
 		return;
 	}
 	if (dsa == nullptr)
-		YAAP_ERROR("pg_yaap: GatherAggListState requires valid dsa_area");
+		YaapThrowInternalError("pg_yaap: GatherAggListState requires valid dsa_area");
 
 	const TdcColumnKind val_kind = PhysicalTypeToTdcKind(agg.input_phys);
 	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
@@ -897,15 +891,15 @@ GatherAggListState(const TupleDataLayout *layout,
 	if (n_stored_keys > 0)
 		stored_keys.reserve(static_cast<size_t>(st.count) * n_stored_keys);
 
-	dsa_pointer blk_dp = st.head_block_dp;
-	while (DsaPointerIsValid(blk_dp))
+	YaapShmemPtr blk_dp = st.head_block_dp;
+	while (ShmemPtrIsValid(blk_dp))
 	{
-		const auto *blk = static_cast<const AggListBlock *>(dsa_get_address(dsa, blk_dp));
+		const auto *blk = static_cast<const AggListBlock *>(YaapShmemGetAddress(dsa, blk_dp));
 		const uint8_t *cursor = reinterpret_cast<const uint8_t *>(blk) + sizeof(AggListBlock);
 		const uint8_t *const end_ptr = reinterpret_cast<const uint8_t *>(blk) + blk->used;
 		for (uint32_t e = 0; e < blk->entry_cnt; ++e)
 		{
-			Assert(cursor + 2u + n_stored_keys <= end_ptr);
+			YAAP_ASSERT(cursor + 2u + n_stored_keys <= end_ptr);
 			(void) end_ptr;
 			const bool val_null = (*cursor++ != 0);
 			const bool delim_null = (*cursor++ != 0);
@@ -1042,7 +1036,7 @@ GatherAggListState(const TupleDataLayout *layout,
 				n,
 				body);
 			if (!built)
-				YAAP_ERROR("pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
+				YaapThrowInternalError("pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
 				           agg.elem_type_oid);
 			chunk.string_col(out_col)[row_idx] =
 				chunk.store_column_string_bytes(out_col, body.data(), static_cast<uint32_t>(body.size()));
@@ -1208,20 +1202,20 @@ GatherAggListState(const TupleDataLayout *layout,
 			return;
 		}
 		default:
-			YAAP_ERROR("pg_yaap: unknown LIST_AGG subkind %u",
+			YaapThrowInternalError("pg_yaap: unknown LIST_AGG subkind %u",
 			           static_cast<unsigned>(agg.list_subkind));
 	}
 }
 
 void
-FreeAggListBlocksForTdc(dsa_area *dsa,
+FreeAggListBlocksForTdc(YaapShmemArea *dsa,
                         const TupleDataLayout *layout,
                         TupleDataCollection *tdc,
                         buffer::YaapBufferSharedState *buffer_state)
 {
 	if (dsa == nullptr || layout == nullptr || tdc == nullptr || !TdcLayoutHasListAgg(layout))
 		return;
-	const uint32_t n_rows = pg_atomic_read_u32(&tdc->row_count);
+	const uint32_t n_rows = YaapAtomicRead(&tdc->row_count);
 	for (uint32_t r = 0; r < n_rows; ++r)
 	{
 		uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, r);
@@ -1233,19 +1227,19 @@ FreeAggListBlocksForTdc(dsa_area *dsa,
 				continue;
 			AggListState st{};
 			std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
-			dsa_pointer dp = st.head_block_dp;
-			while (DsaPointerIsValid(dp))
+			YaapShmemPtr dp = st.head_block_dp;
+			while (ShmemPtrIsValid(dp))
 			{
-				auto *blk = static_cast<AggListBlock *>(dsa_get_address(dsa, dp));
-				dsa_pointer next = blk->next_dp;
+				auto *blk = static_cast<AggListBlock *>(YaapShmemGetAddress(dsa, dp));
+				YaapShmemPtr next = blk->next_dp;
 				const uint64_t blk_cap = blk->capacity;
-				yaap::postgres::InvokePgCleanupNoThrow([dsa, dp]() { dsa_free(dsa, dp); });
+				YaapShmemFree(dsa, dp);
 				if (buffer_state != nullptr)
 					buffer::YaapBufferReleaseExternalBytes(buffer_state, blk_cap);
 				dp = next;
 			}
-			st.head_block_dp = InvalidDsaPointer;
-			st.tail_block_dp = InvalidDsaPointer;
+			st.head_block_dp = kInvalidShmemPtr;
+			st.tail_block_dp = kInvalidShmemPtr;
 			st.count = 0;
 			std::memcpy(row_ptr + agg.offset, &st, sizeof(st));
 		}

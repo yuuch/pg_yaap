@@ -15,12 +15,20 @@
 
 namespace yaap::core::kernels {
 
+#ifndef YAAP_LIKELY
 #if defined(__GNUC__) || defined(__clang__)
 #define YAAP_LIKELY(x)   __builtin_expect(!!(x), 1)
-#define YAAP_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define YAAP_LIKELY(x)   (x)
+#endif
+#endif
+
+#ifndef YAAP_UNLIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define YAAP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
 #define YAAP_UNLIKELY(x) (x)
+#endif
 #endif
 
 inline bool

@@ -1,5 +1,9 @@
 #pragma once
 
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+
 /*
  * operators/sort_window/window_frame.hpp
  *
@@ -17,8 +21,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/sort_window/window_partition.hpp"
 #include "operators/sort_window/window_peer_index.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap::pipeline::window_detail {
 
 struct DecimalFrameSum {
@@ -99,7 +101,7 @@ DecimalFrameAverage(const WindowFuncDesc &wf,
 			acc, cnt, factor, true, res);
 	}
 	if (YAAP_UNLIKELY(!ok))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 		                "numeric value out of range for 128-bit decimal");
 	return res;
 }
@@ -124,7 +126,7 @@ WindowDecimalTo64(NumericWideInt v)
 		}
 	}
 	if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank64(v)))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 		                "numeric value out of range for 64-bit decimal");
 	return static_cast<int64_t>(v);
 }
@@ -133,7 +135,7 @@ inline NumericWideInt
 WindowDecimal128(NumericWideInt v)
 {
 	if (YAAP_UNLIKELY(!yaap::core::IsDecimalSpecial(v) && !yaap::core::DecimalFitsBank128(v)))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 		                "numeric value out of range for 128-bit decimal");
 	return v;
 }
@@ -161,7 +163,7 @@ uint8_t BuildFrameSlices(size_t f_lo,
                          FrameSlice slices[3]) noexcept;
 
 struct WindowPrefixCount {
-	explicit WindowPrefixCount(MemoryContext mcxt)
+	explicit WindowPrefixCount(YaapMemoryContext mcxt)
 		: prefix(PgMemoryContextAllocator<int64_t>(mcxt))
 	{
 	}
@@ -204,7 +206,7 @@ struct WindowPrefixCount {
 };
 
 struct WindowPrefixIntSum {
-	explicit WindowPrefixIntSum(MemoryContext mcxt)
+	explicit WindowPrefixIntSum(YaapMemoryContext mcxt)
 		: prefix_sum(PgMemoryContextAllocator<NumericWideInt>(mcxt)),
 		  prefix_cnt(PgMemoryContextAllocator<int64_t>(mcxt))
 	{
@@ -265,7 +267,7 @@ struct WindowPrefixIntSum {
 };
 
 struct WindowDecimalSumSegTree {
-	explicit WindowDecimalSumSegTree(MemoryContext mcxt)
+	explicit WindowDecimalSumSegTree(YaapMemoryContext mcxt)
 		: tree(PgMemoryContextAllocator<DecimalFrameSum>(mcxt))
 	{
 	}
@@ -329,7 +331,7 @@ struct WindowDecimalSumSegTree {
 struct WindowMinMaxSegTree {
 	static constexpr size_t kEmpty = SIZE_MAX;
 
-	explicit WindowMinMaxSegTree(MemoryContext mcxt)
+	explicit WindowMinMaxSegTree(YaapMemoryContext mcxt)
 		: tree(PgMemoryContextAllocator<size_t>(mcxt))
 	{
 	}
@@ -405,7 +407,7 @@ struct WindowMinMaxSegTree {
 struct WindowMonotonicDeque {
 	static constexpr size_t kEmpty = SIZE_MAX;
 
-	explicit WindowMonotonicDeque(MemoryContext mcxt)
+	explicit WindowMonotonicDeque(YaapMemoryContext mcxt)
 		: dq(PgMemoryContextAllocator<size_t>(mcxt))
 	{
 	}
@@ -486,7 +488,7 @@ struct WindowMonotonicDeque {
 };
 
 struct WindowAccelScratch {
-	explicit WindowAccelScratch(MemoryContext mcxt)
+	explicit WindowAccelScratch(YaapMemoryContext mcxt)
 		: prefix_cnt(mcxt),
 		  prefix_int(mcxt),
 		  dec_seg(mcxt),
@@ -512,7 +514,7 @@ struct WindowAccelScratch {
 };
 
 struct StreamingSavedVal {
-	explicit StreamingSavedVal(MemoryContext mcxt)
+	explicit StreamingSavedVal(YaapMemoryContext mcxt)
 		: str_bytes(PgMemoryContextAllocator<char>(mcxt))
 	{
 	}
@@ -526,7 +528,7 @@ struct StreamingSavedVal {
 };
 
 struct StreamingWinFuncState {
-	explicit StreamingWinFuncState(MemoryContext mcxt)
+	explicit StreamingWinFuncState(YaapMemoryContext mcxt)
 		: best_str(PgMemoryContextAllocator<char>(mcxt)),
 		  first_val(mcxt),
 		  lag_ring(PgMemoryContextAllocator<StreamingSavedVal>(mcxt))

@@ -1,14 +1,10 @@
 #include "runtime/pipeline_expr_eval.hpp"
-#include "runtime/dsm_control.hpp"
-#include "postgres/compat/pg_chunk_allocator.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-#include "types/decimal.hpp"
 
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-#include "utils/memutils.h"
-}
+#include "common/exec_error.hpp"
+#include "common/yaap_atomics.hpp"
+#include "runtime/dsm_control.hpp"
+#include "types/decimal.hpp"
+#include "vector/allocator.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -62,16 +58,16 @@ SqlStateForCoreError(CoreErrorCode code) noexcept
 	switch (code)
 	{
 		case CoreErrorCode::DIVISION_BY_ZERO:
-			return ERRCODE_DIVISION_BY_ZERO;
+			return YaapSqlState::kDivisionByZero;
 		case CoreErrorCode::NUMERIC_OUT_OF_RANGE:
-			return ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
+			return YaapSqlState::kNumericValueOutOfRange;
 		case CoreErrorCode::INVALID_TEXT_REPRESENTATION:
-			return ERRCODE_INVALID_TEXT_REPRESENTATION;
+			return YaapSqlState::kInvalidTextRepresentation;
 		case CoreErrorCode::INVALID_ESCAPE_SEQUENCE:
-			return ERRCODE_INVALID_ESCAPE_SEQUENCE;
+			return YaapSqlState::kInvalidEscapeSequence;
 		case CoreErrorCode::INTERNAL:
 		default:
-			return ERRCODE_INTERNAL_ERROR;
+			return YaapSqlState::kInternalError;
 	}
 }
 
@@ -98,15 +94,15 @@ ExprEvalScratchState::Destroy() noexcept
 }
 
 void
-ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProgram &program)
+ExprEvalScratchState::Init(YaapMemoryContext parent_mcxt, const yaap::core::ExprProgram &program)
 {
 	Destroy();
 	if (parent_mcxt != nullptr)
 	{
-		scratch_mcxt = yaap::postgres::ScopedMemoryContext::Create(
-			parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
-		buf_mcxt = yaap::postgres::ScopedMemoryContext::Create(
-			parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
+		scratch_mcxt = ScopedHostMemoryContext::Create(
+			parent_mcxt, "YAAP expr scratch");
+		buf_mcxt = ScopedHostMemoryContext::Create(
+			parent_mcxt, "YAAP expr scratch buffers");
 	}
 	if (program.has_external_view)
 		local_program.BindExternalView(program.external_view, program.max_scratch_slots);
@@ -116,10 +112,10 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		? local_program.max_scratch_slots
 		: local_program.ComputeMaxScratchSlots();
 	local_program.max_scratch_slots = needed_scratch;
-	bank.Init(&yaap::postgres::PgChunkAllocatorOps(),
-			  buf_mcxt.get(),
-			  /*own_buffers=*/(!buf_mcxt),
-			  needed_scratch);
+	bank.Init(::yaap::core::GetDefaultChunkAllocatorOps(),
+	          buf_mcxt.get(),
+	          /*own_buffers=*/(!buf_mcxt),
+	          needed_scratch);
 
 	bool ok = true;
 	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
@@ -131,12 +127,7 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		local_program.ResolveBindings(nullptr, buf_mcxt.get());
 		initialized = true;
 	}
-	catch (yaap::postgres::PgKernelErrorException &)
-	{
-		Destroy();
-		throw;
-	}
-	catch (const yaap::postgres::YaapPgError &)
+	catch (::yaap::core::HostSqlError &)
 	{
 		Destroy();
 		throw;
@@ -147,19 +138,19 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		err_code = e.code();
 		host_sqlstate = e.host_sqlstate();
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "expr binding failed");
+		              e.what() != nullptr ? e.what() : "expr binding failed");
 	}
 	catch (const std::exception &e)
 	{
 		ok = false;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "expr init failed");
+		              e.what() != nullptr ? e.what() : "expr init failed");
 	}
 	if (!ok)
 	{
 		Destroy();
-		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code),
-						"pg_yaap: %s", err_buf);
+		YaapThrowError(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code),
+		               "pg_yaap: %s", err_buf);
 	}
 }
 
@@ -171,11 +162,11 @@ RaiseExprEvalError(int host_sqlstate, CoreErrorCode err_code, const char *err_bu
 	const int final_sqlstate =
 		host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
 	if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
-		std::strncmp(err_buf, "pg_yaap:", 8) != 0)
+	    std::strncmp(err_buf, "pg_yaap:", 8) != 0)
 	{
-		YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
+		YaapThrowError(final_sqlstate, "pg_yaap: %s", err_buf);
 	}
-	YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
+	YaapThrowError(final_sqlstate, "%s", err_buf);
 }
 
 }  // namespace
@@ -186,8 +177,8 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 	if (chunk.logical_count() == 0)
 		return;
 	if (!scratch.initialized)
-		YAAP_ERROR("pg_yaap: ExprProgram executed before state initialization");
-	Assert(yaap::core::decimal_special::IsAttached());
+		YaapThrowInternalError("pg_yaap: ExprProgram executed before state initialization");
+	YAAP_ASSERT(yaap::core::decimal_special::IsAttached());
 
 	EvalBatchArena arena(chunk, &scratch.bank);
 	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
@@ -207,10 +198,10 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		{
 			const auto &expr = exprs[i];
 			if (static_cast<size_t>(expr.first_step_idx) + static_cast<size_t>(expr.n_steps) >
-				steps.size())
+			    steps.size())
 			{
 				throw CoreEvalError(CoreErrorCode::INTERNAL,
-									"projection step range exceeds program step tape");
+				                    "projection step range exceeds program step tape");
 			}
 			scratch.ResetScratchEphemeralState();
 			if (expr.n_steps == 0)
@@ -219,11 +210,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		}
 		scratch.ResetScratchEphemeralState();
 	}
-	catch (yaap::postgres::PgKernelErrorException &)
-	{
-		throw;
-	}
-	catch (const yaap::postgres::YaapPgError &)
+	catch (::yaap::core::HostSqlError &)
 	{
 		throw;
 	}
@@ -233,26 +220,26 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		err_code = e.code();
 		host_sqlstate = e.host_sqlstate();
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "expression evaluation failed");
+		              e.what() != nullptr ? e.what() : "expression evaluation failed");
 	}
 	catch (const std::length_error &e)
 	{
 		ok = false;
-		host_sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+		host_sqlstate = YaapSqlState::kProgramLimitExceeded;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "expression evaluation program limit exceeded");
+		              e.what() != nullptr ? e.what() : "expression evaluation program limit exceeded");
 	}
 	catch (const std::bad_alloc &)
 	{
 		ok = false;
-		host_sqlstate = ERRCODE_OUT_OF_MEMORY;
+		host_sqlstate = YaapSqlState::kOutOfMemory;
 		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: out of memory during expression evaluation");
 	}
 	catch (const std::exception &e)
 	{
 		ok = false;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "expression evaluation exception");
+		              e.what() != nullptr ? e.what() : "expression evaluation exception");
 	}
 	catch (...)
 	{
@@ -265,14 +252,14 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 
 uint16_t
 EvalExprProgramSelect(ExecCtx &ctx,
-					  PipelineChunk &chunk,
-					  ExprEvalScratchState &scratch,
-					  uint16_t *out_rows)
+                      PipelineChunk &chunk,
+                      ExprEvalScratchState &scratch,
+                      uint16_t *out_rows)
 {
 	if (chunk.logical_count() == 0 || out_rows == nullptr)
 		return 0;
 	if (!scratch.initialized)
-		YAAP_ERROR("pg_yaap: ExprProgram selected before state initialization");
+		YaapThrowInternalError("pg_yaap: ExprProgram selected before state initialization");
 
 	EvalBatchArena arena(chunk, &scratch.bank);
 	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
@@ -287,14 +274,10 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	try
 	{
 		scratch.ResetScratchEphemeralState();
-		Assert(yaap::core::decimal_special::IsAttached());
+		YAAP_ASSERT(yaap::core::decimal_special::IsAttached());
 		out_count = ExprExecutor::Select(eval_ctx, batch, scratch.local_program, out_rows);
 	}
-	catch (yaap::postgres::PgKernelErrorException &)
-	{
-		throw;
-	}
-	catch (const yaap::postgres::YaapPgError &)
+	catch (::yaap::core::HostSqlError &)
 	{
 		throw;
 	}
@@ -304,26 +287,26 @@ EvalExprProgramSelect(ExecCtx &ctx,
 		err_code = e.code();
 		host_sqlstate = e.host_sqlstate();
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "filter selection evaluation failed");
+		              e.what() != nullptr ? e.what() : "filter selection evaluation failed");
 	}
 	catch (const std::length_error &e)
 	{
 		ok = false;
-		host_sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+		host_sqlstate = YaapSqlState::kProgramLimitExceeded;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "filter selection program limit exceeded");
+		              e.what() != nullptr ? e.what() : "filter selection program limit exceeded");
 	}
 	catch (const std::bad_alloc &)
 	{
 		ok = false;
-		host_sqlstate = ERRCODE_OUT_OF_MEMORY;
+		host_sqlstate = YaapSqlState::kOutOfMemory;
 		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: out of memory during filter evaluation");
 	}
 	catch (const std::exception &e)
 	{
 		ok = false;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
-					  e.what() != nullptr ? e.what() : "filter selection evaluation exception");
+		              e.what() != nullptr ? e.what() : "filter selection evaluation exception");
 	}
 	catch (...)
 	{

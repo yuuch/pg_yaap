@@ -1,93 +1,50 @@
 /*-------------------------------------------------------------------------
  *
  * plan_publication.cpp
- *	  Cross-process CompiledPlanImage DSA publication, evaluated runtime
- *	  parameter DSA table publication, and SharedChannelState helpers
- *	  (independent of operators/ and PostgreSQL lock-manager / EState).
+ *	  Cross-process CompiledPlanImage shared-memory publication, evaluated
+ *	  runtime parameter table publication, and SharedChannelState helpers.
  *
  *-------------------------------------------------------------------------
  */
 
-extern "C" {
-#include "postgres.h"
-#include "storage/dsm.h"
-#include "storage/shm_toc.h"
-#include "utils/elog.h"
-}
+#include "runtime/plan_publication.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <string>
 
+#include "common/dsa_allocation.hpp"
+#include "common/exec_error.hpp"
 #include "common/memory.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/operator_factory.hpp"
-#include "runtime/plan_publication.hpp"
 #include "types/decimal.hpp"
 
 namespace pg_yaap::pipeline {
 
-dsa_pointer
-SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
-{
-	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
-	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(dsa, bytes);
-	});
-	TupleDataLayoutSerializeTo(spec, dsa_get_address(dsa, layout_dp), bytes);
-	return layout_dp;
-}
-
-dsa_pointer
-CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa)
-{
-	if (src == nullptr || src->total_bytes < offsetof(TupleDataLayout, columns))
-		YAAP_ERROR("pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
-	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(dsa, src->total_bytes);
-	});
-	std::memcpy(dsa_get_address(dsa, layout_dp), src, src->total_bytes);
-	return layout_dp;
-}
-
 bool
-PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
-                              const yaap::core::RuntimeParamSpec *specs,
-                              const yaap::core::Value *values,
-                              size_t count)
+PublishEvaluatedRuntimeParamsInShmem(YaapShmemArea *dsa,
+                                     PipelineSharedControl *control,
+                                     const yaap::core::RuntimeParamSpec *specs,
+                                     const yaap::core::Value *values,
+                                     size_t count)
 {
-	if (state == nullptr || state->runtime_dsa == nullptr || state->runtime_dsm == nullptr)
+	if (dsa == nullptr || control == nullptr)
 		return count == 0;
 
-	PipelineSharedControl *control = yaap::postgres::InvokePgKernelCall([&]() -> PipelineSharedControl * {
-		shm_toc *toc = shm_toc_attach(
-			PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
-		if (toc == nullptr)
-			return nullptr;
-		return static_cast<PipelineSharedControl *>(
-			shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true));
-	});
-	if (control == nullptr)
-		return count == 0;
-
-	if (DsaPointerIsValid(control->runtime_params_root))
+	if (ShmemPtrIsValid(control->runtime_params_root))
 	{
-		const dsa_pointer old_params_dp = control->runtime_params_root;
-		control->runtime_params_root = InvalidDsaPointer;
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(state->runtime_dsa, old_params_dp);
-		});
+		const YaapShmemPtr old_params_dp = control->runtime_params_root;
+		control->runtime_params_root = kInvalidShmemPtr;
+		YaapShmemFree(dsa, old_params_dp);
 	}
 	control->num_runtime_params = 0;
-	if (DsaPointerIsValid(control->runtime_param_str_root))
+	if (ShmemPtrIsValid(control->runtime_param_str_root))
 	{
-		const dsa_pointer old_str_dp = control->runtime_param_str_root;
-		control->runtime_param_str_root = InvalidDsaPointer;
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(state->runtime_dsa, old_str_dp);
-		});
+		const YaapShmemPtr old_str_dp = control->runtime_param_str_root;
+		control->runtime_param_str_root = kInvalidShmemPtr;
+		YaapShmemFree(dsa, old_str_dp);
 	}
 	control->runtime_param_str_bytes = 0;
 
@@ -232,58 +189,60 @@ PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
 		entries[i] = ent;
 	}
 
-	const dsa_pointer entries_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(state->runtime_dsa,
-		                     sizeof(yaap::core::RuntimeParamEntry) * entries.size());
-	});
-	if (!DsaPointerIsValid(entries_dp))
+	const YaapShmemPtr entries_dp = YaapDsaAllocateZero(
+		dsa, sizeof(yaap::core::RuntimeParamEntry) * entries.size());
+	if (!ShmemPtrIsValid(entries_dp))
 		return false;
 	std::memcpy(
-		dsa_get_address(state->runtime_dsa, entries_dp),
+		YaapShmemGetAddress(dsa, entries_dp),
 		entries.data(),
 		sizeof(yaap::core::RuntimeParamEntry) * entries.size());
 
-	dsa_pointer str_dp = InvalidDsaPointer;
+	YaapShmemPtr str_dp = kInvalidShmemPtr;
 	if (!str_blob.empty())
 	{
-		str_dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return dsa_allocate0(state->runtime_dsa, str_blob.size());
-		});
-		if (!DsaPointerIsValid(str_dp))
+		try
 		{
-			yaap::postgres::InvokePgKernelCall([&]() {
-				dsa_free(state->runtime_dsa, entries_dp);
-			});
+			str_dp = YaapDsaAllocateZero(dsa, str_blob.size());
+		}
+		catch (...)
+		{
+			YaapShmemFree(dsa, entries_dp);
+			throw;
+		}
+		if (!ShmemPtrIsValid(str_dp))
+		{
+			YaapShmemFree(dsa, entries_dp);
 			return false;
 		}
-		std::memcpy(dsa_get_address(state->runtime_dsa, str_dp), str_blob.data(), str_blob.size());
+		std::memcpy(YaapShmemGetAddress(dsa, str_dp), str_blob.data(), str_blob.size());
 	}
 
 	control->runtime_params_root = entries_dp;
-	control->num_runtime_params = static_cast<uint32>(entries.size());
+	control->num_runtime_params = static_cast<uint32_t>(entries.size());
 	control->runtime_param_str_root = str_dp;
-	control->runtime_param_str_bytes = static_cast<uint32>(str_blob.size());
+	control->runtime_param_str_bytes = static_cast<uint32_t>(str_blob.size());
 	return true;
 }
 
 const void *
 PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
-                 dsa_area *dsa,
+                 YaapShmemArea *dsa,
                  PipelineSharedControl *ctl,
                  const ExternalSpoolMap *external_spools)
 {
 	if (ctl == nullptr)
 		return nullptr;
-	ctl->plan_image_root = InvalidDsaPointer;
-	ctl->plan_image_aligned_dp = InvalidDsaPointer;
+	ctl->plan_image_root = kInvalidShmemPtr;
+	ctl->plan_image_aligned_dp = kInvalidShmemPtr;
 	ctl->plan_image_bytes = 0;
 	ctl->plan_image_align_pad = 0;
 	ctl->num_pipelines = 0;
-	ctl->stage_slots_root = InvalidDsaPointer;
+	ctl->stage_slots_root = kInvalidShmemPtr;
 	ctl->num_stages = 0;
-	ctl->shared_channels_root = InvalidDsaPointer;
+	ctl->shared_channels_root = kInvalidShmemPtr;
 	ctl->num_shared_channels = 0;
-	ctl->runtime_filters_root = InvalidDsaPointer;
+	ctl->runtime_filters_root = kInvalidShmemPtr;
 	ctl->num_runtime_filters = 0;
 
 	if (plan.empty() || dsa == nullptr)
@@ -293,34 +252,30 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
 	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
 	    hdr->total_bytes != plan.size())
-		YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
+		YaapThrowInternalError("pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
 
-	/* Single 64B-aligned DSA allocation + memcpy so all RelOffset/RelSlice resolve uniformly. */
+	/* Single 64B-aligned shared-memory allocation + memcpy so all RelOffset/RelSlice resolve uniformly. */
 	const size_t alloc_bytes = static_cast<size_t>(plan.size()) + yaap::core::kCompiledPlanAlignment;
-	const dsa_pointer raw_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate(dsa, alloc_bytes);
-	});
-	auto *raw_ptr = static_cast<uint8_t *>(dsa_get_address(dsa, raw_dp));
+	const YaapShmemPtr raw_dp = YaapDsaAllocate(dsa, alloc_bytes);
+	auto *raw_ptr = static_cast<uint8_t *>(YaapShmemGetAddress(dsa, raw_dp));
 	const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_ptr);
 	const uint32_t pad = static_cast<uint32_t>(
 		(yaap::core::kCompiledPlanAlignment - (raw_addr % yaap::core::kCompiledPlanAlignment)) %
 		yaap::core::kCompiledPlanAlignment);
 	uint8_t *aligned_dst = raw_ptr + pad;
 	std::memcpy(aligned_dst, plan.data(), plan.size());
-	const dsa_pointer aligned_dp = static_cast<dsa_pointer>(raw_dp + pad);
+	const YaapShmemPtr aligned_dp = static_cast<YaapShmemPtr>(raw_dp + pad);
 
 	const auto pipelines = hdr->pipelines.ResolveSpan(aligned_dst, plan.size());
 	const auto stages = hdr->stages.ResolveSpan(aligned_dst, plan.size());
 	const auto ch_specs = hdr->channels.ResolveSpan(aligned_dst, plan.size());
 	const auto rf_specs = hdr->runtime_filters.ResolveSpan(aligned_dst, plan.size());
 
-	dsa_pointer stage_slots_dp = (hdr->num_stages > 0)
-		? yaap::postgres::InvokePgKernelCall([&]() {
-			  return dsa_allocate0(dsa, sizeof(StageExecSlot) * hdr->num_stages);
-		  })
-		: InvalidDsaPointer;
-	auto *stage_slots = DsaPointerIsValid(stage_slots_dp)
-		? static_cast<StageExecSlot *>(dsa_get_address(dsa, stage_slots_dp))
+	YaapShmemPtr stage_slots_dp = (hdr->num_stages > 0)
+		? YaapDsaAllocateZero(dsa, sizeof(StageExecSlot) * hdr->num_stages)
+		: kInvalidShmemPtr;
+	auto *stage_slots = ShmemPtrIsValid(stage_slots_dp)
+		? static_cast<StageExecSlot *>(YaapShmemGetAddress(dsa, stage_slots_dp))
 		: nullptr;
 	if (stage_slots != nullptr && !pipelines.empty() && !stages.empty())
 	{
@@ -333,51 +288,45 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 				stage_slots[sid].pipeline_id = ps.pipeline_id;
 				stage_slots[sid].aux_dp = AllocateStageAuxState(
 					stages[sid].kind, /*is_source_stage=*/(i == 0), dsa);
-				pg_atomic_init_u64(&stage_slots[sid].stats.rows_out, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.elapsed_ns, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.calls, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.rows_out, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.elapsed_ns, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.calls, 0);
 			}
 		}
 	}
 
-	dsa_pointer rf_root_dp = (hdr->num_runtime_filters > 0)
-		? yaap::postgres::InvokePgKernelCall([&]() {
-			  return dsa_allocate0(dsa, sizeof(dsa_pointer) * hdr->num_runtime_filters);
-		  })
-		: InvalidDsaPointer;
-	auto *rf_dps = DsaPointerIsValid(rf_root_dp)
-		? static_cast<dsa_pointer *>(dsa_get_address(dsa, rf_root_dp))
+	YaapShmemPtr rf_root_dp = (hdr->num_runtime_filters > 0)
+		? YaapDsaAllocateZero(dsa, sizeof(YaapShmemPtr) * hdr->num_runtime_filters)
+		: kInvalidShmemPtr;
+	auto *rf_dps = ShmemPtrIsValid(rf_root_dp)
+		? static_cast<YaapShmemPtr *>(YaapShmemGetAddress(dsa, rf_root_dp))
 		: nullptr;
 	if (rf_dps != nullptr && !rf_specs.empty())
 	{
 		for (uint32_t f = 0; f < hdr->num_runtime_filters; ++f)
 		{
-			const dsa_pointer rf_dp = yaap::postgres::InvokePgKernelCall([&]() {
-				return dsa_allocate_extended(
-					dsa, sizeof(HashJoinRuntimeFilter), DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-			});
-			if (DsaPointerIsValid(rf_dp))
+			const YaapShmemPtr rf_dp = YaapShmemAlloc(
+				dsa, sizeof(HashJoinRuntimeFilter), kShmemAllocZero | kShmemAllocNoOom);
+			if (ShmemPtrIsValid(rf_dp))
 			{
-				auto *rf = static_cast<HashJoinRuntimeFilter *>(dsa_get_address(dsa, rf_dp));
-				SpinLockInit(&rf->mutex);
-				pg_atomic_init_u32(&rf->ready, 0);
+				auto *rf = static_cast<HashJoinRuntimeFilter *>(YaapShmemGetAddress(dsa, rf_dp));
+				YaapSpinLockInit(&rf->mutex);
+				YaapAtomicInit(&rf->ready, 0);
 				rf->key_phys = rf_specs[f].key_phys;
 				rf->estimated_rows = rf_specs[f].estimated_rows;
 				rf->min_val = INT64_MAX;
 				rf->max_val = INT64_MIN;
-				rf->words_dp = InvalidDsaPointer;
+				rf->words_dp = kInvalidShmemPtr;
 			}
 			rf_dps[f] = rf_dp;
 		}
 	}
 
-	dsa_pointer channels_dp = (hdr->num_shared_channels > 0)
-		? yaap::postgres::InvokePgKernelCall([&]() {
-			  return dsa_allocate0(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels);
-		  })
-		: InvalidDsaPointer;
-	auto *channels = DsaPointerIsValid(channels_dp)
-		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_dp))
+	YaapShmemPtr channels_dp = (hdr->num_shared_channels > 0)
+		? YaapDsaAllocateZero(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels)
+		: kInvalidShmemPtr;
+	auto *channels = ShmemPtrIsValid(channels_dp)
+		? static_cast<SharedChannelState *>(YaapShmemGetAddress(dsa, channels_dp))
 		: nullptr;
 	if (channels != nullptr && !ch_specs.empty())
 	{
@@ -385,16 +334,16 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 		{
 			const SharedChannelSpec &spec = ch_specs[c];
 			uint32_t borrowed = 0;
-			const dsa_pointer payload_dp = AllocateChannelSharedPayload(
+			const YaapShmemPtr payload_dp = AllocateChannelSharedPayload(
 				spec, dsa, external_spools, borrowed);
 
 			channels[c].owner_operator_id = spec.owner_operator_id;
 			channels[c].producer_stage_id = spec.producer_stage_id;
 			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
 			channels[c].payload_borrowed = borrowed;
-			pg_atomic_init_u32(&channels[c].remaining_consumers, spec.consumer_count);
-			pg_atomic_init_u32(&channels[c].short_circuited_empty, 0);
-			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
+			YaapAtomicInit(&channels[c].remaining_consumers, spec.consumer_count);
+			YaapAtomicInit(&channels[c].short_circuited_empty, 0);
+			YaapAtomicInit(&channels[c].payload_dp, static_cast<uint64_t>(payload_dp));
 		}
 	}
 
@@ -402,7 +351,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	ctl->plan_image_aligned_dp = aligned_dp;
 	ctl->plan_image_bytes = plan.size();
 	ctl->plan_image_align_pad = pad;
-	ctl->num_pipelines = static_cast<int32>(hdr->num_pipelines);
+	ctl->num_pipelines = static_cast<int32_t>(hdr->num_pipelines);
 	ctl->stage_slots_root = stage_slots_dp;
 	ctl->num_stages = hdr->num_stages;
 	ctl->shared_channels_root = channels_dp;
@@ -413,20 +362,20 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 }
 
 bool
-FindPublishedOutputSink(dsa_area *dsa,
+FindPublishedOutputSink(YaapShmemArea *dsa,
                         const PipelineSharedControl *ctl,
                         uint32_t &out_meta_pipeline_id,
                         const SchemaDescriptor *&out_schema,
                         const TupleDataLayout *&out_layout,
-                        dsa_pointer &out_layout_dp,
-                        dsa_pointer &out_payload_dp)
+                        YaapShmemPtr &out_layout_dp,
+                        YaapShmemPtr &out_payload_dp)
 {
 	out_meta_pipeline_id = 0;
 	out_schema = nullptr;
 	out_layout = nullptr;
-	out_layout_dp = InvalidDsaPointer;
-	out_payload_dp = InvalidDsaPointer;
-	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_aligned_dp))
+	out_layout_dp = kInvalidShmemPtr;
+	out_payload_dp = kInvalidShmemPtr;
+	if (dsa == nullptr || ctl == nullptr || !ShmemPtrIsValid(ctl->plan_image_aligned_dp))
 		return false;
 
 	const void *plan_base = ResolvePlanImageBase(dsa, ctl);
@@ -445,8 +394,8 @@ FindPublishedOutputSink(dsa_area *dsa,
 	if (pipelines.empty() || stages.empty())
 		return false;
 
-	const auto *channels = DsaPointerIsValid(ctl->shared_channels_root)
-		? static_cast<const SharedChannelState *>(dsa_get_address(dsa, ctl->shared_channels_root))
+	const auto *channels = ShmemPtrIsValid(ctl->shared_channels_root)
+		? static_cast<const SharedChannelState *>(YaapShmemGetAddress(dsa, ctl->shared_channels_root))
 		: nullptr;
 
 	for (const PipelineSpec &ps : pipelines)
@@ -463,59 +412,59 @@ FindPublishedOutputSink(dsa_area *dsa,
 			out_payload_dp = LookupChannelPayload(channels, ctl->num_shared_channels, sink.shared_channel_id);
 			return out_schema != nullptr &&
 			       out_layout != nullptr &&
-			       DsaPointerIsValid(out_layout_dp) &&
-			       DsaPointerIsValid(out_payload_dp);
+			       ShmemPtrIsValid(out_layout_dp) &&
+			       ShmemPtrIsValid(out_payload_dp);
 		}
 	}
 	return false;
 }
 
 const void *
-ResolvePlanImageBase(dsa_area *dsa, const PipelineSharedControl *ctl)
+ResolvePlanImageBase(YaapShmemArea *dsa, const PipelineSharedControl *ctl)
 {
-	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_root))
+	if (dsa == nullptr || ctl == nullptr || !ShmemPtrIsValid(ctl->plan_image_root))
 		return nullptr;
-	const auto *raw_ptr = static_cast<const uint8_t *>(dsa_get_address(dsa, ctl->plan_image_root));
+	const auto *raw_ptr = static_cast<const uint8_t *>(YaapShmemGetAddress(dsa, ctl->plan_image_root));
 	return raw_ptr != nullptr ? (raw_ptr + ctl->plan_image_align_pad) : nullptr;
 }
 
 void
-FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
+FreePublishedPlanImage(YaapShmemArea *dsa, PipelineSharedControl *ctl)
 {
 	if (dsa == nullptr || ctl == nullptr)
 		return;
 
-	const dsa_pointer plan_image_root = ctl->plan_image_root;
-	const dsa_pointer stage_slots_root = ctl->stage_slots_root;
+	const YaapShmemPtr plan_image_root = ctl->plan_image_root;
+	const YaapShmemPtr stage_slots_root = ctl->stage_slots_root;
 	const uint32_t num_stages = ctl->num_stages;
-	const dsa_pointer channels_root = ctl->shared_channels_root;
+	const YaapShmemPtr channels_root = ctl->shared_channels_root;
 	const uint32_t num_channels = ctl->num_shared_channels;
-	const dsa_pointer rf_root = ctl->runtime_filters_root;
+	const YaapShmemPtr rf_root = ctl->runtime_filters_root;
 	const uint32_t num_rfs = ctl->num_runtime_filters;
 
-	ctl->plan_image_root = InvalidDsaPointer;
-	ctl->plan_image_aligned_dp = InvalidDsaPointer;
+	ctl->plan_image_root = kInvalidShmemPtr;
+	ctl->plan_image_aligned_dp = kInvalidShmemPtr;
 	ctl->plan_image_bytes = 0;
 	ctl->plan_image_align_pad = 0;
 	ctl->num_pipelines = 0;
-	ctl->stage_slots_root = InvalidDsaPointer;
+	ctl->stage_slots_root = kInvalidShmemPtr;
 	ctl->num_stages = 0;
-	ctl->shared_channels_root = InvalidDsaPointer;
+	ctl->shared_channels_root = kInvalidShmemPtr;
 	ctl->num_shared_channels = 0;
-	ctl->runtime_filters_root = InvalidDsaPointer;
+	ctl->runtime_filters_root = kInvalidShmemPtr;
 	ctl->num_runtime_filters = 0;
 
-	PgVector<dsa_pointer> to_free;
+	PgVector<YaapShmemPtr> to_free;
 	to_free.reserve(static_cast<size_t>(num_stages) + num_channels +
 	                static_cast<size_t>(num_rfs) * 2u + 4u);
-	auto mark = [&](dsa_pointer dp) {
-		if (DsaPointerIsValid(dp))
+	auto mark = [&](YaapShmemPtr dp) {
+		if (ShmemPtrIsValid(dp))
 			to_free.push_back(dp);
 	};
 
-	if (DsaPointerIsValid(stage_slots_root))
+	if (ShmemPtrIsValid(stage_slots_root))
 	{
-		const auto *slots = static_cast<const StageExecSlot *>(dsa_get_address(dsa, stage_slots_root));
+		const auto *slots = static_cast<const StageExecSlot *>(YaapShmemGetAddress(dsa, stage_slots_root));
 		if (slots != nullptr)
 		{
 			for (uint32_t s = 0; s < num_stages; ++s)
@@ -524,18 +473,18 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 		mark(stage_slots_root);
 	}
 
-	if (DsaPointerIsValid(channels_root))
+	if (ShmemPtrIsValid(channels_root))
 	{
-		auto *channels = static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_root));
+		auto *channels = static_cast<SharedChannelState *>(YaapShmemGetAddress(dsa, channels_root));
 		if (channels != nullptr)
 		{
 			for (uint32_t c = 0; c < num_channels; ++c)
 			{
 				if (channels[c].payload_borrowed != 0)
 					continue; /* borrowed external CTE spool owned by query driver */
-				const dsa_pointer payload_dp = static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&channels[c].payload_dp));
-				if (!DsaPointerIsValid(payload_dp))
+				const YaapShmemPtr payload_dp = static_cast<YaapShmemPtr>(
+					YaapAtomicRead(&channels[c].payload_dp));
+				if (!ShmemPtrIsValid(payload_dp))
 					continue;
 				mark(payload_dp);
 			}
@@ -543,17 +492,17 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 		mark(channels_root);
 	}
 
-	if (DsaPointerIsValid(rf_root))
+	if (ShmemPtrIsValid(rf_root))
 	{
-		const auto *rf_dps = static_cast<const dsa_pointer *>(dsa_get_address(dsa, rf_root));
+		const auto *rf_dps = static_cast<const YaapShmemPtr *>(YaapShmemGetAddress(dsa, rf_root));
 		if (rf_dps != nullptr)
 		{
 			for (uint32_t f = 0; f < num_rfs; ++f)
 			{
-				if (!DsaPointerIsValid(rf_dps[f]))
+				if (!ShmemPtrIsValid(rf_dps[f]))
 					continue;
 				const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
-					dsa_get_address(dsa, rf_dps[f]));
+					YaapShmemGetAddress(dsa, rf_dps[f]));
 				if (rf != nullptr)
 					mark(rf->words_dp);
 				mark(rf_dps[f]);
@@ -566,41 +515,8 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 
 	std::sort(to_free.begin(), to_free.end());
 	to_free.erase(std::unique(to_free.begin(), to_free.end()), to_free.end());
-	for (dsa_pointer dp : to_free)
-	{
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(dsa, dp);
-		});
-	}
-}
-
-void
-StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer payload_dp)
-{
-	if (op == nullptr)
-		return;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch != nullptr)
-		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(payload_dp));
-}
-
-void
-ClearSharedPayloadOnDescriptor(const ExecOperator *op)
-{
-	StoreSharedPayloadOnDescriptor(op, InvalidDsaPointer);
-}
-
-dsa_pointer
-LoadSharedPayloadFromDescriptor(const ExecOperator *op)
-{
-	if (op == nullptr)
-		return InvalidDsaPointer;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch == nullptr)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));
+	for (YaapShmemPtr dp : to_free)
+		YaapShmemFree(dsa, dp);
 }
 
 }  // namespace pg_yaap::pipeline

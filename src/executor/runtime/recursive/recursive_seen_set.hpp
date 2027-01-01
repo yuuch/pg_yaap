@@ -3,19 +3,15 @@
 /*
  * runtime/recursive/recursive_seen_set.hpp
  *
- * Leader-local open-addressing hash set backed by palloc'd TupleDataCollection
- * blocks in a dedicated child MemoryContext for WITH RECURSIVE ... UNION dedup.
+ * Leader-local open-addressing hash set backed by host-arena-allocated
+ * TupleDataCollection blocks in a dedicated child memory context for
+ * WITH RECURSIVE ... UNION dedup.
  */
-
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
 
 #include <cstddef>
 #include <cstdint>
 
+#include "common/exec_host_runtime.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -32,9 +28,9 @@ public:
 		uint32_t row_idx = UINT32_MAX;
 	};
 
-	RecursiveSeenSet(MemoryContext mcxt,
+	RecursiveSeenSet(YaapMemoryContext mcxt,
 	                 const TupleDataLayout *layout,
-	                 dsa_pointer layout_dp,
+	                 YaapShmemPtr layout_dp,
 	                 ExecCtx *budget_ctx = nullptr);
 	~RecursiveSeenSet();
 
@@ -51,9 +47,9 @@ private:
 	void EnsureBlockCapacity(uint32_t req_heap);
 	void ResizeTable(size_t new_cap);
 
-	MemoryContext mcxt_;
+	YaapMemoryContext mcxt_;
 	const TupleDataLayout *layout_;
-	dsa_pointer layout_dp_;
+	YaapShmemPtr layout_dp_;
 	ExecCtx *budget_ctx_ = nullptr;
 	uint64_t charged_bytes_ = 0;
 	uint64_t table_charged_bytes_ = 0;

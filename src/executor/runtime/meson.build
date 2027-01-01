@@ -1,29 +1,14 @@
-yaap_test_execution_trace_src = files(
+yaap_executor_runtime_sources += files(
+  'dsm_task_queue.cpp',
   'execution_trace.cpp',
   'execution_trace_export.cpp',
-)
-yaap_test_dsm_task_queue_src = files('dsm_task_queue.cpp')
-yaap_test_event_dag_srcs = files(
-  'task_scheduler.cpp',
-  'dsm_task_queue.cpp',
-)
-yaap_test_data_chunk_runtime_srcs = files(
-  'pipeline_expr_eval.cpp',
-)
-
-pg_yaap_sources += files(
-  'pipeline_worker_main.cpp',
-  'pipeline_leader.cpp',
-  'plan_publication.cpp',
   'operator_factory.cpp',
-  'task.cpp',
-  'execution_trace.cpp',
-  'execution_trace_export.cpp',
-  'dsm_task_queue.cpp',
-  'runtime_dsm.cpp',
-  'task_scheduler.cpp',
   'pipeline_expr_eval.cpp',
-  'recursive/recursive_seen_set.cpp',
-  'recursive/recursive_iteration.cpp',
+  'plan_publication.cpp',
+  'runtime_memory_budget.cpp',
+  'task.cpp',
+  'task_scheduler.cpp',
   'recursive/recursive_executor.cpp',
+  'recursive/recursive_iteration.cpp',
+  'recursive/recursive_seen_set.cpp',
 )

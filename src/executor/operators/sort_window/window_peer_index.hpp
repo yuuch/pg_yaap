@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 /*
  * operators/sort_window/window_peer_index.hpp
  *
@@ -20,7 +22,7 @@ struct WindowPeerGroup {
 };
 
 struct WindowRunPeerInfo {
-	explicit WindowRunPeerInfo(MemoryContext mcxt)
+	explicit WindowRunPeerInfo(YaapMemoryContext mcxt)
 		: groups(PgMemoryContextAllocator<WindowPeerGroup>(mcxt)),
 		  row_to_group(PgMemoryContextAllocator<uint32_t>(mcxt))
 	{

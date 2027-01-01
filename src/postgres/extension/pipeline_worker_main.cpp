@@ -42,14 +42,15 @@ extern "C" {
 #include "common/exec_runtime_config.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
 #include "runtime/cancel.hpp"
+#include "host_adapter_init.h"
+#include "pg_runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
 #include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/plan_publication.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
-#include "runtime/runtime_dsm.hpp"
+#include "runtime/plan_publication.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "runtime/execution_trace.hpp"
 #include "runtime/task.hpp"
@@ -70,7 +71,7 @@ static inline bool
 WorkerShutdownRequested(PipelineSharedControl *ctl,
                         bool force_leader_probe = false)
 {
-	if (pg_atomic_read_u32(&ctl->shutdown_requested) != 0)
+	if (YaapAtomicRead(&ctl->shutdown_requested) != 0)
 		return true;
 	static uint32_t s_worker_poll_tick = 0;
 	if (force_leader_probe || ((++s_worker_poll_tick & 63u) == 0))
@@ -84,7 +85,7 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 	if (ctl == nullptr)
 		return;
 
-	pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
+	YaapAtomicWriteMembarrier(&ctl->shutdown_requested, 1u);
 	WakeProcessByPid(ctl->leader_pid);
 }
 
@@ -93,12 +94,12 @@ TryEnterWorkerEpoch(PipelineSharedControl *ctl, uint32_t target_epoch) noexcept
 {
 	/* Ordering invariant: publish membership BEFORE re-checking epoch_state
 	 * so the leader's IDLE store + workers_in_epoch == 0 barrier cannot miss us. */
-	pg_atomic_fetch_add_u32(&ctl->workers_in_epoch, 1);
+	YaapAtomicFetchAdd(&ctl->workers_in_epoch, 1);
 	if (WorkerShutdownRequested(ctl) ||
-	    pg_atomic_read_membarrier_u32(&ctl->epoch_state) !=
+	    YaapAtomicReadMembarrier(&ctl->epoch_state) !=
 	        EpochStateValue(target_epoch, EpochPhase::ACTIVE))
 	{
-		if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+		if (YaapAtomicSubFetch(&ctl->workers_in_epoch, 1) == 0)
 			WakeProcessByPid(ctl->leader_pid);
 		return false;
 	}
@@ -108,7 +109,7 @@ TryEnterWorkerEpoch(PipelineSharedControl *ctl, uint32_t target_epoch) noexcept
 static inline void
 LeaveWorkerEpoch(PipelineSharedControl *ctl) noexcept
 {
-	if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+	if (YaapAtomicSubFetch(&ctl->workers_in_epoch, 1) == 0)
 		WakeProcessByPid(ctl->leader_pid);
 }
 
@@ -150,7 +151,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
 	yaap::postgres::InvokePgKernelCall([&]() {
-		SharedFileSetAttach(&ctl->spill_fileset, seg);
+		SharedFileSetAttach(ctl->spill_fileset_ptr(), seg);
 	});
 	/* Keep local spill fileset registration POD-managed (no non-trivial RAII
 	 * destructor across the epoch PG_TRY/PG_RE_THROW boundary below). Outer
@@ -158,7 +159,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 	 * on any C++ exception or PG ereport(ERROR) exit path. */
 	if (bstate != nullptr)
 	{
-		buffer::YaapBufferRegisterLocalSpillFileSet(bstate, &ctl->spill_fileset);
+		buffer::YaapBufferRegisterLocalSpillFileSet(bstate, ctl->spill_fileset_ptr());
 		if (registered_bstate_out != nullptr)
 			*registered_bstate_out = bstate;
 	}
@@ -199,12 +200,12 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		queue->EnableSleepTracking();
 
 		/* A ready worker has a PGPROC and can run epochs as published. */
-		auto *ready_array = static_cast<pg_atomic_uint32 *>(
+		auto *ready_array = static_cast<YaapAtomicU32 *>(
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
 		if (worker_index >= ctl->num_workers) [[unlikely]]
 			YAAP_ERROR("pg_yaap worker index %d out of range (num_workers=%d)",
 			           worker_index, ctl->num_workers);
-		pg_atomic_write_membarrier_u32(&ready_array[worker_index], 1);
+		YaapAtomicWriteMembarrier(&ready_array[worker_index], 1);
 		SetLatch(&leader_proc->procLatch);
 
 		volatile uint32_t local_epoch = 0;
@@ -217,7 +218,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (WorkerShutdownRequested(ctl, /*force_leader_probe=*/true))
 					break;
-				const uint32_t st = pg_atomic_read_membarrier_u32(&ctl->epoch_state);
+				const uint32_t st = YaapAtomicReadMembarrier(&ctl->epoch_state);
 				if (EpochStateIsActive(st) && EpochStateEpoch(st) > local_epoch)
 				{
 					target_epoch = EpochStateEpoch(st);
@@ -274,12 +275,12 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					PipelineSharedControl *ctl;
 					bool PollAndShouldStop() const {
 						return WorkerShutdownRequested(ctl) ||
-						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state));
+						       !EpochStateIsActive(YaapAtomicReadMembarrier(&ctl->epoch_state));
 					}
 					bool PollWhileEmptyAndShouldStop() const {
 						return WorkerShutdownRequested(ctl, /*force_leader_probe=*/true) ||
-						       !EpochStateIsActive(pg_atomic_read_membarrier_u32(&ctl->epoch_state)) ||
-						       pg_atomic_read_membarrier_u32(&ctl->events_remaining) == 0;
+						       !EpochStateIsActive(YaapAtomicReadMembarrier(&ctl->epoch_state)) ||
+						       YaapAtomicReadMembarrier(&ctl->events_remaining) == 0;
 					}
 					bool OnPostmasterDeath() const {
 						proc_exit(1);
@@ -289,7 +290,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					bool IsCancelled() const { return WorkerShutdownRequested(ctl); }
 					void OnTaskCompleted() const {}
 					void OnTaskException() const {
-						pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
+						YaapAtomicWriteMembarrier(&ctl->shutdown_requested, 1u);
 						/* The control block goes away with this query: stop writing to it. */
 						yaap::core::decimal_special::Detach();
 						WakeProcessByPid(ctl->leader_pid);
@@ -320,7 +321,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				/* Publish shutdown_requested BEFORE decrementing workers_in_epoch so a
 				 * leader waiting at the epoch-drain barrier observes the failure before
 				 * seeing workers_in_epoch == 0. */
-				pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
+				YaapAtomicWriteMembarrier(&ctl->shutdown_requested, 1u);
 				if (in_epoch)
 				{
 					in_epoch = false;
@@ -376,6 +377,7 @@ extern "C" PGDLLEXPORT void
 pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
 {
     (void) parallel_seg;
+    pg_yaap_init_host_adapter();
     yaap::postgres::RegisterPgChunkAllocator();
     dsm_handle handle = *static_cast<dsm_handle *>(shm_toc_lookup(parallel_toc, kRuntimeDsmTocKey, false));
     dsm_segment *seg = dsm_attach(handle);

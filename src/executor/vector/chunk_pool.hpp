@@ -3,10 +3,11 @@
 #include <cstdint>
 #include <memory>
 
-#include "vector/pipeline_chunk.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
 #include "common/pipeline_types.hpp"
-#include "postgres/compat/pg_chunk_allocator.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/yaap_atomics.hpp"
+#include "vector/pipeline_chunk.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -23,7 +24,7 @@ struct ChunkLease
 /*
  * Worker-local chunk & slab pool for DataChunk 2.0.
  *
- * Captures the worker's execution MemoryContext at construction time inside
+ * Captures the worker's execution memory context at construction time inside
  * `pool_` so every VectorBufferPool slab allocated during pipeline execution
  * lives in the worker's long-lived context rather than transient per-batch
  * child contexts. `Release()` invokes `reset_pool_lease()` so active columns
@@ -33,10 +34,10 @@ struct ChunkLease
 class LocalChunkPool
 {
 public:
-	explicit LocalChunkPool(MemoryContext mcxt)
-		: mcxt_(mcxt != nullptr ? mcxt : CurrentMemoryContext),
+	explicit LocalChunkPool(YaapMemoryContext mcxt)
+		: mcxt_(mcxt != nullptr ? mcxt : YaapCurrentMemoryContext()),
 		  pool_(::yaap::core::VectorBufferPoolPtr::Create(
-		      ::yaap::core::ChunkMemoryResource::FromOps(&::yaap::postgres::PgChunkAllocatorOps(), mcxt_))),
+		      ::yaap::core::ChunkMemoryResource::FromOps(::yaap::core::GetDefaultChunkAllocatorOps(), mcxt_))),
 		  chunks_(PgMemoryContextAllocator<std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>>(mcxt_)),
 		  generations_(PgMemoryContextAllocator<uint32_t>(mcxt_)),
 		  free_slots_(PgMemoryContextAllocator<uint32_t>(mcxt_)),
@@ -48,7 +49,7 @@ public:
 	{
 		if (!pool_)
 			pool_ = ::yaap::core::VectorBufferPoolPtr::Create(
-			    ::yaap::core::ChunkMemoryResource::FromOps(&::yaap::postgres::PgChunkAllocatorOps(), mcxt_));
+			    ::yaap::core::ChunkMemoryResource::FromOps(::yaap::core::GetDefaultChunkAllocatorOps(), mcxt_));
 		return pool_.get();
 	}
 
@@ -67,8 +68,8 @@ public:
 			slot = free_slots_.back();
 			free_slots_.pop_back();
 		}
-		Assert(slot < chunks_.size());
-		Assert(leased_[slot] == 0);
+		YAAP_ASSERT(slot < chunks_.size());
+		YAAP_ASSERT(leased_[slot] == 0);
 		leased_[slot] = 1;
 		return ChunkLease{chunks_[slot].get(), slot, generations_[slot]};
 	}
@@ -80,7 +81,7 @@ public:
 		if (lease->slot >= chunks_.size() || leased_[lease->slot] == 0 ||
 			generations_[lease->slot] != lease->generation ||
 			chunks_[lease->slot].get() != lease->chunk)
-			YAAP_ERROR("pg_yaap: invalid local chunk lease");
+			YaapThrowInternalError("pg_yaap: invalid local chunk lease");
 		chunks_[lease->slot]->reset_pool_lease();
 		leased_[lease->slot] = 0;
 		++generations_[lease->slot];
@@ -104,7 +105,7 @@ public:
 	uint32_t Size() const { return static_cast<uint32_t>(chunks_.size()); }
 
 private:
-	MemoryContext mcxt_;
+	YaapMemoryContext mcxt_;
 	::yaap::core::VectorBufferPoolPtr pool_;
 	PgVector<std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>> chunks_;
 	PgVector<uint32_t> generations_;

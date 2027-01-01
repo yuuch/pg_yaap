@@ -1,10 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -19,7 +16,7 @@ struct OpDescriptor;
 
 struct LimitSharedPayload
 {
-	pg_atomic_uint64 claimed_rows;
+	YaapAtomicU64 claimed_rows;
 };
 
 class LimitOperatorState final : public OperatorState {
@@ -35,7 +32,7 @@ class ExecLimit final : public ExecOperator {
 public:
 	ExecLimit(uint64_t limit_count,
 	              uint64_t limit_offset,
-	              dsa_pointer shared_payload_dp = InvalidDsaPointer,
+	              YaapShmemPtr shared_payload_dp = kInvalidShmemPtr,
 	              LimitMode limit_mode = LimitMode::STATIC,
 	              uint16_t limit_param_slot = UINT16_MAX,
 	              uint16_t offset_param_slot = UINT16_MAX)
@@ -69,7 +66,7 @@ public:
 	uint16_t limit_param_slot() const { return limit_param_slot_; }
 	uint16_t offset_param_slot() const { return offset_param_slot_; }
 	LimitMode limit_mode() const { return limit_mode_; }
-	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr shared_payload_dp() const { return shared_payload_dp_; }
 
 private:
 	uint64_t limit_count_;
@@ -77,7 +74,7 @@ private:
 	uint16_t limit_param_slot_;
 	uint16_t offset_param_slot_;
 	LimitMode limit_mode_;
-	dsa_pointer shared_payload_dp_;
+	YaapShmemPtr shared_payload_dp_;
 };
 
 }  /* namespace pipeline */

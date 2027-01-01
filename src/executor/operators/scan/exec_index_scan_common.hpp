@@ -102,11 +102,11 @@ TryAttachScanJitDeformer(const ExecCtx &ctx,
 				deformer.set_jit_batch_func(batch_fn);
 			if (ctx.control != nullptr)
 			{
-				pg_atomic_fetch_add_u32(&ctx.control->jit_compiled_count, 1);
+				YaapAtomicFetchAdd(&ctx.control->jit_compiled_count, 1);
 				if (cache_hit)
-					pg_atomic_fetch_add_u32(&ctx.control->jit_cache_hit_count, 1);
+					YaapAtomicFetchAdd(&ctx.control->jit_cache_hit_count, 1);
 				else if (compile_ns > 0)
-					pg_atomic_fetch_add_u64(&ctx.control->jit_compile_ns, compile_ns);
+					YaapAtomicFetchAdd(&ctx.control->jit_compile_ns, compile_ns);
 			}
 		}
 		else
@@ -120,7 +120,7 @@ TryAttachScanJitDeformer(const ExecCtx &ctx,
 	if (!compiled)
 	{
 		if (ctx.control != nullptr)
-			pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
+			YaapAtomicFetchAdd(&ctx.control->generic_deform_count, 1);
 		if (mode == YAAP_JIT_REQUIRED)
 		{
 			const char *detail = (reason != nullptr && reason[0] != '\0')
@@ -659,7 +659,7 @@ MaterializeIndexScanKeys(const void *plan_image_base,
 #ifndef PG_YAAP_ACTIVE_SCAN_RUNTIME_FILTER_DEFINED
 #define PG_YAAP_ACTIVE_SCAN_RUNTIME_FILTER_DEFINED
 struct ActiveScanRuntimeFilter {
-	const pg_atomic_uint64  *words = nullptr;
+	const YaapAtomicU64  *words = nullptr;
 	uint32_t                 word_mask = 0;
 	int64_t                  min_val = 0;
 	int64_t                  max_val = 0;
@@ -742,7 +742,7 @@ BindActiveRuntimeFilters(dsa_area *dsa,
 			continue;
 		const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
 			dsa_get_address(dsa, rf_desc.filter_dp));
-		if (rf == nullptr || pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&rf->ready)) == 0)
+		if (rf == nullptr || YaapAtomicRead(&rf->ready) == 0)
 			continue;
 		pg_read_barrier();
 		if (rf->empty_build != 0)
@@ -807,7 +807,7 @@ BindActiveRuntimeFilters(dsa_area *dsa,
 		af.has_minmax = (rf->has_minmax != 0);
 		af.bloom_usable = (rf->bloom_usable != 0 && DsaPointerIsValid(rf->words_dp));
 		af.words = af.bloom_usable
-			? static_cast<const pg_atomic_uint64 *>(dsa_get_address(dsa, rf->words_dp))
+			? static_cast<const YaapAtomicU64 *>(dsa_get_address(dsa, rf->words_dp))
 			: nullptr;
 		af.word_mask = rf->word_mask;
 	}

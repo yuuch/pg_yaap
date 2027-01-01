@@ -1,10 +1,5 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-}
-
 #include <cstdint>
 #include <memory>
 

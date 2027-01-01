@@ -44,7 +44,7 @@ jobs:
         echo "Changed files vs origin/${BASE_REF}:"
         echo "${CHANGED_FILES}"
 
-        COMPAT_REGEX='^(src/postgres/|src/executor/|tests/|meson\.build$|meson_options\.txt$|src/meson\.build$|scripts/check_layer_deps\.sh$|scripts/run_integration_tests\.py$|scripts/report_rq_issues\.py$|scripts/report_sqlsmith_issues\.py$|\.github/workflows/pg_yaap-ci\.yml$)'
+        COMPAT_REGEX='^(src/postgres/|src/executor/|tests/|meson\.build$|meson_options\.txt$|src/meson\.build$|scripts/check_layer_deps\.sh$|scripts/check_pg_boundary_ratchet\.py$|scripts/pg_boundary_ratchet\.json$|scripts/run_integration_tests\.py$|scripts/report_rq_issues\.py$|scripts/report_sqlsmith_issues\.py$|\.github/workflows/pg_yaap-ci\.yml$)'
 
         if printf '%s\n' "${CHANGED_FILES}" | grep -qE "${COMPAT_REGEX}"; then
           echo "Matched PG-host/build/CI paths:"
@@ -55,6 +55,73 @@ jobs:
           echo "run_compat=false" >> "$GITHUB_OUTPUT"
         fi
         echo 'compat_majors=["15","18"]' >> "$GITHUB_OUTPUT"
+
+  standalone-no-pg-guardrails:
+    name: Standalone PG-Free Build & Boundary Ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Enforce zero-PostgreSQL environment and install pure C++ toolchain
+      run: |
+        set -euo pipefail
+        sudo systemctl stop postgresql >/dev/null 2>&1 || true
+        sudo apt-get purge -y 'postgresql*' 'libpq*' >/dev/null 2>&1 || true
+        sudo rm -rf /usr/include/postgresql /usr/lib/postgresql /usr/share/postgresql
+        if command -v pg_config >/dev/null 2>&1 || test -d /usr/include/postgresql; then
+          echo "PostgreSQL headers or pg_config still present in standalone-no-pg runner!" >&2
+          exit 1
+        fi
+
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        for attempt in 1 2 3; do
+          sudo apt-get update && break
+          [ "$attempt" = 3 ] && exit 1
+          sleep 5
+        done
+        sudo apt-get install -y \
+          build-essential \
+          meson \
+          ninja-build \
+          ripgrep \
+          python3
+
+        ! command -v pg_config
+        ! test -d /usr/include/postgresql
+
+    - name: Run layer dependency, host-boundary ratchet, and PR monotonic diff checks
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        ALLOW_BOUNDARY_EXPANSION: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-boundary-expansion') }}
+      run: |
+        set -euo pipefail
+        ./scripts/check_layer_deps.sh
+        if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+          EXTRA_ARGS=()
+          if [[ "${ALLOW_BOUNDARY_EXPANSION}" == "true" ]]; then
+            EXTRA_ARGS+=(--allow-expansion)
+          fi
+          python3 scripts/check_pg_boundary_ratchet.py \
+            --diff-base "origin/${BASE_REF}" \
+            "${EXTRA_ARGS[@]}"
+        fi
+
+    - name: Build & test standalone engine targets with zero PostgreSQL headers
+      run: |
+        set -euo pipefail
+        meson setup build-standalone \
+          -Dstandalone_no_pg=true \
+          -Dbuildtype=release \
+          -Ddebug=true \
+          -Dwerror=true
+        ninja -C build-standalone
+        meson test -C build-standalone --print-errorlogs
+        python3 scripts/run_integration_tests.py --suite unit
 
   build-llvm:
     runs-on: ubuntu-24.04

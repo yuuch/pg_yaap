@@ -1,10 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <memory>
 
@@ -16,29 +13,29 @@ namespace pipeline {
 
 /* Immutable, budgeted query-lifetime spool. Each source has an independent reader. */
 struct MaterializeShared {
-	pg_atomic_uint64 chains_head;
-	pg_atomic_uint32 remaining_consumers;
+	YaapAtomicU64 chains_head;
+	YaapAtomicU32 remaining_consumers;
 	uint32_t         retain_until_query_end;
-	dsa_pointer      arena_dp;
-	pg_atomic_uint64 total_rows;
+	YaapShmemPtr      arena_dp;
+	YaapAtomicU64 total_rows;
 };
 
 struct MaterializeScanShared {
-	pg_atomic_uint32 next_chain;
+	YaapAtomicU32 next_chain;
 };
 
-dsa_pointer CreateMaterializeShared(dsa_area *dsa);
-dsa_pointer CreateMaterializeScan(dsa_area *dsa);
-void RetireMaterializeShared(ExecCtx &ctx, dsa_pointer payload_dp);
-void FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp);
-void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_pointer src_payload_dp);
+YaapShmemPtr CreateMaterializeShared(YaapShmemArea *dsa);
+YaapShmemPtr CreateMaterializeScan(YaapShmemArea *dsa);
+void RetireMaterializeShared(ExecCtx &ctx, YaapShmemPtr payload_dp);
+void FreeMaterializeChainNodesOnly(YaapShmemArea *dsa, YaapShmemPtr payload_dp);
+void AppendMaterializeChainsCopy(YaapShmemArea *dsa, YaapShmemPtr dst_payload_dp, YaapShmemPtr src_payload_dp);
 
 class ExecMaterialize final : public ExecOperator {
 public:
 	ExecMaterialize(const TupleDataLayout *layout,
-	                dsa_pointer layout_dp,
-	                dsa_pointer payload,
-	                dsa_pointer scan = InvalidDsaPointer,
+	                YaapShmemPtr layout_dp,
+	                YaapShmemPtr payload,
+	                YaapShmemPtr scan = kInvalidShmemPtr,
 	                bool sink_only = false)
 		: ExecOperator(ExecOperatorType::MATERIALIZE)
 		, layout(layout)
@@ -67,9 +64,9 @@ public:
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer            layout_dp;
-	dsa_pointer            payload_dp;
-	dsa_pointer            scan_dp;
+	YaapShmemPtr            layout_dp;
+	YaapShmemPtr            payload_dp;
+	YaapShmemPtr            scan_dp;
 
 	bool sink_only() const { return sink_only_; }
 

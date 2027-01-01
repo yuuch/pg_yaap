@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 /*
  * operators/aggregate/hash_aggregate_fast_paths.hpp
  *
@@ -27,7 +29,7 @@ uint32_t RequiredHeapBytesForChunkRows(const TupleDataLayout *layout,
                                        uint16_t count);
 
 TupleDataCollection *EnsureGlobalPartitionTdcCapacity(ExecCtx &ctx,
-                                                      dsa_pointer layout_dp,
+                                                      YaapShmemPtr layout_dp,
                                                       const TupleDataLayout *layout,
                                                       HashAggPartition &part,
                                                       const PipelineChunk &chunk,
@@ -41,7 +43,7 @@ TupleDataCollection *EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
                                                      uint32_t part_idx,
                                                      HashAggPartition &part,
                                                      const TupleDataLayout *layout,
-                                                     dsa_pointer layout_dp,
+                                                     YaapShmemPtr layout_dp,
                                                      const PipelineChunk &chunk,
                                                      const uint16_t *row_indices,
                                                      uint16_t count,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 /*
  * operators/sort_window/window_topk.hpp
  *
@@ -31,7 +33,7 @@ void FlushLocalTopKBufferToWriter(ExecCtx &ctx,
                                   const WindowGlobalSinkState &global,
                                   WindowLocalSinkState &local,
                                   uint32_t part,
-                                  dsa_pointer arena_dp,
+                                  YaapShmemPtr arena_dp,
                                   buffer::YaapBufferSharedState *budget);
 
 }  // namespace pg_yaap::pipeline::window_detail

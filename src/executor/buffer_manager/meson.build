@@ -6,4 +6,4 @@ yaap_test_buffer_manager_srcs = files(
   'yaap_spill_store.cpp',
 )
 
-pg_yaap_sources += yaap_test_buffer_manager_srcs
+yaap_executor_storage_sources += yaap_test_buffer_manager_srcs

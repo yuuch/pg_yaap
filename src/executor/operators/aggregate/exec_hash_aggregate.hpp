@@ -1,9 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/memory.hpp"
 
 #include <array>
 #include <unordered_set>
@@ -25,28 +23,28 @@ struct OpDescriptor;
 
 class HashAggGlobalSinkState final : public GlobalSinkState {
 public:
-	explicit HashAggGlobalSinkState(MemoryContext mcxt)
+	explicit HashAggGlobalSinkState(YaapMemoryContext mcxt)
 		: distinct_agg_indices(PgMemoryContextAllocator<uint16_t>(mcxt)),
 		  distinct_partitions_list(PgMemoryContextAllocator<HashAggPartition *>(mcxt)),
 		  distinct_layouts(PgMemoryContextAllocator<const TupleDataLayout *>(mcxt)),
-		  distinct_layout_dps(PgMemoryContextAllocator<dsa_pointer>(mcxt))
+		  distinct_layout_dps(PgMemoryContextAllocator<YaapShmemPtr>(mcxt))
 	{
 	}
 
-	dsa_area              *dsa = nullptr;
-	dsa_pointer            layout_dp = InvalidDsaPointer;
+	YaapShmemArea              *dsa = nullptr;
+	YaapShmemPtr            layout_dp = kInvalidShmemPtr;
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
+	YaapShmemPtr            shared_payload_dp = kInvalidShmemPtr;
 	HashAggSharedPayload  *payload = nullptr;
 	HashAggPartition      *partitions = nullptr;
 	HashAggPartition      *distinct_partitions = nullptr;
 	const TupleDataLayout *distinct_layout = nullptr;
-	dsa_pointer            distinct_layout_dp = InvalidDsaPointer;
+	YaapShmemPtr            distinct_layout_dp = kInvalidShmemPtr;
 	uint16_t                   distinct_agg_count = 0;
 	PgVector<uint16_t>         distinct_agg_indices;
 	PgVector<HashAggPartition *> distinct_partitions_list;
 	PgVector<const TupleDataLayout *> distinct_layouts;
-	PgVector<dsa_pointer>      distinct_layout_dps;
+	PgVector<YaapShmemPtr>      distinct_layout_dps;
 	uint32_t               partition_count = 0;
 	uint32_t               max_groups = 256;
 	bool                   finalized = false;
@@ -63,7 +61,7 @@ public:
 
 class HashAggLocalSinkState final : public LocalSinkState {
 public:
-	explicit HashAggLocalSinkState(MemoryContext mcxt)
+	explicit HashAggLocalSinkState(YaapMemoryContext mcxt)
 		: segmented_writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
 		  distinct_agg_indices(PgMemoryContextAllocator<uint16_t>(mcxt)),
 		  topn_distinct_heap(PgMemoryContextAllocator<uint64_t>(mcxt)),
@@ -75,11 +73,11 @@ public:
 	/* Per-worker local sink state is partition-major; the runtime still owns a
 	 * single LocalSinkState object, but HashAgg routes each row to one local
 	 * radix partition before dedupe/update. */
-	dsa_pointer          local_partitions_dp = InvalidDsaPointer;
+	YaapShmemPtr          local_partitions_dp = kInvalidShmemPtr;
 	HashAggPartition    *local_partitions = nullptr;
 	PgVector<buffer::YaapSegmentedTdc> segmented_writers;
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer          layout_dp = InvalidDsaPointer;
+	YaapShmemPtr          layout_dp = kInvalidShmemPtr;
 	uint32_t             partition_count = 0;
 	uint32_t             partition_mask = 0;
 	uint32_t             partition_shift = 64;
@@ -91,9 +89,9 @@ public:
 	uint16_t             distinct_agg_idx = UINT16_MAX;
 	uint16_t             distinct_agg_count = 0;
 	PgVector<uint16_t>   distinct_agg_indices;
-	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
+	YaapShmemPtr          distinct_layout_dp = kInvalidShmemPtr;
 	const TupleDataLayout *distinct_layout = nullptr;
-	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
+	YaapShmemPtr          distinct_partitions_dp = kInvalidShmemPtr;
 	HashAggPartition    *distinct_partitions = nullptr;
 	uint64_t             spill_seq = 0;
 	/* Worker-level adaptive pre-aggregation phase (summarizes per-partition
@@ -111,7 +109,7 @@ public:
 	uint64_t                  frozen_probe_count = 0;
 	uint64_t                  frozen_hit_count = 0;
 	HashAggLocalAdaptiveState local_aht_state = HashAggLocalAdaptiveState::UNDECIDED;
-	dsa_pointer          bypass_slab_dp = InvalidDsaPointer;
+	YaapShmemPtr          bypass_slab_dp = kInvalidShmemPtr;
 	uint8_t             *bypass_slab_base = nullptr;
 	uint32_t             bypass_slab_offset = 0;
 	uint32_t             bypass_slab_capacity = 0;
@@ -145,11 +143,11 @@ public:
 		reload_mcxt.Reset();
 	}
 
-	yaap::postgres::ScopedMemoryContext reload_mcxt;
+	ScopedHostMemoryContext reload_mcxt;
 	bool initialized = false;
 	uint32_t source_partition = UINT32_MAX;
 	uint32_t source_cursor = 0;
-	dsa_pointer source_segment_desc_dp = InvalidDsaPointer;
+	YaapShmemPtr source_segment_desc_dp = kInvalidShmemPtr;
 	TupleDataCollection *reloaded_tdc = nullptr;
 };
 
@@ -162,8 +160,8 @@ public:
 class ExecHashAggregate : public ExecOperator {
 public:
 	ExecHashAggregate(const TupleDataLayout *layout,
-	                      dsa_pointer layout_dp,
-	                      dsa_pointer shared_payload_dp,
+	                      YaapShmemPtr layout_dp,
+	                      YaapShmemPtr shared_payload_dp,
 	                      uint32_t max_groups = 256)
 		: ExecOperator(ExecOperatorType::HASH_AGGREGATE)
 		, layout_(layout)
@@ -197,19 +195,19 @@ public:
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout             *layout() const { return layout_; }
-	dsa_pointer                        layout_dp() const { return layout_dp_; }
-	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr                        layout_dp() const { return layout_dp_; }
+	YaapShmemPtr                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_groups() const { return max_groups_; }
 	void AttachTopNFilter(const HashAggTopNFilterSpec &tf) { topn_filter_ = tf; }
 	const HashAggTopNFilterSpec       &topn_filter() const { return topn_filter_; }
 
 private:
-	dsa_pointer ResolveSharedPayloadDp() const;
+	YaapShmemPtr ResolveSharedPayloadDp() const;
 	void ReleaseHashAggSharedResources(ExecCtx &ctx);
 
 	const TupleDataLayout *layout_ = nullptr;
-	dsa_pointer            layout_dp_;
-	dsa_pointer            shared_payload_dp_;
+	YaapShmemPtr            layout_dp_;
+	YaapShmemPtr            shared_payload_dp_;
 	uint32_t               max_groups_;
 	HashAggTopNFilterSpec  topn_filter_{};
 };

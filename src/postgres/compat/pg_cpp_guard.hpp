@@ -22,6 +22,7 @@ extern "C" {
 }
 
 #include "eval/eval_batch.hpp"
+#include "util/sql_state_error.hpp"
 
 #include <cstdarg>
 #include <cstdio>
@@ -34,6 +35,26 @@ extern "C" {
 #include <utility>
 
 namespace yaap::postgres {
+
+static_assert(::yaap::core::sql_state::kInternalError == ERRCODE_INTERNAL_ERROR);
+static_assert(::yaap::core::sql_state::kDataCorrupted == ERRCODE_DATA_CORRUPTED);
+static_assert(::yaap::core::sql_state::kFeatureNotSupported == ERRCODE_FEATURE_NOT_SUPPORTED);
+static_assert(::yaap::core::sql_state::kCardinalityViolation == ERRCODE_CARDINALITY_VIOLATION);
+static_assert(::yaap::core::sql_state::kNumericValueOutOfRange == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
+static_assert(::yaap::core::sql_state::kDivisionByZero == ERRCODE_DIVISION_BY_ZERO);
+static_assert(::yaap::core::sql_state::kInvalidArgumentForNtile == ERRCODE_INVALID_ARGUMENT_FOR_NTILE);
+static_assert(::yaap::core::sql_state::kInvalidArgumentForNthValue == ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE);
+static_assert(::yaap::core::sql_state::kInvalidParameterValue == ERRCODE_INVALID_PARAMETER_VALUE);
+static_assert(::yaap::core::sql_state::kInvalidRowCountInLimit == ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
+static_assert(::yaap::core::sql_state::kInvalidRowCountInOffset == ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+static_assert(::yaap::core::sql_state::kInvalidEscapeSequence == ERRCODE_INVALID_ESCAPE_SEQUENCE);
+static_assert(::yaap::core::sql_state::kInvalidTextRepresentation == ERRCODE_INVALID_TEXT_REPRESENTATION);
+static_assert(::yaap::core::sql_state::kDiskFull == ERRCODE_DISK_FULL);
+static_assert(::yaap::core::sql_state::kOutOfMemory == ERRCODE_OUT_OF_MEMORY);
+static_assert(::yaap::core::sql_state::kConfigurationLimitExceeded == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+static_assert(::yaap::core::sql_state::kProgramLimitExceeded == ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+static_assert(::yaap::core::sql_state::kQueryCanceled == ERRCODE_QUERY_CANCELED);
+static_assert(::yaap::core::sql_state::kIoError == ERRCODE_IO_ERROR);
 
 /*
  * Captures the current PG error into a tiny dedicated child MemoryContext of
@@ -118,50 +139,30 @@ FreeCapturedErrorDataNoThrow(ErrorData *ed) noexcept
 
 /*
  * Lightweight C++ exception for raising PostgreSQL errors from C++ frames
- * holding non-trivial destructors (AGENTS.md §7(a)). Caught by
+ * holding non-trivial destructors (AGENTS.md §7(a)). Shared across Core,
+ * Executor (`pg_yaap::YaapExecError`), and Postgres glue, and caught by
  * InvokeWithCppToPgBridge AFTER all C++ locals have cleanly unwound.
  */
-class YaapPgError : public std::exception {
-public:
-	YaapPgError(int sqlstate, const char *msg,
-				const char *detail = nullptr,
-				const char *hint = nullptr) noexcept
-		: sqlstate_(sqlstate != 0 ? sqlstate : ERRCODE_INTERNAL_ERROR)
-	{
-		if (msg != nullptr)
-			std::snprintf(msg_, sizeof(msg_), "%s", msg);
-		else
-			msg_[0] = '\0';
-		if (detail != nullptr)
-			std::snprintf(detail_, sizeof(detail_), "%s", detail);
-		else
-			detail_[0] = '\0';
-		if (hint != nullptr)
-			std::snprintf(hint_, sizeof(hint_), "%s", hint);
-		else
-			hint_[0] = '\0';
-	}
-
-	int sqlstate() const noexcept { return sqlstate_; }
-	const char *what() const noexcept override { return msg_; }
-	const char *detail() const noexcept { return detail_; }
-	const char *hint() const noexcept { return hint_; }
-
-private:
-	int sqlstate_;
-	char msg_[2048];
-	char detail_[1024];
-	char hint_[512];
-};
+using YaapPgError = ::yaap::core::HostSqlError;
 
 /*
  * Wraps a PostgreSQL ErrorData captured from PG_CATCH() in a dedicated child
  * context of TopMemoryContext so C++ stack frames unwind cleanly before
- * re-throwing to PostgreSQL.
+ * re-throwing to PostgreSQL. Derives from HostSqlError so standalone executor
+ * catch/rethrow handlers treat host kernel errors and YaapExecError uniformly,
+ * while InvokeWithCppToPgBridge catches PgKernelErrorException first to
+ * rethrow the original ErrorData verbatim.
  */
-class PgKernelErrorException : public std::exception {
+class PgKernelErrorException : public ::yaap::core::HostSqlError {
 public:
 	explicit PgKernelErrorException(ErrorData *top_mcxt_edata)
+		: ::yaap::core::HostSqlError(
+			  (top_mcxt_edata != nullptr && top_mcxt_edata->sqlerrcode != 0)
+				  ? top_mcxt_edata->sqlerrcode
+				  : ERRCODE_INTERNAL_ERROR,
+			  (top_mcxt_edata != nullptr && top_mcxt_edata->message != nullptr)
+				  ? top_mcxt_edata->message
+				  : "PostgreSQL kernel error")
 	{
 		if (top_mcxt_edata == nullptr)
 			return;
@@ -171,11 +172,11 @@ public:
 		}
 		catch (const std::bad_alloc &)
 		{
-			const int sqlstate = (top_mcxt_edata->sqlerrcode != 0)
+			const int code = (top_mcxt_edata->sqlerrcode != 0)
 				? top_mcxt_edata->sqlerrcode
 				: ERRCODE_OUT_OF_MEMORY;
 			FreeCapturedErrorDataNoThrow(top_mcxt_edata);
-			throw YaapPgError(sqlstate,
+			throw YaapPgError(code,
 				"pg_yaap: out of memory while capturing PostgreSQL error");
 		}
 	}
@@ -184,7 +185,12 @@ public:
 	{
 		if (holder_ && holder_->edata != nullptr && holder_->edata->message != nullptr)
 			return holder_->edata->message;
-		return "PostgreSQL kernel error";
+		return ::yaap::core::HostSqlError::what();
+	}
+
+	int sqlstate() const noexcept override
+	{
+		return sqlerrcode();
 	}
 
 	int sqlerrcode() const noexcept

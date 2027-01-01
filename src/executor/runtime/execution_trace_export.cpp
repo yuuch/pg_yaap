@@ -1,26 +1,17 @@
 #include "runtime/execution_trace.hpp"
 
-extern "C" {
-#include "miscadmin.h"
-#include "storage/fd.h"
-#include "utils/elog.h"
-#include "utils/memutils.h"
-}
-
-#include "common/exec_runtime_config.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
+#include "common/exec_host_runtime.hpp"
+#include "common/exec_runtime_config.hpp"
 #include "common/memory.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/yaap_atomics.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
@@ -286,20 +277,20 @@ OpKindShortName(OpKind kind) noexcept
 
 static void
 FormatPipelineDesc(PipelineSharedControl *control,
-                   dsa_area *dsa,
+                   YaapShmemArea *dsa,
                    uint32_t pipeline_id,
                    char *out,
                    size_t out_size) noexcept
 {
 	if (control == nullptr || dsa == nullptr ||
-		!DsaPointerIsValid(control->plan_image_root) ||
+		!ShmemPtrIsValid(control->plan_image_root) ||
 		control->plan_image_bytes < sizeof(CompiledPlanHeader))
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
 		return;
 	}
 	const auto *raw_base = static_cast<const uint8_t *>(
-		dsa_get_address(dsa, control->plan_image_root));
+		YaapShmemGetAddress(dsa, control->plan_image_root));
 	if (raw_base == nullptr)
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
@@ -482,13 +473,6 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 		}
 	}
 
-	/*
-	 * Count only top-level OUTPUT_EMIT intervals (those not enclosed inside a
-	 * TASK_EXECUTE on the same slot) so EmitChunkDirect / poll_leader_hook
-	 * drains are never double-counted with TASK_EXECUTE CPU, while standalone
-	 * leader ring drains on either Slot 0 or a leader-participating Worker slot
-	 * are always included.
-	 */
 	for (uint64_t eidx : emit_indices)
 	{
 		const YaapTraceEvent &em = events[eidx];
@@ -515,12 +499,6 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 	if (task_indices.empty())
 		return;
 
-	/*
-	 * Sort wait intervals by (start asc, duration desc, event_idx desc) so any
-	 * enclosing outer wait always precedes its nested inner waits—even when
-	 * outer and inner land on the exact same coarse clock tick (identical start
-	 * and duration), where the outer wait finishes later (larger event_idx).
-	 */
 	std::sort(all_waits.begin(), all_waits.end(),
 	          [](const WaitInterval &a, const WaitInterval &b) {
 		          if (a.start_ns != b.start_ns)
@@ -561,7 +539,6 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 		ps.task_wall_ns += w_t;
 		ps.task_cpu_ns += c_t;
 
-		/* Collect all wait intervals contained within [s_t, e_t]. */
 		task_waits.clear();
 		auto it = std::lower_bound(all_waits.begin(), all_waits.end(), s_t,
 		                           [](const WaitInterval &wi, uint64_t val) {
@@ -579,10 +556,6 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 			}
 		}
 
-		/*
-		 * Build nesting tree on a stack to subtract child wait durations from
-		 * their immediate enclosing parent wait (offline exclusive attribution).
-		 */
 		parent_stack.clear();
 		for (size_t i = 0; i < task_waits.size(); ++i)
 		{
@@ -629,7 +602,6 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 		}
 		else
 		{
-			/* Cap minor outer-vs-inner clock skew to preserve exact wall-time sum invariant. */
 			uint64_t remaining = off_cpu_budget;
 			for (size_t k = 0; k < kWaitKindCount && remaining > 0; ++k)
 			{
@@ -865,7 +837,7 @@ EmitChromeEvent(BufferedFdWriter &w,
 
 bool
 YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
-                             dsa_area *dsa,
+                             YaapShmemArea *dsa,
                              bool query_succeeded,
                              int fd,
                              YaapTraceExportSummary *summary_out)
@@ -879,7 +851,7 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 		return false;
 
 	/* Acquire all prior worker writes after OS worker-exit synchronization. */
-	pg_read_barrier();
+	YaapReadBarrier();
 
 	const uint64_t export_begin_ns = YaapTraceNow();
 	const uint64_t query_duration_ns = RelativeNs(export_begin_ns, shared->origin_ns);
@@ -903,8 +875,8 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 	{
 		YaapTraceBufferHeader *hdr = YaapTraceResolveBufferHeader(shared, dsa, slot);
 		const uint64_t count = std::min<uint64_t>(
-			pg_atomic_read_u64(&hdr->event_count), hdr->capacity);
-		const uint64_t dropped = pg_atomic_read_u64(&hdr->dropped_count);
+			YaapAtomicRead(&hdr->event_count), hdr->capacity);
+		const uint64_t dropped = YaapAtomicRead(&hdr->dropped_count);
 		total_events += count;
 		dropped_events += dropped;
 		if (hdr->cpu_clock_available != 0)
@@ -953,7 +925,6 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 
 	const bool complete = query_succeeded && dropped_events == 0 && abnormal_processes == 0;
 
-	/* Detect whether leader_participates shares OS PID between Slot 0 and a Worker slot. */
 	int32_t leader_display_pid = !proc_stats.empty() ? proc_stats[0].os_pid : shared->leader_pid;
 	int32_t leader_shared_worker_id = LEADER_WORKER_INDEX;
 	for (uint32_t slot = 1; slot < shared->num_slots; ++slot)
@@ -1148,12 +1119,12 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 		}
 	}
 
-	/* 3. Stream all recorded events directly from each process's DSA buffer. */
+	/* 3. Stream all recorded events directly from each process's shared-memory buffer. */
 	for (uint32_t slot = 0; slot < shared->num_slots && w.Ok(); ++slot)
 	{
 		YaapTraceBufferHeader *hdr = YaapTraceResolveBufferHeader(shared, dsa, slot);
 		const uint64_t count = std::min<uint64_t>(
-			pg_atomic_read_u64(&hdr->event_count), hdr->capacity);
+			YaapAtomicRead(&hdr->event_count), hdr->capacity);
 		if (count == 0)
 			continue;
 
@@ -1188,12 +1159,11 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 
 YaapTraceExportSummary
 YaapTraceCollectAndExport(PipelineSharedControl *control,
-                          dsa_area *dsa,
+                          YaapShmemArea *dsa,
                           bool query_succeeded)
 {
 	YaapTraceExportSummary summary{};
 
-	/* Always detach leader before collecting so leader header state is finalized. */
 	YaapTraceDetachProcess(!query_succeeded);
 
 	YaapTraceSharedHeader *shared = YaapTraceResolveSharedHeader(control, dsa);
@@ -1201,11 +1171,6 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 		return summary;
 	shared->reported = 1;
 
-	/*
-	 * If leader_participates aborted while attached to a Worker slot, Slot 0
-	 * was still ACTIVE from before the slot switch. Finalize Slot 0 so it does
-	 * not remain dangling ACTIVE.
-	 */
 	if (shared->num_slots > 0)
 	{
 		YaapTraceBufferHeader *slot0 = YaapTraceResolveBufferHeader(shared, dsa, 0);
@@ -1214,33 +1179,36 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 		{
 			slot0->state = static_cast<uint32_t>(
 				query_succeeded ? YaapTraceBufferState::FINALIZED : YaapTraceBufferState::ABORTED);
-			pg_write_barrier();
+			YaapWriteBarrier();
 		}
 	}
 
-	MemoryContext old_mcxt = CurrentMemoryContext;
-	PG_TRY();
+	YaapMemoryContext old_mcxt = YaapCurrentMemoryContext();
+	try
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-		if (pg_yaap::GetExecRuntimeConfig().trace_output_dir[0] == '\0')
+		const auto &cfg = pg_yaap::GetExecRuntimeConfig();
+		if (cfg.trace_output_dir[0] == '\0')
 		{
-			elog(NOTICE,
-			     "pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
+			YaapLogNoticef(
+				"pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
 		}
-		else if (!pg_yaap::GetExecRuntimeConfig().can_write_server_files)
+		else if (!cfg.can_write_server_files)
 		{
-			elog(WARNING,
-			     "pg_yaap[trace] trace file export requires superuser or pg_write_server_files");
+			YaapLogWarningf(
+				"pg_yaap[trace] trace file export requires superuser or pg_write_server_files");
 		}
 		else
 		{
-			char dir_clean[MAXPGPATH];
-			strlcpy(dir_clean, pg_yaap::GetExecRuntimeConfig().trace_output_dir, sizeof(dir_clean));
+			char dir_clean[kExecPathMaxLen];
+			static_assert(sizeof(dir_clean) == sizeof(cfg.trace_output_dir),
+			              "dir_clean must match ExecRuntimeConfig::trace_output_dir");
+			std::memcpy(dir_clean, cfg.trace_output_dir, sizeof(dir_clean));
+			dir_clean[sizeof(dir_clean) - 1] = '\0';
 			size_t dir_len = std::strlen(dir_clean);
 			while (dir_len > 1 && dir_clean[dir_len - 1] == '/')
 				dir_clean[--dir_len] = '\0';
 
-			char path[MAXPGPATH + 128];
+			char path[kExecPathMaxLen + 128];
 			const int path_len = std::snprintf(
 				path, sizeof(path),
 				"%s/yaap_trace_%d_%llu_%llu.json",
@@ -1248,20 +1216,22 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 				shared->leader_pid,
 				static_cast<unsigned long long>(shared->execution_id),
 				static_cast<unsigned long long>(shared->origin_ns));
-			if (path_len < 0 || static_cast<size_t>(path_len) >= MAXPGPATH)
+			if (path_len < 0 || static_cast<size_t>(path_len) >= kExecPathMaxLen)
 			{
-				elog(WARNING,
-				     "pg_yaap[trace] trace file path exceeds MAXPGPATH (%d bytes)",
-				     path_len);
-				return;
+				YaapLogWarningf(
+					"pg_yaap[trace] trace file path exceeds limit (%d bytes)",
+					path_len);
+				return summary;
 			}
 
-			int fd = OpenTransientFilePerm(path,
-			                               O_WRONLY | O_CREAT | O_EXCL | PG_BINARY,
-			                               S_IRUSR | S_IWUSR);
+			const auto &host_ops = GetExecHostRuntimeOps();
+			errno = 0;
+			int fd = host_ops.open_transient_write_file(path);
 			if (fd < 0)
 			{
-				elog(WARNING, "pg_yaap[trace] could not create trace file \"%s\": %m", path);
+				const int saved_errno = errno;
+				YaapLogWarningf("pg_yaap[trace] could not create trace file \"%s\": %s",
+				                path, std::strerror(saved_errno));
 			}
 			else
 			{
@@ -1274,9 +1244,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 						{
 							int f = fd;
 							fd = -1;
-							yaap::postgres::InvokePgCleanupNoThrow([f]() {
-								(void) CloseTransientFile(f);
-							});
+							(void) GetExecHostRuntimeOps().close_transient_file(f);
 							if (unlink_path != nullptr)
 								(void) ::unlink(unlink_path);
 						}
@@ -1286,44 +1254,45 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 					control, dsa, query_succeeded, fd, &summary);
 				int saved_errno = errno;
 				fd_guard.fd = -1;
-				int close_rc = CloseTransientFile(fd);
+				errno = 0;
+				int close_rc = host_ops.close_transient_file(fd);
+				if (close_rc != 0 && saved_errno == 0)
+					saved_errno = errno;
 				if (!write_ok || close_rc != 0)
 				{
-					::unlink(path);
+					(void) ::unlink(path);
 					errno = saved_errno;
 					summary.exported = false;
-					elog(WARNING, "pg_yaap[trace] failed to write trace file \"%s\": %m", path);
+					YaapLogWarningf("pg_yaap[trace] failed to write trace file \"%s\": %s",
+					                path, std::strerror(saved_errno));
 				}
 				else
 				{
 					if (summary.dropped_events > 0)
 					{
-						elog(WARNING,
-						     "pg_yaap[trace] buffer full: dropped %llu events",
-						     static_cast<unsigned long long>(summary.dropped_events));
+						YaapLogWarningf(
+							"pg_yaap[trace] buffer full: dropped %llu events",
+							static_cast<unsigned long long>(summary.dropped_events));
 					}
-					elog(NOTICE,
-					     "pg_yaap[trace] file=%s mode=%s status=%s events=%llu dropped=%llu query_ms=%.3f cpu_ms=%.3f export_ms=%.3f",
-					     path,
-					     TraceModeName(summary.trace_mode),
-					     summary.complete ? "complete" : "partial",
-					     static_cast<unsigned long long>(summary.total_events),
-					     static_cast<unsigned long long>(summary.dropped_events),
-					     static_cast<double>(summary.query_duration_ns) / 1e6,
-					     static_cast<double>(summary.query_cpu_ns) / 1e6,
-					     static_cast<double>(summary.export_duration_ns) / 1e6);
+					YaapLogNoticef(
+						"pg_yaap[trace] file=%s mode=%s status=%s events=%llu dropped=%llu query_ms=%.3f cpu_ms=%.3f export_ms=%.3f",
+						path,
+						TraceModeName(summary.trace_mode),
+						summary.complete ? "complete" : "partial",
+						static_cast<unsigned long long>(summary.total_events),
+						static_cast<unsigned long long>(summary.dropped_events),
+						static_cast<double>(summary.query_duration_ns) / 1e6,
+						static_cast<double>(summary.query_cpu_ns) / 1e6,
+						static_cast<double>(summary.export_duration_ns) / 1e6);
 				}
 			}
 		}
-		});
 	}
-	PG_CATCH();
+	catch (...)
 	{
-		MemoryContextSwitchTo(old_mcxt);
-		FlushErrorState();
-		elog(WARNING, "pg_yaap[trace] trace export aborted due to internal error");
+		YaapSwitchMemoryContext(old_mcxt);
+		YaapLogWarningf("pg_yaap[trace] trace export aborted due to internal error");
 	}
-	PG_END_TRY();
 
 	return summary;
 }

@@ -6,6 +6,13 @@ option(
 )
 
 option(
+  'standalone_no_pg',
+  type: 'boolean',
+  value: false,
+  description: 'Build and test standalone PG-free Core, Optimizer, and PipelineCompiler targets without requiring PostgreSQL headers or pg_config',
+)
+
+option(
   'llvm_config',
   type: 'string',
   value: '',

@@ -13,6 +13,7 @@ extern "C" {
 #include "common/pg_interrupts.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/trace_probe.hpp"
+#include "postgres/extension/pg_exec_host_runtime.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
@@ -29,34 +30,6 @@ PG_MODULE_MAGIC;
 #pragma clang diagnostic pop
 #endif
 }
-
-namespace pg_yaap::pipeline {
-
-YaapTraceLocalState *g_yaap_trace_local = nullptr;
-YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
-
-void
-YaapTraceRecordInstantImpl(YaapTraceEventType,
-                           YaapTraceCategory,
-                           uint32_t,
-                           uint32_t,
-                           uint64_t) noexcept
-{
-}
-
-void
-YaapTraceRecordDurationImpl(YaapTraceEventType,
-                            YaapTraceCategory,
-                            uint32_t,
-                            uint32_t,
-                            const YaapTraceTimePoint &,
-                            const YaapTraceTimePoint &,
-                            uint64_t,
-                            YaapTraceWaitKind) noexcept
-{
-}
-
-}  // namespace pg_yaap::pipeline
 
 /* Regression: unrelated resident data above 75% must not empty all probe
  * tails. Quota exhaustion and actual allocation pressure must still flush. */
@@ -204,8 +177,8 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		return fail("pg_yaap segment self-test spill failed");
 	auto *reloaded = pg_yaap::buffer::YaapSegmentedTdcReload(extent, &spill,
 		context, InvalidDsaPointer);
-	if (reloaded == nullptr || pg_atomic_read_u32(&reloaded->row_count) !=
-		pg_atomic_read_u32(&first_store->row_count))
+	if (reloaded == nullptr || YaapAtomicRead(&reloaded->row_count) !=
+		YaapAtomicRead(&first_store->row_count))
 		return fail("pg_yaap segment self-test reload row count mismatch");
 
 	pg_yaap::buffer::YaapSpillExtent segment_extent{};
@@ -217,7 +190,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		return fail("pg_yaap segment self-test shared reload failed");
 	auto *reloaded_segment = pg_yaap::buffer::YaapSharedSegmentResolve(dsa,
 		arena_dp, tdc.first);
-	if (reloaded_segment == nullptr || pg_atomic_read_u32(&reloaded_segment->state) !=
+	if (reloaded_segment == nullptr || YaapAtomicRead(&reloaded_segment->state) !=
 		static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::PUBLISHED))
 		return fail("pg_yaap segment self-test shared reload state mismatch");
 
@@ -306,7 +279,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		return fail("pg_yaap segment self-test string spill failed");
 	auto *string_reload = pg_yaap::buffer::YaapSegmentedTdcReload(string_extent,
 		&spill, context, InvalidDsaPointer);
-	if (string_reload == nullptr || pg_atomic_read_u32(&string_reload->heap_used) == 0)
+	if (string_reload == nullptr || YaapAtomicRead(&string_reload->heap_used) == 0)
 		return fail("pg_yaap segment self-test string reload heap missing");
 	const auto *reload_ref = reinterpret_cast<const pg_yaap::TdcStringRef *>(string_reload->rows);
 	const char *reload_string = pg_yaap::TdcStringRefDataPtr(*reload_ref,
@@ -355,7 +328,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		auto *first_unpub = pg_yaap::buffer::YaapSharedSegmentResolve(
 			dsa, arena_dp, pinned_aht_tdc.first);
 		if (first_unpub == nullptr ||
-			pg_atomic_read_u32(&first_unpub->state) !=
+			YaapAtomicRead(&first_unpub->state) !=
 				static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::SEALED_LOCAL))
 			return fail("pg_yaap segment self-test rotated page did not stay SEALED_LOCAL");
 		pg_yaap::buffer::YaapSpillExtent unpub_extent{};
@@ -373,7 +346,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 			auto *seg = static_cast<pg_yaap::buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(dsa, dp));
 			if (seg == nullptr ||
-				pg_atomic_read_u32(&seg->state) !=
+				YaapAtomicRead(&seg->state) !=
 					static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::PUBLISHED))
 				return fail("pg_yaap segment self-test SealPublish left non-PUBLISHED page");
 			dp = seg->chain_next_dp;
@@ -384,7 +357,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		/* Calling YaapSegmentSealPublishIfWritable on a SPILLED segment must also
 		 * remain a safe no-op and preserve the SPILLED state. */
 		pg_yaap::buffer::YaapSegmentSealPublishIfWritable(first_unpub);
-		if (pg_atomic_read_u32(&first_unpub->state) !=
+		if (YaapAtomicRead(&first_unpub->state) !=
 			static_cast<uint32_t>(pg_yaap::buffer::YaapSharedSegmentState::SPILLED))
 			return fail("pg_yaap segment self-test SealPublishIfWritable mutated SPILLED segment");
 		pg_yaap::buffer::YaapSharedSegmentReadLease reload_lease;
@@ -560,7 +533,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 				return fail("dual freelist test retire failed");
 		}
 		if (fl_arena->free_segment_count != kTotalSegs ||
-		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 4u ||
+		    YaapAtomicRead(&fl_arena->free_payload_count) != 4u ||
 		    !DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
 		    !DsaPointerIsValid(fl_arena->free_segment_dp))
 			return fail("dual freelist counts/heads mismatch after retire");
@@ -570,7 +543,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		const auto warm_h = pg_yaap::buffer::YaapSharedSegmentArenaAllocate(
 			dsa, &fl_budget, fl_arena_dp, 0, 0, false);
 		if (pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != resident_before_warm ||
-		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 3u ||
+		    YaapAtomicRead(&fl_arena->free_payload_count) != 3u ||
 		    fl_arena->free_segment_count != kTotalSegs - 1u)
 			return fail("dual freelist allocate did not prefer warm payload reuse");
 
@@ -579,7 +552,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 		const uint64_t released = pg_yaap::buffer::YaapSharedSegmentArenaReleaseFreePayloads(
 			dsa, &fl_budget, fl_arena_dp);
 		if (released != 3ull * kSegSize ||
-		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 0u ||
+		    YaapAtomicRead(&fl_arena->free_payload_count) != 0u ||
 		    DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
 		    fl_arena->free_segment_count != kTotalSegs - 1u)
 			return fail("dual freelist ReleaseFreePayloads accounting mismatch");
@@ -612,7 +585,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 			if (!pg_yaap::buffer::YaapSharedSegmentRetire(dsa, &fl_budget, fl_arena_dp, active_h))
 				return fail("dual freelist second-round retire failed");
 		}
-		if (pg_atomic_read_u32(&fl_arena->free_payload_count) != 2u ||
+		if (YaapAtomicRead(&fl_arena->free_payload_count) != 2u ||
 		    !DsaPointerIsValid(fl_arena->free_payload_segment_dp) ||
 		    fl_arena->free_segment_count != kTotalSegs)
 			return fail("dual freelist warm cache starved by empty descriptor count");
@@ -622,7 +595,7 @@ RunSegmentSelftestBody(MemoryContext context, dsa_area *dsa,
 			dsa, &fl_budget, fl_arena_dp, 0, 0, false);
 		if (!rewarm_h.IsValid() ||
 		    pg_yaap::buffer::YaapBufferResidentBytes(&fl_budget) != resident_before_rewarm ||
-		    pg_atomic_read_u32(&fl_arena->free_payload_count) != 1u)
+		    YaapAtomicRead(&fl_arena->free_payload_count) != 1u)
 			return fail("dual freelist second-round warm allocate failed");
 
 		pg_yaap::buffer::YaapSharedSegmentArenaDestroy(dsa, &fl_budget, fl_arena_dp);
@@ -638,6 +611,7 @@ Datum
 pg_yaap_segment_selftest(PG_FUNCTION_ARGS)
 {
 	(void) fcinfo;
+	yaap::postgres::RegisterPgExecHostRuntime();
 	MemoryContext context = CurrentMemoryContext;
 	dsa_area *dsa = dsa_create(GetSelftestDsaTrancheId());
 	char errbuf[256] = {0};

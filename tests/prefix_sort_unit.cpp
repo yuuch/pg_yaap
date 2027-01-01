@@ -345,7 +345,7 @@ TestFloatAndDecimalSpecials()
 
 	for (bool asc : {true, false})
 		for (bool nf : {true, false})
-			RunAndVerifyAdaptive(s, {SortKeyDesc{InvalidOid, 0, asc, nf, 0}});
+			RunAndVerifyAdaptive(s, {SortKeyDesc{0u, 0, asc, nf, 0}});
 
 	/* Decimal 128 specials: -Inf, MIN_FINITE, 0, MAX_FINITE, +Inf, NaN */
 	TestRowStore sd;
@@ -375,7 +375,7 @@ TestFloatAndDecimalSpecials()
 	}
 	for (bool asc : {true, false})
 		for (bool nf : {true, false})
-			RunAndVerifyAdaptive(sd, {SortKeyDesc{InvalidOid, 0, asc, nf, 0}});
+			RunAndVerifyAdaptive(sd, {SortKeyDesc{0u, 0, asc, nf, 0}});
 }
 
 static void
@@ -409,7 +409,7 @@ TestIntervalAndTimetz()
 	}
 	for (bool asc : {true, false})
 		for (bool nf : {true, false})
-			RunAndVerifyAdaptive(si, {SortKeyDesc{InvalidOid, 0, asc, nf, 0}});
+			RunAndVerifyAdaptive(si, {SortKeyDesc{0u, 0, asc, nf, 0}});
 
 	/* Timetz 12B */
 	TestRowStore st;
@@ -436,7 +436,7 @@ TestIntervalAndTimetz()
 	}
 	for (bool asc : {true, false})
 		for (bool nf : {true, false})
-			RunAndVerifyAdaptive(st, {SortKeyDesc{InvalidOid, 0, asc, nf, 0}});
+			RunAndVerifyAdaptive(st, {SortKeyDesc{0u, 0, asc, nf, 0}});
 }
 
 static void
@@ -462,7 +462,7 @@ TestStringsBpcharAndByteaNul()
 		}
 	}
 	for (bool asc : {true, false})
-		RunAndVerifyAdaptive(sb, {SortKeyDesc{InvalidOid, 0, asc, false, 0}});
+		RunAndVerifyAdaptive(sb, {SortKeyDesc{0u, 0, asc, false, 0}});
 
 	/* BYTEA with embedded NUL bytes */
 	TestRowStore sby;
@@ -496,7 +496,7 @@ TestStringsBpcharAndByteaNul()
 	}
 	for (bool asc : {true, false})
 		for (bool nf : {true, false})
-			RunAndVerifyAdaptive(sby, {SortKeyDesc{InvalidOid, 0, asc, nf, 0}});
+			RunAndVerifyAdaptive(sby, {SortKeyDesc{0u, 0, asc, nf, 0}});
 }
 
 static void
@@ -516,8 +516,8 @@ TestRadixPresortedReverseAndDuplicates()
 		uint8_t *r = s.AddRow();
 		std::memcpy(r + s.layout->columns[0].offset, &v, 8);
 	}
-	RunAndVerifyAdaptive(s, {SortKeyDesc{InvalidOid, 0, true, false, 0}});
-	RunAndVerifyAdaptive(s, {SortKeyDesc{InvalidOid, 0, false, false, 0}});
+	RunAndVerifyAdaptive(s, {SortKeyDesc{0u, 0, true, false, 0}});
+	RunAndVerifyAdaptive(s, {SortKeyDesc{0u, 0, false, false, 0}});
 
 	/* Already sorted & reverse sorted */
 	TestRowStore s2;
@@ -528,8 +528,8 @@ TestRadixPresortedReverseAndDuplicates()
 		uint8_t *r = s2.AddRow();
 		std::memcpy(r + s2.layout->columns[0].offset, &v, 8);
 	}
-	RunAndVerifyAdaptive(s2, {SortKeyDesc{InvalidOid, 0, true, false, 0}});
-	RunAndVerifyAdaptive(s2, {SortKeyDesc{InvalidOid, 0, false, false, 0}});
+	RunAndVerifyAdaptive(s2, {SortKeyDesc{0u, 0, true, false, 0}});
+	RunAndVerifyAdaptive(s2, {SortKeyDesc{0u, 0, false, false, 0}});
 
 	/* Heavy duplicates (3-way fat partition) */
 	TestRowStore s3;
@@ -546,8 +546,8 @@ TestRadixPresortedReverseAndDuplicates()
 		std::memcpy(r + s3.layout->columns[1].offset, &v2, 4);
 	}
 	RunAndVerifyAdaptive(s3, {
-		SortKeyDesc{InvalidOid, 0, true, false, 0},
-		SortKeyDesc{InvalidOid, 1, false, true, 0}
+		SortKeyDesc{0u, 0, true, false, 0},
+		SortKeyDesc{0u, 1, false, true, 0}
 	});
 }
 
@@ -577,7 +577,7 @@ TestFuzzMultiColumn()
 				default: d.kind = TdcColumnKind::STRING_REF; d.width = sizeof(TdcStringRef); break;
 			}
 			cols[k] = d;
-			keys[k] = SortKeyDesc{InvalidOid, k, (rng() & 1) != 0, (rng() & 1) != 0, 0};
+			keys[k] = SortKeyDesc{0u, k, (rng() & 1) != 0, (rng() & 1) != 0, 0};
 		}
 
 		TestRowStore s;
@@ -796,46 +796,6 @@ TestPrefixLoserTreeAndRankSplit()
 
 }  // namespace
 
-extern "C" {
-#undef snprintf
-#undef vsnprintf
-int pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
-{
-	return ::vsnprintf(str, count, fmt, args);
-}
-int pg_snprintf(char *str, size_t count, const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	int r = ::vsnprintf(str, count, fmt, ap);
-	va_end(ap);
-	return r;
-}
-bool errstart(int elevel, const char *domain)
-{
-	(void) elevel;
-	(void) domain;
-	return false;
-}
-bool errstart_cold(int elevel, const char *domain)
-{
-	(void) elevel;
-	(void) domain;
-	return false;
-}
-int errmsg_internal(const char *fmt, ...)
-{
-	(void) fmt;
-	return 0;
-}
-void errfinish(const char *filename, int lineno, const char *funcname)
-{
-	(void) filename;
-	(void) lineno;
-	(void) funcname;
-	std::abort();
-}
-}
 
 static void
 TestMultiWordRadixAndPdqSort()
@@ -881,8 +841,8 @@ TestMultiWordRadixAndPdqSort()
 				std::memcpy(r + s.layout->columns[1].offset, &vals[i].second, 8);
 			}
 			RunAndVerifyAdaptive(s, {
-				SortKeyDesc{InvalidOid, 0, true, false, 0},
-				SortKeyDesc{InvalidOid, 1, false, false, 0}
+				SortKeyDesc{0u, 0, true, false, 0},
+				SortKeyDesc{0u, 1, false, false, 0}
 			});
 		}
 	}
@@ -927,15 +887,15 @@ TestMultiWordRadixAndPdqSort()
 				std::memcpy(r + s.layout->columns[3].offset, &v3, 8);
 			}
 			RunAndVerifyAdaptive(s, {
-				SortKeyDesc{InvalidOid, 0, true, false, 0},
-				SortKeyDesc{InvalidOid, 1, true, false, 0},
-				SortKeyDesc{InvalidOid, 2, false, false, 0}
+				SortKeyDesc{0u, 0, true, false, 0},
+				SortKeyDesc{0u, 1, true, false, 0},
+				SortKeyDesc{0u, 2, false, false, 0}
 			});
 			RunAndVerifyAdaptive(s, {
-				SortKeyDesc{InvalidOid, 0, true, false, 0},
-				SortKeyDesc{InvalidOid, 1, false, false, 0},
-				SortKeyDesc{InvalidOid, 2, true, false, 0},
-				SortKeyDesc{InvalidOid, 3, false, false, 0}
+				SortKeyDesc{0u, 0, true, false, 0},
+				SortKeyDesc{0u, 1, false, false, 0},
+				SortKeyDesc{0u, 2, true, false, 0},
+				SortKeyDesc{0u, 3, false, false, 0}
 			});
 		}
 	}
@@ -973,7 +933,7 @@ TestMultiWordRadixAndPdqSort()
 				uint8_t *r = s.AddRow();
 				s.SetString(r, 0, str.data(), static_cast<uint32_t>(str.size()));
 			}
-			RunAndVerifyAdaptive(s, {SortKeyDesc{InvalidOid, 0, true, false, 0}});
+			RunAndVerifyAdaptive(s, {SortKeyDesc{0u, 0, true, false, 0}});
 		}
 	}
 }
@@ -1090,7 +1050,7 @@ TestEncodeSingleScalarPrefix8Parity()
 			{
 				for (bool hn : {true, false})
 				{
-					const SortKeyDesc sk{InvalidOid, 0, asc, nf, 0};
+					const SortKeyDesc sk{0u, 0, asc, nf, 0};
 					const PrefixSortPlan plan = PrefixSortPlan::Build(
 						s.layout, &sk, 1, &hn, nullptr, nullptr, 1);
 					for (uint32_t i = 0; i < s.row_count; ++i)

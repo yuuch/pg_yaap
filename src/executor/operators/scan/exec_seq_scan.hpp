@@ -111,7 +111,7 @@ public:
 	};
 
 	struct ActiveRuntimeFilter {
-		const pg_atomic_uint64 *words = nullptr;
+		const YaapAtomicU64 *words = nullptr;
 		uint32_t word_mask = 0;
 		int64_t  min_val = 0;
 		int64_t  max_val = 0;
@@ -141,7 +141,7 @@ public:
 	};
 
 	struct ActiveTopNFilter {
-		const pg_atomic_uint64  *global_worst_w0 = nullptr;
+		const YaapAtomicU64  *global_worst_w0 = nullptr;
 		uint32_t                 eval_rows = 0;
 		uint32_t                 pass_rows = 0;
 		uint32_t                 skip_rows = 0;

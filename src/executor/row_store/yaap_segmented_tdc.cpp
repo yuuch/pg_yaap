@@ -1,8 +1,3 @@
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
-
 #include "row_store/yaap_segmented_tdc.hpp"
 
 #include <algorithm>
@@ -10,7 +5,8 @@ extern "C" {
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "common/dsa_allocation.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
+#include "common/memory.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
 namespace pg_yaap {
@@ -65,38 +61,38 @@ TdcChecksum(const void *data, size_t bytes) noexcept
 }
 
 static YaapSharedSegmentDesc *
-Resolve(dsa_area *dsa, dsa_pointer arena_dp, const YaapSegmentHandle &handle)
+Resolve(YaapShmemArea *dsa, YaapShmemPtr arena_dp, const YaapSegmentHandle &handle)
 {
 	return YaapSharedSegmentResolve(dsa, arena_dp, handle);
 }
 
 static TupleDataCollection *
-ResolveStore(dsa_area *dsa, dsa_pointer arena_dp, const YaapSegmentHandle &handle)
+ResolveStore(YaapShmemArea *dsa, YaapShmemPtr arena_dp, const YaapSegmentHandle &handle)
 {
 	auto *segment = Resolve(dsa, arena_dp, handle);
 	return segment == nullptr ? nullptr : static_cast<TupleDataCollection *>(
-		dsa_get_address(dsa, segment->payload_dp));
+		YaapShmemGetAddress(dsa, segment->payload_dp));
 }
 
 static void
-AllocateActiveWithGeometry(dsa_area *dsa,
-						   YaapBufferSharedState *state,
-						   YaapSegmentedTdc *tdc,
-						   uint32_t row_cap,
-						   uint32_t heap_cap,
-						   uint32_t min_seg_capacity)
+AllocateActiveWithGeometry(YaapShmemArea *dsa,
+                           YaapBufferSharedState *state,
+                           YaapSegmentedTdc *tdc,
+                           uint32_t row_cap,
+                           uint32_t heap_cap,
+                           uint32_t min_seg_capacity)
 {
 	const YaapSegmentHandle previous = tdc->active;
 	const auto handle = YaapSharedSegmentArenaAllocate(dsa, state, tdc->arena_dp,
 		tdc->owner_worker, tdc->owner_tag, tdc->zero_payload, min_seg_capacity);
 	auto *segment = Resolve(dsa, tdc->arena_dp, handle);
 	if (segment == nullptr)
-		YAAP_ERROR("pg_yaap: segmented TDC successor is missing");
+		YaapThrowInternalError("pg_yaap: segmented TDC successor is missing");
 	const uint64_t required = offsetof(TupleDataCollection, rows) +
 		static_cast<uint64_t>(row_cap) * tdc->row_width + heap_cap;
 	if (required > segment->capacity)
-		YAAP_ERROR("pg_yaap: segmented TDC page layout exceeds segment capacity");
-	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
+		YaapThrowInternalError("pg_yaap: segmented TDC page layout exceeds segment capacity");
+	auto *store = static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, segment->payload_dp));
 	TupleDataCollectionInit(store, row_cap, tdc->row_width,
 		tdc->layout_dp, heap_cap);
 	if (!tdc->first.IsValid())
@@ -105,7 +101,7 @@ AllocateActiveWithGeometry(dsa_area *dsa,
 	{
 		auto *previous_segment = Resolve(dsa, tdc->arena_dp, previous);
 		if (previous_segment == nullptr)
-			YAAP_ERROR("pg_yaap: segmented TDC predecessor is missing");
+			YaapThrowInternalError("pg_yaap: segmented TDC predecessor is missing");
 		previous_segment->chain_next_dp = segment->self_dp;
 	}
 	tdc->active = handle;
@@ -113,7 +109,7 @@ AllocateActiveWithGeometry(dsa_area *dsa,
 }
 
 static void
-NormalizeStandardGeometryIfNeeded(dsa_area *dsa, YaapSegmentedTdc *tdc)
+NormalizeStandardGeometryIfNeeded(YaapShmemArea *dsa, YaapSegmentedTdc *tdc)
 {
 	const auto *arena = YaapSharedSegmentArenaResolve(dsa, tdc->arena_dp);
 	if (arena == nullptr)
@@ -135,39 +131,39 @@ NormalizeStandardGeometryIfNeeded(dsa_area *dsa, YaapSegmentedTdc *tdc)
 }
 
 static void
-AllocateActive(dsa_area *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *tdc)
+AllocateActive(YaapShmemArea *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *tdc)
 {
 	NormalizeStandardGeometryIfNeeded(dsa, tdc);
 	AllocateActiveWithGeometry(dsa, state, tdc, tdc->row_capacity, tdc->heap_capacity, 0);
 }
 
 static void
-SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
+SealActive(YaapShmemArea *dsa, YaapSegmentedTdc *tdc)
 {
 	if (tdc == nullptr || !tdc->active.IsValid())
 		return;
 	auto *segment = Resolve(dsa, tdc->arena_dp, tdc->active);
 	if (segment == nullptr)
-		YAAP_ERROR("pg_yaap: segmented TDC active segment is missing");
+		YaapThrowInternalError("pg_yaap: segmented TDC active segment is missing");
 	/* Spill keeps the active handle as the chain predecessor so a later
 	 * append can link a fresh successor.  Its payload is intentionally gone,
 	 * so never dereference payload_dp for an already sealed/spilled segment. */
-	if (pg_atomic_read_u32(&segment->state) !=
+	if (YaapAtomicRead(&segment->state) !=
 		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 		return;
-	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
+	auto *store = static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, segment->payload_dp));
 	if (store == nullptr)
-		YAAP_ERROR("pg_yaap: segmented TDC active store is missing");
-	const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+		YaapThrowInternalError("pg_yaap: segmented TDC active store is missing");
+	const uint32_t heap_used = YaapAtomicRead(&store->heap_used);
 	/* The heap begins after the reserved row area, not after row_count.
 	 * A partial tail with strings must retain that gap in its raw image. */
 	const uint64_t used = offsetof(TupleDataCollection, rows) +
 		static_cast<uint64_t>(heap_used > 0 ? store->row_capacity :
-			pg_atomic_read_u32(&store->row_count)) * store->row_width + heap_used;
+			YaapAtomicRead(&store->row_count)) * store->row_width + heap_used;
 	if (used > segment->capacity)
-		YAAP_ERROR("pg_yaap: segmented TDC used bytes exceed segment capacity");
+		YaapThrowInternalError("pg_yaap: segmented TDC used bytes exceed segment capacity");
 	segment->used = static_cast<uint32_t>(used);
-	const uint32_t state = pg_atomic_read_u32(&segment->state);
+	const uint32_t state = YaapAtomicRead(&segment->state);
 	if (state == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
 		YaapSharedSegmentSeal(segment);
@@ -180,23 +176,18 @@ SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
 
 bool
 YaapSegmentedTdcSpill(const TupleDataCollection *tdc, YaapSpillStore *store,
-						  YaapSpillExtent *extent)
+                      YaapSpillExtent *extent)
 {
 	if (tdc == nullptr || store == nullptr || extent == nullptr)
 		return false;
-	const uint32_t row_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->row_count));
-	const uint32_t heap_used = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
+	const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 	const size_t row_bytes = static_cast<size_t>(row_count) * tdc->row_width;
 	const size_t payload_bytes = row_bytes + heap_used;
 	const size_t alloc_bytes = payload_bytes > 0 ? payload_bytes : 1;
-	unsigned char *payload = yaap::postgres::InvokePgKernelCall([&]() {
-		const int flags = (alloc_bytes > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
-		return static_cast<unsigned char *>(
-			MemoryContextAllocExtended(CurrentMemoryContext, alloc_bytes, flags));
-	});
-	yaap::postgres::ScopedPallocPtr<unsigned char> payload_guard(payload);
+	auto *payload = static_cast<unsigned char *>(
+		YaapMcxtAlloc(YaapCurrentMemoryContext(), alloc_bytes));
+	ScopedHostMcxtPtr<unsigned char> payload_guard(payload);
 	if (row_bytes > 0)
 		std::memcpy(payload, tdc->rows, row_bytes);
 	if (heap_used > 0)
@@ -211,34 +202,27 @@ YaapSegmentedTdcSpill(const TupleDataCollection *tdc, YaapSpillStore *store,
 
 TupleDataCollection *
 YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
-						   MemoryContext context, dsa_pointer layout_dp)
+                       YaapMemoryContext context, YaapShmemPtr layout_dp)
 {
 	if (store == nullptr || context == nullptr || extent.bytes < sizeof(YaapTdcSpillImageHeader))
 		return nullptr;
-	yaap::postgres::ScopedMemoryContextSwitch restore_guard(context);
+	ScopedHostMemoryContextSwitch restore_guard(context);
 	YaapTdcSpillImageHeader header{};
 	const size_t payload_bytes = extent.bytes - sizeof(header);
 	const size_t payload_alloc = payload_bytes > 0 ? payload_bytes : 1;
-	void *payload = yaap::postgres::InvokePgKernelCall([&]() {
-		const int flags = (payload_alloc > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
-		return MemoryContextAllocExtended(context, payload_alloc, flags);
-	});
-	yaap::postgres::ScopedPallocPtr<void> payload_guard(payload);
+	void *payload = YaapMcxtAlloc(context, payload_alloc);
+	ScopedHostMcxtPtr<void> payload_guard(payload);
 	store->ReadBlock(extent, &header, sizeof(header), payload, payload_bytes);
 	if (header.magic != kTdcSpillMagic || header.version != 1 ||
 		header.row_count > header.row_capacity || header.heap_used > header.heap_capacity ||
 		payload_bytes != static_cast<size_t>(header.row_count) * header.row_width + header.heap_used ||
 		header.checksum != TdcChecksum(payload, payload_bytes))
 	{
-		YAAP_ERROR("pg_yaap: invalid TDC spill image");
+		YaapThrowInternalError("pg_yaap: invalid TDC spill image");
 	}
 	const size_t alloc_size = TupleDataCollectionAllocSize(header.row_capacity,
 		header.row_width, header.heap_capacity);
-	auto *tdc = yaap::postgres::InvokePgKernelCall([&]() {
-		const int flags = MCXT_ALLOC_ZERO | ((alloc_size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
-		return static_cast<TupleDataCollection *>(
-			MemoryContextAllocExtended(context, alloc_size, flags));
-	});
+	auto *tdc = static_cast<TupleDataCollection *>(YaapMcxtAllocZero(context, alloc_size));
 	TupleDataCollectionInit(tdc, header.row_capacity, header.row_width, layout_dp,
 		header.heap_capacity);
 	const size_t row_bytes = static_cast<size_t>(header.row_count) * header.row_width;
@@ -247,17 +231,17 @@ YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
 	if (header.heap_used > 0)
 		std::memcpy(TupleDataCollectionHeap(tdc), static_cast<unsigned char *>(payload) + row_bytes,
 			header.heap_used);
-	pg_atomic_write_u32(&tdc->row_count, header.row_count);
-	pg_atomic_write_u32(&tdc->heap_used, header.heap_used);
+	YaapAtomicWrite(&tdc->row_count, header.row_count);
+	YaapAtomicWrite(&tdc->heap_used, header.heap_used);
 	return tdc;
 }
 
 void
 YaapSegmentedTdcComputeAdaptiveGeometry(uint32_t segment_size,
-										uint32_t row_width,
-										uint32_t first_row_heap_bytes,
-										uint32_t *out_row_capacity,
-										uint32_t *out_heap_capacity) noexcept
+                                        uint32_t row_width,
+                                        uint32_t first_row_heap_bytes,
+                                        uint32_t *out_row_capacity,
+                                        uint32_t *out_heap_capacity) noexcept
 {
 	const uint32_t row_w = std::max<uint32_t>(1u, row_width);
 	const size_t usable = segment_size > offsetof(TupleDataCollection, rows)
@@ -290,11 +274,11 @@ YaapSegmentedTdcComputeAdaptiveGeometry(uint32_t segment_size,
 
 void
 YaapSegmentedTdcComputeDefaultGeometry(const TupleDataLayout *layout,
-									   uint32_t segment_size,
-									   uint32_t max_rows,
-									   bool fill_slack_heap,
-									   uint32_t *out_row_capacity,
-									   uint32_t *out_heap_capacity) noexcept
+                                       uint32_t segment_size,
+                                       uint32_t max_rows,
+                                       bool fill_slack_heap,
+                                       uint32_t *out_row_capacity,
+                                       uint32_t *out_heap_capacity) noexcept
 {
 	const uint32_t row_width = layout != nullptr ? layout->row_width : 1u;
 	const uint32_t row_w = std::max<uint32_t>(1u, row_width);
@@ -344,16 +328,17 @@ YaapSegmentedTdcComputeDefaultGeometry(const TupleDataLayout *layout,
 }
 
 void
-YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
-						dsa_pointer layout_dp, uint32_t owner_worker,
-								 uint32_t row_width, uint32_t row_capacity,
-								 uint32_t heap_capacity, uint64_t owner_tag,
-								 const char *purpose, bool zero_payload)
+YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, YaapShmemPtr arena_dp,
+                     YaapShmemPtr layout_dp, uint32_t owner_worker,
+                     uint32_t row_width, uint32_t row_capacity,
+                     uint32_t heap_capacity, uint64_t owner_tag,
+                     const char *purpose, bool zero_payload)
 {
-	if (tdc == nullptr || !DsaPointerIsValid(arena_dp) || row_width == 0 || row_capacity == 0)
-		YAAP_ERROR("pg_yaap: invalid segmented TDC parameters for %s (arena=%llu row_width=%u row_capacity=%u owner=%u)",
+	if (tdc == nullptr || !ShmemPtrIsValid(arena_dp) || row_width == 0 || row_capacity == 0)
+		YaapThrowInternalError(
+			"pg_yaap: invalid segmented TDC parameters for %s (arena=%llu row_width=%u row_capacity=%u owner=%u)",
 			purpose != nullptr ? purpose : "unspecified",
-			(unsigned long long) arena_dp, row_width, row_capacity, owner_worker);
+			static_cast<unsigned long long>(arena_dp), row_width, row_capacity, owner_worker);
 	*tdc = YaapSegmentedTdc{};
 	tdc->arena_dp = arena_dp;
 	tdc->layout_dp = layout_dp;
@@ -366,42 +351,42 @@ YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
 }
 
 void
-YaapSegmentedTdcReattachChain(dsa_area *dsa,
-							  YaapSegmentedTdc *tdc,
-							  dsa_pointer arena_dp,
-							  dsa_pointer layout_dp,
-							  uint32_t owner_worker,
-							  dsa_pointer first_desc_dp,
-							  dsa_pointer tail_desc_dp,
-							  uint32_t fallback_row_width,
-							  uint32_t fallback_row_capacity,
-							  uint32_t fallback_heap_capacity,
-							  uint64_t row_count,
-							  uint64_t owner_tag,
-							  const char *purpose)
+YaapSegmentedTdcReattachChain(YaapShmemArea *dsa,
+                              YaapSegmentedTdc *tdc,
+                              YaapShmemPtr arena_dp,
+                              YaapShmemPtr layout_dp,
+                              uint32_t owner_worker,
+                              YaapShmemPtr first_desc_dp,
+                              YaapShmemPtr tail_desc_dp,
+                              uint32_t fallback_row_width,
+                              uint32_t fallback_row_capacity,
+                              uint32_t fallback_heap_capacity,
+                              uint64_t row_count,
+                              uint64_t owner_tag,
+                              const char *purpose)
 {
 	if (dsa == nullptr || tdc == nullptr ||
-	    !DsaPointerIsValid(first_desc_dp) || !DsaPointerIsValid(tail_desc_dp))
+	    !ShmemPtrIsValid(first_desc_dp) || !ShmemPtrIsValid(tail_desc_dp))
 	{
-		YAAP_ERROR("pg_yaap: segmented TDC reattach chain missing for %s",
-		           purpose != nullptr ? purpose : "reattached");
+		YaapThrowInternalError("pg_yaap: segmented TDC reattach chain missing for %s",
+		                       purpose != nullptr ? purpose : "reattached");
 	}
-	auto *first = static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, first_desc_dp));
-	auto *tail = static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, tail_desc_dp));
+	auto *first = static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, first_desc_dp));
+	auto *tail = static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, tail_desc_dp));
 	if (first == nullptr || tail == nullptr)
 	{
-		YAAP_ERROR("pg_yaap: segmented TDC reattach segment descriptors missing for %s",
-		           purpose != nullptr ? purpose : "reattached");
+		YaapThrowInternalError("pg_yaap: segmented TDC reattach segment descriptors missing for %s",
+		                       purpose != nullptr ? purpose : "reattached");
 	}
 	uint32_t row_w = fallback_row_width;
 	uint32_t row_cap = fallback_row_capacity;
 	uint32_t heap_cap = fallback_heap_capacity;
-	if (pg_atomic_read_u32(&tail->state) ==
+	if (YaapAtomicRead(&tail->state) ==
 	        static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL) &&
-	    DsaPointerIsValid(tail->payload_dp))
+	    ShmemPtrIsValid(tail->payload_dp))
 	{
 		const auto *tail_store = static_cast<const TupleDataCollection *>(
-			dsa_get_address(dsa, tail->payload_dp));
+			YaapShmemGetAddress(dsa, tail->payload_dp));
 		if (tail_store != nullptr)
 		{
 			row_w = tail_store->row_width;
@@ -417,30 +402,30 @@ YaapSegmentedTdcReattachChain(dsa_area *dsa,
 	tdc->row_count = row_count;
 }
 
-dsa_pointer
-YaapSegmentedTdcFirstDescDp(dsa_area *dsa, const YaapSegmentedTdc &tdc) noexcept
+YaapShmemPtr
+YaapSegmentedTdcFirstDescDp(YaapShmemArea *dsa, const YaapSegmentedTdc &tdc) noexcept
 {
-	if (dsa == nullptr || !DsaPointerIsValid(tdc.arena_dp) || !tdc.first.IsValid())
-		return InvalidDsaPointer;
+	if (dsa == nullptr || !ShmemPtrIsValid(tdc.arena_dp) || !tdc.first.IsValid())
+		return kInvalidShmemPtr;
 	auto *first_seg = Resolve(dsa, tdc.arena_dp, tdc.first);
-	return first_seg != nullptr ? first_seg->self_dp : InvalidDsaPointer;
+	return first_seg != nullptr ? first_seg->self_dp : kInvalidShmemPtr;
 }
 
 bool
-YaapSegmentedTdcHasWritableActive(dsa_area *dsa, const YaapSegmentedTdc &tdc) noexcept
+YaapSegmentedTdcHasWritableActive(YaapShmemArea *dsa, const YaapSegmentedTdc &tdc) noexcept
 {
-	if (dsa == nullptr || !DsaPointerIsValid(tdc.arena_dp) || !tdc.active.IsValid())
+	if (dsa == nullptr || !ShmemPtrIsValid(tdc.arena_dp) || !tdc.active.IsValid())
 		return false;
 	auto *seg = Resolve(dsa, tdc.arena_dp, tdc.active);
 	return seg != nullptr &&
-		pg_atomic_read_u32(&seg->state) ==
+		YaapAtomicRead(&seg->state) ==
 			static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL);
 }
 
 bool
-YaapSegmentedTdcActiveHasSpace(dsa_area *dsa,
-							   const YaapSegmentedTdc &tdc,
-							   uint32_t required_heap_bytes) noexcept
+YaapSegmentedTdcActiveHasSpace(YaapShmemArea *dsa,
+                               const YaapSegmentedTdc &tdc,
+                               uint32_t required_heap_bytes) noexcept
 {
 	if (!YaapSegmentedTdcHasWritableActive(dsa, tdc))
 		return false;
@@ -449,15 +434,15 @@ YaapSegmentedTdcActiveHasSpace(dsa_area *dsa,
 }
 
 bool
-YaapSegmentedTdcSealAndSpillActive(dsa_area *dsa,
-								   YaapBufferSharedState *buffer_state,
-								   YaapSegmentedTdc *tdc,
-								   SharedFileSet *spill_fileset,
-								   MemoryContext mcxt,
-								   const char *file_prefix_tag,
-								   bool force_spill,
-								   YaapSpillStore *shared_spill,
-								   bool strict_spill_error)
+YaapSegmentedTdcSealAndSpillActive(YaapShmemArea *dsa,
+                                   YaapBufferSharedState *buffer_state,
+                                   YaapSegmentedTdc *tdc,
+                                   YaapSpillFileSet *spill_fileset,
+                                   YaapMemoryContext mcxt,
+                                   const char *file_prefix_tag,
+                                   bool force_spill,
+                                   YaapSpillStore *shared_spill,
+                                   bool strict_spill_error)
 {
 	if (dsa == nullptr || tdc == nullptr || !YaapSegmentedTdcHasWritableActive(dsa, *tdc))
 		return false;
@@ -475,13 +460,13 @@ YaapSegmentedTdcSealAndSpillActive(dsa_area *dsa,
 				spill_fileset, mcxt, file_prefix_tag, shared_spill);
 			if (!spilled && strict_spill_error)
 			{
-				const uint32_t st = pg_atomic_read_u32(&prev_seg->state);
+				const uint32_t st = YaapAtomicRead(&prev_seg->state);
 				if (st != static_cast<uint32_t>(YaapSharedSegmentState::SPILLING) &&
 				    st != static_cast<uint32_t>(YaapSharedSegmentState::SPILLED) &&
 				    st != static_cast<uint32_t>(YaapSharedSegmentState::RETIRED))
 				{
-					YAAP_ERROR("pg_yaap: %s spill failed",
-					           file_prefix_tag != nullptr ? file_prefix_tag : "segment");
+					YaapThrowInternalError("pg_yaap: %s spill failed",
+					                       file_prefix_tag != nullptr ? file_prefix_tag : "segment");
 				}
 			}
 		}
@@ -490,23 +475,23 @@ YaapSegmentedTdcSealAndSpillActive(dsa_area *dsa,
 }
 
 uint32_t
-YaapSegmentedTdcSpillChain(dsa_area *dsa,
-						   YaapBufferSharedState *buffer_state,
-						   YaapSegmentedTdc *tdc,
-						   SharedFileSet *spill_fileset,
-						   MemoryContext mcxt,
-						   const char *file_prefix_tag,
-						   bool force,
-						   bool stop_when_under_soft_limit,
-						   YaapSpillStore *shared_spill,
-						   bool seal_active)
+YaapSegmentedTdcSpillChain(YaapShmemArea *dsa,
+                           YaapBufferSharedState *buffer_state,
+                           YaapSegmentedTdc *tdc,
+                           YaapSpillFileSet *spill_fileset,
+                           YaapMemoryContext mcxt,
+                           const char *file_prefix_tag,
+                           bool force,
+                           bool stop_when_under_soft_limit,
+                           YaapSpillStore *shared_spill,
+                           bool seal_active)
 {
 	if (dsa == nullptr || tdc == nullptr)
 		return 0;
 	if (seal_active)
 		YaapSegmentedTdcSealPublish(dsa, tdc);
-	const dsa_pointer first_dp = YaapSegmentedTdcFirstDescDp(dsa, *tdc);
-	if (!DsaPointerIsValid(first_dp))
+	const YaapShmemPtr first_dp = YaapSegmentedTdcFirstDescDp(dsa, *tdc);
+	if (!ShmemPtrIsValid(first_dp))
 		return 0;
 	return YaapSegmentSpillPublishedChain(
 		dsa, buffer_state, tdc->arena_dp, first_dp,
@@ -515,17 +500,17 @@ YaapSegmentedTdcSpillChain(dsa_area *dsa,
 }
 
 void
-YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
-									 YaapBufferSharedState *buffer_state,
-									 YaapSegmentedTdc *tdc,
-									 uint32_t required_heap_bytes,
-									 const YaapSegmentedTdcSpillRetryOptions &opts,
-									 YaapSegmentedRowHandle *out_handle,
-									 TupleDataCollection **out_store,
-									 uint8_t **out_row)
+YaapSegmentedTdcAppendWithSpillRetry(YaapShmemArea *dsa,
+                                     YaapBufferSharedState *buffer_state,
+                                     YaapSegmentedTdc *tdc,
+                                     uint32_t required_heap_bytes,
+                                     const YaapSegmentedTdcSpillRetryOptions &opts,
+                                     YaapSegmentedRowHandle *out_handle,
+                                     TupleDataCollection **out_store,
+                                     uint8_t **out_row)
 {
 	if (dsa == nullptr || tdc == nullptr || out_row == nullptr)
-		YAAP_ERROR("pg_yaap: invalid segmented TDC append parameters");
+		YaapThrowInternalError("pg_yaap: invalid segmented TDC append parameters");
 
 	if (YaapSegmentedTdcHasWritableActive(dsa, *tdc) &&
 	    !YaapSegmentedTdcActiveHasSpace(dsa, *tdc, required_heap_bytes))
@@ -564,14 +549,12 @@ YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
 	auto try_append_catch_oom = [&](bool allow_oom_retry) -> bool {
 		try
 		{
-			return yaap::postgres::InvokePgKernelCall([&]() {
-				return YaapSegmentedTdcAppendWithHeap(
-					dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
-			});
+			return YaapSegmentedTdcAppendWithHeap(
+				dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
 		}
-		catch (const yaap::postgres::PgKernelErrorException &e)
+		catch (const YaapExecError &e)
 		{
-			if (allow_oom_retry && e.sqlerrcode() == ERRCODE_OUT_OF_MEMORY)
+			if (allow_oom_retry && e.sqlstate() == YaapSqlState::kOutOfMemory)
 				return false;
 			throw;
 		}
@@ -581,7 +564,7 @@ YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
 	const bool has_tier2 =
 		(buffer_state != nullptr && opts.spill_fileset != nullptr &&
 		 opts.arena_evict_bytes > 0 &&
-		 (DsaPointerIsValid(opts.large_arena_dp) || DsaPointerIsValid(opts.std_arena_dp)));
+		 (ShmemPtrIsValid(opts.large_arena_dp) || ShmemPtrIsValid(opts.std_arena_dp)));
 
 	if (try_append_catch_oom(has_tier1 || has_tier2))
 		return;
@@ -609,32 +592,30 @@ YaapSegmentedTdcAppendWithSpillRetry(dsa_area *dsa,
 		(void) YaapSegmentEvictFromArenas(
 			dsa, buffer_state, opts.large_arena_dp, opts.std_arena_dp,
 			opts.spill_fileset, opts.mcxt, opts.arena_evict_bytes);
-		const bool retried_after_evict = yaap::postgres::InvokePgKernelCall([&]() {
-			return YaapSegmentedTdcAppendWithHeap(
-				dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
-		});
+		const bool retried_after_evict = YaapSegmentedTdcAppendWithHeap(
+			dsa, buffer_state, tdc, required_heap_bytes, handle_ptr, out_store, out_row);
 		if (retried_after_evict)
 			return;
 	}
 
-	YAAP_ERROR("pg_yaap: %s",
-	           opts.oom_err_msg != nullptr ? opts.oom_err_msg : "segmented TDC memory budget exhausted");
+	YaapThrowInternalError(
+		"pg_yaap: %s",
+		opts.oom_err_msg != nullptr ? opts.oom_err_msg : "segmented TDC memory budget exhausted");
 }
 
 bool
-YaapSegmentedTdcAppend(dsa_area *dsa, YaapBufferSharedState *state,
-						  YaapSegmentedTdc *tdc, YaapSegmentedRowHandle *handle,
-						  TupleDataCollection **row_store, uint8_t **row)
-
+YaapSegmentedTdcAppend(YaapShmemArea *dsa, YaapBufferSharedState *state,
+                       YaapSegmentedTdc *tdc, YaapSegmentedRowHandle *handle,
+                       TupleDataCollection **row_store, uint8_t **row)
 {
 	return YaapSegmentedTdcAppendWithHeap(dsa, state, tdc, 0, handle, row_store, row);
 }
 
 bool
-YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
-							   YaapSegmentedTdc *tdc, uint32_t required_heap_bytes,
-							   YaapSegmentedRowHandle *handle,
-							   TupleDataCollection **row_store, uint8_t **row)
+YaapSegmentedTdcAppendWithHeap(YaapShmemArea *dsa, YaapBufferSharedState *state,
+                               YaapSegmentedTdc *tdc, uint32_t required_heap_bytes,
+                               YaapSegmentedRowHandle *handle,
+                               TupleDataCollection **row_store, uint8_t **row)
 {
 	if (dsa == nullptr || state == nullptr || tdc == nullptr || handle == nullptr || row == nullptr)
 		return false;
@@ -648,7 +629,7 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 		/* A reconstructed writer may point at the previously published tail.
 		 * Never append into a segment visible to readers; continue the stable
 		 * chain with a fresh writable successor instead. */
-		if (pg_atomic_read_u32(&active_segment->state) !=
+		if (YaapAtomicRead(&active_segment->state) !=
 			static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 			AllocateActive(dsa, state, tdc);
 	}
@@ -682,10 +663,6 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 		uint32_t new_heap = 0;
 		if (tdc->heap_capacity == 0)
 		{
-			/* First non-inline string seen in a densely packed segment: size
-			 * heap proportionally to (row_width vs required_heap_bytes) while
-			 * keeping enough row slots for mixed inline + long-string batches
-			 * (up to 1/8 of usable bytes for row slots). */
 			const uint64_t est_row = static_cast<uint64_t>(tdc->row_width) + required_heap_bytes;
 			const uint64_t base_rows = std::max<uint64_t>(1u, usable / std::max<uint64_t>(1u, est_row));
 			const uint64_t mixed_cap = std::max<uint64_t>(1u, (usable / 8u) / std::max<uint64_t>(1u, tdc->row_width));
@@ -717,11 +694,11 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 	}
 	if (store == nullptr || required_heap_bytes > store->heap_capacity)
 		return false;
-	if (pg_atomic_read_u32(&store->row_count) >= store->row_capacity ||
+	if (YaapAtomicRead(&store->row_count) >= store->row_capacity ||
 		!TupleDataCollectionHasSpaceForAppend(store, required_heap_bytes))
 	{
-		const uint32_t rows_used = pg_atomic_read_u32(&store->row_count);
-		const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+		const uint32_t rows_used = YaapAtomicRead(&store->row_count);
+		const uint32_t heap_used = YaapAtomicRead(&store->heap_used);
 		const uint32_t seg_cap = active_segment->capacity;
 		SealActive(dsa, tdc);
 		if (seg_cap > std_cap)
@@ -736,9 +713,6 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 					std::min(tdc->row_capacity, (usable - tdc->heap_capacity) / tdc->row_width));
 			}
 		}
-		/* Rebalance fixed row slots vs string heap within the segment budget so
-		 * sparse-string layouts (e.g. mostly-empty SearchPhrase) don't seal
-		 * segments with hundreds of KiB of unused heap. */
 		else if (seg_cap > fixed_hdr + tdc->row_width && store->heap_capacity > 0)
 		{
 			const uint32_t usable = seg_cap - fixed_hdr;
@@ -759,8 +733,6 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 			}
 			else if (rows_used < store->row_capacity / 2u && store->row_capacity > 64u)
 			{
-				/* Keep at least 1/4 of segment usable bytes for row slots so one
-				 * string-heavy burst does not starve subsequent sparse segments. */
 				const uint32_t floor_rows = std::max<uint32_t>(64u, (usable / 4u) / tdc->row_width);
 				uint32_t new_rows = std::max(rows_used * 2u, floor_rows);
 				new_rows = std::min(new_rows, store->row_capacity);
@@ -789,98 +761,101 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 }
 
 TupleDataCollection *
-YaapSegmentedTdcResolveStore(dsa_area *dsa, const YaapSegmentedRowHandle &handle,
-							 dsa_pointer arena_dp)
+YaapSegmentedTdcResolveStore(YaapShmemArea *dsa, const YaapSegmentedRowHandle &handle,
+                             YaapShmemPtr arena_dp)
 {
 	return handle.IsValid() ? ResolveStore(dsa, arena_dp, handle.segment) : nullptr;
 }
 
 const uint8_t *
-YaapSegmentedTdcResolveRow(dsa_area *dsa, const YaapSegmentedRowHandle &handle,
-							   dsa_pointer arena_dp)
+YaapSegmentedTdcResolveRow(YaapShmemArea *dsa, const YaapSegmentedRowHandle &handle,
+                           YaapShmemPtr arena_dp)
 {
 	auto *store = YaapSegmentedTdcResolveStore(dsa, handle, arena_dp);
-	if (store == nullptr || handle.row_index >=
-		pg_atomic_read_u32(&store->row_count))
+	if (store == nullptr || handle.row_index >= YaapAtomicRead(&store->row_count))
 		return nullptr;
 	return TupleDataCollectionGetRowConst(store, handle.row_index);
 }
 
 void
-YaapSegmentedTdcSealPublish(dsa_area *dsa, YaapSegmentedTdc *tdc)
+YaapSegmentedTdcSealPublish(YaapShmemArea *dsa, YaapSegmentedTdc *tdc)
 {
 	if (tdc == nullptr || !tdc->active.IsValid())
 		return;
 	SealActive(dsa, tdc);
 	for (auto *segment = tdc->first.IsValid() ? Resolve(dsa, tdc->arena_dp, tdc->first) : nullptr;
-		 segment != nullptr;)
+	     segment != nullptr;)
 	{
-		const dsa_pointer next_dp = segment->chain_next_dp;
+		const YaapShmemPtr next_dp = segment->chain_next_dp;
 		YaapSegmentSealPublishIfWritable(segment);
-		segment = DsaPointerIsValid(next_dp)
-			? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp))
+		segment = ShmemPtrIsValid(next_dp)
+			? static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, next_dp))
 			: nullptr;
 	}
 }
 
 void
-YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
-							YaapSegmentedTdc *tdc)
+YaapSegmentedTdcDestroy(YaapShmemArea *dsa, YaapBufferSharedState *state,
+                        YaapSegmentedTdc *tdc)
 {
 	if (dsa == nullptr || state == nullptr || tdc == nullptr ||
-		!DsaPointerIsValid(tdc->arena_dp))
+		!ShmemPtrIsValid(tdc->arena_dp))
 		return;
 	auto *segment = tdc->first.IsValid()
 		? Resolve(dsa, tdc->arena_dp, tdc->first) : nullptr;
 	while (segment != nullptr)
 	{
-		const dsa_pointer next_dp = segment->chain_next_dp;
+		const YaapShmemPtr next_dp = segment->chain_next_dp;
 		const YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
 		YaapSegmentSealPublishIfWritable(segment);
 		if (!YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle))
-			YAAP_ERROR("pg_yaap: segmented TDC destroy failed");
-		segment = DsaPointerIsValid(next_dp)
-			? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp)) : nullptr;
+			YaapThrowInternalError("pg_yaap: segmented TDC destroy failed");
+		segment = ShmemPtrIsValid(next_dp)
+			? static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, next_dp)) : nullptr;
 	}
 	*tdc = YaapSegmentedTdc{};
 }
 
 void
-YaapSegmentedTdcDestroyNoThrow(dsa_area *dsa, YaapBufferSharedState *state,
-							   YaapSegmentedTdc *tdc) noexcept
+YaapSegmentedTdcDestroyNoThrow(YaapShmemArea *dsa, YaapBufferSharedState *state,
+                               YaapSegmentedTdc *tdc) noexcept
 {
 	if (dsa == nullptr || state == nullptr || tdc == nullptr ||
-		!DsaPointerIsValid(tdc->arena_dp))
+		!ShmemPtrIsValid(tdc->arena_dp))
 		return;
-	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+	try
+	{
 		auto *segment = tdc->first.IsValid()
 			? Resolve(dsa, tdc->arena_dp, tdc->first) : nullptr;
 		while (segment != nullptr)
 		{
-			const dsa_pointer next_dp = segment->chain_next_dp;
+			const YaapShmemPtr next_dp = segment->chain_next_dp;
 			const YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 				segment->generation};
 			YaapSegmentSealPublishIfWritable(segment);
 			(void) YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle,
-										   /*discard_payload=*/true);
-			segment = DsaPointerIsValid(next_dp)
-				? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp)) : nullptr;
+			                               /*discard_payload=*/true);
+			segment = ShmemPtrIsValid(next_dp)
+				? static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, next_dp)) : nullptr;
 		}
-	});
+	}
+	catch (...)
+	{
+	}
 	*tdc = YaapSegmentedTdc{};
 }
 
-dsa_pointer
-YaapSegmentedTdcPublishDesc(dsa_area *dsa, const YaapSegmentedTdc &tdc)
+YaapShmemPtr
+YaapSegmentedTdcPublishDesc(YaapShmemArea *dsa, const YaapSegmentedTdc &tdc)
 {
-	if (dsa == nullptr || !tdc.first.IsValid() || !DsaPointerIsValid(tdc.arena_dp))
-		return InvalidDsaPointer;
+	if (dsa == nullptr || !tdc.first.IsValid() || !ShmemPtrIsValid(tdc.arena_dp))
+		return kInvalidShmemPtr;
 	auto *first = Resolve(dsa, tdc.arena_dp, tdc.first);
 	if (first == nullptr)
-		return InvalidDsaPointer;
-	dsa_pointer desc_dp = YaapDsaAllocateZero(dsa, sizeof(YaapSegmentedTdcSharedDesc));
-	auto *desc = static_cast<YaapSegmentedTdcSharedDesc *>(dsa_get_address(dsa, desc_dp));
+		return kInvalidShmemPtr;
+	const YaapShmemPtr desc_dp = YaapDsaAllocateZero(dsa, sizeof(YaapSegmentedTdcSharedDesc));
+	auto *desc = static_cast<YaapSegmentedTdcSharedDesc *>(YaapShmemGetAddress(dsa, desc_dp));
 	desc->arena_dp = tdc.arena_dp;
 	desc->first_desc_dp = first->self_dp;
 	desc->layout_dp = tdc.layout_dp;
@@ -892,15 +867,15 @@ YaapSegmentedTdcPublishDesc(dsa_area *dsa, const YaapSegmentedTdc &tdc)
 }
 
 const YaapSegmentedTdcSharedDesc *
-YaapSegmentedTdcResolveDesc(dsa_area *dsa, dsa_pointer desc_dp)
+YaapSegmentedTdcResolveDesc(YaapShmemArea *dsa, YaapShmemPtr desc_dp)
 {
-	return dsa == nullptr || !DsaPointerIsValid(desc_dp) ? nullptr :
-		static_cast<const YaapSegmentedTdcSharedDesc *>(dsa_get_address(dsa, desc_dp));
+	return dsa == nullptr || !ShmemPtrIsValid(desc_dp) ? nullptr :
+		static_cast<const YaapSegmentedTdcSharedDesc *>(YaapShmemGetAddress(dsa, desc_dp));
 }
 
 void
-YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader, dsa_area *dsa,
-								 const YaapSegmentedTdcSharedDesc *desc)
+YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader, YaapShmemArea *dsa,
+                                 const YaapSegmentedTdcSharedDesc *desc)
 {
 	if (reader == nullptr)
 		return;
@@ -909,7 +884,7 @@ YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader, dsa_area *dsa,
 		return;
 	reader->arena_dp = desc->arena_dp;
 	auto *first = static_cast<YaapSharedSegmentDesc *>(
-		dsa_get_address(dsa, desc->first_desc_dp));
+		YaapShmemGetAddress(dsa, desc->first_desc_dp));
 	if (first == nullptr)
 		return;
 	reader->current_desc_dp = desc->first_desc_dp;
@@ -921,15 +896,15 @@ YaapSegmentedTdcReaderInitShared(YaapSegmentedTdcReader *reader, dsa_area *dsa,
 }
 
 bool
-YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
-							YaapSegmentedRowHandle *handle,
-							TupleDataCollection **store, const uint8_t **row)
+YaapSegmentedTdcReaderNext(YaapShmemArea *dsa, YaapSegmentedTdcReader *reader,
+                           YaapSegmentedRowHandle *handle,
+                           TupleDataCollection **store, const uint8_t **row)
 {
 	if (reader == nullptr || handle == nullptr || store == nullptr || row == nullptr ||
 		!reader->current_segment.IsValid())
 		return false;
-	auto *segment = reader->current_desc_dp != InvalidDsaPointer
-		? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, reader->current_desc_dp))
+	auto *segment = ShmemPtrIsValid(reader->current_desc_dp)
+		? static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, reader->current_desc_dp))
 		: nullptr;
 	if (segment == nullptr)
 		return false;
@@ -937,13 +912,13 @@ YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 		segment->segment_id != reader->current_segment.segment_id ||
 		segment->generation != reader->current_segment.generation)
 		return false;
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
-	while (tdc != nullptr && reader->row_index >= pg_atomic_read_u32(&tdc->row_count))
+	auto *tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, segment->payload_dp));
+	while (tdc != nullptr && reader->row_index >= YaapAtomicRead(&tdc->row_count))
 	{
 		YaapSharedSegmentReleaseRead(dsa, reader->arena_dp, &reader->lease);
-		if (!DsaPointerIsValid(segment->chain_next_dp))
+		if (!ShmemPtrIsValid(segment->chain_next_dp))
 			return false;
-		segment = static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa,
+		segment = static_cast<YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa,
 			segment->chain_next_dp));
 		if (segment == nullptr)
 			return false;
@@ -954,9 +929,9 @@ YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 			reader->current_segment, &reader->lease))
 			return false;
 		reader->row_index = 0;
-		tdc = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
+		tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, segment->payload_dp));
 	}
-	if (tdc == nullptr || reader->row_index >= pg_atomic_read_u32(&tdc->row_count))
+	if (tdc == nullptr || reader->row_index >= YaapAtomicRead(&tdc->row_count))
 		return false;
 	*handle = YaapSegmentedRowHandle{reader->current_segment, reader->row_index};
 	*store = tdc;
@@ -965,7 +940,7 @@ YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 }
 
 void
-YaapSegmentedTdcReaderClose(dsa_area *dsa, YaapSegmentedTdcReader *reader)
+YaapSegmentedTdcReaderClose(YaapShmemArea *dsa, YaapSegmentedTdcReader *reader)
 {
 	if (reader == nullptr)
 		return;

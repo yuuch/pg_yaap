@@ -4,27 +4,28 @@ extern "C" {
 #include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/lwlock.h"
+#include "storage/sharedfileset.h"
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
 #include "postgres/compat/pg_dsm_compat.h"
 }
 
+#include <algorithm>
 #include <cstring>
 #include <new>
-#include <algorithm>
 
-#include "common/dsa_allocation.hpp"
-#include "common/pg_interrupts.hpp"
-#include "row_store/tuple_data_collection.hpp"
-#include "runtime/runtime_dsm.hpp"
-#include "runtime/dsm_control.hpp"
-#include "runtime/dsm_task_queue.hpp"
-#include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
-
+#include "common/dsa_allocation.hpp"
 #include "common/exec_runtime_config.hpp"
+#include "common/pg_interrupts.hpp"
+#include "common/trace_probe.hpp"
+#include "pg_runtime_dsm.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "row_store/tuple_data_collection.hpp"
+#include "runtime/dsm_control.hpp"
+#include "runtime/dsm_task_queue.hpp"
+#include "runtime/plan_publication.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -97,9 +98,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	shm_toc_estimate_chunk(&estimator, sizeof(PipelineSharedControl));
 	shm_toc_estimate_chunk(&estimator, runtime_dsa_size);
 	shm_toc_estimate_chunk(&estimator,
-						   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
+	                       DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
 	const Size worker_ready_bytes =
-		static_cast<Size>(num_workers) * sizeof(pg_atomic_uint32);
+		static_cast<Size>(num_workers) * sizeof(YaapAtomicU32);
 	shm_toc_estimate_chunk(&estimator, worker_ready_bytes);
 	shm_toc_estimate_keys(&estimator, kRuntimeTocNumKeys);
 	const Size segsize = shm_toc_estimate(&estimator);
@@ -133,8 +134,8 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	try
 	{
 		shm_toc *toc = shm_toc_create(PIPELINE_DSM_MAGIC,
-									  dsm_segment_address(seg),
-									  segsize);
+		                              dsm_segment_address(seg),
+		                              segsize);
 
 		void *control_mem = shm_toc_allocate(toc, sizeof(PipelineSharedControl));
 		auto *control = new (control_mem) PipelineSharedControl();
@@ -155,7 +156,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		control->runtime_param_str_root = InvalidDsaPointer;
 		control->runtime_param_str_bytes = 0;
 		control->leader_pid = MyProcPid;
-		pg_atomic_init_u32(&control->shutdown_requested, 0);
+		YaapAtomicInit(&control->shutdown_requested, 0);
 		control->meta_pipeline_states_root = InvalidDsaPointer;
 		control->meta_slot_locks_root = InvalidDsaPointer;
 		control->meta_pipeline_count = 0;
@@ -166,26 +167,26 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		control->num_workers = num_workers;
 		control->runtime_config = pg_yaap::GetExecRuntimeConfig();
 		control->jit_mode = static_cast<uint8>(pg_yaap::GetExecRuntimeConfig().jit_mode);
-		pg_atomic_init_u64(&control->jit_compile_ns, 0);
-		pg_atomic_init_u32(&control->jit_compiled_count, 0);
-		pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
-		pg_atomic_init_u32(&control->generic_deform_count, 0);
-		pg_atomic_init_u32(&control->decimal_special_seen, 0);
-		pg_atomic_init_u32(&control->trace_mode, 0);
-		pg_atomic_init_u32(&control->trace_execution_path, 0);
+		YaapAtomicInit(&control->jit_compile_ns, 0);
+		YaapAtomicInit(&control->jit_compiled_count, 0);
+		YaapAtomicInit(&control->jit_cache_hit_count, 0);
+		YaapAtomicInit(&control->generic_deform_count, 0);
+		__atomic_store_n(&control->decimal_special_seen, 0u, __ATOMIC_RELAXED);
+		YaapAtomicInit(&control->trace_mode, 0);
+		YaapAtomicInit(&control->trace_execution_path, 0);
 		control->trace_root = InvalidDsaPointer;
 		control->buffer_state_root = InvalidDsaPointer;
 		control->shared_segment_arena_root = InvalidDsaPointer;
 		control->large_shared_segment_arena_root = InvalidDsaPointer;
-		pg_atomic_init_u32(&control->next_partition_probe_arena_id, 3);
-		pg_atomic_init_u64(&control->hybrid_resident_bytes, 0);
+		YaapAtomicInit(&control->next_partition_probe_arena_id, 3);
+		YaapAtomicInit(&control->hybrid_resident_bytes, 0);
 		control->spill_fileset_initialized = 0;
 		shm_toc_insert(toc, PIPELINE_DSM_KEY_CONTROL, control);
 
 		void *ready_mem = shm_toc_allocate(toc, worker_ready_bytes);
-		auto *ready_array = static_cast<pg_atomic_uint32 *>(ready_mem);
+		auto *ready_array = static_cast<YaapAtomicU32 *>(ready_mem);
 		for (int i = 0; i < num_workers; ++i)
-			pg_atomic_init_u32(&ready_array[i], 0);
+			YaapAtomicInit(&ready_array[i], 0);
 		shm_toc_insert(toc, PIPELINE_DSM_KEY_WORKER_READY, ready_mem);
 
 		void *dsa_place = shm_toc_allocate(toc, runtime_dsa_size);
@@ -198,15 +199,11 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 			 * subtransaction or caller MemoryContext on abort. */
 			MemoryContext prev_mcxt = MemoryContextSwitchTo(TopMemoryContext);
 			area = dsa_create_in_place(dsa_place,
-									   runtime_dsa_size,
-									   tranche_id,
-									   seg);
+			                           runtime_dsa_size,
+			                           tranche_id,
+			                           seg);
 			MemoryContextSwitchTo(prev_mcxt);
 			dsa_pin_mapping(area);
-			/* Publish ownership and register detach callback immediately after
-			 * dsa_pin_mapping() detaches `area` from CurrentResourceOwner so any
-			 * subsequent PG error or C++ exception during init still detaches `area`
-			 * and releases its TopMemoryContext control block. */
 			state->runtime_dsm = seg;
 			state->runtime_dsa = area;
 			on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
@@ -229,25 +226,26 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 			? runtime_dsa_limit - control_bytes
 			: runtime_dsa_limit / 2;
 		buffer::YaapBufferSharedStateInit(buffer_state,
-									  hard_payload_limit,
-									  std::min(soft_limit, hard_payload_limit),
-									  global_hard_limit);
+		                                  hard_payload_limit,
+		                                  std::min(soft_limit, hard_payload_limit),
+		                                  global_hard_limit);
 		control->buffer_state_root = buffer_state_dp;
 		control->shared_segment_arena_root = buffer::YaapSharedSegmentArenaCreate(
 			area, buffer_state, 1, kSharedSegmentSizeBytes);
 		control->large_shared_segment_arena_root = buffer::YaapSharedSegmentArenaCreate(
 			area, buffer_state, 2, kLargeSharedSegmentSizeBytes);
 		buffer::YaapBufferRegisterArenas(buffer_state,
-										 control->shared_segment_arena_root,
-										 control->large_shared_segment_arena_root);
+		                                 control->shared_segment_arena_root,
+		                                 control->large_shared_segment_arena_root);
 		yaap::postgres::InvokePgKernelCall([&]() {
-			SharedFileSetInit(&control->spill_fileset, seg);
+			static_assert(sizeof(SharedFileSet) <= kYaapInlineSpillFileSetBytes, "SharedFileSet exceeds inline storage");
+			SharedFileSetInit(control->raw_spill_fileset_ptr(), seg);
 		});
 		control->spill_fileset_initialized = 1;
-		buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, &control->spill_fileset);
+		buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, control->spill_fileset_ptr());
 
 		void *queue_mem = shm_toc_allocate(toc,
-										   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
+		                                   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
 		(void) DsmTaskQueue::InitInPlace(queue_mem, kRuntimeTaskQueueCapacity, num_workers);
 		shm_toc_insert(toc, PIPELINE_DSM_KEY_TASK_QUEUE, queue_mem);
 	}
@@ -269,10 +267,6 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 	if (state == nullptr)
 		return;
 	pg_yaap::HoldInterrupts();
-	/* DestroyRuntimeDsm may run inside a MemoryContextCallback during abort or
-	 * reset where throwing is forbidden. Wrap each cleanup phase in
-	 * InvokePgCleanupNoThrow so CurrentMemoryContext and InterruptHoldoffCount
-	 * are always restored on error and dsa_detach/dsm_detach always execute. */
 	if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 	{
 		dsm_segment *seg = state->runtime_dsm;
@@ -305,10 +299,10 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 						state->runtime_dsa, control->large_shared_segment_arena_root);
 					ereport(DEBUG1, (errmsg("pg_yaap memory resident=%llu peak=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
-						(unsigned long long) pg_atomic_read_u64(&buffer_state->peak_resident_bytes),
-						(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),
-						(unsigned long long) pg_atomic_read_u64(&buffer_state->allocation_count),
-						(unsigned long long) pg_atomic_read_u64(&buffer_state->pressure_epoch),
+						(unsigned long long) YaapAtomicRead(&buffer_state->peak_resident_bytes),
+						(unsigned long long) YaapAtomicRead(&buffer_state->spill_bytes),
+						(unsigned long long) YaapAtomicRead(&buffer_state->allocation_count),
+						(unsigned long long) YaapAtomicRead(&buffer_state->pressure_epoch),
 						pg_yaap_compat_dsa_get_total_size(state->runtime_dsa),
 						(unsigned long long) buffer_state->hard_limit,
 						(unsigned long long) control->dsa_limit_bytes,
@@ -320,14 +314,10 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 						large_arena ? large_arena->free_segment_count : 0u)));
 				});
 			}
-			/* state->runtime_dsa is strictly per-query; dsa_detach/dsm_detach
-			 * below reclaim all arena slabs in O(1) without walking up to 150K+
-			 * segments for individual dsa_free() calls. Only spill files need
-			 * explicit unlinking. */
 			if (control->spill_fileset_initialized != 0)
 			{
 				yaap::postgres::InvokePgCleanupNoThrow([&]() {
-					SharedFileSetDeleteAll(&control->spill_fileset);
+					SharedFileSetDeleteAll(control->spill_fileset_ptr());
 				});
 			}
 		}
@@ -351,134 +341,29 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 	pg_yaap::ResumeInterrupts();
 }
 
-void
-RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
-{
-	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
-		!DsaPointerIsValid(ctx.control->buffer_state_root))
-		return;
-
-	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-	if (budget == nullptr)
-		return;
-
-	uint32_t empty_retries = 0;
-	while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
-	{
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		uint64_t freed = 0;
-		const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
-		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-		{
-			freed += buffer::YaapSharedSegmentArenaEvictPublished(
-				ctx.dsa,
-				budget,
-				ctx.control->large_shared_segment_arena_root,
-				&ctx.control->spill_fileset,
-				ctx.mcxt,
-				target);
-		}
-		if (freed < target && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-		{
-			freed += buffer::YaapSharedSegmentArenaEvictPublished(
-				ctx.dsa,
-				budget,
-				ctx.control->shared_segment_arena_root,
-				&ctx.control->spill_fileset,
-				ctx.mcxt,
-				target - freed);
-		}
-		if (freed > 0)
-		{
-			empty_retries = 0;
-			continue;
-		}
-		if (++empty_retries >= 100)
-		{
-			YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
-				 "pg_yaap: %s exceeds query memory limit (req=%llu res=%llu hard=%llu)",
-				 what != nullptr ? what : "runtime reservation",
-				 (unsigned long long) bytes,
-				 (unsigned long long) buffer::YaapBufferResidentBytes(budget),
-				 (unsigned long long) budget->hard_limit);
-		}
-		YaapTraceWaitScope backoff_scope = YaapTraceWaitBegin(
-			YaapTraceCategory::MEMORY,
-			YaapTraceWaitKind::MEMORY_RESERVATION_BACKOFF,
-			bytes);
-		pg_usleep(200L);
-		YaapTraceWaitEnd(&backoff_scope);
-	}
-}
-
-void
-RuntimeReleaseExternalBytes(ExecCtx &ctx, uint64_t bytes)
-{
-	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
-		!DsaPointerIsValid(ctx.control->buffer_state_root))
-		return;
-
-	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-	if (budget != nullptr)
-		buffer::YaapBufferReleaseExternalBytes(budget, bytes);
-}
-
 bool
-RuntimeOverSoftMemoryLimit(const ExecCtx &ctx)
+PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
+                              const yaap::core::RuntimeParamSpec *specs,
+                              const yaap::core::Value *values,
+                              size_t count)
 {
-	return PipelineMemoryOverSoftLimit(ctx.dsa, ctx.control);
-}
+	if (state == nullptr || state->runtime_dsa == nullptr || state->runtime_dsm == nullptr)
+		return count == 0;
 
-static constexpr uint8_t kTdcFlagBudgetCharged = 1u;
-
-dsa_pointer
-AllocateChargedTdc(ExecCtx &ctx,
-                   uint32_t row_capacity,
-                   uint32_t row_width,
-                   dsa_pointer layout_dp,
-                   uint32_t heap_capacity,
-                   const char *what)
-{
-	const size_t raw_bytes = TupleDataCollectionCheckedAllocSize(
-		row_capacity, row_width, heap_capacity);
-	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(raw_bytes);
-	RuntimeAcquireExternalBytes(ctx, charged_bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
-	try
-	{
-		dp = TupleDataCollectionAllocate(ctx.dsa, row_capacity, row_width, heap_capacity);
-	}
-	catch (...)
-	{
-		RuntimeReleaseExternalBytes(ctx, charged_bytes);
-		throw;
-	}
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, dp));
-	TupleDataCollectionInit(tdc, row_capacity, row_width, layout_dp, heap_capacity);
-	tdc->_pad[0] = kTdcFlagBudgetCharged;
-	return dp;
-}
-
-void
-FreeChargedTdc(ExecCtx &ctx, dsa_pointer tdc_dp)
-{
-	if (ctx.dsa == nullptr || !DsaPointerIsValid(tdc_dp))
-		return;
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, tdc_dp));
-	uint64_t release_bytes = 0;
-	if (tdc != nullptr && (tdc->_pad[0] & kTdcFlagBudgetCharged) != 0)
-	{
-		release_bytes = YaapDsaSafeAllocBytes(TupleDataCollectionAllocSize(
-			tdc->row_capacity, tdc->row_width, tdc->heap_capacity));
-	}
-	yaap::postgres::InvokePgKernelCall([&]() {
-		dsa_free(ctx.dsa, tdc_dp);
+	PipelineSharedControl *control = yaap::postgres::InvokePgKernelCall([&]() -> PipelineSharedControl * {
+		shm_toc *toc = shm_toc_attach(
+			PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
+		if (toc == nullptr)
+			return nullptr;
+		return static_cast<PipelineSharedControl *>(
+			shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true));
 	});
-	if (release_bytes > 0)
-		RuntimeReleaseExternalBytes(ctx, release_bytes);
+	if (control == nullptr)
+		return count == 0;
+
+	return PublishEvaluatedRuntimeParamsInShmem(
+		state->runtime_dsa, control, specs, values, count);
 }
 
-}
-}
+}  // namespace pipeline
+}  // namespace pg_yaap

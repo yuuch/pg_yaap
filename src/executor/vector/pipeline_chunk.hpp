@@ -9,11 +9,10 @@
  * downstream modules never inherit PostgreSQL tuple-deform or lsyscache headers.
  */
 
-#include "core/vector/data_chunk.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
+#include "core/vector/data_chunk.hpp"
 #include "expression/expr_executor.hpp"
-#include "postgres/compat/pg_chunk_allocator.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -69,21 +68,21 @@ using ValidityMask = ::yaap::core::ValidityMask<Capacity>;
 
 template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
 inline std::unique_ptr<DataChunk<Capacity>>
-MakePgDataChunk(MemoryContext mcxt)
+MakePgDataChunk(YaapMemoryContext mcxt)
 {
-	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
-	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
-	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
+	YAAP_ASSERT(mcxt != nullptr || YaapCurrentMemoryContext() == nullptr);
+	YaapMemoryContext target = (mcxt != nullptr) ? mcxt : YaapCurrentMemoryContext();
+	const auto *ops = ::yaap::core::GetDefaultChunkAllocatorOps();
 	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(ops, target));
 }
 
 template <uint16_t Capacity = PIPELINE_DEFAULT_CHUNK_SIZE>
 inline std::unique_ptr<DataChunk<Capacity>>
-MakePgDataChunkWithPool(MemoryContext mcxt, VectorBufferPool *pool)
+MakePgDataChunkWithPool(YaapMemoryContext mcxt, VectorBufferPool *pool)
 {
-	Assert(mcxt != nullptr || CurrentMemoryContext == nullptr);
-	MemoryContext target = (mcxt != nullptr) ? mcxt : CurrentMemoryContext;
-	const auto *ops = &::yaap::postgres::PgChunkAllocatorOps();
+	YAAP_ASSERT(mcxt != nullptr || YaapCurrentMemoryContext() == nullptr);
+	YaapMemoryContext target = (mcxt != nullptr) ? mcxt : YaapCurrentMemoryContext();
+	const auto *ops = ::yaap::core::GetDefaultChunkAllocatorOps();
 	return std::unique_ptr<DataChunk<Capacity>>(new (ops, target) DataChunk<Capacity>(pool));
 }
 

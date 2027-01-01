@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+
 #include <cstdint>
 #include <vector>
 
@@ -49,7 +52,7 @@ enum class HashJoinFastKeyKind : uint8_t {
 };
 
 struct HashJoinFastProbeState {
-	explicit HashJoinFastProbeState(MemoryContext mcxt)
+	explicit HashJoinFastProbeState(YaapMemoryContext mcxt)
 		: resolved_output_columns(PgMemoryContextAllocator<HashJoinResolvedOutputColumn>(mcxt))
 	{
 	}
@@ -159,13 +162,13 @@ bool TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			       const uint32_t *bucket_masks,
 			       uint8_t build_partition_shift,
 			       uint32_t build_partition_mask,
-			       const pg_atomic_uint32 *batch_heads,
+			       const YaapAtomicU32 *batch_heads,
 			       const uint32_t *links,
 			       const uint16_t *salts,
 			       const HashJoinBatchRowRef *key_refs,
 			       const HashJoinBatchRowRef *row_refs,
-			       pg_atomic_uint32 *matched_bitmap,
-			       pg_atomic_uint32 *matched_build_rows_counter,
+			       YaapAtomicU32 *matched_bitmap,
+			       YaapAtomicU32 *matched_build_rows_counter,
 			       TupleDataCollection *const *segment_tdcs,
 			       const uint32_t *segment_caps,
 			       uint32_t segment_count,

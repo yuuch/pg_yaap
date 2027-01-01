@@ -1,13 +1,10 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 #include "common/dsa_allocation.hpp"
 #include "operators/aggregate/exec_hash_aggregate.hpp"
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
 
 #include "common/exec_runtime_config.hpp"
 
@@ -30,7 +27,6 @@ extern "C" {
 #include "buffer_manager/yaap_segment_row_refs.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
-
 
 namespace pg_yaap {
 namespace pipeline {
@@ -93,19 +89,19 @@ IsSingleCountDistinctFastPath(const TupleDataLayout *layout, uint16_t *out_idx =
 }
 
 inline const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
+ResolveLayout(YaapShmemArea *dsa, YaapShmemPtr layout_dp)
 {
-	if (!DsaPointerIsValid(layout_dp))
+	if (!ShmemPtrIsValid(layout_dp))
 		return nullptr;
-	return static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp));
+	return static_cast<const TupleDataLayout *>(YaapShmemGetAddress(dsa, layout_dp));
 }
 
 inline AggregateHashTable *
-ResolveAht(dsa_area *dsa, dsa_pointer aht_dp)
+ResolveAht(YaapShmemArea *dsa, YaapShmemPtr aht_dp)
 {
-	if (!DsaPointerIsValid(aht_dp))
+	if (!ShmemPtrIsValid(aht_dp))
 		return nullptr;
-	return static_cast<AggregateHashTable *>(dsa_get_address(dsa, aht_dp));
+	return static_cast<AggregateHashTable *>(YaapShmemGetAddress(dsa, aht_dp));
 }
 
 inline constexpr uint32_t kAhtFlagBudgetCharged = 1u;
@@ -113,15 +109,15 @@ inline constexpr uint32_t kAhtFlagBudgetCharged = 1u;
 inline void
 AllocateChargedAht(ExecCtx &ctx,
                    uint32_t capacity,
-                   dsa_pointer tdc_dp,
+                   YaapShmemPtr tdc_dp,
                    const char *what,
-                   dsa_pointer *out_aht_dp,
+                   YaapShmemPtr *out_aht_dp,
                    AggregateHashTable **out_aht)
 {
 	const size_t raw_bytes = AggregateHashTableAllocSize(capacity);
 	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(raw_bytes);
 	RuntimeAcquireExternalBytes(ctx, charged_bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
+	YaapShmemPtr dp = kInvalidShmemPtr;
 	try
 	{
 		dp = YaapDsaAllocateZero(ctx.dsa, raw_bytes);
@@ -131,7 +127,7 @@ AllocateChargedAht(ExecCtx &ctx,
 		RuntimeReleaseExternalBytes(ctx, charged_bytes);
 		throw;
 	}
-	auto *aht = static_cast<AggregateHashTable *>(dsa_get_address(ctx.dsa, dp));
+	auto *aht = static_cast<AggregateHashTable *>(YaapShmemGetAddress(ctx.dsa, dp));
 	AggregateHashTableInit(aht, capacity, tdc_dp);
 	aht->_pad |= kAhtFlagBudgetCharged;
 	*out_aht_dp = dp;
@@ -139,9 +135,9 @@ AllocateChargedAht(ExecCtx &ctx,
 }
 
 inline void
-DestroyAht(ExecCtx &ctx, dsa_pointer aht_dp)
+DestroyAht(ExecCtx &ctx, YaapShmemPtr aht_dp)
 {
-	if (!DsaPointerIsValid(aht_dp))
+	if (!ShmemPtrIsValid(aht_dp))
 		return;
 	auto *aht = ResolveAht(ctx.dsa, aht_dp);
 	uint64_t release_bytes = 0;
@@ -149,28 +145,28 @@ DestroyAht(ExecCtx &ctx, dsa_pointer aht_dp)
 	{
 		if ((aht->_pad & kAhtFlagBudgetCharged) != 0)
 			release_bytes = YaapDsaSafeAllocBytes(AggregateHashTableAllocSize(aht->capacity));
-		if (DsaPointerIsValid(aht->row_refs_dp))
+		if (ShmemPtrIsValid(aht->row_refs_dp))
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, aht->row_refs_dp);
 	}
-	dsa_free(ctx.dsa, aht_dp);
+	YaapShmemFree(ctx.dsa, aht_dp);
 	if (release_bytes > 0)
 		RuntimeReleaseExternalBytes(ctx, release_bytes);
 }
 
 inline HashAggSharedPayload *
-ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
+ResolvePayload(YaapShmemArea *dsa, YaapShmemPtr payload_dp)
 {
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return nullptr;
-	return static_cast<HashAggSharedPayload *>(dsa_get_address(dsa, payload_dp));
+	return static_cast<HashAggSharedPayload *>(YaapShmemGetAddress(dsa, payload_dp));
 }
 
 inline HashAggPartition *
-ResolvePartitions(dsa_area *dsa, HashAggSharedPayload *payload)
+ResolvePartitions(YaapShmemArea *dsa, HashAggSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->partitions_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->partitions_dp))
 		return nullptr;
-	return static_cast<HashAggPartition *>(dsa_get_address(dsa, payload->partitions_dp));
+	return static_cast<HashAggPartition *>(YaapShmemGetAddress(dsa, payload->partitions_dp));
 }
 
 inline uint32_t
@@ -181,29 +177,29 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 	return static_cast<uint32_t>(std::max(1, pg_yaap::GetExecRuntimeConfig().parallel_max_workers));
 }
 
-inline dsa_pointer *
-ResolveLocalRegistry(dsa_area *dsa, HashAggSharedPayload *payload)
+inline YaapShmemPtr *
+ResolveLocalRegistry(YaapShmemArea *dsa, HashAggSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_partitions_registry_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->local_partitions_registry_dp))
 		return nullptr;
-	return static_cast<dsa_pointer *>(dsa_get_address(dsa, payload->local_partitions_registry_dp));
+	return static_cast<YaapShmemPtr *>(YaapShmemGetAddress(dsa, payload->local_partitions_registry_dp));
 }
 
 inline TupleDataCollection *
-ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
+ResolveTdc(YaapShmemArea *dsa, YaapShmemPtr tdc_dp)
 {
-	if (!DsaPointerIsValid(tdc_dp))
+	if (!ShmemPtrIsValid(tdc_dp))
 		return nullptr;
-	return static_cast<TupleDataCollection *>(dsa_get_address(dsa, tdc_dp));
+	return static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, tdc_dp));
 }
 
 inline buffer::YaapBufferSharedState *
 ResolveBufferState(const ExecCtx &ctx)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->buffer_state_root))
+	if (ctx.control == nullptr || !ShmemPtrIsValid(ctx.control->buffer_state_root))
 		return nullptr;
 	return static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+		YaapShmemGetAddress(ctx.dsa, ctx.control->buffer_state_root));
 }
 
 inline uint32_t
@@ -215,7 +211,6 @@ PartitionRowCapacity(uint32_t max_groups, uint32_t partition_count)
 		per = 16u;
 	return per;
 }
-
 
 void CopyTdcGroupColumns(const TupleDataLayout *layout,
     const TupleDataCollection *src_tdc,
@@ -233,7 +228,7 @@ bool CanUseSegmentBackedLocalTdc(const TupleDataLayout *layout, uint32_t partiti
 bool SegmentBackingFits(const ExecCtx &ctx, const TupleDataLayout *layout,
     uint32_t row_capacity);
 bool TryInitSegmentBackedTdc(ExecCtx &ctx, HashAggPartition &part,
-    dsa_pointer layout_dp, const TupleDataLayout *layout,
+    YaapShmemPtr layout_dp, const TupleDataLayout *layout,
     uint32_t partition_count, uint32_t row_capacity,
     bool allow_wide_worker_strings = false,
     bool prefer_large_arena = false);
@@ -246,7 +241,7 @@ void SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 void GrowSegmentedLocalAht(ExecCtx &ctx, HashAggPartition &part,
     uint32_t row_count, const TupleDataLayout *layout);
 bool AcquireHashAggSegmentReadOrReload(ExecCtx &ctx,
-    dsa_pointer arena_dp,
+    YaapShmemPtr arena_dp,
     buffer::YaapSharedSegmentDesc *segment,
     const buffer::YaapSegmentHandle &handle,
     buffer::YaapSharedSegmentReadLease *lease,
@@ -257,23 +252,23 @@ bool AcquireHashAggSegmentReadOrReload(ExecCtx &ctx,
     HashAggGlobalSinkState *global = nullptr);
 void RetireHashAggSegmentWithRetry(ExecCtx &ctx,
     buffer::YaapBufferSharedState *buffer_state,
-    dsa_pointer arena_dp,
+    YaapShmemPtr arena_dp,
     buffer::YaapSharedSegmentDesc *segment,
     const buffer::YaapSegmentHandle &handle,
     bool discard_resident,
     const char *err_ctx);
 void RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part);
-void AllocAhtForTdc(ExecCtx &ctx, dsa_pointer tdc_dp, uint32_t max_groups,
-    dsa_pointer *out_aht_dp, AggregateHashTable **out_aht);
+void AllocAhtForTdc(ExecCtx &ctx, YaapShmemPtr tdc_dp, uint32_t max_groups,
+    YaapShmemPtr *out_aht_dp, AggregateHashTable **out_aht);
 void ResizeAhtForTdc(ExecCtx &ctx,
-    dsa_pointer tdc_dp,
+    YaapShmemPtr tdc_dp,
     TupleDataCollection *tdc,
     const TupleDataLayout *layout,
-    dsa_pointer *aht_dp,
+    YaapShmemPtr *aht_dp,
     uint32_t extra_rows = 0,
-    dsa_pointer segment_arena_dp = InvalidDsaPointer);
+    YaapShmemPtr segment_arena_dp = kInvalidShmemPtr);
 void GrowTdcForPartition(ExecCtx &ctx,
-    dsa_pointer layout_dp,
+    YaapShmemPtr layout_dp,
     const TupleDataLayout *layout,
     HashAggPartition &part,
     uint32_t required_heap_bytes,
@@ -283,17 +278,17 @@ uint64_t ProjectedLocalGrowBytes(const TupleDataLayout *layout,
     const TupleDataCollection *old_tdc, uint32_t required_heap_bytes,
     uint32_t incoming_rows, bool with_aht = true);
 void GrowLocalTdc(ExecCtx &ctx, const TupleDataLayout *layout,
-    dsa_pointer layout_dp, HashAggPartition &part,
+    YaapShmemPtr layout_dp, HashAggPartition &part,
     uint32_t required_heap_bytes, uint32_t incoming_rows = 1u);
 inline constexpr uint32_t kHashAggBypassSlabBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kHashAggBypassBlockBytes = 65520u;
 
-inline dsa_pointer *
-ResolveLocalBypassSlabs(dsa_area *dsa, HashAggSharedPayload *payload)
+inline YaapShmemPtr *
+ResolveLocalBypassSlabs(YaapShmemArea *dsa, HashAggSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_bypass_slabs_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->local_bypass_slabs_dp))
 		return nullptr;
-	return static_cast<dsa_pointer *>(dsa_get_address(dsa, payload->local_bypass_slabs_dp));
+	return static_cast<YaapShmemPtr *>(YaapShmemGetAddress(dsa, payload->local_bypass_slabs_dp));
 }
 
 void FlushLocalPartitionToGlobal(ExecCtx &ctx,

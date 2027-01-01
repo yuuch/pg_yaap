@@ -1,0 +1,15 @@
+# Architectural boundary & anti-PG-drift guardrails require maintainer review.
+/AGENTS.md                                      @yuuch
+/.github/CODEOWNERS                             @yuuch
+/.github/workflows/                             @yuuch
+/scripts/check_layer_deps.sh                    @yuuch
+/scripts/check_pg_boundary_ratchet.py           @yuuch
+/scripts/pg_boundary_ratchet.json               @yuuch
+/src/core/functions/host_runtime_bridge.hpp     @yuuch
+/src/core/functions/scalar_function.hpp         @yuuch
+/src/core/vector/allocator.hpp                  @yuuch
+/src/optimizer/stats_provider.hpp               @yuuch
+/src/optimizer/access_path_provider.hpp         @yuuch
+/src/optimizer/partition_pruner.hpp             @yuuch
+/src/executor/common/exec_host_ops.hpp          @yuuch
+/src/executor/common/exec_host_runtime.hpp      @yuuch

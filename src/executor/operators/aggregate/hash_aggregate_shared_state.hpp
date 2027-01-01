@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+
 /*
  * operators/aggregate/hash_aggregate_shared_state.hpp
  *
@@ -7,13 +10,6 @@
  * and ExecPerfectHashAggregate (kept out of row_store/aggregate_hash_table.hpp
  * so Row Store stays agnostic of operator execution lifecycle).
  */
-
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
 
 #include <cstdint>
 
@@ -26,7 +22,7 @@ namespace pipeline {
 struct HashAggSpilledBatch
 {
 	buffer::YaapSpillExtent extent;
-	dsa_pointer next_dp;
+	YaapShmemPtr next_dp;
 	uint32_t    row_count;
 	bool        is_distinct;
 	bool        rows_unique;
@@ -34,7 +30,7 @@ struct HashAggSpilledBatch
 
 struct HashAggBypassSlabHeader
 {
-	dsa_pointer next_slab_dp;
+	YaapShmemPtr next_slab_dp;
 	uint64_t    _pad;
 };
 static_assert(sizeof(HashAggBypassSlabHeader) == 16,
@@ -42,7 +38,7 @@ static_assert(sizeof(HashAggBypassSlabHeader) == 16,
 
 struct HashAggBypassBlock
 {
-	dsa_pointer         next_dp;
+	YaapShmemPtr         next_dp;
 	uint64_t            _pad;
 	TupleDataCollection tdc;
 };
@@ -56,13 +52,13 @@ enum class HashAggLocalMode : uint8_t
 
 struct HashAggPartition
 {
-	LWLock           mutex;
-	dsa_pointer      aht_dp;
-	dsa_pointer      tdc_dp;
-	dsa_pointer      segment_arena_dp;
+	YaapSharedRwLock           mutex;
+	YaapShmemPtr      aht_dp;
+	YaapShmemPtr      tdc_dp;
+	YaapShmemPtr      segment_arena_dp;
 	uint32_t         segment_arena_id;
-	dsa_pointer      segment_first_desc_dp;
-	dsa_pointer      segment_desc_dp;
+	YaapShmemPtr      segment_first_desc_dp;
+	YaapShmemPtr      segment_desc_dp;
 	uint32_t         segment_id;
 	uint32_t         segment_generation;
 	uint32_t         segment_row_count;
@@ -71,10 +67,10 @@ struct HashAggPartition
 	bool             all_spilled;
 	HashAggLocalMode local_mode;
 	bool             source_claimed;
-	dsa_pointer      local_spill_head_dp;
-	dsa_pointer      flat_spill_extent_dp;
-	dsa_pointer      bypass_head_dp;
-	dsa_pointer      bypass_tail_dp;
+	YaapShmemPtr      local_spill_head_dp;
+	YaapShmemPtr      flat_spill_extent_dp;
+	YaapShmemPtr      bypass_head_dp;
+	YaapShmemPtr      bypass_tail_dp;
 	uint32_t         bypass_row_count;
 };
 
@@ -87,24 +83,24 @@ struct HashAggSharedPayload
 	bool        finalized;
 	uint8_t     _pad[1];
 	uint16_t    distinct_agg_count;
-	pg_atomic_uint32 source_partition_next;
-	dsa_pointer layout_dp;                     /* TupleDataLayout for grouped output rows */
-	dsa_pointer partitions_dp;                 /* HashAggPartition[partition_count] */
-	dsa_pointer distinct_layout_dp;            /* TupleDataLayout for COUNT(DISTINCT) #0, optional */
-	dsa_pointer distinct_partitions_dp;        /* HashAggPartition[partition_count] #0, optional */
-	dsa_pointer distinct_agg_indices_dp;       /* uint16_t[distinct_agg_count] */
-	dsa_pointer distinct_layout_dps_dp;        /* dsa_pointer[distinct_agg_count] */
-	dsa_pointer distinct_partitions_dps_dp;    /* dsa_pointer[distinct_agg_count] */
-	dsa_pointer local_partitions_registry_dp;  /* dsa_pointer[local_state_slot_count] */
-	dsa_pointer local_bypass_slabs_dp;         /* dsa_pointer[local_state_slot_count] */
-	pg_atomic_uint64 topn_bound_w0;
-	pg_atomic_uint32 combine_partitions_done;
-	pg_atomic_uint32 distinct_saw_input;
+	YaapAtomicU32 source_partition_next;
+	YaapShmemPtr layout_dp;                     /* TupleDataLayout for grouped output rows */
+	YaapShmemPtr partitions_dp;                 /* HashAggPartition[partition_count] */
+	YaapShmemPtr distinct_layout_dp;            /* TupleDataLayout for COUNT(DISTINCT) #0, optional */
+	YaapShmemPtr distinct_partitions_dp;        /* HashAggPartition[partition_count] #0, optional */
+	YaapShmemPtr distinct_agg_indices_dp;       /* uint16_t[distinct_agg_count] */
+	YaapShmemPtr distinct_layout_dps_dp;        /* YaapShmemPtr[distinct_agg_count] */
+	YaapShmemPtr distinct_partitions_dps_dp;    /* YaapShmemPtr[distinct_agg_count] */
+	YaapShmemPtr local_partitions_registry_dp;  /* YaapShmemPtr[local_state_slot_count] */
+	YaapShmemPtr local_bypass_slabs_dp;         /* YaapShmemPtr[local_state_slot_count] */
+	YaapAtomicU64 topn_bound_w0;
+	YaapAtomicU32 combine_partitions_done;
+	YaapAtomicU32 distinct_saw_input;
 };
 
 struct PerfectHashLocalRegistryEntry
 {
-	dsa_pointer tdc_dp;
+	YaapShmemPtr tdc_dp;
 	uint64_t    charged_bytes;
 };
 
@@ -115,19 +111,19 @@ struct PerfectHashAggSharedPayload
 	uint32_t    perfect_hash_capacity;
 	bool        finalized;
 	uint8_t     _pad[3];
-	dsa_pointer global_tdc_dp;                 /* TupleDataCollection */
+	YaapShmemPtr global_tdc_dp;                 /* TupleDataCollection */
 	uint64_t    global_tdc_charged_bytes;
 	uint64_t    global_index_charged_bytes;
-	dsa_pointer segment_arena_dp;
-	dsa_pointer segment_desc_dp;
+	YaapShmemPtr segment_arena_dp;
+	YaapShmemPtr segment_desc_dp;
 	uint32_t    segment_arena_id;
 	uint32_t    segment_id;
 	uint32_t    segment_generation;
 	bool        segment_backed;
 	bool        segment_retired;
 	uint8_t     _segment_pad[2];
-	dsa_pointer global_index_dp;               /* uint32_t[perfect_hash_capacity] */
-	dsa_pointer local_partitions_registry_dp;  /* PerfectHashLocalRegistryEntry[local_state_slot_count] */
+	YaapShmemPtr global_index_dp;               /* uint32_t[perfect_hash_capacity] */
+	YaapShmemPtr local_partitions_registry_dp;  /* PerfectHashLocalRegistryEntry[local_state_slot_count] */
 };
 
 inline uint32_t

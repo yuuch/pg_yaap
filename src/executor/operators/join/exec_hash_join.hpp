@@ -1,9 +1,6 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
 
 #include <span>
 
@@ -22,11 +19,11 @@ struct OpDescriptor;
 
 class HashJoinGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area              *dsa = nullptr;
-	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
-	dsa_pointer            probe_key_layout_dp = InvalidDsaPointer;
-	dsa_pointer            build_key_layout_dp = InvalidDsaPointer;
-	dsa_pointer            build_layout_dp = InvalidDsaPointer;
+	YaapShmemArea              *dsa = nullptr;
+	YaapShmemPtr            shared_payload_dp = kInvalidShmemPtr;
+	YaapShmemPtr            probe_key_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr            build_key_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr            build_layout_dp = kInvalidShmemPtr;
 	HashJoinSharedPayload *payload = nullptr;
 	const TupleDataLayout *probe_key_layout = nullptr;
 	const TupleDataLayout *build_key_layout = nullptr;
@@ -38,14 +35,14 @@ public:
 	uint32_t               local_state_slot_count = 0;
 	bool                   finalized = false;
 	uint8_t                n_runtime_filters = 0;
-	dsa_pointer            runtime_filter_dps[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	YaapShmemPtr            runtime_filter_dps[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 	uint8_t                runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 	HashJoinRuntimeFilter *runtime_filters[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 };
 
 class HashJoinLocalSinkState final : public LocalSinkState {
 public:
-	explicit HashJoinLocalSinkState(MemoryContext mcxt)
+	explicit HashJoinLocalSinkState(YaapMemoryContext mcxt)
 		: partition_key_segmented(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
 		  partition_row_segmented(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt))
 	{
@@ -57,8 +54,8 @@ public:
 		uint64_t rows = 0;
 		bool     published = false;
 	};
-	dsa_pointer            build_keys_dp = InvalidDsaPointer;
-	dsa_pointer            build_rows_dp = InvalidDsaPointer;
+	YaapShmemPtr            build_keys_dp = kInvalidShmemPtr;
+	YaapShmemPtr            build_rows_dp = kInvalidShmemPtr;
 	const TupleDataLayout *build_key_layout = nullptr;
 	const TupleDataLayout *build_layout = nullptr;
 	TupleDataCollection   *build_keys = nullptr;
@@ -67,9 +64,9 @@ public:
 	buffer::YaapSegmentedTdc row_segmented;
 	PgVector<buffer::YaapSegmentedTdc> partition_key_segmented;
 	PgVector<buffer::YaapSegmentedTdc> partition_row_segmented;
-	dsa_pointer partition_state_dp = InvalidDsaPointer;
-	dsa_pointer key_refs_dp = InvalidDsaPointer;
-	dsa_pointer row_refs_dp = InvalidDsaPointer;
+	YaapShmemPtr partition_state_dp = kInvalidShmemPtr;
+	YaapShmemPtr key_refs_dp = kInvalidShmemPtr;
+	YaapShmemPtr row_refs_dp = kInvalidShmemPtr;
 	bool segmented_writer_initialized = false;
 	uint32_t spill_scan_ticks = 0;
 	uint64_t build_input_rows = 0;
@@ -84,17 +81,17 @@ public:
 class ExecHashJoin final : public ExecOperator {
 public:
 	ExecHashJoin(const TupleDataLayout *left_key_layout,
-	                 dsa_pointer left_key_layout_dp,
+	                 YaapShmemPtr left_key_layout_dp,
 	                 const TupleDataLayout *right_key_layout,
-	                 dsa_pointer right_key_layout_dp,
+	                 YaapShmemPtr right_key_layout_dp,
 	                 const TupleDataLayout *left_payload_layout,
 	                 const TupleDataLayout *right_payload_layout,
-	                 dsa_pointer right_payload_layout_dp,
+	                 YaapShmemPtr right_payload_layout_dp,
 	                 std::span<const HashJoinOutputColumnDesc> output_columns,
 	                 std::span<const HashJoinFilterInputDesc> filter_inputs,
 	                 yaap::core::ExprProgram filter_program,
 	                 HashJoinMatchMode join_mode,
-	                 dsa_pointer shared_payload_dp,
+	                 YaapShmemPtr shared_payload_dp,
 	                 uint16_t n_left_keys,
 	                 uint16_t n_right_keys,
 	                 uint32_t max_rows = 1024)
@@ -141,10 +138,10 @@ public:
 										 uint32_t partition_id) override;
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
-	void SetProbeBatch(OperatorState &state, dsa_pointer batch_dp);
+	void SetProbeBatch(OperatorState &state, YaapShmemPtr batch_dp);
 	void SetProbeBatchChunkOrdinalBase(OperatorState &state, uint64_t base_ord);
-	void BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id);
-	void DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t &cursor,
+	void BuildBatchPartition(ExecCtx &ctx, YaapShmemPtr batch_dp, uint32_t partition_id);
+	void DrainBuildResultRows(ExecCtx &ctx, YaapShmemPtr batch_dp, uint32_t &cursor,
 						  uint32_t end, OperatorState &state, PipelineChunk &out);
 	OperatorWorkBatchPlan PlanNextOperatorWork(ExecCtx &ctx, uint32_t max_workers) override;
 	void ExecuteOperatorWorkTask(ExecCtx &ctx,
@@ -162,12 +159,12 @@ public:
 	void ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_id);
 
 	const TupleDataLayout *left_key_layout() const { return left_key_layout_; }
-	dsa_pointer left_key_layout_dp() const { return left_key_layout_dp_; }
+	YaapShmemPtr left_key_layout_dp() const { return left_key_layout_dp_; }
 	const TupleDataLayout *right_key_layout() const { return right_key_layout_; }
-	dsa_pointer right_key_layout_dp() const { return right_key_layout_dp_; }
+	YaapShmemPtr right_key_layout_dp() const { return right_key_layout_dp_; }
 	const TupleDataLayout *left_payload_layout() const { return left_payload_layout_; }
 	const TupleDataLayout *right_payload_layout() const { return right_payload_layout_; }
-	dsa_pointer right_payload_layout_dp() const { return right_payload_layout_dp_; }
+	YaapShmemPtr right_payload_layout_dp() const { return right_payload_layout_dp_; }
 	const HashJoinOutputColumnDesc *output_columns() const { return output_columns_; }
 	uint16_t output_column_count() const { return output_column_count_; }
 	const HashJoinFilterInputDesc *filter_inputs() const { return filter_inputs_; }
@@ -180,16 +177,16 @@ public:
 	void set_null_aware_mark(bool v) { null_aware_mark_ = v; }
 	bool has_partition_probe() const { return has_partition_probe_; }
 	void set_has_partition_probe(bool v) { has_partition_probe_ = v; }
-	dsa_pointer shared_payload_dp() const;
+	YaapShmemPtr shared_payload_dp() const;
 	uint8_t n_runtime_filters() const { return n_runtime_filters_; }
-	dsa_pointer runtime_filter_dp(uint8_t idx) const {
-		return idx < n_runtime_filters_ ? runtime_filter_dps_[idx] : InvalidDsaPointer;
+	YaapShmemPtr runtime_filter_dp(uint8_t idx) const {
+		return idx < n_runtime_filters_ ? runtime_filter_dps_[idx] : kInvalidShmemPtr;
 	}
 	uint8_t runtime_filter_key_idx(uint8_t idx) const {
 		return idx < n_runtime_filters_ ? runtime_filter_key_idx_[idx] : 0;
 	}
-	bool AddRuntimeFilter(dsa_pointer dp, uint8_t key_idx) {
-		if (n_runtime_filters_ >= MAX_HASH_JOIN_RUNTIME_FILTERS || !DsaPointerIsValid(dp))
+	bool AddRuntimeFilter(YaapShmemPtr dp, uint8_t key_idx) {
+		if (n_runtime_filters_ >= MAX_HASH_JOIN_RUNTIME_FILTERS || !ShmemPtrIsValid(dp))
 			return false;
 		runtime_filter_dps_[n_runtime_filters_] = dp;
 		runtime_filter_key_idx_[n_runtime_filters_] = key_idx;
@@ -202,12 +199,12 @@ public:
 
 private:
 	const TupleDataLayout          *left_key_layout_ = nullptr;
-	dsa_pointer                     left_key_layout_dp_;
+	YaapShmemPtr                     left_key_layout_dp_;
 	const TupleDataLayout          *right_key_layout_ = nullptr;
-	dsa_pointer                     right_key_layout_dp_;
+	YaapShmemPtr                     right_key_layout_dp_;
 	const TupleDataLayout          *left_payload_layout_ = nullptr;
 	const TupleDataLayout          *right_payload_layout_ = nullptr;
-	dsa_pointer                     right_payload_layout_dp_;
+	YaapShmemPtr                     right_payload_layout_dp_;
 	const HashJoinOutputColumnDesc *output_columns_ = nullptr;
 	uint16_t                        output_column_count_;
 	const HashJoinFilterInputDesc  *filter_inputs_ = nullptr;
@@ -217,9 +214,9 @@ private:
 	bool                            null_keys_match_ = false;
 	bool                            null_aware_mark_ = false;
 	bool                            has_partition_probe_ = false;
-	dsa_pointer                     shared_payload_dp_;
+	YaapShmemPtr                     shared_payload_dp_;
 	uint8_t                         n_runtime_filters_ = 0;
-	dsa_pointer                     runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	YaapShmemPtr                     runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 	uint8_t                         runtime_filter_key_idx_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 	uint16_t                        n_left_keys_;
 	uint16_t                        n_right_keys_;

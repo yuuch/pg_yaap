@@ -1,7 +1,9 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/dsa_allocation.hpp"
 #include "operators/join/hash_join_batch_manager.hpp"
 #include "operators/join/hash_join_repartition.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 #include <bit>
 
 namespace pg_yaap::pipeline::hash_join_hybrid {
@@ -12,13 +14,13 @@ uint64_t
 BuildPartitionRows(ExecCtx &ctx, HashJoinSharedPayload *build, uint32_t part)
 {
 	auto *registry = static_cast<HashJoinLocalBuildRegistryEntry *>(
-		dsa_get_address(ctx.dsa, build->local_build_registry_dp));
+		YaapShmemGetAddress(ctx.dsa, build->local_build_registry_dp));
 	uint64_t rows = 0;
 	for (uint32_t slot = 0; slot < build->local_state_slot_count; ++slot) {
-		if (!DsaPointerIsValid(registry[slot].partition_state_dp))
+		if (!ShmemPtrIsValid(registry[slot].partition_state_dp))
 			continue;
 		auto *parts = static_cast<HashJoinLocalPartitionState *>(
-			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+			YaapShmemGetAddress(ctx.dsa, registry[slot].partition_state_dp));
 		rows += parts[part].row_count;
 	}
 	return rows;
@@ -37,7 +39,7 @@ CanUsePerfectHashBatch(const ExecHashJoin &join,
 	    build->build_non_null_key_rows == 0 || plan_rows == 0 ||
 	    build->build_non_null_key_rows > plan_rows || join.null_keys_match())
 		return false;
-	if (pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&build->build_has_null_key)) == 0 &&
+	if (YaapAtomicRead(&build->build_has_null_key) == 0 &&
 	    build->build_non_null_key_rows != plan_rows)
 		return false;
 	const uint64_t all_mask = build->build_partition_count == 64
@@ -85,95 +87,95 @@ CanUsePerfectHashBatch(const ExecHashJoin &join,
 void
 AcquireHybridSegment(ExecCtx &ctx,
                      ExecHashJoin &join,
-                     dsa_pointer arena,
+                     YaapShmemPtr arena,
                      buffer::YaapSharedSegmentDesc *segment,
                      buffer::YaapSpillStore &spill,
                      buffer::YaapSharedSegmentReadLease *lease,
-                     dsa_pointer extra_evict_arena)
+                     YaapShmemPtr extra_evict_arena)
 {
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	for (uint32_t attempt = 0; attempt < 100000; ++attempt) {
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+		YaapCheckForInterrupts();
 		if (PipelineCancelRequested(ctx))
-			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: paired probe canceled");
+			YaapThrowError(YaapSqlState::kQueryCanceled, "pg_yaap: paired probe canceled");
 		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena, handle, lease))
 			return;
-		if (pg_atomic_read_u32(&segment->state) ==
+		if (YaapAtomicRead(&segment->state) ==
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED)) {
-			const bool loaded = yaap::postgres::InvokePgKernelCall([&]() {
+			const bool loaded = ([&]() {
 				return buffer::YaapSharedSegmentReload(
 					ctx.dsa, Budget(ctx), handle, arena, &spill, segment->spill_extent, lease);
-			});
+			})();
 			if (loaded)
 				return;
 			if (join.EvictUnusedBuildSegment(ctx, handle))
 				continue;
 			if (ctx.control != nullptr) {
 				auto *budget = Budget(ctx);
-				if (DsaPointerIsValid(arena) &&
+				if (ShmemPtrIsValid(arena) &&
 				    arena != ctx.control->large_shared_segment_arena_root &&
 				    arena != ctx.control->shared_segment_arena_root &&
-				    yaap::postgres::InvokePgKernelCall([&]() {
+				    ([&]() {
 					    return buffer::YaapSharedSegmentArenaEvictPublished(
-						    ctx.dsa, budget, arena, &ctx.control->spill_fileset, ctx.mcxt, 1u, handle);
-				    }) > 0)
+						    ctx.dsa, budget, arena, ctx.control->spill_fileset_ptr(), ctx.mcxt, 1u, handle);
+				    })() > 0)
 					continue;
-				if (DsaPointerIsValid(extra_evict_arena) &&
+				if (ShmemPtrIsValid(extra_evict_arena) &&
 				    extra_evict_arena != arena &&
 				    extra_evict_arena != ctx.control->large_shared_segment_arena_root &&
 				    extra_evict_arena != ctx.control->shared_segment_arena_root &&
-				    yaap::postgres::InvokePgKernelCall([&]() {
+				    ([&]() {
 					    return buffer::YaapSharedSegmentArenaEvictPublished(
-						    ctx.dsa, budget, extra_evict_arena, &ctx.control->spill_fileset, ctx.mcxt, 1u, handle);
-				    }) > 0)
+						    ctx.dsa, budget, extra_evict_arena, ctx.control->spill_fileset_ptr(), ctx.mcxt, 1u, handle);
+				    })() > 0)
 					continue;
 			}
 		}
 		ctx.PollLeaderWork();
-		pg_usleep(100L);
+		YaapSleepMicros(100L);
 	}
-	YAAP_ERROR("pg_yaap: paired hash join could not acquire segment %u", segment->segment_id);
+	YaapThrowInternalError("pg_yaap: paired hash join could not acquire segment %u", segment->segment_id);
 }
 
 void
-RetireHybridSegment(ExecCtx &ctx, dsa_pointer arena, const buffer::YaapSegmentHandle &handle)
+RetireHybridSegment(ExecCtx &ctx, YaapShmemPtr arena, const buffer::YaapSegmentHandle &handle)
 {
 	for (uint32_t attempt = 0; attempt < 100000; ++attempt) {
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		const bool retired = yaap::postgres::InvokePgKernelCall([&]() {
+		YaapCheckForInterrupts();
+		const bool retired = ([&]() {
 			return buffer::YaapSharedSegmentRetire(ctx.dsa, Budget(ctx), arena, handle, true);
-		});
+		})();
 		if (retired)
 			return;
 		if (PipelineCancelRequested(ctx))
-			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: probe retirement canceled");
+			YaapThrowError(YaapSqlState::kQueryCanceled, "pg_yaap: probe retirement canceled");
 		ctx.PollLeaderWork();
-		pg_usleep(100L);
+		YaapSleepMicros(100L);
 	}
-	YAAP_ERROR("pg_yaap: probe partition retirement failed");
+	YaapThrowInternalError("pg_yaap: probe partition retirement failed");
 }
 
 void
 SpillHybridSegment(ExecCtx &ctx,
-                   dsa_pointer arena,
+                   YaapShmemPtr arena,
                    buffer::YaapSharedSegmentDesc *segment,
                    buffer::YaapSpillStore &spill)
 {
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	buffer::YaapSpillExtent extent{};
-	if (pg_atomic_read_u32(&segment->state) !=
+	if (YaapAtomicRead(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		return;
-	const bool spilled = yaap::postgres::InvokePgKernelCall([&]() {
+	const bool spilled = ([&]() {
 		return buffer::YaapSharedSegmentSpill(ctx.dsa, Budget(ctx), handle, arena, &spill, &extent);
-	});
+	})();
 	if (!spilled) {
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		const uint32_t state = YaapAtomicRead(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
 		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) ||
 		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED))
 			return;
-		YAAP_ERROR("pg_yaap: probe partition spill failed");
+		YaapThrowInternalError("pg_yaap: probe partition spill failed");
 	}
 }
 
@@ -182,18 +184,18 @@ AdmissionBudget(ExecCtx &ctx, ProbePayload *p, bool hard_mode)
 {
 	auto *budget = Budget(ctx);
 	uint64_t evictable = 0;
-	auto add_evictable = [&](dsa_pointer arena_dp) {
-		if (!DsaPointerIsValid(arena_dp))
+	auto add_evictable = [&](YaapShmemPtr arena_dp) {
+		if (!ShmemPtrIsValid(arena_dp))
 			return;
 		auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
 		if (arena == nullptr)
 			return;
-		for (dsa_pointer dp = arena->first_segment_dp; DsaPointerIsValid(dp);) {
-			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-			if (pg_atomic_read_u32(&segment->state) ==
+		for (YaapShmemPtr dp = arena->first_segment_dp; ShmemPtrIsValid(dp);) {
+			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(ctx.dsa, dp));
+			if (YaapAtomicRead(&segment->state) ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-				pg_atomic_read_u32(&segment->readers) == 0 &&
-				DsaPointerIsValid(segment->payload_dp))
+				YaapAtomicRead(&segment->readers) == 0 &&
+				ShmemPtrIsValid(segment->payload_dp))
 				evictable += segment->capacity;
 			dp = segment->next_dp;
 		}
@@ -202,7 +204,7 @@ AdmissionBudget(ExecCtx &ctx, ProbePayload *p, bool hard_mode)
 		add_evictable(ctx.control->large_shared_segment_arena_root);
 		add_evictable(ctx.control->shared_segment_arena_root);
 	}
-	if (p != nullptr && DsaPointerIsValid(p->arena_dp))
+	if (p != nullptr && ShmemPtrIsValid(p->arena_dp))
 		add_evictable(p->arena_dp);
 	const uint64_t eff_hard = buffer::YaapBufferEffectiveHardLimit(budget);
 	const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
@@ -258,12 +260,12 @@ DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, ui
 	const uint64_t entries = std::max<uint64_t>(1, plan.rows);
 	if (HashJoinTracksBuildMatches(join.join_mode()))
 		plan.matched_word_count = static_cast<uint32_t>((entries + 31u) / 32u);
-	const uint64_t hash_table_bytes = static_cast<uint64_t>(plan.capacity) * sizeof(pg_atomic_uint32);
+	const uint64_t hash_table_bytes = static_cast<uint64_t>(plan.capacity) * sizeof(YaapAtomicU32);
 	const uint64_t hash_links_bytes = entries * sizeof(uint32_t);
 	const uint64_t hash_salts_bytes = plan.perfect_hash ? 0u : entries * sizeof(uint16_t);
 	const uint64_t row_refs_bytes = entries * sizeof(HashJoinBatchRowRef);
 	const uint64_t ref_array_count = (build->build_rows_use_keys || plan.perfect_hash) ? 1u : 2u;
-	const uint64_t matched_bytes = static_cast<uint64_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32);
+	const uint64_t matched_bytes = static_cast<uint64_t>(plan.matched_word_count) * sizeof(YaapAtomicU32);
 	const uint64_t segments_bytes = static_cast<uint64_t>(plan.segments) * sizeof(HashJoinBatchSegment);
 	const uint64_t map_bytes = static_cast<uint64_t>(plan.map_count) * sizeof(uint32_t);
 	if (hash_table_bytes > kYaapMaxSafeDsaSingleAllocBytes ||
@@ -310,30 +312,30 @@ void
 ChargeBatchDirectory(ExecCtx &ctx, ExecHashJoin &join, uint64_t bytes)
 {
 	(void) join;
-	yaap::postgres::InvokePgKernelCall([&]() {
+	([&]() {
 		RuntimeAcquireExternalBytes(ctx, bytes, "batch hash directory");
-	});
+	})();
 }
 
-dsa_pointer
+YaapShmemPtr
 CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint64_t mask)
 {
 	if (mask == 0)
-		return InvalidDsaPointer;
+		return kInvalidShmemPtr;
 	const auto plan = DescribeBatch(ctx, join, build, mask);
 	if (plan.directory_bytes == UINT64_MAX)
-		YAAP_ERROR("pg_yaap: batch hash table exceeds row-index range");
+		YaapThrowInternalError("pg_yaap: batch hash table exceeds row-index range");
 	ChargeBatchDirectory(ctx, join, plan.directory_bytes);
-	dsa_pointer dp = InvalidDsaPointer;
+	YaapShmemPtr dp = kInvalidShmemPtr;
 	try {
-		dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return dsa_allocate0(ctx.dsa, sizeof(HashJoinBatch));
-		});
+		dp = ([&]() {
+			return YaapDsaAllocateZero(ctx.dsa, sizeof(HashJoinBatch));
+		})();
 	} catch (...) {
 		buffer::YaapBufferReleaseExternalBytes(Budget(ctx), plan.directory_bytes);
 		throw;
 	}
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, dp));
 	batch->partition_mask = mask;
 	batch->charged_bytes = plan.directory_bytes;
 	batch->row_count = static_cast<uint32_t>(plan.rows);
@@ -343,40 +345,40 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 	batch->perfect_hash_enabled = plan.perfect_hash ? 1 : 0;
 	batch->perfect_min_key = plan.perfect_min_key;
 	batch->perfect_range = plan.perfect_range;
-	pg_atomic_init_u32(&batch->perfect_has_duplicates, 0);
+	YaapAtomicInit(&batch->perfect_has_duplicates, 0);
 	try {
-		auto alloc_dsa = [&](size_t sz) -> dsa_pointer {
-			return yaap::postgres::InvokePgKernelCall([&]() {
+		auto alloc_dsa = [&](size_t sz) -> YaapShmemPtr {
+			return ([&]() {
 				return YaapDsaAllocate(ctx.dsa, sz);
-			});
+			})();
 		};
 		if (plan.matched_word_count > 0)
 			batch->matched_bitmap_dp = alloc_dsa(
-				static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
+				static_cast<size_t>(plan.matched_word_count) * sizeof(YaapAtomicU32));
 		std::memcpy(batch->partition_offsets, plan.offsets, sizeof(plan.offsets));
 		std::memcpy(batch->bucket_offsets, plan.bucket_offsets, sizeof(plan.bucket_offsets));
 		std::memcpy(batch->bucket_masks, plan.bucket_masks, sizeof(plan.bucket_masks));
-		pg_atomic_init_u32(&batch->next_pin, 0);
-		pg_atomic_init_u32(&batch->next_partition, 0);
-		pg_atomic_init_u32(&batch->unmatched_cursor, 0);
-		pg_atomic_init_u32(&batch->matched_build_rows, 0);
+		YaapAtomicInit(&batch->next_pin, 0);
+		YaapAtomicInit(&batch->next_partition, 0);
+		YaapAtomicInit(&batch->unmatched_cursor, 0);
+		YaapAtomicInit(&batch->matched_build_rows, 0);
 		if (plan.matched_word_count > 0) {
-			auto *matched_words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa,
+			auto *matched_words = static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(ctx.dsa,
 				batch->matched_bitmap_dp));
 			for (uint32_t i = 0; i < plan.matched_word_count; ++i)
-				pg_atomic_init_u32(&matched_words[i], 0);
+				YaapAtomicInit(&matched_words[i], 0);
 		}
 		const size_t entries = std::max<uint32_t>(1, batch->row_count);
-		batch->hash_table_dp = alloc_dsa(static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
+		batch->hash_table_dp = alloc_dsa(static_cast<size_t>(plan.capacity) * sizeof(YaapAtomicU32));
 		batch->hash_links_dp = alloc_dsa(entries * sizeof(uint32_t));
 		batch->hash_salts_dp = plan.perfect_hash
-			? InvalidDsaPointer
+			? kInvalidShmemPtr
 			: alloc_dsa(entries * sizeof(uint16_t));
 		if (build->build_rows_use_keys) {
 			batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
 			batch->row_refs_dp = batch->key_refs_dp;
 		} else if (plan.perfect_hash) {
-			batch->key_refs_dp = InvalidDsaPointer;
+			batch->key_refs_dp = kInvalidShmemPtr;
 			batch->row_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
 		} else {
 			batch->key_refs_dp = alloc_dsa(entries * sizeof(HashJoinBatchRowRef));
@@ -386,14 +388,14 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 			batch->segments_dp = alloc_dsa(static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
 		if (plan.map_count)
 			batch->segment_map_dp = alloc_dsa(static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
-		auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
+		auto *heads = static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(ctx.dsa, batch->hash_table_dp));
 		for (uint32_t i = 0; i < plan.capacity; ++i)
-			pg_atomic_init_u32(&heads[i], UINT32_MAX);
+			YaapAtomicInit(&heads[i], UINT32_MAX);
 		auto *segments = plan.segments
-			? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
+			? static_cast<HashJoinBatchSegment *>(YaapShmemGetAddress(ctx.dsa, batch->segments_dp))
 			: nullptr;
 		auto *map = plan.map_count
-			? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp))
+			? static_cast<uint32_t *>(YaapShmemGetAddress(ctx.dsa, batch->segment_map_dp))
 			: nullptr;
 		if (map)
 			std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
@@ -405,10 +407,10 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 				[&](buffer::YaapSharedSegmentDesc *segment) {
 					if (index >= plan.segments || segment->segment_id >= plan.map_count ||
 						map[segment->segment_id] != UINT32_MAX)
-						YAAP_ERROR("pg_yaap: invalid or duplicate batch segment");
+						YaapThrowInternalError("pg_yaap: invalid or duplicate batch segment");
 					segments[index] = HashJoinBatchSegment{
 						segment->self_dp,
-						InvalidDsaPointer,
+						kInvalidShmemPtr,
 						segment->arena_id,
 						segment->segment_id,
 						segment->generation,
@@ -418,7 +420,7 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 				});
 		}
 		if (index != plan.segments)
-			YAAP_ERROR("pg_yaap: batch segment count changed");
+			YaapThrowInternalError("pg_yaap: batch segment count changed");
 		ValidateHashJoinBatch(batch);
 	} catch (...) {
 		DestroyBatch(ctx, build->segment_arena_dp, dp);
@@ -428,29 +430,29 @@ CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint
 }
 
 void
-DestroyBatch(ExecCtx &ctx, dsa_pointer build_arena_dp, dsa_pointer dp)
+DestroyBatch(ExecCtx &ctx, YaapShmemPtr build_arena_dp, YaapShmemPtr dp)
 {
-	if (!DsaPointerIsValid(dp))
+	if (!ShmemPtrIsValid(dp))
 		return;
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, dp));
 	if (batch->charged_bytes != 0) {
-		if (DsaPointerIsValid(batch->segments_dp) && DsaPointerIsValid(build_arena_dp)) {
+		if (ShmemPtrIsValid(batch->segments_dp) && ShmemPtrIsValid(build_arena_dp)) {
 			auto *segments = static_cast<HashJoinBatchSegment *>(
-				dsa_get_address(ctx.dsa, batch->segments_dp));
+				YaapShmemGetAddress(ctx.dsa, batch->segments_dp));
 			for (uint32_t i = 0; i < batch->segment_count; ++i) {
-				if (!DsaPointerIsValid(segments[i].payload_dp))
+				if (!ShmemPtrIsValid(segments[i].payload_dp))
 					continue;
 				buffer::YaapSharedSegmentReadLease lease;
 				lease.handle = buffer::YaapSegmentHandle{
 					segments[i].arena_id, segments[i].segment_id, segments[i].generation};
-				lease.data = dsa_get_address(ctx.dsa, segments[i].payload_dp);
+				lease.data = YaapShmemGetAddress(ctx.dsa, segments[i].payload_dp);
 				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, build_arena_dp, &lease);
-				segments[i].payload_dp = InvalidDsaPointer;
+				segments[i].payload_dp = kInvalidShmemPtr;
 			}
 		}
 		if (batch->row_refs_dp == batch->key_refs_dp)
-			batch->row_refs_dp = InvalidDsaPointer;
-		dsa_pointer *arrays[] = {
+			batch->row_refs_dp = kInvalidShmemPtr;
+		YaapShmemPtr *arrays[] = {
 			&batch->matched_bitmap_dp,
 			&batch->segments_dp,
 			&batch->segment_map_dp,
@@ -461,19 +463,19 @@ DestroyBatch(ExecCtx &ctx, dsa_pointer build_arena_dp, dsa_pointer dp)
 			&batch->row_refs_dp
 		};
 		for (auto *array : arrays) {
-			if (DsaPointerIsValid(*array)) {
-				const dsa_pointer to_free = *array;
-				yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, to_free); });
+			if (ShmemPtrIsValid(*array)) {
+				const YaapShmemPtr to_free = *array;
+				([&]() { YaapShmemFree(ctx.dsa, to_free); })();
 			}
-			*array = InvalidDsaPointer;
+			*array = kInvalidShmemPtr;
 		}
 		buffer::YaapBufferReleaseExternalBytes(Budget(ctx), batch->charged_bytes);
 		batch->charged_bytes = 0;
 	}
-	yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, dp); });
+	([&]() { YaapShmemFree(ctx.dsa, dp); })();
 }
 
-dsa_pointer
+YaapShmemPtr
 CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 {
 	auto *build = BuildPayload(ctx, join);
@@ -482,13 +484,13 @@ CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 	};
 	auto evict_all_unused = [&]() {
 		while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
-		if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+		if (ctx.control != nullptr && ShmemPtrIsValid(p->arena_dp)) {
 			auto *budget = Budget(ctx);
-			while (yaap::postgres::InvokePgKernelCall([&]() {
+			while (([&]() {
 				return buffer::YaapSharedSegmentArenaEvictPublished(
 					ctx.dsa, budget, p->arena_dp,
-					&ctx.control->spill_fileset, ctx.mcxt, 1u);
-			}) > 0) {}
+					ctx.control->spill_fileset_ptr(), ctx.mcxt, 1u);
+			})() > 0) {}
 		}
 	};
 	for (;;) {
@@ -520,7 +522,7 @@ CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		const uint64_t candidates = all & ~p->completed_mask;
 		if (candidates == 0)
-			return InvalidDsaPointer;
+			return kInvalidShmemPtr;
 		uint64_t mask = ChooseBatch(ctx, join, build, candidates, AdmissionBudget(ctx, p));
 		if (mask == 0) {
 			evict_all_unused();
@@ -556,45 +558,45 @@ void
 PinBatchSegments(ExecCtx &ctx,
                  ExecHashJoin &join,
                  ProbePayload *p,
-                 dsa_pointer build_arena_dp,
-                 dsa_pointer dp)
+                 YaapShmemPtr build_arena_dp,
+                 YaapShmemPtr dp)
 {
-	if (!DsaPointerIsValid(dp) || !HybridLive(ctx, p))
+	if (!ShmemPtrIsValid(dp) || !HybridLive(ctx, p))
 		return;
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, dp));
 	if (batch->segment_count == 0)
 		return;
-	auto *segments = static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
+	auto *segments = static_cast<HashJoinBatchSegment *>(YaapShmemGetAddress(ctx.dsa, batch->segments_dp));
 	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset);
+	spill.AttachSharedFileSet(ctx.control->spill_fileset_ptr());
 	while (HybridLive(ctx, p)) {
-		const uint32_t idx = pg_atomic_fetch_add_u32(&batch->next_pin, 1);
+		const uint32_t idx = YaapAtomicFetchAdd(&batch->next_pin, 1);
 		if (idx >= batch->segment_count)
 			break;
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, segments[idx].descriptor_dp));
+			YaapShmemGetAddress(ctx.dsa, segments[idx].descriptor_dp));
 		buffer::YaapSharedSegmentReadLease lease;
 		AcquireHybridSegment(ctx, join, build_arena_dp, segment, spill, &lease, p->arena_dp);
 		if (segment->generation != segments[idx].generation ||
-			!DsaPointerIsValid(segment->payload_dp) ||
-			pg_atomic_read_u32(&segment->readers) == 0) {
+			!ShmemPtrIsValid(segment->payload_dp) ||
+			YaapAtomicRead(&segment->readers) == 0) {
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, build_arena_dp, &lease);
-			YAAP_ERROR("pg_yaap: batch segment is not pinned before build");
+			YaapThrowInternalError("pg_yaap: batch segment is not pinned before build");
 		}
 		/* Batch owns this single read pin until DestroyBatch releases it. */
 		segments[idx].payload_dp = segment->payload_dp;
-		pg_write_barrier();
+		YaapWriteBarrier();
 	}
 }
 
 void
-BuildBatchPartitions(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p, dsa_pointer dp)
+BuildBatchPartitions(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p, YaapShmemPtr dp)
 {
-	if (!DsaPointerIsValid(dp) || !HybridLive(ctx, p))
+	if (!ShmemPtrIsValid(dp) || !HybridLive(ctx, p))
 		return;
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, dp));
 	while (HybridLive(ctx, p)) {
-		const uint32_t part = pg_atomic_fetch_add_u32(&batch->next_partition, 1);
+		const uint32_t part = YaapAtomicFetchAdd(&batch->next_partition, 1);
 		if (part >= p->partitions)
 			break;
 		if (((batch->partition_mask >> part) & 1u) == 0)
@@ -609,30 +611,30 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 	if (p == nullptr || p->consumed)
 		return;
 	if (p->hybrid && !PipelineCancelRequested(ctx) &&
-		pg_atomic_read_u32(&p->abandoned) == 0 &&
+		YaapAtomicRead(&p->abandoned) == 0 &&
 		(p->stage_phase != HybridStagePhase::COMPLETE || p->active_pairs != 0))
-		YAAP_ERROR("pg_yaap: hybrid hash join cleanup before complete drain");
+		YaapThrowInternalError("pg_yaap: hybrid hash join cleanup before complete drain");
 
 	auto *b = BuildPayload(ctx, join);
-	const dsa_pointer build_arena_dp = b != nullptr ? b->segment_arena_dp : InvalidDsaPointer;
-	if (DsaPointerIsValid(p->initial_batch_dp)) {
+	const YaapShmemPtr build_arena_dp = b != nullptr ? b->segment_arena_dp : kInvalidShmemPtr;
+	if (ShmemPtrIsValid(p->initial_batch_dp)) {
 		if (p->current_batch_dp == p->initial_batch_dp)
-			p->current_batch_dp = InvalidDsaPointer;
+			p->current_batch_dp = kInvalidShmemPtr;
 		DestroyBatch(ctx, build_arena_dp, p->initial_batch_dp);
-		p->initial_batch_dp = InvalidDsaPointer;
+		p->initial_batch_dp = kInvalidShmemPtr;
 	}
-	if (DsaPointerIsValid(p->current_batch_dp)) {
-		auto *cur_batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
+	if (ShmemPtrIsValid(p->current_batch_dp)) {
+		auto *cur_batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, p->current_batch_dp));
 		if (cur_batch != nullptr && cur_batch->charged_bytes != 0 && IsSubPartitionBatch(cur_batch)) {
-			const dsa_pointer sk = cur_batch->sub_build_key_first_dp;
-			const dsa_pointer sr = cur_batch->sub_build_row_first_dp;
+			const YaapShmemPtr sk = cur_batch->sub_build_key_first_dp;
+			const YaapShmemPtr sr = cur_batch->sub_build_row_first_dp;
 			DestroyBatch(ctx, build_arena_dp, p->current_batch_dp);
 			if (b != nullptr)
 				RetireSubPartitionBuild(ctx, b, sk, sr);
 		} else {
 			DestroyBatch(ctx, build_arena_dp, p->current_batch_dp);
 		}
-		p->current_batch_dp = InvalidDsaPointer;
+		p->current_batch_dp = kInvalidShmemPtr;
 	}
 	if (IsSkewWindowActive(p))
 		ReleaseActiveSkewWindow(ctx, b, p, true);
@@ -640,34 +642,34 @@ ConsumeProbePayload(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p)
 		while (p->sub_stack_size > 0) {
 			const auto &item = p->sub_stack[--p->sub_stack_size];
 			RetireSubPartitionBuild(ctx, b, item.build_key_first_dp, item.build_row_first_dp);
-			if (DsaPointerIsValid(item.probe_first_dp))
+			if (ShmemPtrIsValid(item.probe_first_dp))
 				RetireSegmentChain(ctx, p->arena_dp, item.probe_first_dp);
 		}
 	}
-	if (DsaPointerIsValid(p->chains_dp) && DsaPointerIsValid(p->arena_dp)) {
+	if (ShmemPtrIsValid(p->chains_dp) && ShmemPtrIsValid(p->arena_dp)) {
 		auto *chains = Chains(ctx, p);
 		for (uint32_t i = 0; i < p->slots * p->partitions; ++i) {
-			for (dsa_pointer dp = chains[i].first; DsaPointerIsValid(dp);) {
-				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-				const dsa_pointer next = segment->chain_next_dp;
+			for (YaapShmemPtr dp = chains[i].first; ShmemPtrIsValid(dp);) {
+				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(ctx.dsa, dp));
+				const YaapShmemPtr next = segment->chain_next_dp;
 				const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 				RetireHybridSegment(ctx, p->arena_dp, handle);
 				dp = next;
 			}
-			chains[i].first = InvalidDsaPointer;
+			chains[i].first = kInvalidShmemPtr;
 		}
 	}
 	if (p->initial_bytes != 0) {
-		pg_atomic_fetch_sub_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
+		YaapAtomicFetchSub(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
 		p->initial_bytes = 0;
 	}
 	p->consumed = true;
-	if (DsaPointerIsValid(p->arena_dp)) {
-		const dsa_pointer adp = p->arena_dp;
-		yaap::postgres::InvokePgKernelCall([&]() {
+	if (ShmemPtrIsValid(p->arena_dp)) {
+		const YaapShmemPtr adp = p->arena_dp;
+		([&]() {
 			buffer::YaapSharedSegmentArenaDestroy(ctx.dsa, Budget(ctx), adp);
-		});
-		p->arena_dp = InvalidDsaPointer;
+		})();
+		p->arena_dp = kInvalidShmemPtr;
 	}
 }
 
@@ -678,50 +680,50 @@ ExecuteBuildPrepInitInWorker(ExecCtx &ctx, ExecHashJoin &join)
 		return;
 	auto *build = BuildPayload(ctx, join);
 	if (build == nullptr || !build->finalized)
-		YAAP_ERROR("pg_yaap: hybrid build prep ran before build finalize completed");
+		YaapThrowInternalError("pg_yaap: hybrid build prep ran before build finalize completed");
 	if (!IsHashJoinSegmentedBuild(build) || build->build_partition_count <= 1)
-		YAAP_ERROR("pg_yaap: hybrid hash join requires a radix-segmented equality-key build");
+		YaapThrowInternalError("pg_yaap: hybrid hash join requires a radix-segmented equality-key build");
 
-	const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa, sizeof(ProbePayload));
-	});
-	auto *p = static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp));
-	SpinLockInit(&p->mutex);
+	const YaapShmemPtr dp = ([&]() {
+		return YaapDsaAllocateZero(ctx.dsa, sizeof(ProbePayload));
+	})();
+	auto *p = static_cast<ProbePayload *>(YaapShmemGetAddress(ctx.dsa, dp));
+	YaapSpinLockInit(&p->mutex);
 	p->slots = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
 	p->partitions = build->build_partition_count;
 	if (p->partitions > 64)
-		YAAP_ERROR("pg_yaap: invalid hybrid hash join partition count %u", p->partitions);
+		YaapThrowInternalError("pg_yaap: invalid hybrid hash join partition count %u", p->partitions);
 
 	const uint64_t tail_page_budget = Budget(ctx)->hard_limit /
 		(static_cast<uint64_t>(p->slots) * p->partitions * 8u);
 	uint32_t page_bytes = p->partitions <= 8 ? (256u * 1024u) : (1024u * 1024u);
 	while (page_bytes > 16u * 1024u && page_bytes > tail_page_budget)
 		page_bytes /= 2;
-	const uint32_t arena_id = pg_atomic_fetch_add_u32(&ctx.control->next_partition_probe_arena_id, 1);
+	const uint32_t arena_id = YaapAtomicFetchAdd(&ctx.control->next_partition_probe_arena_id, 1);
 	if (arena_id < 3)
-		YAAP_ERROR("pg_yaap: probe arena identifier overflow");
-	p->arena_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		YaapThrowInternalError("pg_yaap: probe arena identifier overflow");
+	p->arena_dp = ([&]() {
 		return buffer::YaapSharedSegmentArenaCreate(ctx.dsa, Budget(ctx), arena_id, page_bytes);
-	});
-	p->chains_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa, sizeof(ProbeChain) * p->slots * p->partitions);
-	});
-	p->pairs_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(ctx.dsa, sizeof(ProbePair) * p->partitions);
-	});
+	})();
+	p->chains_dp = ([&]() {
+		return YaapDsaAllocateZero(ctx.dsa, sizeof(ProbeChain) * p->slots * p->partitions);
+	})();
+	p->pairs_dp = ([&]() {
+		return YaapDsaAllocateZero(ctx.dsa, sizeof(ProbePair) * p->partitions);
+	})();
 	const TupleDataLayout *input_layout = join.left_payload_layout();
 	p->layout_dp = CloneTupleDataLayoutInDsa(input_layout, ctx.dsa);
-	const auto *layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
+	const auto *layout = static_cast<const TupleDataLayout *>(YaapShmemGetAddress(ctx.dsa, p->layout_dp));
 	if (layout->column_count > 0 && layout->validity_width == 0)
-		YAAP_ERROR("pg_yaap: hybrid hash join probe layout missing validity bitmap");
+		YaapThrowInternalError("pg_yaap: hybrid hash join probe layout missing validity bitmap");
 	p->budget = Budget(ctx)->soft_limit;
 	p->hybrid = true;
 	p->participants = p->slots;
-	pg_atomic_init_u32(&p->abandoned, 0);
+	YaapAtomicInit(&p->abandoned, 0);
 
 	/* Account for all hybrid operators sharing this query, including any
 	 * upstream/downstream resident directories not yet retired. */
-	const uint64_t reserved = pg_atomic_read_u64(&ctx.control->hybrid_resident_bytes);
+	const uint64_t reserved = YaapAtomicRead(&ctx.control->hybrid_resident_bytes);
 	const uint64_t available = AdmissionBudget(ctx, p);
 	const uint64_t limit = available > reserved ? available - reserved : 0;
 	const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
@@ -730,15 +732,15 @@ ExecuteBuildPrepInitInWorker(ExecCtx &ctx, ExecHashJoin &join)
 		? BatchFootprint(DescribeBatch(ctx, join, build, p->initial_mask))
 		: 0;
 	p->initial_batch_dp = CreateBatch(ctx, join, build, p->initial_mask);
-	p->current_batch_dp = InvalidDsaPointer;
+	p->current_batch_dp = kInvalidShmemPtr;
 	auto *pairs = Pairs(ctx, p);
 	for (uint32_t part = 0; part < p->partitions; ++part) {
 		if ((p->initial_mask >> part) & 1u)
 			pairs[part].state = 2;
 	}
 	if (p->initial_bytes != 0)
-		pg_atomic_fetch_add_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
-	p->stage_phase = DsaPointerIsValid(p->initial_batch_dp)
+		YaapAtomicFetchAdd(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
+	p->stage_phase = ShmemPtrIsValid(p->initial_batch_dp)
 		? HybridStagePhase::BUILD_PREP_ALLOCATED
 		: HybridStagePhase::STREAMING;
 
@@ -752,16 +754,16 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 	if (p == nullptr || build == nullptr || !HybridLive(ctx, p))
 		return;
 
-	if (DsaPointerIsValid(p->initial_batch_dp)) {
+	if (ShmemPtrIsValid(p->initial_batch_dp)) {
 		DestroyBatch(ctx, build->segment_arena_dp, p->initial_batch_dp);
-		p->initial_batch_dp = InvalidDsaPointer;
+		p->initial_batch_dp = kInvalidShmemPtr;
 		for (uint32_t part = 0; part < p->partitions; ++part) {
 			if ((p->initial_mask >> part) & 1u)
 				join.ReleaseBuildPartitionAfterProbe(ctx, part);
 		}
 		p->completed_mask |= p->initial_mask;
 		if (p->initial_bytes != 0) {
-			pg_atomic_fetch_sub_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
+			YaapAtomicFetchSub(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
 			p->initial_bytes = 0;
 		}
 	} else if ((p->completed_mask & p->initial_mask) != p->initial_mask) {
@@ -772,15 +774,15 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 		p->completed_mask |= p->initial_mask;
 	}
 
-	if (DsaPointerIsValid(p->current_batch_dp)) {
+	if (ShmemPtrIsValid(p->current_batch_dp)) {
 		auto *prev_batch = static_cast<HashJoinBatch *>(
-			dsa_get_address(ctx.dsa, p->current_batch_dp));
+			YaapShmemGetAddress(ctx.dsa, p->current_batch_dp));
 		const uint64_t mask = prev_batch->partition_mask;
 		const bool is_sub = IsSubPartitionBatch(prev_batch);
-		const dsa_pointer sub_key_first = prev_batch->sub_build_key_first_dp;
-		const dsa_pointer sub_row_first = prev_batch->sub_build_row_first_dp;
+		const YaapShmemPtr sub_key_first = prev_batch->sub_build_key_first_dp;
+		const YaapShmemPtr sub_row_first = prev_batch->sub_build_row_first_dp;
 		DestroyBatch(ctx, build->segment_arena_dp, p->current_batch_dp);
-		p->current_batch_dp = InvalidDsaPointer;
+		p->current_batch_dp = kInvalidShmemPtr;
 		if (is_sub) {
 			RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
 			if (IsSkewWindowActive(p) && p->skew_chunk_idx >= p->skew_chunk_count)
@@ -806,7 +808,7 @@ PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload 
 	}
 
 	p->current_batch_dp = CreateDeferredBatch(ctx, join, p);
-	p->stage_phase = DsaPointerIsValid(p->current_batch_dp)
+	p->stage_phase = ShmemPtrIsValid(p->current_batch_dp)
 		? HybridStagePhase::BATCH_CREATED
 		: HybridStagePhase::COMPLETE;
 }
@@ -825,7 +827,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 	    p->stage_phase == HybridStagePhase::COMPLETE)
 		return {};
 	if (sink_saturated || !HybridLive(ctx, p)) {
-		pg_atomic_write_u32(&p->abandoned, 1);
+		YaapAtomicWrite(&p->abandoned, 1);
 		p->stage_phase = HybridStagePhase::COMPLETE;
 		return {};
 	}
@@ -851,10 +853,10 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 	const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 
 	if (p->stage_phase == HybridStagePhase::STREAMING) {
-		if (HashJoinScansBuildResults(join.join_mode()) && DsaPointerIsValid(p->initial_batch_dp)) {
-			auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
+		if (HashJoinScansBuildResults(join.join_mode()) && ShmemPtrIsValid(p->initial_batch_dp)) {
+			auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, p->initial_batch_dp));
 			if (batch->row_count > 0) {
-				pg_atomic_write_u32(&batch->unmatched_cursor, 0);
+				YaapAtomicWrite(&batch->unmatched_cursor, 0);
 				p->stage_phase = HybridStagePhase::DRAIN_INITIAL_UNMATCHED;
 				const uint32_t chunks =
 					(batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE;
@@ -890,15 +892,15 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 		return {1u, 1u, kHjWorkPrepareNextBatch, /*is_stream_wave=*/false, false};
 	}
 
-	if (!DsaPointerIsValid(p->current_batch_dp)) {
+	if (!ShmemPtrIsValid(p->current_batch_dp)) {
 		p->stage_phase = HybridStagePhase::COMPLETE;
 		return {};
 	}
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, p->current_batch_dp));
 
 	if (p->stage_phase == HybridStagePhase::BATCH_CREATED) {
 		if (batch->segment_count > 0) {
-			pg_atomic_write_u32(&batch->next_pin, 0);
+			YaapAtomicWrite(&batch->next_pin, 0);
 			p->stage_phase = HybridStagePhase::BATCH_PIN;
 			const uint32_t n = std::min(max_prep_workers, batch->segment_count);
 			return {n, n, kHjWorkPinDeferredBatch, /*is_stream_wave=*/false, false};
@@ -910,7 +912,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 		const uint32_t active_parts =
 			static_cast<uint32_t>(std::popcount(batch->partition_mask));
 		if (active_parts > 0) {
-			pg_atomic_write_u32(&batch->next_partition, 0);
+			YaapAtomicWrite(&batch->next_partition, 0);
 			p->stage_phase = HybridStagePhase::BATCH_BUILD;
 			const uint32_t n = std::min(max_prep_workers, active_parts);
 			return {n, n, kHjWorkBuildDeferredBatch, /*is_stream_wave=*/false, false};
@@ -929,7 +931,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 			total_probe_rows += pairs[part].rows;
 			if (pairs[part].rows > 0) {
 				for (uint32_t s = 0; s < p->slots; ++s) {
-					if (DsaPointerIsValid(chains[s * p->partitions + part].first))
+					if (ShmemPtrIsValid(chains[s * p->partitions + part].first))
 						++active_chains;
 				}
 			}
@@ -948,7 +950,7 @@ PlanHashJoinSourceNextWave(ExecCtx &ctx,
 
 	if (p->stage_phase == HybridStagePhase::BATCH_PROBE) {
 		if (HashJoinScansBuildResults(join.join_mode()) && batch->row_count > 0) {
-			pg_atomic_write_u32(&batch->unmatched_cursor, 0);
+			YaapAtomicWrite(&batch->unmatched_cursor, 0);
 			p->stage_phase = HybridStagePhase::BATCH_UNMATCHED;
 			const uint32_t chunks =
 				(batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE;
@@ -1021,15 +1023,15 @@ PlanHashJoinBuildPrepWork(ExecCtx &ctx, ExecHashJoin &join, uint32_t max_workers
 		p->stage_phase = HybridStagePhase::STREAMING;
 		return {};
 	}
-	if (!DsaPointerIsValid(p->initial_batch_dp)) {
+	if (!ShmemPtrIsValid(p->initial_batch_dp)) {
 		p->stage_phase = HybridStagePhase::STREAMING;
 		return {};
 	}
 
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, p->initial_batch_dp));
 	if (p->stage_phase == HybridStagePhase::BUILD_PREP_ALLOCATED) {
 		if (batch->segment_count > 0) {
-			pg_atomic_write_u32(&batch->next_pin, 0);
+			YaapAtomicWrite(&batch->next_pin, 0);
 			p->stage_phase = HybridStagePhase::PRE_PIN;
 			const uint32_t n = std::min(max_workers, batch->segment_count);
 			return {n, n, kHjWorkPinInitial, false};
@@ -1040,7 +1042,7 @@ PlanHashJoinBuildPrepWork(ExecCtx &ctx, ExecHashJoin &join, uint32_t max_workers
 		const uint32_t active_parts =
 			static_cast<uint32_t>(std::popcount(batch->partition_mask));
 		if (active_parts > 0) {
-			pg_atomic_write_u32(&batch->next_partition, 0);
+			YaapAtomicWrite(&batch->next_partition, 0);
 			p->stage_phase = HybridStagePhase::PRE_BUILD;
 			const uint32_t n = std::min(max_workers, active_parts);
 			return {n, n, kHjWorkBuildInitial, false};
@@ -1081,34 +1083,34 @@ ReleaseHashJoinProbePayloadAtQueryEnd(ExecCtx &ctx, ExecHashJoin &join)
 {
 	if (ctx.dsa == nullptr || join.secondary_channel() == nullptr)
 		return;
-	const dsa_pointer dp = LoadProbePayloadDp(join.secondary_channel());
-	if (!DsaPointerIsValid(dp))
+	const YaapShmemPtr dp = LoadProbePayloadDp(join.secondary_channel());
+	if (!ShmemPtrIsValid(dp))
 		return;
-	auto *p = static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp));
+	auto *p = static_cast<ProbePayload *>(YaapShmemGetAddress(ctx.dsa, dp));
 	if (p != nullptr) {
 		if (!p->consumed) {
-			pg_atomic_write_u32(&p->abandoned, 1);
+			YaapAtomicWrite(&p->abandoned, 1);
 			p->stage_phase = HybridStagePhase::COMPLETE;
 			ConsumeProbePayload(ctx, join, p);
 		}
-		if (DsaPointerIsValid(p->chains_dp)) {
-			const dsa_pointer to_free = p->chains_dp;
-			yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, to_free); });
-			p->chains_dp = InvalidDsaPointer;
+		if (ShmemPtrIsValid(p->chains_dp)) {
+			const YaapShmemPtr to_free = p->chains_dp;
+			([&]() { YaapShmemFree(ctx.dsa, to_free); })();
+			p->chains_dp = kInvalidShmemPtr;
 		}
-		if (DsaPointerIsValid(p->pairs_dp)) {
-			const dsa_pointer to_free = p->pairs_dp;
-			yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, to_free); });
-			p->pairs_dp = InvalidDsaPointer;
+		if (ShmemPtrIsValid(p->pairs_dp)) {
+			const YaapShmemPtr to_free = p->pairs_dp;
+			([&]() { YaapShmemFree(ctx.dsa, to_free); })();
+			p->pairs_dp = kInvalidShmemPtr;
 		}
-		if (DsaPointerIsValid(p->layout_dp)) {
-			const dsa_pointer to_free = p->layout_dp;
-			yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, to_free); });
-			p->layout_dp = InvalidDsaPointer;
+		if (ShmemPtrIsValid(p->layout_dp)) {
+			const YaapShmemPtr to_free = p->layout_dp;
+			([&]() { YaapShmemFree(ctx.dsa, to_free); })();
+			p->layout_dp = kInvalidShmemPtr;
 		}
 	}
-	StoreProbePayloadDp(join.secondary_channel(), InvalidDsaPointer);
-	yaap::postgres::InvokePgKernelCall([&]() { dsa_free(ctx.dsa, dp); });
+	StoreProbePayloadDp(join.secondary_channel(), kInvalidShmemPtr);
+	([&]() { YaapShmemFree(ctx.dsa, dp); })();
 }
 
 }  // namespace pg_yaap::pipeline

@@ -1,18 +1,10 @@
 /* Exercise the production TaskScheduler + DsmTaskQueue explicit Event DAG &
- * DuckDB-style MetaPipeline protocol with real PG atomics across forked
- * processes in shared memory. */
-extern "C" {
-#include "postgres.h"
-#include "storage/proc.h"
-#include "storage/procarray.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
+ * DuckDB-style MetaPipeline protocol across forked processes in shared memory
+ * with ZERO PostgreSQL headers or stubs. */
 
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,8 +17,10 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "compiler/pipeline_graph_builder.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/exec_operator.hpp"
@@ -37,225 +31,67 @@ extern "C" {
 #include "runtime/shared_channel_state.hpp"
 #include "runtime/task_scheduler.hpp"
 
-/* ---- Minimal PostgreSQL backend stubs ---- */
+using namespace pg_yaap;
+using namespace pg_yaap::pipeline;
 
-sigjmp_buf *PG_exception_stack = nullptr;
-ErrorContextCallback *error_context_stack = nullptr;
-MemoryContext CurrentMemoryContext = nullptr;
-MemoryContext ErrorContext = nullptr;
-MemoryContext TopMemoryContext = nullptr;
-volatile uint32 InterruptHoldoffCount = 0;
-volatile uint32 QueryCancelHoldoffCount = 0;
+namespace {
 
-static PGPROC g_procs[8];
-static pg_atomic_uint32 *g_leader_wakes = nullptr;
-static pg_atomic_uint32 *g_worker_wakes = nullptr;
-static pg_atomic_uint32 *g_proc_latches = nullptr;
-static char g_last_error[256];
+static YaapAtomicU32 *g_leader_wakes = nullptr;
+static YaapAtomicU32 *g_worker_wakes = nullptr;
+static YaapAtomicU32 *g_proc_latches = nullptr;
 
 struct FakeDsaHeader {
-    pg_atomic_uint64 offset;
+    YaapAtomicU64 offset;
     size_t capacity;
 };
 
 static char *g_dsa_base = nullptr;
 
-extern "C" {
-
-void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
-void *MemoryContextAllocZero(MemoryContext, Size size) { return std::calloc(1, size ? size : 1); }
-void *MemoryContextAllocExtended(MemoryContext, Size size, int flags) {
-    if (flags & MCXT_ALLOC_ZERO)
-        return std::calloc(1, size ? size : 1);
-    return std::malloc(size ? size : 1);
-}
-void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags) {
-    const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
-    const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
-    void *ptr = nullptr;
-    if (posix_memalign(&ptr, align, rounded) != 0)
-        std::abort();
-    if (flags & MCXT_ALLOC_ZERO)
-        std::memset(ptr, 0, rounded);
-    return ptr;
-}
-void *palloc(Size size) { return std::malloc(size ? size : 1); }
-char *pstrdup(const char *in) {
-    const size_t n = std::strlen(in) + 1;
-    char *out = static_cast<char *>(palloc(n));
-    std::memcpy(out, in, n);
-    return out;
-}
-void pfree(void *ptr) { std::free(ptr); }
-MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size) { return nullptr; }
-#if PG_VERSION_NUM >= 160000
-MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
-#endif
-void MemoryContextSetParent(MemoryContext, MemoryContext) {}
-void MemoryContextDelete(MemoryContext) {}
-ErrorData *CopyErrorData(void) { return nullptr; }
-int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
-void FlushErrorState(void) {}
-void FreeErrorData(ErrorData *edata) { std::free(edata); }
-void ReThrowError(ErrorData *) {
-    if (PG_exception_stack != nullptr)
-        siglongjmp(*PG_exception_stack, 1);
-    std::abort();
-}
-bool errstart(int elevel, const char *) {
-    g_last_error[0] = '\0';
-    return elevel >= ERROR;
-}
-int errcode(int) { return 0; }
-int errmsg(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    ::vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
-    va_end(ap);
-    return 0;
-}
-int errdetail(const char *, ...) { return 0; }
-int errhint(const char *, ...) { return 0; }
-
-dsa_pointer dsa_allocate_extended(dsa_area *, size_t size, int flags) {
+YaapShmemPtr MockShmemAlloc(YaapShmemArea *, size_t size, uint32_t flags) {
     assert(g_dsa_base != nullptr);
     auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-    const size_t aligned = MAXALIGN(size ? size : 8);
-    const uint64_t off = pg_atomic_fetch_add_u64(&hdr->offset, aligned);
+    const size_t aligned = YaapAlignToMax(size ? size : 8u);
+    const uint64_t off = YaapAtomicFetchAdd(&hdr->offset, aligned);
     assert(off + aligned <= hdr->capacity);
-    if (flags & DSA_ALLOC_ZERO)
+    if ((flags & kShmemAllocZero) != 0)
         std::memset(g_dsa_base + off, 0, aligned);
-    return static_cast<dsa_pointer>(off);
+    return static_cast<YaapShmemPtr>(off);
 }
 
-void *dsa_get_address(dsa_area *, dsa_pointer dp) {
-    if (!DsaPointerIsValid(dp))
+void *MockShmemGetAddress(YaapShmemArea *, YaapShmemPtr dp) noexcept {
+    if (!ShmemPtrIsValid(dp))
         return nullptr;
     return g_dsa_base + dp;
 }
 
-void dsa_trim(dsa_area *) {}
+void MockShmemFree(YaapShmemArea *, YaapShmemPtr) noexcept {}
 
-PGPROC *BackendPidGetProc(int pid) {
+void MockWakeProcessByPid(pid_t pid) noexcept {
+    int idx = -1;
     if (pid == 100)
-        return &g_procs[0];
-    if (pid >= 101 && pid <= 107)
-        return &g_procs[pid - 100];
-    return nullptr;
+        idx = 0;
+    else if (pid >= 101 && pid <= 107)
+        idx = static_cast<int>(pid - 100);
+    if (idx < 0)
+        return;
+    if (g_proc_latches != nullptr)
+        YaapAtomicWriteMembarrier(&g_proc_latches[idx], 1);
+    if (idx == 0 && g_leader_wakes != nullptr)
+        YaapAtomicFetchAdd(g_leader_wakes, 1);
+    else if (idx > 0 && g_worker_wakes != nullptr)
+        YaapAtomicFetchAdd(g_worker_wakes, 1);
 }
-
-void SetLatch(Latch *latch) {
-    if (g_proc_latches != nullptr) {
-        for (int i = 0; i < 8; ++i) {
-            if (latch == &g_procs[i].procLatch) {
-                pg_atomic_write_membarrier_u32(&g_proc_latches[i], 1);
-                break;
-            }
-        }
-    }
-    if (latch == &g_procs[0].procLatch && g_leader_wakes != nullptr)
-        pg_atomic_fetch_add_u32(g_leader_wakes, 1);
-    else if (g_worker_wakes != nullptr)
-        pg_atomic_fetch_add_u32(g_worker_wakes, 1);
-}
-
-#undef fprintf
-#undef snprintf
-#undef vfprintf
-#undef vsnprintf
-
-#if PG_VERSION_NUM >= 160000
-void ExceptionalCondition(const char *cond, const char *file, int line) {
-#else
-void ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line) {
-    (void) errorType;
-#endif
-    ::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
-    std::abort();
-}
-
-int pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args) {
-    return ::vsnprintf(str, count, fmt, args);
-}
-
-int pg_snprintf(char *str, size_t count, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    int r = ::vsnprintf(str, count, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-int pg_fprintf(FILE *stream, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    int r = ::vfprintf(stream, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-void pg_re_throw(void) {
-    if (PG_exception_stack != nullptr)
-        siglongjmp(*PG_exception_stack, 1);
-    std::abort();
-}
-
-bool errstart_cold(int elevel, const char *) {
-    g_last_error[0] = '\0';
-    return elevel >= ERROR;
-}
-
-int errmsg_internal(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    ::vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
-    va_end(ap);
-    return 0;
-}
-
-void errfinish(const char *, int, const char *) {
-    if (PG_exception_stack != nullptr)
-        siglongjmp(*PG_exception_stack, 1);
-    ::fprintf(stderr, "UNCAUGHT PG ERROR: %s\n", g_last_error);
-    std::abort();
-}
-
-} /* extern "C" */
-
-namespace pg_yaap::buffer {
-
-bool YaapBufferOverSoftLimit(const YaapBufferSharedState *state)
-{
-    if (state == nullptr || state->soft_limit == 0)
-        return false;
-    return pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->resident_bytes)) >=
-        state->soft_limit;
-}
-
-} /* namespace pg_yaap::buffer */
-
-namespace pg_yaap::pipeline {
-
-YaapTraceLocalState *g_yaap_trace_local = nullptr;
-YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
-void YaapTraceRecordInstantImpl(YaapTraceEventType, YaapTraceCategory, uint32_t, uint32_t, uint64_t) noexcept {}
-
-} /* namespace pg_yaap::pipeline */
-
-using namespace pg_yaap::pipeline;
-
-namespace {
 
 struct SharedMockState {
-    pg_atomic_uint32 leader_wakes;
-    pg_atomic_uint32 worker_wakes;
-    pg_atomic_uint32 proc_latches[8];
-    pg_atomic_uint32 run_done[64];
-    pg_atomic_uint32 combine_done[64];
-    pg_atomic_uint32 finalize_done[64];
-    pg_atomic_uint32 op_work_done[64];
-    pg_atomic_uint32 task_seen[64 * 32];
-    pg_atomic_uint32 total_tasks_executed;
+    YaapAtomicU32 leader_wakes;
+    YaapAtomicU32 worker_wakes;
+    YaapAtomicU32 proc_latches[8];
+    YaapAtomicU32 run_done[64];
+    YaapAtomicU32 combine_done[64];
+    YaapAtomicU32 finalize_done[64];
+    YaapAtomicU32 op_work_done[64];
+    YaapAtomicU32 task_seen[64 * 32];
+    YaapAtomicU32 total_tasks_executed;
 };
 
 struct MockGlobalSource : GlobalSourceState {};
@@ -311,36 +147,34 @@ struct TestArena {
     PipelineSharedControl *control = nullptr;
     DsmTaskQueue *queue = nullptr;
     SharedMockState *mock = nullptr;
+    YaapShmemArea *dsa = reinterpret_cast<YaapShmemArea *>(0x1);
 
     TestArena(uint32_t queue_cap, int num_workers, size_t dsa_bytes = 2 * 1024 * 1024) {
         const size_t qbytes = DsmTaskQueue::EstimateSize(queue_cap, static_cast<uint32_t>(num_workers));
-        total_bytes = MAXALIGN(sizeof(PipelineSharedControl)) +
-                      MAXALIGN(qbytes) +
-                      MAXALIGN(sizeof(SharedMockState)) +
+        total_bytes = YaapAlignToMax(sizeof(PipelineSharedControl)) +
+                      YaapAlignToMax(qbytes) +
+                      YaapAlignToMax(sizeof(SharedMockState)) +
                       dsa_bytes;
         mem = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
         assert(mem != MAP_FAILED);
         char *ptr = static_cast<char *>(mem);
         control = new (ptr) PipelineSharedControl();
-        ptr += MAXALIGN(sizeof(PipelineSharedControl));
+        ptr += YaapAlignToMax(sizeof(PipelineSharedControl));
         queue = DsmTaskQueue::InitInPlace(ptr, queue_cap, static_cast<uint32_t>(num_workers));
-        ptr += MAXALIGN(qbytes);
-        mock = reinterpret_cast<SharedMockState *>(ptr);
-        std::memset(mock, 0, sizeof(SharedMockState));
-        ptr += MAXALIGN(sizeof(SharedMockState));
+        ptr += YaapAlignToMax(qbytes);
+        mock = new (ptr) SharedMockState{};
+        ptr += YaapAlignToMax(sizeof(SharedMockState));
         g_dsa_base = ptr;
         auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-        pg_atomic_init_u64(&hdr->offset, MAXALIGN(sizeof(FakeDsaHeader)));
+        YaapAtomicInit(&hdr->offset, YaapAlignToMax(sizeof(FakeDsaHeader)));
         hdr->capacity = dsa_bytes;
 
         g_leader_wakes = &mock->leader_wakes;
         g_worker_wakes = &mock->worker_wakes;
         g_proc_latches = mock->proc_latches;
-        for (int i = 0; i < 8; ++i)
-            g_procs[i].pid = (i == 0) ? 100 : (100 + i);
         control->leader_pid = 100;
         control->num_workers = num_workers;
-        pg_atomic_init_u32(&control->shutdown_requested, 0);
+        YaapAtomicInit(&control->shutdown_requested, 0);
         pid_t pids[7] = {101, 102, 103, 104, 105, 106, 107};
         queue->RegisterWorkerPids(pids, static_cast<uint32_t>(num_workers));
     }
@@ -356,9 +190,6 @@ struct TestArena {
 
 using DependencyMap = std::unordered_map<PipelineId, std::vector<PipelineId>>;
 
-/* Build an explicit FrozenCompiledPlan with MetaPipelines (auto-coalescing
- * pipelines that share the same sink pointer) and explicit EventSpecs, plus
- * optional sink OPERATOR_WORK post-finalize events (for e.g. Build Prep). */
 static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
     const std::vector<std::unique_ptr<Pipeline>> &pipelines,
     const DependencyMap &deps = {},
@@ -377,7 +208,6 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
         return op_ids.emplace(op, static_cast<OperatorId>(op_ids.size())).first->second;
     };
 
-    /* Group pipelines sharing the same sink operator pointer into one MetaPipeline. */
     std::vector<std::vector<uint32_t>> meta_members;
     std::unordered_map<const ExecOperator *, uint32_t> sink_to_meta;
     std::vector<uint32_t> pipe_to_meta(n_pipes, 0);
@@ -557,17 +387,12 @@ static bool ExpectRawBuildError(
     const yaap::core::FrozenCompiledPlan &plan,
     ExecCtx &ctx,
     const char *needle) {
-    bool caught = false;
-    PG_TRY();
-    {
+    try {
         TaskScheduler::BuildEvents(plan.data(), plan.size(), ctx);
+        return false;
+    } catch (const YaapExecError &e) {
+        return std::strstr(e.what(), needle) != nullptr;
     }
-    PG_CATCH();
-    {
-        caught = true;
-    }
-    PG_END_TRY();
-    return caught && std::strstr(g_last_error, needle) != nullptr;
 }
 
 static void WaitChildOk(pid_t child) {
@@ -578,13 +403,12 @@ static void WaitChildOk(pid_t child) {
 
 static void TestValidationErrors() {
     TestArena arena(4, 2);
-    ExecCtx ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
 
     MockSourceOp src(2, true);
     MockSinkOp sink0(2, {0, 0, false}, {1, 1, false}, true);
     MockSinkOp sink1(2, {0, 0, false}, {1, 1, false}, true);
 
-    /* 1. Cycle detection (0 -> 1 -> 0). */
     {
         std::vector<std::unique_ptr<Pipeline>> pipes;
         auto p0 = std::make_unique<Pipeline>();
@@ -597,7 +421,6 @@ static void TestValidationErrors() {
         assert(ExpectRawBuildError(plan, ctx, "cycle"));
     }
 
-    /* 2. Out-of-range event successor. */
     {
         std::vector<std::unique_ptr<Pipeline>> pipes;
         auto p0 = std::make_unique<Pipeline>();
@@ -612,23 +435,19 @@ static void TestValidationErrors() {
         uint32_t *succ0 = reinterpret_cast<uint32_t *>(mutated.data() + evs[0].successors.byte_offset);
         succ0[0] = 999u;
         bool caught = false;
-        PG_TRY();
-        {
+        try {
             TaskScheduler::BuildEvents(mutated.data(), static_cast<uint32_t>(mutated.size()), ctx);
+        } catch (const YaapExecError &e) {
+            caught = std::strstr(e.what(), "out of range") != nullptr;
         }
-        PG_CATCH();
-        {
-            caught = true;
-        }
-        PG_END_TRY();
-        assert(caught && std::strstr(g_last_error, "out of range") != nullptr);
+        assert(caught);
     }
 }
 
 static void TestDeepZeroTaskChain() {
     constexpr uint32_t kDepth = 20;
     TestArena arena(4, 1);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     std::vector<std::unique_ptr<MockSourceOp>> srcs;
     std::vector<std::unique_ptr<MockSinkOp>> sinks;
@@ -650,15 +469,15 @@ static void TestDeepZeroTaskChain() {
     }
     auto plan = BuildCompiledPlan(pipes, deps);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    auto *events = static_cast<EventShmState *>(YaapShmemGetAddress(arena.dsa, arena.control->event_states_root));
     assert(events[3].dependencies_remaining == 1);
 
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
-    ExecCtx worker_ctx{nullptr, nullptr, 0, arena.control};
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    ExecCtx worker_ctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler scheduler(worker_ctx, *arena.queue, lookup);
 
     uint32_t completed_runs = 0;
-    while (pg_atomic_read_membarrier_u32(&arena.control->events_remaining) > 0) {
+    while (YaapAtomicReadMembarrier(&arena.control->events_remaining) > 0) {
         scheduler.Advance();
         TaskDescriptor desc{};
         if (arena.queue->TryPop(&desc)) {
@@ -669,13 +488,13 @@ static void TestDeepZeroTaskChain() {
         }
     }
     assert(completed_runs == kDepth);
-    assert(pg_atomic_read_u32(&arena.mock->leader_wakes) == 1);
+    assert(YaapAtomicRead(&arena.mock->leader_wakes) == 1);
 }
 
 static void TestDiamondAndSmallQueueMultiprocess() {
     constexpr int kWorkers = 4;
-    TestArena arena(2 /* tiny queue capacity < task batch! */, kWorkers);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    TestArena arena(2, kWorkers);
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
 
     std::vector<std::unique_ptr<Pipeline>> pipes;
     DependencyMap deps;
@@ -702,24 +521,23 @@ static void TestDiamondAndSmallQueueMultiprocess() {
     for (auto &p : pipes)
         lookup.Register(p->id, p.get());
 
-    /* Mark every MetaPipeline as having used 4 slots so non-trivial combine runs. */
     auto plan = BuildCompiledPlan(pipes, deps);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
     auto *metas = static_cast<MetaPipelineShmState *>(
-        dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
+        YaapShmemGetAddress(arena.dsa, arena.control->meta_pipeline_states_root));
     for (uint32_t m = 0; m < arena.control->meta_pipeline_count; ++m)
-        pg_atomic_write_u32(&metas[m].used_slot_count, kWorkers);
+        YaapAtomicWrite(&metas[m].used_slot_count, kWorkers);
 
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
     pid_t kids[kWorkers];
     for (int w = 0; w < kWorkers; ++w) {
         kids[w] = fork();
         assert(kids[w] >= 0);
         if (kids[w] == 0) {
-            ExecCtx wctx{nullptr, nullptr, w, arena.control};
+            ExecCtx wctx{nullptr, arena.dsa, w, arena.control};
             TaskScheduler sched(wctx, *arena.queue, lookup);
-            while (pg_atomic_read_membarrier_u32(&arena.control->events_remaining) > 0) {
+            while (YaapAtomicReadMembarrier(&arena.control->events_remaining) > 0) {
                 const bool adv = sched.Advance();
                 TaskDescriptor desc{};
                 if (!arena.queue->TryPop(&desc)) {
@@ -732,29 +550,29 @@ static void TestDiamondAndSmallQueueMultiprocess() {
                 const uint32_t slot = desc.event_id * 32 + desc.task_index;
                 assert(slot < 64 * 32);
                 uint32_t exp = 0;
-                assert(pg_atomic_compare_exchange_u32(&arena.mock->task_seen[slot], &exp, 1));
+                assert(YaapAtomicCompareExchange(&arena.mock->task_seen[slot], &exp, 1));
 
                 const auto act = static_cast<EventAction>(desc.action);
                 if (act == EventAction::PIPELINE_RUN) {
                     if (pid == 1 || pid == 2)
-                        assert(pg_atomic_read_membarrier_u32(&arena.mock->finalize_done[0]) == 4);
+                        assert(YaapAtomicReadMembarrier(&arena.mock->finalize_done[0]) == 4);
                     if (pid == 3) {
-                        assert(pg_atomic_read_membarrier_u32(&arena.mock->finalize_done[1]) == 1);
-                        assert(pg_atomic_read_membarrier_u32(&arena.mock->finalize_done[2]) == 1);
+                        assert(YaapAtomicReadMembarrier(&arena.mock->finalize_done[1]) == 1);
+                        assert(YaapAtomicReadMembarrier(&arena.mock->finalize_done[2]) == 1);
                     }
-                    pg_atomic_fetch_add_u32(&arena.mock->run_done[pid], 1);
+                    YaapAtomicFetchAdd(&arena.mock->run_done[pid], 1);
                 } else if (act == EventAction::SINK_COMBINE) {
-                    assert(pg_atomic_read_membarrier_u32(&arena.mock->run_done[pid]) == kWorkers);
-                    pg_atomic_fetch_add_u32(&arena.mock->combine_done[pid], 1);
+                    assert(YaapAtomicReadMembarrier(&arena.mock->run_done[pid]) == kWorkers);
+                    YaapAtomicFetchAdd(&arena.mock->combine_done[pid], 1);
                 } else if (act == EventAction::SINK_FINALIZE) {
-                    assert(pg_atomic_read_membarrier_u32(&arena.mock->run_done[pid]) == kWorkers);
+                    assert(YaapAtomicReadMembarrier(&arena.mock->run_done[pid]) == kWorkers);
                     if (pid == 0)
-                        assert(pg_atomic_read_membarrier_u32(&arena.mock->combine_done[0]) == 8);
+                        assert(YaapAtomicReadMembarrier(&arena.mock->combine_done[0]) == 8);
                     if (pid == 2)
-                        assert(pg_atomic_read_membarrier_u32(&arena.mock->combine_done[2]) == 4);
-                    pg_atomic_fetch_add_u32(&arena.mock->finalize_done[pid], 1);
+                        assert(YaapAtomicReadMembarrier(&arena.mock->combine_done[2]) == 4);
+                    YaapAtomicFetchAdd(&arena.mock->finalize_done[pid], 1);
                 }
-                pg_atomic_fetch_add_u32(&arena.mock->total_tasks_executed, 1);
+                YaapAtomicFetchAdd(&arena.mock->total_tasks_executed, 1);
                 sched.CompleteTask(desc.event_id);
             }
             _exit(0);
@@ -763,11 +581,11 @@ static void TestDiamondAndSmallQueueMultiprocess() {
     for (pid_t kid : kids)
         WaitChildOk(kid);
 
-    assert(pg_atomic_read_u32(&arena.mock->total_tasks_executed) == 35);
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
-    assert(pg_atomic_read_u32(&arena.mock->leader_wakes) == 1);
+    assert(YaapAtomicRead(&arena.mock->total_tasks_executed) == 35);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
+    assert(YaapAtomicRead(&arena.mock->leader_wakes) == 1);
 
-    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    auto *events = static_cast<EventShmState *>(YaapShmemGetAddress(arena.dsa, arena.control->event_states_root));
     for (EventId id = 0; id < arena.control->event_count; ++id) {
         assert(events[id].phase == SharedEventPhase::FINISHED);
         assert(events[id].activated_by >= 0 && events[id].completed_by >= 0);
@@ -776,7 +594,7 @@ static void TestDiamondAndSmallQueueMultiprocess() {
 
 static void TestAbortBlocksSuccessorRelease() {
     TestArena arena(4, 2);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     MockSourceOp src(1, false);
     MockSinkOp sink0(1, {0, 0, false}, {1, 1, false}, true);
@@ -793,25 +611,25 @@ static void TestAbortBlocksSuccessorRelease() {
 
     auto plan = BuildCompiledPlan(pipes, {{1, {0}}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
     assert(sched.Advance());
     TaskDescriptor desc{};
     assert(arena.queue->TryPop(&desc) && desc.pipeline_id == 0);
 
-    pg_atomic_write_u32(&arena.control->shutdown_requested, 1);
+    YaapAtomicWrite(&arena.control->shutdown_requested, 1);
     assert(!sched.Advance());
-    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    auto *events = static_cast<EventShmState *>(YaapShmemGetAddress(arena.dsa, arena.control->event_states_root));
     assert(events[3].phase == SharedEventPhase::WAITING);
     assert(events[3].dependencies_remaining == 1);
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 6);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 6);
 }
 
 static void TestDispatchPriorityFinalizeCombineOpWorkRun() {
     TestArena arena(16, 4);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     MockSourceOp src_p0(1, false);
     MockSourceOp src_p1(1, false);
@@ -836,17 +654,17 @@ static void TestDispatchPriorityFinalizeCombineOpWorkRun() {
 
     auto plan = BuildCompiledPlan(pipes, {}, {{1, true}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    assert(arena.control->event_count == 13); /* 4*3 + 1 OPERATOR_WORK != 3*N! */
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    assert(arena.control->event_count == 13);
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    auto *events = static_cast<EventShmState *>(YaapShmemGetAddress(arena.dsa, arena.control->event_states_root));
     for (EventId id = 0; id < arena.control->event_count; ++id) {
         events[id].phase = SharedEventPhase::FINISHED;
         events[id].dependencies_remaining = 0;
         events[id].task_count = 0;
         events[id].next_task = 0;
-        pg_atomic_write_u32(&events[id].tasks_remaining, 0);
-        pg_atomic_write_u32(&events[id].tasks_in_flight, 0);
+        YaapAtomicWrite(&events[id].tasks_remaining, 0);
+        YaapAtomicWrite(&events[id].tasks_in_flight, 0);
     }
     auto arm = [&](EventId id, EventAction act) {
         events[id].phase = SharedEventPhase::RUNNING;
@@ -854,14 +672,14 @@ static void TestDispatchPriorityFinalizeCombineOpWorkRun() {
         events[id].task_count = 1;
         events[id].max_concurrency = 1;
         events[id].next_task = 0;
-        pg_atomic_write_u32(&events[id].tasks_remaining, 1);
+        YaapAtomicWrite(&events[id].tasks_remaining, 1);
     };
-    arm(0, EventAction::PIPELINE_RUN);      /* P0 RUN */
-    arm(6, EventAction::OPERATOR_WORK);     /* P1 BuildPrep OPERATOR_WORK */
-    arm(8, EventAction::SINK_COMBINE);      /* P2 COMBINE */
-    arm(12, EventAction::SINK_FINALIZE);    /* P3 FINALIZE */
+    arm(0, EventAction::PIPELINE_RUN);
+    arm(6, EventAction::OPERATOR_WORK);
+    arm(8, EventAction::SINK_COMBINE);
+    arm(12, EventAction::SINK_FINALIZE);
 
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
     assert(sched.Advance());
 
@@ -892,7 +710,7 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     };
 
     TestArena arena(16, 4);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     MockSourceOp src1(1, false);
     MockSourceOp src2(1, false);
@@ -920,9 +738,9 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
 
     auto plan = BuildCompiledPlan(pipes);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
     assert(sched.Advance());
 
@@ -945,17 +763,10 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     sched.CompleteTask(e1.event_id);
     sched.Advance();
     assert(released == 1);
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
 }
 
 static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
-    /* Models a chained Hybrid Hash Join plan without any 3*N Event assumption:
-     *   Meta 0 (Build A): P0 (SEQ_SCAN -> BuildSinkA), events: RUN -> COMBINE -> FINALIZE -> OPERATOR_WORK (2 waves!)
-     *   Meta 1 (Probe):   P1 (ProbeStream -> SharedAggSink)
-     *                     P2 (MultiWaveJoinSourceA -> SharedAggSink, depends on P1)
-     *                     P3 (MultiWaveJoinSourceB -> SharedAggSink, depends on P1, P2)
-     *                     events: P1_RUN, P2_RUN, P3_RUN -> SINK_COMBINE -> SINK_FINALIZE (shared once!)
-     */
     class MultiWaveBuildSink final : public ExecOperator {
     public:
         MultiWaveBuildSink() : ExecOperator(ExecOperatorType::HASH_JOIN) {}
@@ -991,9 +802,9 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
             }
             ++wave;
             if (wave == 1)
-                return {std::min<uint32_t>(max_prep, 2), std::min<uint32_t>(max_prep, 2), 21, /*is_stream_wave=*/false, false};
+                return {std::min<uint32_t>(max_prep, 2), std::min<uint32_t>(max_prep, 2), 21, false, false};
             if (wave == 2)
-                return {std::min<uint32_t>(max_emit, 3), std::min<uint32_t>(max_emit, 3), 0, /*is_stream_wave=*/true, false};
+                return {std::min<uint32_t>(max_emit, 3), std::min<uint32_t>(max_emit, 3), 0, true, false};
             return {};
         }
         void ReleaseAfterConsumerRun(ExecCtx &) override { ++released_count; }
@@ -1023,7 +834,7 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
     };
 
     TestArena arena(16, 4);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
 
     MockSourceOp build_src(2, true);
@@ -1057,18 +868,16 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
     auto plan = BuildCompiledPlan(pipes, deps, {{0, true}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
 
-    /* 4 pipelines, 2 MetaPipelines, 9 explicit events (4 in Meta 0 + 5 in Meta 1) != 12! */
     assert(arena.control->meta_pipeline_count == 2);
     assert(arena.control->event_count == 9);
     auto *metas = static_cast<MetaPipelineShmState *>(
-        dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
-    pg_atomic_write_u32(&metas[1].used_slot_count, 3);
+        YaapShmemGetAddress(arena.dsa, arena.control->meta_pipeline_states_root));
+    YaapAtomicWrite(&metas[1].used_slot_count, 3);
 
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
-    /* 1. Meta 0: P0 RUN (2 tasks) -> FINALIZE (1 task) -> BuildPrep Wave 1 (1 task) -> BuildPrep Wave 2 (3 tasks). */
     assert(sched.Advance());
     for (int i = 0; i < 2; ++i) {
         TaskDescriptor d{};
@@ -1081,7 +890,6 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
         TaskDescriptor d{};
         assert(arena.queue->TryPop(&d) && d.pipeline_id == 0 &&
                static_cast<EventAction>(d.action) == EventAction::SINK_FINALIZE);
-        /* P1 must still be blocked until BuildPrep OPERATOR_WORK completes! */
         TaskDescriptor none{};
         assert(!arena.queue->TryPop(&none));
         sched.CompleteTask(d.event_id);
@@ -1103,7 +911,6 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
         sched.CompleteTask(d.event_id);
     }
 
-    /* 2. Meta 1: P1 RUN (4 tasks) unblocks now that BuildPrep finished! */
     assert(sched.Advance());
     for (int i = 0; i < 4; ++i) {
         TaskDescriptor d{};
@@ -1112,9 +919,8 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
         sched.CompleteTask(d.event_id);
     }
 
-    /* 3. P2 (MultiWaveJoinSourceA): Wave 1 = 2 OPERATOR_WORK tasks, Wave 2 = 3 PIPELINE_RUN tasks. */
     assert(sched.Advance());
-    assert(shared_sink.combine_plan_calls == 0); /* Shared sink must NOT combine yet! */
+    assert(shared_sink.combine_plan_calls == 0);
     for (int i = 0; i < 2; ++i) {
         TaskDescriptor d{};
         assert(arena.queue->TryPop(&d) && d.pipeline_id == 2 &&
@@ -1131,11 +937,8 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
         sched.CompleteTask(d.event_id);
     }
 
-    /* Simulate early saturation (e.g. LIMIT satisfied during P2) before P3 activates! */
-    pg_atomic_write_u32(&metas[1].sink_saturated, 1);
+    YaapAtomicWrite(&metas[1].sink_saturated, 1);
 
-    /* 4. P2 finishes -> P3 sees sink_saturated, finishes with 0 tasks (still calling ReleaseAfterConsumerRun),
-     *    and Meta 1 runs SINK_COMBINE (3 used slots) -> SINK_FINALIZE (exactly once!). */
     assert(sched.Advance());
     assert(join_src_a.released_count == 1);
     assert(src_b_saw_saturation);
@@ -1158,13 +961,13 @@ static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
     }
     sched.Advance();
     assert(shared_sink.finalize_plan_calls == 1);
-    assert(pg_atomic_read_u32(&metas[1].finalized_once) == 1);
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+    assert(YaapAtomicRead(&metas[1].finalized_once) == 1);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
 }
 
 static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
     TestArena arena(16, 1);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     MockSourceOp src(1, false);
     MockSinkOp sink0(1, {0, 0, false}, {0, 0, false}, true);
@@ -1191,15 +994,15 @@ static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
     auto plan = BuildCompiledPlan(pipes, deps);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
 
-    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    auto *events = static_cast<EventShmState *>(YaapShmemGetAddress(arena.dsa, arena.control->event_states_root));
     assert(events[2].distance_to_sink == 0);
     assert(events[0].distance_to_sink == 2);
     assert(events[3].distance_to_sink == 5);
     assert(events[6].distance_to_sink == 5);
     assert(events[9].distance_to_sink == 8);
 
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
     assert(sched.Advance());
@@ -1218,14 +1021,12 @@ static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
         sched.CompleteTask(d.event_id);
     }
     sched.Advance();
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
 }
 
 static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
     using pg_yaap::compiler_detail::PipelineGraphBuilder;
 
-    /* 1. HASH_JOIN_SOURCE in build-result-scanning modes (RIGHT / FULL / BUILD_ANTI)
-     *    must NEVER inherit upstream probe gate_channels, whereas INNER inherits them. */
     {
         PipelineGraphBuilder b;
         OpDescriptor scan_desc{};
@@ -1253,8 +1054,6 @@ static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
                b_inner.Pipeline(inner_child).gate_channels[0] == inner_gate);
     }
 
-    /* 2. Merged UNION ALL MetaPipeline: child source pipeline inherits ONLY the
-     *    intersection of gate_channels across all upstream feeder pipelines. */
     {
         PipelineGraphBuilder b;
         OpDescriptor scan_desc{};
@@ -1277,7 +1076,6 @@ static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
                b.Pipeline(child_pid).gate_channels[0] == ch_both);
     }
 
-    /* 3. DependsOnMeta detects transitive dependencies across MetaPipelines. */
     {
         PipelineGraphBuilder b;
         OpDescriptor scan_desc{};
@@ -1295,7 +1093,6 @@ static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
 
 static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
     using pg_yaap::compiler_detail::PipelineGraphBuilder;
-    /* 1. PipelineGraphBuilder propagates cap/flags to all MetaPipeline members only. */
     {
         PipelineGraphBuilder b;
         OpDescriptor scan_desc{};
@@ -1334,11 +1131,9 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
         assert(free_seen == 1 && cap_seen == 2);
     }
 
-    /* 2. TaskScheduler caps only the marked pipeline to 1 exclusive worker while
-     *    upstream/sibling pipelines retain full parallelism. */
     {
         TestArena arena(16, 4);
-        ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+        ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
         MockSourceOp src_parallel(4, true);
         MockSourceOp src_capped(4, true);
         MockSinkOp sink0(4, {0, 0, false}, {0, 0, false}, true);
@@ -1360,15 +1155,12 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
 
         auto plan = BuildCompiledPlan(pipes);
         TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-        pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+        YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-        ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+        ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
         TaskScheduler sched(wctx, *arena.queue, lookup);
         assert(sched.Advance());
 
-        /* drain_order_ visits p1 before p0 (higher event id tie-break), so
-         * exclusive p1 starts first with exactly 1 task and blocks p0 even though
-         * 3 workers remain idle. */
         TaskDescriptor d{};
         TaskDescriptor extra{};
         assert(arena.queue->TryPop(&d));
@@ -1380,7 +1172,6 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
         assert(sched.Advance());
         assert(arena.control->active_exclusive_run == INVALID_EVENT_ID);
 
-        /* Once p1 completes, unconstrained p0 runs with all 4 parallel tasks. */
         int p0_tasks = 0;
         std::vector<TaskDescriptor> p0_descs;
         while (arena.queue->TryPop(&d)) {
@@ -1393,7 +1184,7 @@ static void TestPerPipelineConcurrencyCapAndExclusiveFlag() {
             sched.CompleteTask(td.event_id);
 
         sched.Advance();
-        assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+        assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
     }
 }
 
@@ -1403,12 +1194,12 @@ static void TestSchedulerOwnerExceptionReleasesBusyAndWakesAll() {
         ThrowingInitOp() : ExecOperator(ExecOperatorType::FILTER) {}
         bool RequiresExclusivePipelineRun() const override { return true; }
         void InitializeSharedOperatorState(ExecCtx &) override {
-            YAAP_ERROR("injected scheduler owner init failure");
+            YaapThrowInternalError("injected scheduler owner init failure");
         }
     };
 
     TestArena arena(16, 3);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     MockSourceOp src(2, true);
     MockSinkOp sink(2, {0, 0, false}, {1, 1, false}, true);
     ThrowingInitOp throwing_op;
@@ -1426,33 +1217,28 @@ static void TestSchedulerOwnerExceptionReleasesBusyAndWakesAll() {
 
     auto plan = BuildCompiledPlan(pipes);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
-    volatile bool caught = false;
-    PG_TRY();
-    {
+    bool caught = false;
+    try {
         (void) sched.Advance();
+    } catch (const YaapExecError &e) {
+        caught = std::strstr(e.what(), "injected scheduler owner init failure") != nullptr;
     }
-    PG_CATCH();
-    {
-        caught = true;
-    }
-    PG_END_TRY();
 
     assert(caught);
-    assert(std::strstr(g_last_error, "injected scheduler owner init failure") != nullptr);
-    assert(pg_atomic_read_u32(&arena.control->scheduler_busy) == 0);
+    assert(YaapAtomicRead(&arena.control->scheduler_busy) == 0);
     assert(arena.control->active_exclusive_run == INVALID_EVENT_ID);
-    assert(pg_atomic_read_u32(&arena.control->shutdown_requested) == 1);
-    assert(pg_atomic_read_u32(&arena.mock->leader_wakes) >= 1);
-    assert(pg_atomic_read_u32(&arena.mock->worker_wakes) >= 3);
+    assert(YaapAtomicRead(&arena.control->shutdown_requested) == 1);
+    assert(YaapAtomicRead(&arena.mock->leader_wakes) >= 1);
+    assert(YaapAtomicRead(&arena.mock->worker_wakes) >= 3);
 }
 
 static void TestReleaseInvariantsAndUnderflowGuards() {
     TestArena arena(8, 2);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
     MockSourceOp src(1, false);
     MockSinkOp sink(1, {0, 0, false}, {0, 0, false}, true);
     auto p0 = std::make_unique<Pipeline>();
@@ -1467,62 +1253,53 @@ static void TestReleaseInvariantsAndUnderflowGuards() {
 
     auto plan = BuildCompiledPlan(pipes);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
 
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
-    /* 1. Out-of-range CompleteTask throws YaapPgError even under -DNDEBUG. */
     bool threw_oob = false;
     try {
         sched.CompleteTask(999u);
-    } catch (const yaap::postgres::YaapPgError &e) {
+    } catch (const YaapExecError &e) {
         threw_oob = std::strstr(e.what(), "out of range") != nullptr;
     }
     assert(threw_oob);
 
-    /* 2. Counter underflow in CompleteTask throws YaapPgError instead of wrapping to UINT32_MAX. */
     bool threw_underflow = false;
     try {
         sched.CompleteTask(0u);
-    } catch (const yaap::postgres::YaapPgError &e) {
+    } catch (const YaapExecError &e) {
         threw_underflow = std::strstr(e.what(), "underflow") != nullptr;
     }
     assert(threw_underflow);
 
-    /* 3. Corrupted successor state in FinishEvent raises an explicit error in Advance(). */
     TestArena arena2(8, 2);
-    ExecCtx leader_ctx2{nullptr, nullptr, LEADER_WORKER_INDEX, arena2.control};
+    ExecCtx leader_ctx2{nullptr, arena2.dsa, LEADER_WORKER_INDEX, arena2.control};
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx2);
-    pg_atomic_write_membarrier_u32(&arena2.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
-    ExecCtx wctx2{nullptr, nullptr, 0, arena2.control};
+    YaapAtomicWriteMembarrier(&arena2.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    ExecCtx wctx2{nullptr, arena2.dsa, 0, arena2.control};
     TaskScheduler sched2(wctx2, *arena2.queue, lookup);
     assert(sched2.Advance());
     TaskDescriptor d{};
     assert(arena2.queue->TryPop(&d));
     sched2.CompleteTask(d.event_id);
-    auto *events2 = static_cast<EventShmState *>(dsa_get_address(nullptr, arena2.control->event_states_root));
-    /* Corrupt successor dependency count to 0 before FinishEvent runs. */
+    auto *events2 = static_cast<EventShmState *>(YaapShmemGetAddress(arena2.dsa, arena2.control->event_states_root));
     events2[1].dependencies_remaining = 0;
-    volatile bool caught_bad_succ = false;
-    PG_TRY();
-    {
+    bool caught_bad_succ = false;
+    try {
         (void) sched2.Advance();
+    } catch (const YaapExecError &e) {
+        caught_bad_succ = std::strstr(e.what(), "invalid successor state") != nullptr;
     }
-    PG_CATCH();
-    {
-        caught_bad_succ = true;
-    }
-    PG_END_TRY();
     assert(caught_bad_succ);
-    assert(std::strstr(g_last_error, "invalid successor state") != nullptr);
-    assert(pg_atomic_read_u32(&arena2.control->scheduler_busy) == 0);
+    assert(YaapAtomicRead(&arena2.control->scheduler_busy) == 0);
 }
 
 static void TestMultiConsumerZeroRowGateShortCircuitReleaseOnce() {
     class RefCountedConsumerSource final : public ExecOperator {
     public:
-        RefCountedConsumerSource(pg_atomic_uint32 *remaining,
+        RefCountedConsumerSource(YaapAtomicU32 *remaining,
                                  int *retire_calls,
                                  int *short_circuit_calls)
             : ExecOperator(ExecOperatorType::MATERIALIZE),
@@ -1534,28 +1311,28 @@ static void TestMultiConsumerZeroRowGateShortCircuitReleaseOnce() {
         int MaxThreads(ExecCtx &) const override { return 2; }
         void OnPipelineShortCircuited(ExecCtx &) override { ++(*short_circuit_calls_); }
         void ReleaseAfterConsumerRun(ExecCtx &) override {
-            const uint32_t prev = pg_atomic_fetch_sub_u32(remaining_, 1);
+            const uint32_t prev = YaapAtomicFetchSub(remaining_, 1);
             if (prev == 0)
-                YAAP_ERROR("remaining_consumers underflow");
+                YaapThrowInternalError("remaining_consumers underflow");
             if (prev == 1)
                 ++(*retire_calls_);
         }
     private:
-        pg_atomic_uint32 *remaining_;
+        YaapAtomicU32 *remaining_;
         int *retire_calls_;
         int *short_circuit_calls_;
     };
 
     TestArena arena(16, 4);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
 
-    pg_atomic_uint32 remaining_consumers;
-    pg_atomic_init_u32(&remaining_consumers, 3);
+    YaapAtomicU32 remaining_consumers;
+    YaapAtomicInit(&remaining_consumers, 3);
     int retire_calls = 0;
     int short_circuit_calls = 0;
 
     SharedChannelState empty_gate_channel{};
-    pg_atomic_init_u32(&empty_gate_channel.short_circuited_empty, 1);
+    YaapAtomicInit(&empty_gate_channel.short_circuited_empty, 1);
 
     RefCountedConsumerSource c_normal(&remaining_consumers, &retire_calls, &short_circuit_calls);
     RefCountedConsumerSource c_zero_gated(&remaining_consumers, &retire_calls, &short_circuit_calls);
@@ -1592,18 +1369,15 @@ static void TestMultiConsumerZeroRowGateShortCircuitReleaseOnce() {
     auto plan = BuildCompiledPlan(pipes, {{2, {0}}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
     auto *metas = static_cast<MetaPipelineShmState *>(
-        dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
-    /* Pre-saturate MetaPipeline 2 (p2) so it short-circuits on activation. */
-    pg_atomic_write_u32(&metas[2].sink_saturated, 1);
+        YaapShmemGetAddress(arena.dsa, arena.control->meta_pipeline_states_root));
+    YaapAtomicWrite(&metas[2].sink_saturated, 1);
 
-    pg_atomic_write_membarrier_u32(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
-    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    YaapAtomicWriteMembarrier(&arena.control->epoch_state, EpochStateValue(1u, EpochPhase::ACTIVE));
+    ExecCtx wctx{nullptr, arena.dsa, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
     assert(sched.Advance());
-    /* p1 (zero-row gated) must have short-circuited and released its 1 ref immediately,
-     * while p0 dispatches 2 normal tasks and p2 still waits on p0. */
-    assert(pg_atomic_read_u32(&remaining_consumers) == 2);
+    assert(YaapAtomicRead(&remaining_consumers) == 2);
     assert(retire_calls == 0);
     assert(short_circuit_calls == 1);
 
@@ -1615,21 +1389,14 @@ static void TestMultiConsumerZeroRowGateShortCircuitReleaseOnce() {
     TaskDescriptor none{};
     assert(!arena.queue->TryPop(&none));
 
-    /* Advancing finishes p0 (releasing ref #2) and activates+finishes saturated p2
-     * (releasing ref #3 and retiring the shared resource exactly once). */
     sched.Advance();
-    assert(pg_atomic_read_u32(&remaining_consumers) == 0);
+    assert(YaapAtomicRead(&remaining_consumers) == 0);
     assert(retire_calls == 1);
     assert(short_circuit_calls == 2);
-    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+    assert(YaapAtomicRead(&arena.control->events_remaining) == 0);
 }
 
 static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
-    /* Runs 80 multi-epoch iterations with a non-participating leader (which calls
-     * Advance() only ONCE per wake before sleeping on leader_proc) and 3 workers
-     * that sleep strictly on per-process latches with NO 1000ms timeout fallback.
-     * Any lost scheduler_dirty handoff when leader or a worker releases
-     * scheduler_busy would stall permanently and trip alarm(30). */
     constexpr int kWorkers = 3;
     constexpr uint32_t kEpochs = 80;
     constexpr uint32_t kChainDepth = 6;
@@ -1666,47 +1433,47 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
             for (;;) {
                 uint32_t target_epoch = 0;
                 for (;;) {
-                    pg_atomic_write_membarrier_u32(&arena.mock->proc_latches[w + 1], 0);
-                    if (pg_atomic_read_u32(&arena.control->shutdown_requested) != 0)
+                    YaapAtomicWriteMembarrier(&arena.mock->proc_latches[w + 1], 0);
+                    if (YaapAtomicRead(&arena.control->shutdown_requested) != 0)
                         break;
-                    const uint32_t st = pg_atomic_read_membarrier_u32(&arena.control->epoch_state);
+                    const uint32_t st = YaapAtomicReadMembarrier(&arena.control->epoch_state);
                     if (EpochStateIsActive(st) && EpochStateEpoch(st) > local_epoch) {
                         target_epoch = EpochStateEpoch(st);
                         break;
                     }
-                    while (pg_atomic_read_membarrier_u32(&arena.mock->proc_latches[w + 1]) == 0)
+                    while (YaapAtomicReadMembarrier(&arena.mock->proc_latches[w + 1]) == 0)
                         sched_yield();
                 }
-                if (pg_atomic_read_u32(&arena.control->shutdown_requested) != 0 || target_epoch == 0)
+                if (YaapAtomicRead(&arena.control->shutdown_requested) != 0 || target_epoch == 0)
                     break;
 
-                pg_atomic_fetch_add_u32(&arena.control->workers_in_epoch, 1);
-                if (pg_atomic_read_membarrier_u32(&arena.control->epoch_state) !=
+                YaapAtomicFetchAdd(&arena.control->workers_in_epoch, 1);
+                if (YaapAtomicReadMembarrier(&arena.control->epoch_state) !=
                     EpochStateValue(target_epoch, EpochPhase::ACTIVE)) {
-                    if (pg_atomic_sub_fetch_u32(&arena.control->workers_in_epoch, 1) == 0)
+                    if (YaapAtomicSubFetch(&arena.control->workers_in_epoch, 1) == 0)
                         WakeProcessByPid(arena.control->leader_pid);
                     local_epoch = std::max(local_epoch, target_epoch);
                     continue;
                 }
                 local_epoch = target_epoch;
 
-                ExecCtx wctx{nullptr, nullptr, w, arena.control};
+                ExecCtx wctx{nullptr, arena.dsa, w, arena.control};
                 TaskScheduler sched(wctx, *arena.queue, lookup);
                 for (;;) {
-                    pg_atomic_write_membarrier_u32(&arena.mock->proc_latches[w + 1], 0);
-                    if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&arena.control->epoch_state)))
+                    YaapAtomicWriteMembarrier(&arena.mock->proc_latches[w + 1], 0);
+                    if (!EpochStateIsActive(YaapAtomicReadMembarrier(&arena.control->epoch_state)))
                         break;
                     const bool adv = sched.Advance();
                     TaskDescriptor desc{};
                     if (!arena.queue->TryPop(&desc)) {
                         if (adv || sched.Advance())
                             continue;
-                        if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&arena.control->epoch_state)) ||
-                            pg_atomic_read_membarrier_u32(&arena.control->events_remaining) == 0)
+                        if (!EpochStateIsActive(YaapAtomicReadMembarrier(&arena.control->epoch_state)) ||
+                            YaapAtomicReadMembarrier(&arena.control->events_remaining) == 0)
                             break;
                         arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), true);
-                        if (!EpochStateIsActive(pg_atomic_read_membarrier_u32(&arena.control->epoch_state)) ||
-                            pg_atomic_read_membarrier_u32(&arena.control->events_remaining) == 0) {
+                        if (!EpochStateIsActive(YaapAtomicReadMembarrier(&arena.control->epoch_state)) ||
+                            YaapAtomicReadMembarrier(&arena.control->events_remaining) == 0) {
                             arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), false);
                             break;
                         }
@@ -1714,16 +1481,16 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
                             arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), false);
                             continue;
                         }
-                        while (pg_atomic_read_membarrier_u32(&arena.mock->proc_latches[w + 1]) == 0)
+                        while (YaapAtomicReadMembarrier(&arena.mock->proc_latches[w + 1]) == 0)
                             sched_yield();
                         arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), false);
                         continue;
                     }
-                    pg_atomic_fetch_add_u32(&arena.mock->total_tasks_executed, 1);
+                    YaapAtomicFetchAdd(&arena.mock->total_tasks_executed, 1);
                     sched.CompleteTask(desc.event_id);
                 }
                 arena.queue->SetWorkerSleeping(static_cast<uint32_t>(w), false);
-                if (pg_atomic_sub_fetch_u32(&arena.control->workers_in_epoch, 1) == 0)
+                if (YaapAtomicSubFetch(&arena.control->workers_in_epoch, 1) == 0)
                     WakeProcessByPid(arena.control->leader_pid);
             }
             _exit(0);
@@ -1731,14 +1498,14 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
     }
 
     auto *dsa_hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-    const uint64_t base_dsa_off = pg_atomic_read_u64(&dsa_hdr->offset);
-    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    const uint64_t base_dsa_off = YaapAtomicRead(&dsa_hdr->offset);
+    ExecCtx leader_ctx{nullptr, arena.dsa, LEADER_WORKER_INDEX, arena.control};
 
     for (uint32_t ep = 1; ep <= kEpochs; ++ep) {
-        pg_atomic_write_u64(&dsa_hdr->offset, base_dsa_off);
+        YaapAtomicWrite(&dsa_hdr->offset, base_dsa_off);
         TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-        pg_atomic_write_membarrier_u32(&arena.control->epoch_state,
-                                       EpochStateValue(ep, EpochPhase::ACTIVE));
+        YaapAtomicWriteMembarrier(&arena.control->epoch_state,
+                                  EpochStateValue(ep, EpochPhase::ACTIVE));
         arena.queue->WakeRegisteredWorkers();
 
         TaskScheduler leader_sched(leader_ctx, *arena.queue, lookup);
@@ -1746,41 +1513,48 @@ static void TestDirtyHandoffNonParticipatingLeaderNoTimeout() {
             arena.queue->WakeRegisteredWorkers();
 
         for (;;) {
-            pg_atomic_write_membarrier_u32(&arena.mock->proc_latches[0], 0);
-            if (pg_atomic_read_membarrier_u32(&arena.control->events_remaining) == 0)
+            YaapAtomicWriteMembarrier(&arena.mock->proc_latches[0], 0);
+            if (YaapAtomicReadMembarrier(&arena.control->events_remaining) == 0)
                 break;
             (void) leader_sched.Advance();
-            if (pg_atomic_read_membarrier_u32(&arena.control->events_remaining) == 0)
+            if (YaapAtomicReadMembarrier(&arena.control->events_remaining) == 0)
                 break;
-            while (pg_atomic_read_membarrier_u32(&arena.mock->proc_latches[0]) == 0)
+            while (YaapAtomicReadMembarrier(&arena.mock->proc_latches[0]) == 0)
                 sched_yield();
         }
 
-        (void) pg_atomic_exchange_u32(&arena.control->epoch_state,
-                                      EpochStateValue(ep, EpochPhase::IDLE));
+        (void) YaapAtomicExchange(&arena.control->epoch_state,
+                                  EpochStateValue(ep, EpochPhase::IDLE));
         arena.queue->WakeRegisteredWorkers();
-        while (pg_atomic_read_membarrier_u32(&arena.control->workers_in_epoch) != 0) {
-            pg_atomic_write_membarrier_u32(&arena.mock->proc_latches[0], 0);
-            if (pg_atomic_read_membarrier_u32(&arena.control->workers_in_epoch) == 0)
+        while (YaapAtomicReadMembarrier(&arena.control->workers_in_epoch) != 0) {
+            YaapAtomicWriteMembarrier(&arena.mock->proc_latches[0], 0);
+            if (YaapAtomicReadMembarrier(&arena.control->workers_in_epoch) == 0)
                 break;
-            while (pg_atomic_read_membarrier_u32(&arena.mock->proc_latches[0]) == 0)
+            while (YaapAtomicReadMembarrier(&arena.mock->proc_latches[0]) == 0)
                 sched_yield();
         }
     }
 
-    pg_atomic_write_membarrier_u32(&arena.control->shutdown_requested, 1);
+    YaapAtomicWriteMembarrier(&arena.control->shutdown_requested, 1);
     arena.queue->WakeRegisteredWorkers();
     for (pid_t kid : kids)
         WaitChildOk(kid);
 
-    /* Each epoch has 6 pipelines * (2 RUN tasks + 1 FINALIZE task) = 18 tasks. */
-    assert(pg_atomic_read_u32(&arena.mock->total_tasks_executed) == kEpochs * kChainDepth * 3u);
+    assert(YaapAtomicRead(&arena.mock->total_tasks_executed) == kEpochs * kChainDepth * 3u);
 }
 
 } /* namespace */
 
 int main() {
     alarm(30);
+    {
+        ExecHostRuntimeOps ops{};
+        ops.shmem_alloc = MockShmemAlloc;
+        ops.shmem_get_address = MockShmemGetAddress;
+        ops.shmem_free = MockShmemFree;
+        ops.wake_process_by_pid = MockWakeProcessByPid;
+        RegisterExecHostRuntimeOps(ops);
+    }
     TestValidationErrors();
     TestDeepZeroTaskChain();
     TestDiamondAndSmallQueueMultiprocess();

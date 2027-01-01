@@ -110,8 +110,8 @@ InitializeOutputRingLocked(ExecCtx &ctx,
 	payload->ready_head = 0;
 	payload->ready_tail = 0;
 	payload->ready_count = 0;
-	pg_atomic_init_u32(&payload->waiting_workers, 0);
-	pg_atomic_write_u32(&payload->ready_slots_approx, 0);
+	YaapAtomicInit(&payload->waiting_workers, 0);
+	YaapAtomicWrite(&payload->ready_slots_approx, 0);
 
 	for (uint32_t i = 0; i < slot_count; ++i)
 	{
@@ -137,11 +137,11 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 
 	for (;;)
 	{
-		if (pg_atomic_read_u32(&payload->receiver_done) != 0 || PipelineCancelRequested(ctx))
+		if (YaapAtomicRead(&payload->receiver_done) != 0 || PipelineCancelRequested(ctx))
 			return false;
 
 		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
-		if (pg_atomic_read_u32(&payload->receiver_done) != 0)
+		if (YaapAtomicRead(&payload->receiver_done) != 0)
 		{
 			LWLockRelease(&payload->mutex);
 			return false;
@@ -163,7 +163,7 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 		/* Reset MyLatch before registering wait so any concurrent Leader
 		 * WakeRegisteredWorkers() arriving after unlock cannot be missed. */
 		ResetLatch(MyLatch);
-		pg_atomic_fetch_add_u32(&payload->waiting_workers, 1);
+		YaapAtomicFetchAdd(&payload->waiting_workers, 1);
 		LWLockRelease(&payload->mutex);
 
 		WakeLeaderProcess(ctx);
@@ -180,8 +180,8 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
 		ResetLatch(MyLatch);
 
 		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
-		if (pg_atomic_read_u32(&payload->waiting_workers) > 0)
-			pg_atomic_fetch_sub_u32(&payload->waiting_workers, 1);
+		if (YaapAtomicRead(&payload->waiting_workers) > 0)
+			YaapAtomicFetchSub(&payload->waiting_workers, 1);
 		LWLockRelease(&payload->mutex);
 
 		if (rc & WL_POSTMASTER_DEATH)
@@ -200,17 +200,17 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
                             OutputLocalState &local)
 {
 	if (local.leased_slot == UINT32_MAX)
-		return pg_atomic_read_u32(&payload->receiver_done) == 0;
+		return YaapAtomicRead(&payload->receiver_done) == 0;
 
 	const uint32_t slot_idx = local.leased_slot;
 	TupleDataCollection *tdc = local.leased_tdc;
-	const uint32_t rows = tdc != nullptr ? pg_atomic_read_u32(&tdc->row_count) : 0;
+	const uint32_t rows = tdc != nullptr ? YaapAtomicRead(&tdc->row_count) : 0;
 
 	bool wake_leader = false;
 	bool keep_running = true;
 
 	YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
-	const bool done = pg_atomic_read_u32(&payload->receiver_done) != 0;
+	const bool done = YaapAtomicRead(&payload->receiver_done) != 0;
 	if (done || rows == 0)
 	{
 		if (tdc != nullptr)
@@ -224,7 +224,7 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
 		payload->ready_ring[payload->ready_tail] = slot_idx;
 		payload->ready_tail = (payload->ready_tail + 1) % payload->slot_count;
 		payload->ready_count++;
-		pg_atomic_write_u32(&payload->ready_slots_approx, payload->ready_count);
+		YaapAtomicWrite(&payload->ready_slots_approx, payload->ready_count);
 		wake_leader = (prev_ready == 0 || payload->free_count <= 1);
 	}
 	LWLockRelease(&payload->mutex);

@@ -1,5 +1,8 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/exec_host_ops.hpp"
 #include "operators/join/exec_hash_join_internal.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/runtime_dsm.hpp"
 
 #include <bit>
@@ -12,7 +15,7 @@ using namespace hash_join_detail;
 namespace {
 
 static uint64_t
-EstimateTdcAllocBytes(dsa_area *dsa, dsa_pointer tdc_dp)
+EstimateTdcAllocBytes(YaapShmemArea *dsa, YaapShmemPtr tdc_dp)
 {
 	TupleDataCollection *tdc = ResolveTdc(dsa, tdc_dp);
 	if (tdc == nullptr)
@@ -34,37 +37,37 @@ AcquireSegmentedHashJoinPartitionRow(ExecCtx &ctx,
 									bool direct_reload_lease = false)
 {
 	if (payload == nullptr || partition == nullptr || row_idx >= partition->row_count ||
-		!DsaPointerIsValid(partition->build_row_slots_dp) ||
-		!DsaPointerIsValid(partition->build_row_local_idxs_dp))
+		!ShmemPtrIsValid(partition->build_row_slots_dp) ||
+		!ShmemPtrIsValid(partition->build_row_local_idxs_dp))
 		return nullptr;
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa,
 		const_cast<HashJoinSharedPayload *>(payload));
 	if (registry == nullptr)
 		return nullptr;
-	auto *slots = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa,
+	auto *slots = static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa,
 		partition->build_row_slots_dp));
-	auto *local_idxs = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa,
+	auto *local_idxs = static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa,
 		partition->build_row_local_idxs_dp));
 	const uint32_t slot = slots[row_idx];
 	if (slot >= payload->local_state_slot_count ||
-		!DsaPointerIsValid(registry[slot].partition_state_dp) ||
+		!ShmemPtrIsValid(registry[slot].partition_state_dp) ||
 		partition_id >= payload->build_partition_count)
 		return nullptr;
 	auto *local_parts = static_cast<const HashJoinLocalPartitionState *>(
-		dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+		YaapShmemGetAddress(ctx.dsa, registry[slot].partition_state_dp));
 	const auto &local_part = local_parts[partition_id];
-	const dsa_pointer refs_dp = key_row ? local_part.build_key_refs_dp :
+	const YaapShmemPtr refs_dp = key_row ? local_part.build_key_refs_dp :
 		local_part.build_row_refs_dp;
 	const uint32_t local_idx = local_idxs[row_idx];
-	if (!DsaPointerIsValid(refs_dp))
+	if (!ShmemPtrIsValid(refs_dp))
 		return nullptr;
 	return AcquireSegmentedHashJoinRowFromRefs(ctx, payload, refs_dp,
 		local_idx, window, key_row, store, direct_reload_lease);
 }
 
 static void
-ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
-							 dsa_pointer arena_dp, bool discard_resident = false)
+ReleaseSegmentedHashJoinChain(ExecCtx &ctx, YaapShmemPtr desc_dp,
+							 YaapShmemPtr arena_dp, bool discard_resident = false)
 {
 	const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, desc_dp);
 	if (desc == nullptr)
@@ -72,39 +75,38 @@ ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
 	auto *state = ResolveBufferState(ctx);
 	if (state == nullptr)
 		return;
-	for (dsa_pointer dp = desc->first_desc_dp; DsaPointerIsValid(dp);)
+	for (YaapShmemPtr dp = desc->first_desc_dp; ShmemPtrIsValid(dp);)
 	{
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, dp));
+			YaapShmemGetAddress(ctx.dsa, dp));
 		if (segment == nullptr)
-			YAAP_ERROR("pg_yaap: hash join segmented descriptor missing during release");
-		const dsa_pointer next = segment->chain_next_dp;
+			YaapThrowInternalError("pg_yaap: hash join segmented descriptor missing during release");
+		const YaapShmemPtr next = segment->chain_next_dp;
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
 		uint32_t attempts = 0;
 		while (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, arena_dp, handle, discard_resident))
 		{
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 			if (PipelineCancelRequested(ctx))
 			{
 				const uint32_t arena_id = segment->arena_id;
 				const uint32_t segment_id = segment->segment_id;
-				yaap::postgres::InvokePgCleanupNoThrow([arena_id, segment_id]() {
-					elog(WARNING,
-					     "pg_yaap: hash join chain retire canceled with segment %u.%u still pinned",
+				RunCleanupNoThrow([arena_id, segment_id]() {
+					YaapLogWarningf("pg_yaap: hash join chain retire canceled with segment %u.%u still pinned",
 					     arena_id,
 					     segment_id);
 				});
 				break;
 			}
 			if (!discard_resident || ++attempts >= 100000)
-				YAAP_ERROR("pg_yaap: hash join segmented chain retire failed");
+				YaapThrowInternalError("pg_yaap: hash join segmented chain retire failed");
 			ctx.PollLeaderWork();
-			pg_usleep(kHashJoinSegmentWaitPollUs);
+			YaapSleepMicros(kHashJoinSegmentWaitPollUs);
 		}
 		dp = next;
 	}
-	dsa_free(ctx.dsa, desc_dp);
+	YaapShmemFree(ctx.dsa, desc_dp);
 }
 
 static bool
@@ -231,8 +233,6 @@ ReadPromotedFilterInt64FromBuild(const HashJoinFilterInputDesc &input,
 	}
 }
 
-
-
 struct SimpleJoinFilterInputRef {
 	HashJoinFilterInputDesc input{};
 	const TdcColumnDesc *right_col = nullptr;
@@ -356,7 +356,7 @@ ReadSimpleJoinFilterScalar(const SimpleJoinFilterInputRef &ref,
 			? probe_chunk.get_int64(ref.input.input_chunk_slot, probe_row_idx)
 			: static_cast<int64_t>(probe_chunk.get_int32(ref.input.input_chunk_slot, probe_row_idx));
 	if (build_row == nullptr || ref.right_col == nullptr)
-		YAAP_ERROR("pg_yaap: simple hash join filter build input missing");
+		YaapThrowInternalError("pg_yaap: simple hash join filter build input missing");
 	if (is_int64)
 	{
 		int64_t v = 0;
@@ -447,7 +447,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					break;
 				case PhysicalType::INT64:
 					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_col(i)[0]))
-						YAAP_ERROR("pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
+						YaapThrowInternalError("pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
 							 static_cast<unsigned>(input.source_phys),
 							 static_cast<unsigned>(input.storage_phys));
 					break;
@@ -458,7 +458,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					{
 						int64_t tmp = 0;
 						if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, tmp))
-							YAAP_ERROR("pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
+							YaapThrowInternalError("pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
 								 static_cast<unsigned>(input.source_phys),
 								 static_cast<unsigned>(input.storage_phys));
 						/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
@@ -484,7 +484,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					break;
 				}
 				default:
-					YAAP_ERROR("pg_yaap: unsupported LEFT hash join filter storage_phys %u",
+					YaapThrowInternalError("pg_yaap: unsupported LEFT hash join filter storage_phys %u",
 						 static_cast<unsigned>(input.storage_phys));
 			}
 			continue;
@@ -496,7 +496,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 			input.source_phys,
 			&right_col_idx);
 		if (right_col == nullptr)
-			YAAP_ERROR("pg_yaap: hash join filter mapping missing right payload column");
+			YaapThrowInternalError("pg_yaap: hash join filter mapping missing right payload column");
 		if (build_row == nullptr ||
 			(right_col_idx != UINT16_MAX && TupleDataLayoutColumnIsNull(build_layout, build_row, right_col_idx)))
 		{
@@ -521,7 +521,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				break;
 			case PhysicalType::INT64:
 				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_col(i)[0]))
-					YAAP_ERROR("pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
+					YaapThrowInternalError("pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
 						 static_cast<unsigned>(input.source_phys),
 						 static_cast<unsigned>(input.storage_phys));
 				break;
@@ -532,7 +532,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				{
 					int64_t tmp = 0;
 					if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, tmp))
-						YAAP_ERROR("pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
+						YaapThrowInternalError("pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
 							 static_cast<unsigned>(input.source_phys),
 							 static_cast<unsigned>(input.storage_phys));
 					/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
@@ -564,7 +564,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				break;
 			}
 			default:
-				YAAP_ERROR("pg_yaap: unsupported RIGHT hash join filter storage_phys %u",
+				YaapThrowInternalError("pg_yaap: unsupported RIGHT hash join filter storage_phys %u",
 					 static_cast<unsigned>(input.storage_phys));
 		}
 	}
@@ -606,7 +606,7 @@ EvaluateJoinFilter(ExecCtx &ctx,
 
 class HashJoinOperatorState final : public OperatorState {
 public:
-	explicit HashJoinOperatorState(MemoryContext mcxt)
+	explicit HashJoinOperatorState(YaapMemoryContext mcxt)
 		: cached_segment_tdcs(PgMemoryContextAllocator<TupleDataCollection *>(mcxt)),
 		  cached_segment_caps(PgMemoryContextAllocator<uint32_t>(mcxt)),
 		  fast_probe(mcxt)
@@ -615,15 +615,15 @@ public:
 
 	bool initialized = false;
 	uint64_t skew_chunk_base_ord = 0;
-	dsa_pointer batch_dp = InvalidDsaPointer;
-	dsa_pointer cached_batch_dp = InvalidDsaPointer;
+	YaapShmemPtr batch_dp = kInvalidShmemPtr;
+	YaapShmemPtr cached_batch_dp = kInvalidShmemPtr;
 	const HashJoinBatch *cached_batch = nullptr;
-	const pg_atomic_uint32 *cached_batch_heads = nullptr;
+	const YaapAtomicU32 *cached_batch_heads = nullptr;
 	const uint32_t *cached_links = nullptr;
 	const uint16_t *cached_salts = nullptr;
 	const HashJoinBatchRowRef *cached_key_refs = nullptr;
 	const HashJoinBatchRowRef *cached_row_refs = nullptr;
-	pg_atomic_uint32 *cached_matched_bitmap = nullptr;
+	YaapAtomicU32 *cached_matched_bitmap = nullptr;
 	uint32_t cached_row_count = 0;
 	PgVector<TupleDataCollection *> cached_segment_tdcs;
 	PgVector<uint32_t> cached_segment_caps;
@@ -637,13 +637,13 @@ public:
 };
 
 static void
-RefreshCachedBatchView(dsa_area *dsa, HashJoinOperatorState &state, HashJoinMatchMode join_mode)
+RefreshCachedBatchView(YaapShmemArea *dsa, HashJoinOperatorState &state, HashJoinMatchMode join_mode)
 {
-	if (!DsaPointerIsValid(state.batch_dp))
+	if (!ShmemPtrIsValid(state.batch_dp))
 	{
-		if (DsaPointerIsValid(state.cached_batch_dp))
+		if (ShmemPtrIsValid(state.cached_batch_dp))
 		{
-			state.cached_batch_dp = InvalidDsaPointer;
+			state.cached_batch_dp = kInvalidShmemPtr;
 			state.cached_batch = nullptr;
 			state.cached_batch_heads = nullptr;
 			state.cached_links = nullptr;
@@ -660,37 +660,37 @@ RefreshCachedBatchView(dsa_area *dsa, HashJoinOperatorState &state, HashJoinMatc
 	if (state.cached_batch_dp == state.batch_dp && state.cached_batch != nullptr)
 		return;
 
-	const auto *batch = static_cast<const HashJoinBatch *>(dsa_get_address(dsa, state.batch_dp));
+	const auto *batch = static_cast<const HashJoinBatch *>(YaapShmemGetAddress(dsa, state.batch_dp));
 	state.cached_batch_dp = state.batch_dp;
 	state.cached_batch = batch;
 	state.cached_row_count = batch->row_count;
-	state.cached_batch_heads = static_cast<const pg_atomic_uint32 *>(
-		dsa_get_address(dsa, batch->hash_table_dp));
+	state.cached_batch_heads = static_cast<const YaapAtomicU32 *>(
+		YaapShmemGetAddress(dsa, batch->hash_table_dp));
 	state.cached_links = static_cast<const uint32_t *>(
-		dsa_get_address(dsa, batch->hash_links_dp));
-	state.cached_salts = DsaPointerIsValid(batch->hash_salts_dp)
-		? static_cast<const uint16_t *>(dsa_get_address(dsa, batch->hash_salts_dp))
+		YaapShmemGetAddress(dsa, batch->hash_links_dp));
+	state.cached_salts = ShmemPtrIsValid(batch->hash_salts_dp)
+		? static_cast<const uint16_t *>(YaapShmemGetAddress(dsa, batch->hash_salts_dp))
 		: nullptr;
-	state.cached_key_refs = DsaPointerIsValid(batch->key_refs_dp)
-		? static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->key_refs_dp))
+	state.cached_key_refs = ShmemPtrIsValid(batch->key_refs_dp)
+		? static_cast<const HashJoinBatchRowRef *>(YaapShmemGetAddress(dsa, batch->key_refs_dp))
 		: nullptr;
 	state.cached_row_refs = (batch->row_refs_dp == batch->key_refs_dp)
 		? state.cached_key_refs
-		: (DsaPointerIsValid(batch->row_refs_dp)
-			? static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->row_refs_dp))
+		: (ShmemPtrIsValid(batch->row_refs_dp)
+			? static_cast<const HashJoinBatchRowRef *>(YaapShmemGetAddress(dsa, batch->row_refs_dp))
 			: nullptr);
 	state.cached_matched_bitmap =
-		(HashJoinTracksBuildMatches(join_mode) && DsaPointerIsValid(batch->matched_bitmap_dp))
-			? static_cast<pg_atomic_uint32 *>(dsa_get_address(dsa, batch->matched_bitmap_dp))
+		(HashJoinTracksBuildMatches(join_mode) && ShmemPtrIsValid(batch->matched_bitmap_dp))
+			? static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(dsa, batch->matched_bitmap_dp))
 			: nullptr;
 	state.cached_segment_tdcs.resize(batch->segment_count);
 	state.cached_segment_caps.resize(batch->segment_count);
 	const auto *segments = batch->segment_count == 0 ? nullptr :
-		static_cast<const HashJoinBatchSegment *>(dsa_get_address(dsa, batch->segments_dp));
+		static_cast<const HashJoinBatchSegment *>(YaapShmemGetAddress(dsa, batch->segments_dp));
 	for (uint32_t i = 0; i < batch->segment_count; ++i)
 	{
 		state.cached_segment_tdcs[i] = static_cast<TupleDataCollection *>(
-			dsa_get_address(dsa, segments[i].payload_dp));
+			YaapShmemGetAddress(dsa, segments[i].payload_dp));
 		state.cached_segment_caps[i] = segments[i].capacity;
 	}
 }
@@ -701,15 +701,15 @@ ResolveCachedBatchRow(const HashJoinOperatorState &state,
                       uint32_t row,
                       TupleDataCollection **store)
 {
-	if (unlikely(row >= state.cached_row_count ||
+	if (YAAP_UNLIKELY(row >= state.cached_row_count ||
 	             refs[row].segment_index >= state.cached_segment_tdcs.size()))
-		YAAP_ERROR("pg_yaap: batch hash join row reference out of bounds");
+		YaapThrowInternalError("pg_yaap: batch hash join row reference out of bounds");
 	const HashJoinBatchRowRef ref = refs[row];
 	TupleDataCollection *const tdc = state.cached_segment_tdcs[ref.segment_index];
 	const uint32_t cap = state.cached_segment_caps[ref.segment_index];
-	if (unlikely(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
+	if (YAAP_UNLIKELY(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
 	             ref.row_offset > cap || tdc->row_width > cap - ref.row_offset))
-		YAAP_ERROR("pg_yaap: batch hash join row offset out of bounds");
+		YaapThrowInternalError("pg_yaap: batch hash join row offset out of bounds");
 	*store = tdc;
 	return reinterpret_cast<const uint8_t *>(tdc) + ref.row_offset;
 }
@@ -726,13 +726,13 @@ InitializeHashJoinOutputState(ExecCtx &ctx, ExecHashJoin &join,
 	const bool has_join_filter = !join.filter_program().Empty();
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
-		YAAP_ERROR("pg_yaap: hash join output state metadata is incomplete");
+		YaapThrowInternalError("pg_yaap: hash join output state metadata is incomplete");
 	const uint16_t resolved_n_filter_inputs = join.n_filter_inputs();
 	bool allow_simple_filter = false;
 	if (has_join_filter && !state.filter_eval.initialized)
 	{
 		const yaap::core::ExprProgram &prog = join.filter_program();
-		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		YaapMemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
 		state.filter_eval.Init(parent, prog);
 		state.filter_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(parent);
 		if (resolved_n_filter_inputs > 0)
@@ -760,11 +760,11 @@ ExecHashJoin::GetOperatorState(ExecCtx &ctx)
 }
 
 void
-ExecHashJoin::SetProbeBatch(OperatorState &state, dsa_pointer batch_dp)
+ExecHashJoin::SetProbeBatch(OperatorState &state, YaapShmemPtr batch_dp)
 {
 	auto &probe = static_cast<HashJoinOperatorState &>(state);
 	if (probe.cursor.active_probe)
-		YAAP_ERROR("pg_yaap: cannot replace a hash join batch with active probe output");
+		YaapThrowInternalError("pg_yaap: cannot replace a hash join batch with active probe output");
 	probe.batch_dp = batch_dp;
 }
 
@@ -776,65 +776,65 @@ ExecHashJoin::SetProbeBatchChunkOrdinalBase(OperatorState &state, uint64_t base_
 }
 
 void
-ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id)
+ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, YaapShmemPtr batch_dp, uint32_t partition_id)
 {
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, batch_dp));
 	ValidateHashJoinBatch(batch);
 	auto *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
 	if (payload == nullptr || !IsHashJoinPairedProbeBuild(payload) || partition_id >= payload->build_partition_count || partition_id >= 64 ||
 		((batch->partition_mask >> partition_id) & 1u) == 0 || batch->hash_capacity == 0 ||
 		(batch->perfect_hash_enabled == 0 && batch->bucket_offsets[partition_id] >= batch->hash_capacity))
-		YAAP_ERROR("pg_yaap: invalid batch hash join build partition");
+		YaapThrowInternalError("pg_yaap: invalid batch hash join build partition");
 	const TupleDataLayout *layout = right_key_layout_;
 	const auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	const auto *segments = batch->segment_count == 0 ? nullptr :
-		static_cast<const HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
+		static_cast<const HashJoinBatchSegment *>(YaapShmemGetAddress(ctx.dsa, batch->segments_dp));
 	const auto *segment_map = batch->segment_map_count == 0 ? nullptr :
-		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp));
-	auto *key_refs = DsaPointerIsValid(batch->key_refs_dp)
-		? static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->key_refs_dp))
+		static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, batch->segment_map_dp));
+	auto *key_refs = ShmemPtrIsValid(batch->key_refs_dp)
+		? static_cast<HashJoinBatchRowRef *>(YaapShmemGetAddress(ctx.dsa, batch->key_refs_dp))
 		: nullptr;
-	auto *row_refs = DsaPointerIsValid(batch->row_refs_dp)
-		? static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->row_refs_dp))
+	auto *row_refs = ShmemPtrIsValid(batch->row_refs_dp)
+		? static_cast<HashJoinBatchRowRef *>(YaapShmemGetAddress(ctx.dsa, batch->row_refs_dp))
 		: nullptr;
 	const bool separate_rows = !payload->build_rows_use_keys;
-	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	auto *links = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->hash_links_dp));
-	auto *salts = DsaPointerIsValid(batch->hash_salts_dp)
-		? static_cast<uint16_t *>(dsa_get_address(ctx.dsa, batch->hash_salts_dp))
+	auto *heads = static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(ctx.dsa, batch->hash_table_dp));
+	auto *links = static_cast<uint32_t *>(YaapShmemGetAddress(ctx.dsa, batch->hash_links_dp));
+	auto *salts = ShmemPtrIsValid(batch->hash_salts_dp)
+		? static_cast<uint16_t *>(YaapShmemGetAddress(ctx.dsa, batch->hash_salts_dp))
 		: nullptr;
 	if (layout == nullptr || registry == nullptr)
-		YAAP_ERROR("pg_yaap: batch hash join build metadata missing");
+		YaapThrowInternalError("pg_yaap: batch hash join build metadata missing");
 	struct SegmentCache {
 		uint32_t ordinal = UINT32_MAX;
 		TupleDataCollection *tdc = nullptr;
 	} key_cache, row_cache;
 	auto compact = [&](const buffer::YaapSegmentRowRef *ref, SegmentCache &cache) {
 		if (ref == nullptr || ref->segment.segment_id >= batch->segment_map_count)
-			YAAP_ERROR("pg_yaap: batch hash join segment mapping missing");
+			YaapThrowInternalError("pg_yaap: batch hash join segment mapping missing");
 		const uint32_t ordinal = segment_map[ref->segment.segment_id];
 		if (ordinal >= batch->segment_count)
-			YAAP_ERROR("pg_yaap: batch hash join segment ordinal out of bounds");
+			YaapThrowInternalError("pg_yaap: batch hash join segment ordinal out of bounds");
 		const auto &segment = segments[ordinal];
 		if (segment.arena_id != ref->segment.arena_id || segment.segment_id != ref->segment.segment_id ||
 			segment.generation != ref->segment.generation)
-			YAAP_ERROR("pg_yaap: stale batch hash join row handle");
+			YaapThrowInternalError("pg_yaap: stale batch hash join row handle");
 		if (cache.ordinal != ordinal) {
 			const auto *descriptor = static_cast<const buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, segment.descriptor_dp));
+				YaapShmemGetAddress(ctx.dsa, segment.descriptor_dp));
 			if (descriptor->arena_id != segment.arena_id ||
 				descriptor->segment_id != segment.segment_id || descriptor->generation != segment.generation ||
-				descriptor->payload_dp != segment.payload_dp || !DsaPointerIsValid(segment.payload_dp))
-				YAAP_ERROR("pg_yaap: stale batch hash join segment reference");
-			cache.tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, segment.payload_dp));
+				descriptor->payload_dp != segment.payload_dp || !ShmemPtrIsValid(segment.payload_dp))
+				YaapThrowInternalError("pg_yaap: stale batch hash join segment reference");
+			cache.tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(ctx.dsa, segment.payload_dp));
 			cache.ordinal = ordinal;
 		}
 		auto *tdc = cache.tdc;
-		if (ref->row_index >= pg_atomic_read_u32(&tdc->row_count))
-			YAAP_ERROR("pg_yaap: batch hash join segment row out of bounds");
+		if (ref->row_index >= YaapAtomicRead(&tdc->row_count))
+			YaapThrowInternalError("pg_yaap: batch hash join segment row out of bounds");
 		const uint64_t offset = offsetof(TupleDataCollection, rows) + static_cast<uint64_t>(ref->row_index) * tdc->row_width;
 		if (offset > UINT32_MAX || offset > segment.capacity || tdc->row_width > segment.capacity - offset)
-			YAAP_ERROR("pg_yaap: batch hash join compact row offset out of bounds");
+			YaapThrowInternalError("pg_yaap: batch hash join compact row offset out of bounds");
 		return HashJoinBatchRowRef{ordinal, static_cast<uint32_t>(offset)};
 	};
 	/* COMBINE publishes append-ordered chains. The batch pins their payloads
@@ -842,42 +842,42 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	 * lease nor a permanent per-row directory. Key and payload chains have
 	 * independent boundaries (in particular when string heaps fill). */
 	struct ChainCursor {
-		dsa_pointer next_dp = InvalidDsaPointer;
+		YaapShmemPtr next_dp = kInvalidShmemPtr;
 		buffer::YaapSharedSegmentDesc *segment = nullptr;
 		uint32_t row = 0;
 		uint32_t count = 0;
 		uint32_t visited = 0;
 	};
-	auto initialize_cursor = [&](dsa_pointer desc_dp, uint32_t expected_rows) {
+	auto initialize_cursor = [&](YaapShmemPtr desc_dp, uint32_t expected_rows) {
 		const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, desc_dp);
 		if (desc == nullptr || desc->arena_dp != payload->segment_arena_dp ||
 			desc->row_count != expected_rows)
-			YAAP_ERROR("pg_yaap: batch hash join chain row count mismatch");
+			YaapThrowInternalError("pg_yaap: batch hash join chain row count mismatch");
 		ChainCursor cursor;
 		cursor.next_dp = desc->first_desc_dp;
 		return cursor;
 	};
 	auto next_ref = [&](ChainCursor &cursor, buffer::YaapSegmentRowRef *ref) {
 		while (cursor.row == cursor.count) {
-			if (!DsaPointerIsValid(cursor.next_dp)) return false;
+			if (!ShmemPtrIsValid(cursor.next_dp)) return false;
 			if (++cursor.visited > batch->segment_count)
-				YAAP_ERROR("pg_yaap: batch hash join chain contains a cycle");
+				YaapThrowInternalError("pg_yaap: batch hash join chain contains a cycle");
 			cursor.segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, cursor.next_dp));
+				YaapShmemGetAddress(ctx.dsa, cursor.next_dp));
 			const auto *segment = cursor.segment;
 			if (segment->segment_id >= batch->segment_map_count)
-				YAAP_ERROR("pg_yaap: batch hash join chain segment missing");
+				YaapThrowInternalError("pg_yaap: batch hash join chain segment missing");
 			const uint32_t ordinal = segment_map[segment->segment_id];
 			if (ordinal >= batch->segment_count || segments[ordinal].descriptor_dp != cursor.next_dp ||
-				!DsaPointerIsValid(segments[ordinal].payload_dp) ||
+				!ShmemPtrIsValid(segments[ordinal].payload_dp) ||
 				segment->payload_dp != segments[ordinal].payload_dp ||
 				segment->capacity < offsetof(TupleDataCollection, rows))
-				YAAP_ERROR("pg_yaap: batch hash join chain is not pinned");
+				YaapThrowInternalError("pg_yaap: batch hash join chain is not pinned");
 			const auto *tdc = static_cast<const TupleDataCollection *>(
-				dsa_get_address(ctx.dsa, segments[ordinal].payload_dp));
-			cursor.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+				YaapShmemGetAddress(ctx.dsa, segments[ordinal].payload_dp));
+			cursor.count = YaapAtomicRead(&tdc->row_count);
 			if (cursor.count > tdc->row_capacity)
-				YAAP_ERROR("pg_yaap: batch hash join chain row count out of bounds");
+				YaapThrowInternalError("pg_yaap: batch hash join chain row count out of bounds");
 			cursor.row = 0;
 			cursor.next_dp = segment->chain_next_dp;
 		}
@@ -892,18 +892,18 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	auto ingest_chain = [&](ChainCursor keys, ChainCursor rows, uint32_t chain_rows) {
 		for (uint32_t local_idx = 0; local_idx < chain_rows; ++local_idx, ++row_idx) {
 			if ((local_idx & 1023u) == 0)
-				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				YaapCheckForInterrupts();
 			if (row_idx >= row_end || row_idx >= batch->row_count)
-				YAAP_ERROR("pg_yaap: batch hash join global row out of bounds");
+				YaapThrowInternalError("pg_yaap: batch hash join global row out of bounds");
 			buffer::YaapSegmentRowRef key_ref, row_ref;
 			if (!next_ref(keys, &key_ref))
-				YAAP_ERROR("pg_yaap: batch hash join key chain ended early");
+				YaapThrowInternalError("pg_yaap: batch hash join key chain ended early");
 			const HashJoinBatchRowRef kref = compact(&key_ref, key_cache);
 			if (key_refs != nullptr)
 				key_refs[row_idx] = kref;
 			if (separate_rows) {
 				if (!next_ref(rows, &row_ref))
-					YAAP_ERROR("pg_yaap: batch hash join payload chain ended early");
+					YaapThrowInternalError("pg_yaap: batch hash join payload chain ended early");
 				row_refs[row_idx] = compact(&row_ref, row_cache);
 			}
 			TupleDataCollection *key_store = key_cache.tdc;
@@ -923,31 +923,31 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 				}
 				const uint64_t off = static_cast<uint64_t>(kv) - static_cast<uint64_t>(batch->perfect_min_key);
 				if (off >= batch->perfect_range)
-					YAAP_ERROR("pg_yaap: perfect hash join build key out of range");
+					YaapThrowInternalError("pg_yaap: perfect hash join build key out of range");
 				/* Distinct radix partitions hold disjoint keys, so no CAS is needed. */
-				const uint32_t previous = pg_atomic_read_u32(&heads[off]);
-				pg_atomic_write_u32(&heads[off], row_idx);
+				const uint32_t previous = YaapAtomicRead(&heads[off]);
+				YaapAtomicWrite(&heads[off], row_idx);
 				links[row_idx] = previous;
 				if (previous != UINT32_MAX)
-					pg_atomic_write_u32(&batch->perfect_has_duplicates, 1u);
+					YaapAtomicWrite(&batch->perfect_has_duplicates, 1u);
 				continue;
 			}
 			uint64_t hash = 0;
 			if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash)) hash = HashGroupRow(layout, key_store, key);
 			if (HashJoinPartitionIndex(hash, payload) != partition_id)
-				YAAP_ERROR("pg_yaap: batch hash join row assigned to wrong radix partition");
+				YaapThrowInternalError("pg_yaap: batch hash join row assigned to wrong radix partition");
 			salts[row_idx] = HashJoinSalt(hash);
 			const uint32_t bucket = batch->bucket_offsets[partition_id] +
 				(static_cast<uint32_t>(hash) & batch->bucket_masks[partition_id]);
 			/* One builder owns this entire range. Probe starts after built_workers
 			 * publication, so no read-modify-write operation is needed. */
-			const uint32_t previous = pg_atomic_read_u32(&heads[bucket]);
-			pg_atomic_write_u32(&heads[bucket], row_idx);
+			const uint32_t previous = YaapAtomicRead(&heads[bucket]);
+			YaapAtomicWrite(&heads[bucket], row_idx);
 			links[row_idx] = previous;
 		}
 		buffer::YaapSegmentRowRef extra;
 		if (next_ref(keys, &extra) || (separate_rows && next_ref(rows, &extra)))
-			YAAP_ERROR("pg_yaap: batch hash join chain has excess rows");
+			YaapThrowInternalError("pg_yaap: batch hash join chain has excess rows");
 	};
 	uint64_t expected_rows = 0;
 	if (IsSubPartitionBatch(batch)) {
@@ -962,8 +962,8 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 		}
 	} else {
 		for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot) {
-			if (!DsaPointerIsValid(registry[slot].partition_state_dp)) continue;
-			auto *parts = static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+			if (!ShmemPtrIsValid(registry[slot].partition_state_dp)) continue;
+			auto *parts = static_cast<HashJoinLocalPartitionState *>(YaapShmemGetAddress(ctx.dsa, registry[slot].partition_state_dp));
 			auto &part = parts[partition_id];
 			expected_rows += part.row_count;
 			if (part.row_count == 0) continue;
@@ -975,11 +975,11 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 		}
 	}
 	if (static_cast<uint64_t>(batch->partition_offsets[partition_id]) + expected_rows != row_idx || row_idx != row_end)
-		YAAP_ERROR("pg_yaap: batch hash join partition row count mismatch");
+		YaapThrowInternalError("pg_yaap: batch hash join partition row count mismatch");
 }
 
 void
-ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
+ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, YaapShmemPtr batch_dp,
 				       uint32_t &cursor, uint32_t end,
 				       OperatorState &state, PipelineChunk &out)
 {
@@ -997,10 +997,10 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 		InitializeHashJoinOutputState(ctx, *this, join_state, mode);
 
 	const HashJoinBatch *const batch = join_state.cached_batch;
-	const pg_atomic_uint32 *const words = join_state.cached_matched_bitmap;
+	const YaapAtomicU32 *const words = join_state.cached_matched_bitmap;
 	const HashJoinBatchRowRef *const refs = join_state.cached_row_refs;
 	if (batch == nullptr || words == nullptr || refs == nullptr || end > batch->row_count)
-		YAAP_ERROR("pg_yaap: invalid build-output hash join drain state");
+		YaapThrowInternalError("pg_yaap: invalid build-output hash join drain state");
 
 	const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
 	const TupleDataCollection *staged_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -1012,8 +1012,8 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 	{
 		if ((cursor & 31u) == 0 && cursor + 32u <= end)
 		{
-			const uint32_t raw_word = pg_atomic_read_u32(
-				const_cast<pg_atomic_uint32 *>(&words[cursor >> 5]));
+			const uint32_t raw_word = YaapAtomicRead(
+				&words[cursor >> 5]);
 			uint32_t emit_mask = want_matched ? raw_word : ~raw_word;
 			if (emit_mask == 0)
 			{
@@ -1049,8 +1049,8 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 			continue;
 		}
 		const uint32_t ridx = cursor++;
-		const uint32_t word = pg_atomic_read_u32(
-			const_cast<pg_atomic_uint32 *>(&words[ridx >> 5]));
+		const uint32_t word = YaapAtomicRead(
+			&words[ridx >> 5]);
 		const bool matched = (word & (UINT32_C(1) << (ridx & 31u))) != 0;
 		if (HashJoinEmitsBuildMatch(mode, matched))
 		{
@@ -1074,16 +1074,16 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 void
 ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 {
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return;
 	if (!force_at_query_end && shared_channel() != nullptr)
 	{
-		uint32 cur = pg_atomic_read_u32(&shared_channel()->remaining_consumers);
+		uint32_t cur = YaapAtomicRead(&shared_channel()->remaining_consumers);
 		while (cur > 0)
 		{
-			if (pg_atomic_compare_exchange_u32(&shared_channel()->remaining_consumers, &cur, cur - 1))
+			if (YaapAtomicCompareExchange(&shared_channel()->remaining_consumers, &cur, cur - 1))
 			{
 				if (cur > 1)
 					return;
@@ -1096,8 +1096,8 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	 * CopyResolvedJoinRow materializes string bytes into its output chunk, so
 	 * downstream operators retain no references to the build segments. */
 
-	uint32 expected = 0;
-	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
+	uint32_t expected = 0;
+	if (!YaapAtomicCompareExchange(&payload->release_state, &expected, 1))
 		return;
 
 	const uint8_t n_rf = n_runtime_filters();
@@ -1105,10 +1105,10 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	{
 		if (auto *rf = ResolveRuntimeFilter(ctx.dsa, runtime_filter_dp(rfi)); rf != nullptr)
 		{
-			if (DsaPointerIsValid(rf->words_dp))
+			if (ShmemPtrIsValid(rf->words_dp))
 			{
-				dsa_free(ctx.dsa, rf->words_dp);
-				rf->words_dp = InvalidDsaPointer;
+				YaapShmemFree(ctx.dsa, rf->words_dp);
+				rf->words_dp = kInvalidShmemPtr;
 			}
 			rf->bloom_usable = 0;
 		}
@@ -1129,26 +1129,26 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			local_rows_bytes += EstimateTdcAllocBytes(ctx.dsa, registry[i].build_rows_dp);
 		}
 	}
-	const uint64_t hash_bytes = DsaPointerIsValid(payload->hash_table_dp)
+	const uint64_t hash_bytes = ShmemPtrIsValid(payload->hash_table_dp)
 		? static_cast<uint64_t>(payload->hash_table_capacity) * sizeof(uint32_t)
 		: 0;
 	TupleDataCollection *build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
-	const uint64_t bucket_bytes = DsaPointerIsValid(payload->hash_buckets_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint32_t)
+	const uint64_t bucket_bytes = ShmemPtrIsValid(payload->hash_buckets_dp) && build_keys != nullptr
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint32_t)
 		: 0;
-	const uint64_t link_bytes = DsaPointerIsValid(payload->hash_links_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint32_t)
+	const uint64_t link_bytes = ShmemPtrIsValid(payload->hash_links_dp) && build_keys != nullptr
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint32_t)
 		: 0;
-	const uint64_t salt_bytes = DsaPointerIsValid(payload->hash_salts_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint16_t)
+	const uint64_t salt_bytes = ShmemPtrIsValid(payload->hash_salts_dp) && build_keys != nullptr
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint16_t)
 		: 0;
 	(void) salt_bytes;
 	(void) bucket_bytes;
-	auto free_charged_tdc_if_valid = [&](dsa_pointer *dp) {
-		if (dp != nullptr && DsaPointerIsValid(*dp))
+	auto free_charged_tdc_if_valid = [&](YaapShmemPtr *dp) {
+		if (dp != nullptr && ShmemPtrIsValid(*dp))
 		{
-			const dsa_pointer to_free = *dp;
-			*dp = InvalidDsaPointer;
+			const YaapShmemPtr to_free = *dp;
+			*dp = kInvalidShmemPtr;
 			FreeChargedTdc(ctx, to_free);
 		}
 	};
@@ -1173,13 +1173,13 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 						buffer::YaapBufferReleaseExternalBytes(ResolveBufferState(ctx),
 							part.directory_charged_bytes);
 					part.directory_charged_bytes = 0;
-					if (DsaPointerIsValid(part.build_key_refs_dp))
+					if (ShmemPtrIsValid(part.build_key_refs_dp))
 						buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, part.build_key_refs_dp);
-					if (DsaPointerIsValid(part.build_row_refs_dp) &&
+					if (ShmemPtrIsValid(part.build_row_refs_dp) &&
 						part.build_row_refs_dp != part.build_key_refs_dp)
 						buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, part.build_row_refs_dp);
-					part.build_key_refs_dp = InvalidDsaPointer;
-					part.build_row_refs_dp = InvalidDsaPointer;
+					part.build_key_refs_dp = kInvalidShmemPtr;
+					part.build_row_refs_dp = kInvalidShmemPtr;
 					part.directory_charged_bytes = 0;
 				}
 				else
@@ -1188,7 +1188,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 					if (!payload->build_rows_use_keys)
 						free_charged_tdc_if_valid(&part.build_rows_dp);
 					else
-						part.build_rows_dp = InvalidDsaPointer;
+						part.build_rows_dp = kInvalidShmemPtr;
 				}
 			}
 		}
@@ -1209,8 +1209,8 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 			{
 				if (payload->build_partition_count > 1)
 				{
-					auto *local_parts = DsaPointerIsValid(registry[i].partition_state_dp)
-						? static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa,
+					auto *local_parts = ShmemPtrIsValid(registry[i].partition_state_dp)
+						? static_cast<HashJoinLocalPartitionState *>(YaapShmemGetAddress(ctx.dsa,
 							registry[i].partition_state_dp)) : nullptr;
 					if (local_parts != nullptr)
 					{
@@ -1226,10 +1226,10 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 								ReleaseSegmentedHashJoinChain(ctx,
 									local_part.build_row_segment_desc_dp,
 									payload->segment_arena_dp);
-							if (DsaPointerIsValid(local_part.build_key_refs_dp))
+							if (ShmemPtrIsValid(local_part.build_key_refs_dp))
 								buffer::YaapSegmentRowRefTableDestroy(ctx.dsa,
 									local_part.build_key_refs_dp);
-							if (DsaPointerIsValid(local_part.build_row_refs_dp) &&
+							if (ShmemPtrIsValid(local_part.build_row_refs_dp) &&
 								local_part.build_row_refs_dp != local_part.build_key_refs_dp)
 								buffer::YaapSegmentRowRefTableDestroy(ctx.dsa,
 									local_part.build_row_refs_dp);
@@ -1245,21 +1245,21 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 						registry[i].build_key_segment_desc_dp)
 						ReleaseSegmentedHashJoinChain(ctx,
 							registry[i].build_row_segment_desc_dp, payload->segment_arena_dp);
-					if (DsaPointerIsValid(registry[i].build_key_refs_dp))
+					if (ShmemPtrIsValid(registry[i].build_key_refs_dp))
 						buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, registry[i].build_key_refs_dp);
-					if (DsaPointerIsValid(registry[i].build_row_refs_dp) &&
+					if (ShmemPtrIsValid(registry[i].build_row_refs_dp) &&
 						registry[i].build_row_refs_dp != registry[i].build_key_refs_dp)
 						buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, registry[i].build_row_refs_dp);
 				}
 			}
 		}
-		if (DsaPointerIsValid(payload->build_key_refs_dp))
+		if (ShmemPtrIsValid(payload->build_key_refs_dp))
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, payload->build_key_refs_dp);
-		if (DsaPointerIsValid(payload->build_row_refs_dp) &&
+		if (ShmemPtrIsValid(payload->build_row_refs_dp) &&
 			payload->build_row_refs_dp != payload->build_key_refs_dp)
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, payload->build_row_refs_dp);
-		payload->build_key_refs_dp = InvalidDsaPointer;
-		payload->build_row_refs_dp = InvalidDsaPointer;
+		payload->build_key_refs_dp = kInvalidShmemPtr;
+		payload->build_row_refs_dp = kInvalidShmemPtr;
 		payload->build_mode = (payload->build_partition_count > 1)
 			? HashJoinBuildMode::FLAT_PARTITIONED
 			: HashJoinBuildMode::FLAT_SINGLE;
@@ -1270,7 +1270,7 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		if (!payload->build_rows_use_keys)
 			free_charged_tdc_if_valid(&payload->build_rows_dp);
 		else
-			payload->build_rows_dp = InvalidDsaPointer;
+			payload->build_rows_dp = kInvalidShmemPtr;
 	}
 	if (registry != nullptr)
 	{
@@ -1282,27 +1282,26 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 				if (!payload->build_rows_use_keys)
 					free_charged_tdc_if_valid(&registry[i].build_rows_dp);
 				else
-					registry[i].build_rows_dp = InvalidDsaPointer;
+					registry[i].build_rows_dp = kInvalidShmemPtr;
 			}
 		}
 	}
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(DEBUG1,
-			(errmsg("pg_yaap hashjoin release op=%p global_keys=" UINT64_FORMAT " global_rows=" UINT64_FORMAT " local_keys=" UINT64_FORMAT " local_rows=" UINT64_FORMAT " hash=" UINT64_FORMAT " links=" UINT64_FORMAT,
+		pg_yaap::host_ops::TraceLogf("pg_yaap hashjoin release op=%p global_keys=%llu global_rows=%llu local_keys=%llu local_rows=%llu hash=%llu links=%llu",
 				static_cast<void *>(this),
-				(uint64) global_keys_bytes,
-				(uint64) global_rows_bytes,
-				(uint64) local_keys_bytes,
-				(uint64) local_rows_bytes,
-				(uint64) hash_bytes,
-				(uint64) link_bytes)));
+				static_cast<unsigned long long>(global_keys_bytes),
+				static_cast<unsigned long long>(global_rows_bytes),
+				static_cast<unsigned long long>(local_keys_bytes),
+				static_cast<unsigned long long>(local_rows_bytes),
+				static_cast<unsigned long long>(hash_bytes),
+				static_cast<unsigned long long>(link_bytes));
 
 	ClearSharedPayloadOnDescriptor(this);
-	shared_payload_dp_ = InvalidDsaPointer;
-	pg_atomic_write_u32(&payload->release_state, 2);
-	dsa_free(ctx.dsa, payload_dp);
+	shared_payload_dp_ = kInvalidShmemPtr;
+	YaapAtomicWrite(&payload->release_state, 2);
+	YaapShmemFree(ctx.dsa, payload_dp);
 }
 
 void
@@ -1356,21 +1355,21 @@ ExecHashJoin::ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_i
 	auto *parts = ResolveHashJoinPartitions(ctx.dsa, payload);
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	if (parts == nullptr || registry == nullptr || partition_id >= payload->build_partition_count)
-		YAAP_ERROR("pg_yaap: paired join partition cleanup state missing");
+		YaapThrowInternalError("pg_yaap: paired join partition cleanup state missing");
 	const bool discard_resident = buffer::YaapBufferOverSoftLimit(ResolveBufferState(ctx));
 	for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 	{
-		if (!DsaPointerIsValid(registry[slot].partition_state_dp))
+		if (!ShmemPtrIsValid(registry[slot].partition_state_dp))
 			continue;
 		auto *local_parts = static_cast<HashJoinLocalPartitionState *>(
-			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+			YaapShmemGetAddress(ctx.dsa, registry[slot].partition_state_dp));
 		auto &part = local_parts[partition_id];
 		ReleaseSegmentedHashJoinChain(ctx, part.build_key_segment_desc_dp, payload->segment_arena_dp, discard_resident);
 		if (part.build_row_segment_desc_dp != part.build_key_segment_desc_dp)
 			ReleaseSegmentedHashJoinChain(ctx, part.build_row_segment_desc_dp, payload->segment_arena_dp, discard_resident);
-		if (DsaPointerIsValid(part.build_key_refs_dp))
+		if (ShmemPtrIsValid(part.build_key_refs_dp))
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, part.build_key_refs_dp);
-		if (DsaPointerIsValid(part.build_row_refs_dp) && part.build_row_refs_dp != part.build_key_refs_dp)
+		if (ShmemPtrIsValid(part.build_row_refs_dp) && part.build_row_refs_dp != part.build_key_refs_dp)
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, part.build_row_refs_dp);
 		part = HashJoinLocalPartitionState{};
 	}
@@ -1438,9 +1437,9 @@ TryExecuteEmptyBuildShortCircuit(ExecCtx &ctx,
 {
 	if ((probe_mode != HashJoinProbeMode::FLAT_SINGLE &&
 		 probe_mode != HashJoinProbeMode::SEGMENTED_GLOBAL) ||
-		(DsaPointerIsValid(payload->hash_table_dp) &&
-		 DsaPointerIsValid(payload->hash_links_dp) &&
-		 DsaPointerIsValid(payload->hash_salts_dp)))
+		(ShmemPtrIsValid(payload->hash_table_dp) &&
+		 ShmemPtrIsValid(payload->hash_links_dp) &&
+		 ShmemPtrIsValid(payload->hash_salts_dp)))
 		return false;
 
 	if (join_mode == HashJoinMatchMode::LEFT ||
@@ -1509,7 +1508,7 @@ TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
                                  const TupleDataLayout *build_row_layout,
                                  const TupleDataCollection *build_keys,
                                  const TupleDataCollection *build_rows,
-                                 dsa_pointer selected_row_refs_dp,
+                                 YaapShmemPtr selected_row_refs_dp,
                                  bool has_join_filter,
                                  const PipelineChunk &in,
                                  uint16_t in_logical,
@@ -1528,9 +1527,9 @@ TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
 	const bool is_segmented = IsSegmentedProbeMode(probe_mode);
 	const uint32_t total_build_rows = is_segmented
 		? payload->segmented_row_count
-		: (build_keys != nullptr ? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&build_keys->row_count)) : 0u);
+		: (build_keys != nullptr ? YaapAtomicRead(&build_keys->row_count) : 0u);
 	if (total_build_rows > 1)
-		YAAP_ERROR_CODE(ERRCODE_CARDINALITY_VIOLATION,
+		YaapThrowError(YaapSqlState::kCardinalityViolation,
 		                "more than one row returned by a subquery used as an expression");
 	if (total_build_rows != 1)
 		return false;
@@ -1568,7 +1567,7 @@ TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
 				selected_row_refs_dp, 0, &window, false, &resolved_store, true)
 			: nullptr;
 		if (needs_build_row && b_row == nullptr)
-			YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
+			YaapThrowInternalError("pg_yaap: hash join segmented payload row unavailable");
 		emit_single_row_batch(resolved_store, b_row);
 		window.Release();
 	}
@@ -1590,8 +1589,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 {
 	auto &op_state = static_cast<HashJoinOperatorState &>(state);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		elog(DEBUG1,
-			 "pg_yaap hashjoin enter op=%p in_count=%u current_drained=%d join_mode=%u",
+		pg_yaap::host_ops::TraceLogf("pg_yaap hashjoin enter op=%p in_count=%u current_drained=%d join_mode=%u",
 			 static_cast<void *>(this),
 			 in.count,
 			 op_state.cursor.current_input_drained ? 1 : 0,
@@ -1608,21 +1606,20 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
-		YAAP_ERROR("pg_yaap: hash join probe ran before build/finalize completed");
-	if (pg_atomic_read_u32(&payload->release_state) != 0)
-		YAAP_ERROR("pg_yaap: hash join payload used after release");
-	auto *batch = DsaPointerIsValid(op_state.batch_dp)
-		? static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, op_state.batch_dp)) : nullptr;
+		YaapThrowInternalError("pg_yaap: hash join probe ran before build/finalize completed");
+	if (YaapAtomicRead(&payload->release_state) != 0)
+		YaapThrowInternalError("pg_yaap: hash join payload used after release");
+	auto *batch = ShmemPtrIsValid(op_state.batch_dp)
+		? static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, op_state.batch_dp)) : nullptr;
 	if (batch != nullptr)
 		ValidateHashJoinBatch(batch);
 	const HashJoinProbeMode probe_mode = ResolveHashJoinProbeMode(payload, batch);
 	const bool partitioned_build = IsPartitionedProbeMode(probe_mode);
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		elog(DEBUG1,
-			 "pg_yaap hashjoin payload ready op=%p mode=%u build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
+		pg_yaap::host_ops::TraceLogf("pg_yaap hashjoin payload ready op=%p mode=%u build_keys_dp=%llu build_rows_dp=%llu finalized=%d",
 			 static_cast<void *>(this),
 			 static_cast<unsigned>(probe_mode),
 			 static_cast<unsigned long long>(payload->build_keys_dp),
@@ -1633,18 +1630,18 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		ResolveTdc(ctx.dsa, payload->build_keys_dp);
 	TupleDataCollection *build_rows = is_segmented_build ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
-	dsa_pointer selected_key_refs_dp = payload->build_key_refs_dp;
-	dsa_pointer selected_row_refs_dp = payload->build_row_refs_dp;
+	YaapShmemPtr selected_key_refs_dp = payload->build_key_refs_dp;
+	YaapShmemPtr selected_row_refs_dp = payload->build_row_refs_dp;
 	HashJoinPartition *selected_partition = nullptr;
 	uint32_t selected_partition_id = UINT32_MAX;
 	if (probe_mode == HashJoinProbeMode::FLAT_SINGLE &&
 		(build_keys == nullptr || build_rows == nullptr))
-		YAAP_ERROR("pg_yaap: hash join probe missing finalized build-side rows");
+		YaapThrowInternalError("pg_yaap: hash join probe missing finalized build-side rows");
 	const TupleDataLayout *probe_layout = left_key_layout_;
 	const TupleDataLayout *build_key_layout = right_key_layout_;
 	const TupleDataLayout *build_row_layout = right_payload_layout_;
 	if (probe_layout == nullptr || build_key_layout == nullptr || build_row_layout == nullptr)
-		YAAP_ERROR("pg_yaap: hash join probe missing payload layouts");
+		YaapThrowInternalError("pg_yaap: hash join probe missing payload layouts");
 	const HashJoinOutputColumnDesc *output_columns = output_columns_;
 	const HashJoinFilterInputDesc *filter_inputs = filter_inputs_;
 	uint16_t output_column_count = output_column_count_;
@@ -1652,11 +1649,11 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	const bool has_join_filter = !filter_program_.Empty();
 	const HashJoinMatchMode join_mode = join_mode_;
 	if (HashJoinScansBuildResults(join_mode) && batch == nullptr)
-		YAAP_ERROR("pg_yaap: build-output hash join requires the partitioned probe path");
+		YaapThrowInternalError("pg_yaap: build-output hash join requires the partitioned probe path");
 	if (output_columns == nullptr || output_column_count == 0)
-		YAAP_ERROR("pg_yaap: hash join probe missing output column mapping");
+		YaapThrowInternalError("pg_yaap: hash join probe missing output column mapping");
 	if (n_filter_inputs > 0 && filter_inputs == nullptr)
-		YAAP_ERROR("pg_yaap: hash join probe missing residual join filter metadata");
+		YaapThrowInternalError("pg_yaap: hash join probe missing residual join filter metadata");
 	MaterializeHashJoinProbeInputs(in, probe_layout, has_join_filter, filter_inputs, n_filter_inputs);
 	OperatorResultType early_result = OperatorResultType::NEED_MORE_INPUT;
 	if (TryExecuteEmptyBuildShortCircuit(ctx, *this, op_state, payload, probe_mode, join_mode,
@@ -1668,13 +1665,13 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		return early_result;
 
 	const uint32_t *bucket_heads = partitioned_build || batch != nullptr ? nullptr :
-		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->hash_table_dp));
+		static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, payload->hash_table_dp));
 	const uint32_t *links = partitioned_build || batch != nullptr ? nullptr :
-		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->hash_links_dp));
+		static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, payload->hash_links_dp));
 	const uint16_t *salts = partitioned_build || batch != nullptr ? nullptr :
-		static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, payload->hash_salts_dp));
+		static_cast<const uint16_t *>(YaapShmemGetAddress(ctx.dsa, payload->hash_salts_dp));
 	uint32_t hash_table_capacity = payload->hash_table_capacity;
-	const pg_atomic_uint32 *batch_heads = nullptr;
+	const YaapAtomicU32 *batch_heads = nullptr;
 	if (batch != nullptr)
 	{
 		RefreshCachedBatchView(ctx.dsa, op_state, join_mode);
@@ -1687,7 +1684,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	auto select_partition = [&](uint32_t partition_id) {
 		auto *parts = ResolveHashJoinPartitions(ctx.dsa, payload);
 		if (parts == nullptr || partition_id >= payload->build_partition_count)
-			YAAP_ERROR("pg_yaap: hash join probe partition missing");
+			YaapThrowInternalError("pg_yaap: hash join probe partition missing");
 		auto &part = parts[partition_id];
 		if (is_segmented_build)
 		{
@@ -1704,14 +1701,14 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			build_rows = payload->build_rows_use_keys ? build_keys :
 				ResolveTdc(ctx.dsa, part.build_rows_dp);
 		}
-		bucket_heads = DsaPointerIsValid(part.hash_table_dp) ?
-			static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, part.hash_table_dp)) : nullptr;
-		links = DsaPointerIsValid(part.hash_links_dp) ?
-			static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, part.hash_links_dp)) : nullptr;
-		salts = DsaPointerIsValid(part.hash_salts_dp) ?
-			static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, part.hash_salts_dp)) : nullptr;
-		scalar_key_values = DsaPointerIsValid(part.hash_key_values_dp)
-			? static_cast<const uint8_t *>(dsa_get_address(ctx.dsa, part.hash_key_values_dp)) : nullptr;
+		bucket_heads = ShmemPtrIsValid(part.hash_table_dp) ?
+			static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, part.hash_table_dp)) : nullptr;
+		links = ShmemPtrIsValid(part.hash_links_dp) ?
+			static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, part.hash_links_dp)) : nullptr;
+		salts = ShmemPtrIsValid(part.hash_salts_dp) ?
+			static_cast<const uint16_t *>(YaapShmemGetAddress(ctx.dsa, part.hash_salts_dp)) : nullptr;
+		scalar_key_values = ShmemPtrIsValid(part.hash_key_values_dp)
+			? static_cast<const uint8_t *>(YaapShmemGetAddress(ctx.dsa, part.hash_key_values_dp)) : nullptr;
 		hash_table_capacity = part.hash_table_capacity;
 	};
 	auto candidate_matches = [&](uint32_t row, uint16_t probe_row) {
@@ -1773,13 +1770,13 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 
 	const bool build_semi_or_anti =
 		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
-	pg_atomic_uint32 *const build_matched_bitmap =
+	YaapAtomicU32 *const build_matched_bitmap =
 		(batch != nullptr && HashJoinTracksBuildMatches(join_mode))
 			? op_state.cached_matched_bitmap
 			: nullptr;
 	auto is_build_row_matched = [&](uint32_t r) -> bool {
 		return build_matched_bitmap != nullptr &&
-			(pg_atomic_read_u32(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
+			(YaapAtomicRead(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
 	};
 	HashJoinSimpleBatchFilter simple_batch_filter{};
 	if (op_state.simple_spec.valid)
@@ -1838,13 +1835,13 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			batch->perfect_hash_enabled != 0,
 			batch->perfect_min_key,
 			batch->perfect_range,
-			pg_atomic_read_u32(&batch->perfect_has_duplicates) != 0))
+			YaapAtomicRead(&batch->perfect_has_duplicates) != 0))
 	{
 		op_state.initialized = true;
 		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
 	}
 	if (build_semi_or_anti && batch != nullptr && batch->row_count > 0 &&
-		pg_atomic_read_u32(&batch->matched_build_rows) >= batch->row_count)
+		YaapAtomicRead(&batch->matched_build_rows) >= batch->row_count)
 	{
 		op_state.cursor.active_probe = false;
 		op_state.cursor.probe_row_idx = 0;
@@ -1901,17 +1898,17 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 
 	const bool is_skew_chunk = (probe_mode == HashJoinProbeMode::PAIRED_SKEW_BATCH);
 	const bool is_final_skew_chunk = IsFinalSkewBatch(batch);
-	pg_atomic_uint32 *const skew_state_words =
-		(is_skew_chunk && DsaPointerIsValid(batch->skew_probe_state_dp))
-			? static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->skew_probe_state_dp))
+	YaapAtomicU32 *const skew_state_words =
+		(is_skew_chunk && ShmemPtrIsValid(batch->skew_probe_state_dp))
+			? static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(ctx.dsa, batch->skew_probe_state_dp))
 			: nullptr;
 	auto get_skew_probe_state = [&](uint16_t prow) -> uint32_t {
 		if (skew_state_words == nullptr)
 			return 0;
 		const uint64_t ord = op_state.skew_chunk_base_ord + static_cast<uint64_t>(prow);
 		if ((ord >> 4) >= batch->skew_probe_state_words)
-			YAAP_ERROR("pg_yaap: skew probe state ordinal out of bounds");
-		const uint32_t w = pg_atomic_read_u32(&skew_state_words[ord >> 4]);
+			YaapThrowInternalError("pg_yaap: skew probe state ordinal out of bounds");
+		const uint32_t w = YaapAtomicRead(&skew_state_words[ord >> 4]);
 		return (w >> ((ord & 15u) * 2u)) & 3u;
 	};
 	auto merge_skew_probe_state = [&](uint16_t prow, uint32_t state_val) -> uint32_t {
@@ -1919,10 +1916,10 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			return state_val;
 		const uint64_t ord = op_state.skew_chunk_base_ord + static_cast<uint64_t>(prow);
 		if ((ord >> 4) >= batch->skew_probe_state_words)
-			YAAP_ERROR("pg_yaap: skew probe state ordinal out of bounds");
+			YaapThrowInternalError("pg_yaap: skew probe state ordinal out of bounds");
 		auto *cell = &skew_state_words[ord >> 4];
 		const uint32_t shift = static_cast<uint32_t>((ord & 15u) * 2u);
-		uint32_t old_w = pg_atomic_read_u32(cell);
+		uint32_t old_w = YaapAtomicRead(cell);
 		for (;;)
 		{
 			const uint32_t cur = (old_w >> shift) & 3u;
@@ -1930,7 +1927,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				return cur;
 			const uint32_t next_w =
 				(old_w & ~(UINT32_C(3) << shift)) | ((state_val & 3u) << shift);
-			if (pg_atomic_compare_exchange_u32(cell, &old_w, next_w))
+			if (YaapAtomicCompareExchange(cell, &old_w, next_w))
 				return state_val;
 		}
 	};
@@ -1977,10 +1974,10 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				if (mark_mode && null_aware_mark)
 				{
 					if (probe_layout->column_count != 1)
-						YAAP_ERROR("pg_yaap: null-aware MARK hash join currently requires one equality key");
+						YaapThrowInternalError("pg_yaap: null-aware MARK hash join currently requires one equality key");
 					const uint16_t key_slot = probe_layout->columns[0].src_col_idx;
 					if (key_slot >= kDataChunkMaxSlots)
-						YAAP_ERROR("pg_yaap: MARK probe key slot out of range");
+						YaapThrowInternalError("pg_yaap: MARK probe key slot out of range");
 					op_state.cursor.probe_key_null = in.is_null(key_slot, probe_row_idx);
 					if (op_state.cursor.probe_key_null)
 					{
@@ -2038,7 +2035,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					else if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, probe_row_idx, hash))
 						hash = HashGroup(probe_layout, in, probe_row_idx);
 					if (batch != nullptr && ((batch->partition_mask >> HashJoinPartitionIndex(hash, payload)) & 1u) == 0)
-						YAAP_ERROR("pg_yaap: probe row belongs to a partition outside the resident hash batch");
+						YaapThrowInternalError("pg_yaap: probe row belongs to a partition outside the resident hash batch");
 					if (partitioned_build)
 					{
 						op_state.cursor.partition_id = HashJoinPartitionIndex(hash, payload);
@@ -2060,19 +2057,19 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				}
 				if (build_semi_or_anti && build_matched_bitmap != nullptr && batch_heads != nullptr)
 				{
-					uint32_t old_head = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket]));
+					uint32_t old_head = YaapAtomicRead(&batch_heads[bucket]);
 					uint32_t cur = old_head;
 					while (cur != HASH_JOIN_INVALID_ROW && is_build_row_matched(cur))
 						cur = links[cur];
 					if (cur != old_head)
-						pg_atomic_compare_exchange_u32(
-							const_cast<pg_atomic_uint32 *>(&batch_heads[bucket]), &old_head, cur);
+						YaapAtomicCompareExchange(
+							const_cast<YaapAtomicU32 *>(&batch_heads[bucket]), &old_head, cur);
 					op_state.cursor.build_row_idx = cur;
 				}
 				else
 				{
 					op_state.cursor.build_row_idx = batch_heads != nullptr
-						? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket])) : bucket_heads[bucket];
+						? YaapAtomicRead(&batch_heads[bucket]) : bucket_heads[bucket];
 				}
 				op_state.cursor.have_build_cursor = true;
 				op_state.cursor.probe_matched = false;
@@ -2094,7 +2091,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					op_state.cursor.build_row_idx = links[op_state.cursor.build_row_idx];
 				bool key_match = (batch != nullptr && batch->perfect_hash_enabled != 0) ||
 					(scalar_key_values != nullptr && !mark_mode &&
-					 pg_atomic_read_u32(&payload->build_has_null_key) == 0);
+					 YaapAtomicRead(&payload->build_has_null_key) == 0);
 				if (!key_match)
 				{
 					TupleDataCollection *key_store = build_keys;
@@ -2116,7 +2113,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					else
 						build_key_row = TupleDataCollectionGetRowConst(build_keys, build_row_idx);
 					if (build_key_row == nullptr)
-						YAAP_ERROR("pg_yaap: hash join segmented key row unavailable");
+						YaapThrowInternalError("pg_yaap: hash join segmented key row unavailable");
 					bool build_key_has_null = false;
 					if (!null_keys_match && build_key_layout != nullptr && build_key_layout->validity_width > 0)
 					{
@@ -2161,7 +2158,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					if (is_segmented_build && resolved_row_store != nullptr)
 						build_row_tdc = resolved_row_store;
 					if (needs_build_row && build_row == nullptr)
-						YAAP_ERROR("pg_yaap: hash join segmented payload row unavailable");
+						YaapThrowInternalError("pg_yaap: hash join segmented payload row unavailable");
 					if (has_join_filter)
 					{
 						const bool passes = op_state.simple_spec.valid
@@ -2187,7 +2184,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					if (join_mode == HashJoinMatchMode::SINGLE &&
 						(op_state.cursor.probe_matched ||
 						 (skew_state_words != nullptr && get_skew_probe_state(probe_row_idx) == 2u)))
-						YAAP_ERROR_CODE(ERRCODE_CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
+						YaapThrowError(YaapSqlState::kCardinalityViolation, "more than one row returned by a subquery used as an expression");
 					if (skew_state_words != nullptr)
 						(void) merge_skew_probe_state(probe_row_idx, 2u);
 					if (join_mode == HashJoinMatchMode::ANTI)
@@ -2207,13 +2204,13 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					{
 						auto *matched = build_matched_bitmap != nullptr
 							? build_matched_bitmap
-							: static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp));
+							: static_cast<YaapAtomicU32 *>(YaapShmemGetAddress(ctx.dsa, batch->matched_bitmap_dp));
 						const uint32_t bit = UINT32_C(1) << (build_row_idx & 31u);
-						if ((pg_atomic_read_u32(&matched[build_row_idx >> 5]) & bit) == 0)
+						if ((YaapAtomicRead(&matched[build_row_idx >> 5]) & bit) == 0)
 						{
-							const uint32_t old = pg_atomic_fetch_or_u32(&matched[build_row_idx >> 5], bit);
+							const uint32_t old = YaapAtomicFetchOr(&matched[build_row_idx >> 5], bit);
 							if ((old & bit) == 0)
-								pg_atomic_fetch_add_u32(&batch->matched_build_rows, 1);
+								YaapAtomicFetchAdd(&batch->matched_build_rows, 1);
 						}
 					}
 					op_state.cursor.probe_matched = true;
@@ -2280,7 +2277,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					local_mark_state = 0u;
 				else if (null_aware_mark &&
 					(op_state.cursor.probe_key_null ||
-					 pg_atomic_read_u32(&payload->build_has_null_key) != 0))
+					 YaapAtomicRead(&payload->build_has_null_key) != 0))
 					local_mark_state = 1u;
 				else
 					local_mark_state = 0u;
@@ -2376,16 +2373,15 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		op_state.cursor.probe_key_null = false;
 	}
 	if (out.count > 0 && pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(DEBUG1,
-			(errmsg("pg_yaap hashjoin execute worker=%d probe_rows=%u out_rows=%u matched_rows=%u build_rows=%u key_width=%u payload_width=%u",
+		pg_yaap::host_ops::TraceLogf("pg_yaap hashjoin execute worker=%d probe_rows=%u out_rows=%u matched_rows=%u build_rows=%u key_width=%u payload_width=%u",
 				ctx.worker_index,
 				in.count,
 				out.count,
 				matched_rows,
 				is_segmented_build ? payload->segmented_row_count :
-					pg_atomic_read_u32(&build_keys->row_count),
+					YaapAtomicRead(&build_keys->row_count),
 				build_key_layout->row_width,
-				build_row_layout->row_width)));
+				build_row_layout->row_width);
 	op_state.initialized = true;
 
 	return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;

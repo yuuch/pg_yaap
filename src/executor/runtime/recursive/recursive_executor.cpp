@@ -1,32 +1,18 @@
 #include "runtime/recursive/recursive_executor.hpp"
 
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/plan_publication.hpp"
 
 namespace pg_yaap::pipeline::recursive {
 
 bool
-RunRecursiveExecutionSession(QueryDesc *queryDesc,
-                             PgYaapQueryState *state,
+RunRecursiveExecutionSession(PipelineEpochRunner &runner,
                              const RecursiveSpoolOps &spool_ops,
-                             RecursiveSessionCallback session_cb,
-                             const char **failure_reason)
+                             RecursiveSessionCallback session_cb)
 {
-	if (failure_reason != nullptr)
-		*failure_reason = nullptr;
-	if (queryDesc == nullptr || state == nullptr || !session_cb)
-	{
-		if (failure_reason != nullptr)
-			*failure_reason = "pg_yaap: recursive execution session missing inputs";
+	if (!session_cb)
 		return false;
-	}
-
-	auto driver = [&](PipelineEpochRunner &runner) -> bool {
-		RecursiveSpoolTracker tracker(runner, spool_ops);
-		return session_cb(runner, tracker);
-	};
-
-	return PgYaapPipelineRunWithDriver(queryDesc, state, driver, failure_reason);
+	RecursiveSpoolTracker tracker(runner, spool_ops);
+	return session_cb(runner, tracker);
 }
 
 bool
@@ -38,9 +24,9 @@ PrepareAndRunEpochPlan(PipelineEpochRunner &runner,
 {
 	if (epoch_plan.empty())
 		return false;
-	ExternalSpoolMap spools;
+	ExternalSpoolMap spools{PgMemoryContextAllocator<std::pair<const uint64_t, YaapShmemPtr>>(runner.leader_mcxt())};
 	for (size_t i = 0; i < n_external_spools; ++i)
-		spools[external_spools[i].first] = static_cast<dsa_pointer>(external_spools[i].second);
+		spools[external_spools[i].first] = static_cast<YaapShmemPtr>(external_spools[i].second);
 	return runner.RunEpoch(std::move(epoch_plan), is_final_output_epoch, &spools);
 }
 
@@ -59,15 +45,13 @@ SerializeLayoutAndRunFixpoint(
     CallableRef<bool(const yaap::core::FrozenCompiledPlan &, uint64_t out_handle)> run_step,
     uint64_t &out_accum_handle)
 {
-	dsa_area *dsa = runner.dsa();
-	const dsa_pointer scan_layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return SerializeTupleDataLayout(scan_layout, dsa);
-	});
-	if (!DsaPointerIsValid(scan_layout_dp))
+	YaapShmemArea *dsa = runner.dsa();
+	const YaapShmemPtr scan_layout_dp = SerializeTupleDataLayout(scan_layout, dsa);
+	if (!ShmemPtrIsValid(scan_layout_dp))
 		return false;
 	tracker.TrackDsaAlloc(scan_layout_dp);
 	const auto *dsa_scan_layout =
-		static_cast<const TupleDataLayout *>(dsa_get_address(dsa, scan_layout_dp));
+		static_cast<const TupleDataLayout *>(YaapShmemGetAddress(dsa, scan_layout_dp));
 
 	RecursiveFixpointSpec fp_spec{};
 	fp_spec.scan_layout = dsa_scan_layout;
@@ -76,14 +60,14 @@ SerializeLayoutAndRunFixpoint(
 	fp_spec.has_outer_row_cap = has_outer_row_cap;
 	fp_spec.outer_row_cap = outer_row_cap;
 
-	auto anchor_thunk = [&](dsa_pointer round0_dp) -> bool {
+	auto anchor_thunk = [&](YaapShmemPtr round0_dp) -> bool {
 		return run_anchor(static_cast<uint64_t>(round0_dp));
 	};
-	auto bind_thunk = [&](dsa_pointer working_dp) {
+	auto bind_thunk = [&](YaapShmemPtr working_dp) {
 		bind_working(static_cast<uint64_t>(working_dp));
 	};
 	auto step_thunk = [&](const yaap::core::FrozenCompiledPlan &step_plan,
-	                      dsa_pointer out_spool_dp) -> bool {
+	                      YaapShmemPtr out_spool_dp) -> bool {
 		return run_step(step_plan, static_cast<uint64_t>(out_spool_dp));
 	};
 
@@ -94,7 +78,7 @@ SerializeLayoutAndRunFixpoint(
 	fp_cbs.compile_recursive_step = compile_step;
 	fp_cbs.run_recursive_epoch = step_thunk;
 
-	dsa_pointer accum_dp = InvalidDsaPointer;
+	YaapShmemPtr accum_dp = kInvalidShmemPtr;
 	if (!ExecuteRecursiveFixpoint(fp_spec, tracker, fp_cbs, accum_dp))
 		return false;
 	out_accum_handle = static_cast<uint64_t>(accum_dp);

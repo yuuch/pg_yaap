@@ -1,9 +1,12 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/dsa_allocation.hpp"
 #include "operators/aggregate/hash_aggregate_fast_paths.hpp"
 
 #include "common/trace_probe.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/aggregate/pre_aggregation_policy.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
 
 namespace pg_yaap::pipeline::hash_agg_detail {
@@ -24,7 +27,7 @@ HashAggWriteSignedToBank(PipelineChunk &out,
 		case PhysicalType::UINT32: out.uint32_col(slot)[row] = static_cast<uint32_t>(val); break;
 		case PhysicalType::INT64:  out.int64_col(slot)[row] = val; break;
 		default:
-			YAAP_ERROR("pg_yaap: unsupported output_phys=%u for integer min/max gather",
+			YaapThrowInternalError("pg_yaap: unsupported output_phys=%u for integer min/max gather",
 			     static_cast<unsigned>(phys));
 	}
 }
@@ -38,8 +41,8 @@ IsSingleStateAggregate(const TupleDataLayout *layout) noexcept
 		!HasAnyDistinctAgg(layout);
 }
 
-static dsa_pointer
-BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
+static YaapShmemPtr
+BuildDistinctLayout(YaapShmemArea *dsa, const TupleDataLayout *layout,
 	uint16_t distinct_agg_idx)
 {
 	const TdcAggregateDesc &distinct_agg = layout->aggregates()[distinct_agg_idx];
@@ -102,15 +105,15 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 	payload->distinct_agg_indices_dp = YaapDsaAllocateZero(ctx.dsa,
 		static_cast<size_t>(distinct_count) * sizeof(uint16_t));
 	payload->distinct_layout_dps_dp = YaapDsaAllocateZero(ctx.dsa,
-		static_cast<size_t>(distinct_count) * sizeof(dsa_pointer));
+		static_cast<size_t>(distinct_count) * sizeof(YaapShmemPtr));
 	payload->distinct_partitions_dps_dp = YaapDsaAllocateZero(ctx.dsa,
-		static_cast<size_t>(distinct_count) * sizeof(dsa_pointer));
+		static_cast<size_t>(distinct_count) * sizeof(YaapShmemPtr));
 	auto *agg_indices = static_cast<uint16_t *>(
-		dsa_get_address(ctx.dsa, payload->distinct_agg_indices_dp));
-	auto *layout_dps = static_cast<dsa_pointer *>(
-		dsa_get_address(ctx.dsa, payload->distinct_layout_dps_dp));
-	auto *parts_dps = static_cast<dsa_pointer *>(
-		dsa_get_address(ctx.dsa, payload->distinct_partitions_dps_dp));
+		YaapShmemGetAddress(ctx.dsa, payload->distinct_agg_indices_dp));
+	auto *layout_dps = static_cast<YaapShmemPtr *>(
+		YaapShmemGetAddress(ctx.dsa, payload->distinct_layout_dps_dp));
+	auto *parts_dps = static_cast<YaapShmemPtr *>(
+		YaapShmemGetAddress(ctx.dsa, payload->distinct_partitions_dps_dp));
 
 	const uint32_t per_partition_groups = PartitionRowCapacity(payload->max_groups,
 		payload->partition_count);
@@ -123,13 +126,13 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 	{
 		const uint16_t distinct_agg_idx = distinct_indices[d];
 		agg_indices[d] = distinct_agg_idx;
-		const dsa_pointer dlayout_dp = BuildDistinctLayout(ctx.dsa, layout, distinct_agg_idx);
+		const YaapShmemPtr dlayout_dp = BuildDistinctLayout(ctx.dsa, layout, distinct_agg_idx);
 		const TupleDataLayout *distinct_layout = ResolveLayout(ctx.dsa, dlayout_dp);
 		if (distinct_layout == nullptr)
-			YAAP_ERROR("pg_yaap: failed to publish global distinct aggregate layout");
-		const dsa_pointer dparts_dp = YaapDsaAllocateZero(ctx.dsa,
+			YaapThrowInternalError("pg_yaap: failed to publish global distinct aggregate layout");
+		const YaapShmemPtr dparts_dp = YaapDsaAllocateZero(ctx.dsa,
 			static_cast<size_t>(payload->partition_count) * sizeof(HashAggPartition));
-		auto *parts = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa, dparts_dp));
+		auto *parts = static_cast<HashAggPartition *>(YaapShmemGetAddress(ctx.dsa, dparts_dp));
 		const uint32_t initial_rows = (layout->column_count == 0)
 			? InitialPartitionRows(ctx, distinct_layout, target_groups,
 				payload->partition_count, workers)
@@ -137,7 +140,7 @@ InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 		for (uint32_t part_idx = 0; part_idx < payload->partition_count; ++part_idx)
 		{
 			HashAggPartition &part = parts[part_idx];
-			LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+			YaapRwLockInit(&part.mutex);
 			const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(distinct_layout,
 				initial_rows);
 			part.tdc_dp = AllocateChargedTdc(ctx, initial_rows,
@@ -184,7 +187,6 @@ MaterializeAggregateInputsIfEncoded(const TupleDataLayout *layout, PipelineChunk
 			materialize_slot(distinct_cols[agg.distinct_col_offset + k].src_col_idx);
 	}
 }
-
 
 static inline bool
 CanSingleStateFastAccumulate(const TdcAggregateDesc &agg) noexcept
@@ -301,7 +303,7 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 				{
 					for (uint16_t r = 0; r < n; ++r)
 					{
-						if (unlikely(sel[r] >= dsize))
+						if (YAAP_UNLIKELY(sel[r] >= dsize))
 							return false;
 					}
 					validated_sel_hdr = sel_hdr;
@@ -398,7 +400,7 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 				for (uint16_t r = 0; r < n; ++r)
 				{
 					const uint16_t idx = sel[r];
-					Assert(idx < dsize);
+					YAAP_ASSERT(idx < dsize);
 					++freq[idx];
 				}
 				cached_sel_hdr = sel_hdr;
@@ -918,7 +920,7 @@ SinkChunkSingleState(ExecCtx &ctx,
                      HashAggLocalSinkState &local,
                      PipelineChunk &in)
 {
-	Assert(IsSingleStateAggregate(local.layout));
+	YAAP_ASSERT(IsSingleStateAggregate(local.layout));
 
 	const uint16_t logical_n = in.logical_count();
 	if (logical_n == 0)
@@ -927,11 +929,11 @@ SinkChunkSingleState(ExecCtx &ctx,
 	HashAggPartition &part = local.local_partitions[0];
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (tdc == nullptr)
-		YAAP_ERROR("pg_yaap: single-state hash aggregate TDC missing");
+		YaapThrowInternalError("pg_yaap: single-state hash aggregate TDC missing");
 
-	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 	if (row_count > 1)
-		YAAP_ERROR("pg_yaap: single-state hash aggregate produced %u rows",
+		YaapThrowInternalError("pg_yaap: single-state hash aggregate produced %u rows",
 			 row_count);
 
 	if (row_count == 0)
@@ -939,7 +941,7 @@ SinkChunkSingleState(ExecCtx &ctx,
 		uint8_t *row_ptr = nullptr;
 		const uint32_t row_idx = TupleDataCollectionAppendRow(tdc, &row_ptr);
 		if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
-			YAAP_ERROR("pg_yaap: single-state hash aggregate row allocation failed");
+			YaapThrowInternalError("pg_yaap: single-state hash aggregate row allocation failed");
 		ScatterGroupOnly(local.layout, tdc, row_ptr, in, 0);
 	}
 
@@ -989,7 +991,7 @@ SinkChunkSingleState(ExecCtx &ctx,
 
 	tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (tdc == nullptr)
-		YAAP_ERROR("pg_yaap: single-state hash aggregate TDC missing");
+		YaapThrowInternalError("pg_yaap: single-state hash aggregate TDC missing");
 	if (TdcLayoutHasAnyString(local.layout))
 	{
 		const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.layout, in,
@@ -999,7 +1001,7 @@ SinkChunkSingleState(ExecCtx &ctx,
 			GrowLocalTdc(ctx, local.layout, local.layout_dp, part, req_heap);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
-				YAAP_ERROR("pg_yaap: single-state hash aggregate TDC missing after grow");
+				YaapThrowInternalError("pg_yaap: single-state hash aggregate TDC missing after grow");
 		}
 	}
 	UpdateAggregatesGather(local.layout,
@@ -1022,7 +1024,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	if (global.distinct_agg_count == 0 ||
 		global.distinct_partitions_list.size() < global.distinct_agg_count ||
 		global.distinct_layouts.size() < global.distinct_agg_count)
-		YAAP_ERROR("pg_yaap: shared DISTINCT aggregate state is not initialized");
+		YaapThrowInternalError("pg_yaap: shared DISTINCT aggregate state is not initialized");
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> hashes;
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> partitions;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> rows;
@@ -1057,8 +1059,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			continue;
 
 		HashAggPartition &group_part = global.partitions[part_idx];
-		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&group_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
-		yaap::postgres::InvokePgTryWithCleanup(
+		YaapRwLockAcquireTraced(&group_part.mutex, YaapRwLockMode::EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
+		RunWithErrorCleanup(
 			[&]() {
 			TupleDataCollection *group_tdc = EnsureGlobalPartitionTdcCapacity(
 				ctx, global.layout_dp, local.layout, group_part,
@@ -1103,7 +1105,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			{
 				const TdcAggregateDesc &distinct_agg = local_aggs[global.distinct_agg_indices[d]];
 				const TupleDataLayout *d_layout = global.distinct_layouts[d];
-				const dsa_pointer d_layout_dp = global.distinct_layout_dps[d];
+				const YaapShmemPtr d_layout_dp = global.distinct_layout_dps[d];
 				HashAggPartition &distinct_part = global.distinct_partitions_list[d][part_idx];
 				const bool keep_nulls = (distinct_agg.agg_flags & kTdcAggFlagDistinctKeepNulls) != 0;
 				const bool is_string_agg = (distinct_agg.kind == TdcAggKind::LIST_AGG &&
@@ -1197,9 +1199,9 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			
 					},
 			[&]() {
-			LWLockRelease(&group_part.mutex);
+			YaapRwLockRelease(&group_part.mutex);
 					});
-		LWLockRelease(&group_part.mutex);
+		YaapRwLockRelease(&group_part.mutex);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -1215,7 +1217,7 @@ RequiredHeapBytesForChunkRows(const TupleDataLayout *layout,
 
 	uint64_t required = 0;
 	auto accumulate_slot = [&](uint16_t slot) {
-		Assert(slot < kDataChunkMaxSlots);
+		YAAP_ASSERT(slot < kDataChunkMaxSlots);
 		const auto *vm = chunk.try_validity(slot);
 		const bool has_null = (vm != nullptr && vm->has_any_null(chunk.count));
 		if (!chunk.has_any_dictionary_on_slot(slot) && !chunk.is_constant(slot))
@@ -1269,7 +1271,7 @@ RequiredHeapBytesForChunkRows(const TupleDataLayout *layout,
 
 TupleDataCollection *
 EnsureGlobalPartitionTdcCapacity(ExecCtx &ctx,
-                                 dsa_pointer layout_dp,
+                                 YaapShmemPtr layout_dp,
                                  const TupleDataLayout *layout,
                                  HashAggPartition &part,
                                  const PipelineChunk &chunk,
@@ -1279,7 +1281,7 @@ EnsureGlobalPartitionTdcCapacity(ExecCtx &ctx,
 {
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (tdc == nullptr)
-		YAAP_ERROR("pg_yaap: %s TDC is missing", missing_err_context);
+		YaapThrowInternalError("pg_yaap: %s TDC is missing", missing_err_context);
 
 	bool heap_computed = false;
 	uint32_t req_heap = 0u;
@@ -1287,8 +1289,7 @@ EnsureGlobalPartitionTdcCapacity(ExecCtx &ctx,
 	auto needs_grow = [&](const TupleDataCollection *cur_tdc) -> bool {
 		if (cur_tdc == nullptr)
 			return true;
-		const uint32_t rc = pg_atomic_read_u32(
-			const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count));
+		const uint32_t rc = YaapAtomicRead(&cur_tdc->row_count);
 		if (static_cast<uint64_t>(rc) + count > cur_tdc->row_capacity)
 			return true;
 		if (!check_heap)
@@ -1311,7 +1312,7 @@ EnsureGlobalPartitionTdcCapacity(ExecCtx &ctx,
 		GrowTdcForPartition(ctx, layout_dp, layout, part, req_heap, count);
 		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
-			YAAP_ERROR("pg_yaap: %s TDC missing after grow", missing_err_context);
+			YaapThrowInternalError("pg_yaap: %s TDC missing after grow", missing_err_context);
 	}
 	return tdc;
 }
@@ -1495,7 +1496,7 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 					NumericWideInt sum = WideIntFromInt64(0);
 					if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeSum(
 							p, has_val, is_special, sum))
-						YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+						YaapThrowError(YaapSqlState::kNumericValueOutOfRange, "numeric value out of range for 128-bit decimal");
 					const uint16_t out_row = static_cast<uint16_t>(out_row_base + r);
 					if (has_val)
 					{
@@ -1572,7 +1573,6 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 	}
 }
 
-
 static void
 InsertNullDistinctGroupRows(ExecCtx &ctx,
                             HashAggGlobalSinkState &global,
@@ -1607,8 +1607,8 @@ InsertNullDistinctGroupRows(ExecCtx &ctx,
 		if (cnt == 0)
 			continue;
 		HashAggPartition &group_part = global.partitions[part_idx];
-		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&group_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
-		yaap::postgres::InvokePgTryWithCleanup(
+		YaapRwLockAcquireTraced(&group_part.mutex, YaapRwLockMode::EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
+		RunWithErrorCleanup(
 			[&]() {
 				TupleDataCollection *group_tdc = EnsureGlobalPartitionTdcCapacity(
 					ctx, global.layout_dp, local.layout, group_part,
@@ -1625,9 +1625,9 @@ InsertNullDistinctGroupRows(ExecCtx &ctx,
 			
 					},
 			[&]() {
-			LWLockRelease(&group_part.mutex);
+			YaapRwLockRelease(&group_part.mutex);
 					});
-		LWLockRelease(&group_part.mutex);
+		YaapRwLockRelease(&group_part.mutex);
 	}
 }
 
@@ -1638,7 +1638,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
                                 uint32_t part_idx,
                                 HashAggPartition &part,
                                 const TupleDataLayout *layout,
-                                dsa_pointer layout_dp,
+                                YaapShmemPtr layout_dp,
                                 const PipelineChunk &chunk,
                                 const uint16_t *row_indices,
                                 uint16_t count,
@@ -1649,7 +1649,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 {
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (tdc == nullptr)
-		YAAP_ERROR("pg_yaap: %s TDC missing", missing_err_context);
+		YaapThrowInternalError("pg_yaap: %s TDC missing", missing_err_context);
 
 	bool heap_computed = false;
 	uint32_t req_heap = 0u;
@@ -1657,8 +1657,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 	auto needs_grow = [&](const TupleDataCollection *cur_tdc) -> bool {
 		if (cur_tdc == nullptr)
 			return true;
-		const uint32_t rc = pg_atomic_read_u32(
-			const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count));
+		const uint32_t rc = YaapAtomicRead(&cur_tdc->row_count);
 		if (static_cast<uint64_t>(rc) + count > cur_tdc->row_capacity)
 			return true;
 		if (!check_heap)
@@ -1679,7 +1678,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 		req_heap = RequiredHeapBytesForChunkRows(layout, chunk, row_indices, count);
 		heap_computed = true;
 	}
-	if (pg_atomic_read_u32(&tdc->row_count) > 0u &&
+	if (YaapAtomicRead(&tdc->row_count) > 0u &&
 		ProjectedLocalGrowBytes(layout, tdc, req_heap, count, track_aht_grow) > local_flush_budget)
 	{
 		if (clear_topn_on_flush)
@@ -1687,7 +1686,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 		FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
 		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
-			YAAP_ERROR("pg_yaap: %s TDC missing after flush", missing_err_context);
+			YaapThrowInternalError("pg_yaap: %s TDC missing after flush", missing_err_context);
 	}
 
 	while (needs_grow(tdc))
@@ -1695,7 +1694,7 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 		GrowLocalTdc(ctx, layout, layout_dp, part, req_heap, count);
 		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
-			YAAP_ERROR("pg_yaap: %s TDC missing after grow", missing_err_context);
+			YaapThrowInternalError("pg_yaap: %s TDC missing after grow", missing_err_context);
 	}
 	return tdc;
 }
@@ -1709,7 +1708,7 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 		return SinkResultType::NEED_MORE_INPUT;
 	if (!local.saw_distinct_input && global.payload != nullptr)
 	{
-		pg_atomic_write_u32(&global.payload->distinct_saw_input, 1);
+		YaapAtomicWrite(&global.payload->distinct_saw_input, 1);
 		local.saw_distinct_input = true;
 	}
 	const TdcAggregateDesc &distinct_agg = local.layout->aggregates()[local.distinct_agg_idx];
@@ -1880,8 +1879,8 @@ ApplyPreAggDelta(const TdcAggregateDesc &agg,
 			yaap::core::agg_kernels::CountStateOps::Add(row_ptr + agg.offset, cnt);
 			break;
 		default:
-			Assert(false);
-			YAAP_ERROR("pg_yaap: unsupported aggregate kind %u in ApplyPreAggDelta",
+			YAAP_ASSERT(false);
+			YaapThrowInternalError("pg_yaap: unsupported aggregate kind %u in ApplyPreAggDelta",
 			           static_cast<unsigned>(agg.kind));
 	}
 }
@@ -1939,8 +1938,6 @@ CollapseConsecutiveIntRuns(uint16_t n,
 	return run_n;
 }
 
-
-
 template <typename KeyT>
 static SinkResultType
 SinkChunkPreAggInt(ExecCtx &ctx,
@@ -1975,7 +1972,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	uint16_t run_n = 0;
 	if (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC)
 	{
-		Assert(agg_slot < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg_slot < kDataChunkMaxSlots);
 		const auto *agg_vm = in.try_validity(agg_slot);
 		const bool agg_has_nulls = (agg_vm != nullptr && agg_vm->has_any_null(logical_n));
 		const int64_t *__restrict agg_vals = in.try_int64_col(agg_slot);
@@ -1998,7 +1995,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	}
 	else if (agg.kind == TdcAggKind::SUM_INT64)
 	{
-		Assert(agg_slot < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg_slot < kDataChunkMaxSlots);
 		const auto *agg_vm = in.try_validity(agg_slot);
 		const bool agg_has_nulls = (agg_vm != nullptr && agg_vm->has_any_null(logical_n));
 		const int64_t *__restrict agg_vals = in.try_int64_col(agg_slot);
@@ -2030,7 +2027,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	}
 	else
 	{
-		Assert(agg_slot < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg_slot < kDataChunkMaxSlots);
 		const auto *agg_vm = in.try_validity(agg_slot);
 		const bool agg_has_nulls = (agg_vm != nullptr && agg_vm->has_any_null(logical_n));
 		int64_t cur_cnt = 0;
@@ -2043,7 +2040,6 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			},
 			[&](uint16_t r) { run_cnt[r] = cur_cnt; });
 	}
-
 
 	if constexpr (std::is_same_v<KeyT, int32_t>)
 		std::memcpy(in.int32_col(key_slot), run_keys.data(), sizeof(int32_t) * run_n);
@@ -2148,7 +2144,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 		{
 			auto *state = ResolveBufferState(ctx);
 			if (state == nullptr)
-				YAAP_ERROR("pg_yaap: local segmented hash aggregate buffer state missing");
+				YaapThrowInternalError("pg_yaap: local segmented hash aggregate buffer state missing");
 			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
 			for (uint16_t i = 0; i < probe_count; ++i)
 			{
@@ -2157,7 +2153,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				uint8_t *row = nullptr;
 				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
 				if (aht == nullptr)
-					YAAP_ERROR("pg_yaap: segmented local aggregate AHT missing");
+					YaapThrowInternalError("pg_yaap: segmented local aggregate AHT missing");
 				if (AggregateHashTableNeedsResizeForCount(
 					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
 				{
@@ -2175,7 +2171,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
 			if (tail == nullptr)
-				YAAP_ERROR("pg_yaap: local segmented hash aggregate tail missing");
+				YaapThrowInternalError("pg_yaap: local segmented hash aggregate tail missing");
 			part.segment_desc_dp = tail->self_dp;
 			part.segment_id = tail->segment_id;
 			part.segment_generation = tail->generation;
@@ -2205,7 +2201,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			{
 				HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
 				TupleDataCollection *btdc = &block->tdc;
-				const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&btdc->row_count);
 				const uint32_t avail = btdc->row_capacity - row_count;
 				const uint16_t take = static_cast<uint16_t>(
 					std::min<uint32_t>(avail, probe_count - done));
@@ -2222,7 +2218,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 						std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
 					ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
 				}
-				pg_atomic_write_u32(&btdc->row_count, row_count + take);
+				YaapAtomicWrite(&btdc->row_count, row_count + take);
 				done += take;
 			}
 			if (topn_filter.enabled != 0)
@@ -2238,7 +2234,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 			if (tdc == nullptr || aht == nullptr)
-				YAAP_ERROR("pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
+				YaapThrowInternalError("pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
 			for (uint16_t i = 0; i < probe_count; ++i)
 			{
 				const uint16_t r = part_rows[i];
@@ -2285,7 +2281,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				{
 					HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
 					TupleDataCollection *btdc = &block->tdc;
-					const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+					const uint32_t row_count = YaapAtomicRead(&btdc->row_count);
 					const uint32_t avail = btdc->row_capacity - row_count;
 					const uint16_t take = static_cast<uint16_t>(
 						std::min<uint32_t>(avail, miss_count - done));
@@ -2302,7 +2298,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 							std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
 						ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
 					}
-					pg_atomic_write_u32(&btdc->row_count, row_count + take);
+					YaapAtomicWrite(&btdc->row_count, row_count + take);
 					done += take;
 				}
 				part.bypass_row_count += miss_count;
@@ -2355,7 +2351,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				part.segment_arena_dp);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
-				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
+				YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing");
 		}
 
 		uint8_t *const rows_base = tdc->rows;
@@ -2449,7 +2445,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 	                     bool trim,
 	                     uint32_t &out_code) noexcept -> bool {
 		const uint32_t raw_len = sv.len;
-		if (likely(raw_len == 1u))
+		if (YAAP_LIKELY(raw_len == 1u))
 		{
 			const uint8_t b = static_cast<uint8_t>(sv.prefix_bytes()[0]);
 			out_code = (trim && b == static_cast<uint8_t>(' '))
@@ -2489,7 +2485,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 		{
 			uint32_t c0 = 0u;
 			uint32_t c1 = 0u;
-			if (unlikely(!encode_str(sv0[s], trim0, c0) ||
+			if (YAAP_UNLIKELY(!encode_str(sv0[s], trim0, c0) ||
 			             !encode_str(sv1[s], trim1, c1)))
 			{
 				disable_fast_path();
@@ -2503,7 +2499,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 		for (uint16_t s = 0; s < logical_n; ++s)
 		{
 			uint32_t c0 = 0u;
-			if (unlikely(!encode_str(sv0[s], trim0, c0)))
+			if (YAAP_UNLIKELY(!encode_str(sv0[s], trim0, c0)))
 			{
 				disable_fast_path();
 				return false;
@@ -2519,7 +2515,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			uint32_t c0 = 257u;
 			if (!(has_null0 && vm0->row_is_null(row_idx)))
 			{
-				if (unlikely(!encode_str(sv0[row_idx], trim0, c0)))
+				if (YAAP_UNLIKELY(!encode_str(sv0[row_idx], trim0, c0)))
 				{
 					disable_fast_path();
 					return false;
@@ -2533,7 +2529,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			uint32_t c1 = 257u;
 			if (!(has_null1 && vm1->row_is_null(row_idx)))
 			{
-				if (unlikely(!encode_str(sv1[row_idx], trim1, c1)))
+				if (YAAP_UNLIKELY(!encode_str(sv1[row_idx], trim1, c1)))
 				{
 					disable_fast_path();
 					return false;
@@ -2561,7 +2557,7 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 	{
 		const uint32_t key = keys[s];
 		uint8_t slot = code_to_slot[key];
-		if (unlikely(slot == HashAggLocalSinkState::kDirectShortStrEmptySlot))
+		if (YAAP_UNLIKELY(slot == HashAggLocalSinkState::kDirectShortStrEmptySlot))
 		{
 			if (local.direct_short_str_count >= HashAggLocalSinkState::kDirectShortStrMaxSlots)
 			{
@@ -2580,9 +2576,9 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			}
 			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
-				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
+				YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing");
 
-			const uint32_t rc = pg_atomic_read_u32(&tdc->row_count);
+			const uint32_t rc = YaapAtomicRead(&tdc->row_count);
 			const uint32_t req_heap_1 =
 				TupleDataCollectionRequiredHeapBytesForChunkRow(local.layout, in, row_idx);
 			const bool need_tdc_grow =
@@ -2595,21 +2591,21 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 				disable_fast_path();
 				return false;
 			}
-			while (static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + 1u >
+			while (static_cast<uint64_t>(YaapAtomicRead(&tdc->row_count)) + 1u >
 			           tdc->row_capacity ||
 			       !TupleDataCollectionHasSpaceForAppend(tdc, req_heap_1))
 			{
 				GrowLocalTdc(ctx, local.layout, local.layout_dp, part, req_heap_1, 1u);
 				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 				if (tdc == nullptr)
-					YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing after grow");
+					YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing after grow");
 			}
 			AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 			if (aht == nullptr)
-				YAAP_ERROR("pg_yaap: local hash aggregate partition AHT missing");
+				YaapThrowInternalError("pg_yaap: local hash aggregate partition AHT missing");
 			if (AggregateHashTableNeedsResizeForCount(
 					aht->capacity,
-					static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + 1u))
+					static_cast<uint64_t>(YaapAtomicRead(&tdc->row_count)) + 1u))
 			{
 				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp,
 					0, part.segment_arena_dp);
@@ -2637,11 +2633,11 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 	{
 		const auto &tgt = local.direct_short_str_slots[g];
 		const HashAggPartition &tpart = local.local_partitions[tgt.part_idx];
-		Assert(!tpart.segment_backed && tpart.local_mode == HashAggLocalMode::PREAGGREGATE);
+		YAAP_ASSERT(!tpart.segment_backed && tpart.local_mode == HashAggLocalMode::PREAGGREGATE);
 		TupleDataCollection *ptdc = ResolveTdc(ctx.dsa, tpart.tdc_dp);
 		if (ptdc == nullptr)
-			YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
-		Assert(tgt.row_idx < pg_atomic_read_u32(&ptdc->row_count));
+			YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing");
+		YAAP_ASSERT(tgt.row_idx < YaapAtomicRead(&ptdc->row_count));
 		slot_row_ptrs[g] = TupleDataCollectionGetRow(ptdc, tgt.row_idx);
 	}
 

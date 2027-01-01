@@ -1,4 +1,4 @@
-pg_yaap_hot_sources += files(
+yaap_executor_operators_hot_sources += files(
   'exec_hash_aggregate.cpp',
   'exec_hash_aggregate_partition.cpp',
   'exec_perfect_hash_aggregate.cpp',

@@ -1,11 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <span>
 #include <utility>
@@ -19,36 +15,36 @@ namespace pg_yaap {
 namespace pipeline {
 
 struct RangeJoinLocalBuildRegistryEntry {
-	dsa_pointer build_rows_dp;
+	YaapShmemPtr build_rows_dp;
 	uint64_t    charged_bytes;
 	uint32_t    row_count;
 	uint32_t    _pad0;
 };
 
 struct RangeJoinSharedPayload {
-	LWLock           mutex;
+	YaapSharedRwLock           mutex;
 	uint64_t         global_tdc_charged_bytes;
 	uint64_t         finalize_charged_bytes;
 	uint32_t         local_state_slot_count;
 	bool             finalized;
 	uint8_t          mode; /* 1 = PMJ, 2 = IEJoin */
 	uint8_t          _pad0[2];
-	pg_atomic_uint32 release_state;
+	YaapAtomicU32 release_state;
 	uint32_t         combined_row_count;
-	dsa_pointer      local_build_registry_dp;
-	dsa_pointer      build_rows_dp;
-	dsa_pointer      sorted_l1_dp;
-	dsa_pointer      sorted_l2_dp;
-	dsa_pointer      perm_p_dp;
-	dsa_pointer      prefix_l1_dp;
-	dsa_pointer      prefix_l2_dp;
+	YaapShmemPtr      local_build_registry_dp;
+	YaapShmemPtr      build_rows_dp;
+	YaapShmemPtr      sorted_l1_dp;
+	YaapShmemPtr      sorted_l2_dp;
+	YaapShmemPtr      perm_p_dp;
+	YaapShmemPtr      prefix_l1_dp;
+	YaapShmemPtr      prefix_l2_dp;
 };
 
 class RangeJoinGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area               *dsa = nullptr;
-	dsa_pointer             right_layout_dp = InvalidDsaPointer;
-	dsa_pointer             shared_payload_dp = InvalidDsaPointer;
+	YaapShmemArea               *dsa = nullptr;
+	YaapShmemPtr             right_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr             shared_payload_dp = kInvalidShmemPtr;
 	const TupleDataLayout  *right_layout = nullptr;
 	RangeJoinSharedPayload *payload = nullptr;
 	TupleDataCollection    *build_rows = nullptr;
@@ -56,8 +52,8 @@ public:
 
 class RangeJoinLocalSinkState final : public LocalSinkState {
 public:
-	dsa_pointer            build_layout_dp = InvalidDsaPointer;
-	dsa_pointer            build_rows_dp = InvalidDsaPointer;
+	YaapShmemPtr            build_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr            build_rows_dp = kInvalidShmemPtr;
 	const TupleDataLayout *build_layout = nullptr;
 	TupleDataCollection   *build_rows = nullptr;
 	uint64_t               build_input_rows = 0;
@@ -76,12 +72,12 @@ public:
 class ExecRangeJoin final : public ExecOperator {
 public:
 	ExecRangeJoin(const TupleDataLayout *right_payload_layout,
-	              dsa_pointer right_payload_layout_dp,
+	              YaapShmemPtr right_payload_layout_dp,
 	              std::span<const HashJoinOutputColumnDesc> output_columns,
 	              std::span<const HashJoinFilterInputDesc> filter_inputs,
 	              yaap::core::ExprProgram filter_program,
 	              std::span<const RangeJoinPredDesc> preds,
-	              dsa_pointer shared_payload_dp,
+	              YaapShmemPtr shared_payload_dp,
 	              uint32_t max_rows = 1024)
 		: ExecOperator(ExecOperatorType::RANGE_JOIN)
 		, right_payload_layout_(right_payload_layout)
@@ -130,11 +126,11 @@ public:
 	const yaap::core::ExprProgram  &filter_program() const { return filter_program_; }
 	uint8_t                         n_preds() const { return n_preds_; }
 	const RangeJoinPredDesc        &pred(uint8_t i) const { return preds_[i]; }
-	dsa_pointer                     shared_payload_dp() const;
+	YaapShmemPtr                     shared_payload_dp() const;
 
 private:
 	const TupleDataLayout          *right_payload_layout_ = nullptr;
-	dsa_pointer                     right_payload_layout_dp_;
+	YaapShmemPtr                     right_payload_layout_dp_;
 	const HashJoinOutputColumnDesc *output_columns_ = nullptr;
 	uint16_t                        output_column_count_ = 0;
 	const HashJoinFilterInputDesc  *filter_inputs_ = nullptr;
@@ -142,7 +138,7 @@ private:
 	yaap::core::ExprProgram         filter_program_;
 	RangeJoinPredDesc               preds_[2]{};
 	uint8_t                         n_preds_ = 0;
-	dsa_pointer                     shared_payload_dp_;
+	YaapShmemPtr                     shared_payload_dp_;
 	uint32_t                        max_rows_ = 1024;
 };
 

@@ -14,6 +14,7 @@ extern "C" {
 typedef void (*PgYaapNamedDsmInitFn)(void *ptr);
 
 void pg_yaap_compat_register_shmem_hooks(void);
+int pg_yaap_compat_preloaded_executor_tranche_id(void);
 
 #if PG_VERSION_NUM >= 170000
 static inline bool

@@ -1,213 +1,60 @@
-extern "C" {
-#include "postgres.h"
-#include "fmgr.h"
-#include "utils/memutils.h"
-#include "utils/numeric.h"
-}
-
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-#include "vector/pg_data_chunk.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/memory.hpp"
 #include "expression/expr_executor.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/like_match.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
+#include "row_store/tuple_data_layout.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
+#include "types/decimal.hpp"
 #include "util/bitmask_util.hpp"
+#include "vector/allocator.hpp"
+#include "vector/pipeline_chunk.hpp"
 
-sigjmp_buf *PG_exception_stack = nullptr;
-ErrorContextCallback *error_context_stack = nullptr;
-MemoryContext CurrentMemoryContext = nullptr;
-MemoryContext ErrorContext = nullptr;
-MemoryContext TopMemoryContext = nullptr;
-volatile uint32 InterruptHoldoffCount = 0;
-volatile uint32 QueryCancelHoldoffCount = 0;
+namespace {
+
 static size_t g_mock_aligned_alloc_calls = 0;
-static MemoryContext g_last_mock_alloc_mcxt = nullptr;
-static MemoryContext g_last_deleted_mcxt = nullptr;
+static pg_yaap::YaapMemoryContext g_last_mock_alloc_mcxt = nullptr;
+static pg_yaap::YaapMemoryContext g_last_deleted_mcxt = nullptr;
 static int g_mock_pfree_before_delete_order = 0;
 
-extern "C" {
-
-void *
-MemoryContextAlloc(MemoryContext, Size size)
-{
-	return std::malloc(size ? size : 1);
-}
-
-void *
-MemoryContextAllocZero(MemoryContext, Size size)
-{
-	return std::calloc(1, size ? size : 1);
-}
-
-void *
-MemoryContextAllocExtended(MemoryContext mcxt, Size size, int flags)
-{
-	g_last_mock_alloc_mcxt = mcxt;
-#if PG_VERSION_NUM < 160000
+void *MockChunkAllocAligned(void *ctx, size_t bytes, size_t align, bool zero) {
 	++g_mock_aligned_alloc_calls;
-#endif
-	if (flags & MCXT_ALLOC_ZERO)
-		return std::calloc(1, size ? size : 1);
-	return std::malloc(size ? size : 1);
+	auto *mcxt = static_cast<pg_yaap::YaapMemoryContext>(ctx);
+	uint32_t flags = pg_yaap::kHostAllocNoOom | pg_yaap::kHostAllocHuge;
+	if (zero)
+		flags |= pg_yaap::kHostAllocZero;
+	return pg_yaap::GetExecHostRuntimeOps().mcxt_alloc(
+		mcxt, bytes, align, flags);
 }
 
-void *
-palloc(Size size)
-{
-	return std::malloc(size ? size : 1);
+void MockChunkFreeAligned(void *, void *ptr) noexcept {
+	if (ptr != nullptr)
+		pg_yaap::GetExecHostRuntimeOps().mcxt_free(ptr, /*aligned=*/true);
 }
 
-char *
-pstrdup(const char *in)
-{
-	const size_t n = std::strlen(in) + 1;
-	char *out = static_cast<char *>(palloc(n));
-	std::memcpy(out, in, n);
-	return out;
+void *MockCaptureCurrentContext() noexcept {
+	assert(!pg_yaap::GetExecHostRuntimeOps().in_transient_scratch_context());
+	return pg_yaap::YaapCurrentMemoryContext();
 }
 
-#if PG_VERSION_NUM >= 160000
-MemoryContext GetMemoryChunkContext(void *) { return nullptr; }
-#endif
-void MemoryContextSetParent(MemoryContext, MemoryContext) {}
-ErrorData *CopyErrorData(void) { return nullptr; }
-int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
-void FlushErrorState(void) {}
-void FreeErrorData(ErrorData *edata) { std::free(edata); }
-void ReThrowError(ErrorData *) { std::abort(); }
-void pg_re_throw(void) { std::abort(); }
-bool errstart(int elevel, const char *) { return elevel >= ERROR; }
+const yaap::core::ChunkAllocatorOps kTestChunkAllocatorOps = {
+	&MockCaptureCurrentContext,
+	&MockChunkAllocAligned,
+	&MockChunkFreeAligned,
+};
 
-void *
-MemoryContextAllocAligned(MemoryContext mcxt, Size size, Size alignto, int flags)
-{
-	++g_mock_aligned_alloc_calls;
-	g_last_mock_alloc_mcxt = mcxt;
-	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
-	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
-	void *ptr = nullptr;
-	if (posix_memalign(&ptr, align, rounded) != 0)
-		std::abort();
-	if (flags & MCXT_ALLOC_ZERO)
-		std::memset(ptr, 0, rounded);
-	return ptr;
-}
-
-void
-pfree(void *ptr)
-{
-	if (ptr != nullptr && g_last_deleted_mcxt == nullptr)
-		++g_mock_pfree_before_delete_order;
-	std::free(ptr);
-}
-
-MemoryContext
-AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
-{
-	return nullptr;
-}
-
-void
-MemoryContextDelete(MemoryContext mcxt)
-{
-	g_last_deleted_mcxt = mcxt;
-}
-
-#undef fprintf
-#undef vfprintf
-#undef vsnprintf
-
-int
-pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
-{
-	return ::vsnprintf(str, count, fmt, args);
-}
-
-int
-pg_snprintf(char *str, size_t count, const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	const int rc = ::vsnprintf(str, count, fmt, ap);
-	va_end(ap);
-	return rc;
-}
-
-void
-#if PG_VERSION_NUM >= 160000
-ExceptionalCondition(const char *cond, const char *file, int line)
-#else
-ExceptionalCondition(const char *cond, const char *errorType, const char *file, int line)
-#endif
-{
-#if PG_VERSION_NUM < 160000
-	(void) errorType;
-#endif
-	::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
-	std::abort();
-}
-
-bool
-errstart_cold(int elevel, const char *)
-{
-	return elevel >= ERROR;
-}
-
-int
-errcode(int)
-{
-	return 0;
-}
-
-int
-errmsg(const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	::vfprintf(stderr, fmt, ap);
-	::fprintf(stderr, "\n");
-	va_end(ap);
-	return 0;
-}
-
-int
-errmsg_internal(const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	::vfprintf(stderr, fmt, ap);
-	::fprintf(stderr, "\n");
-	va_end(ap);
-	return 0;
-}
-
-void
-errfinish(const char *, int, const char *)
-{
-	std::abort();
-}
-
-Datum
-numeric_in(PG_FUNCTION_ARGS)
-{
-	(void) fcinfo;
-	return 0;
-}
-
-Numeric
-int64_div_fast_to_numeric(int64, int)
-{
-	return nullptr;
-}
-
-} /* extern "C" */
+} // namespace
 
 using Chunk = pg_yaap::DataChunk<pg_yaap::DEFAULT_CHUNK_SIZE>;
 
@@ -1433,11 +1280,10 @@ TestLargeToastStringAndCoreHostAllocator()
 	assert(std::memcmp(chunk.get_string_ptr(0, 0), payload.data(), kLargeLen) == 0);
 	assert(chunk.get_string_ref(0, 1).len == 11);
 	assert(std::memcmp(chunk.get_string_ptr(0, 1), "tail_marker", 11) == 0);
-	/* reset_lightweight() releases string buffers and clears budget flag. */
 	chunk.reset_lightweight();
 	assert(!chunk.string_budget_reached());
 
-	/* 2. ExprProgram / CoreHostVector must route allocations through PgChunkAllocatorOps. */
+	/* 2. ExprProgram / CoreHostVector must route allocations through ChunkAllocatorOps. */
 	const size_t before_calls = g_mock_aligned_alloc_calls;
 	{
 		yaap::core::ExprProgram prog;
@@ -1450,92 +1296,87 @@ TestLargeToastStringAndCoreHostAllocator()
 	}
 	assert(g_mock_aligned_alloc_calls > before_calls);
 
-	/* 3. CoreHostAllocator copy-construction must preserve bound ops/context,
-	 *    and swap must propagate the allocator (matching PgMemoryContextAllocator). */
+	/* 3. CoreHostAllocator copy-construction & swap propagation. */
 	static_assert(std::allocator_traits<yaap::core::CoreHostAllocator<int>>::propagate_on_container_swap::value,
 		"CoreHostAllocator must propagate on container swap");
 	{
-		void *const ctx_a = reinterpret_cast<void *>(0x1000);
-		void *const ctx_b = reinterpret_cast<void *>(0x2000);
+		auto ctx_a = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "ctx_a");
+		auto ctx_b = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "ctx_b");
 		const auto *ops = yaap::core::GetDefaultChunkAllocatorOps();
-		yaap::core::CoreHostAllocator<int> alloc_a(ops, ctx_a);
-		yaap::core::CoreHostAllocator<int> alloc_b(ops, ctx_b);
+		yaap::core::CoreHostAllocator<int> alloc_a(ops, ctx_a.get());
+		yaap::core::CoreHostAllocator<int> alloc_b(ops, ctx_b.get());
 		yaap::core::CoreHostVector<int> va(alloc_a);
 		va.push_back(7);
 		yaap::core::CoreHostVector<int> vec_a_copy(va);
 		assert(vec_a_copy.get_allocator().ops() == ops);
-		assert(vec_a_copy.get_allocator().context() == ctx_a);
+		assert(vec_a_copy.get_allocator().context() == ctx_a.get());
 		yaap::core::CoreHostVector<int> vb(alloc_b);
 		vb.push_back(9);
 		va.swap(vb);
-		assert(va.get_allocator().context() == ctx_b);
-		assert(vb.get_allocator().context() == ctx_a);
+		assert(va.get_allocator().context() == ctx_b.get());
+		assert(vb.get_allocator().context() == ctx_a.get());
 	}
 
-	/* 4. MakePgUnique must allocate object body in explicit target mcxt,
-	 *    not CurrentMemoryContext, matching its member containers. */
+	/* 4. MakePgUnique & MakePgDataChunk must allocate in explicit target mcxt, not CurrentMemoryContext. */
 	{
 		struct ExplicitMcxtProbe final : pg_yaap::PgMemoryContextObject {
-			explicit ExplicitMcxtProbe(MemoryContext mcxt)
+			explicit ExplicitMcxtProbe(pg_yaap::YaapMemoryContext mcxt)
 				: items(pg_yaap::PgMemoryContextAllocator<int>(mcxt)) {}
 			pg_yaap::PgVector<int> items;
 		};
-		const MemoryContext saved_current = CurrentMemoryContext;
-		auto dummy_current = reinterpret_cast<MemoryContext>(0x3000);
-		auto target_mcxt = reinterpret_cast<MemoryContext>(0x4000);
-		CurrentMemoryContext = dummy_current;
+		auto dummy_current = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "dummy_cur");
+		auto target_mcxt = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "target");
+		pg_yaap::ScopedHostMemoryContextSwitch cur_sw(dummy_current.get());
 		g_last_mock_alloc_mcxt = nullptr;
-		auto obj = pg_yaap::MakePgUnique<ExplicitMcxtProbe>(target_mcxt, target_mcxt);
-		assert(g_last_mock_alloc_mcxt == target_mcxt);
-		assert(obj->items.get_allocator().context() == target_mcxt);
+		auto obj = pg_yaap::MakePgUnique<ExplicitMcxtProbe>(target_mcxt.get(), target_mcxt.get());
+		assert(g_last_mock_alloc_mcxt == target_mcxt.get());
+		assert(obj->items.get_allocator().context() == target_mcxt.get());
 		g_last_mock_alloc_mcxt = nullptr;
 		obj->items.push_back(123);
-		assert(g_last_mock_alloc_mcxt == target_mcxt);
+		assert(g_last_mock_alloc_mcxt == target_mcxt.get());
 
-		/* 5. MakePgDataChunk must route chunk body & buffer pool to target_mcxt. */
 		g_last_mock_alloc_mcxt = nullptr;
-		auto chunk_owned = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(target_mcxt);
-		assert(g_last_mock_alloc_mcxt == target_mcxt);
-		assert(chunk_owned->buffer_pool().resource().context == target_mcxt);
+		auto chunk_owned = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(target_mcxt.get());
+		assert(g_last_mock_alloc_mcxt == target_mcxt.get());
+		assert(chunk_owned->buffer_pool().resource().context == target_mcxt.get());
 		g_last_mock_alloc_mcxt = nullptr;
 		chunk_owned->int64_col(0)[0] = 42;
-		assert(g_last_mock_alloc_mcxt == target_mcxt);
-		CurrentMemoryContext = saved_current;
+		assert(g_last_mock_alloc_mcxt == target_mcxt.get());
 	}
 
-	/* 6. ScopedMemoryContext destroys child containers BEFORE MemoryContextDelete,
-	 *    and ScopedMemoryContextSwitch restores CurrentMemoryContext & scratch depth on throw. */
+	/* 5. ScopedHostMemoryContext destroys child containers BEFORE mcxt_delete,
+	 *    and ScopedHostMemoryContextSwitch restores CurrentMemoryContext & scratch depth on throw. */
 	{
-		const MemoryContext saved_current = CurrentMemoryContext;
-		MemoryContextData parent_ctx{};
-		MemoryContextData child_ctx{};
-		child_ctx.parent = &parent_ctx;
-		CurrentMemoryContext = &parent_ctx;
+		auto parent_owner = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "parent");
+		pg_yaap::YaapMemoryContext parent_ctx = parent_owner.get();
+		pg_yaap::ScopedHostMemoryContextSwitch parent_sw(parent_ctx);
+		pg_yaap::YaapMemoryContext child_raw =
+			pg_yaap::GetExecHostRuntimeOps().mcxt_create_child(parent_ctx, "child", 0, 0, 0);
 		g_last_deleted_mcxt = nullptr;
 		g_mock_pfree_before_delete_order = 0;
 		{
 			struct OrderedOwner {
-				yaap::postgres::ScopedMemoryContext mcxt;
+				pg_yaap::ScopedHostMemoryContext mcxt;
 				pg_yaap::PgVector<int> items;
-				explicit OrderedOwner(MemoryContext c)
+				explicit OrderedOwner(pg_yaap::YaapMemoryContext c)
 					: mcxt(c), items(pg_yaap::PgMemoryContextAllocator<int>(c)) {}
 			};
-			OrderedOwner owner(&child_ctx);
+			OrderedOwner owner(child_raw);
 			owner.items.push_back(99);
-			/* Also verify Reset() switches away if CurrentMemoryContext == child_ctx. */
-			CurrentMemoryContext = &child_ctx;
+			(void) pg_yaap::YaapSwitchMemoryContext(child_raw);
 		}
 		assert(g_mock_pfree_before_delete_order > 0);
-		assert(g_last_deleted_mcxt == &child_ctx);
-		assert(CurrentMemoryContext == &parent_ctx);
+		assert(g_last_deleted_mcxt == child_raw);
+		assert(pg_yaap::YaapCurrentMemoryContext() == parent_ctx);
 
-		assert(!yaap::postgres::InTransientScratchContext());
+		auto scratch_owner = pg_yaap::ScopedHostMemoryContext::Create(parent_ctx, "scratch");
+		assert(!pg_yaap::GetExecHostRuntimeOps().in_transient_scratch_context());
 		bool caught = false;
 		try
 		{
-			yaap::postgres::ScopedMemoryContextSwitch sw(&child_ctx, /*is_transient_scratch=*/true);
-			assert(CurrentMemoryContext == &child_ctx);
-			assert(yaap::postgres::InTransientScratchContext());
+			pg_yaap::ScopedHostMemoryContextSwitch sw(scratch_owner.get(), /*is_transient_scratch=*/true);
+			assert(pg_yaap::YaapCurrentMemoryContext() == scratch_owner.get());
+			assert(pg_yaap::GetExecHostRuntimeOps().in_transient_scratch_context());
 			throw std::runtime_error("unwind test");
 		}
 		catch (const std::runtime_error &)
@@ -1543,69 +1384,42 @@ TestLargeToastStringAndCoreHostAllocator()
 			caught = true;
 		}
 		assert(caught);
-		assert(CurrentMemoryContext == &parent_ctx);
-		assert(!yaap::postgres::InTransientScratchContext());
+		assert(pg_yaap::YaapCurrentMemoryContext() == parent_ctx);
+		assert(!pg_yaap::GetExecHostRuntimeOps().in_transient_scratch_context());
 
-		/* 7. Growing DataChunk columns, StringBufferList::extra_, and lazy
-		 *    EvalBatchArena fallback_scratch_ while inside a transient scratch
-		 *    context must route exclusively to the chunk's bound mcxt, never
-		 *    capturing the transient scratch context. */
-		auto long_chunk = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(&parent_ctx);
+		/* 6. Growing DataChunk columns & EvalBatchArena fallback_scratch_ inside a
+		 *    transient scratch context routes exclusively to the chunk's bound mcxt. */
+		auto long_chunk = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(parent_ctx);
 		yaap::core::EvalBatchArena arena(*long_chunk, nullptr);
 		{
-			yaap::postgres::ScopedMemoryContextSwitch sw(&child_ctx, /*is_transient_scratch=*/true);
+			pg_yaap::ScopedHostMemoryContextSwitch sw(scratch_owner.get(), /*is_transient_scratch=*/true);
 			g_last_mock_alloc_mcxt = nullptr;
 			long_chunk->count = 2;
-			/* Grow chunk column slots and trigger multi-slab StringBufferList::extra_. */
 			std::string big_str(200000, 'Z');
 			(void) long_chunk->store_column_string_bytes(3, big_str.data(), static_cast<uint32_t>(big_str.size()));
 			(void) long_chunk->store_column_string_bytes(3, big_str.data(), static_cast<uint32_t>(big_str.size()));
-			assert(g_last_mock_alloc_mcxt == &parent_ctx);
-			assert(long_chunk->col(3).string_bufs().extra().get_allocator().context() == &parent_ctx);
-			/* Lazily create EvalBatchArena::fallback_scratch_ and grow scratch slots. */
+			assert(g_last_mock_alloc_mcxt == parent_ctx);
+			assert(long_chunk->col(3).string_bufs().extra().get_allocator().context() == parent_ctx);
 			g_last_mock_alloc_mcxt = nullptr;
 			const uint16_t s0 = yaap::core::kExprScratchSlotBase | 2u;
 			(void) arena.StoreColumnStringBytes(s0, big_str.data(), static_cast<uint32_t>(big_str.size()));
 			(void) arena.StoreColumnStringBytes(s0, big_str.data(), static_cast<uint32_t>(big_str.size()));
-			assert(g_last_mock_alloc_mcxt == &parent_ctx);
-			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &parent_ctx);
+			assert(g_last_mock_alloc_mcxt == parent_ctx);
+			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == parent_ctx);
 		}
 
-		/* 8. InvokePgKernelCall must restore CurrentMemoryContext and
-		 *    TransientScratchContextDepth() when the inner lambda throws a C++ exception. */
+		/* 7. StringBufferList::RebindAllocator releases and rebinds extra_ across pool switches. */
 		{
-			bool caught_inner = false;
-			try
-			{
-				yaap::postgres::InvokePgKernelCall([&]() {
-					++yaap::postgres::TransientScratchContextDepth();
-					MemoryContextSwitchTo(&child_ctx);
-					throw std::runtime_error("cpp exc inside InvokePgKernelCall");
-				});
-			}
-			catch (const std::runtime_error &)
-			{
-				caught_inner = true;
-			}
-			assert(caught_inner);
-			assert(CurrentMemoryContext == &parent_ctx);
-			assert(!yaap::postgres::InTransientScratchContext());
-		}
-
-		/* 9. StringBufferList::RebindAllocator must release and rebind extra_ when
-		 *    empty even if extra_.capacity() > 0 across VectorBufferPool switches. */
-		{
-			MemoryContextData ctx_other{};
-			auto chunk_b = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(&ctx_other);
+			auto ctx_other = pg_yaap::ScopedHostMemoryContext::Create(nullptr, "other");
+			auto chunk_b = pg_yaap::MakePgDataChunk<pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE>(ctx_other.get());
 			const uint16_t s0 = yaap::core::kExprScratchSlotBase | 2u;
 			assert(arena.Col(s0).string_bufs().extra().capacity() > 0);
-			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &parent_ctx);
+			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == parent_ctx);
 			arena.Col(s0).ReleaseAll();
 			arena.Col(s0).BindPool(chunk_b->buffer_pool_ptr());
 			assert(arena.Col(s0).string_bufs().extra().capacity() == 0);
-			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == &ctx_other);
+			assert(arena.Col(s0).string_bufs().extra().get_allocator().context() == ctx_other.get());
 		}
-		CurrentMemoryContext = saved_current;
 	}
 }
 
@@ -1812,7 +1626,7 @@ TestNightlySqlsmith20261214VectorExprFixes()
 		chunk.set_selection(sel2, 2);
 
 		ExprScratchBank scratch;
-		scratch.Init(&pg_yaap::PgChunkAllocatorOps(), nullptr, true, 8);
+		scratch.Init(yaap::core::GetDefaultChunkAllocatorOps(), nullptr, true, 8);
 		EvalBatchArena arena(chunk, &scratch);
 		EvalCtx ctx{};
 		ctx.mask_frame_pool = &scratch.mask_frame_pool;
@@ -1876,7 +1690,7 @@ TestNightlySqlsmith20261214VectorExprFixes()
 		chunk.set_int32_constant(5, 123, false);
 
 		ExprScratchBank scratch;
-		scratch.Init(&pg_yaap::PgChunkAllocatorOps(), nullptr, true, 16);
+		scratch.Init(yaap::core::GetDefaultChunkAllocatorOps(), nullptr, true, 16);
 		EvalBatchArena arena(chunk, &scratch);
 		EvalCtx ctx{};
 		ctx.mask_frame_pool = &scratch.mask_frame_pool;
@@ -2019,7 +1833,27 @@ TestNightlySqlsmith20261214VectorExprFixes()
 int
 main()
 {
-	pg_yaap::RegisterPgChunkAllocator();
+	yaap::core::SetDefaultChunkAllocatorOps(&kTestChunkAllocatorOps);
+	uint32_t dec_special_flag = 0;
+	yaap::core::decimal_special::ScopedAttach dec_special_scope(&dec_special_flag);
+	{
+		const auto &def = pg_yaap::DefaultExecHostRuntimeOps();
+		pg_yaap::ExecHostRuntimeOps mock_ops = def;
+		mock_ops.mcxt_alloc = [](pg_yaap::YaapMemoryContext mcxt, size_t bytes, size_t align, uint32_t flags) -> void * {
+			g_last_mock_alloc_mcxt = mcxt != nullptr ? mcxt : pg_yaap::DefaultExecHostRuntimeOps().current_memory_context();
+			return pg_yaap::DefaultExecHostRuntimeOps().mcxt_alloc(mcxt, bytes, align, flags);
+		};
+		mock_ops.mcxt_free = [](void *ptr, bool aligned) noexcept {
+			if (ptr != nullptr && g_last_deleted_mcxt == nullptr)
+				++g_mock_pfree_before_delete_order;
+			pg_yaap::DefaultExecHostRuntimeOps().mcxt_free(ptr, aligned);
+		};
+		mock_ops.mcxt_delete = [](pg_yaap::YaapMemoryContext mcxt, pg_yaap::YaapMemoryContext fallback) noexcept {
+			g_last_deleted_mcxt = mcxt;
+			pg_yaap::DefaultExecHostRuntimeOps().mcxt_delete(mcxt, fallback);
+		};
+		pg_yaap::RegisterExecHostRuntimeOps(mock_ops);
+	}
 	TestFootprintAndSimdAlignment();
 	TestValidityMaskOps();
 	TestConstantAndSelectionVectors();

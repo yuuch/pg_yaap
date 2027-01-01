@@ -49,8 +49,8 @@ LeaderOutputSession::Init(ExecCtx ctx,
                           bool ring_needed,
                           const SchemaDescriptor *input_schema,
                           const TupleDataLayout *layout,
-                          dsa_pointer layout_dp,
-                          dsa_pointer shared_payload_dp)
+                          YaapShmemPtr layout_dp,
+                          YaapShmemPtr shared_payload_dp)
 {
 	ctx_ = ctx;
 	query_desc_ = query_desc;
@@ -192,7 +192,7 @@ void
 LeaderOutputSession::SignalReceiverDoneLocked()
 {
 	receiver_done_ = true;
-	pg_atomic_write_u32(&shared_payload_->receiver_done, 1);
+	YaapAtomicWrite(&shared_payload_->receiver_done, 1);
 
 	/* Return any queued unconsumed slots to free_stack so waiters can exit. */
 	while (shared_payload_->ready_count > 0)
@@ -205,14 +205,14 @@ LeaderOutputSession::SignalReceiverDoneLocked()
 			ResetOutputRingSlotTdc(tdc);
 		shared_payload_->free_stack[shared_payload_->free_count++] = s;
 	}
-	pg_atomic_write_u32(&shared_payload_->ready_slots_approx, 0);
+	YaapAtomicWrite(&shared_payload_->ready_slots_approx, 0);
 
 	if (control_ != nullptr && DsaPointerIsValid(control_->meta_pipeline_states_root) &&
 	    output_meta_pipeline_id_ < control_->meta_pipeline_count)
 	{
 		auto *metas = static_cast<MetaPipelineShmState *>(
 			dsa_get_address(ctx_.dsa, control_->meta_pipeline_states_root));
-		pg_atomic_write_u32(&metas[output_meta_pipeline_id_].sink_saturated, 1);
+		YaapAtomicWrite(&metas[output_meta_pipeline_id_].sink_saturated, 1);
 	}
 }
 
@@ -226,7 +226,7 @@ LeaderOutputSession::SignalReceiverDone()
 	}
 	YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 	SignalReceiverDoneLocked();
-	const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
+	const bool wake = (YaapAtomicRead(&shared_payload_->waiting_workers) > 0);
 	LWLockRelease(&shared_payload_->mutex);
 
 	if (wake && queue_ != nullptr)
@@ -349,8 +349,7 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store,
 								  uint32_t *out_next_row,
 								  bool *out_interrupted)
 {
-	const uint32_t count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&store->row_count));
+	const uint32_t count = YaapAtomicRead(&store->row_count);
 	MemoryContext caller_mcxt = CurrentMemoryContext;
 	*out_interrupted = false;
 
@@ -417,7 +416,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			shared_payload_->ready_head =
 				(shared_payload_->ready_head + 1) % shared_payload_->slot_count;
 			shared_payload_->ready_count--;
-			pg_atomic_write_u32(&shared_payload_->ready_slots_approx,
+			YaapAtomicWrite(&shared_payload_->ready_slots_approx,
 				shared_payload_->ready_count);
 			tdc_dp = shared_payload_->slot_tdcs[slot_idx];
 		}
@@ -434,7 +433,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 			shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
 			SignalReceiverDoneLocked();
-			const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
+			const bool wake = (YaapAtomicRead(&shared_payload_->waiting_workers) > 0);
 			LWLockRelease(&shared_payload_->mutex);
 			if (wake && queue_ != nullptr)
 				queue_->WakeRegisteredWorkers();
@@ -444,8 +443,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		{
 			if (store != nullptr)
 			{
-				const uint32_t row_count = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				const uint32_t row_count = YaapAtomicRead(&store->row_count);
 				uint32_t next_row = 0;
 				while (next_row < row_count)
 				{
@@ -535,7 +533,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		if (DsaPointerIsValid(shrink_old_dp) && DsaPointerIsValid(shrink_new_dp))
 			shared_payload_->slot_tdcs[slot_idx] = shrink_new_dp;
 		shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
-		const bool wake = (pg_atomic_read_u32(&shared_payload_->waiting_workers) > 0);
+		const bool wake = (YaapAtomicRead(&shared_payload_->waiting_workers) > 0);
 		LWLockRelease(&shared_payload_->mutex);
 
 		if (DsaPointerIsValid(shrink_old_dp))
@@ -553,7 +551,7 @@ LeaderOutputSession::DrainReadyRingSlots()
 	    shared_payload_ == nullptr || shared_payload_->ring_initialized == 0)
 		return !receiver_done_;
 
-	if (pg_atomic_read_u32(&shared_payload_->ready_slots_approx) == 0)
+	if (YaapAtomicRead(&shared_payload_->ready_slots_approx) == 0)
 		return true;
 
 	if (snapshot_ != nullptr &&
@@ -643,7 +641,7 @@ OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 
 	auto *payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
-	return payload != nullptr && pg_atomic_read_u32(&payload->receiver_done) != 0;
+	return payload != nullptr && YaapAtomicRead(&payload->receiver_done) != 0;
 }
 
 void
@@ -726,7 +724,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &local = static_cast<OutputLocalState &>(input.local_state);
 	OutputSharedPayload *payload = global.shared_payload;
 
-	if (pg_atomic_read_u32(&payload->receiver_done) != 0)
+	if (YaapAtomicRead(&payload->receiver_done) != 0)
 	{
 		(void) PublishOutputRingLeasedSlot(ctx, payload, local);
 		return SinkResultType::FINISHED;
@@ -747,7 +745,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 		if (local.leased_tdc != nullptr)
 		{
-			const uint32_t cur_rows = pg_atomic_read_u32(&local.leased_tdc->row_count);
+			const uint32_t cur_rows = YaapAtomicRead(&local.leased_tdc->row_count);
 			if (cur_rows >= local.leased_tdc->row_capacity ||
 			    !TupleDataCollectionHasSpaceForAppend(local.leased_tdc, need_heap))
 			{
@@ -764,7 +762,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 		if (!TupleDataCollectionHasSpaceForAppend(local.leased_tdc, need_heap))
 		{
-			Assert(pg_atomic_read_u32(&local.leased_tdc->row_count) == 0);
+			Assert(YaapAtomicRead(&local.leased_tdc->row_count) == 0);
 			const uint32_t new_rows = TupleDataCollectionClampRowCapacity(
 				kOutputRingSlotRowCapacity, global.layout->row_width, need_heap, 1);
 			const uint32_t new_heap = std::max<uint32_t>(payload->default_heap_capacity, need_heap);
@@ -796,9 +794,9 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 	if (local.leased_tdc != nullptr &&
 	    (local.leased_oversized ||
-	     pg_atomic_read_u32(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity ||
+	     YaapAtomicRead(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity ||
 	     payload->slot_count <= ExecutionWorkerCount(ctx) ||
-	     pg_atomic_read_u32(&payload->waiting_workers) > 0))
+	     YaapAtomicRead(&payload->waiting_workers) > 0))
 	{
 		if (!PublishOutputRingLeasedSlot(ctx, payload, local))
 			return SinkResultType::FINISHED;

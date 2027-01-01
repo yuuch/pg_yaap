@@ -190,8 +190,8 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 		if (binding.channel == nullptr || dsa == nullptr)
 			return n;
 		const dsa_pointer dp = static_cast<dsa_pointer>(
-			pg_atomic_read_membarrier_u64(
-				const_cast<pg_atomic_uint64 *>(&binding.channel->payload_dp)));
+			YaapAtomicReadMembarrier(
+				&binding.channel->payload_dp));
 		if (!DsaPointerIsValid(dp))
 			return n;
 		if (binding.is_hash_agg_channel)
@@ -223,8 +223,8 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 		tf.pass_rows = 0;
 	}
 
-	const uint64_t bound_w0 = pg_atomic_read_u64(
-		const_cast<pg_atomic_uint64 *>(tf.global_worst_w0));
+	const uint64_t bound_w0 = YaapAtomicRead(
+		tf.global_worst_w0);
 	if (bound_w0 == UINT64_MAX)
 		return n;
 

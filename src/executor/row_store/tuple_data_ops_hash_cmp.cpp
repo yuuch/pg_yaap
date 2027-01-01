@@ -2,7 +2,6 @@
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
 #include "util/simd_dispatch.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 #include <bit>
 
@@ -17,9 +16,9 @@ static inline uint64_t
 Mix64(uint64_t v)
 {
 	v ^= v >> 30;
-	v *= UINT64CONST(0xbf58476d1ce4e5b9);
+	v *= UINT64_C(0xbf58476d1ce4e5b9);
 	v ^= v >> 27;
-	v *= UINT64CONST(0x94d049bb133111eb);
+	v *= UINT64_C(0x94d049bb133111eb);
 	v ^= v >> 31;
 	return v;
 }
@@ -27,14 +26,14 @@ Mix64(uint64_t v)
 static inline uint64_t
 HashStart()
 {
-	return UINT64CONST(0x9ae16a3b2f90404f);
+	return UINT64_C(0x9ae16a3b2f90404f);
 }
 
 static inline uint64_t
 HashCombine(uint64_t hash, uint64_t value, uint16_t column_index)
 {
 	const uint64_t lane = value +
-		(UINT64CONST(0x9e3779b97f4a7c15) * static_cast<uint64_t>(column_index + 1));
+		(UINT64_C(0x9e3779b97f4a7c15) * static_cast<uint64_t>(column_index + 1));
 	return Mix64(hash ^ Mix64(lane));
 }
 
@@ -58,7 +57,7 @@ HashStringBytes(const StringRefT &ref, const char *ptr, uint8_t col_flags = 0)
 	const uint32_t eff_len = (trim_spaces && ref.len > 0)
 		? TrimTrailingSpacesLen(ptr, ref.len)
 		: ref.len;
-	const uint64_t len_tag = static_cast<uint64_t>(eff_len) * UINT64CONST(0x9e3779b97f4a7c15);
+	const uint64_t len_tag = static_cast<uint64_t>(eff_len) * UINT64_C(0x9e3779b97f4a7c15);
 	if (eff_len == 0 || ptr == nullptr)
 		return Mix64(0);
 	if (eff_len <= 8)
@@ -73,7 +72,7 @@ HashStringBytes(const StringRefT &ref, const char *ptr, uint8_t col_flags = 0)
 	{
 		uint64_t w;
 		std::memcpy(&w, ptr + pos, sizeof(w));
-		h = (h ^ w) * UINT64CONST(0xbf58476d1ce4e5b9);
+		h = (h ^ w) * UINT64_C(0xbf58476d1ce4e5b9);
 		h ^= h >> 29;
 		pos += 8;
 	}
@@ -81,7 +80,7 @@ HashStringBytes(const StringRefT &ref, const char *ptr, uint8_t col_flags = 0)
 	{
 		uint64_t tail = 0;
 		std::memcpy(&tail, ptr + pos, eff_len - pos);
-		h = (h ^ tail) * UINT64CONST(0xbf58476d1ce4e5b9);
+		h = (h ^ tail) * UINT64_C(0xbf58476d1ce4e5b9);
 		h ^= h >> 29;
 	}
 	return Mix64(h);
@@ -100,13 +99,13 @@ MatchStringBytes(const RefA &ref_a,
 	if (((flags_a | flags_b) & kTdcColFlagIsInterval) != 0)
 	{
 		if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
-			YAAP_ERROR("%s", err_msg);
+			YaapThrowInternalError("%s", err_msg);
 		return yaap::core::CompareIntervalBytes(ptr_a, ref_a.len, ptr_b, ref_b.len) == 0;
 	}
 	if (((flags_a | flags_b) & kTdcColFlagIsVarNumeric) != 0)
 	{
 		if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
-			YAAP_ERROR("%s", err_msg);
+			YaapThrowInternalError("%s", err_msg);
 		return yaap::core::CompareVarNumericBytes(ptr_a, ref_a.len, ptr_b, ref_b.len) == 0;
 	}
 	const bool trim_a = (flags_a & kTdcColFlagTrimsTrailingSpaces) != 0;
@@ -118,11 +117,11 @@ MatchStringBytes(const RefA &ref_a,
 		if (ref_a.len != ref_b.len || ref_a.prefix_u32_le() != ref_b.prefix_u32_le())
 			return false;
 		if (ptr_a == nullptr || ptr_b == nullptr)
-			YAAP_ERROR("%s", err_msg);
+			YaapThrowInternalError("%s", err_msg);
 		return std::memcmp(ptr_a + 4, ptr_b + 4, ref_a.len - 4) == 0;
 	}
 	if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
-		YAAP_ERROR("%s", err_msg);
+		YaapThrowInternalError("%s", err_msg);
 	const uint32_t eff_a = (trim_a && ref_a.len > 0) ? TrimTrailingSpacesLen(ptr_a, ref_a.len) : ref_a.len;
 	const uint32_t eff_b = (trim_b && ref_b.len > 0) ? TrimTrailingSpacesLen(ptr_b, ref_b.len) : ref_b.len;
 	if (eff_a != eff_b)
@@ -215,14 +214,14 @@ HashGroup(const TupleDataLayout *layout,
           const PipelineChunk &chunk,
           uint16_t row_idx)
 {
-	Assert(layout != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 
 	if (layout->column_count == 1 &&
 		!(layout->validity_width > 0 && chunk.is_null(layout->columns[0].src_col_idx, row_idx)))
 	{
 		const TdcColumnDesc &col = layout->columns[0];
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(col.src_col_idx < kDataChunkMaxSlots);
 		switch (col.kind)
 		{
 			case TdcColumnKind::UINT8:
@@ -247,12 +246,12 @@ HashGroup(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(col.src_col_idx < kDataChunkMaxSlots);
 
 		uint64_t value = 0;
 		if (layout->validity_width > 0 && chunk.is_null(col.src_col_idx, row_idx))
 		{
-			value = UINT64CONST(0x9e3779b97f4a7c15);
+			value = UINT64_C(0x9e3779b97f4a7c15);
 		}
 		else
 		{
@@ -287,7 +286,7 @@ HashGroup(const TupleDataLayout *layout,
 					const VecStringRef ref = chunk.get_string_ref(col.src_col_idx, row_idx);
 					const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
 					if (ptr == nullptr && ref.len != 0)
-						YAAP_ERROR("pg_yaap: STRING_REF chunk hashing missing arena backing");
+						YaapThrowInternalError("pg_yaap: STRING_REF chunk hashing missing arena backing");
 					value = HashStringBytes(ref, ptr, col.flags);
 					break;
 				}
@@ -336,7 +335,7 @@ HashStringValue(const VecStringRef &ref, const char *arena_base, uint8_t col_fla
 		return HashStringBytes(ref, nullptr, col_flags);
 	const char *ptr = VecStringRefDataPtr(ref, arena_base);
 	if (ptr == nullptr)
-		YAAP_ERROR("pg_yaap: STRING_REF chunk hashing missing arena backing");
+		YaapThrowInternalError("pg_yaap: STRING_REF chunk hashing missing arena backing");
 	return HashStringBytes(ref, ptr, col_flags);
 }
 
@@ -464,7 +463,7 @@ HashColumnWithNulls(uint16_t logical_n,
 					uint64_t *__restrict out_hashes,
 					ExtFn &&extract_val)
 {
-	static constexpr uint64_t kNullSentinel = UINT64CONST(0x9e3779b97f4a7c15);
+	static constexpr uint64_t kNullSentinel = UINT64_C(0x9e3779b97f4a7c15);
 	for (uint16_t s = 0; s < logical_n; ++s)
 	{
 		const uint16_t row = dense ? s : sel[s];
@@ -485,7 +484,7 @@ HashDictionaryColumnLoop(uint16_t logical_n,
 						 uint64_t *__restrict out_hashes,
 						 ExtFn &&extract_src_val)
 {
-	static constexpr uint64_t kNullSentinel = UINT64CONST(0x9e3779b97f4a7c15);
+	static constexpr uint64_t kNullSentinel = UINT64_C(0x9e3779b97f4a7c15);
 	if (has_nulls)
 	{
 		for (uint16_t s = 0; s < logical_n; ++s)
@@ -510,7 +509,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
                       const PipelineChunk &chunk,
                       uint64_t *__restrict out_hashes)
 {
-	Assert(layout != nullptr && out_hashes != nullptr);
+	YAAP_ASSERT(layout != nullptr && out_hashes != nullptr);
 	const uint16_t logical_n = chunk.logical_count();
 	if (logical_n == 0)
 		return;
@@ -678,17 +677,17 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		const uint16_t slot = col.src_col_idx;
-		Assert(slot < kDataChunkMaxSlots);
+		YAAP_ASSERT(slot < kDataChunkMaxSlots);
 
 		const ColumnVectorView view = chunk.vector_view(slot, TdcKindToPhysicalType(col.kind));
-		const uint64_t col_salt = UINT64CONST(0x9e3779b97f4a7c15) * static_cast<uint64_t>(i + 1);
+		const uint64_t col_salt = UINT64_C(0x9e3779b97f4a7c15) * static_cast<uint64_t>(i + 1);
 
 		if (view.encoding == VecEncodingKind::CONSTANT)
 		{
 			uint64_t cval = 0;
 			if (check_nulls && view.constant->is_null)
 			{
-				cval = UINT64CONST(0x9e3779b97f4a7c15);
+				cval = UINT64_C(0x9e3779b97f4a7c15);
 			}
 			else
 			{
@@ -721,7 +720,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 			const uint16_t dsize = view.dict_size;
 			const auto *__restrict dvm = check_nulls ? view.validity : nullptr;
 			const bool dict_has_nulls = (dvm != nullptr && dvm->has_any_null(dsize));
-			const uint64_t null_mixed = Mix64(UINT64CONST(0x9e3779b97f4a7c15) + col_salt);
+			const uint64_t null_mixed = Mix64(UINT64_C(0x9e3779b97f4a7c15) + col_salt);
 			switch (col.kind)
 			{
 				case TdcColumnKind::UINT8:
@@ -1085,7 +1084,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 			uint64_t value = 0;
 			if (check_nulls && chunk.is_null(slot, row_idx))
 			{
-				value = UINT64CONST(0x9e3779b97f4a7c15);
+				value = UINT64_C(0x9e3779b97f4a7c15);
 			}
 			else
 			{
@@ -1140,7 +1139,7 @@ HashGroupRow(const TupleDataLayout *layout,
              const TupleDataCollection *tdc,
              const uint8_t *row_ptr)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
 
 	if (layout->column_count == 1 &&
 		!(layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0)))
@@ -1192,12 +1191,12 @@ HashGroupRow(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(i < kDataChunkMaxSlots);
+		YAAP_ASSERT(i < kDataChunkMaxSlots);
 
 		uint64_t value = 0;
 		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 		{
-			value = UINT64CONST(0x9e3779b97f4a7c15);
+			value = UINT64_C(0x9e3779b97f4a7c15);
 		}
 		else
 		{
@@ -1264,7 +1263,7 @@ HashGroupRow(const TupleDataLayout *layout,
 					const char *ptr = TdcStringRefDataPtr(ref,
 						tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 					if (ptr == nullptr && ref.len != 0)
-						YAAP_ERROR("pg_yaap: STRING_REF row-store hashing missing heap backing");
+						YaapThrowInternalError("pg_yaap: STRING_REF row-store hashing missing heap backing");
 					value = HashStringBytes(ref, ptr, col.flags);
 					break;
 				}
@@ -1282,13 +1281,13 @@ MatchGroup(const TupleDataLayout *layout,
            const PipelineChunk &chunk,
            uint16_t row_idx)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(col.src_col_idx < kDataChunkMaxSlots);
 		if (layout->validity_width > 0)
 		{
 			const bool row_null = TupleDataLayoutColumnIsNull(layout, row_ptr, i);
@@ -1391,8 +1390,8 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
                   const PipelineChunk &chunk,
                   uint16_t row_idx)
 {
-	Assert(row_layout != nullptr && chunk_layout != nullptr && row_ptr != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(row_layout != nullptr && chunk_layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 	if (row_layout->column_count != chunk_layout->column_count)
 		return false;
 
@@ -1402,7 +1401,7 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 		const TdcColumnDesc &chunk_col = chunk_layout->columns[0];
 		if (row_col.kind != chunk_col.kind || row_col.width != chunk_col.width)
 			return false;
-		Assert(chunk_col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(chunk_col.src_col_idx < kDataChunkMaxSlots);
 		switch (row_col.kind)
 		{
 			case TdcColumnKind::UINT8:
@@ -1488,7 +1487,7 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 		}
 		if (row_col.kind != chunk_col.kind || row_col.width != chunk_col.width)
 			return false;
-		Assert(chunk_col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(chunk_col.src_col_idx < kDataChunkMaxSlots);
 
 		switch (row_col.kind)
 		{
@@ -1582,7 +1581,7 @@ MatchGroupRow(const TupleDataLayout *layout,
               const TupleDataCollection *tdc_b,
               const uint8_t *row_b)
 {
-	Assert(layout != nullptr && row_a != nullptr && row_b != nullptr);
+	YAAP_ASSERT(layout != nullptr && row_a != nullptr && row_b != nullptr);
 
 	if (layout->column_count == 1)
 	{
@@ -1636,7 +1635,7 @@ MatchGroupRow(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(i < kDataChunkMaxSlots);
+		YAAP_ASSERT(i < kDataChunkMaxSlots);
 		if (layout->validity_width > 0)
 		{
 			const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, i);

@@ -3,22 +3,16 @@
 /*
  * runtime/recursive/recursive_executor.hpp
  *
- * Top-level runtime session driver for multi-epoch recursive CTE queries.
- * Manages PipelineEpochRunner lifetime and RAII RecursiveSpoolTracker cleanup
- * while delegating plan-tree traversal and branch lowering to caller callbacks.
+ * Host-independent runtime session driver for multi-epoch recursive CTE queries.
+ * Manages RAII RecursiveSpoolTracker cleanup while delegating plan-tree
+ * traversal and branch lowering to caller callbacks.
  */
-
-extern "C" {
-#include "postgres.h"
-#include "executor/executor.h"
-}
 
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 
 #include "common/callable_ref.hpp"
-#include "common/query_state.hpp"
 #include "runtime/recursive/recursive_iteration.hpp"
 
 namespace pg_yaap::pipeline::recursive {
@@ -26,11 +20,9 @@ namespace pg_yaap::pipeline::recursive {
 using RecursiveSessionCallback = CallableRef<bool(PipelineEpochRunner &runner,
                                                   RecursiveSpoolTracker &tracker)>;
 
-bool RunRecursiveExecutionSession(QueryDesc *queryDesc,
-                                  PgYaapQueryState *state,
+bool RunRecursiveExecutionSession(PipelineEpochRunner &runner,
                                   const RecursiveSpoolOps &spool_ops,
-                                  RecursiveSessionCallback session_cb,
-                                  const char **failure_reason);
+                                  RecursiveSessionCallback session_cb);
 
 bool PrepareAndRunEpochPlan(PipelineEpochRunner &runner,
                             yaap::core::FrozenCompiledPlan &&epoch_plan,

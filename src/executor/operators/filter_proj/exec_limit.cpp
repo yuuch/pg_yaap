@@ -1,15 +1,11 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/filter_proj/exec_limit.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
 
 #include <algorithm>
 #include <cstring>
 #include "common/dsa_allocation.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -30,16 +26,16 @@ ExecLimit::InitializeSharedOperatorState(ExecCtx &ctx)
 	}
 	if (ctx.dsa == nullptr)
 		return;
-	dsa_pointer sp_dp = LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(sp_dp))
+	YaapShmemPtr sp_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!ShmemPtrIsValid(sp_dp))
 		sp_dp = shared_payload_dp_;
-	if (!DsaPointerIsValid(sp_dp))
+	if (!ShmemPtrIsValid(sp_dp))
 	{
 		sp_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(LimitSharedPayload));
 		StoreSharedPayloadOnDescriptor(this, sp_dp);
-		auto *payload = static_cast<LimitSharedPayload *>(dsa_get_address(ctx.dsa, sp_dp));
+		auto *payload = static_cast<LimitSharedPayload *>(YaapShmemGetAddress(ctx.dsa, sp_dp));
 		if (payload != nullptr)
-			pg_atomic_init_u64(&payload->claimed_rows, 0);
+			YaapAtomicInit(&payload->claimed_rows, 0);
 	}
 	shared_payload_dp_ = sp_dp;
 }
@@ -47,14 +43,14 @@ ExecLimit::InitializeSharedOperatorState(ExecCtx &ctx)
 std::unique_ptr<OperatorState>
 ExecLimit::GetOperatorState(ExecCtx &ctx)
 {
-	dsa_pointer sp_dp = LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(sp_dp))
+	YaapShmemPtr sp_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!ShmemPtrIsValid(sp_dp))
 		sp_dp = shared_payload_dp_;
-	if (!DsaPointerIsValid(sp_dp) || ctx.dsa == nullptr)
-		YAAP_ERROR("pg_yaap: limit shared payload missing");
-	auto *payload = static_cast<LimitSharedPayload *>(dsa_get_address(ctx.dsa, sp_dp));
+	if (!ShmemPtrIsValid(sp_dp) || ctx.dsa == nullptr)
+		YaapThrowInternalError("pg_yaap: limit shared payload missing");
+	auto *payload = static_cast<LimitSharedPayload *>(YaapShmemGetAddress(ctx.dsa, sp_dp));
 	if (payload == nullptr)
-		YAAP_ERROR("pg_yaap: limit shared payload resolve failed");
+		YaapThrowInternalError("pg_yaap: limit shared payload resolve failed");
 	auto st = MakePgUnique<LimitOperatorState>(ctx.mcxt);
 	st->shared_payload = payload;
 	st->limit_offset = limit_offset_;
@@ -70,7 +66,7 @@ ExecLimit::GetOperatorState(ExecCtx &ctx)
 			break;
 		case LimitMode::PARAM:
 		{
-			Assert(limit_param_slot_ != UINT16_MAX);
+			YAAP_ASSERT(limit_param_slot_ != UINT16_MAX);
 			bool is_null = false;
 			uint64_t val = 0;
 			ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, is_null, val);
@@ -101,7 +97,7 @@ ExecLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &sta
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 	if (op_state.shared_payload == nullptr)
-		YAAP_ERROR("pg_yaap: limit operator state missing shared payload");
+		YaapThrowInternalError("pg_yaap: limit operator state missing shared payload");
 
 	const bool has_limit = op_state.has_limit;
 	const uint64_t limit_count = op_state.limit_count;
@@ -117,14 +113,14 @@ ExecLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &sta
 			: UINT64_MAX)
 		: UINT64_MAX;
 
-	if (has_limit && pg_atomic_read_u64(&op_state.shared_payload->claimed_rows) >= end_target)
+	if (has_limit && YaapAtomicRead(&op_state.shared_payload->claimed_rows) >= end_target)
 	{
 		chunk.reset_lightweight();
 		return OperatorResultType::FINISHED;
 	}
 
-	const uint64_t prev = pg_atomic_fetch_add_u64(
-		&op_state.shared_payload->claimed_rows, static_cast<int64>(in_logical));
+	const uint64_t prev = YaapAtomicFetchAdd(
+		&op_state.shared_payload->claimed_rows, static_cast<int64_t>(in_logical));
 	if (has_limit && prev >= end_target)
 	{
 		chunk.reset_lightweight();
@@ -201,14 +197,14 @@ ExecLimit::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
 	if (ctx.dsa == nullptr)
 		return;
-	dsa_pointer sp_dp = shared_channel() != nullptr
+	YaapShmemPtr sp_dp = shared_channel() != nullptr
 		? LoadSharedPayloadFromDescriptor(this)
 		: shared_payload_dp_;
-	shared_payload_dp_ = InvalidDsaPointer;
-	if (DsaPointerIsValid(sp_dp))
+	shared_payload_dp_ = kInvalidShmemPtr;
+	if (ShmemPtrIsValid(sp_dp))
 	{
-		yaap::postgres::InvokePgCleanupNoThrow([&]() {
-			dsa_free(ctx.dsa, sp_dp);
+		RunCleanupNoThrow([&]() {
+			YaapShmemFree(ctx.dsa, sp_dp);
 		});
 		ClearSharedPayloadOnDescriptor(this);
 	}

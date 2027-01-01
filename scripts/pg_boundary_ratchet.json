@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "host_interfaces": {
+    "HostRuntimeBridge": {
+      "file": "src/core/functions/host_runtime_bridge.hpp",
+      "members": [
+        "virtual ~HostRuntimeBridge() = default",
+        "virtual std::unique_ptr<HostScalarFunction> RebindScalarFunction(const uint8_t *host_payload, uint32_t host_payload_len, const FunctionSignature &signature, const FunctionProperties &properties, void *bind_memory_ctx) const = 0",
+        "virtual int CompareTextCollation(const char *a, uint32_t alen, const char *b, uint32_t blen, uint32_t collation_tag) const",
+        "virtual bool RunSandboxedConstantEval(const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx) > &fn, bool *out_numeric_overflow = nullptr) const"
+      ]
+    },
+    "HostScalarFunction": {
+      "file": "src/core/functions/scalar_function.hpp",
+      "members": [
+        "explicit HostScalarFunction(FunctionProperties props) : props_(props) {}",
+        "virtual ~HostScalarFunction() = default",
+        "virtual void Execute(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program) const = 0",
+        "const FunctionProperties &Properties() const noexcept {}",
+        "FunctionProperties props_"
+      ]
+    },
+    "ChunkAllocatorOps": {
+      "file": "src/core/vector/allocator.hpp",
+      "members": [
+        "void *(*capture_context) () noexcept",
+        "void *(*alloc_aligned) (void *ctx, size_t bytes, size_t alignment, bool zero)",
+        "void(*free_ptr) (void *ctx, void *ptr) noexcept"
+      ]
+    },
+    "StatsProvider": {
+      "file": "src/optimizer/stats_provider.hpp",
+      "members": [
+        "virtual ~StatsProvider() = default",
+        "virtual bool PopulateGetStats(const LogicalGet &get, BaseRelationStats &out_stats) const = 0",
+        "virtual double EstimateComparisonSelectivity(const ColumnStats &column, const BoundConstantExpression *constant, const std::string &op_name) const = 0",
+        "virtual double EstimateCombinedSelectivity(const ColumnStats &column, const std::vector<ColumnFilterConstraint> &constraints) const = 0"
+      ]
+    },
+    "AccessPathProvider": {
+      "file": "src/optimizer/access_path_provider.hpp",
+      "members": [
+        "virtual ~AccessPathProvider() = default",
+        "virtual bool SelectTableAccessPath(const TableAccessPathRequest &request, TableAccessPath &out_path) const {}"
+      ]
+    },
+    "PartitionPruner": {
+      "file": "src/optimizer/partition_pruner.hpp",
+      "members": [
+        "virtual ~PartitionPruner() = default",
+        "virtual std::vector<PartitionLeafSpec> PruneLogicalGet(const LogicalGet &get) const = 0"
+      ]
+    },
+    "HostIndexKeyBindingInfo": {
+      "file": "src/executor/common/exec_host_ops.hpp",
+      "members": [
+        "int16_t strategy_num = 0",
+        "uint32_t subtype_oid = 0",
+        "uint32_t collation_oid = 0",
+        "uint32_t op_func_oid = 0",
+        "uint32_t rhs_type_oid = 0",
+        "int32_t rhs_typmod = -1",
+        "int16_t rhs_typlen = 0",
+        "bool rhs_typbyval = false",
+        "char rhs_typalign = 'i'",
+        "uint32_t array_type_oid = 0"
+      ]
+    },
+    "ExecHostTypeOps": {
+      "file": "src/executor/common/exec_host_ops.hpp",
+      "members": [
+        "void(*trace_log) (const char *msg) noexcept = nullptr",
+        "ColumnCodecSpec(*build_column_codec_spec) (const yaap::core::LogicalType &type, const yaap::core::TypeRegistry &reg) noexcept = nullptr",
+        "uint32_t(*element_oid_for_array_oid) (uint32_t array_oid) = nullptr",
+        "yaap::core::LogicalType(*bind_logical_type_fallback) (uint32_t type_oid, int32_t typmod, yaap::core::PhysicalType storage_phys, bool is_single_byte_char, bool is_decimal) noexcept = nullptr",
+        "bool(*unpack_index_key_binding) (const void *host_key_binding, HostIndexKeyBindingInfo &out_info) noexcept = nullptr",
+        "bool(*encode_index_key_const) (const yaap::core::Value &val, uint32_t rhs_type_oid, int32_t rhs_typmod, int16_t typlen, bool typbyval, const yaap::core::TypeRegistry &reg, bool &out_isnull, uint64_t &out_inline_datum, yaap::core::CoreHostVector<uint8_t> &out_raw_bytes) = nullptr",
+        "int(*compare_text_collation) (const char *a, uint32_t alen, const char *b, uint32_t blen, uint32_t collation_oid) = nullptr",
+        "bool(*window_key_in_range_interval) (uint32_t key_type_oid, int64_t val, int64_t base, const uint8_t interval_bytes[16], bool sub, bool less) = nullptr",
+        "void(*lerp_interval_bytes) (const char lo[16], const char hi[16], double prop, char out[16]) = nullptr",
+        "bool(*eval_varnumeric_stat_agg) (VarNumericAggOp op, yaap::core::PhysicalType input_phys, int16_t input_scale, uint8_t input_flags, const void *const *ptrs, const uint32_t *lens, size_t count, yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr",
+        "void(*add_varnumeric_payloads) (const char *lhs_ptr, uint32_t lhs_len, const char *rhs_ptr, uint32_t rhs_len, yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr",
+        "void(*div_varnumeric_payload_by_count) (const char *sum_ptr, uint32_t sum_len, int64_t count, yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr",
+        "bool(*build_array_1d_bytes) (uint32_t elem_oid, int32_t elem_typmod, yaap::core::PhysicalType elem_phys, int16_t elem_scale, uint8_t elem_flags, const void *const *elem_ptrs, const uint32_t *elem_lens, const uint8_t *elem_nulls, size_t n_elems, yaap::core::CoreHostVector<char> &out_varlena_body) = nullptr"
+      ]
+    },
+    "ExecHostRuntimeOps": {
+      "file": "src/executor/common/exec_host_runtime.hpp",
+      "members": [
+        "YaapMemoryContext(*current_memory_context) () noexcept = nullptr",
+        "YaapMemoryContext(*switch_memory_context) (YaapMemoryContext target) noexcept = nullptr",
+        "bool(*in_transient_scratch_context) () noexcept = nullptr",
+        "void(*adjust_transient_scratch_depth) (int delta) noexcept = nullptr",
+        "void *(*mcxt_alloc) (YaapMemoryContext mcxt, size_t bytes, size_t align, uint32_t flags) = nullptr",
+        "void(*mcxt_free) (void *ptr, bool aligned) noexcept = nullptr",
+        "YaapMemoryContext(*mcxt_create_child) (YaapMemoryContext parent, const char *name, size_t min_size, size_t init_size, size_t max_size) = nullptr",
+        "void(*mcxt_reset) (YaapMemoryContext mcxt) noexcept = nullptr",
+        "void(*mcxt_delete) (YaapMemoryContext mcxt, YaapMemoryContext fallback_if_current) noexcept = nullptr",
+        "YaapShmemPtr(*shmem_alloc) (YaapShmemArea *area, size_t bytes, uint32_t flags) = nullptr",
+        "void(*shmem_free) (YaapShmemArea *area, YaapShmemPtr ptr) noexcept = nullptr",
+        "void *(*shmem_get_address) (YaapShmemArea *area, YaapShmemPtr ptr) noexcept = nullptr",
+        "void(*rwlock_init) (YaapSharedRwLock *lock) noexcept = nullptr",
+        "void(*rwlock_acquire) (YaapSharedRwLock *lock, YaapRwLockMode mode) = nullptr",
+        "bool(*rwlock_try_acquire) (YaapSharedRwLock *lock, YaapRwLockMode mode) = nullptr",
+        "void(*rwlock_release) (YaapSharedRwLock *lock) noexcept = nullptr",
+        "bool(*has_global_budget_registry) () noexcept = nullptr",
+        "bool(*is_under_postmaster) () noexcept = nullptr",
+        "void *(*attach_global_budget_segment) (const char *name, size_t bytes, void(*init_fn) (void *), bool warn_if_local) = nullptr",
+        "void(*log_warning) (const char *msg) noexcept = nullptr",
+        "void(*log_notice) (const char *msg) noexcept = nullptr",
+        "bool(*is_interrupt_pending) () noexcept = nullptr",
+        "void(*check_for_interrupts) () = nullptr",
+        "void(*hold_interrupts) () noexcept = nullptr",
+        "void(*resume_interrupts) () noexcept = nullptr",
+        "pid_t(*current_process_pid) () noexcept = nullptr",
+        "bool(*is_process_alive) (pid_t pid) noexcept = nullptr",
+        "void(*wake_process_by_pid) (pid_t pid) noexcept = nullptr",
+        "void(*reset_local_latch) () noexcept = nullptr",
+        "bool(*wait_local_latch) (long timeout_ms, uint32_t wait_event_id) = nullptr",
+        "int(*open_transient_write_file) (const char *path) noexcept = nullptr",
+        "int(*close_transient_file) (int fd) noexcept = nullptr",
+        "int32_t(*spill_shared_create) (YaapSpillFileSet *fileset, const char *name) = nullptr",
+        "int32_t(*spill_shared_open_read) (YaapSpillFileSet *fileset, const char *name) = nullptr",
+        "void(*spill_shared_delete) (YaapSpillFileSet *fileset, const char *name) = nullptr",
+        "void(*spill_shared_close) (int32_t file_handle) = nullptr",
+        "ssize_t(*spill_shared_pwrite) (int32_t file_handle, const void *buf, size_t bytes, int64_t offset, int *out_errno) = nullptr",
+        "ssize_t(*spill_shared_pread) (int32_t file_handle, void *buf, size_t bytes, int64_t offset, int *out_errno) = nullptr",
+        "bool(*spill_shared_prefetch) (int32_t file_handle, int64_t offset, int64_t bytes) = nullptr",
+        "void *(*spill_local_create) () = nullptr",
+        "void(*spill_local_close) (void *local_handle) = nullptr",
+        "void(*spill_local_tell_and_write) (void *local_handle, const void *hdr, size_t hdr_sz, const void *payload, size_t payload_sz, int32_t *out_fileno, int64_t *out_offset) = nullptr",
+        "void(*spill_local_seek_and_read) (void *local_handle, int32_t fileno, int64_t offset, void *hdr, size_t hdr_sz, void *payload, size_t payload_sz) = nullptr"
+      ]
+    },
+    "EdgeOperatorFactoryOps": {
+      "file": "src/executor/runtime/operator_factory.hpp",
+      "members": [
+        "std::unique_ptr<ExecOperator>(*reconstruct_scan_op) (const OpDescriptor &op, const EdgeOperatorReconstructContext &rctx, ExecCtx &ctx) = nullptr",
+        "std::unique_ptr<ExecOperator>(*reconstruct_sink_op) (const OpDescriptor &op, const EdgeOperatorReconstructContext &rctx, ExecCtx &ctx) = nullptr",
+        "std::unique_ptr<AbstractLeaderOutputSession>(*create_leader_output_session) (YaapMemoryContext mcxt) = nullptr",
+        "YaapShmemPtr(*allocate_output_channel_payload) (YaapShmemArea *dsa) = nullptr",
+        "void(*append_scan_custom_stats) (OpKind kind, YaapShmemArea *dsa, YaapShmemPtr payload_dp, PgString &out) = nullptr"
+      ]
+    }
+  },
+  "opaque_void_header_allowlist": [
+    "src/executor/buffer_manager/yaap_shared_segment_arena.hpp::const void *data = nullptr;",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::const void *payload,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::static void ReadFileExact(int32_t file, void *data, size_t size, int64_t offset);",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::static void WriteFileExact(int32_t file, const void *data, size_t size, int64_t offset);",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *header,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *local_file_ = nullptr;",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *payload,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void WriteBlock(const void *header,",
+    "src/executor/compiler/compiled_expr_cache.hpp::std::vector<const void *> expr_ptrs;",
+    "src/executor/row_store/tuple_data_layout.hpp::void TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes);",
+    "src/executor/runtime/dsm_task_queue.hpp::static DsmTaskQueue *AttachInPlace(void *buffer);",
+    "src/executor/runtime/dsm_task_queue.hpp::static DsmTaskQueue *InitInPlace(void *buffer, uint32_t capacity, uint32_t workers = 1);",
+    "src/executor/runtime/operator_factory.hpp::void AttachOperatorKernels(const void *plan_image_base,",
+    "src/executor/runtime/plan/operator_descriptor.hpp::ResolveArenaLayout(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept",
+    "src/executor/runtime/plan/operator_descriptor.hpp::ResolveArenaSchema(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept",
+    "src/executor/runtime/plan/operator_descriptor.hpp::static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));",
+    "src/executor/runtime/plan/operator_descriptor.hpp::static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));",
+    "src/executor/runtime/plan_publication.hpp::const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,",
+    "src/executor/runtime/plan_publication.hpp::const void *ResolvePlanImageBase(YaapShmemArea *dsa,",
+    "src/executor/runtime/task.hpp::void *poll_leader_arg = nullptr;",
+    "src/executor/runtime/task.hpp::void(*poll_leader_hook) (void *arg) = nullptr;",
+    "src/executor/runtime/task_scheduler.hpp::static void BuildEvents(const void *plan_image_base,",
+    "src/optimizer/access_path.hpp::std::shared_ptr<const void> host_key_binding;",
+    "src/optimizer/stats_provider.hpp::std::shared_ptr<const void> host_column_stats;"
+  ]
+}

@@ -1,22 +1,19 @@
 #pragma once
 
+#include "common/exec_error.hpp"
 #include "common/exec_host_ops.hpp"
-#include "functions/aggregate_function.hpp"
-#include "row_store/tuple_data_ops.hpp"
-#include "row_store/tuple_data_layout.hpp"
+#include "common/exec_host_runtime.hpp"
 #include "common/pipeline_types.hpp"
+#include "common/yaap_atomics.hpp"
+#include "functions/aggregate_function.hpp"
+#include "row_store/tuple_data_layout.hpp"
+#include "row_store/tuple_data_ops.hpp"
 #include "vector/pipeline_chunk.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -30,7 +27,6 @@ ReadInt64At(const uint8_t *row_ptr, uint32_t offset)
 	return value;
 }
 
-
 inline NumericWideInt
 ReadWide128At(const uint8_t *row_ptr, uint32_t offset)
 {
@@ -38,9 +34,6 @@ ReadWide128At(const uint8_t *row_ptr, uint32_t offset)
 	std::memcpy(&value, row_ptr + offset, sizeof(value));
 	return value;
 }
-
-/* One input for the count word of a SUM / AVG state: a finite one is counted,
- * a special one only sets its flag. */
 
 inline int64_t
 ReadChunkSignedInt64(const PipelineChunk &chunk,
@@ -70,11 +63,11 @@ ResolveGenericCallbackAggOrError(const TdcAggregateDesc &agg)
 	const auto *fn = yaap::core::AggregateRegistry::Instance().ResolveByHash(agg.agg_hash);
 	const bool has_update = (fn != nullptr) &&
 		((fn->num_args == 2) ? (fn->update2 != nullptr) : (fn->update != nullptr));
-	if (unlikely(fn == nullptr || !fn->is_generic_callback ||
-				 fn->init_state == nullptr || !has_update ||
-				 fn->combine == nullptr || fn->finalize == nullptr))
-		YAAP_ERROR("pg_yaap: missing generic aggregate callback for hash %llu",
-			 static_cast<unsigned long long>(agg.agg_hash));
+	if (YAAP_UNLIKELY(fn == nullptr || !fn->is_generic_callback ||
+	                  fn->init_state == nullptr || !has_update ||
+	                  fn->combine == nullptr || fn->finalize == nullptr))
+		YaapThrowInternalError("pg_yaap: missing generic aggregate callback for hash %llu",
+		                       static_cast<unsigned long long>(agg.agg_hash));
 	return fn;
 }
 
@@ -85,7 +78,7 @@ ReadGenericCallbackSlotBytes(const PipelineChunk &chunk,
                              yaap::core::PhysicalType phys,
                              uint8_t out_buf[16])
 {
-	Assert(col_idx < kDataChunkMaxSlots);
+	YAAP_ASSERT(col_idx < kDataChunkMaxSlots);
 	if (chunk.is_null(col_idx, row_idx))
 		return true;
 	switch (yaap::core::CanonicalBankType(phys))
@@ -139,8 +132,8 @@ ReadGenericCallbackSlotBytes(const PipelineChunk &chunk,
 			return false;
 		}
 		default:
-			YAAP_ERROR("pg_yaap: unsupported generic aggregate input bank %u",
-				 static_cast<unsigned>(phys));
+			YaapThrowInternalError("pg_yaap: unsupported generic aggregate input bank %u",
+			                       static_cast<unsigned>(phys));
 	}
 	return true;
 }
@@ -149,8 +142,9 @@ inline void
 CheckGenericCallbackAggOverflow(const yaap::core::AggregateFunction *fn,
                                 const uint8_t *state)
 {
-	if (unlikely(fn->has_overflow != nullptr && fn->has_overflow(state)))
-		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow");
+	if (YAAP_UNLIKELY(fn->has_overflow != nullptr && fn->has_overflow(state)))
+		YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
+		               "value out of range: overflow");
 }
 
 inline void
@@ -166,7 +160,6 @@ UpdateGenericCallbackFromChunkSlot(const yaap::core::AggregateFunction *fn,
 	fn->update(state, is_null ? nullptr : buf, is_null);
 	CheckGenericCallbackAggOverflow(fn, state);
 }
-
 
 }  /* namespace tuple_ops_detail */
 }  /* namespace pipeline */

@@ -1,9 +1,5 @@
 #include "row_store/prefix_sort.hpp"
 
-extern "C" {
-#include "postgres.h"
-}
-
 #include <algorithm>
 #include <cstring>
 
