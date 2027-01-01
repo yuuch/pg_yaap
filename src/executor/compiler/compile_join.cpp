@@ -1,5 +1,6 @@
 #include "compiler/compile_join_internal.hpp"
 #include "expression/expression.hpp"
+#include "optimizer/physical/physical_plan_validator.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -971,9 +972,15 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	const PhysicalOperator &build_op = swap_sides ? *join.children[0] : *join.children[1];
 	const PhysicalOperator &probe_op = swap_sides ? *join.children[1] : *join.children[0];
 
-	/* Compile the build/gating side FIRST, then compile the probe side so every
-	 * pipeline created inside the probe subtree can depend on and short-circuit
-	 * when the build side finalizes with 0 rows. */
+	/* Compile the build/gating side first, then compile the probe side.
+	 * Regular cross products gate only the probe MetaPipeline members (which
+	 * already depend on `build_child.pipeline_id`) so independent inner build
+	 * pipelines inside the probe subtree are not serialized behind the cross
+	 * product. When the build side is a true one-time gate
+	 * (`IsPhysicalDummyGateSubtree`, e.g. from OnetimeGateExtraction), gate
+	 * every non-dependent pipeline inside the probe subtree so a false gate
+	 * short-circuits even across inner pipeline breakers (DISTINCT/ORDER). */
+	const bool build_is_dummy_gate = yaap::IsPhysicalDummyGateSubtree(&build_op);
 	CompiledStream build_child;
 	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
@@ -1054,13 +1061,24 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	cp_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
 	lctx.builder->SetSinkPrebuilt(build_child.pipeline_id, cp_desc);
 	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
-	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
+	/* Always gate the probe MetaPipeline members: they already depend on
+	 * `build_child.pipeline_id` via `AddDependency` above, so attaching
+	 * `cp_ch_id` adds zero extra build-to-build serialization. */
+	for (uint32_t mpid : lctx.builder->MetaPipelineMembers(probe_child.pipeline_id))
 	{
-		if (pid == build_child.pipeline_id ||
-		    lctx.builder->DependsOnMeta(build_child.pipeline_id, pid))
-			continue;
-		lctx.builder->AddDependency(pid, build_child.pipeline_id);
-		lctx.builder->AddGateChannel(pid, cp_ch_id);
+		if (mpid != build_child.pipeline_id)
+			lctx.builder->AddGateChannel(mpid, cp_ch_id);
+	}
+	if (build_is_dummy_gate)
+	{
+		for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
+		{
+			if (pid == build_child.pipeline_id ||
+			    lctx.builder->DependsOnMeta(build_child.pipeline_id, pid))
+				continue;
+			lctx.builder->AddDependency(pid, build_child.pipeline_id);
+			lctx.builder->AddGateChannel(pid, cp_ch_id);
+		}
 	}
 	lctx.builder->AppendMidOpPrebuilt(probe_child.pipeline_id, cp_desc);
 

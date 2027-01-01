@@ -1472,6 +1472,12 @@ TraceBindingAlongProbeSpineToScan(PhysicalOperator *root,
 			}
 			auto *rj = static_cast<PhysicalRangeJoin *>(cur);
 			if (require_non_throwing_path) {
+				for (const auto &rp : rj->range_preds) {
+					if (!core::IsGuaranteedNonThrowingExpr(rp.probe_expr, true, false) ||
+					    !core::IsGuaranteedNonThrowingExpr(rp.build_expr, true, false)) {
+						return nullptr;
+					}
+				}
 				for (const Expression *re : rj->residual_filters) {
 					if (!core::IsGuaranteedNonThrowingExpr(re, true, false)) {
 						return nullptr;

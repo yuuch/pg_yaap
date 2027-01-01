@@ -1230,8 +1230,9 @@ def main() -> int:
             extra_gucs=verify_guc,
         )
 
-        # R6-5: Top-N dynamic scan filters (SCAN_BOUND & HASH_AGG_PREFIX) + HashJoin runtime
-        #       filters must NOT bypass throwing 100 / d predicates on rows with higher sort keys
+        # R6-5: Top-N dynamic scan filters (SCAN_BOUND & HASH_AGG_PREFIX) must NOT bypass
+        #       throwing 100 / d predicates on rows with higher sort keys; R6-5C relies on the
+        #       OFFSET 0 barrier so HashJoin runtime filters cannot push past the throwing filter.
         for bad_sql_name, bad_sql in (
             (
                 "R6-5A_topn_scan_bound_must_still_throw_div0",
