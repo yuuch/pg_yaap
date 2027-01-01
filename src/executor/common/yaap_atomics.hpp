@@ -249,6 +249,13 @@ struct YaapSpinLock {
 static_assert(std::atomic<uint8_t>::is_always_lock_free,
               "std::atomic<uint8_t> must be lock-free for shared-memory spinlocks");
 
+inline constexpr uint64_t kYaapDefaultSpinLockTimeoutUs = 60ull * 1000ull * 1000ull;
+inline constexpr uint64_t kYaapCleanupSpinLockTimeoutUs = 1000ull * 1000ull;
+
+void YaapSpinLockAcquireSlow(YaapSpinLock *lock);
+void YaapSpinLockAcquireWithTimeout(YaapSpinLock *lock, uint64_t timeout_us);
+bool YaapSpinLockTryAcquireBounded(YaapSpinLock *lock, uint64_t timeout_us) noexcept;
+
 inline void
 YaapSpinLockInit(YaapSpinLock *lock) noexcept
 {
@@ -256,22 +263,12 @@ YaapSpinLockInit(YaapSpinLock *lock) noexcept
 }
 
 inline void
-YaapSpinLockAcquire(YaapSpinLock *lock) noexcept
+YaapSpinLockAcquire(YaapSpinLock *lock)
 {
+	YAAP_ASSERT(lock != nullptr);
 	if (YAAP_LIKELY(lock->locked.exchange(1u, std::memory_order_acquire) == 0u))
 		return;
-	uint32_t spins = 0;
-	for (;;)
-	{
-		while (lock->locked.load(std::memory_order_relaxed) != 0u)
-		{
-			YaapCpuRelax();
-			if (++spins > 1024u)
-				spins = 1024u;
-		}
-		if (lock->locked.exchange(1u, std::memory_order_acquire) == 0u)
-			return;
-	}
+	YaapSpinLockAcquireSlow(lock);
 }
 
 inline void

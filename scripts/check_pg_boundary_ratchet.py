@@ -326,29 +326,69 @@ def check_manifest_ratchet(root_dir, manifest_path):
             "Missing boundary ratchet manifest: {}".format(manifest_path)
         ]
 
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        baseline = json.load(fh)
-
-    current = build_current_snapshot(root_dir)
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            baseline = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return [
+            "Failed to load boundary ratchet manifest {}: {}".format(
+                manifest_path, exc
+            )
+        ]
+    if not isinstance(baseline, dict):
+        return [
+            "Invalid boundary ratchet manifest {}: expected a JSON object".format(
+                manifest_path
+            )
+        ]
 
     base_ifaces = baseline.get("host_interfaces", {})
-    cur_ifaces = current["host_interfaces"]
-    for type_name, cur_entry in cur_ifaces.items():
-        if type_name not in base_ifaces:
+    if not isinstance(base_ifaces, dict):
+        errors.append(
+            "Invalid boundary ratchet manifest {}: 'host_interfaces' must be a JSON object".format(
+                manifest_path
+            )
+        )
+        base_ifaces = {}
+
+    for type_name, rel_file in LOCKED_HOST_TYPES:
+        abs_file = os.path.join(root_dir, rel_file)
+        try:
+            with open(abs_file, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            cur_members = extract_type_members(text, type_name)
+        except (OSError, RuntimeError) as exc:
             errors.append(
-                "Host interface '{}' ({}) is not recorded in {}".format(
-                    type_name, cur_entry["file"], DEFAULT_MANIFEST_REL
+                "Failed to inspect locked host interface '{}' ({}): {}".format(
+                    type_name, rel_file, exc
                 )
             )
             continue
-        base_members = base_ifaces[type_name].get("members", [])
-        cur_members = cur_entry["members"]
+
+        if type_name not in base_ifaces:
+            errors.append(
+                "Host interface '{}' ({}) is not recorded in {}".format(
+                    type_name, rel_file, DEFAULT_MANIFEST_REL
+                )
+            )
+            continue
+        base_entry = base_ifaces[type_name]
+        if not isinstance(base_entry, dict) or not isinstance(
+            base_entry.get("members", []), list
+        ):
+            errors.append(
+                "Invalid manifest entry for host interface '{}' in {}".format(
+                    type_name, DEFAULT_MANIFEST_REL
+                )
+            )
+            continue
+        base_members = base_entry.get("members", [])
         if base_members != cur_members:
             added = [m for m in cur_members if m not in base_members]
             removed = [m for m in base_members if m not in cur_members]
             msg_lines = [
                 "Host-bridge signature drift in {} ({}):".format(
-                    type_name, cur_entry["file"]
+                    type_name, rel_file
                 )
             ]
             for m in added:
@@ -360,8 +400,21 @@ def check_manifest_ratchet(root_dir, manifest_path):
             )
             errors.append("\n".join(msg_lines))
 
-    base_voids = collections.Counter(baseline.get("opaque_void_header_allowlist", []))
-    cur_voids = collections.Counter(current["opaque_void_header_allowlist"])
+    base_void_list = baseline.get("opaque_void_header_allowlist", [])
+    if not isinstance(base_void_list, list):
+        errors.append(
+            "Invalid boundary ratchet manifest {}: 'opaque_void_header_allowlist' must be a JSON array".format(
+                manifest_path
+            )
+        )
+        base_void_list = []
+    base_voids = collections.Counter(base_void_list)
+    try:
+        cur_voids = collections.Counter(collect_void_handle_entries(root_dir))
+    except OSError as exc:
+        errors.append("Failed to scan standalone headers for opaque void* handles: {}".format(exc))
+        return errors
+
     added_voids = []
     for item, count in sorted(cur_voids.items()):
         extra = count - base_voids.get(item, 0)
@@ -696,38 +749,48 @@ def check_pr_diff_ratchet(root_dir, diff_base):
         )
         cur_manifest_path = os.path.join(root_dir, DEFAULT_MANIFEST_REL)
         if rc_base == 0 and os.path.isfile(cur_manifest_path):
-            base_manifest = json.loads(base_manifest_raw)
-            with open(cur_manifest_path, "r", encoding="utf-8") as fh:
-                cur_manifest = json.load(fh)
-
-            base_ifaces = base_manifest.get("host_interfaces", {})
-            cur_ifaces = cur_manifest.get("host_interfaces", {})
-            for type_name, cur_entry in sorted(cur_ifaces.items()):
-                old_members = set(
-                    base_ifaces.get(type_name, {}).get("members", [])
+            try:
+                base_manifest = json.loads(base_manifest_raw)
+                with open(cur_manifest_path, "r", encoding="utf-8") as fh:
+                    cur_manifest = json.load(fh)
+            except (OSError, ValueError) as exc:
+                expansions.append(
+                    "Failed to parse {} while auditing PR diff ratchet: {}".format(
+                        DEFAULT_MANIFEST_REL, exc
+                    )
                 )
-                for member in cur_entry.get("members", []):
-                    if member not in old_members:
+                base_manifest = None
+                cur_manifest = None
+
+            if isinstance(base_manifest, dict) and isinstance(cur_manifest, dict):
+                base_ifaces = base_manifest.get("host_interfaces", {})
+                cur_ifaces = cur_manifest.get("host_interfaces", {})
+                for type_name, cur_entry in sorted(cur_ifaces.items()):
+                    old_members = set(
+                        base_ifaces.get(type_name, {}).get("members", [])
+                    )
+                    for member in cur_entry.get("members", []):
+                        if member not in old_members:
+                            expansions.append(
+                                "{} expanded host interface {}: + {}".format(
+                                    DEFAULT_MANIFEST_REL, type_name, member
+                                )
+                            )
+
+                old_voids = collections.Counter(
+                    base_manifest.get("opaque_void_header_allowlist", [])
+                )
+                cur_voids = collections.Counter(
+                    cur_manifest.get("opaque_void_header_allowlist", [])
+                )
+                for item, count in sorted(cur_voids.items()):
+                    extra = count - old_voids.get(item, 0)
+                    for _ in range(max(0, extra)):
                         expansions.append(
-                            "{} expanded host interface {}: + {}".format(
-                                DEFAULT_MANIFEST_REL, type_name, member
+                            "{} expanded opaque void* allowlist: + {}".format(
+                                DEFAULT_MANIFEST_REL, item
                             )
                         )
-
-            old_voids = collections.Counter(
-                base_manifest.get("opaque_void_header_allowlist", [])
-            )
-            cur_voids = collections.Counter(
-                cur_manifest.get("opaque_void_header_allowlist", [])
-            )
-            for item, count in sorted(cur_voids.items()):
-                extra = count - old_voids.get(item, 0)
-                for _ in range(max(0, extra)):
-                    expansions.append(
-                        "{} expanded opaque void* allowlist: + {}".format(
-                            DEFAULT_MANIFEST_REL, item
-                        )
-                    )
 
     # 3. Check `src/postgres/binding/` new files and net line growth.
     rc_added, added_files_out, _ = run_git(
@@ -873,24 +936,31 @@ def main(argv=None):
     )
 
     if args.write_baseline:
-        snapshot = build_current_snapshot(root_dir)
-        with open(manifest_path, "w", encoding="utf-8") as fh:
-            json.dump(snapshot, fh, indent=2)
-            fh.write("\n")
+        try:
+            snapshot = build_current_snapshot(root_dir)
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh, indent=2)
+                fh.write("\n")
+        except (OSError, RuntimeError, ValueError) as exc:
+            sys.stderr.write("FAIL: Failed to write boundary ratchet baseline: {}\n".format(exc))
+            return 1
         print("Wrote boundary ratchet baseline to {}".format(manifest_path))
         return 0
 
     hard_errors = []
-    hard_errors.extend(check_manifest_ratchet(root_dir, manifest_path))
-    hard_errors.extend(check_source_invariants(root_dir))
-
-    if args.build_dir:
-        hard_errors.extend(check_archive_symbols(os.path.abspath(args.build_dir)))
-
     expansions = []
     notices = []
-    if args.diff_base:
-        expansions, notices = check_pr_diff_ratchet(root_dir, args.diff_base)
+    try:
+        hard_errors.extend(check_manifest_ratchet(root_dir, manifest_path))
+        hard_errors.extend(check_source_invariants(root_dir))
+
+        if args.build_dir:
+            hard_errors.extend(check_archive_symbols(os.path.abspath(args.build_dir)))
+
+        if args.diff_base:
+            expansions, notices = check_pr_diff_ratchet(root_dir, args.diff_base)
+    except (OSError, RuntimeError, ValueError) as exc:
+        hard_errors.append("Boundary ratchet check failed: {}".format(exc))
 
     write_github_summary(hard_errors, expansions, notices, args.allow_expansion)
 

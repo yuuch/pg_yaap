@@ -1,18 +1,10 @@
 #include "postgres/compat/pg_dsm_compat.h"
 
-#if PG_VERSION_NUM >= 170000
-
-void
-pg_yaap_compat_register_shmem_hooks(void)
-{
-	/* PG 17+ uses GetNamedDSMSegment() directly without shmem hooks. */
-}
-
-#else /* PG_VERSION_NUM < 170000 */
-
 #include "miscadmin.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+
+#if PG_VERSION_NUM < 170000
 #include "storage/shmem.h"
 #include "utils/memutils.h"
 
@@ -36,36 +28,55 @@ typedef struct YaapLegacyShmemRegistry
 	YaapLegacyNamedSlot slots[PG_YAAP_LEGACY_MAX_SLOTS];
 } YaapLegacyShmemRegistry;
 
-static shmem_request_hook_type prev_shmem_request_hook = NULL;
-static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static YaapLegacyShmemRegistry *g_shmem_registry = NULL;
 static YaapLegacyShmemRegistry *g_local_registry = NULL;
+#endif /* PG_VERSION_NUM < 170000 */
+
+static shmem_request_hook_type prev_shmem_request_hook = NULL;
+static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+static int g_executor_lwlock_tranche_id = 0;
 
 static void
-yaap_legacy_shmem_request(void)
+yaap_shmem_request(void)
 {
 	if (prev_shmem_request_hook)
 		prev_shmem_request_hook();
 
+	/* Register a dedicated cluster-wide named LWLock tranche so pg_stat_activity
+	 * wait events distinguish pg_yaap executor locks from ParallelQueryDSA. */
+	RequestNamedLWLockTranche("pg_yaap_executor", 1);
+
+#if PG_VERSION_NUM < 170000
 	RequestAddinShmemSpace(MAXALIGN(sizeof(YaapLegacyShmemRegistry)));
+#endif
 }
 
 static void
-yaap_legacy_shmem_startup(void)
+yaap_shmem_startup(void)
 {
-	bool		found = false;
+	LWLockPadded *tranche;
 
 	if (prev_shmem_startup_hook)
 		prev_shmem_startup_hook();
 
-	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	g_shmem_registry = (YaapLegacyShmemRegistry *)
-		ShmemInitStruct("pg_yaap_legacy_dsm_registry",
-						sizeof(YaapLegacyShmemRegistry),
-						&found);
-	if (!found)
-		memset(g_shmem_registry, 0, sizeof(YaapLegacyShmemRegistry));
-	LWLockRelease(AddinShmemInitLock);
+	tranche = GetNamedLWLockTranche("pg_yaap_executor");
+	if (tranche != NULL)
+		g_executor_lwlock_tranche_id = (int) tranche->lock.tranche;
+
+#if PG_VERSION_NUM < 170000
+	{
+		bool		found = false;
+
+		LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+		g_shmem_registry = (YaapLegacyShmemRegistry *)
+			ShmemInitStruct("pg_yaap_legacy_dsm_registry",
+							sizeof(YaapLegacyShmemRegistry),
+							&found);
+		if (!found)
+			memset(g_shmem_registry, 0, sizeof(YaapLegacyShmemRegistry));
+		LWLockRelease(AddinShmemInitLock);
+	}
+#endif
 }
 
 void
@@ -75,11 +86,19 @@ pg_yaap_compat_register_shmem_hooks(void)
 		return;
 
 	prev_shmem_request_hook = shmem_request_hook;
-	shmem_request_hook = yaap_legacy_shmem_request;
+	shmem_request_hook = yaap_shmem_request;
 
 	prev_shmem_startup_hook = shmem_startup_hook;
-	shmem_startup_hook = yaap_legacy_shmem_startup;
+	shmem_startup_hook = yaap_shmem_startup;
 }
+
+int
+pg_yaap_compat_preloaded_executor_tranche_id(void)
+{
+	return g_executor_lwlock_tranche_id;
+}
+
+#if PG_VERSION_NUM < 170000
 
 bool
 pg_yaap_compat_has_shared_named_dsm_registry(void)
@@ -175,4 +194,4 @@ pg_yaap_compat_get_named_dsm_segment_legacy(const char *name,
 	return lookup_or_create_slot(g_local_registry, name, size, init_callback, found);
 }
 
-#endif /* PG_VERSION_NUM >= 170000 */
+#endif /* PG_VERSION_NUM < 170000 */
