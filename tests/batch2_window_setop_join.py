@@ -10,7 +10,6 @@ PostgreSQL row-for-row.
 """
 import os
 import subprocess
-import sys
 
 PSQL = os.environ.get('PSQL', 'psql')
 PGHOST = os.environ.get('PGHOST', '/tmp')
