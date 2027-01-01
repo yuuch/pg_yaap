@@ -136,7 +136,7 @@ jobs:
             sleep 30
           done
           docker run --detach --name "$CONTAINER" \
-            --shm-size=1g \
+            --shm-size=2g \
             -v "$PWD":/pg_yaap \
             -w /pg_yaap \
             -e PG_MAJOR \
@@ -233,7 +233,7 @@ jobs:
             --expect-static-llvm
           EOF
 
-      - name: Verify tarball installation and PostgreSQL ${{ matrix.pg_major }} smoke test
+      - name: Verify tarball installation and run PostgreSQL ${{ matrix.pg_major }} full test suite
         run: |
           docker exec -i "$CONTAINER" bash -s <<'EOF'
           set -euxo pipefail
@@ -250,10 +250,13 @@ jobs:
 
           PKGLIBDIR=$("${PG_CONFIG}" --pkglibdir)
           useradd --create-home pgtest || true
+          runuser -u pgtest -- git config --global --add safe.directory '*'
 
           PGDATA="/home/pgtest/data"
           PGLOG="/home/pgtest/postgres.log"
-          rm -rf "$PGDATA" "$PGLOG"
+          YAAP_TEST_OUTPUT="/home/pgtest/yaap-test-output"
+          rm -rf "$PGDATA" "$PGLOG" "$YAAP_TEST_OUTPUT"
+          runuser -u pgtest -- mkdir -p "$YAAP_TEST_OUTPUT"
           runuser -u pgtest -- "${PGBIN}/initdb" -D "$PGDATA" -U postgres -A trust -E UTF8 --no-locale
 
           cleanup() {
@@ -266,12 +269,16 @@ jobs:
           }
           trap cleanup EXIT
 
+          # Phase 1: LOAD 'pg_yaap' (no shared_preload_libraries) + full CI Python test suite
           runuser -u pgtest -- "${PGBIN}/pg_ctl" -D "$PGDATA" -l "$PGLOG" -w start -o \
-            "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4"
+            "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12 -c pg_yaap.verify_optimizer=on"
 
           export PATH="${PGBIN}:${PATH}"
           export PSQL="${PGBIN}/psql"
+          export PG_CONFIG="${PG_CONFIG}"
+          export PG_BIN="${PGBIN}"
           export YAAP_LIBRARY="${PKGLIBDIR}/pg_yaap.so"
+          export YAAP_TEST_OUTPUT="${YAAP_TEST_OUTPUT}"
           export PGHOST=/tmp
           export PGPORT=55432
           export PGUSER=postgres
@@ -282,7 +289,7 @@ jobs:
           GOT_VERSION=$(psql -q -v ON_ERROR_STOP=1 -At -c "SELECT yaap_version();")
           echo "Embedded yaap_version(): ${GOT_VERSION}"
           test "$GOT_VERSION" = "${VERSION}"
-          /usr/local/bin/python3-manylinux tests/jit_provider.py
+
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE release_smoke (k int, v bigint); INSERT INTO release_smoke SELECT g % 10, g FROM generate_series(1, 10000) g;"
           RESULT=$(psql -q -v ON_ERROR_STOP=1 -At \
             -c "LOAD 'pg_yaap';" \
@@ -290,6 +297,29 @@ jobs:
             -c "SELECT count(*), sum(v) FROM release_smoke WHERE k < 5;")
           echo "Smoke query result: ${RESULT}"
           test "$RESULT" = "5000|24995000"
+          psql -v ON_ERROR_STOP=1 -c "DROP TABLE release_smoke;"
+
+          # Run full CI Python suite (unit + jit_provider + 28 integration suites + rq-smoke) as pgtest
+          # so scripts that spawn temporary PG clusters (initdb/pg_ctl) or compile bgworker probes work cleanly.
+          runuser -u pgtest -- env \
+            "HOME=/home/pgtest" \
+            "PATH=${PATH}" \
+            "PSQL=${PSQL}" \
+            "PG_CONFIG=${PG_CONFIG}" \
+            "PG_BIN=${PG_BIN}" \
+            "YAAP_LIBRARY=${YAAP_LIBRARY}" \
+            "YAAP_TEST_OUTPUT=${YAAP_TEST_OUTPUT}" \
+            "PGHOST=${PGHOST}" \
+            "PGPORT=${PGPORT}" \
+            "PGUSER=${PGUSER}" \
+            "PGDATABASE=${PGDATABASE}" \
+            /usr/local/bin/python3-manylinux scripts/run_integration_tests.py --suite full
+
+          # Phase 2: shared_preload_libraries = 'pg_yaap' smoke (exercises shmem registry & global budget)
+          runuser -u pgtest -- "${PGBIN}/pg_ctl" -D "$PGDATA" -m fast stop
+          runuser -u pgtest -- "${PGBIN}/pg_ctl" -D "$PGDATA" -l "$PGLOG" -w start -o \
+            "-p 55432 -k /tmp -c listen_addresses='' -c shared_preload_libraries='pg_yaap' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4 -c pg_yaap.global_memory_limit='64MB'"
+          psql -v ON_ERROR_STOP=1 -c "SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; SET pg_yaap.parallel_max_workers = 4; CREATE TABLE spl_t AS SELECT generate_series(1, 10000) AS id, (generate_series(1, 10000) % 10) AS g; ANALYZE spl_t; SELECT g, count(*), sum(id) FROM spl_t GROUP BY g ORDER BY g;"
           EOF
 
       - name: Upload architecture artifact
