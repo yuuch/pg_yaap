@@ -131,14 +131,41 @@
         "void(*spill_local_tell_and_write) (void *local_handle, const void *hdr, size_t hdr_sz, const void *payload, size_t payload_sz, int32_t *out_fileno, int64_t *out_offset) = nullptr",
         "void(*spill_local_seek_and_read) (void *local_handle, int32_t fileno, int64_t offset, void *hdr, size_t hdr_sz, void *payload, size_t payload_sz) = nullptr"
       ]
+    },
+    "EdgeOperatorFactoryOps": {
+      "file": "src/executor/runtime/operator_factory.hpp",
+      "members": [
+        "std::unique_ptr<ExecOperator>(*reconstruct_scan_op) (const OpDescriptor &op, const EdgeOperatorReconstructContext &rctx, ExecCtx &ctx) = nullptr",
+        "std::unique_ptr<ExecOperator>(*reconstruct_sink_op) (const OpDescriptor &op, const EdgeOperatorReconstructContext &rctx, ExecCtx &ctx) = nullptr",
+        "std::unique_ptr<AbstractLeaderOutputSession>(*create_leader_output_session) (YaapMemoryContext mcxt) = nullptr",
+        "YaapShmemPtr(*allocate_output_channel_payload) (YaapShmemArea *dsa) = nullptr",
+        "void(*append_scan_custom_stats) (OpKind kind, YaapShmemArea *dsa, YaapShmemPtr payload_dp, PgString &out) = nullptr"
+      ]
     }
   },
   "opaque_void_header_allowlist": [
+    "src/executor/buffer_manager/yaap_shared_segment_arena.hpp::const void *data = nullptr;",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::const void *payload,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::static void ReadFileExact(int32_t file, void *data, size_t size, int64_t offset);",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::static void WriteFileExact(int32_t file, const void *data, size_t size, int64_t offset);",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *header,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *local_file_ = nullptr;",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void *payload,",
+    "src/executor/buffer_manager/yaap_spill_store.hpp::void WriteBlock(const void *header,",
     "src/executor/compiler/compiled_expr_cache.hpp::std::vector<const void *> expr_ptrs;",
+    "src/executor/row_store/tuple_data_layout.hpp::void TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes);",
+    "src/executor/runtime/dsm_task_queue.hpp::static DsmTaskQueue *AttachInPlace(void *buffer);",
+    "src/executor/runtime/dsm_task_queue.hpp::static DsmTaskQueue *InitInPlace(void *buffer, uint32_t capacity, uint32_t workers = 1);",
+    "src/executor/runtime/operator_factory.hpp::void AttachOperatorKernels(const void *plan_image_base,",
     "src/executor/runtime/plan/operator_descriptor.hpp::ResolveArenaLayout(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept",
     "src/executor/runtime/plan/operator_descriptor.hpp::ResolveArenaSchema(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept",
     "src/executor/runtime/plan/operator_descriptor.hpp::static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));",
     "src/executor/runtime/plan/operator_descriptor.hpp::static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));",
+    "src/executor/runtime/plan_publication.hpp::const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,",
+    "src/executor/runtime/plan_publication.hpp::const void *ResolvePlanImageBase(YaapShmemArea *dsa,",
+    "src/executor/runtime/task.hpp::void *poll_leader_arg = nullptr;",
+    "src/executor/runtime/task.hpp::void(*poll_leader_hook) (void *arg) = nullptr;",
+    "src/executor/runtime/task_scheduler.hpp::static void BuildEvents(const void *plan_image_base,",
     "src/optimizer/access_path.hpp::std::shared_ptr<const void> host_key_binding;",
     "src/optimizer/stats_provider.hpp::std::shared_ptr<const void> host_column_stats;"
   ]

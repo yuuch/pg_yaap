@@ -18,13 +18,26 @@
 #include <unordered_map>
 #include <vector>
 
-struct MemoryContextData {
-	MemoryContextData  *parent = nullptr;
-	std::mutex          mu;
-	std::vector<void *> owned_blocks;
+namespace pg_yaap {
+
+namespace {
+
+/*
+ * Keep standalone implementations inside an anonymous namespace rather than
+ * defining global `struct MemoryContextData`, `struct dsa_area`, or
+ * `struct SharedFileSet` bodies. In full PostgreSQL builds, `pg_yaap` links
+ * `libyaap_executor_storage.a` alongside TUs that include PostgreSQL's real
+ * `memnodes.h` and `sharedfileset.h`, so leaving the global forward-declared
+ * tags incomplete here preserves strict C++ ODR compliance (including `-flto`).
+ */
+struct StandaloneMemoryContext {
+	StandaloneMemoryContext              *parent = nullptr;
+	std::mutex                            mu;
+	std::vector<void *>                   owned_blocks;
+	std::vector<StandaloneMemoryContext *> children;
 };
 
-struct dsa_area {
+struct StandaloneShmemArea {
 	size_t max_bytes = 0;
 	size_t used_bytes = 0;
 	uint64_t next_id = 1;
@@ -36,21 +49,54 @@ struct dsa_area {
 	std::unordered_map<uint64_t, Block> blocks;
 };
 
-struct SharedFileSet {
+struct StandaloneSpillFileSet {
 	std::string dir_path;
 };
 
-namespace pg_yaap {
+StandaloneMemoryContext *
+AsStandaloneMcxt(YaapMemoryContext mcxt) noexcept
+{
+	return reinterpret_cast<StandaloneMemoryContext *>(mcxt);
+}
 
-namespace {
+YaapMemoryContext
+AsYaapMcxt(StandaloneMemoryContext *ctx) noexcept
+{
+	return reinterpret_cast<YaapMemoryContext>(ctx);
+}
+
+StandaloneShmemArea *
+AsStandaloneShmem(YaapShmemArea *area) noexcept
+{
+	return reinterpret_cast<StandaloneShmemArea *>(area);
+}
+
+YaapShmemArea *
+AsYaapShmem(StandaloneShmemArea *area) noexcept
+{
+	return reinterpret_cast<YaapShmemArea *>(area);
+}
+
+StandaloneSpillFileSet *
+AsStandaloneSpillFs(YaapSpillFileSet *fs) noexcept
+{
+	return reinterpret_cast<StandaloneSpillFileSet *>(fs);
+}
+
+YaapSpillFileSet *
+AsYaapSpillFs(StandaloneSpillFileSet *fs) noexcept
+{
+	return reinterpret_cast<YaapSpillFileSet *>(fs);
+}
 
 thread_local YaapMemoryContext g_tl_current_mcxt = nullptr;
 thread_local int g_tl_scratch_depth = 0;
 thread_local uint32_t g_tl_interrupt_holdoff = 0;
 
 struct StandaloneAllocHeader {
-	void              *raw_base = nullptr;
-	MemoryContextData *owner = nullptr;
+	void                    *raw_base = nullptr;
+	StandaloneMemoryContext *owner = nullptr;
+	size_t                   owner_slot = 0;
 };
 
 YaapMemoryContext
@@ -108,14 +154,17 @@ StandaloneMcxtAlloc(YaapMemoryContext mcxt, size_t bytes, size_t align, uint32_t
 	const uintptr_t aligned_addr = (raw_addr + (eff_align - 1u)) & ~(eff_align - 1u);
 	void *user_ptr = reinterpret_cast<void *>(aligned_addr);
 	auto *hdr = reinterpret_cast<StandaloneAllocHeader *>(aligned_addr) - 1;
-	YaapMemoryContext owner = (mcxt != nullptr) ? mcxt : g_tl_current_mcxt;
+	StandaloneMemoryContext *owner = AsStandaloneMcxt(
+		(mcxt != nullptr) ? mcxt : g_tl_current_mcxt);
 	hdr->raw_base = raw;
 	hdr->owner = owner;
+	hdr->owner_slot = 0;
 	if ((flags & kHostAllocZero) != 0)
 		std::memset(user_ptr, 0, req_bytes);
 	if (owner != nullptr)
 	{
 		std::lock_guard<std::mutex> lk(owner->mu);
+		hdr->owner_slot = owner->owned_blocks.size();
 		owner->owned_blocks.push_back(user_ptr);
 	}
 	return user_ptr;
@@ -131,14 +180,13 @@ StandaloneMcxtFree(void *ptr, bool /*aligned*/) noexcept
 	{
 		std::lock_guard<std::mutex> lk(hdr->owner->mu);
 		auto &vec = hdr->owner->owned_blocks;
-		for (size_t i = vec.size(); i > 0; --i)
+		const size_t idx = hdr->owner_slot;
+		if (idx < vec.size() && vec[idx] == ptr)
 		{
-			if (vec[i - 1] == ptr)
-			{
-				vec[i - 1] = vec.back();
-				vec.pop_back();
-				break;
-			}
+			void *tail = vec.back();
+			vec[idx] = tail;
+			(static_cast<StandaloneAllocHeader *>(tail) - 1)->owner_slot = idx;
+			vec.pop_back();
 		}
 	}
 	std::free(hdr->raw_base);
@@ -151,9 +199,16 @@ StandaloneMcxtCreateChild(YaapMemoryContext parent,
                           size_t /*init_size*/,
                           size_t /*max_size*/)
 {
-	auto *ctx = new MemoryContextData();
-	ctx->parent = (parent != nullptr) ? parent : g_tl_current_mcxt;
-	return ctx;
+	StandaloneMemoryContext *parent_ctx = AsStandaloneMcxt(
+		(parent != nullptr) ? parent : g_tl_current_mcxt);
+	auto *ctx = new StandaloneMemoryContext();
+	ctx->parent = parent_ctx;
+	if (parent_ctx != nullptr)
+	{
+		std::lock_guard<std::mutex> lk(parent_ctx->mu);
+		parent_ctx->children.push_back(ctx);
+	}
+	return AsYaapMcxt(ctx);
 }
 
 void
@@ -161,10 +216,11 @@ StandaloneMcxtReset(YaapMemoryContext mcxt) noexcept
 {
 	if (mcxt == nullptr)
 		return;
+	auto *ctx = AsStandaloneMcxt(mcxt);
 	std::vector<void *> blocks;
 	{
-		std::lock_guard<std::mutex> lk(mcxt->mu);
-		blocks.swap(mcxt->owned_blocks);
+		std::lock_guard<std::mutex> lk(ctx->mu);
+		blocks.swap(ctx->owned_blocks);
 	}
 	for (void *user_ptr : blocks)
 	{
@@ -174,19 +230,59 @@ StandaloneMcxtReset(YaapMemoryContext mcxt) noexcept
 }
 
 void
+StandaloneDeleteSubtree(StandaloneMemoryContext *ctx,
+                        bool detach_from_parent,
+                        YaapMemoryContext fallback_target) noexcept
+{
+	if (ctx == nullptr)
+		return;
+	if (g_tl_current_mcxt == AsYaapMcxt(ctx))
+		g_tl_current_mcxt = fallback_target;
+	if (detach_from_parent && ctx->parent != nullptr)
+	{
+		std::lock_guard<std::mutex> lk(ctx->parent->mu);
+		auto &siblings = ctx->parent->children;
+		for (size_t i = siblings.size(); i > 0; --i)
+		{
+			if (siblings[i - 1] == ctx)
+			{
+				siblings[i - 1] = siblings.back();
+				siblings.pop_back();
+				break;
+			}
+		}
+		ctx->parent = nullptr;
+	}
+	std::vector<StandaloneMemoryContext *> kids;
+	{
+		std::lock_guard<std::mutex> lk(ctx->mu);
+		kids.swap(ctx->children);
+	}
+	for (StandaloneMemoryContext *child : kids)
+	{
+		child->parent = nullptr;
+		StandaloneDeleteSubtree(child, /*detach_from_parent=*/false, fallback_target);
+	}
+	StandaloneMcxtReset(AsYaapMcxt(ctx));
+	delete ctx;
+}
+
+void
 StandaloneMcxtDelete(YaapMemoryContext mcxt, YaapMemoryContext fallback_if_current) noexcept
 {
 	if (mcxt == nullptr)
 		return;
-	if (g_tl_current_mcxt == mcxt)
-		g_tl_current_mcxt = (fallback_if_current != nullptr) ? fallback_if_current : mcxt->parent;
-	StandaloneMcxtReset(mcxt);
-	delete mcxt;
+	auto *ctx = AsStandaloneMcxt(mcxt);
+	const YaapMemoryContext fallback_target = (fallback_if_current != nullptr)
+		? fallback_if_current
+		: AsYaapMcxt(ctx->parent);
+	StandaloneDeleteSubtree(ctx, /*detach_from_parent=*/true, fallback_target);
 }
 
 YaapShmemPtr
-StandaloneShmemAlloc(YaapShmemArea *area, size_t bytes, uint32_t flags)
+StandaloneShmemAlloc(YaapShmemArea *raw_area, size_t bytes, uint32_t flags)
 {
+	auto *area = AsStandaloneShmem(raw_area);
 	if (area == nullptr)
 	{
 		if ((flags & kShmemAllocNoOom) != 0)
@@ -218,14 +314,15 @@ StandaloneShmemAlloc(YaapShmemArea *area, size_t bytes, uint32_t flags)
 	if ((flags & kShmemAllocZero) != 0)
 		std::memset(ptr, 0, req);
 	const uint64_t id = area->next_id++;
-	area->blocks[id] = dsa_area::Block{ptr, req};
+	area->blocks[id] = StandaloneShmemArea::Block{ptr, req};
 	area->used_bytes += req;
 	return id;
 }
 
 void
-StandaloneShmemFree(YaapShmemArea *area, YaapShmemPtr dp) noexcept
+StandaloneShmemFree(YaapShmemArea *raw_area, YaapShmemPtr dp) noexcept
 {
+	auto *area = AsStandaloneShmem(raw_area);
 	if (area == nullptr || !ShmemPtrIsValid(dp))
 		return;
 	void *to_free = nullptr;
@@ -245,8 +342,9 @@ StandaloneShmemFree(YaapShmemArea *area, YaapShmemPtr dp) noexcept
 }
 
 void *
-StandaloneShmemGetAddress(YaapShmemArea *area, YaapShmemPtr dp) noexcept
+StandaloneShmemGetAddress(YaapShmemArea *raw_area, YaapShmemPtr dp) noexcept
 {
+	auto *area = AsStandaloneShmem(raw_area);
 	if (area == nullptr || !ShmemPtrIsValid(dp))
 		return nullptr;
 	std::lock_guard<std::mutex> lk(area->mu);
@@ -416,8 +514,9 @@ StandaloneCloseTransientFile(int fd) noexcept
 /* Standalone POSIX spill file implementation for PG-free unit tests.
  * Uses handle = fd + 1 so valid POSIX fd >= 0 maps to handle > 0. */
 int32_t
-StandaloneSpillSharedCreate(YaapSpillFileSet *fileset, const char *name)
+StandaloneSpillSharedCreate(YaapSpillFileSet *raw_fs, const char *name)
 {
+	auto *fileset = AsStandaloneSpillFs(raw_fs);
 	if (fileset == nullptr || name == nullptr || name[0] == '\0')
 		return -1;
 	const std::string path = fileset->dir_path + "/" + name;
@@ -426,8 +525,9 @@ StandaloneSpillSharedCreate(YaapSpillFileSet *fileset, const char *name)
 }
 
 int32_t
-StandaloneSpillSharedOpenRead(YaapSpillFileSet *fileset, const char *name)
+StandaloneSpillSharedOpenRead(YaapSpillFileSet *raw_fs, const char *name)
 {
+	auto *fileset = AsStandaloneSpillFs(raw_fs);
 	if (fileset == nullptr || name == nullptr || name[0] == '\0')
 		return -1;
 	const std::string path = fileset->dir_path + "/" + name;
@@ -436,8 +536,9 @@ StandaloneSpillSharedOpenRead(YaapSpillFileSet *fileset, const char *name)
 }
 
 void
-StandaloneSpillSharedDelete(YaapSpillFileSet *fileset, const char *name)
+StandaloneSpillSharedDelete(YaapSpillFileSet *raw_fs, const char *name)
 {
+	auto *fileset = AsStandaloneSpillFs(raw_fs);
 	if (fileset == nullptr || name == nullptr || name[0] == '\0')
 		return;
 	const std::string path = fileset->dir_path + "/" + name;
@@ -605,7 +706,7 @@ StandaloneSpillLocalSeekAndRead(void *local_handle,
 		StandalonePreadExact(lf->fd, payload, payload_sz, offset + static_cast<int64_t>(hdr_sz));
 }
 
-ExecHostRuntimeOps
+constexpr ExecHostRuntimeOps
 MakeDefaultOps() noexcept
 {
 	ExecHostRuntimeOps ops{};
@@ -660,26 +761,15 @@ MakeDefaultOps() noexcept
 	return ops;
 }
 
-ExecHostRuntimeOps &
-MutableRuntimeOpsStorage() noexcept
-{
-	static ExecHostRuntimeOps s_ops = MakeDefaultOps();
-	return s_ops;
-}
-
 }  // namespace
+
+constinit ExecHostRuntimeOps g_exec_host_runtime_ops = MakeDefaultOps();
 
 const ExecHostRuntimeOps &
 DefaultExecHostRuntimeOps() noexcept
 {
-	static const ExecHostRuntimeOps kDefault = MakeDefaultOps();
+	static constexpr ExecHostRuntimeOps kDefault = MakeDefaultOps();
 	return kDefault;
-}
-
-const ExecHostRuntimeOps &
-GetExecHostRuntimeOps() noexcept
-{
-	return MutableRuntimeOpsStorage();
 }
 
 void
@@ -733,20 +823,21 @@ RegisterExecHostRuntimeOps(const ExecHostRuntimeOps &ops) noexcept
 	YAAP_MERGE_OP(spill_local_tell_and_write);
 	YAAP_MERGE_OP(spill_local_seek_and_read);
 #undef YAAP_MERGE_OP
-	MutableRuntimeOpsStorage() = merged;
+	g_exec_host_runtime_ops = merged;
 }
 
 YaapShmemArea *
 CreateStandaloneTestShmemArea(size_t max_bytes)
 {
-	auto *area = new dsa_area();
+	auto *area = new StandaloneShmemArea();
 	area->max_bytes = max_bytes;
-	return area;
+	return AsYaapShmem(area);
 }
 
 void
-DestroyStandaloneTestShmemArea(YaapShmemArea *area) noexcept
+DestroyStandaloneTestShmemArea(YaapShmemArea *raw_area) noexcept
 {
+	auto *area = AsStandaloneShmem(raw_area);
 	if (area == nullptr)
 		return;
 	for (auto &kv : area->blocks)
@@ -758,16 +849,16 @@ DestroyStandaloneTestShmemArea(YaapShmemArea *area) noexcept
 YaapSpillFileSet *
 CreateStandaloneTestSpillFileSet(const char *dir_path)
 {
-	auto *fs = new SharedFileSet();
+	auto *fs = new StandaloneSpillFileSet();
 	fs->dir_path = dir_path != nullptr ? dir_path : "/tmp";
 	(void) ::mkdir(fs->dir_path.c_str(), 0700);
-	return fs;
+	return AsYaapSpillFs(fs);
 }
 
 void
-DestroyStandaloneTestSpillFileSet(YaapSpillFileSet *fileset) noexcept
+DestroyStandaloneTestSpillFileSet(YaapSpillFileSet *raw_fs) noexcept
 {
-	delete fileset;
+	delete AsStandaloneSpillFs(raw_fs);
 }
 
 }  // namespace pg_yaap

@@ -108,6 +108,26 @@ class PgBoundaryRatchetUnitTests(unittest.TestCase):
             self.assertIn("ExecHostTypeOps", errs[0])
             self.assertIn("pg_secret_backdoor", errs[0])
 
+    def test_detects_added_edge_operator_factory_ops_callback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._create_fixture_repo(root)
+            fac_hdr = root / "src/executor/runtime/operator_factory.hpp"
+            txt = fac_hdr.read_text(encoding="utf-8")
+            txt = txt.replace(
+                "YaapShmemPtr (*allocate_output_channel_payload)(YaapShmemArea *dsa) = nullptr;",
+                "YaapShmemPtr (*allocate_output_channel_payload)(YaapShmemArea *dsa) = nullptr;\n"
+                "\tvoid (*smuggled_pg_hook)(int oid) = nullptr;",
+            )
+            fac_hdr.write_text(txt, encoding="utf-8")
+
+            errs = RATCHET.check_manifest_ratchet(
+                str(root), str(root / "scripts/pg_boundary_ratchet.json")
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("EdgeOperatorFactoryOps", errs[0])
+            self.assertIn("smuggled_pg_hook", errs[0])
+
     def test_detects_smuggled_void_pointer_in_optimizer_header(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

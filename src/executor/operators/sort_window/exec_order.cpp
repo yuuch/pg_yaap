@@ -1800,7 +1800,8 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	/* Skip remaining OFFSET rows */
 	while (local.seen_rows < global.limit_offset)
 	{
-		YaapCheckForInterrupts();
+		if ((local.seen_rows & 63u) == 0)
+			YaapCheckForInterrupts();
 		const TupleDataCollection *tdc = nullptr;
 		const uint8_t *row = nullptr;
 		if (!peek_next(tdc, row))
@@ -1816,7 +1817,8 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	/* Emit up to one chunk of ordered rows */
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 	{
-		YaapCheckForInterrupts();
+		if ((out.count & 63u) == 0)
+			YaapCheckForInterrupts();
 		if (global.limit_mode == OrderLimitMode::EXACT &&
 		    local.emitted_rows >= global.limit_count)
 		{

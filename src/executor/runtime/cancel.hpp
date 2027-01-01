@@ -28,7 +28,7 @@ PipelineCancelRequested(ExecCtx &ctx)
 		return true;
 	/* Process liveness checks may acquire a global process-table lock on the host;
 	 * probe periodically per worker process instead of on every chunk/row check. */
-	static uint32_t s_leader_liveness_tick = 0;
+	thread_local uint32_t s_leader_liveness_tick = 0;
 	if (ctx.control != nullptr &&
 	    (++s_leader_liveness_tick & 1023u) == 0 &&
 	    LatchShutdownIfLeaderDead(ctx.control))

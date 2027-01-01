@@ -115,6 +115,9 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 
 	Datum d = 0;
 	bool isnull = false;
+	const uint8_t *raw_ptr = nullptr;
+	size_t raw_len = 0;
+	struct varlena *detoasted_to_free = nullptr;
 	const bool ok = yaap::postgres::InvokePgKernelCall([&]() -> bool {
 		if (!yaap::postgres::PgEdgeCodec::ValueToDatum(
 				val, static_cast<Oid>(rhs_type_oid), rhs_typmod, reg, d, isnull))
@@ -126,8 +129,8 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 			return false;
 		if (typlen > 0)
 		{
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-			                     reinterpret_cast<const uint8_t *>(ptr) + typlen);
+			raw_ptr = reinterpret_cast<const uint8_t *>(ptr);
+			raw_len = static_cast<size_t>(typlen);
 			return true;
 		}
 		if (typlen == -1)
@@ -136,24 +139,25 @@ HostEncodeIndexKeyConst(const yaap::core::Value &val,
 			struct varlena *detoasted = VARATT_IS_EXTERNAL(vl)
 				? pg_detoast_datum(const_cast<struct varlena *>(vl))
 				: const_cast<struct varlena *>(vl);
-			const size_t vlen = VARSIZE_ANY(detoasted);
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(detoasted),
-			                     reinterpret_cast<const uint8_t *>(detoasted) + vlen);
 			if (detoasted != vl)
-				pfree(detoasted);
+				detoasted_to_free = detoasted;
+			raw_ptr = reinterpret_cast<const uint8_t *>(detoasted);
+			raw_len = VARSIZE_ANY(detoasted);
 			return true;
 		}
 		if (typlen == -2)
 		{
-			const size_t slen = std::strlen(ptr) + 1;
-			out_raw_bytes.assign(reinterpret_cast<const uint8_t *>(ptr),
-			                     reinterpret_cast<const uint8_t *>(ptr) + slen);
+			raw_ptr = reinterpret_cast<const uint8_t *>(ptr);
+			raw_len = std::strlen(ptr) + 1;
 			return true;
 		}
 		return false;
 	});
+	yaap::postgres::ScopedPallocPtr<struct varlena> detoast_guard(detoasted_to_free);
 	if (!ok)
 		return false;
+	if (!isnull && !typbyval && raw_ptr != nullptr && raw_len > 0)
+		out_raw_bytes.assign(raw_ptr, raw_ptr + raw_len);
 	out_isnull = isnull;
 	if (!isnull && typbyval)
 		out_inline_datum = static_cast<uint64_t>(d);

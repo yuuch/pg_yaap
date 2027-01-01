@@ -621,6 +621,45 @@ TestStandaloneBufferSpillAndAggregateHashTable()
 	DestroyStandaloneTestShmemArea(shmem);
 }
 
+static void
+TestStandaloneMemoryContextHierarchyAndFifoFree()
+{
+	const auto &ops = GetExecHostRuntimeOps();
+	ScopedHostMemoryContext parent =
+		ScopedHostMemoryContext::Create(nullptr, "parent_ctx");
+	assert(parent.get() != nullptr);
+
+	/* FIFO & interleaved free exercising O(1) swap-with-tail slot updates. */
+	std::vector<void *> ptrs;
+	for (size_t i = 0; i < 64; ++i)
+	{
+		void *p = YaapMcxtAllocZero(parent.get(), 32 + i * 8);
+		assert(p != nullptr);
+		std::memset(p, static_cast<int>(i & 0x7F), 32 + i * 8);
+		ptrs.push_back(p);
+	}
+	for (size_t i = 0; i < 64; i += 2)
+		YaapMcxtFree(ptrs[i]);
+	for (size_t i = 1; i < 64; i += 2)
+		YaapMcxtFree(ptrs[i]);
+
+	/* Raw child + grandchild contexts switched active must cascade-clean and
+	 * restore current_memory_context when the ancestor parent is deleted. */
+	const YaapMemoryContext prev_cur = YaapCurrentMemoryContext();
+	YaapMemoryContext child = ops.mcxt_create_child(
+		parent.get(), "raw_child", 0, 1024, 8192);
+	YaapMemoryContext grandchild = ops.mcxt_create_child(
+		child, "raw_grandchild", 0, 1024, 8192);
+	assert(child != nullptr && grandchild != nullptr);
+	(void) YaapMcxtAlloc(child, 256);
+	(void) YaapMcxtAlloc(grandchild, 512);
+	(void) YaapSwitchMemoryContext(grandchild);
+	assert(YaapCurrentMemoryContext() == grandchild);
+
+	parent.Reset(prev_cur);
+	assert(YaapCurrentMemoryContext() == prev_cur);
+}
+
 }  // namespace
 
 int
@@ -632,6 +671,7 @@ main()
 	TestPlanDescriptorInvariants();
 	TestDsaSafeAllocBounds();
 	TestStandaloneBufferSpillAndAggregateHashTable();
+	TestStandaloneMemoryContextHierarchyAndFifoFree();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

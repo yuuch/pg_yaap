@@ -9,10 +9,12 @@ Enforces four physical / structural defenses that complement
   1. Frozen Host-Bridge Signature Ratchet (`scripts/pg_boundary_ratchet.json`):
      locks member declarations on `HostRuntimeBridge`, `HostScalarFunction`,
      `ChunkAllocatorOps`, `StatsProvider`, `AccessPathProvider`,
-     `PartitionPruner`, `HostIndexKeyBindingInfo`, and `ExecHostTypeOps`.
+     `PartitionPruner`, `HostIndexKeyBindingInfo`, `ExecHostTypeOps`,
+     `ExecHostRuntimeOps`, and `EdgeOperatorFactoryOps`.
   2. Opaque `void*` Handle Ratchet: locks every `void*` / `shared_ptr<const void>`
      occurrence across standalone engine headers (`src/core/expression/`,
-     `src/optimizer/`, `src/executor/compiler/`, `src/executor/runtime/plan/`).
+     `src/optimizer/`, `src/executor/{buffer_manager,row_store,compiler,runtime}/`,
+     and non-leaf `src/executor/operators/`).
   3. Anti-Smuggling & Read-Only PG AST Invariants: forbids `extern "C"` forward
      declarations in standalone tiers and forbids PG AST mutators / `makeNode` /
      unguarded `copyObject` / PG-node `const_cast` in `src/postgres/binding/`.
@@ -51,18 +53,21 @@ LOCKED_HOST_TYPES = [
     ("HostIndexKeyBindingInfo", "src/executor/common/exec_host_ops.hpp"),
     ("ExecHostTypeOps", "src/executor/common/exec_host_ops.hpp"),
     ("ExecHostRuntimeOps", "src/executor/common/exec_host_runtime.hpp"),
+    ("EdgeOperatorFactoryOps", "src/executor/runtime/operator_factory.hpp"),
 ]
 
 OPAQUE_VOID_SCAN_DIRS = [
     "src/core/expression",
     "src/optimizer",
+    "src/executor/buffer_manager",
+    "src/executor/row_store",
     "src/executor/compiler",
     "src/executor/operators/source",
     "src/executor/operators/filter_proj",
     "src/executor/operators/join",
     "src/executor/operators/aggregate",
     "src/executor/operators/sort_window",
-    "src/executor/runtime/plan",
+    "src/executor/runtime",
 ]
 
 STANDALONE_NO_EXTERN_C_DIRS = [
@@ -93,6 +98,7 @@ GUARDRAIL_WATCH_FILES = {
     "src/optimizer/partition_pruner.hpp",
     "src/executor/common/exec_host_ops.hpp",
     "src/executor/common/exec_host_runtime.hpp",
+    "src/executor/runtime/operator_factory.hpp",
 }
 
 BINDING_COPY_OBJECT_ALLOWLIST = {

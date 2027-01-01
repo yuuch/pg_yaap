@@ -163,8 +163,14 @@ struct ExecHostRuntimeOps {
 	                                  size_t payload_sz) = nullptr;
 };
 
+extern ExecHostRuntimeOps g_exec_host_runtime_ops;
+
 const ExecHostRuntimeOps &DefaultExecHostRuntimeOps() noexcept;
-const ExecHostRuntimeOps &GetExecHostRuntimeOps() noexcept;
+inline const ExecHostRuntimeOps &
+GetExecHostRuntimeOps() noexcept
+{
+	return g_exec_host_runtime_ops;
+}
 void RegisterExecHostRuntimeOps(const ExecHostRuntimeOps &ops) noexcept;
 
 /* Convenience inline wrappers over GetExecHostRuntimeOps(). */

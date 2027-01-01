@@ -327,8 +327,16 @@ struct LocalSpillFileSetBinding
 };
 
 static constexpr size_t kMaxLocalSpillBindings = 16;
+static constinit YaapSpinLock g_local_spill_lock{{0u}};
 static LocalSpillFileSetBinding g_local_spill_bindings[kMaxLocalSpillBindings];
 static size_t g_local_spill_next_evict = 0;
+
+struct ScopedLocalSpillSpinLock {
+	ScopedLocalSpillSpinLock() noexcept { YaapSpinLockAcquire(&g_local_spill_lock); }
+	~ScopedLocalSpillSpinLock() noexcept { YaapSpinLockRelease(&g_local_spill_lock); }
+	ScopedLocalSpillSpinLock(const ScopedLocalSpillSpinLock &) = delete;
+	ScopedLocalSpillSpinLock &operator=(const ScopedLocalSpillSpinLock &) = delete;
+};
 
 }  /* namespace */
 
@@ -338,6 +346,7 @@ YaapBufferRegisterLocalSpillFileSet(const YaapBufferSharedState *state,
 {
 	if (state == nullptr || fileset == nullptr)
 		return;
+	ScopedLocalSpillSpinLock lk;
 	size_t empty_slot = kMaxLocalSpillBindings;
 	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
 	{
@@ -361,6 +370,7 @@ YaapBufferUnregisterLocalSpillFileSet(const YaapBufferSharedState *state)
 {
 	if (state == nullptr)
 		return;
+	ScopedLocalSpillSpinLock lk;
 	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
 	{
 		if (g_local_spill_bindings[i].state == state)
@@ -376,6 +386,7 @@ YaapBufferLookupLocalSpillFileSet(const YaapBufferSharedState *state)
 {
 	if (state == nullptr)
 		return nullptr;
+	ScopedLocalSpillSpinLock lk;
 	for (size_t i = 0; i < kMaxLocalSpillBindings; ++i)
 	{
 		if (g_local_spill_bindings[i].state == state)
