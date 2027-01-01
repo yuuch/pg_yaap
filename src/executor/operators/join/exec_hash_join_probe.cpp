@@ -93,17 +93,18 @@ struct ProbeSourceLocal final : LocalSourceState {
 		if (partition != UINT32_MAX && payload != nullptr && dsa != nullptr &&
 			ShmemPtrIsValid(payload->pairs_dp)) {
 			auto *pairs = static_cast<ProbePair *>(YaapShmemGetAddress(dsa, payload->pairs_dp));
-			YaapSpinLockAcquire(&payload->mutex);
-			if (payload->active_pairs > 0)
-				--payload->active_pairs;
-			if (pairs != nullptr && partition < payload->partitions) {
-				auto &pair = pairs[partition];
-				if (pair.active_chains > 0)
-					--pair.active_chains;
-				if (pair.next_slot == payload->slots && pair.active_chains == 0)
-					pair.state = 2;
+			if (YaapSpinLockTryAcquireBounded(&payload->mutex, kYaapCleanupSpinLockTimeoutUs)) {
+				if (payload->active_pairs > 0)
+					--payload->active_pairs;
+				if (pairs != nullptr && partition < payload->partitions) {
+					auto &pair = pairs[partition];
+					if (pair.active_chains > 0)
+						--pair.active_chains;
+					if (pair.next_slot == payload->slots && pair.active_chains == 0)
+						pair.state = 2;
+				}
+				YaapSpinLockRelease(&payload->mutex);
 			}
-			YaapSpinLockRelease(&payload->mutex);
 			partition = UINT32_MAX;
 		}
 	}

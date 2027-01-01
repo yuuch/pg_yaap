@@ -284,6 +284,75 @@ class PgBoundaryRatchetUnitTests(unittest.TestCase):
             self.assertIn("New file added under thin read-only binder directory", joined)
             self.assertIn("exceeding the +80 net-line anti-bloat cap", joined)
 
+    def test_missing_or_malformed_locked_type_reports_clean_fail_without_traceback(self):
+        # 1. Renamed / missing locked host class must yield clean FAIL:, never a traceback.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._create_fixture_repo(root)
+            bridge_hdr = root / "src/core/functions/host_runtime_bridge.hpp"
+            txt = bridge_hdr.read_text(encoding="utf-8").replace(
+                "HostRuntimeBridge", "RenamedHostRuntimeBridge"
+            )
+            bridge_hdr.write_text(txt, encoding="utf-8")
+
+            errs = RATCHET.check_manifest_ratchet(
+                str(root), str(root / "scripts/pg_boundary_ratchet.json")
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("HostRuntimeBridge", errs[0])
+            self.assertIn("Could not find class/struct HostRuntimeBridge", errs[0])
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root-dir", str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("HostRuntimeBridge", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+        # 2. Unbalanced braces in locked host struct must also report clean FAIL:.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._create_fixture_repo(root)
+            runtime_hdr = root / "src/executor/common/exec_host_runtime.hpp"
+            runtime_hdr.write_text("struct ExecHostRuntimeOps {\n  int broken;\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root-dir", str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("Unbalanced braces in class/struct ExecHostRuntimeOps", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+        # 3. Malformed manifest JSON must report clean FAIL: without a traceback.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._create_fixture_repo(root)
+            (root / "scripts/pg_boundary_ratchet.json").write_text(
+                "{not valid json", encoding="utf-8"
+            )
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root-dir", str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("Failed to load boundary ratchet manifest", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

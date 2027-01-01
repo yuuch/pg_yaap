@@ -60,10 +60,25 @@ ToPgLwLockMode(::pg_yaap::YaapRwLockMode mode) noexcept
 int
 GetYaapRuntimeLwLockTrancheId() noexcept
 {
-	/* Tranche IDs on dynamically initialized shared LWLocks are only resolved
-	 * when wait-event reporting inspects a contended lock; LWTRANCHE_PARALLEL_QUERY_DSA
-	 * is always registered across all backends and background workers in PG 15–19. */
-	return LWTRANCHE_PARALLEL_QUERY_DSA;
+	static int s_cached_tranche_id = 0;
+	if (s_cached_tranche_id > 0)
+		return s_cached_tranche_id;
+
+	const int preloaded = pg_yaap_compat_preloaded_executor_tranche_id();
+	if (preloaded > 0)
+	{
+		s_cached_tranche_id = preloaded;
+		return s_cached_tranche_id;
+	}
+
+	int resolved = LWTRANCHE_PARALLEL_QUERY_DSA;
+	InvokePgCleanupNoThrow([&]() {
+		resolved = pg_yaap_compat_executor_lwlock_tranche_id();
+	});
+	if (resolved != LWTRANCHE_PARALLEL_QUERY_DSA ||
+	    !pg_yaap_compat_executor_tranche_supports_dynamic_load())
+		s_cached_tranche_id = resolved;
+	return resolved;
 }
 
 ::pg_yaap::YaapMemoryContext

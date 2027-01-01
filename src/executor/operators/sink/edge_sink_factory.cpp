@@ -1,6 +1,7 @@
 #include "operators/sink/edge_sink_factory.hpp"
 
 #include "operators/sink/output_sink.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 
@@ -37,7 +38,10 @@ AllocatePgOutputChannelPayload(YaapShmemArea *dsa)
 		return dsa_allocate0(dsa, sizeof(OutputSharedPayload));
 	});
 	auto *op = static_cast<OutputSharedPayload *>(dsa_get_address(dsa, payload_dp));
-	LWLockInitialize(&op->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	const int tranche_id = yaap::postgres::InvokePgKernelCall([]() {
+		return pg_yaap_compat_executor_lwlock_tranche_id();
+	});
+	LWLockInitialize(&op->mutex, tranche_id);
 	YaapAtomicInit(&op->ready_slots_approx, 0);
 	YaapAtomicInit(&op->receiver_done, 0);
 	return static_cast<YaapShmemPtr>(payload_dp);

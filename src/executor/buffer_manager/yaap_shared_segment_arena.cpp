@@ -619,13 +619,15 @@ YaapSharedSegmentArenaAllocate(YaapShmemArea *dsa, YaapBufferSharedState *state,
 					segment->payload_dp = kInvalidShmemPtr;
 					if (charged)
 						YaapBufferReleaseExternalBytes(state, bytes);
-					YaapSpinLockAcquire(&arena->mutex);
-					segment->free_next_dp = arena->free_segment_dp;
-					arena->free_segment_dp = segment->self_dp;
-					++arena->free_segment_count;
-					YaapAtomicWrite(&segment->state,
-					                static_cast<uint32_t>(YaapSharedSegmentState::FREE));
-					YaapSpinLockRelease(&arena->mutex);
+					if (YaapSpinLockTryAcquireBounded(&arena->mutex, kYaapCleanupSpinLockTimeoutUs))
+					{
+						segment->free_next_dp = arena->free_segment_dp;
+						arena->free_segment_dp = segment->self_dp;
+						++arena->free_segment_count;
+						YaapAtomicWrite(&segment->state,
+						                static_cast<uint32_t>(YaapSharedSegmentState::FREE));
+						YaapSpinLockRelease(&arena->mutex);
+					}
 					if (ShmemPtrIsValid(rollback_payload_dp))
 						YaapShmemFree(dsa, rollback_payload_dp);
 				});

@@ -21,7 +21,9 @@
  *      compiled and linked with ZERO PostgreSQL headers or libraries.
  */
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -660,6 +663,130 @@ TestStandaloneMemoryContextHierarchyAndFifoFree()
 	assert(YaapCurrentMemoryContext() == prev_cur);
 }
 
+static void
+TestBoundedSpinLock()
+{
+	/* 1. Multi-threaded mutual exclusion under contention. */
+	{
+		YaapSpinLock lock{};
+		YaapSpinLockInit(&lock);
+		constexpr int kThreads = 4;
+		constexpr int kItersPerThread = 20000;
+		int64_t shared_counter = 0;
+
+		std::vector<std::thread> threads;
+		threads.reserve(kThreads);
+		for (int t = 0; t < kThreads; ++t)
+		{
+			threads.emplace_back([&]() {
+				for (int i = 0; i < kItersPerThread; ++i)
+				{
+					YaapSpinLockAcquire(&lock);
+					++shared_counter;
+					YaapSpinLockRelease(&lock);
+				}
+			});
+		}
+		for (auto &th : threads)
+			th.join();
+		assert(shared_counter == static_cast<int64_t>(kThreads) * kItersPerThread);
+	}
+
+	/* 2. Bounded non-throwing acquire times out cleanly when held, and succeeds
+	 *    once a peer releases the lock. */
+	{
+		YaapSpinLock lock{};
+		YaapSpinLockInit(&lock);
+		YaapSpinLockAcquire(&lock);
+
+		const auto t0 = std::chrono::steady_clock::now();
+		assert(!YaapSpinLockTryAcquireBounded(&lock, 20000u));
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		assert(elapsed_ms >= 15 && elapsed_ms < 2000);
+
+		std::thread releaser([&]() {
+			YaapSleepMicros(10000);
+			YaapSpinLockRelease(&lock);
+		});
+		assert(YaapSpinLockTryAcquireBounded(&lock, 2000000u));
+		YaapSpinLockRelease(&lock);
+		releaser.join();
+	}
+
+	/* 3. Stuck spinlock raises YaapExecError(kInternalError) after timeout. */
+	{
+		YaapSpinLock lock{};
+		YaapSpinLockInit(&lock);
+		YaapSpinLockAcquire(&lock);
+
+		bool caught_stuck = false;
+		const auto t0 = std::chrono::steady_clock::now();
+		try
+		{
+			YaapSpinLockAcquireWithTimeout(&lock, 20000u);
+		}
+		catch (const YaapExecError &e)
+		{
+			caught_stuck = (e.sqlstate() == YaapSqlState::kInternalError) &&
+			               (std::strstr(e.what(), "stuck spinlock") != nullptr);
+		}
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		YaapSpinLockRelease(&lock);
+		assert(caught_stuck);
+		assert(elapsed_ms >= 15 && elapsed_ms < 2000);
+	}
+
+	/* 4. Pending interrupt / cancel breaks out of YaapSpinLockAcquire promptly
+	 *    even with the default 60-second stuck-lock timeout. */
+	{
+		static std::atomic<bool> s_cancel_flag{false};
+		s_cancel_flag.store(false, std::memory_order_relaxed);
+
+		struct RestoreOpsGuard {
+			ExecHostRuntimeOps saved;
+			~RestoreOpsGuard() noexcept { RegisterExecHostRuntimeOps(saved); }
+		} restore_guard{GetExecHostRuntimeOps()};
+
+		ExecHostRuntimeOps custom_ops = restore_guard.saved;
+		custom_ops.is_interrupt_pending = []() noexcept -> bool {
+			return s_cancel_flag.load(std::memory_order_acquire);
+		};
+		custom_ops.check_for_interrupts = []() {
+			if (s_cancel_flag.load(std::memory_order_acquire))
+				YaapThrowError(YaapSqlState::kQueryCanceled, "canceling statement due to user request");
+		};
+		RegisterExecHostRuntimeOps(custom_ops);
+
+		YaapSpinLock lock{};
+		YaapSpinLockInit(&lock);
+		YaapSpinLockAcquire(&lock);
+
+		std::thread canceler([&]() {
+			YaapSleepMicros(15000);
+			s_cancel_flag.store(true, std::memory_order_release);
+		});
+
+		bool caught_cancel = false;
+		const auto t0 = std::chrono::steady_clock::now();
+		try
+		{
+			YaapSpinLockAcquire(&lock);
+		}
+		catch (const YaapExecError &e)
+		{
+			caught_cancel = (e.sqlstate() == YaapSqlState::kQueryCanceled);
+		}
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		canceler.join();
+		YaapSpinLockRelease(&lock);
+		assert(caught_cancel);
+		assert(elapsed_ms < 2000);
+	}
+}
+
 }  // namespace
 
 int
@@ -672,6 +799,7 @@ main()
 	TestDsaSafeAllocBounds();
 	TestStandaloneBufferSpillAndAggregateHashTable();
 	TestStandaloneMemoryContextHierarchyAndFifoFree();
+	TestBoundedSpinLock();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

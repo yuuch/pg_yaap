@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -824,6 +825,120 @@ RegisterExecHostRuntimeOps(const ExecHostRuntimeOps &ops) noexcept
 	YAAP_MERGE_OP(spill_local_seek_and_read);
 #undef YAAP_MERGE_OP
 	g_exec_host_runtime_ops = merged;
+}
+
+namespace {
+
+constexpr uint32_t kSpinLockSpinsPerDelay = 1024u;
+constexpr uint64_t kSpinLockInitialDelayUs = 100u;
+constexpr uint64_t kSpinLockMaxDelayUs = 10000u;
+
+inline bool
+TryAcquireSpinLockBurst(YaapSpinLock *lock) noexcept
+{
+	for (uint32_t spin = 0; spin < kSpinLockSpinsPerDelay; ++spin)
+	{
+		if (lock->locked.load(std::memory_order_relaxed) == 0u)
+		{
+			if (lock->locked.exchange(1u, std::memory_order_acquire) == 0u)
+				return true;
+		}
+		YaapCpuRelax();
+	}
+	return false;
+}
+
+inline uint64_t
+ElapsedMicrosSince(const std::chrono::steady_clock::time_point &start) noexcept
+{
+	const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - start).count();
+	return elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0u;
+}
+
+}  // namespace
+
+void
+YaapSpinLockAcquireWithTimeout(YaapSpinLock *lock, uint64_t timeout_us)
+{
+	YAAP_ASSERT(lock != nullptr);
+	if (YAAP_LIKELY(lock->locked.exchange(1u, std::memory_order_acquire) == 0u))
+		return;
+	if (TryAcquireSpinLockBurst(lock))
+		return;
+
+	const auto start = std::chrono::steady_clock::now();
+	uint64_t delay_us = kSpinLockInitialDelayUs;
+
+	for (;;)
+	{
+		/* Check interrupts on every backoff cycle so SIGTERM / query cancel
+		 * breaks out promptly instead of spinning indefinitely on a dead holder. */
+		YaapCheckForInterrupts();
+
+		const uint64_t elapsed_us = ElapsedMicrosSince(start);
+		if (elapsed_us >= timeout_us)
+		{
+			YaapThrowInternalError(
+				"pg_yaap: stuck spinlock detected after %llu ms",
+				static_cast<unsigned long long>(elapsed_us / 1000ull));
+		}
+
+		const uint64_t remaining_us = timeout_us - elapsed_us;
+		const uint64_t sleep_us = (delay_us < remaining_us) ? delay_us : remaining_us;
+		YaapSleepMicros(static_cast<long>(sleep_us));
+
+		if (delay_us < kSpinLockMaxDelayUs)
+		{
+			delay_us *= 2u;
+			if (delay_us > kSpinLockMaxDelayUs)
+				delay_us = kSpinLockMaxDelayUs;
+		}
+
+		if (TryAcquireSpinLockBurst(lock))
+			return;
+	}
+}
+
+void
+YaapSpinLockAcquireSlow(YaapSpinLock *lock)
+{
+	YaapSpinLockAcquireWithTimeout(lock, kYaapDefaultSpinLockTimeoutUs);
+}
+
+bool
+YaapSpinLockTryAcquireBounded(YaapSpinLock *lock, uint64_t timeout_us) noexcept
+{
+	if (lock == nullptr)
+		return false;
+	if (YAAP_LIKELY(lock->locked.exchange(1u, std::memory_order_acquire) == 0u))
+		return true;
+	if (TryAcquireSpinLockBurst(lock))
+		return true;
+
+	const auto start = std::chrono::steady_clock::now();
+	uint64_t delay_us = kSpinLockInitialDelayUs;
+
+	for (;;)
+	{
+		const uint64_t elapsed_us = ElapsedMicrosSince(start);
+		if (elapsed_us >= timeout_us)
+			return false;
+
+		const uint64_t remaining_us = timeout_us - elapsed_us;
+		const uint64_t sleep_us = (delay_us < remaining_us) ? delay_us : remaining_us;
+		YaapSleepMicros(static_cast<long>(sleep_us));
+
+		if (delay_us < kSpinLockMaxDelayUs)
+		{
+			delay_us *= 2u;
+			if (delay_us > kSpinLockMaxDelayUs)
+				delay_us = kSpinLockMaxDelayUs;
+		}
+
+		if (TryAcquireSpinLockBurst(lock))
+			return true;
+	}
 }
 
 YaapShmemArea *

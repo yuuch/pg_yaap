@@ -17,6 +17,7 @@ extern "C" {
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_inherits.h"
 #include "fmgr.h"
+#include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
@@ -233,6 +234,76 @@ pg_yaap_compat_jit_shm_cache_tranche_id(void)
 		cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
 	}
 	return cached_tranche_id;
+}
+
+static inline bool
+pg_yaap_compat_executor_tranche_supports_dynamic_load(void)
+{
+#if PG_VERSION_NUM >= 190000
+	return true;
+#else
+	return false;
+#endif
+}
+
+#if PG_VERSION_NUM >= 190000
+static inline void
+pg_yaap_compat_init_executor_lwlock_tranche(void *ptr)
+{
+	int *tranche_id = (int *) ptr;
+
+	*tranche_id = LWLockNewTrancheId("pg_yaap_executor");
+}
+#endif
+
+static inline int
+pg_yaap_compat_executor_lwlock_tranche_id(void)
+{
+	static int cached_tranche_id = 0;
+	int preloaded_id;
+
+	if (cached_tranche_id > 0)
+		return cached_tranche_id;
+
+	preloaded_id = pg_yaap_compat_preloaded_executor_tranche_id();
+	if (preloaded_id > 0)
+	{
+		cached_tranche_id = preloaded_id;
+		return cached_tranche_id;
+	}
+
+#if PG_VERSION_NUM >= 190000
+	/*
+	 * On PostgreSQL 19+, LWLockNewTrancheId(name) registers the tranche name
+	 * in shared memory (visible in pg_stat_activity across all backends even in
+	 * LOAD-only mode), and GetNamedDSMSegment() deduplicates the tranche ID
+	 * cluster-wide. Avoid touching DSM registry under holdoff/standalone mode.
+	 */
+	if (IsUnderPostmaster && InterruptHoldoffCount == 0 && CritSectionCount == 0)
+	{
+		bool found = false;
+		int *tranche_id = (int *) pg_yaap_compat_get_named_dsm_segment(
+			"pg_yaap_executor_lwlock_tranche_id",
+			sizeof(int),
+			pg_yaap_compat_init_executor_lwlock_tranche,
+			&found);
+		if (tranche_id != NULL && *tranche_id > 0)
+		{
+			cached_tranche_id = *tranche_id;
+			return cached_tranche_id;
+		}
+	}
+	return LWTRANCHE_PARALLEL_QUERY_DSA;
+#else
+	/*
+	 * On PostgreSQL 15-18 loaded dynamically without shared_preload_libraries,
+	 * LWLockRegisterTranche() is process-local so unrelated sessions querying
+	 * pg_stat_activity cannot resolve a dynamic tranche name (and PG 15-16 also
+	 * lack a shared named DSM registry). Fall back to LWTRANCHE_PARALLEL_QUERY_DSA.
+	 */
+	cached_tranche_id = LWTRANCHE_PARALLEL_QUERY_DSA;
+	return cached_tranche_id;
+#endif
 }
 
 #if PG_VERSION_NUM >= 180000
