@@ -133,7 +133,9 @@ AcquireOutputRingFreeSlot(ExecCtx &ctx,
                           OutputLocalState &local)
 {
 	if (wait_event_output == 0)
-		wait_event_output = pg_yaap_compat_wait_event_extension_new("pg_yaap output");
+		wait_event_output = yaap::postgres::InvokePgKernelCall([]() {
+			return pg_yaap_compat_wait_event_extension_new("pg_yaap output");
+		});
 
 	for (;;)
 	{
@@ -255,7 +257,7 @@ DiscardOutputRingLeasedSlot(OutputLocalState &local) noexcept
 		return;
 
 	yaap::postgres::InvokePgCleanupNoThrow([&]() {
-		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
+		LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
 		if (tdc != nullptr)
 			ResetOutputRingSlotTdc(tdc);
 		if (payload->free_count < payload->slot_count)

@@ -1468,8 +1468,8 @@ def strip_comments_and_literals(src: str) -> str:
         r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
         repl, src, flags=re.S)
 
-delete_pat = re.compile(r'\bMemoryContextDelete\s*\(')
-switch_pat = re.compile(r'\bMemoryContextSwitchTo\s*\(')
+delete_pat = re.compile(r'\b(?:MemoryContextDelete|mcxt_delete)\s*\(')
+switch_pat = re.compile(r'\b(?:MemoryContextSwitchTo|YaapSwitchMemoryContext)\s*\(')
 # EmitChunkDirectInternal and DrainOneSlot execute inside InvokePgKernelCall (PG_TRY),
 # where non-trivial C++ RAII locals are forbidden (AGENTS.md §7(a)).
 output_sink_allowed_funcs = ("EmitChunkDirectInternal", "DrainOneSlot")
@@ -1505,8 +1505,8 @@ for root in ("src/executor/operators", "src/executor/row_store"):
 
 if delete_violations:
     sys.stderr.write(
-        "FAIL: Bare MemoryContextDelete() is forbidden in src/executor/operators/ "
-        "(own child contexts with yaap::postgres::ScopedMemoryContext declared before child containers)\n"
+        "FAIL: Bare MemoryContextDelete() / mcxt_delete() is forbidden in src/executor/operators/ "
+        "(own child contexts with ScopedMemoryContext / YaapScopedMemoryContext declared before child containers)\n"
     )
     for v in delete_violations:
         sys.stderr.write(v + "\n")
@@ -1514,8 +1514,8 @@ if delete_violations:
 
 if switch_violations:
     sys.stderr.write(
-        "FAIL: Bare MemoryContextSwitchTo() is forbidden in src/executor/{operators,row_store}/ "
-        "(use yaap::postgres::ScopedMemoryContextSwitch so CurrentMemoryContext cannot drift on exceptions)\n"
+        "FAIL: Bare MemoryContextSwitchTo() / YaapSwitchMemoryContext() is forbidden in src/executor/{operators,row_store}/ "
+        "(use ScopedMemoryContextSwitch / YaapScopedMemoryContextSwitch so CurrentMemoryContext cannot drift on exceptions)\n"
     )
     for v in switch_violations:
         sys.stderr.write(v + "\n")

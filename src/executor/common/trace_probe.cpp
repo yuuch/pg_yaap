@@ -9,8 +9,8 @@
 namespace pg_yaap {
 namespace pipeline {
 
-YaapTraceLocalState *g_yaap_trace_local = nullptr;
-YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
+thread_local YaapTraceLocalState *g_yaap_trace_local = nullptr;
+thread_local YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
 
 namespace {
 

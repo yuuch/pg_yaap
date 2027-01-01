@@ -19,6 +19,7 @@ extern "C" {
 
 #include "common/pipeline_types.hpp"
 #include "common/trace_probe.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
@@ -109,16 +110,24 @@ YaapLWLockAcquireTraced(LWLock *lock,
 {
 	if (YAAP_LIKELY(!YaapTraceIsDetailEnabled()))
 	{
-		LWLockAcquire(lock, mode);
+		yaap::postgres::InvokePgKernelCall([&]() { LWLockAcquire(lock, mode); });
 		return;
 	}
-	if (LWLockConditionalAcquire(lock, mode))
+	if (yaap::postgres::InvokePgKernelCall([&]() { return LWLockConditionalAcquire(lock, mode); }))
 		return;
 	YaapTraceWaitScope wait_scope = YaapTraceWaitBegin(
 		YaapTraceCategory::SYNC,
 		YaapTraceWaitKind::LWLOCK_CONTENDED,
 		static_cast<uint64_t>(site));
-	LWLockAcquire(lock, mode);
+	try
+	{
+		yaap::postgres::InvokePgKernelCall([&]() { LWLockAcquire(lock, mode); });
+	}
+	catch (...)
+	{
+		YaapTraceWaitEnd(&wait_scope);
+		throw;
+	}
 	YaapTraceWaitEnd(&wait_scope);
 }
 

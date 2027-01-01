@@ -20,8 +20,8 @@ static constexpr uint64_t kTraceHardMaxTotalBytes = UINT64_C(64) * 1024u * 1024u
 /* Monotonically increasing per-backend sequence for unique execution IDs. */
 static uint64_t g_local_execution_seq = 0;
 
-/* Static process-local state storage (no heap allocation on attach/detach). */
-static YaapTraceLocalState g_trace_local_storage{};
+/* Static thread-local state storage (no heap allocation on attach/detach). */
+static thread_local YaapTraceLocalState g_trace_local_storage{};
 
 static inline constexpr uint64_t
 AlignToCacheLine(uint64_t bytes) noexcept
