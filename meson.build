@@ -170,6 +170,13 @@ pg_yaap_hot_sources = []
 
 pg_yaap_march = get_option('march')
 pg_yaap_sanitize = get_option('b_sanitize')
+# GCC 12/13 with -O2 and -fsanitize=address emits false-positive -Warray-bounds
+# inside libstdc++ <bits/stl_algobase.h> (__builtin_memmove on 1-element
+# std::initializer_list constructions). Suppress only for GCC sanitizer builds
+# so regular GCC builds keep full -Werror=array-bounds coverage.
+if pg_yaap_sanitize != 'none' and cxx.get_id() == 'gcc'
+  add_project_arguments('-Wno-array-bounds', language: 'cpp')
+endif
 pg_yaap_optimize_args = []
 pg_yaap_hot_optimize_args = []
 if get_option('optimization') in ['2', '3'] and pg_yaap_sanitize == 'none'

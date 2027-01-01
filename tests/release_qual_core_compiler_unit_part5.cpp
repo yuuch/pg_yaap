@@ -2517,7 +2517,10 @@ TestPr323ThinQueryBinderReviewFixes()
 		BoundConstantExpression f_neg_zero(Value::Double(-0.0));
 		BoundConstantExpression f_pos_zero(Value::Double(+0.0));
 		BoundConstantExpression f_one(Value::Double(1.0));
-		assert(CanonicalizeExpr(&f_neg_zero, empty_map, ok_f1) ==
+		/* Signed zeros (-0.0 vs +0.0) must stay distinct in Value::Equals /
+		 * CanonicalizeExpr so sign-sensitive calls (e.g. atan2(x, -0.0) vs
+		 * atan2(x, +0.0), 1.0/-0.0, (-0.0)::text) are never merged by CSE. */
+		assert(CanonicalizeExpr(&f_neg_zero, empty_map, ok_f1) !=
 			   CanonicalizeExpr(&f_pos_zero, empty_map, ok_f2));
 		assert(CanonicalizeExpr(&f_pos_zero, empty_map, ok_f2) !=
 			   CanonicalizeExpr(&f_one, empty_map, ok_f3));
@@ -3322,6 +3325,144 @@ TestPr323ThinQueryBinderReviewFixes()
 				FoldConstantNullExpr(e_throw, /*in_filter_truth_context=*/false);
 				assert(e_throw != nullptr && e_throw->type == ExpressionType::BOUND_FUNCTION);
 			}
+		}
+	}
+
+	/* 6. Nightly Qualification #53063760201 regressions:
+	 *    (a) Signed zero (-0.0 vs +0.0) must remain distinct in Value::Equals,
+	 *        BoundConstantExpression::Equals, and ExprCompiler CSE (while SQL
+	 *        0.0 = -0.0 still folds to true via float comparison).
+	 *    (b) Deep nested projection/CTE constant chains (> 8 levels) must fold
+	 *        bottom-up in PropagateNonNullableProjectionConstants so
+	 *        LogicalPlanner::Normalize converges well within 8 rounds. */
+	{
+		const auto &freg = FunctionRegistry::Instance();
+
+		/* (a) Signed zero identity & CSE non-deduplication */
+		const Value pos_z = Value::Double(+0.0);
+		const Value neg_z = Value::Double(-0.0);
+		assert(!pos_z.Equals(neg_z));
+		assert(!Value::Float(+0.0f).Equals(Value::Float(-0.0f)));
+		assert(pos_z.Equals(Value::Double(+0.0)));
+		assert(neg_z.Equals(Value::Double(-0.0)));
+
+		/* SQL equality 0.0 = -0.0 still folds to true via TryEvaluateConstantExpr. */
+		{
+			BoundFunction eq_f64 = freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpF64, "=",
+				{LogicalType::Double(), LogicalType::Double()}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::EQ));
+			auto cmp = std::make_unique<BoundFunctionExpression>("=", eq_f64, LogicalType::Boolean());
+			cmp->children.push_back(std::make_unique<BoundConstantExpression>(pos_z));
+			cmp->children.push_back(std::make_unique<BoundConstantExpression>(neg_z));
+			std::unique_ptr<Expression> e = std::move(cmp);
+			FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+			assert(e != nullptr && e->type == ExpressionType::BOUND_CONSTANT);
+			assert(static_cast<const BoundConstantExpression *>(e.get())
+					   ->val.Equals(Value::Boolean(true)));
+		}
+
+		/* ExprCompiler CSE must NOT collapse fn(x, +0.0) and fn(x, -0.0). */
+		{
+			BoundFunction add_f64 = freg.MakeNativeBoundFunction(
+				NativeKernelId::kAddF64, "+",
+				{LogicalType::Double(), LogicalType::Double()}, LogicalType::Double());
+			auto make_call = [&](double rhs) {
+				auto fn = std::make_unique<BoundFunctionExpression>("+", add_f64, LogicalType::Double());
+				fn->children.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "x", LogicalType::Double()));
+				fn->children.push_back(std::make_unique<BoundConstantExpression>(Value::Double(rhs)));
+				return fn;
+			};
+			auto a = make_call(+0.0);
+			auto b = make_call(-0.0);
+			auto c = make_call(+0.0);
+			assert(!a->Equals(*b));
+			assert(a->Equals(*c));
+
+			auto root_diff = std::make_unique<BoundFunctionExpression>("+", add_f64, LogicalType::Double());
+			root_diff->children.push_back(std::move(a));
+			root_diff->children.push_back(std::move(b));
+
+			auto root_same = std::make_unique<BoundFunctionExpression>("+", add_f64, LogicalType::Double());
+			root_same->children.push_back(make_call(+0.0));
+			root_same->children.push_back(std::move(c));
+
+			std::vector<ExprInputColumn> inputs;
+			ExprInputColumn ic{};
+			ic.primary_binding = ColumnBinding{TableIndex{1}, ProjectionIndex{0}};
+			ic.has_primary = true;
+			ic.chunk_slot = 0;
+			ic.storage_phys = PhysicalType::FLOAT64;
+			ic.type = LogicalType::Double();
+			inputs.push_back(ic);
+
+			ExprProgram prog_diff;
+			ExprProgram prog_same;
+			uint16_t next_slot_diff = 1;
+			uint16_t next_slot_same = 1;
+			ExprCompileResult res_diff{};
+			ExprCompileResult res_same{};
+			assert(CompileExpr(root_diff.get(), prog_diff, next_slot_diff, inputs, nullptr, res_diff));
+			assert(CompileExpr(root_same.get(), prog_same, next_slot_same, inputs, nullptr, res_same));
+			auto count_add_steps = [](const ExprProgram &p) {
+				size_t cnt = 0;
+				for (const auto &s : p.steps)
+				{
+					if (s.kind == StepKind::CALL_SCALAR &&
+						s.func_binding_idx < p.func_bindings.size() &&
+						p.func_bindings[s.func_binding_idx].native_kernel_id == NativeKernelId::kAddF64)
+						++cnt;
+				}
+				return cnt;
+			};
+			/* root_same shares the (+0.0) subexpression (2 add steps total),
+			 * while root_diff keeps (+0.0) and (-0.0) separate (3 add steps). */
+			assert(count_add_steps(prog_same) == 2);
+			assert(count_add_steps(prog_diff) == 3);
+		}
+
+		/* (b) 16-level nested projection constant chain (v = 0; v = v + 1 ...)
+		 *     must converge inside LogicalPlanner::Normalize with verify=true. */
+		{
+			BoundFunction add_i32 = freg.MakeNativeBoundFunction(
+				NativeKernelId::kAddI32Checked, "+",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			std::unique_ptr<LogicalOperator> plan =
+				std::make_unique<LogicalDummyScan>(TableIndex{1});
+			auto p0 = std::make_unique<LogicalProjection>(TableIndex{2});
+			p0->expressions.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+			p0->output_names.push_back("v");
+			p0->children.push_back(std::move(plan));
+			plan = std::move(p0);
+
+			constexpr size_t kDepth = 15;
+			for (size_t i = 0; i < kDepth; ++i)
+			{
+				const size_t prev_ti = 2 + i;
+				const size_t cur_ti = 3 + i;
+				auto add = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+				add->children.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{prev_ti}, ProjectionIndex{0}},
+					"a", "v", LogicalType::Integer()));
+				add->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+				auto p = std::make_unique<LogicalProjection>(TableIndex{cur_ti});
+				p->expressions.push_back(std::move(add));
+				p->output_names.push_back("v");
+				p->children.push_back(std::move(plan));
+				plan = std::move(p);
+			}
+
+			LogicalPlanner planner(nullptr, /*verify=*/true);
+			plan = planner.Normalize(std::move(plan));
+			assert(plan != nullptr && plan->type == LogicalOperatorType::LOGICAL_PROJECTION);
+			const auto *top = static_cast<const LogicalProjection *>(plan.get());
+			assert(top->expressions.size() == 1);
+			assert(top->expressions[0] &&
+				   top->expressions[0]->type == ExpressionType::BOUND_CONSTANT);
+			const auto *folded =
+				static_cast<const BoundConstantExpression *>(top->expressions[0].get());
+			assert(folded->val.Equals(Value::Integer(static_cast<int32_t>(kDepth))));
 		}
 	}
 }

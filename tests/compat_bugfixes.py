@@ -7828,6 +7828,37 @@ ANALYZE pr323_t;
         workers_list=(1, 2),
     )
 
+    # 7. Nightly Qualification #53063760201 regressions:
+    # (a) Signed zero (-0.0 vs +0.0) in ExprCompiler CSE / CanonicalizeExpr
+    #     (duckdb/test/sql/optimizer/or_range_merge.test:276,605).
+    assert_parity(
+        'rq53063760201_signed_zero_atan2_cse',
+        'SELECT x FROM (VALUES (0.0), (1.0), (-1.0)) t(x) '
+        'WHERE atan2(x, 0.0::DOUBLE PRECISION) BETWEEN 1 AND 2 '
+        '   OR atan2(x, -0.0::DOUBLE PRECISION) BETWEEN 2 AND 4 '
+        'ORDER BY x;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    # (b) 12-level nested CTE constant chain must converge within
+    #     LogicalPlanner::Normalize under verify_optimizer=on
+    #     (duckdb/test/sql/parser/with_clause_statement_kinds.test:249).
+    assert_parity(
+        'rq53063760201_deep_nested_cte_normalize_convergence',
+        'WITH a AS (WITH a AS (WITH a AS (WITH a AS (WITH a AS (WITH a AS '
+        '(WITH a AS (WITH a AS (WITH a AS (WITH a AS (WITH a AS (WITH a AS '
+        '(SELECT 0 AS v) SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
+        'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
+        'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
+        'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
+        'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
+        'SELECT v + 1 AS v FROM a) SELECT v FROM a;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
 
 if __name__ == '__main__':
     main()

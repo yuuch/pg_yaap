@@ -75,12 +75,10 @@ AppendCanonicalLiteralKey(std::ostream &ss, const BoundConstantExpression &c)
 		{
 			bits = UINT64_C(0x7ff8000000000000);
 		}
-		else if (d == 0.0)
-		{
-			bits = 0;
-		}
 		else
 		{
+			/* Preserve the sign bit of -0.0 vs +0.0 so sign-sensitive calls
+			 * (e.g. atan2(x, -0.0) vs atan2(x, +0.0)) are never deduplicated. */
 			std::memcpy(&bits, &d, sizeof(bits));
 		}
 		ss << "F64:" << bits;

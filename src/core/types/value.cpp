@@ -33,8 +33,9 @@ NormalizeDoubleBits(double d) noexcept
 {
 	if (std::isnan(d))
 		return 0x7FF8000000000000ULL;
-	if (d == 0.0)
-		return 0ULL;
+	/* Preserve the IEEE-754 sign bit of -0.0 vs +0.0: Value::Equals/Hash drive
+	 * constant structural identity and CSE, and functions like atan2, 1/x, and
+	 * float::text distinguish signed zeros. */
 	uint64_t bits = 0;
 	std::memcpy(&bits, &d, sizeof(bits));
 	return bits;
