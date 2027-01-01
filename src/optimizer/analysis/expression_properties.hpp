@@ -83,4 +83,11 @@ bool TryEvaluateConstantExpr(const Expression *expr,
  */
 bool ConstantDecimalExprOverflows128Bit(const Expression &expr);
 
+/*
+ * Return true when evaluating `expr` multiple times within a single query
+ * execution produces the exact same value per row without volatile side
+ * effects (safe for multi-reference BoundLetExpression macro inlining).
+ */
+bool IsSingleEvalSafeForDuplicateInlining(const Expression *expr, int depth = 0) noexcept;
+
 }  // namespace yaap

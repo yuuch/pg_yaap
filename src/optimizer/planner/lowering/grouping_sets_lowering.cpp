@@ -264,6 +264,53 @@ LowerSingleGroupingSetsAggregate(std::unique_ptr<LogicalOperator> agg_op_in,
 		return static_cast<const LogicalProjection *>(op)->table_index;
 	};
 
+	const bool all_gsets_empty = std::all_of(
+		gsets.begin(), gsets.end(), [](const std::set<size_t> &s) { return s.empty(); });
+	if (agg_exprs.empty() && all_gsets_empty)
+	{
+		std::unique_ptr<LogicalOperator> union_tree;
+		for (size_t s = 0; s < gsets.size(); ++s)
+		{
+			auto proj_s = std::make_unique<LogicalProjection>(TableIndex{next_table_index++});
+			for (size_t g = 0; g < group_types.size(); ++g)
+			{
+				proj_s->expressions.push_back(
+					std::make_unique<BoundConstantExpression>(core::Value::Null(group_types[g])));
+			}
+			for (size_t f = 0; f < gfuncs.size(); ++f)
+			{
+				int32_t mask_val = 0;
+				for (size_t g_idx : gfuncs[f])
+				{
+					(void) g_idx;
+					mask_val = (mask_val << 1) | 1;
+				}
+				proj_s->expressions.push_back(MakeInt32Const(mask_val));
+			}
+			if (need_dummy_col)
+				proj_s->expressions.push_back(MakeInt32Const(1));
+			proj_s->output_names = unified_names;
+			proj_s->children.push_back(
+				std::make_unique<LogicalDummyScan>(TableIndex{next_table_index++}));
+			if (!union_tree)
+			{
+				union_tree = std::move(proj_s);
+			}
+			else
+			{
+				auto setop = std::make_unique<LogicalSetOperation>(
+					TableIndex{next_table_index++}, SetOperationType::UNION, true);
+				setop->output_names = unified_names;
+				setop->output_types = unified_types;
+				setop->children.push_back(std::move(union_tree));
+				setop->children.push_back(std::move(proj_s));
+				union_tree = std::move(setop);
+			}
+		}
+		record_replacements(extract_union_table_index(union_tree.get()));
+		return union_tree;
+	}
+
 	if (can_chain_rollup())
 	{
 		std::vector<size_t> ord(gsets.size());

@@ -4545,9 +4545,8 @@ TestDepgifyBatch5ThinBinderAndOptimizerLowering()
 		VerifyLogicalPlan(*norm, "batch5_grouping_sets_lowering", exec_opts);
 	}
 
-	/* 4. LowerAlgebraicConstructsInPlan:
-	 *    (a) 0-group, 0-agg bare-HAVING lowers safe input to LogicalDummyScan and attaches
-	 *        dummy COUNT(*) when input has a throwing filter;
+	/* 4. LowerAlgebraicConstructsInPlan & Batch 5 review regressions:
+	 *    (a) 0-group, 0-agg LogicalAggregate lowers to LogicalDummyScan;
 	 *    (b) INTERSECT ALL lowers to null-safe JOIN_INNER + LogicalExpandRows;
 	 *    (c) DISTINCT ON lowers to ROW_NUMBER() LogicalWindow (rank_limit=1) + LogicalFilter. */
 	{
@@ -4726,7 +4725,9 @@ TestDepgifyBatch5ThinBinderAndOptimizerLowering()
 		auto let_bad = make_alpha_let(72, 1);
 		assert(let_t71->Equals(*let_t72));
 		assert(let_t71->Hash() == let_t72->Hash());
+		assert(SerializeExpression(let_t71.get()) == SerializeExpression(let_t72.get()));
 		assert(!let_t71->Equals(*let_bad));
+		assert(SerializeExpression(let_t71.get()) != SerializeExpression(let_bad.get()));
 
 		auto make_alpha_any = [](size_t inner_tid, size_t inner_proj_idx = 0) {
 			auto sq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::ANY);
@@ -4751,5 +4752,224 @@ TestDepgifyBatch5ThinBinderAndOptimizerLowering()
 		assert(any_t81->Equals(*any_t82));
 		assert(any_t81->Hash() == any_t82->Hash());
 		assert(!any_t81->Equals(*any_bad));
+
+		/* (f) ANY subquery over positional LogicalOrder -> LogicalDistinct with an inner
+		 *     scalar subquery in ORDER BY remaps testexpr (subquery->children[0]) and
+		 *     inner_output_bindings when RestorePositionalOutputsIfNeeded wraps the subplan
+		 *     in a new LogicalProjection, plus pure BoundLet condition expansion. */
+		for (bool in_where : {true, false})
+		{
+			auto any_outer = make_get(90, "any_out", 1, 16);
+			auto any_inner = make_get(91, "any_in", 1, 16);
+			auto any_dist = std::make_unique<LogicalDistinct>();
+			any_dist->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{91}, ProjectionIndex{0}},
+				"any_in", "any_in_c0", LogicalType::Integer()));
+			any_dist->children.push_back(std::move(any_inner));
+
+			auto ord_sq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::SCALAR);
+			ord_sq->return_type = LogicalType::Integer();
+			auto ord_sq_proj = std::make_unique<LogicalProjection>(TableIndex{93});
+			ord_sq_proj->output_names = {"one"};
+			ord_sq_proj->expressions.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(1, "1")));
+			ord_sq_proj->children.push_back(std::make_unique<LogicalDummyScan>(TableIndex{92}));
+			ord_sq->subquery_plan = std::move(ord_sq_proj);
+
+			auto ord_add = std::make_unique<BoundFunctionExpression>("+", add_bf, LogicalType::Integer());
+			ord_add->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{91}, ProjectionIndex{0}},
+				"any_in", "any_in_c0", LogicalType::Integer()));
+			ord_add->children.push_back(std::move(ord_sq));
+			auto any_ord = std::make_unique<LogicalOrder>();
+			any_ord->orders.push_back(OrderByNode{std::move(ord_add), true, false});
+			any_ord->children.push_back(std::move(any_dist));
+
+			auto any_sq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::ANY);
+			any_sq->return_type = LogicalType::Boolean();
+			any_sq->inner_output_bindings = {ColumnBinding{TableIndex{91}, ProjectionIndex{0}}};
+			/* Wrap comparison testexpr in a pure BoundLetExpression to exercise both
+			 * RestorePositionalOutputsIfNeeded remapping and BuildDependentJoin Let expansion. */
+			std::vector<std::unique_ptr<Expression>> cond_let_b;
+			cond_let_b.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{90}, ProjectionIndex{0}},
+				"any_out", "any_out_c0", LogicalType::Integer()));
+			auto cond_eq = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{94}, ProjectionIndex{0}},
+					"$let", "lhs", LogicalType::Integer()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{91}, ProjectionIndex{0}},
+					"any_in", "any_in_c0", LogicalType::Integer()));
+			any_sq->children.push_back(std::make_unique<BoundLetExpression>(
+				TableIndex{94}, std::move(cond_let_b), std::move(cond_eq), LogicalType::Boolean()));
+			any_sq->subquery_plan = std::move(any_ord);
+
+			std::unique_ptr<LogicalOperator> any_root;
+			if (in_where)
+			{
+				auto flt = std::make_unique<LogicalFilter>();
+				flt->expressions.push_back(std::move(any_sq));
+				flt->children.push_back(std::move(any_outer));
+				auto out_p = std::make_unique<LogicalProjection>(TableIndex{95});
+				out_p->output_names = {"c0"};
+				out_p->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{90}, ProjectionIndex{0}},
+					"any_out", "any_out_c0", LogicalType::Integer()));
+				out_p->children.push_back(std::move(flt));
+				any_root = std::move(out_p);
+			}
+			else
+			{
+				auto out_p = std::make_unique<LogicalProjection>(TableIndex{95});
+				out_p->output_names = {"m"};
+				out_p->expressions.push_back(std::move(any_sq));
+				out_p->children.push_back(std::move(any_outer));
+				any_root = std::move(out_p);
+			}
+
+			auto norm_any = planner.Normalize(std::move(any_root));
+			assert(norm_any != nullptr);
+			VerifyLogicalPlan(*norm_any, "batch5_any_positional_remap_and_let_cond", exec_opts);
+		}
+
+		/* (g) Correlated EXISTS (both SELECT mark-join and WHERE semi-join) over 0-group/0-agg
+		 *     bare-HAVING and all-empty GROUPING SETS ((), ()) clears stale outer correlation
+		 *     and avoids orphaned LogicalMaterializedCTE producers. */
+		for (bool use_gsets : {false, true})
+		{
+			for (bool in_select : {true, false})
+			{
+				auto ex_outer = make_get(100, "ex_out", 1, 16);
+				auto ex_inner = make_get(101, "ex_in", 1, 16);
+				auto corr_flt = std::make_unique<LogicalFilter>();
+				corr_flt->expressions.push_back(MakeBoundComparison(
+					"=",
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{101}, ProjectionIndex{0}},
+						"ex_in", "ex_in_c0", LogicalType::Integer()),
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{100}, ProjectionIndex{0}},
+						"ex_out", "ex_out_c0", LogicalType::Integer())));
+				corr_flt->children.push_back(std::move(ex_inner));
+
+				auto ex_agg = std::make_unique<LogicalAggregate>(TableIndex{102}, TableIndex{103});
+				if (use_gsets)
+					ex_agg->grouping_sets = {{}, {}};
+				ex_agg->children.push_back(std::move(corr_flt));
+
+				auto ex_sub_proj = std::make_unique<LogicalProjection>(TableIndex{104});
+				ex_sub_proj->output_names = {"one"};
+				ex_sub_proj->expressions.push_back(
+					std::make_unique<BoundConstantExpression>(Value::Integer(1, "1")));
+				ex_sub_proj->children.push_back(std::move(ex_agg));
+
+				auto ex_sq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::EXISTS);
+				ex_sq->return_type = LogicalType::Boolean();
+				ex_sq->subquery_plan = std::move(ex_sub_proj);
+
+				std::unique_ptr<LogicalOperator> ex_root;
+				if (in_select)
+				{
+					auto out_p = std::make_unique<LogicalProjection>(TableIndex{105});
+					out_p->output_names = {"flag"};
+					out_p->expressions.push_back(std::move(ex_sq));
+					out_p->children.push_back(std::move(ex_outer));
+					ex_root = std::move(out_p);
+				}
+				else
+				{
+					auto flt = std::make_unique<LogicalFilter>();
+					flt->expressions.push_back(std::move(ex_sq));
+					flt->children.push_back(std::move(ex_outer));
+					auto out_p = std::make_unique<LogicalProjection>(TableIndex{105});
+					out_p->output_names = {"c0"};
+					out_p->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{100}, ProjectionIndex{0}},
+						"ex_out", "ex_out_c0", LogicalType::Integer()));
+					out_p->children.push_back(std::move(flt));
+					ex_root = std::move(out_p);
+				}
+
+				auto norm_ex = planner.Normalize(std::move(ex_root));
+				assert(norm_ex != nullptr);
+				VerifyLogicalPlan(*norm_ex, "batch5_corr_exists_empty_agg_gsets", exec_opts);
+			}
+		}
+
+		/* (h) Multi-use BoundLetExpression rejects truly volatile bindings (avoiding duplicate
+		 *     evaluation of random()/nextval()) while allowing single-use volatile bindings
+		 *     and multi-use BoundParamExpression / BoundSqlValueExpression bindings. */
+		{
+			BoundFunction vol_fn{};
+			vol_fn.provider = FunctionProviderKind::HOST_ADAPTER;
+			vol_fn.host_payload = {0x42};
+			vol_fn.signature.name = "volatile_rand_i32";
+			vol_fn.signature.return_type = LogicalType::Integer();
+			vol_fn.properties.deterministic = false;
+			vol_fn.properties.default_null_behavior = true;
+
+			auto make_vol_let_plan = [&](bool multi_use, bool use_param_instead) {
+				std::vector<std::unique_ptr<Expression>> lb;
+				if (use_param_instead)
+				{
+					lb.push_back(std::make_unique<BoundParamExpression>(
+						1u, 23u, -1, 0u, "$1", LogicalType::Integer()));
+				}
+				else
+				{
+					lb.push_back(std::make_unique<BoundFunctionExpression>(
+						"volatile_rand_i32", vol_fn, LogicalType::Integer()));
+				}
+				std::unique_ptr<Expression> body;
+				if (multi_use)
+				{
+					auto sum2 = std::make_unique<BoundFunctionExpression>(
+						"+", add_bf, LogicalType::Integer());
+					sum2->children.push_back(std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{111}, ProjectionIndex{0}},
+						"$let", "v", LogicalType::Integer()));
+					sum2->children.push_back(std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{111}, ProjectionIndex{0}},
+						"$let", "v", LogicalType::Integer()));
+					body = std::move(sum2);
+				}
+				else
+				{
+					body = std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{111}, ProjectionIndex{0}},
+						"$let", "v", LogicalType::Integer());
+				}
+				auto let_e = std::make_unique<BoundLetExpression>(
+					TableIndex{111}, std::move(lb), std::move(body), LogicalType::Integer());
+				auto p = std::make_unique<LogicalProjection>(TableIndex{112});
+				p->output_names = {"r"};
+				p->expressions.push_back(std::move(let_e));
+				p->children.push_back(make_get(110, "vol_t", 1, 8));
+				return p;
+			};
+
+			bool rejected_multi_vol = false;
+			try
+			{
+				(void) planner.Normalize(make_vol_let_plan(/*multi_use=*/true, /*use_param_instead=*/false));
+			}
+			catch (const UnsupportedQueryException &)
+			{
+				rejected_multi_vol = true;
+			}
+			assert(rejected_multi_vol);
+
+			auto ok_single_vol = planner.Normalize(
+				make_vol_let_plan(/*multi_use=*/false, /*use_param_instead=*/false));
+			assert(ok_single_vol != nullptr);
+			VerifyLogicalPlan(*ok_single_vol, "batch5_single_use_volatile_let", exec_opts);
+
+			auto ok_multi_param = planner.Normalize(
+				make_vol_let_plan(/*multi_use=*/true, /*use_param_instead=*/true));
+			assert(ok_multi_param != nullptr);
+			VerifyLogicalPlan(*ok_multi_param, "batch5_multi_use_param_let", exec_opts);
+		}
 	}
 }

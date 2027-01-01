@@ -123,10 +123,9 @@ AppendCanonicalLiteralKey(std::ostream &ss, const BoundConstantExpression &c)
 	ss << "T:" << c.Text().size() << "#" << c.Text();
 }
 
-}  // namespace
-
 std::string
-SerializeExpression(const Expression *expression)
+SerializeExpressionInScope(const Expression *expression,
+						   std::vector<size_t> &let_scope)
 {
 	if (expression == nullptr)
 		return "<null>";
@@ -136,6 +135,14 @@ SerializeExpression(const Expression *expression)
 	{
 		case ExpressionType::BOUND_COLUMN_REF: {
 			const auto *column = static_cast<const BoundColumnRefExpression *>(expression);
+			for (size_t d = 0; d < let_scope.size(); ++d)
+			{
+				if (let_scope[let_scope.size() - 1 - d] == column->binding.table_index.index)
+				{
+					ss << "let_arg(" << d << "." << column->binding.column_index.index << ")";
+					return ss.str();
+				}
+			}
 			ss << "col(" << column->binding.table_index.index << "."
 			   << column->binding.column_index.index << ")";
 			break;
@@ -163,10 +170,10 @@ SerializeExpression(const Expression *expression)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(function->children[i].get());
+				ss << SerializeExpressionInScope(function->children[i].get(), let_scope);
 			}
 			if (function->filter_expr)
-				ss << ":filter=" << SerializeExpression(function->filter_expr.get());
+				ss << ":filter=" << SerializeExpressionInScope(function->filter_expr.get(), let_scope);
 			ss << ")";
 			break;
 		}
@@ -180,17 +187,18 @@ SerializeExpression(const Expression *expression)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(aggregate->children[i].get());
+				ss << SerializeExpressionInScope(aggregate->children[i].get(), let_scope);
 			}
 			if (aggregate->filter_expr)
-				ss << ":filter=" << SerializeExpression(aggregate->filter_expr.get());
+				ss << ":filter=" << SerializeExpressionInScope(aggregate->filter_expr.get(), let_scope);
 			for (const auto &ok : aggregate->order_by)
 			{
 				ss << ":ord(" << (ok.ascending ? "A" : "D") << (ok.nulls_first ? "F" : "L")
-				   << "," << ok.collation_tag << ")=" << SerializeExpression(ok.expr.get());
+				   << "," << ok.collation_tag << ")="
+				   << SerializeExpressionInScope(ok.expr.get(), let_scope);
 			}
 			for (const auto &da : aggregate->direct_args)
-				ss << ":dir=" << SerializeExpression(da.get());
+				ss << ":dir=" << SerializeExpressionInScope(da.get(), let_scope);
 			ss << ")";
 			break;
 		}
@@ -201,7 +209,7 @@ SerializeExpression(const Expression *expression)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(conjunction->children[i].get());
+				ss << SerializeExpressionInScope(conjunction->children[i].get(), let_scope);
 			}
 			ss << ")";
 			break;
@@ -213,21 +221,23 @@ SerializeExpression(const Expression *expression)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(subquery->children[i].get());
+				ss << SerializeExpressionInScope(subquery->children[i].get(), let_scope);
 			}
 			ss << ")";
 			break;
 		}
 		case ExpressionType::BOUND_LET: {
 			const auto *let = static_cast<const BoundLetExpression *>(expression);
-			ss << "let:" << let->let_table_index.index << "(";
+			ss << "let(";
 			for (size_t i = 0; i < let->bindings.size(); ++i)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(let->bindings[i].get());
+				ss << SerializeExpressionInScope(let->bindings[i].get(), let_scope);
 			}
-			ss << "=>" << SerializeExpression(let->body.get()) << ")";
+			let_scope.push_back(let->let_table_index.index);
+			ss << "=>" << SerializeExpressionInScope(let->body.get(), let_scope) << ")";
+			let_scope.pop_back();
 			break;
 		}
 		case ExpressionType::BOUND_CASE: {
@@ -237,18 +247,19 @@ SerializeExpression(const Expression *expression)
 			{
 				if (i > 0)
 					ss << ",";
-				ss << SerializeExpression(c->case_checks[i].when_expr.get()) << "->"
-				   << SerializeExpression(c->case_checks[i].then_expr.get());
+				ss << SerializeExpressionInScope(c->case_checks[i].when_expr.get(), let_scope)
+				   << "->"
+				   << SerializeExpressionInScope(c->case_checks[i].then_expr.get(), let_scope);
 			}
 			if (c->else_expr)
-				ss << ",else->" << SerializeExpression(c->else_expr.get());
+				ss << ",else->" << SerializeExpressionInScope(c->else_expr.get(), let_scope);
 			ss << ")";
 			break;
 		}
 		case ExpressionType::BOUND_CAST: {
 			const auto *cast = static_cast<const BoundCastExpression *>(expression);
 			ss << "cast:" << cast->return_type.ToString() << "("
-			   << SerializeExpression(cast->child.get()) << ")";
+			   << SerializeExpressionInScope(cast->child.get(), let_scope) << ")";
 			break;
 		}
 		default:
@@ -256,6 +267,15 @@ SerializeExpression(const Expression *expression)
 			break;
 	}
 	return ss.str();
+}
+
+}  // namespace
+
+std::string
+SerializeExpression(const Expression *expression)
+{
+	std::vector<size_t> let_scope;
+	return SerializeExpressionInScope(expression, let_scope);
 }
 
 std::string

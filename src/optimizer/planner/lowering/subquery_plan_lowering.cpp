@@ -2,10 +2,13 @@
 #include "functions/aggregate_function.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/expression_rewriter.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
@@ -108,74 +111,7 @@ ConjoinGuardExprs(const Expression *lhs, std::unique_ptr<Expression> rhs)
 }
 
 bool
-ExprContainsSubqueryOrLet(const Expression *expr) noexcept
-{
-	if (!expr)
-		return false;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_SUBQUERY:
-		case ExpressionType::BOUND_LET:
-			return true;
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			for (const auto &ch : fn->children)
-			{
-				if (ExprContainsSubqueryOrLet(ch.get()))
-					return true;
-			}
-			return ExprContainsSubqueryOrLet(fn->filter_expr.get());
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
-			for (const auto &ch : agg->children)
-			{
-				if (ExprContainsSubqueryOrLet(ch.get()))
-					return true;
-			}
-			if (ExprContainsSubqueryOrLet(agg->filter_expr.get()))
-				return true;
-			for (const auto &ok : agg->order_by)
-			{
-				if (ExprContainsSubqueryOrLet(ok.expr.get()))
-					return true;
-			}
-			for (const auto &da : agg->direct_args)
-			{
-				if (ExprContainsSubqueryOrLet(da.get()))
-					return true;
-			}
-			return false;
-		}
-		case ExpressionType::BOUND_CONJUNCTION:
-			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
-			{
-				if (ExprContainsSubqueryOrLet(ch.get()))
-					return true;
-			}
-			return false;
-		case ExpressionType::BOUND_CASE: {
-			const auto *c = static_cast<const BoundCaseExpression *>(expr);
-			for (const auto &chk : c->case_checks)
-			{
-				if (ExprContainsSubqueryOrLet(chk.when_expr.get()) ||
-					ExprContainsSubqueryOrLet(chk.then_expr.get()))
-				{
-					return true;
-				}
-			}
-			return ExprContainsSubqueryOrLet(c->else_expr.get());
-		}
-		case ExpressionType::BOUND_CAST:
-			return ExprContainsSubqueryOrLet(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
-		default:
-			return false;
-	}
-}
-
-bool
-ExprContainsRawSubquery(const Expression *expr) noexcept
+ExprContainsSubqueryImpl(const Expression *expr, bool include_let) noexcept
 {
 	if (!expr)
 		return false;
@@ -184,40 +120,42 @@ ExprContainsRawSubquery(const Expression *expr) noexcept
 		case ExpressionType::BOUND_SUBQUERY:
 			return true;
 		case ExpressionType::BOUND_LET: {
+			if (include_let)
+				return true;
 			const auto *let = static_cast<const BoundLetExpression *>(expr);
 			for (const auto &b : let->bindings)
 			{
-				if (ExprContainsRawSubquery(b.get()))
+				if (ExprContainsSubqueryImpl(b.get(), false))
 					return true;
 			}
-			return ExprContainsRawSubquery(let->body.get());
+			return ExprContainsSubqueryImpl(let->body.get(), false);
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			for (const auto &ch : fn->children)
 			{
-				if (ExprContainsRawSubquery(ch.get()))
+				if (ExprContainsSubqueryImpl(ch.get(), include_let))
 					return true;
 			}
-			return ExprContainsRawSubquery(fn->filter_expr.get());
+			return ExprContainsSubqueryImpl(fn->filter_expr.get(), include_let);
 		}
 		case ExpressionType::BOUND_AGGREGATE: {
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &ch : agg->children)
 			{
-				if (ExprContainsRawSubquery(ch.get()))
+				if (ExprContainsSubqueryImpl(ch.get(), include_let))
 					return true;
 			}
-			if (ExprContainsRawSubquery(agg->filter_expr.get()))
+			if (ExprContainsSubqueryImpl(agg->filter_expr.get(), include_let))
 				return true;
 			for (const auto &ok : agg->order_by)
 			{
-				if (ExprContainsRawSubquery(ok.expr.get()))
+				if (ExprContainsSubqueryImpl(ok.expr.get(), include_let))
 					return true;
 			}
 			for (const auto &da : agg->direct_args)
 			{
-				if (ExprContainsRawSubquery(da.get()))
+				if (ExprContainsSubqueryImpl(da.get(), include_let))
 					return true;
 			}
 			return false;
@@ -225,7 +163,7 @@ ExprContainsRawSubquery(const Expression *expr) noexcept
 		case ExpressionType::BOUND_CONJUNCTION:
 			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
 			{
-				if (ExprContainsRawSubquery(ch.get()))
+				if (ExprContainsSubqueryImpl(ch.get(), include_let))
 					return true;
 			}
 			return false;
@@ -233,20 +171,32 @@ ExprContainsRawSubquery(const Expression *expr) noexcept
 			const auto *c = static_cast<const BoundCaseExpression *>(expr);
 			for (const auto &chk : c->case_checks)
 			{
-				if (ExprContainsRawSubquery(chk.when_expr.get()) ||
-					ExprContainsRawSubquery(chk.then_expr.get()))
+				if (ExprContainsSubqueryImpl(chk.when_expr.get(), include_let) ||
+					ExprContainsSubqueryImpl(chk.then_expr.get(), include_let))
 				{
 					return true;
 				}
 			}
-			return ExprContainsRawSubquery(c->else_expr.get());
+			return ExprContainsSubqueryImpl(c->else_expr.get(), include_let);
 		}
 		case ExpressionType::BOUND_CAST:
-			return ExprContainsRawSubquery(
-				static_cast<const BoundCastExpression *>(expr)->child.get());
+			return ExprContainsSubqueryImpl(
+				static_cast<const BoundCastExpression *>(expr)->child.get(), include_let);
 		default:
 			return false;
 	}
+}
+
+bool
+ExprContainsSubqueryOrLet(const Expression *expr) noexcept
+{
+	return ExprContainsSubqueryImpl(expr, /*include_let=*/true);
+}
+
+bool
+ExprContainsRawSubquery(const Expression *expr) noexcept
+{
+	return ExprContainsSubqueryImpl(expr, /*include_let=*/false);
 }
 
 std::vector<ColumnBinding>
@@ -764,12 +714,50 @@ WrapArraySublinkPlan(std::unique_ptr<LogicalOperator> sub_plan,
 	return out_proj;
 }
 
+void LowerSubqueriesInOperator(std::unique_ptr<LogicalOperator> &op, size_t &next_table_index);
+void RestorePositionalOutputsIfNeeded(std::unique_ptr<LogicalOperator> &plan,
+									  const std::vector<LogicalOutputColumn> &expected_cols,
+									  size_t &next_table_index,
+									  std::map<BindingKey, ColumnBinding> *out_root_remaps = nullptr);
+bool LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
+							   std::unique_ptr<LogicalOperator> &plan,
+							   size_t &next_table_index,
+							   const Expression *active_guard);
+
+void
+LowerSubplanAndRemapOutputs(BoundSubqueryExpression &subquery, size_t &next_table_index)
+{
+	if (!subquery.subquery_plan)
+		return;
+	std::vector<LogicalOutputColumn> orig_cols;
+	const bool had_orig_cols = TryCollectLogicalOutputs(
+		subquery.subquery_plan.get(), orig_cols, /*respect_projected_columns=*/true);
+	LowerSubqueriesInOperator(subquery.subquery_plan, next_table_index);
+	if (!had_orig_cols)
+		return;
+	std::map<BindingKey, ColumnBinding> root_remaps;
+	RestorePositionalOutputsIfNeeded(
+		subquery.subquery_plan, orig_cols, next_table_index, &root_remaps);
+	if (!root_remaps.empty())
+	{
+		for (auto &b : subquery.inner_output_bindings)
+		{
+			auto it = root_remaps.find(ToBindingKey(b));
+			if (it != root_remaps.end())
+				b = it->second;
+		}
+		for (auto &ch : subquery.children)
+			RemapExpressionBindings(ch.get(), root_remaps);
+	}
+}
+
 std::unique_ptr<LogicalOperator>
 BuildDependentJoin(std::unique_ptr<LogicalOperator> left,
 				   BoundSubqueryExpression *subquery,
 				   bool negated,
 				   bool top_level_where,
-				   size_t &next_table_index)
+				   size_t &next_table_index,
+				   bool subplan_already_lowered = false)
 {
 	if (!subquery || !subquery->subquery_plan)
 		throw UnsupportedQueryException("Unsupported subquery predicate");
@@ -777,7 +765,8 @@ BuildDependentJoin(std::unique_ptr<LogicalOperator> left,
 	if (subquery->subquery_kind == SubqueryKind::ALL && !top_level_where)
 		throw UnsupportedQueryException("Unsupported ALL subquery outside top-level WHERE");
 
-	LowerSubqueriesInPlan(subquery->subquery_plan, next_table_index);
+	if (!subplan_already_lowered)
+		LowerSubplanAndRemapOutputs(*subquery, next_table_index);
 	std::unique_ptr<LogicalOperator> right = std::move(subquery->subquery_plan);
 
 	int join_type = JOIN_SEMI;
@@ -819,6 +808,8 @@ BuildDependentJoin(std::unique_ptr<LogicalOperator> left,
 				throw UnsupportedQueryException(
 					"Unsupported nested subquery in subquery comparison condition");
 			}
+			std::unique_ptr<LogicalOperator> dummy;
+			LowerExpressionSubqueries(condition, dummy, next_table_index, nullptr);
 		}
 		if (subquery->subquery_kind == SubqueryKind::ALL)
 		{
@@ -992,6 +983,10 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 		}
 		case ExpressionType::BOUND_LET: {
 			auto *let = static_cast<BoundLetExpression *>(expression.get());
+			if (!let->body)
+				throw UnsupportedQueryException("Failed to expand BoundLetExpression body");
+			std::vector<size_t> ref_counts(let->bindings.size(), 0);
+			CountLetBindingReferences(let->body.get(), let->let_table_index.index, ref_counts);
 			bool promoted = false;
 			std::map<BindingKey, Expression *> repl_map;
 			for (size_t i = 0; i < let->bindings.size(); ++i)
@@ -1003,11 +998,15 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 					throw UnsupportedQueryException(
 						"Unsupported unlowered subquery inside BoundLet binding");
 				}
+				if (ref_counts[i] > 1 &&
+					!IsSingleEvalSafeForDuplicateInlining(let->bindings[i].get()))
+				{
+					throw UnsupportedQueryException(
+						"Unsupported non-deterministic multi-use BoundLet binding");
+				}
 				repl_map[{let->let_table_index.index, i}] = let->bindings[i].get();
 			}
 			auto expanded_body = std::move(let->body);
-			if (!expanded_body)
-				throw UnsupportedQueryException("Failed to expand BoundLetExpression body");
 			ReplaceExpressionBindingsInPlace(expanded_body, repl_map);
 			promoted = LowerExpressionSubqueries(
 				expanded_body, plan, next_table_index, active_guard) || promoted;
@@ -1155,7 +1154,7 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 			if (subquery->subquery_kind == SubqueryKind::EXISTS ||
 				subquery->subquery_kind == SubqueryKind::ANY)
 			{
-				LowerSubqueriesInPlan(subquery->subquery_plan, next_table_index);
+				LowerSubplanAndRemapOutputs(*subquery, next_table_index);
 				if (!subquery->children.empty() && subquery->children[0])
 				{
 					if (ExprContainsRawSubquery(subquery->children[0].get()))
@@ -1186,7 +1185,12 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 				}
 
 				auto join_plan = BuildDependentJoin(
-					std::move(plan), subquery, /*negated=*/false, /*top_level_where=*/false, next_table_index);
+					std::move(plan),
+					subquery,
+					/*negated=*/false,
+					/*top_level_where=*/false,
+					next_table_index,
+					/*subplan_already_lowered=*/true);
 				auto *join = static_cast<LogicalComparisonJoin *>(join_plan.get());
 				if (!join->mark_index.has_value())
 					throw UnsupportedQueryException("Failed to allocate mark join index");
@@ -1219,7 +1223,7 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 				return true;
 			}
 
-			LowerSubqueriesInPlan(subquery->subquery_plan, next_table_index);
+			LowerSubplanAndRemapOutputs(*subquery, next_table_index);
 			const bool is_array_sublink = (subquery->subquery_kind == SubqueryKind::ARRAY);
 			if (is_array_sublink)
 			{
@@ -1509,7 +1513,8 @@ LowerFilterConjuncts(std::unique_ptr<LogicalOperator> input_plan,
 void
 RestorePositionalOutputsIfNeeded(std::unique_ptr<LogicalOperator> &plan,
 								 const std::vector<LogicalOutputColumn> &expected_cols,
-								 size_t &next_table_index)
+								 size_t &next_table_index,
+								 std::map<BindingKey, ColumnBinding> *out_root_remaps)
 {
 	if (!plan || expected_cols.empty())
 		return;
@@ -1519,7 +1524,8 @@ RestorePositionalOutputsIfNeeded(std::unique_ptr<LogicalOperator> &plan,
 	{
 		return;
 	}
-	auto proj = std::make_unique<LogicalProjection>(TableIndex{next_table_index++});
+	const TableIndex proj_ti{next_table_index++};
+	auto proj = std::make_unique<LogicalProjection>(proj_ti);
 	proj->expressions.reserve(expected_cols.size());
 	proj->output_names.reserve(expected_cols.size());
 	for (size_t i = 0; i < expected_cols.size(); ++i)
@@ -1531,6 +1537,8 @@ RestorePositionalOutputsIfNeeded(std::unique_ptr<LogicalOperator> &plan,
 			col.name.empty() ? ("col" + std::to_string(i + 1)) : col.name,
 			col.type));
 		proj->output_names.push_back(col.name);
+		if (out_root_remaps != nullptr)
+			(*out_root_remaps)[ToBindingKey(col.binding)] = ColumnBinding{proj_ti, ProjectionIndex{i}};
 	}
 	proj->children.push_back(std::move(plan));
 	plan = std::move(proj);
@@ -1541,6 +1549,23 @@ LowerSubqueriesInOperator(std::unique_ptr<LogicalOperator> &op, size_t &next_tab
 {
 	if (!op)
 		return;
+
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+	{
+		auto *agg = static_cast<LogicalAggregate *>(op.get());
+		const bool all_gsets_empty =
+			!agg->grouping_sets.empty() &&
+			std::all_of(agg->grouping_sets.begin(),
+						agg->grouping_sets.end(),
+						[](const std::set<size_t> &s) { return s.empty(); });
+		if (agg->expressions.empty() && agg->grouping_functions.empty() &&
+			((agg->groups.empty() && agg->grouping_sets.empty()) ||
+			 (agg->grouping_sets.size() == 1 && all_gsets_empty)))
+		{
+			op = std::make_unique<LogicalDummyScan>(TableIndex{next_table_index++});
+			return;
+		}
+	}
 
 	if (op->type == LogicalOperatorType::LOGICAL_SET_OPERATION)
 	{

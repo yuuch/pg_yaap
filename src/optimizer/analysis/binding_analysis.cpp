@@ -887,4 +887,73 @@ CollectRootPositionalAncestorTables(const LogicalOperator *root)
 	return root_ancestors;
 }
 
+void
+CountLetBindingReferences(const Expression *e, size_t let_ti, std::vector<size_t> &counts) noexcept
+{
+	if (!e)
+		return;
+	switch (e->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto *col = static_cast<const BoundColumnRefExpression *>(e);
+			if (col->binding.table_index.index == let_ti &&
+				col->binding.column_index.index < counts.size())
+			{
+				++counts[col->binding.column_index.index];
+			}
+			return;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			for (const auto &ch : fn->children)
+				CountLetBindingReferences(ch.get(), let_ti, counts);
+			CountLetBindingReferences(fn->filter_expr.get(), let_ti, counts);
+			return;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(e);
+			for (const auto &ch : agg->children)
+				CountLetBindingReferences(ch.get(), let_ti, counts);
+			CountLetBindingReferences(agg->filter_expr.get(), let_ti, counts);
+			for (const auto &ok : agg->order_by)
+				CountLetBindingReferences(ok.expr.get(), let_ti, counts);
+			for (const auto &da : agg->direct_args)
+				CountLetBindingReferences(da.get(), let_ti, counts);
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
+				CountLetBindingReferences(ch.get(), let_ti, counts);
+			return;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				CountLetBindingReferences(chk.when_expr.get(), let_ti, counts);
+				CountLetBindingReferences(chk.then_expr.get(), let_ti, counts);
+			}
+			CountLetBindingReferences(c->else_expr.get(), let_ti, counts);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+			CountLetBindingReferences(
+				static_cast<const BoundCastExpression *>(e)->child.get(), let_ti, counts);
+			return;
+		case ExpressionType::BOUND_SUBQUERY:
+			for (const auto &ch : static_cast<const BoundSubqueryExpression *>(e)->children)
+				CountLetBindingReferences(ch.get(), let_ti, counts);
+			return;
+		case ExpressionType::BOUND_LET: {
+			const auto *nested = static_cast<const BoundLetExpression *>(e);
+			for (const auto &b : nested->bindings)
+				CountLetBindingReferences(b.get(), let_ti, counts);
+			if (nested->let_table_index.index != let_ti)
+				CountLetBindingReferences(nested->body.get(), let_ti, counts);
+			return;
+		}
+		default:
+			return;
+	}
+}
+
 }  // namespace yaap

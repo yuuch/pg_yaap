@@ -1232,7 +1232,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						  sub_outputs[0].logical_type.StoragePhysicalType() !=
 							  sublink_lt.StoragePhysicalType() ||
 						  (sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL &&
-						   sub_outputs[0].logical_type.scale != sublink_lt.scale)))
+						   (sub_outputs[0].logical_type.scale != sublink_lt.scale ||
+							sub_outputs[0].logical_type.precision != sublink_lt.precision))))
 				{
 					auto col_ref = std::make_unique<yaap::BoundColumnRefExpression>(
 						sub_outputs[0].binding,
@@ -1471,7 +1472,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				rt.IsValid() &&
 				(rt.id != plt.id ||
 				 rt.StoragePhysicalType() != plt.StoragePhysicalType() ||
-				 (rt.id == LogicalTypeId::DECIMAL && rt.scale != plt.scale)))
+				 (rt.id == LogicalTypeId::DECIMAL &&
+				  (rt.scale != plt.scale || rt.precision != plt.precision))))
 			{
 				col_ref = CastOrAdoptType(std::move(col_ref), plt, type_registry_);
 			}

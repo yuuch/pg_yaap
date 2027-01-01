@@ -929,74 +929,22 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				};
 			collect_local_tables(subquery->subquery_plan.get());
 
-			std::function<void(const yaap::Expression *, bool &, bool &)> inspect_refs =
-				[&](const yaap::Expression *e, bool &has_local, bool &has_outer) {
-					if (!e)
-						return;
-					switch (e->type)
-					{
-						case yaap::ExpressionType::BOUND_COLUMN_REF:
-						{
-							const auto *col = static_cast<const yaap::BoundColumnRefExpression *>(e);
-							if (local_tables.find(col->binding.table_index.index) != local_tables.end())
-								has_local = true;
-							else
-								has_outer = true;
-							return;
-						}
-						case yaap::ExpressionType::BOUND_FUNCTION:
-						{
-							const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-							for (const auto &ch : fn->children)
-								inspect_refs(ch.get(), has_local, has_outer);
-							if (fn->filter_expr)
-								inspect_refs(fn->filter_expr.get(), has_local, has_outer);
-							return;
-						}
-						case yaap::ExpressionType::BOUND_AGGREGATE:
-						{
-							const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(e);
-							for (const auto &ch : agg->children)
-								inspect_refs(ch.get(), has_local, has_outer);
-							if (agg->filter_expr)
-								inspect_refs(agg->filter_expr.get(), has_local, has_outer);
-							for (const auto &ok : agg->order_by)
-								inspect_refs(ok.expr.get(), has_local, has_outer);
-							for (const auto &da : agg->direct_args)
-								inspect_refs(da.get(), has_local, has_outer);
-							return;
-						}
-						case yaap::ExpressionType::BOUND_CONJUNCTION:
-							for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
-								inspect_refs(ch.get(), has_local, has_outer);
-							return;
-						case yaap::ExpressionType::BOUND_CAST:
-							inspect_refs(static_cast<const yaap::BoundCastExpression *>(e)->child.get(), has_local, has_outer);
-							return;
-						case yaap::ExpressionType::BOUND_CASE:
-						{
-							const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
-							for (const auto &chk : c->case_checks)
-							{
-								inspect_refs(chk.when_expr.get(), has_local, has_outer);
-								inspect_refs(chk.then_expr.get(), has_local, has_outer);
-							}
-							inspect_refs(c->else_expr.get(), has_local, has_outer);
-							return;
-						}
-						case yaap::ExpressionType::BOUND_LET:
-						{
-							const auto *let = static_cast<const yaap::BoundLetExpression *>(e);
-							for (const auto &b : let->bindings)
-								inspect_refs(b.get(), has_local, has_outer);
-							local_tables.insert(let->let_table_index.index);
-							inspect_refs(let->body.get(), has_local, has_outer);
-							return;
-						}
-						default:
-							return;
-					}
-				};
+			std::set<size_t> bound_let_tables;
+			auto inspect_refs = [&](const yaap::Expression *e, bool &has_local, bool &has_outer) {
+				if (!e)
+					return;
+				std::vector<yaap::ColumnBinding> free_refs;
+				yaap::CollectExpressionColumnRefs(e, free_refs);
+				for (const auto &cb : free_refs)
+				{
+					if (bound_let_tables.find(cb.table_index.index) != bound_let_tables.end())
+						continue;
+					if (local_tables.find(cb.table_index.index) != local_tables.end())
+						has_local = true;
+					else
+						has_outer = true;
+				}
+			};
 
 			std::function<void(std::unique_ptr<yaap::Expression> &)> rewrite_subplan_expr;
 			std::function<void(yaap::LogicalOperator *)> rewrite_subplan_op;
@@ -1060,22 +1008,24 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 					case yaap::ExpressionType::BOUND_SUBQUERY:
 					{
 						auto *nested = static_cast<yaap::BoundSubqueryExpression *>(e.get());
+						if (nested->subquery_plan)
+							collect_local_tables(nested->subquery_plan.get());
 						for (auto &ch : nested->children)
 							rewrite_subplan_expr(ch);
 						if (nested->subquery_plan)
-						{
-							collect_local_tables(nested->subquery_plan.get());
 							rewrite_subplan_op(nested->subquery_plan.get());
-						}
 						break;
 					}
 					case yaap::ExpressionType::BOUND_LET:
 					{
 						auto *let = static_cast<yaap::BoundLetExpression *>(e.get());
-						local_tables.insert(let->let_table_index.index);
 						for (auto &b : let->bindings)
 							rewrite_subplan_expr(b);
+						const bool inserted_let =
+							bound_let_tables.insert(let->let_table_index.index).second;
 						rewrite_subplan_expr(let->body);
+						if (inserted_let)
+							bound_let_tables.erase(let->let_table_index.index);
 						break;
 					}
 					default:
