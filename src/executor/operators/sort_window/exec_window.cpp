@@ -825,9 +825,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 	auto *budget = ResolveWindowBufferState(ctx);
 	const TupleDataLayout *layout = global.layout;
 
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	uint32_t loop_iter = 0;
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       (out.count == 0 || !out.string_budget_reached()))
 	{
-		if (PipelineCancelRequestedEvery(ctx, out.count))
+		if (PipelineCancelRequestedEvery(ctx, loop_iter++))
 			break;
 
 		if (!local.active)
@@ -1281,6 +1283,8 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 		{
 			local.ReleaseCurrentPartition(true, budget);
 		}
+		if (out.count > 0 && out.string_budget_reached())
+			break;
 	}
 
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;

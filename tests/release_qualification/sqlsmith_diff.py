@@ -292,6 +292,13 @@ _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
     "null character not permitted",
 )
 
+_KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS = (
+    # PostgreSQL timestamp.c timestamp_bin/timestamptz_bin reject month/year
+    # interval stride arguments at runtime with ERRCODE_FEATURE_NOT_SUPPORTED (0A000)
+    # (matching DuckDB NotImplementedException on time_bucket with month intervals).
+    "timestamps cannot be binned into intervals containing months or years",
+)
+
 _SELF_TERMINATING_FUNCTIONS = {
     "pg_terminate_backend",
     "pg_cancel_backend",
@@ -314,6 +321,13 @@ def _is_known_pg_data_dependent_54000(error_msg: str) -> bool:
         return False
     low = error_msg.lower()
     return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS)
+
+
+def _is_known_pg_data_dependent_0a000(error_msg: str) -> bool:
+    if _has_yaap_engine_error_marker(error_msg):
+        return False
+    low = (error_msg or "").lower()
+    return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS)
 
 GUC_INTROSPECTION_IDENTIFIERS = {
     "pg_settings",
@@ -1583,6 +1597,8 @@ def _is_valid_eval_order_error(sqlstate: str, error_msg: str) -> bool:
         return not _has_yaap_engine_error_marker(error_msg)
     if _is_pg_nondet_collation_error(sqlstate, error_msg):
         return True
+    if sqlstate == "0A000":
+        return _is_known_pg_data_dependent_0a000(error_msg)
     if sqlstate == "42883":
         low = (error_msg or "").lower()
         return (
@@ -3591,11 +3607,13 @@ class SqlsmithHarness:
             # 3) PG plan-time selectivity estimation (scalarineqsel / eqsel) fails
             #    during EXPLAIN itself with 42P22 on a subquery query where YAAP
             #    returns 0 rows.
-            # 4) Proven undefined AND conjunction evaluation order (`props.has_and`):
+            # 4) Proven undefined conjunction evaluation order (`props.has_and` or
+            #    cross-WHERE subquery/window pushdown merged into a conjunction):
             #    only skipped when runtime probing PROVES either (a) disabling YAAP's
             #    `predicate_ordering` reproduces 42P22 on YAAP itself (confirming
-            #    collation checking is intact), or (b) on 0-row YAAP output an
-            #    individual top-level WHERE AND conjunct produces 0 rows on PG itself.
+            #    collation checking is intact), or (b) on 0-row YAAP output with
+            #    syntactic AND an individual top-level WHERE AND conjunct produces
+            #    0 rows on PG itself.
             # Standalone, guarded-branch, or real collation-drop bugs (including
             # `WHERE s_c = s_icu AND id > 0`) still fail as BUG_ERROR_MISMATCH.
             if (
@@ -3613,11 +3631,11 @@ class SqlsmithHarness:
                         actual_path=actual_path,
                     )
                 if (
-                    props.has_and
+                    (props.has_and or props.has_subquery_or_window)
                     and not _is_case_guarding_indet_collation_err(props, pg_res.error_msg)
                     and (
                         self._probe_yaap_reproduces_42p22_without_predicate_ordering(sql)
-                        or self._probe_pg_empty_where_and_conjunct(sql)
+                        or (props.has_and and self._probe_pg_empty_where_and_conjunct(sql))
                     )
                 ):
                     return EvalOutcome(
