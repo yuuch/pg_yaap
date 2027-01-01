@@ -226,6 +226,7 @@ jobs:
           set -euo pipefail
           PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
           export PATH="${PG_BIN}:$PATH"
+          python3 scripts/run_integration_tests.py --suite unit
           PROFILE="${{ needs.resolve-config.outputs.profile }}"
           SEED="${{ needs.resolve-config.outputs.seed }}"
           # Run PG-backed & unit modules here; Sanitizers run in dedicated job below

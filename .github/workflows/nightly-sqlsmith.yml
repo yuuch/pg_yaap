@@ -98,6 +98,7 @@ jobs:
             libpqxx-dev \
             libpq-dev \
             libboost-regex-dev \
+            python3 \
             git
 
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -145,6 +146,8 @@ jobs:
           mkdir -p sqlsmith-bundle/release sqlsmith-bundle/debug
           cp build-rel/pg_yaap.so sqlsmith-bundle/release/pg_yaap.so
           cp build-dbg/pg_yaap.so sqlsmith-bundle/debug/pg_yaap.so
+
+          python3 scripts/run_integration_tests.py --suite unit
 
       - name: Build upstream anse1/sqlsmith
         run: |

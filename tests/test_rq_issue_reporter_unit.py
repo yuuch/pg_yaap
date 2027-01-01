@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import report_rq_issues as rq
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import report_rq_issues as rq  # noqa: E402
 
 
 class TestRQIssueReporter(unittest.TestCase):
