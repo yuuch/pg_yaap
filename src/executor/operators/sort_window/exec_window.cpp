@@ -730,8 +730,7 @@ TryStartUnorderedFullPartStream(
 				} guard{ctx.dsa, in_arena_dp, &lease};
 
 				const auto *store = static_cast<const TupleDataCollection *>(lease.data);
-				const uint32_t seg_rows = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				const uint32_t seg_rows = YaapAtomicRead(&store->row_count);
 				const char *seg_heap = reinterpret_cast<const char *>(
 					TupleDataCollectionHeapConst(store));
 
@@ -763,7 +762,7 @@ TryStartUnorderedFullPartStream(
 							uint8_t *dst_row = TupleDataCollectionGetRow(dst_tdc, 0u);
 							CopyRowWithHeap(layout, seg_heap, row_ptr, dst_tdc, dst_row,
 							                "window stream first-row");
-							pg_atomic_write_u32(&dst_tdc->row_count, 1u);
+							YaapAtomicWrite(&dst_tdc->row_count, 1u);
 							first_row_tdc = dst_tdc;
 							first_row_ptr = dst_row;
 						}
@@ -963,8 +962,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 							buffer::YaapSharedSegmentReadLease lease{};
 							AcquireWindowSegmentRead(ctx, in_arena_dp, seg, &lease, spill_ptr);
 							const auto *store = static_cast<const TupleDataCollection *>(lease.data);
-							exact_rows += pg_atomic_read_u32(
-								const_cast<pg_atomic_uint32 *>(&store->row_count));
+							exact_rows += YaapAtomicRead(&store->row_count);
 							buffer::YaapSharedSegmentReleaseRead(ctx.dsa, in_arena_dp, &lease);
 						}
 						seg_dp = next_seg;
@@ -1088,7 +1086,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 						EnsureWindowSpillStore(ctx, local.spill_store));
 					ps.leased = true;
 					const auto *store = static_cast<const TupleDataCollection *>(ps.lease.data);
-					const uint32_t nrows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
+					const uint32_t nrows = YaapAtomicRead(&store->row_count);
 					local.rows.reserve(local.rows.size() + nrows);
 					for (uint32_t r = 0; r < nrows; ++r)
 					{
@@ -1237,8 +1235,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					local.stream_row_idx = 0;
 				}
 				const auto *store = static_cast<const TupleDataCollection *>(local.stream_seg.lease.data);
-				const uint32_t seg_rows = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				const uint32_t seg_rows = YaapAtomicRead(&store->row_count);
 				while (local.stream_row_idx < seg_rows &&
 				       out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 				       (out.count == 0 || !out.string_budget_reached()))

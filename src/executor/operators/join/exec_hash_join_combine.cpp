@@ -45,14 +45,14 @@ static uint32_t
 ReadTdcRowCount(const TupleDataCollection *tdc)
 {
 	return tdc == nullptr ? 0u :
-		pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+		YaapAtomicRead(&tdc->row_count);
 }
 
 static uint32_t
 ReadTdcHeapUsed(const TupleDataCollection *tdc)
 {
 	return tdc == nullptr ? 0u :
-		pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+		YaapAtomicRead(&tdc->heap_used);
 }
 
 static uint16_t
@@ -466,12 +466,12 @@ PublishHashJoinCombinedRows(HashJoinGlobalSinkState &global)
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		YAAP_ERROR("pg_yaap: hash join finalize missing combined global TDC");
 
-	pg_atomic_write_u32(&global.build_keys->row_count, global.payload->combined_row_count);
-	pg_atomic_write_u32(&global.build_keys->heap_used, global.payload->combined_key_heap_used);
+	YaapAtomicWrite(&global.build_keys->row_count, global.payload->combined_row_count);
+	YaapAtomicWrite(&global.build_keys->heap_used, global.payload->combined_key_heap_used);
 	if (!global.payload->build_rows_use_keys)
 	{
-		pg_atomic_write_u32(&global.build_rows->row_count, global.payload->combined_row_count);
-		pg_atomic_write_u32(&global.build_rows->heap_used, global.payload->combined_row_heap_used);
+		YaapAtomicWrite(&global.build_rows->row_count, global.payload->combined_row_count);
+		YaapAtomicWrite(&global.build_rows->heap_used, global.payload->combined_row_heap_used);
 	}
 }
 

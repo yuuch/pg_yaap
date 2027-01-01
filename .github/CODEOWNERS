@@ -12,3 +12,4 @@
 /src/optimizer/access_path_provider.hpp         @yuuch
 /src/optimizer/partition_pruner.hpp             @yuuch
 /src/executor/common/exec_host_ops.hpp          @yuuch
+/src/executor/common/exec_host_runtime.hpp      @yuuch

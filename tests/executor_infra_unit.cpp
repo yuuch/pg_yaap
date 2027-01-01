@@ -1,292 +1,62 @@
 /*
  * tests/executor_infra_unit.cpp
  *
- * Dedicated C++ unit tests for consolidated Executor infrastructure:
- *   1. row_store/row_copy.hpp: CopyFixedRow, RelocateStringRefs,
- *      CopyGroupColumns, CopyAggregateState, and CopyRowWithHeap (inline <=12B
- *      strings, out-of-line >12B heap strings with heap offset relocation,
- *      validity bit preservation, and MIN_STRING / SUM_INT64 aggregate state
- *      preservation & heap relocation).
+ * Pure C++20 PG-free unit tests (`-Dstandalone_no_pg=true`) for upper Executor
+ * storage, memory, spill, and row-store infrastructure:
+ *   1. row_store/row_copy.hpp & tuple_data_collection.hpp: CopyFixedRow,
+ *      RelocateStringRefs, CopyGroupColumns, CopyAggregateState, and
+ *      CopyRowWithHeap (inline <=12B strings, out-of-line >12B heap strings
+ *      with heap offset relocation, validity bit preservation, and MIN_STRING /
+ *      SUM_INT64 aggregate state preservation & heap relocation).
  *   2. functions/kernels/agg_state_kernels.hpp: CountStateOps, Int64SumStateOps,
  *      Int64MinMaxOps, and DecimalSumStateOps (including 192-bit intermediate
  *      overflow cancellation and 128-bit finalize overflow rejection).
- *   3. runtime/execution_slots.hpp & common/pipeline_types.hpp: strict
- *      separation of ExecCtx::task_index vs ExecCtx::partial_slot_index.
- *   4. runtime/plan/compiled_plan_header.hpp & operator_descriptor.hpp:
+ *   3. runtime/plan/compiled_plan_header.hpp & operator_descriptor.hpp:
  *      PackHeapRowRef / UnpackHeapRowRef round-trip and CompiledPlanHeader ABI.
+ *   4. common/dsa_allocation.hpp: YaapDsaSafeAllocBytes pagemap safety bounds.
+ *   5. common/exec_host_runtime.hpp + buffer_manager + row_store:
+ *      Standalone memory arenas, YaapBufferSharedState, YaapSharedSegmentArena,
+ *      YaapSegmentedTdc, YaapSpillStore temporary disk spill/reload, and
+ *      AggregateHashTable (Swiss16 flat + segmented find/insert/probe/combine)
+ *      compiled and linked with ZERO PostgreSQL headers or libraries.
  */
 
 #include <cassert>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
+#include "buffer_manager/yaap_buffer_shared.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
+#include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "buffer_manager/yaap_spill_store.hpp"
 #include "common/dsa_allocation.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "row_store/aggregate_hash_table.hpp"
 #include "row_store/row_copy.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
-#include "runtime/dsm_control.hpp"
-#include "runtime/execution_slots.hpp"
+#include "row_store/tuple_data_ops.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
-#include "runtime/runtime_dsm.hpp"
 
+using namespace pg_yaap;
 using namespace pg_yaap::pipeline;
 using yaap::core::NumericWideInt;
 using yaap::core::TdcStringRef;
 using yaap::core::WideIntFromInt64;
-
-
-/*
- * Minimal PostgreSQL C runtime stubs for standalone unit testing (outside a
- * live postgres backend process).
- */
-sigjmp_buf *PG_exception_stack = nullptr;
-ErrorContextCallback *error_context_stack = nullptr;
-MemoryContext CurrentMemoryContext = nullptr;
-MemoryContext ErrorContext = nullptr;
-MemoryContext TopMemoryContext = nullptr;
-volatile uint32 InterruptHoldoffCount = 0;
-volatile uint32 QueryCancelHoldoffCount = 0;
-
-static MemoryContextData g_fake_top_mcxt{};
-static MemoryContextData g_fake_error_mcxt{};
-static MemoryContextData g_fake_edata_mcxt{};
-static MemoryContext g_stub_deleted_mcxt = nullptr;
-static MemoryContext g_stub_reparented_mcxt = nullptr;
-static MemoryContext g_stub_reparented_parent = nullptr;
-static MemoryContext g_stub_copy_seen_mcxt = nullptr;
-static bool g_stub_copy_error_oom = false;
-static int g_stub_elevel = 0;
-static int g_stub_last_sqlstate = 0;
-static int g_stub_flush_count = 0;
-static ErrorData *g_stub_rethrown_edata = nullptr;
-
-extern "C" {
-
-MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
-{
-	return &g_fake_edata_mcxt;
-}
-#if PG_VERSION_NUM >= 160000
-MemoryContext GetMemoryChunkContext(void *ptr)
-{
-	return ptr != nullptr ? &g_fake_edata_mcxt : nullptr;
-}
-#endif
-void MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
-{
-	g_stub_reparented_mcxt = context;
-	g_stub_reparented_parent = new_parent;
-}
-void MemoryContextDelete(MemoryContext context) { g_stub_deleted_mcxt = context; }
-ErrorData *CopyErrorData(void)
-{
-	g_stub_copy_seen_mcxt = CurrentMemoryContext;
-	if (g_stub_copy_error_oom)
-	{
-		g_stub_elevel = ERROR;
-		g_stub_last_sqlstate = ERRCODE_OUT_OF_MEMORY;
-		CurrentMemoryContext = ErrorContext;
-		siglongjmp(*PG_exception_stack, 1);
-	}
-	ErrorData *ed = nullptr;
-#if PG_VERSION_NUM >= 160000
-	ed = static_cast<ErrorData *>(std::calloc(1, sizeof(ErrorData)));
-#else
-	g_fake_edata_mcxt.type = T_AllocSetContext;
-	{
-		char *raw = static_cast<char *>(std::calloc(1, MAXALIGN(sizeof(MemoryContext)) + sizeof(ErrorData)));
-		if (raw != nullptr)
-		{
-			ed = reinterpret_cast<ErrorData *>(raw + MAXALIGN(sizeof(MemoryContext)));
-			*(reinterpret_cast<MemoryContext *>(reinterpret_cast<char *>(ed) - sizeof(void *))) = &g_fake_edata_mcxt;
-		}
-	}
-#endif
-	if (ed != nullptr)
-	{
-		ed->elevel = ERROR;
-		ed->sqlerrcode = g_stub_last_sqlstate != 0
-			? g_stub_last_sqlstate
-			: ERRCODE_DIVISION_BY_ZERO;
-		ed->assoc_context = CurrentMemoryContext;
-	}
-	return ed;
-}
-int geterrcode(void) { return g_stub_last_sqlstate != 0 ? g_stub_last_sqlstate : ERRCODE_INTERNAL_ERROR; }
-void FlushErrorState(void) { ++g_stub_flush_count; }
-void FreeErrorData(ErrorData *edata)
-{
-	if (edata == nullptr)
-		return;
-#if PG_VERSION_NUM >= 160000
-	std::free(edata);
-#else
-	std::free(reinterpret_cast<char *>(edata) - MAXALIGN(sizeof(MemoryContext)));
-#endif
-}
-void ReThrowError(ErrorData *edata)
-{
-	g_stub_rethrown_edata = edata;
-	g_stub_last_sqlstate = edata != nullptr ? edata->sqlerrcode : 0;
-	CurrentMemoryContext = ErrorContext;
-	if (PG_exception_stack != nullptr)
-		siglongjmp(*PG_exception_stack, 1);
-	std::abort();
-}
-void pg_re_throw(void)
-{
-	if (PG_exception_stack != nullptr)
-		siglongjmp(*PG_exception_stack, 1);
-	std::abort();
-}
-void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
-void *MemoryContextAllocExtended(MemoryContext, Size size, int flags)
-{
-	if (flags & MCXT_ALLOC_ZERO)
-		return std::calloc(1, size ? size : 1);
-	return std::malloc(size ? size : 1);
-}
-void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
-{
-	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
-	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
-	void *ptr = nullptr;
-	if (posix_memalign(&ptr, align, rounded) != 0)
-		return (flags & MCXT_ALLOC_NO_OOM) ? nullptr : (std::abort(), nullptr);
-	if (flags & MCXT_ALLOC_ZERO)
-		std::memset(ptr, 0, rounded);
-	return ptr;
-}
-void pfree(void *ptr) { std::free(ptr); }
-
-bool
-errstart(int elevel, const char *domain)
-{
-	(void) domain;
-	g_stub_elevel = elevel;
-	if (elevel >= ERROR)
-	{
-		if (PG_exception_stack == nullptr)
-			std::abort();
-		return true;
-	}
-	return false;
-}
-
-bool
-errstart_cold(int elevel, const char *domain)
-{
-	return errstart(elevel, domain);
-}
-
-void
-errfinish(const char *filename, int lineno, const char *funcname)
-{
-	(void) filename;
-	(void) lineno;
-	(void) funcname;
-	if (g_stub_elevel >= ERROR)
-	{
-		CurrentMemoryContext = ErrorContext;
-		if (PG_exception_stack != nullptr)
-			siglongjmp(*PG_exception_stack, 1);
-		std::abort();
-	}
-}
-
-int
-errcode(int sqlerrcode)
-{
-	g_stub_last_sqlstate = sqlerrcode;
-	return 0;
-}
-
-int
-errmsg(const char *fmt, ...)
-{
-	(void) fmt;
-	return 0;
-}
-
-int
-errmsg_internal(const char *fmt, ...)
-{
-	(void) fmt;
-	return 0;
-}
-
-void
-#if PG_VERSION_NUM >= 160000
-ExceptionalCondition(const char *conditionName,
-                     const char *fileName,
-                     int lineNumber)
-#else
-ExceptionalCondition(const char *conditionName,
-                     const char *errorType,
-                     const char *fileName,
-                     int lineNumber)
-#endif
-{
-#if PG_VERSION_NUM < 160000
-	(void) errorType;
-#endif
-	(void) conditionName;
-	(void) fileName;
-	(void) lineNumber;
-	std::abort();
-}
-
-dsa_pointer
-dsa_allocate_extended(dsa_area *area, Size size, int flags)
-{
-	(void) area;
-	(void) size;
-	(void) flags;
-	std::abort();
-}
-
-#undef vsnprintf
-#undef snprintf
-
-int
-pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
-{
-	return ::vsnprintf(str, count, fmt, args);
-}
-
-int
-pg_snprintf(char *str, size_t count, const char *fmt, ...)
-{
-	va_list args;
-	va_start(args, fmt);
-	const int n = ::vsnprintf(str, count, fmt, args);
-	va_end(args);
-	return n;
-}
-
-int
-s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
-{
-	(void) file;
-	(void) line;
-	(void) func;
-	if (lock != nullptr)
-		*lock = 1;
-	return 0;
-}
-
-}  // extern "C"
 
 namespace {
 
@@ -301,7 +71,7 @@ AllocStandaloneTdc(const TupleDataLayout *layout,
 	std::vector<uint8_t> buf(bytes, 0);
 	out_tdc = reinterpret_cast<TupleDataCollection *>(buf.data());
 	TupleDataCollectionInit(out_tdc, row_capacity, layout->row_width,
-	                        InvalidDsaPointer, heap_capacity);
+	                        kInvalidShmemPtr, heap_capacity);
 	return buf;
 }
 
@@ -371,7 +141,7 @@ TestRowCopyPrimitives()
 		const std::string dummy_pad(37, 'P');
 		assert(TupleDataCollectionStoreStringBytes(
 			dst_tdc, dummy_pad.data(), static_cast<uint32_t>(dummy_pad.size()), &dummy_ref));
-		assert(pg_atomic_read_u32(&dst_tdc->heap_used) == 37u);
+		assert(YaapAtomicRead(&dst_tdc->heap_used) == 37u);
 	}
 
 	uint8_t *src_row0 = nullptr;
@@ -395,13 +165,11 @@ TestRowCopyPrimitives()
 		src_row0 + layout->aggregates()[0].offset, 4200, 3);
 	std::memcpy(src_row0 + layout->aggregates()[1].offset, &ref_agg_str, sizeof(ref_agg_str));
 
-	/* 1. CopyRowWithHeap relocates both column and MIN_STRING out-of-line strings into dst_tdc heap. */
 	uint8_t *dst_row0 = nullptr;
 	assert(TupleDataCollectionAppendRow(dst_tdc, &dst_row0) == 0);
 	CopyRowWithHeap(layout, src_tdc, src_row0, dst_tdc, dst_row0);
 
-	/* Mutate source heap after copy to prove deep heap isolation. */
-	std::memset(TupleDataCollectionHeap(src_tdc), 'X', pg_atomic_read_u32(&src_tdc->heap_used));
+	std::memset(TupleDataCollectionHeap(src_tdc), 'X', YaapAtomicRead(&src_tdc->heap_used));
 
 	int64_t got_val = 0;
 	TdcStringRef got_short{};
@@ -423,7 +191,6 @@ TestRowCopyPrimitives()
 		dst_row0 + layout->aggregates()[0].offset, got_sum));
 	assert(got_sum == 4200);
 
-	/* 2. CopyGroupColumns + CopyAggregateState on a row with NULL long string and out-of-line MIN_STRING. */
 	const std::string kAggStr2 = "second_out_of_line_min_string_aggregate_payload";
 	const TdcStringRef ref_agg_str2 = WriteStringIntoTdc(src_tdc, kAggStr2);
 	uint8_t *src_row1 = nullptr;
@@ -445,7 +212,7 @@ TestRowCopyPrimitives()
 	CopyGroupColumns(layout, src_tdc, src_row1, dst_tdc, dst_row1);
 	CopyAggregateState(layout, src_tdc, src_row1, dst_tdc, dst_row1);
 
-	std::memset(TupleDataCollectionHeap(src_tdc), 'Y', pg_atomic_read_u32(&src_tdc->heap_used));
+	std::memset(TupleDataCollectionHeap(src_tdc), 'Y', YaapAtomicRead(&src_tdc->heap_used));
 
 	assert(!TupleDataLayoutColumnIsNull(layout, dst_row1, 0));
 	assert(!TupleDataLayoutColumnIsNull(layout, dst_row1, 1));
@@ -459,7 +226,6 @@ TestRowCopyPrimitives()
 	std::memcpy(&got_agg_str2, dst_row1 + layout->aggregates()[1].offset, sizeof(got_agg_str2));
 	assert(ReadStringFromTdc(dst_tdc, got_agg_str2) == kAggStr2);
 
-	/* 3. Explicit CopyFixedRow + RelocateStringRefs and raw-heap CopyRowWithHeap into a third standalone TDC. */
 	TupleDataCollection *third_tdc = nullptr;
 	auto third_buf = AllocStandaloneTdc(layout, 4, 1024, third_tdc);
 	uint8_t *third_row0 = nullptr;
@@ -496,7 +262,6 @@ TestAggStateKernels()
 {
 	using namespace yaap::core::agg_kernels;
 
-	/* CountStateOps: UB-free two's-complement accumulation & combine. */
 	alignas(8) uint8_t c1[CountStateOps::kStateSize]{};
 	alignas(8) uint8_t c2[CountStateOps::kStateSize]{};
 	CountStateOps::Init(c1);
@@ -506,7 +271,6 @@ TestAggStateKernels()
 	CountStateOps::Combine(c1, c2);
 	assert(CountStateOps::Finalize(c1) == 425);
 
-	/* Int64SumStateOps: empty NULL vs non-empty sum + two's-complement wrap safety. */
 	alignas(8) uint8_t s1[Int64SumStateOps::kStateSize]{};
 	alignas(8) uint8_t s2[Int64SumStateOps::kStateSize]{};
 	Int64SumStateOps::Init(s1);
@@ -514,13 +278,12 @@ TestAggStateKernels()
 	int64_t out_i64 = 123;
 	assert(!Int64SumStateOps::Finalize(s1, out_i64));
 	Int64SumStateOps::Add(s1, std::numeric_limits<int64_t>::max(), 1);
-	Int64SumStateOps::Add(s1, 10, 1); /* intermediate unsigned wrap */
+	Int64SumStateOps::Add(s1, 10, 1);
 	Int64SumStateOps::Add(s2, -20, 1);
 	Int64SumStateOps::Combine(s1, s2);
 	assert(Int64SumStateOps::Finalize(s1, out_i64));
 	assert(out_i64 == std::numeric_limits<int64_t>::max() - 10);
 
-	/* Int64MinMaxOps: with-flag and sentinel variants. */
 	alignas(8) uint8_t mm1[Int64MinMaxOps::kWithFlagStateSize]{};
 	Int64MinMaxOps::InitWithFlag(mm1);
 	assert(!Int64MinMaxOps::FinalizeWithFlag(mm1, out_i64));
@@ -529,7 +292,6 @@ TestAggStateKernels()
 	Int64MinMaxOps::UpdateWithFlag(mm1, 99, /*is_max=*/false);
 	assert(Int64MinMaxOps::FinalizeWithFlag(mm1, out_i64) && out_i64 == -17);
 
-	/* DecimalSumStateOps: 192-bit intermediate overflow that cancels back into 128-bit range! */
 	alignas(16) uint8_t d1[DecimalSumStateOps::kStateSize]{};
 	alignas(16) uint8_t d2[DecimalSumStateOps::kStateSize]{};
 	std::memset(d1, 0, sizeof(d1));
@@ -541,54 +303,19 @@ TestAggStateKernels()
 
 	DecimalAccum192 acc_pos{};
 	acc_pos.AddWide(kNearMaxFinite128);
-	acc_pos.AddWide(WideIntFromInt64(1000)); /* exceeds signed 128-bit finite bank max! */
+	acc_pos.AddWide(WideIntFromInt64(1000));
 	DecimalSumStateOps::AddAccum192(d1, acc_pos, 2);
 
-	/* Before cancellation, finalizing d1 must report 128-bit overflow (false). */
 	bool has_val = false;
 	bool is_special = false;
 	NumericWideInt out_dec = WideIntFromInt64(0);
 	assert(!DecimalSumStateOps::TryFinalizeSum(d1, has_val, is_special, out_dec));
 
-	/* Combine cancelling negative delta from d2 -> back inside 128-bit range! */
 	DecimalSumStateOps::AddFinite(d2, WideIntFromInt64(-1500), 1);
 	DecimalSumStateOps::Combine(d1, d2);
 	assert(DecimalSumStateOps::TryFinalizeSum(d1, has_val, is_special, out_dec));
 	assert(has_val && !is_special);
 	assert(out_dec == kNearMaxFinite128 - WideIntFromInt64(500));
-}
-
-static void
-TestExecutionSlotsSeparation()
-{
-	PipelineSharedControl ctl{};
-	ctl.num_workers = 4;
-
-	/* 1. Unbound worker fallback (leader vs bgworker). */
-	ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, &ctl};
-	assert(ExecutionWorkerCount(leader_ctx) == 4u);
-	assert(ExecutionWorkerSlot(leader_ctx) == 4u);
-	assert(ExecutionTaskSlot(leader_ctx) == 4u);
-	assert(ExecutionPartialSlot(leader_ctx) == 4u);
-
-	ExecCtx worker_ctx{nullptr, nullptr, 2, &ctl};
-	assert(ExecutionWorkerSlot(worker_ctx) == 2u);
-	assert(ExecutionTaskSlot(worker_ctx) == 2u);
-	assert(ExecutionPartialSlot(worker_ctx) == 2u);
-
-	/* 2. Scheduled PIPELINE_RUN task with task_index=3 leasing MetaPipeline partial_slot_index=1:
-	 *    task_index and partial_slot_index MUST remain distinct! */
-	worker_ctx.task_index = 3u;
-	worker_ctx.partial_slot_index = 1u;
-	assert(ExecutionWorkerSlot(worker_ctx) == 2u);
-	assert(ExecutionTaskSlot(worker_ctx) == 3u);
-	assert(ExecutionPartialSlot(worker_ctx) == 1u);
-
-	/* 3. Partitioned SINK_COMBINE / OPERATOR_WORK task (partial_slot_index = UINT32_MAX). */
-	worker_ctx.task_index = 7u;
-	worker_ctx.partial_slot_index = UINT32_MAX;
-	assert(ExecutionTaskSlot(worker_ctx) == 7u);
-	assert(ExecutionPartialSlot(worker_ctx) == 7u);
 }
 
 static void
@@ -647,7 +374,6 @@ TestRequiredHeapBytesForRow()
 	assert(TupleDataCollectionAppendRow(tdc, &row) == 0);
 	std::memset(row, 0, layout->row_width);
 
-	/* 1. 9..12B inline TdcStringRef + NULL column (with stale >12B bytes) + uninitialized MIN_STRING -> 0 heap bytes. */
 	const TdcStringRef ref_11b = WriteStringIntoTdc(tdc, "11_byte_str");
 	const TdcStringRef ref_stale = WriteStringIntoTdc(tdc, "stale_out_of_line_string_ignored_when_null");
 	assert(ref_11b.len <= TdcStringRef::kInlineLength);
@@ -660,7 +386,6 @@ TestRequiredHeapBytesForRow()
 	std::memcpy(row + layout->aggregates()[0].offset, &uninit_agg, sizeof(uninit_agg));
 	assert(TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row) == 0u);
 
-	/* 2. Out-of-line >12B column + inline <=12B MIN_STRING -> only column length counted. */
 	const std::string kLongCol = "out_of_line_column_payload_29";
 	const TdcStringRef ref_long_col = WriteStringIntoTdc(tdc, kLongCol);
 	const TdcStringRef ref_inline_agg = WriteStringIntoTdc(tdc, "12_byte_aggr");
@@ -672,7 +397,6 @@ TestRequiredHeapBytesForRow()
 	std::memcpy(row + layout->aggregates()[0].offset, &ref_inline_agg, sizeof(ref_inline_agg));
 	assert(TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row) == kLongCol.size());
 
-	/* 3. Out-of-line >12B column + out-of-line >12B MIN_STRING -> both lengths counted. */
 	const std::string kLongAgg = "out_of_line_min_string_agg_payload";
 	const TdcStringRef ref_long_agg = WriteStringIntoTdc(tdc, kLongAgg);
 	std::memcpy(row + layout->aggregates()[0].offset, &ref_long_agg, sizeof(ref_long_agg));
@@ -681,112 +405,19 @@ TestRequiredHeapBytesForRow()
 }
 
 static void
-TestErrorCaptureAndBridgeInvariants()
-{
-	/* P1 compile-time contract: DestroyRuntimeDsm must remain noexcept so
-	 * C++ catch(...) blocks and MemoryContextResetCallback never siglongjmp. */
-	static_assert(noexcept(pg_yaap::pipeline::DestroyRuntimeDsm(nullptr)),
-	              "DestroyRuntimeDsm must be noexcept");
-
-	MemoryContextData caller_mcxt{};
-	TopMemoryContext = &g_fake_top_mcxt;
-	ErrorContext = &g_fake_error_mcxt;
-
-	/* P2: CaptureErrorDataInOwnContext() must restore CurrentMemoryContext
-	 * on BOTH success and OOM failure paths. */
-	CurrentMemoryContext = &caller_mcxt;
-	g_stub_copy_error_oom = false;
-	g_stub_copy_seen_mcxt = nullptr;
-	g_stub_deleted_mcxt = nullptr;
-	g_stub_last_sqlstate = ERRCODE_DIVISION_BY_ZERO;
-	ErrorData *ed = yaap::postgres::CaptureErrorDataInOwnContext();
-	assert(ed != nullptr);
-	assert(ed->assoc_context == &g_fake_edata_mcxt);
-	assert(g_stub_copy_seen_mcxt == &g_fake_edata_mcxt);
-	assert(CurrentMemoryContext == &caller_mcxt);
-
-	/* ReThrowTopMemoryErrorData reparents edata context under ErrorContext. */
-	g_stub_reparented_mcxt = nullptr;
-	g_stub_reparented_parent = nullptr;
-	g_stub_rethrown_edata = nullptr;
-	volatile bool caught_rethrow = false;
-	PG_TRY();
-	{
-		yaap::postgres::ReThrowTopMemoryErrorData(ed);
-	}
-	PG_CATCH();
-	{
-		caught_rethrow = true;
-	}
-	PG_END_TRY();
-	assert(caught_rethrow);
-	assert(g_stub_reparented_mcxt == &g_fake_edata_mcxt);
-	assert(g_stub_reparented_parent == ErrorContext);
-	assert(g_stub_rethrown_edata == ed);
-	assert(g_stub_last_sqlstate == ERRCODE_DIVISION_BY_ZERO);
-	FreeErrorData(ed);
-
-	/* OOM inside CaptureErrorDataInOwnContext() returns nullptr, deletes its
-	 * child context, flushes error state, and restores caller context. */
-	CurrentMemoryContext = &caller_mcxt;
-	g_stub_copy_error_oom = true;
-	g_stub_deleted_mcxt = nullptr;
-	const int flushes_before = g_stub_flush_count;
-	ErrorData *oom_ed = yaap::postgres::CaptureErrorDataInOwnContext();
-	assert(oom_ed == nullptr);
-	assert(g_stub_deleted_mcxt == &g_fake_edata_mcxt);
-	assert(g_stub_flush_count == flushes_before + 1);
-	assert(CurrentMemoryContext == &caller_mcxt);
-	g_stub_copy_error_oom = false;
-
-	/* P3b: ReThrowTopMemoryErrorData(nullptr) must default to
-	 * ERRCODE_OUT_OF_MEMORY (never XX000), and preserve explicit SQLSTATE. */
-	auto verify_null_rethrow_sqlstate = [](auto call_fn, int expected_sqlstate) {
-		g_stub_last_sqlstate = 0;
-		volatile bool caught = false;
-		PG_TRY();
-		{
-			call_fn();
-		}
-		PG_CATCH();
-		{
-			caught = true;
-		}
-		PG_END_TRY();
-		assert(caught);
-		assert(g_stub_last_sqlstate == expected_sqlstate);
-	};
-
-	verify_null_rethrow_sqlstate(
-		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr); },
-		ERRCODE_OUT_OF_MEMORY);
-	verify_null_rethrow_sqlstate(
-		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr, 0); },
-		ERRCODE_OUT_OF_MEMORY);
-	verify_null_rethrow_sqlstate(
-		[]() { yaap::postgres::ReThrowTopMemoryErrorData(nullptr, ERRCODE_QUERY_CANCELED); },
-		ERRCODE_QUERY_CANCELED);
-
-	CurrentMemoryContext = nullptr;
-	ErrorContext = nullptr;
-	TopMemoryContext = nullptr;
-}
-
-static void
 TestDsaSafeAllocBounds()
 {
-	using namespace pg_yaap;
 	auto check_safe = [](size_t req) {
 		const size_t safe = YaapDsaSafeAllocBytes(req);
 		assert(safe >= req);
 		if (safe > 8192u && safe <= kYaapMaxSafeDsaOddSegmentBytes)
 		{
 			const size_t npages = (safe + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
-			const size_t rem = (npages * sizeof(dsa_pointer)) % kYaapPgFpmPageSize;
+			const size_t rem = (npages * sizeof(YaapShmemPtr)) % kYaapPgFpmPageSize;
 			const size_t max_meta =
-				(kYaapPgDsaHeaderReserve + npages * sizeof(dsa_pointer) + kYaapPgFpmPageSize - 1u) /
+				(kYaapPgDsaHeaderReserve + npages * sizeof(YaapShmemPtr) + kYaapPgFpmPageSize - 1u) /
 				kYaapPgFpmPageSize;
-			assert(kYaapPgDsaHeaderReserve + rem + max_meta * sizeof(dsa_pointer) <= kYaapPgFpmPageSize);
+			assert(kYaapPgDsaHeaderReserve + rem + max_meta * sizeof(YaapShmemPtr) <= kYaapPgFpmPageSize);
 		}
 	};
 	check_safe(4096u);
@@ -798,9 +429,6 @@ TestDsaSafeAllocBounds()
 	check_safe(512ull * 1024ull * 1024ull + 4096u);
 	check_safe(700ull * 1024ull * 1024ull);
 
-	/* Single allocation above 700 MiB (including values near SIZE_MAX that would
-	 * wrap unsigned page-rounding arithmetic) returns InvalidDsaPointer with
-	 * DSA_ALLOC_NO_OOM, and throws ERRCODE_PROGRAM_LIMIT_EXCEEDED otherwise. */
 	const size_t oversized_reqs[] = {
 		kYaapMaxSafeDsaOddSegmentBytes + 1u,
 		kYaapMaxSafeDsaOddSegmentBytes + 4096u,
@@ -811,112 +439,186 @@ TestDsaSafeAllocBounds()
 	for (size_t req : oversized_reqs)
 	{
 		assert(YaapDsaSafeAllocBytes(req) == req);
-		assert(!DsaPointerIsValid(YaapDsaAllocate(nullptr, req, DSA_ALLOC_NO_OOM)));
+		assert(!ShmemPtrIsValid(YaapDsaAllocate(nullptr, req, kShmemAllocNoOom)));
 		bool rejected = false;
 		try
 		{
 			(void) YaapDsaAllocate(nullptr, req);
 		}
-		catch (const yaap::postgres::YaapPgError &e)
+		catch (const YaapExecError &e)
 		{
-			rejected = (e.sqlstate() == ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+			rejected = (e.sqlstate() == YaapSqlState::kProgramLimitExceeded);
 		}
 		assert(rejected);
 	}
 }
 
 static void
-TestPgCppGuardHoldoffAndContextRestore()
+TestStandaloneBufferSpillAndAggregateHashTable()
 {
-	/* Simulate PostgreSQL errfinish() zeroing InterruptHoldoffCount /
-	 * QueryCancelHoldoffCount and switching CurrentMemoryContext to ErrorContext
-	 * before siglongjmp. Both InvokePgKernelCall and InvokePgCleanupNoThrow must
-	 * restore all three so outer LWLock / HoldInterrupts scopes never underflow
-	 * or remain stuck in ErrorContext. */
-	MemoryContextData caller_mcxt{};
-	MemoryContextData error_mcxt{};
-	MemoryContext saved_mcxt = CurrentMemoryContext;
-	MemoryContext saved_err_mcxt = ErrorContext;
-	uint32 saved_holdoff = InterruptHoldoffCount;
-	uint32 saved_cancel = QueryCancelHoldoffCount;
+	/* Exercise standalone memory contexts, standalone shared-memory area,
+	 * YaapBufferSharedState, YaapSharedSegmentArena, YaapSegmentedTdc,
+	 * YaapSpillStore (both shared fileset and local temp spill), and Swiss16
+	 * AggregateHashTable completely without PostgreSQL! */
+	ScopedHostMemoryContext root_ctx =
+		ScopedHostMemoryContext::Create(nullptr, "standalone_executor_test");
+	ScopedHostMemoryContextSwitch ctx_switch(root_ctx.get());
 
-	CurrentMemoryContext = &caller_mcxt;
-	ErrorContext = &error_mcxt;
-	InterruptHoldoffCount = 2;
-	QueryCancelHoldoffCount = 1;
-	g_stub_last_sqlstate = ERRCODE_CONFIGURATION_LIMIT_EXCEEDED;
+	YaapShmemArea *shmem = CreateStandaloneTestShmemArea(32ull * 1024ull * 1024ull);
+	assert(shmem != nullptr);
 
-	/* 1. InvokePgKernelCall (void + value-returning) restores holdoff & context
-	 *    before throwing so RAII LWLockRelease destructors see holdoff > 0. */
-	bool saw_error_void = false;
-	bool saw_holdoff_in_dtor = false;
-	try
+	char tmp_dir_tmpl[] = "/tmp/yaap_standalone_spill_XXXXXX";
+	char *tmp_dir = ::mkdtemp(tmp_dir_tmpl);
+	assert(tmp_dir != nullptr);
+	YaapSpillFileSet *spill_fs = CreateStandaloneTestSpillFileSet(tmp_dir);
+	assert(spill_fs != nullptr);
+
+	buffer::YaapBufferSharedState budget{};
+	buffer::YaapBufferSharedStateInit(&budget, 16ull * 1024ull * 1024ull, 8ull * 1024ull * 1024ull);
+
+	const YaapShmemPtr arena_dp = buffer::YaapSharedSegmentArenaCreate(
+		shmem, &budget, 7, 64u * 1024u);
+	assert(ShmemPtrIsValid(arena_dp));
+
+	/* Build a (INT32 key, STRING_REF str, SUM_INT64 sum) layout in shmem. */
+	TupleDataLayoutSpec spec{};
+	TupleDataLayoutInit(&spec);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::INT32, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 1, 0);
+	(void) TupleDataLayoutAppendAggregate(&spec, TdcAggKind::SUM_INT64, 2, 0);
+	TupleDataLayoutEnableValidity(&spec);
+	TupleDataLayoutSeal(&spec);
+	const uint32_t lbytes = TupleDataLayoutSerializedBytes(spec);
+	const YaapShmemPtr layout_dp = YaapDsaAllocateZero(shmem, lbytes);
+	auto *layout = static_cast<TupleDataLayout *>(YaapShmemGetAddress(shmem, layout_dp));
+	TupleDataLayoutSerializeTo(spec, layout, lbytes);
+
+	/* 1. Segmented TDC append + shared spill/reload round-trip. */
+	buffer::YaapSegmentedTdc seg_tdc{};
+	buffer::YaapSegmentedTdcInit(&seg_tdc, arena_dp, layout_dp, 0, layout->row_width, 4, 256);
+	for (int32_t i = 0; i < 15; ++i)
 	{
-		struct FakeLwLockGuard {
-			bool *ok_out;
-			~FakeLwLockGuard() noexcept
-			{
-				if (InterruptHoldoffCount == 2 && QueryCancelHoldoffCount == 1)
-				{
-					InterruptHoldoffCount = InterruptHoldoffCount - 1u;
-					*ok_out = true;
-				}
-			}
-		} guard{&saw_holdoff_in_dtor};
-		yaap::postgres::InvokePgKernelCall([&]() {
-			CurrentMemoryContext = ErrorContext;
-			InterruptHoldoffCount = 0;
-			QueryCancelHoldoffCount = 0;
-			siglongjmp(*PG_exception_stack, 1);
-		});
+		buffer::YaapSegmentedRowHandle rh{};
+		TupleDataCollection *store = nullptr;
+		uint8_t *row = nullptr;
+		assert(buffer::YaapSegmentedTdcAppendWithHeap(shmem, &budget, &seg_tdc, 32, &rh, &store, &row));
+		std::memset(row, 0, layout->row_width);
+		std::memcpy(row + layout->columns[0].offset, &i, sizeof(i));
+		const std::string payload = "standalone_spill_payload_row_" + std::to_string(i);
+		const TdcStringRef sref = WriteStringIntoTdc(store, payload);
+		std::memcpy(row + layout->columns[1].offset, &sref, sizeof(sref));
 	}
-	catch (const yaap::postgres::PgKernelErrorException &e)
-	{
-		saw_error_void = (e.sqlerrcode() == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
-	}
-	assert(saw_error_void);
-	assert(saw_holdoff_in_dtor);
-	assert(InterruptHoldoffCount == 1);
-	assert(QueryCancelHoldoffCount == 1);
-	assert(CurrentMemoryContext == &caller_mcxt);
+	assert(seg_tdc.segment_count >= 3u);
+	buffer::YaapSegmentedTdcSealPublish(shmem, &seg_tdc);
 
-	InterruptHoldoffCount = 3;
-	QueryCancelHoldoffCount = 2;
-	bool saw_error_ret = false;
-	try
-	{
-		(void) yaap::postgres::InvokePgKernelCall([&]() -> int {
-			CurrentMemoryContext = ErrorContext;
-			InterruptHoldoffCount = 0;
-			QueryCancelHoldoffCount = 0;
-			siglongjmp(*PG_exception_stack, 1);
-			return 0;
-		});
-	}
-	catch (const yaap::postgres::PgKernelErrorException &e)
-	{
-		saw_error_ret = (e.sqlerrcode() == ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
-	}
-	assert(saw_error_ret);
-	assert(InterruptHoldoffCount == 3);
-	assert(QueryCancelHoldoffCount == 2);
-	assert(CurrentMemoryContext == &caller_mcxt);
+	buffer::YaapSpillStore shared_spill(root_ctx.get());
+	shared_spill.AttachSharedFileSet(spill_fs);
+	buffer::YaapSpillExtent seg_extent{};
+	assert(buffer::YaapSharedSegmentSpill(shmem, &budget, seg_tdc.first, arena_dp, &shared_spill, &seg_extent));
+	assert(shared_spill.PrefetchBlock(seg_extent));
+	assert(buffer::YaapSharedSegmentReload(shmem, &budget, seg_tdc.first, arena_dp, &shared_spill, seg_extent));
+	shared_spill.Close();
+	shared_spill.DeleteSharedFile(seg_extent.file_name);
 
-	/* 2. InvokePgCleanupNoThrow swallows PG errors while restoring holdoff & context. */
-	yaap::postgres::InvokePgCleanupNoThrow([&]() {
-		CurrentMemoryContext = ErrorContext;
-		InterruptHoldoffCount = 0;
-		QueryCancelHoldoffCount = 0;
-		siglongjmp(*PG_exception_stack, 1);
-	});
-	assert(InterruptHoldoffCount == 3);
-	assert(QueryCancelHoldoffCount == 2);
-	assert(CurrentMemoryContext == &caller_mcxt);
+	/* Also verify local spill store + YaapSegmentedTdcSpill/Reload. */
+	auto *first_seg = buffer::YaapSharedSegmentResolve(shmem, arena_dp, seg_tdc.first);
+	auto *first_store = static_cast<TupleDataCollection *>(YaapShmemGetAddress(shmem, first_seg->payload_dp));
+	buffer::YaapSpillStore local_spill(root_ctx.get());
+	buffer::YaapSpillExtent local_ext{};
+	assert(buffer::YaapSegmentedTdcSpill(first_store, &local_spill, &local_ext));
+	TupleDataCollection *reloaded_tdc = buffer::YaapSegmentedTdcReload(
+		local_ext, &local_spill, root_ctx.get(), layout_dp);
+	assert(reloaded_tdc != nullptr);
+	assert(YaapAtomicRead(&reloaded_tdc->row_count) == YaapAtomicRead(&first_store->row_count));
 
-	CurrentMemoryContext = saved_mcxt;
-	ErrorContext = saved_err_mcxt;
-	InterruptHoldoffCount = saved_holdoff;
-	QueryCancelHoldoffCount = saved_cancel;
+	const YaapShmemPtr pub_dp = buffer::YaapSegmentedTdcPublishDesc(shmem, seg_tdc);
+	const auto *pub_desc = buffer::YaapSegmentedTdcResolveDesc(shmem, pub_dp);
+	buffer::YaapSegmentedTdcReader reader{};
+	buffer::YaapSegmentedTdcReaderInitShared(&reader, shmem, pub_desc);
+	int32_t expected_idx = 0;
+	for (;;)
+	{
+		buffer::YaapSegmentedRowHandle rh{};
+		TupleDataCollection *st = nullptr;
+		const uint8_t *row = nullptr;
+		if (!buffer::YaapSegmentedTdcReaderNext(shmem, &reader, &rh, &st, &row))
+			break;
+		int32_t k = -1;
+		TdcStringRef sr{};
+		std::memcpy(&k, row + layout->columns[0].offset, sizeof(k));
+		std::memcpy(&sr, row + layout->columns[1].offset, sizeof(sr));
+		assert(k == expected_idx);
+		assert(ReadStringFromTdc(st, sr) == "standalone_spill_payload_row_" + std::to_string(expected_idx));
+		++expected_idx;
+	}
+	assert(expected_idx == 15);
+	buffer::YaapSegmentedTdcReaderClose(shmem, &reader);
+	buffer::YaapSegmentedTdcDestroy(shmem, &budget, &seg_tdc);
+	YaapShmemFree(shmem, pub_dp);
+
+	/* 2. Swiss16 AggregateHashTable standalone batch insert + probe + combine. */
+	const uint32_t aht_cap = AggregateHashTableChooseCapacity(64);
+	const YaapShmemPtr tdc_dp = TupleDataCollectionAllocate(shmem, 64, layout->row_width, 4096);
+	auto *aht_tdc = static_cast<TupleDataCollection *>(YaapShmemGetAddress(shmem, tdc_dp));
+	TupleDataCollectionInit(aht_tdc, 64, layout->row_width, layout_dp, 4096);
+
+	const YaapShmemPtr aht_dp = YaapDsaAllocateZero(shmem, AggregateHashTableAllocSize(aht_cap));
+	auto *aht = static_cast<AggregateHashTable *>(YaapShmemGetAddress(shmem, aht_dp));
+	AggregateHashTableInit(aht, aht_cap, tdc_dp);
+
+	PipelineChunk chunk{};
+	chunk.reset();
+	chunk.count = 8;
+	for (uint16_t r = 0; r < 8; ++r)
+	{
+		const int32_t g = static_cast<int32_t>(r % 4);
+		chunk.int32_col(0)[r] = g;
+		chunk.set_valid(0, r);
+		const std::string gs = "group_str_payload_" + std::to_string(g);
+		chunk.string_col(1)[r] = chunk.store_column_string_bytes(1, gs.data(), static_cast<uint32_t>(gs.size()));
+		chunk.set_valid(1, r);
+		chunk.int64_col(2)[r] = 10;
+		chunk.set_valid(2, r);
+	}
+
+	uint64_t hashes[8]{};
+	HashGroupBatchLogical(layout, chunk, hashes);
+	AggregateHashTableBatchProbeInput probe_in[8]{};
+	AggregateHashTableBatchProbeResult probe_out[8]{};
+	for (uint16_t r = 0; r < 8; ++r)
+		probe_in[r] = AggregateHashTableBatchProbeInput{r, hashes[r]};
+
+	AggregateHashTableFindOrInsertBatch(aht, aht_tdc, layout, chunk, probe_in, 8, probe_out);
+	assert(YaapAtomicRead(&aht_tdc->row_count) == 4u);
+	for (uint16_t r = 0; r < 8; ++r)
+	{
+		uint8_t *row_ptr = TupleDataCollectionGetRow(aht_tdc, probe_out[r].canonical_row_idx);
+		UpdateAggregates(layout, row_ptr, chunk, r, aht_tdc, shmem, &budget);
+	}
+
+	const uint16_t hits = AggregateHashTableProbeOnlyBatch(
+		aht, aht_tdc, layout, chunk, probe_in, 8, probe_out);
+	assert(hits == 8u);
+
+	for (uint32_t g = 0; g < 4u; ++g)
+	{
+		int64_t sum = 0;
+		const uint8_t *rp = TupleDataCollectionGetRowConst(aht_tdc, g);
+		assert(yaap::core::agg_kernels::Int64SumStateOps::Finalize(
+			rp + layout->aggregates()[0].offset, sum));
+		assert(sum == 20);
+	}
+
+	YaapShmemFree(shmem, aht_dp);
+	YaapShmemFree(shmem, tdc_dp);
+	YaapShmemFree(shmem, layout_dp);
+	buffer::YaapSharedSegmentArenaDestroy(shmem, &budget, arena_dp);
+	assert(buffer::YaapBufferResidentBytes(&budget) == 0);
+
+	DestroyStandaloneTestSpillFileSet(spill_fs);
+	std::error_code ec;
+	std::filesystem::remove_all(tmp_dir, ec);
+	DestroyStandaloneTestShmemArea(shmem);
 }
 
 }  // namespace
@@ -927,11 +629,9 @@ main()
 	TestRowCopyPrimitives();
 	TestRequiredHeapBytesForRow();
 	TestAggStateKernels();
-	TestExecutionSlotsSeparation();
 	TestPlanDescriptorInvariants();
-	TestErrorCaptureAndBridgeInvariants();
 	TestDsaSafeAllocBounds();
-	TestPgCppGuardHoldoffAndContextRestore();
+	TestStandaloneBufferSpillAndAggregateHashTable();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

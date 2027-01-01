@@ -476,7 +476,7 @@ StartSkewedSubPartitionChunks(ExecCtx &ctx,
 				r.next_dp = seg->chain_next_dp;
 				AcquireHybridSegment(ctx, join, build->segment_arena_dp, seg, spill, &r.lease, p->arena_dp);
 				r.tdc = static_cast<const TupleDataCollection *>(r.lease.data);
-				r.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&r.tdc->row_count));
+				r.count = YaapAtomicRead(&r.tdc->row_count);
 				r.row = 0;
 			}
 			return true;
@@ -836,7 +836,7 @@ RepartitionAndPushSubItems(ExecCtx &ctx,
 			r.next_dp = seg->chain_next_dp;
 			AcquireHybridSegment(ctx, join, arena_dp, seg, spill, &r.lease, p->arena_dp);
 			r.tdc = static_cast<const TupleDataCollection *>(r.lease.data);
-			r.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&r.tdc->row_count));
+			r.count = YaapAtomicRead(&r.tdc->row_count);
 			r.row = 0;
 		}
 		return true;

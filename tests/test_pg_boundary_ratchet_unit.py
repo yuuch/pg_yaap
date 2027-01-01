@@ -172,25 +172,13 @@ class PgBoundaryRatchetUnitTests(unittest.TestCase):
             subprocess.check_call([cc, "-c", str(clean_c), "-o", str(clean_o)])
             subprocess.check_call([cc, "-c", str(bad_c), "-o", str(bad_o)])
 
-            subprocess.check_call(
-                [ar, "rcs", str(build_dir / "src/core/libyaap_core.a"), str(clean_o)]
-            )
-            subprocess.check_call(
-                [
-                    ar,
-                    "rcs",
-                    str(build_dir / "src/optimizer/libyaap_optimizer.a"),
-                    str(bad_o),
-                ]
-            )
-            subprocess.check_call(
-                [
-                    ar,
-                    "rcs",
-                    str(build_dir / "libyaap_executor_compiler.a"),
-                    str(clean_o),
-                ]
-            )
+            for label, rel_path, required in RATCHET.STANDALONE_ARCHIVE_SPECS:
+                if not required:
+                    continue
+                archive_dst = build_dir / rel_path
+                archive_dst.parent.mkdir(parents=True, exist_ok=True)
+                obj = bad_o if label == "libyaap_optimizer.a" else clean_o
+                subprocess.check_call([ar, "rcs", str(archive_dst), str(obj)])
 
             errs = RATCHET.check_archive_symbols(str(build_dir))
             self.assertEqual(len(errs), 1)

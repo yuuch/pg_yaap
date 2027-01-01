@@ -16,22 +16,19 @@
  *                          (leaves aggregate state offsets untouched)
  *   - CopyAggregateState:  copies aggregate state slots, relocating non-inline
  *                          MIN_STRING/MAX_STRING refs and optionally transferring
- *                          LIST_AGG DSA block ownership
+ *                          LIST_AGG shared-memory block ownership
  *   - CopyRowWithHeap:     copies an entire TupleDataLayout row (columns,
  *                          validity bitmap, and any aggregate states) and
  *                          relocates all out-of-line string references into
  *                          `dst_tdc`
  */
 
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
-
 #include <cstdint>
 #include <cstring>
 
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -43,7 +40,7 @@ CopyFixedRow(const TupleDataLayout *layout,
              const uint8_t *src_row,
              uint8_t *dst_row) noexcept
 {
-	Assert(layout != nullptr && src_row != nullptr && dst_row != nullptr);
+	YAAP_ASSERT(layout != nullptr && src_row != nullptr && dst_row != nullptr);
 	std::memcpy(dst_row, src_row, layout->row_width);
 }
 
@@ -54,7 +51,7 @@ RelocateStringRefs(const TupleDataLayout *layout,
                    uint8_t *dst_row,
                    const char *err_ctx = "row copy")
 {
-	Assert(layout != nullptr && dst_row != nullptr);
+	YAAP_ASSERT(layout != nullptr && dst_row != nullptr);
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
@@ -72,9 +69,9 @@ RelocateStringRefs(const TupleDataLayout *layout,
 		if ((src_ptr == nullptr && src_ref.len != 0) ||
 		    dst_tdc == nullptr ||
 		    !TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			YAAP_ERROR("pg_yaap: %s ran out of TDC string heap (len=%u)",
-			           err_ctx != nullptr ? err_ctx : "row copy",
-			           src_ref.len);
+			YaapThrowInternalError("pg_yaap: %s ran out of TDC string heap (len=%u)",
+			                       err_ctx != nullptr ? err_ctx : "row copy",
+			                       src_ref.len);
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
 }
@@ -87,7 +84,7 @@ CopyGroupColumns(const TupleDataLayout *layout,
                  uint8_t *dst_row,
                  const char *err_ctx = "group column copy")
 {
-	Assert(layout != nullptr && src_row != nullptr && dst_row != nullptr);
+	YAAP_ASSERT(layout != nullptr && src_row != nullptr && dst_row != nullptr);
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
@@ -114,9 +111,9 @@ CopyGroupColumns(const TupleDataLayout *layout,
 		if ((src_ptr == nullptr && src_ref.len != 0) ||
 		    dst_tdc == nullptr ||
 		    !TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			YAAP_ERROR("pg_yaap: %s ran out of TDC string heap (len=%u)",
-			           err_ctx != nullptr ? err_ctx : "group column copy",
-			           src_ref.len);
+			YaapThrowInternalError("pg_yaap: %s ran out of TDC string heap (len=%u)",
+			                       err_ctx != nullptr ? err_ctx : "group column copy",
+			                       src_ref.len);
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
 	if (layout->validity_width > 0)
@@ -150,7 +147,7 @@ CopyAggregateState(const TupleDataLayout *layout,
                    bool transfer_list_agg_ownership = false,
                    const char *err_ctx = "aggregate state copy")
 {
-	Assert(layout != nullptr && src_row != nullptr && dst_row != nullptr);
+	YAAP_ASSERT(layout != nullptr && src_row != nullptr && dst_row != nullptr);
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
@@ -169,9 +166,9 @@ CopyAggregateState(const TupleDataLayout *layout,
 			if ((src_ptr == nullptr && src_ref.len != 0) ||
 			    dst_tdc == nullptr ||
 			    !TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				YAAP_ERROR("pg_yaap: %s ran out of TDC string heap (string agg len=%u)",
-				           err_ctx != nullptr ? err_ctx : "aggregate state copy",
-				           src_ref.len);
+				YaapThrowInternalError("pg_yaap: %s ran out of TDC string heap (string agg len=%u)",
+				                       err_ctx != nullptr ? err_ctx : "aggregate state copy",
+				                       src_ref.len);
 			std::memcpy(dst_row + agg.offset, &dst_ref, sizeof(dst_ref));
 			continue;
 		}
@@ -183,8 +180,8 @@ CopyAggregateState(const TupleDataLayout *layout,
 		{
 			AggListState st{};
 			std::memcpy(&st, src_row + agg.offset, sizeof(st));
-			st.head_block_dp = InvalidDsaPointer;
-			st.tail_block_dp = InvalidDsaPointer;
+			st.head_block_dp = kInvalidShmemPtr;
+			st.tail_block_dp = kInvalidShmemPtr;
 			st.count = 0;
 			std::memcpy(const_cast<uint8_t *>(src_row) + agg.offset, &st, sizeof(st));
 		}

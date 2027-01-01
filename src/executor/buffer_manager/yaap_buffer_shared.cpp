@@ -1,14 +1,8 @@
-#include "postgres/compat/pg_yaap_postgres.h"
-extern "C" {
-#include "postgres.h"
-#include "miscadmin.h"
-#include "storage/lwlock.h"
-#include "utils/elog.h"
-#include "postgres/compat/pg_dsm_compat.h"
-}
-
 #include "buffer_manager/yaap_buffer_shared.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+
+#include "common/exec_error.hpp"
+
+#include <cstdio>
 
 namespace pg_yaap {
 namespace buffer {
@@ -22,8 +16,8 @@ struct YaapGlobalMemoryBudgetSeg
 {
 	uint32_t magic;
 	uint32_t reserved;
-	pg_atomic_uint64 active_resident_bytes;
-	pg_atomic_uint64 peak_resident_bytes;
+	YaapAtomicU64 active_resident_bytes;
+	YaapAtomicU64 peak_resident_bytes;
 };
 
 static YaapGlobalMemoryBudgetSeg *g_global_budget_seg = nullptr;
@@ -34,21 +28,21 @@ InitGlobalBudgetSeg(void *ptr)
 	auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
 	seg->magic = kYaapGlobalBudgetMagic;
 	seg->reserved = 0;
-	pg_atomic_init_u64(&seg->active_resident_bytes, 0);
-	pg_atomic_init_u64(&seg->peak_resident_bytes, 0);
+	YaapAtomicInit(&seg->active_resident_bytes, 0);
+	YaapAtomicInit(&seg->peak_resident_bytes, 0);
 }
 
 static void
-UpdateAtomicPeak(pg_atomic_uint64 *peak_cell, uint64_t val)
+UpdateAtomicPeak(YaapAtomicU64 *peak_cell, uint64_t val) noexcept
 {
-	uint64_t peak = pg_atomic_read_u64(peak_cell);
+	uint64_t peak = YaapAtomicRead(peak_cell);
 	while (val > peak &&
-		   !pg_yaap_atomic_compare_exchange_u64(peak_cell, &peak, val))
+	       !YaapAtomicCompareExchange(peak_cell, &peak, val))
 		;
 }
 
 static void
-UpdatePeak(YaapBufferSharedState *state, uint64_t resident)
+UpdatePeak(YaapBufferSharedState *state, uint64_t resident) noexcept
 {
 	UpdateAtomicPeak(&state->peak_resident_bytes, resident);
 }
@@ -59,19 +53,19 @@ TryChargeGlobalBytes(uint64_t global_limit, uint64_t bytes)
 	if (global_limit == 0 || bytes == 0)
 		return true;
 	if (g_global_budget_seg == nullptr)
-		return !IsUnderPostmaster;
+		return !GetExecHostRuntimeOps().is_under_postmaster();
 	if (bytes > global_limit)
 		return false;
 
-	uint64_t cur = pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+	uint64_t cur = YaapAtomicRead(&g_global_budget_seg->active_resident_bytes);
 	for (;;)
 	{
 		if (cur > global_limit - bytes)
 			return false;
 		uint64_t expected = cur;
-		if (pg_yaap_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
-										   &expected,
-										   cur + bytes))
+		if (YaapAtomicCompareExchange(&g_global_budget_seg->active_resident_bytes,
+		                              &expected,
+		                              cur + bytes))
 		{
 			UpdateAtomicPeak(&g_global_budget_seg->peak_resident_bytes, cur + bytes);
 			return true;
@@ -81,18 +75,18 @@ TryChargeGlobalBytes(uint64_t global_limit, uint64_t bytes)
 }
 
 static void
-SubtractGlobalBytesSaturating(uint64_t bytes)
+SubtractGlobalBytesSaturating(uint64_t bytes) noexcept
 {
 	if (bytes == 0 || g_global_budget_seg == nullptr)
 		return;
-	uint64_t cur = pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+	uint64_t cur = YaapAtomicRead(&g_global_budget_seg->active_resident_bytes);
 	for (;;)
 	{
 		const uint64_t next = (cur >= bytes) ? (cur - bytes) : 0;
 		uint64_t expected = cur;
-		if (pg_yaap_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
-										   &expected,
-										   next))
+		if (YaapAtomicCompareExchange(&g_global_budget_seg->active_resident_bytes,
+		                              &expected,
+		                              next))
 			return;
 		cur = expected;
 	}
@@ -103,39 +97,19 @@ SubtractGlobalBytesSaturating(uint64_t bytes)
 void
 YaapBufferPreattachGlobalBudget(bool warn_if_local)
 {
-	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
+	const auto &ops = GetExecHostRuntimeOps();
+	if (g_global_budget_seg != nullptr || !ops.is_under_postmaster())
 		return;
-	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
-		YAAP_ERROR("pg_yaap: cannot attach global memory budget segment while interrupts are held");
-	if (!pg_yaap_compat_has_shared_named_dsm_registry())
-	{
-		if (warn_if_local)
-		{
-			static bool warned_local_fallback = false;
-			if (!warned_local_fallback)
-			{
-				warned_local_fallback = true;
-				yaap::postgres::InvokePgKernelCall([]() {
-					ereport(WARNING,
-							(errmsg("pg_yaap.global_memory_limit is query-local on PostgreSQL 15-16 without shared_preload_libraries = 'pg_yaap'"),
-							 errhint("Add pg_yaap to shared_preload_libraries and restart PostgreSQL to enforce the memory limit across sessions.")));
-				});
-			}
-		}
-		return;
-	}
-	void *ptr = yaap::postgres::InvokePgKernelCall([]() {
-		bool found = false;
-		return pg_yaap_compat_get_named_dsm_segment(kYaapGlobalBudgetSegName,
-												   sizeof(YaapGlobalMemoryBudgetSeg),
-												   InitGlobalBudgetSeg,
-												   &found);
-	});
+	void *ptr = ops.attach_global_budget_segment(
+		kYaapGlobalBudgetSegName,
+		sizeof(YaapGlobalMemoryBudgetSeg),
+		InitGlobalBudgetSeg,
+		warn_if_local);
 	if (ptr == nullptr)
-		YAAP_ERROR("pg_yaap: GetNamedDSMSegment returned null for global memory budget");
+		return;
 	auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
 	if (seg->magic != kYaapGlobalBudgetMagic)
-		YAAP_ERROR("pg_yaap: global memory budget segment has invalid magic");
+		YaapThrowInternalError("pg_yaap: global memory budget segment has invalid magic");
 	g_global_budget_seg = seg;
 }
 
@@ -144,7 +118,7 @@ YaapBufferGlobalResidentBytes(void)
 {
 	if (g_global_budget_seg == nullptr)
 		return 0;
-	return pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+	return YaapAtomicRead(&g_global_budget_seg->active_resident_bytes);
 }
 
 uint64_t
@@ -171,7 +145,7 @@ YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state)
 {
 	if (state == nullptr || state->global_hard_limit == 0)
 		return;
-	const uint64_t remaining = pg_atomic_exchange_u64(&state->global_charged_bytes, 0);
+	const uint64_t remaining = YaapAtomicExchange(&state->global_charged_bytes, 0);
 	if (remaining > 0)
 		SubtractGlobalBytesSaturating(remaining);
 }
@@ -183,7 +157,7 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
                           uint64_t global_hard_limit)
 {
 	if (state == nullptr || hard_limit == 0 || soft_limit > hard_limit)
-		YAAP_ERROR("pg_yaap: invalid shared buffer limits");
+		YaapThrowInternalError("pg_yaap: invalid shared buffer limits");
 	if (global_hard_limit > 0 && global_hard_limit < hard_limit)
 	{
 		hard_limit = global_hard_limit;
@@ -195,27 +169,22 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
 	}
 	state->hard_limit = hard_limit;
 	state->soft_limit = soft_limit;
-	/* Without a cross-backend shared DSM/shmem registry (PG 15-16 loaded
-	 * without shared_preload_libraries), enforce global_hard_limit through
-	 * the per-query shared hard_limit/soft_limit/resident_bytes rather than
-	 * a process-private TopMemoryContext counter that would drift whenever
-	 * leader and parallel workers charge/release across processes. */
 	state->global_hard_limit =
-		pg_yaap_compat_has_shared_named_dsm_registry() ? global_hard_limit : 0;
-	state->small_arena_dp = InvalidDsaPointer;
-	state->large_arena_dp = InvalidDsaPointer;
-	pg_atomic_init_u64(&state->resident_bytes, 0);
-	pg_atomic_init_u64(&state->global_charged_bytes, 0);
-	pg_atomic_init_u64(&state->spill_bytes, 0);
-	pg_atomic_init_u64(&state->peak_resident_bytes, 0);
-	pg_atomic_init_u64(&state->allocation_count, 0);
-	pg_atomic_init_u64(&state->pressure_epoch, 0);
+		GetExecHostRuntimeOps().has_global_budget_registry() ? global_hard_limit : 0;
+	state->small_arena_dp = kInvalidShmemPtr;
+	state->large_arena_dp = kInvalidShmemPtr;
+	YaapAtomicInit(&state->resident_bytes, 0);
+	YaapAtomicInit(&state->global_charged_bytes, 0);
+	YaapAtomicInit(&state->spill_bytes, 0);
+	YaapAtomicInit(&state->peak_resident_bytes, 0);
+	YaapAtomicInit(&state->allocation_count, 0);
+	YaapAtomicInit(&state->pressure_epoch, 0);
 }
 
 void
 YaapBufferRegisterArenas(YaapBufferSharedState *state,
-                         dsa_pointer small_arena_dp,
-                         dsa_pointer large_arena_dp)
+                         YaapShmemPtr small_arena_dp,
+                         YaapShmemPtr large_arena_dp)
 {
 	if (state == nullptr)
 		return;
@@ -235,7 +204,7 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 		return false;
 	const bool charged_global_seg = (use_global_budget && g_global_budget_seg != nullptr);
 
-	uint64_t resident = pg_atomic_read_u64(&state->resident_bytes);
+	uint64_t resident = YaapAtomicRead(&state->resident_bytes);
 	for (;;)
 	{
 		if (resident > state->hard_limit - bytes)
@@ -245,16 +214,16 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 			return false;
 		}
 		uint64_t expected = resident;
-		if (pg_yaap_atomic_compare_exchange_u64(&state->resident_bytes,
-											   &expected,
-											   resident + bytes))
+		if (YaapAtomicCompareExchange(&state->resident_bytes,
+		                              &expected,
+		                              resident + bytes))
 		{
 			if (charged_global_seg)
-				pg_atomic_fetch_add_u64(&state->global_charged_bytes, bytes);
+				YaapAtomicFetchAdd(&state->global_charged_bytes, bytes);
 			UpdatePeak(state, resident + bytes);
 			if (resident < state->soft_limit && resident + bytes >= state->soft_limit)
-				pg_atomic_fetch_add_u64(&state->pressure_epoch, 1);
-			pg_atomic_fetch_add_u64(&state->allocation_count, 1);
+				YaapAtomicFetchAdd(&state->pressure_epoch, 1);
+			YaapAtomicFetchAdd(&state->allocation_count, 1);
 			return true;
 		}
 		resident = expected;
@@ -271,14 +240,14 @@ YaapBufferChargeExternalBytes(YaapBufferSharedState *state,
 		char msg[512];
 		char detail[512];
 		std::snprintf(msg, sizeof(msg),
-					  "pg_yaap: shared buffer limit exceeded while allocating %s",
-					  what != nullptr ? what : "storage");
+		              "pg_yaap: shared buffer limit exceeded while allocating %s",
+		              what != nullptr ? what : "storage");
 		std::snprintf(detail, sizeof(detail),
-					  "requested %llu bytes with %llu bytes resident and a %llu-byte limit",
-					  (unsigned long long) bytes,
-					  (unsigned long long) YaapBufferResidentBytes(state),
-					  (unsigned long long) (state != nullptr ? state->hard_limit : 0));
-		yaap::postgres::YaapThrowPgErrorWithDetail(ERRCODE_OUT_OF_MEMORY, msg, detail);
+		              "requested %llu bytes with %llu bytes resident and a %llu-byte limit",
+		              static_cast<unsigned long long>(bytes),
+		              static_cast<unsigned long long>(YaapBufferResidentBytes(state)),
+		              static_cast<unsigned long long>(state != nullptr ? state->hard_limit : 0));
+		YaapThrowErrorWithDetail(YaapSqlState::kOutOfMemory, msg, detail);
 	}
 }
 
@@ -287,30 +256,30 @@ YaapBufferReleaseExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 {
 	if (state == nullptr || bytes == 0)
 		return;
-	uint64_t resident = pg_atomic_read_u64(&state->resident_bytes);
+	uint64_t resident = YaapAtomicRead(&state->resident_bytes);
 	for (;;)
 	{
 		if (resident < bytes)
-			YAAP_ERROR("pg_yaap: shared buffer accounting underflow");
+			YaapThrowInternalError("pg_yaap: shared buffer accounting underflow");
 		uint64_t expected = resident;
-		if (pg_yaap_atomic_compare_exchange_u64(&state->resident_bytes,
-											   &expected,
-											   resident - bytes))
+		if (YaapAtomicCompareExchange(&state->resident_bytes,
+		                              &expected,
+		                              resident - bytes))
 			break;
 		resident = expected;
 	}
 	if (state->global_hard_limit > 0 && g_global_budget_seg != nullptr)
 	{
-		uint64_t charged = pg_atomic_read_u64(&state->global_charged_bytes);
+		uint64_t charged = YaapAtomicRead(&state->global_charged_bytes);
 		for (;;)
 		{
 			if (charged == 0)
 				break;
 			const uint64_t dec = (charged >= bytes) ? bytes : charged;
 			uint64_t expected = charged;
-			if (pg_yaap_atomic_compare_exchange_u64(&state->global_charged_bytes,
-											   &expected,
-											   charged - dec))
+			if (YaapAtomicCompareExchange(&state->global_charged_bytes,
+			                              &expected,
+			                              charged - dec))
 			{
 				SubtractGlobalBytesSaturating(dec);
 				break;
@@ -324,14 +293,13 @@ void
 YaapBufferRecordSpillBytes(YaapBufferSharedState *state, uint64_t bytes)
 {
 	if (state != nullptr && bytes > 0)
-		pg_atomic_fetch_add_u64(&state->spill_bytes, bytes);
+		YaapAtomicFetchAdd(&state->spill_bytes, bytes);
 }
 
 uint64_t
 YaapBufferResidentBytes(const YaapBufferSharedState *state)
 {
-	return state == nullptr ? 0 :
-		pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->resident_bytes));
+	return state == nullptr ? 0 : YaapAtomicRead(&state->resident_bytes);
 }
 
 bool
@@ -355,7 +323,7 @@ namespace {
 struct LocalSpillFileSetBinding
 {
 	const YaapBufferSharedState *state = nullptr;
-	SharedFileSet *fileset = nullptr;
+	YaapSpillFileSet *fileset = nullptr;
 };
 
 static constexpr size_t kMaxLocalSpillBindings = 16;
@@ -366,7 +334,7 @@ static size_t g_local_spill_next_evict = 0;
 
 void
 YaapBufferRegisterLocalSpillFileSet(const YaapBufferSharedState *state,
-                                    SharedFileSet *fileset)
+                                    YaapSpillFileSet *fileset)
 {
 	if (state == nullptr || fileset == nullptr)
 		return;
@@ -403,7 +371,7 @@ YaapBufferUnregisterLocalSpillFileSet(const YaapBufferSharedState *state)
 	}
 }
 
-SharedFileSet *
+YaapSpillFileSet *
 YaapBufferLookupLocalSpillFileSet(const YaapBufferSharedState *state)
 {
 	if (state == nullptr)

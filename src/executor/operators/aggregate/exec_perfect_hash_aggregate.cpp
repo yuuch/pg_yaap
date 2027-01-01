@@ -173,7 +173,7 @@ RetirePerfectHashSegmentWithRetry(ExecCtx &ctx, PerfectHashAggSharedPayload *pay
 			payload->global_tdc_dp = InvalidDsaPointer;
 			return;
 		}
-		const uint32_t st = pg_atomic_read_membarrier_u32(&segment->state);
+		const uint32_t st = YaapAtomicReadMembarrier(&segment->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) ||
 			segment->generation != handle.generation)
 		{
@@ -241,7 +241,7 @@ GrowLocalTdc(ExecCtx &ctx, PerfectHashAggLocalSinkState &local)
 	TupleDataCollection *old_tdc = ResolveTdc(ctx.dsa, local.local_tdc_dp);
 	if (old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash local TDC missing");
-	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
 		TupleDataCollectionDefaultHeapCapacity(local.layout, new_capacity);
@@ -290,7 +290,7 @@ GrowGlobalTdc(ExecCtx &ctx, PerfectHashAggGlobalSinkState &global)
 	TupleDataCollection *old_tdc = global.global_tdc;
 	if (old_tdc == nullptr || global.payload == nullptr)
 		YAAP_ERROR("pg_yaap: perfect hash global TDC missing");
-	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
 		TupleDataCollectionDefaultHeapCapacity(global.layout, new_capacity);
@@ -400,7 +400,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 		uint32_t canonical_idx = local.perfect_row_indices[key];
 		if (unlikely(canonical_idx == TDC_INVALID_ROW_INDEX))
 		{
-			while (pg_atomic_read_u32(&tdc->row_count) >= tdc->row_capacity)
+			while (YaapAtomicRead(&tdc->row_count) >= tdc->row_capacity)
 			{
 				GrowLocalTdc(ctx, local);
 				tdc = local.local_tdc;
@@ -727,7 +727,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	}
 
 	auto *buf_state = ResolveBufferState(ctx);
-	const uint32_t distinct = pg_atomic_read_u32(&tdc->row_count);
+	const uint32_t distinct = YaapAtomicRead(&tdc->row_count);
 	const uint16_t *const active_rows = in.has_selection ? in.sel_rows() : nullptr;
 	if (distinct <= 64u)
 	{
@@ -959,7 +959,7 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 		state->local_tdc = ResolveTdc(ctx.dsa, state->local_tdc_dp);
 		if (state->local_tdc == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
-		const uint32_t existing = pg_atomic_read_u32(&state->local_tdc->row_count);
+		const uint32_t existing = YaapAtomicRead(&state->local_tdc->row_count);
 		for (uint32_t r = 0; r < existing; ++r)
 		{
 			uint32_t key = 0;
@@ -1035,7 +1035,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto *local_tdc = ResolveTdc(ctx.dsa, local_dp);
 		if (local_tdc == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
-		const uint32_t local_row_count = pg_atomic_read_u32(&local_tdc->row_count);
+		const uint32_t local_row_count = YaapAtomicRead(&local_tdc->row_count);
 		for (uint32_t row_idx = 0; row_idx < local_row_count; ++row_idx)
 		{
 			const uint8_t *src_row = TupleDataCollectionGetRowConst(local_tdc, row_idx);
@@ -1052,7 +1052,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				: 0u;
 			if (canonical_idx == TDC_INVALID_ROW_INDEX)
 			{
-				while (pg_atomic_read_u32(&global.global_tdc->row_count) >= global.global_tdc->row_capacity ||
+				while (YaapAtomicRead(&global.global_tdc->row_count) >= global.global_tdc->row_capacity ||
 					   !TupleDataCollectionHasSpaceForAppend(global.global_tdc, req_heap))
 					GrowGlobalTdc(ctx, global);
 				uint8_t *dst_row = nullptr;
@@ -1120,8 +1120,8 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: perfect hash segment missing during finalize");
 		const uint64_t used = offsetof(TupleDataCollection, rows) +
-			static_cast<uint64_t>(pg_atomic_read_u32(&global.global_tdc->row_count)) *
-			global.global_tdc->row_width + pg_atomic_read_u32(&global.global_tdc->heap_used);
+			static_cast<uint64_t>(YaapAtomicRead(&global.global_tdc->row_count)) *
+			global.global_tdc->row_width + YaapAtomicRead(&global.global_tdc->heap_used);
 		buffer::YaapSharedSegmentSetUsed(segment, static_cast<uint32_t>(used));
 		buffer::YaapSharedSegmentSeal(segment);
 		buffer::YaapSharedSegmentPublish(segment);
@@ -1207,7 +1207,7 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 
 		auto *seg_tdc = const_cast<TupleDataCollection *>(
 			static_cast<const TupleDataCollection *>(lease.data));
-		const uint32_t row_count = pg_atomic_read_u32(&seg_tdc->row_count);
+		const uint32_t row_count = YaapAtomicRead(&seg_tdc->row_count);
 		while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 		       (out.count == 0 || !out.string_budget_reached()))
 		{
@@ -1225,7 +1225,7 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 	if (global.global_tdc == nullptr || !global.global_tdc->finalized)
 		return SourceResultType::FINISHED;
 
-	const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&global.global_tdc->row_count);
 	while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 	       (out.count == 0 || !out.string_budget_reached()))
 	{

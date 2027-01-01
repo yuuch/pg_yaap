@@ -156,7 +156,7 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 							break;
 						const dsa_pointer next_seg = other->chain_next_dp;
 						if (other != segment &&
-						    pg_atomic_read_u32(&other->readers) == 0 &&
+						    YaapAtomicRead(&other->readers) == 0 &&
 						    buffer::YaapSegmentSpillSingleIfPublished(
 								ctx.dsa, budget, cdesc->arena_dp, other,
 								spill_fs, ctx.mcxt, "materialize", shared_spill))
@@ -490,7 +490,7 @@ ExecMaterialize::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		}
 		auto *store = const_cast<TupleDataCollection *>(
 			static_cast<const TupleDataCollection *>(local.lease.data));
-		const uint32_t rows = pg_atomic_read_u32(&store->row_count);
+		const uint32_t rows = YaapAtomicRead(&store->row_count);
 		if (local.row_index >= rows)
 		{
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(

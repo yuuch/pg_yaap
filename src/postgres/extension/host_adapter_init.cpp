@@ -14,6 +14,7 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "host_adapter_init.h"
 #include "optimizer/trace_logger.hpp"
+#include "pg_exec_host_runtime.hpp"
 
 #include <cstring>
 #include <vector>
@@ -235,6 +236,7 @@ pg_yaap_init_host_adapter(void)
 {
 	static const yaap::postgres::PgHostRuntimeBridge bridge;
 	yaap::postgres::RegisterPgChunkAllocator();
+	yaap::postgres::RegisterPgExecHostRuntime();
 	yaap::core::RegisterHostRuntimeBridge(&bridge);
 	yaap::SetOptimizerTraceLogger(HostTraceLog, HostTraceEnabled);
 

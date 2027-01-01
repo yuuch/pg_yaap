@@ -98,7 +98,7 @@ AcquireHybridSegment(ExecCtx &ctx,
 			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: paired probe canceled");
 		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena, handle, lease))
 			return;
-		if (pg_atomic_read_u32(&segment->state) ==
+		if (YaapAtomicRead(&segment->state) ==
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED)) {
 			const bool loaded = yaap::postgres::InvokePgKernelCall([&]() {
 				return buffer::YaapSharedSegmentReload(
@@ -161,14 +161,14 @@ SpillHybridSegment(ExecCtx &ctx,
 {
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	buffer::YaapSpillExtent extent{};
-	if (pg_atomic_read_u32(&segment->state) !=
+	if (YaapAtomicRead(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		return;
 	const bool spilled = yaap::postgres::InvokePgKernelCall([&]() {
 		return buffer::YaapSharedSegmentSpill(ctx.dsa, Budget(ctx), handle, arena, &spill, &extent);
 	});
 	if (!spilled) {
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		const uint32_t state = YaapAtomicRead(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
 		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) ||
 		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED))
@@ -190,9 +190,9 @@ AdmissionBudget(ExecCtx &ctx, ProbePayload *p, bool hard_mode)
 			return;
 		for (dsa_pointer dp = arena->first_segment_dp; DsaPointerIsValid(dp);) {
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-			if (pg_atomic_read_u32(&segment->state) ==
+			if (YaapAtomicRead(&segment->state) ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-				pg_atomic_read_u32(&segment->readers) == 0 &&
+				YaapAtomicRead(&segment->readers) == 0 &&
 				DsaPointerIsValid(segment->payload_dp))
 				evictable += segment->capacity;
 			dp = segment->next_dp;
@@ -577,7 +577,7 @@ PinBatchSegments(ExecCtx &ctx,
 		AcquireHybridSegment(ctx, join, build_arena_dp, segment, spill, &lease, p->arena_dp);
 		if (segment->generation != segments[idx].generation ||
 			!DsaPointerIsValid(segment->payload_dp) ||
-			pg_atomic_read_u32(&segment->readers) == 0) {
+			YaapAtomicRead(&segment->readers) == 0) {
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, build_arena_dp, &lease);
 			YAAP_ERROR("pg_yaap: batch segment is not pinned before build");
 		}

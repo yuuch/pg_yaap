@@ -2020,6 +2020,49 @@ int
 main()
 {
 	pg_yaap::RegisterPgChunkAllocator();
+	{
+		pg_yaap::ExecHostRuntimeOps mock_ops{};
+		mock_ops.current_memory_context = []() noexcept -> pg_yaap::YaapMemoryContext {
+			return CurrentMemoryContext;
+		};
+		mock_ops.switch_memory_context = [](pg_yaap::YaapMemoryContext target) noexcept {
+			return MemoryContextSwitchTo(target);
+		};
+		mock_ops.in_transient_scratch_context = []() noexcept {
+			return yaap::postgres::InTransientScratchContext();
+		};
+		mock_ops.adjust_transient_scratch_depth = [](int delta) noexcept {
+			yaap::postgres::TransientScratchContextDepth() += delta;
+		};
+		mock_ops.mcxt_alloc = [](pg_yaap::YaapMemoryContext mcxt, size_t bytes, size_t align, uint32_t flags) -> void * {
+			MemoryContext target = mcxt != nullptr ? mcxt : CurrentMemoryContext;
+			int pg_flags = 0;
+			if ((flags & pg_yaap::kHostAllocHuge) != 0 || bytes > MaxAllocSize)
+				pg_flags |= MCXT_ALLOC_HUGE;
+			if ((flags & pg_yaap::kHostAllocNoOom) != 0)
+				pg_flags |= MCXT_ALLOC_NO_OOM;
+			if ((flags & pg_yaap::kHostAllocZero) != 0)
+				pg_flags |= MCXT_ALLOC_ZERO;
+			if (align > MAXIMUM_ALIGNOF)
+				return MemoryContextAllocAligned(target, bytes, align, pg_flags);
+			return MemoryContextAllocExtended(target, bytes, pg_flags);
+		};
+		mock_ops.mcxt_free = [](void *ptr, bool /*aligned*/) noexcept {
+			if (ptr != nullptr)
+				pfree(ptr);
+		};
+		mock_ops.mcxt_create_child = [](pg_yaap::YaapMemoryContext parent, const char *name, size_t min_sz, size_t init_sz, size_t max_sz) {
+			return AllocSetContextCreateInternal(parent != nullptr ? parent : CurrentMemoryContext, name, min_sz, init_sz, max_sz);
+		};
+		mock_ops.mcxt_delete = [](pg_yaap::YaapMemoryContext mcxt, pg_yaap::YaapMemoryContext fallback) noexcept {
+			if (mcxt == nullptr)
+				return;
+			if (CurrentMemoryContext == mcxt)
+				MemoryContextSwitchTo(fallback != nullptr ? fallback : (mcxt->parent != nullptr ? mcxt->parent : TopMemoryContext));
+			MemoryContextDelete(mcxt);
+		};
+		pg_yaap::RegisterExecHostRuntimeOps(mock_ops);
+	}
 	TestFootprintAndSimdAlignment();
 	TestValidityMaskOps();
 	TestConstantAndSelectionVectors();

@@ -63,7 +63,7 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 			HashAggPartition &part = local.local_partitions[p];
 			const TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			const uint32_t existing = tdc != nullptr
-				? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count))
+				? YaapAtomicRead(&tdc->row_count)
 				: 0u;
 			if (existing > 0 && DsaPointerIsValid(part.aht_dp))
 			{
@@ -123,7 +123,7 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 		auto *tail = static_cast<HashAggBypassBlock *>(
 			dsa_get_address(ctx.dsa, part.bypass_tail_dp));
 		if (tail != nullptr &&
-			pg_atomic_read_u32(&tail->tdc.row_count) < tail->tdc.row_capacity)
+			YaapAtomicRead(&tail->tdc.row_count) < tail->tdc.row_capacity)
 			return tail;
 	}
 

@@ -349,8 +349,7 @@ LeaderOutputSession::DrainOneSlot(TupleDataCollection *store,
 								  uint32_t *out_next_row,
 								  bool *out_interrupted)
 {
-	const uint32_t count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&store->row_count));
+	const uint32_t count = YaapAtomicRead(&store->row_count);
 	MemoryContext caller_mcxt = CurrentMemoryContext;
 	*out_interrupted = false;
 
@@ -444,8 +443,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		{
 			if (store != nullptr)
 			{
-				const uint32_t row_count = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&store->row_count));
+				const uint32_t row_count = YaapAtomicRead(&store->row_count);
 				uint32_t next_row = 0;
 				while (next_row < row_count)
 				{
@@ -747,7 +745,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 		if (local.leased_tdc != nullptr)
 		{
-			const uint32_t cur_rows = pg_atomic_read_u32(&local.leased_tdc->row_count);
+			const uint32_t cur_rows = YaapAtomicRead(&local.leased_tdc->row_count);
 			if (cur_rows >= local.leased_tdc->row_capacity ||
 			    !TupleDataCollectionHasSpaceForAppend(local.leased_tdc, need_heap))
 			{
@@ -764,7 +762,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 		if (!TupleDataCollectionHasSpaceForAppend(local.leased_tdc, need_heap))
 		{
-			Assert(pg_atomic_read_u32(&local.leased_tdc->row_count) == 0);
+			Assert(YaapAtomicRead(&local.leased_tdc->row_count) == 0);
 			const uint32_t new_rows = TupleDataCollectionClampRowCapacity(
 				kOutputRingSlotRowCapacity, global.layout->row_width, need_heap, 1);
 			const uint32_t new_heap = std::max<uint32_t>(payload->default_heap_capacity, need_heap);
@@ -796,7 +794,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 	if (local.leased_tdc != nullptr &&
 	    (local.leased_oversized ||
-	     pg_atomic_read_u32(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity ||
+	     YaapAtomicRead(&local.leased_tdc->row_count) >= kOutputRingSlotRowCapacity ||
 	     payload->slot_count <= ExecutionWorkerCount(ctx) ||
 	     pg_atomic_read_u32(&payload->waiting_workers) > 0))
 	{

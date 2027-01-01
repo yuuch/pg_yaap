@@ -604,7 +604,7 @@ EnsurePeerStageAllocated(const TupleDataLayout *layout, StreamingWindowOperatorS
 static void
 SpillPeerStage(StreamingWindowOperatorState &st)
 {
-	if (st.peer_stage == nullptr || pg_atomic_read_u32(&st.peer_stage->row_count) == 0)
+	if (st.peer_stage == nullptr || YaapAtomicRead(&st.peer_stage->row_count) == 0)
 		return;
 	if (!st.peer_spill_mcxt)
 		st.peer_spill_mcxt.emplace(yaap::postgres::ScopedMemoryContext::Create(
@@ -616,8 +616,8 @@ SpillPeerStage(StreamingWindowOperatorState &st)
 	if (!buffer::YaapSegmentedTdcSpill(st.peer_stage, &*st.peer_spill, &extent))
 		YAAP_ERROR("pg_yaap: streaming window peer-group spill failed");
 	st.peer_extents.push_back(extent);
-	pg_atomic_write_u32(&st.peer_stage->row_count, 0);
-	pg_atomic_write_u32(&st.peer_stage->heap_used, 0);
+	YaapAtomicWrite(&st.peer_stage->row_count, 0);
+	YaapAtomicWrite(&st.peer_stage->heap_used, 0);
 }
 
 static void
@@ -660,7 +660,7 @@ AppendRowToPeerBuffer(const TupleDataLayout *layout,
 		st.peer_extents.push_back(extent);
 		return;
 	}
-	if (pg_atomic_read_u32(&st.peer_stage->row_count) >= st.peer_stage->row_capacity ||
+	if (YaapAtomicRead(&st.peer_stage->row_count) >= st.peer_stage->row_capacity ||
 	    (has_strings && !TupleDataCollectionHasSpaceForAppend(st.peer_stage, req_heap)))
 		SpillPeerStage(st);
 	uint8_t *dst = nullptr;
@@ -680,8 +680,8 @@ FinishPeerDrain(StreamingWindowOperatorState &st)
 	st.drain_mcxt.reset();
 	if (st.peer_stage != nullptr)
 	{
-		pg_atomic_write_u32(&st.peer_stage->row_count, 0);
-		pg_atomic_write_u32(&st.peer_stage->heap_used, 0);
+		YaapAtomicWrite(&st.peer_stage->row_count, 0);
+		YaapAtomicWrite(&st.peer_stage->heap_used, 0);
 	}
 	if (st.peer_spill)
 	{
@@ -730,7 +730,7 @@ DrainPeerIntoChunk(ExecCtx &ctx,
 		}
 
 		const uint32_t cur_rows = cur_tdc != nullptr
-			? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count))
+			? YaapAtomicRead(&cur_tdc->row_count)
 			: 0u;
 		if (st.drain_row_idx >= cur_rows)
 		{

@@ -830,7 +830,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			cache.ordinal = ordinal;
 		}
 		auto *tdc = cache.tdc;
-		if (ref->row_index >= pg_atomic_read_u32(&tdc->row_count))
+		if (ref->row_index >= YaapAtomicRead(&tdc->row_count))
 			YAAP_ERROR("pg_yaap: batch hash join segment row out of bounds");
 		const uint64_t offset = offsetof(TupleDataCollection, rows) + static_cast<uint64_t>(ref->row_index) * tdc->row_width;
 		if (offset > UINT32_MAX || offset > segment.capacity || tdc->row_width > segment.capacity - offset)
@@ -875,7 +875,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 				YAAP_ERROR("pg_yaap: batch hash join chain is not pinned");
 			const auto *tdc = static_cast<const TupleDataCollection *>(
 				dsa_get_address(ctx.dsa, segments[ordinal].payload_dp));
-			cursor.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+			cursor.count = YaapAtomicRead(&tdc->row_count);
 			if (cursor.count > tdc->row_capacity)
 				YAAP_ERROR("pg_yaap: batch hash join chain row count out of bounds");
 			cursor.row = 0;
@@ -1134,13 +1134,13 @@ ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		: 0;
 	TupleDataCollection *build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
 	const uint64_t bucket_bytes = DsaPointerIsValid(payload->hash_buckets_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint32_t)
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint32_t)
 		: 0;
 	const uint64_t link_bytes = DsaPointerIsValid(payload->hash_links_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint32_t)
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint32_t)
 		: 0;
 	const uint64_t salt_bytes = DsaPointerIsValid(payload->hash_salts_dp) && build_keys != nullptr
-		? static_cast<uint64_t>(pg_atomic_read_u32(&build_keys->row_count)) * sizeof(uint16_t)
+		? static_cast<uint64_t>(YaapAtomicRead(&build_keys->row_count)) * sizeof(uint16_t)
 		: 0;
 	(void) salt_bytes;
 	(void) bucket_bytes;
@@ -1528,7 +1528,7 @@ TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
 	const bool is_segmented = IsSegmentedProbeMode(probe_mode);
 	const uint32_t total_build_rows = is_segmented
 		? payload->segmented_row_count
-		: (build_keys != nullptr ? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&build_keys->row_count)) : 0u);
+		: (build_keys != nullptr ? YaapAtomicRead(&build_keys->row_count) : 0u);
 	if (total_build_rows > 1)
 		YAAP_ERROR_CODE(ERRCODE_CARDINALITY_VIOLATION,
 		                "more than one row returned by a subquery used as an expression");
@@ -2383,7 +2383,7 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				out.count,
 				matched_rows,
 				is_segmented_build ? payload->segmented_row_count :
-					pg_atomic_read_u32(&build_keys->row_count),
+					YaapAtomicRead(&build_keys->row_count),
 				build_key_layout->row_width,
 				build_row_layout->row_width)));
 	op_state.initialized = true;

@@ -14,9 +14,6 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
-YaapTraceLocalState *g_yaap_trace_local = nullptr;
-YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
-
 namespace {
 
 /* Hard safety ceiling across all processes in one query (64 MB). */
@@ -43,12 +40,6 @@ TimevalToNs(const struct timeval &tv) noexcept
 		return 0;
 	return static_cast<uint64_t>(tv.tv_sec) * UINT64_C(1000000000) +
 		static_cast<uint64_t>(tv.tv_usec) * UINT64_C(1000);
-}
-
-static inline uint64_t
-RelativeNs(uint64_t now_ns, uint64_t origin_ns) noexcept
-{
-	return now_ns >= origin_ns ? (now_ns - origin_ns) : 0u;
 }
 
 static inline uint64_t
@@ -124,28 +115,6 @@ AlignedTraceDsaAllocNoOom(dsa_area *dsa, size_t bytes, dsa_pointer *raw_out)
 	return raw + static_cast<dsa_pointer>(delta);
 }
 
-static inline void
-AppendEventLocal(YaapTraceLocalState *local, const YaapTraceEvent &ev) noexcept
-{
-	if (local->event_count < local->capacity)
-	{
-		local->events[local->event_count] = ev;
-		/*
-		 * Release barrier ensures the full 64B YaapTraceEvent payload is visible
-		 * in shared memory BEFORE event_count increments. Even if a worker
-		 * terminates abruptly, every event in [0, header->event_count) is intact.
-		 */
-		pg_write_barrier();
-		++local->event_count;
-		pg_atomic_write_u64(&local->header->event_count, local->event_count);
-	}
-	else
-	{
-		++local->dropped_count;
-		pg_atomic_write_u64(&local->header->dropped_count, local->dropped_count);
-	}
-}
-
 static inline YaapTraceLevel
 GucTraceModeToLevel(int guc_mode) noexcept
 {
@@ -185,76 +154,6 @@ YaapTraceResolveBufferEvents(YaapTraceSharedHeader *shared, dsa_area *dsa, uint3
 	char *base = static_cast<char *>(dsa_get_address(dsa, shared->events_dp));
 	return reinterpret_cast<YaapTraceEvent *>(
 		base + static_cast<uint64_t>(slot) * shared->events_stride);
-}
-
-void
-YaapTraceRecordInstantImpl(YaapTraceEventType event_type,
-                           YaapTraceCategory category,
-                           uint32_t pipeline_id,
-                           uint32_t task_id,
-                           uint64_t arg) noexcept
-{
-	YaapTraceLocalState *local = g_yaap_trace_local;
-	if (unlikely(local == nullptr))
-		return;
-	const uint64_t now_ns = YaapTraceNow();
-	YaapTraceEvent ev{};
-	ev.timestamp_ns     = RelativeNs(now_ns, local->origin_ns);
-	ev.duration_ns      = 0;
-	ev.cpu_timestamp_ns = 0;
-	ev.cpu_duration_ns  = 0;
-	ev.arg              = arg;
-	ev.event_type       = static_cast<uint32_t>(event_type);
-	ev.category         = static_cast<uint32_t>(category);
-	ev.pipeline_id      = pipeline_id;
-	ev.task_id          = task_id;
-	ev.wait_kind        = static_cast<uint32_t>(YaapTraceWaitKind::NONE);
-	ev.flags            = 0;
-	AppendEventLocal(local, ev);
-}
-
-void
-YaapTraceRecordDurationImpl(YaapTraceEventType event_type,
-                            YaapTraceCategory category,
-                            uint32_t pipeline_id,
-                            uint32_t task_id,
-                            const YaapTraceTimePoint &begin_time,
-                            const YaapTraceTimePoint &end_time,
-                            uint64_t arg,
-                            YaapTraceWaitKind wait_kind) noexcept
-{
-	YaapTraceLocalState *local = g_yaap_trace_local;
-	if (unlikely(local == nullptr))
-		return;
-	const uint64_t rel_begin = RelativeNs(begin_time.monotonic_ns, local->origin_ns);
-	const uint64_t rel_end   = RelativeNs(end_time.monotonic_ns, local->origin_ns);
-
-	YaapTraceEvent ev{};
-	ev.timestamp_ns = rel_begin;
-	ev.duration_ns  = rel_end >= rel_begin ? (rel_end - rel_begin) : 0u;
-	ev.arg          = arg;
-	ev.event_type   = static_cast<uint32_t>(event_type);
-	ev.category     = static_cast<uint32_t>(category);
-	ev.pipeline_id  = pipeline_id;
-	ev.task_id      = task_id;
-	ev.wait_kind    = static_cast<uint32_t>(wait_kind);
-
-	if (local->cpu_clock_available && begin_time.cpu_valid && end_time.cpu_valid)
-	{
-		const uint64_t rel_cpu_begin = RelativeNs(begin_time.cpu_ns, local->cpu_origin_ns);
-		const uint64_t rel_cpu_end   = RelativeNs(end_time.cpu_ns, local->cpu_origin_ns);
-		ev.cpu_timestamp_ns = rel_cpu_begin;
-		ev.cpu_duration_ns  = rel_cpu_end >= rel_cpu_begin ? (rel_cpu_end - rel_cpu_begin) : 0u;
-		ev.flags            = YAAP_TRACE_FLAG_HAS_CPU_TIME;
-	}
-	else
-	{
-		ev.cpu_timestamp_ns = 0;
-		ev.cpu_duration_ns  = 0;
-		ev.flags            = 0;
-	}
-
-	AppendEventLocal(local, ev);
 }
 
 bool
@@ -384,8 +283,8 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 		hdr->minor_page_faults         = 0;
 		hdr->major_page_faults         = 0;
 		hdr->cpu_origin_initialized    = 0;
-		pg_atomic_init_u64(&hdr->event_count, 0);
-		pg_atomic_init_u64(&hdr->dropped_count, 0);
+		YaapAtomicInit(&hdr->event_count, 0);
+		YaapAtomicInit(&hdr->dropped_count, 0);
 	}
 
 	control->trace_root = shared_dp;
@@ -496,8 +395,8 @@ YaapTraceAttachProcess(PipelineSharedControl *control,
 	g_trace_local_storage.events              = events;
 	g_trace_local_storage.origin_ns           = shared->origin_ns;
 	g_trace_local_storage.cpu_origin_ns       = hdr->cpu_origin_ns;
-	g_trace_local_storage.event_count         = pg_atomic_read_u64(&hdr->event_count);
-	g_trace_local_storage.dropped_count       = pg_atomic_read_u64(&hdr->dropped_count);
+	g_trace_local_storage.event_count         = YaapAtomicRead(&hdr->event_count);
+	g_trace_local_storage.dropped_count       = YaapAtomicRead(&hdr->dropped_count);
 	g_trace_local_storage.capacity            = hdr->capacity;
 	g_trace_local_storage.mode                = mode;
 	g_trace_local_storage.cpu_clock_available = (hdr->cpu_clock_available != 0);

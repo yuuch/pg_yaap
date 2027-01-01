@@ -311,7 +311,7 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 
 			const auto *store = static_cast<const TupleDataCollection *>(lease.data);
 			const char *heap_base = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(store));
-			const uint32_t nrows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
+			const uint32_t nrows = YaapAtomicRead(&store->row_count);
 
 			for (uint32_t r = 0; r < nrows; ++r)
 			{

@@ -7,14 +7,11 @@
  * pipeline_leader.cpp, runtime_dsm.cpp).
  */
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <stdbool.h>
+#include <stdint.h>
 
-#include "postgres.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-
+struct MemoryContextData;
+struct dsa_area;
 struct dsm_segment;
 
 typedef enum PgYaapPlanMode
@@ -26,12 +23,12 @@ typedef enum PgYaapPlanMode
 
 typedef struct PgYaapQueryState
 {
-	MemoryContext context;
+	struct MemoryContextData *context;
 	void *parallel_plan;       /* owned by pipeline runtime (FrozenCompiledPlan) */
 	PgYaapPlanMode plan_mode;
 
 	struct dsm_segment *runtime_dsm;
-	dsa_area *runtime_dsa;
+	struct dsa_area *runtime_dsa;
 	bool executed;
 	bool requires_leader_only;
 	char *explain_analyze_stats;
@@ -42,9 +39,5 @@ typedef struct PgYaapQueryState
 	uint64_t plan_physical_compile_ns;
 	uint64_t exec_runtime_bind_ns;
 } PgYaapQueryState;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif  /* PG_YAAP_QUERY_STATE_H */

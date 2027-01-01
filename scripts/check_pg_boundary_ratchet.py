@@ -48,6 +48,7 @@ LOCKED_HOST_TYPES = [
     ("PartitionPruner", "src/optimizer/partition_pruner.hpp"),
     ("HostIndexKeyBindingInfo", "src/executor/common/exec_host_ops.hpp"),
     ("ExecHostTypeOps", "src/executor/common/exec_host_ops.hpp"),
+    ("ExecHostRuntimeOps", "src/executor/common/exec_host_runtime.hpp"),
 ]
 
 OPAQUE_VOID_SCAN_DIRS = [
@@ -60,6 +61,9 @@ OPAQUE_VOID_SCAN_DIRS = [
 STANDALONE_NO_EXTERN_C_DIRS = [
     "src/core",
     "src/optimizer",
+    "src/executor/common",
+    "src/executor/buffer_manager",
+    "src/executor/row_store",
     "src/executor/compiler",
     "src/executor/runtime/plan",
 ]
@@ -76,6 +80,7 @@ GUARDRAIL_WATCH_FILES = {
     "src/optimizer/access_path_provider.hpp",
     "src/optimizer/partition_pruner.hpp",
     "src/executor/common/exec_host_ops.hpp",
+    "src/executor/common/exec_host_runtime.hpp",
 }
 
 BINDING_COPY_OBJECT_ALLOWLIST = {
@@ -127,7 +132,8 @@ FORBIDDEN_C_PG_SYMBOL_RE = re.compile(
     r"SearchSysCache\w*|ReleaseSysCache|SysCacheGetAttr\w*|"
     r"DirectFunctionCall\w*|OidFunctionCall\w*|FunctionCall\d*Coll|FunctionCallInvoke|"
     r"fmgr_info\w*|SPI_\w+|dsa_\w+|dsm_\w+|shm_toc_\w*|"
-    r"LWLock\w*|SpinLock\w*|InitLatch|SetLatch|ResetLatch|WaitLatch\w*|"
+    r"LWLock\w*|SpinLock\w*|InitLatch|SetLatch|ResetLatch|WaitLatch\w*|BackendPidGetProc|"
+    r"BufFile\w*|File(?:Close|Read|Write|Prefetch|Set\w*)|OpenTransientFile\w*|CloseTransientFile|"
     r"relation_open\w*|relation_close|table_open\w*|table_close|"
     r"index_open\w*|index_close|heap_\w+|index_getnext\w*|"
     r"exprType|exprTypmod|exprCollation|get_typlenbyval\w*|"
@@ -456,6 +462,16 @@ def resolve_nm_binary():
     return None
 
 
+STANDALONE_ARCHIVE_SPECS = [
+    ("libyaap_core.a", "src/core/libyaap_core.a", True),
+    ("libyaap_optimizer.a", "src/optimizer/libyaap_optimizer.a", True),
+    ("libyaap_executor_compiler.a", "libyaap_executor_compiler.a", True),
+    ("libyaap_executor_storage.a", "libyaap_executor_storage.a", True),
+    ("libyaap_executor_storage_hot.a", "libyaap_executor_storage_hot.a", True),
+    ("libyaap_llvmjit.a", "libyaap_llvmjit.a", False),
+]
+
+
 def check_archive_symbols(build_dir):
     errors = []
     nm_bin = resolve_nm_binary()
@@ -463,10 +479,8 @@ def check_archive_symbols(build_dir):
         return ["Could not locate `nm` or `llvm-nm` in PATH for archive symbol audit"]
 
     archives = [
-        ("libyaap_core.a", os.path.join(build_dir, "src/core/libyaap_core.a"), True),
-        ("libyaap_optimizer.a", os.path.join(build_dir, "src/optimizer/libyaap_optimizer.a"), True),
-        ("libyaap_executor_compiler.a", os.path.join(build_dir, "libyaap_executor_compiler.a"), True),
-        ("libyaap_llvmjit.a", os.path.join(build_dir, "libyaap_llvmjit.a"), False),
+        (label, os.path.join(build_dir, rel_path), required)
+        for label, rel_path, required in STANDALONE_ARCHIVE_SPECS
     ]
 
     for label, archive_path, required in archives:

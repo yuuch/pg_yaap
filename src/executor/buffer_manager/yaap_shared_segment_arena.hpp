@@ -1,16 +1,11 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/spin.h"
-#include "utils/dsa.h"
-}
-
 #include <cstdint>
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -39,8 +34,8 @@ enum class YaapSharedSegmentState : uint32_t
 /* Runtime-only descriptor; payload contains only caller-defined bytes. */
 struct YaapSharedSegmentDesc
 {
-	pg_atomic_uint32 state;
-	pg_atomic_uint32 readers;
+	YaapAtomicU32 state;
+	YaapAtomicU32 readers;
 	uint32_t arena_id;
 	uint32_t segment_id;
 	uint32_t generation;
@@ -48,18 +43,18 @@ struct YaapSharedSegmentDesc
 	uint64_t owner_tag;
 	uint32_t capacity;
 	uint32_t used;
-	dsa_pointer payload_dp;
-	dsa_pointer self_dp;
-	dsa_pointer next_dp;
-	dsa_pointer chain_next_dp;
+	YaapShmemPtr payload_dp;
+	YaapShmemPtr self_dp;
+	YaapShmemPtr next_dp;
+	YaapShmemPtr chain_next_dp;
 	YaapSpillExtent spill_extent;
 	uint32_t spill_sequence;
-	dsa_pointer free_next_dp;
+	YaapShmemPtr free_next_dp;
 };
 
 struct YaapSharedSegmentArena
 {
-	slock_t mutex;
+	YaapSpinLock mutex;
 	uint32_t arena_id;
 	uint32_t segment_size;
 	uint32_t segment_count;
@@ -67,18 +62,18 @@ struct YaapSharedSegmentArena
 	/* Count of segments on free_payload_segment_dp (each guaranteed to hold a
 	 * valid payload_dp). All writes must hold arena->mutex; lock-free reads are
 	 * advisory fast-path hints only. */
-	pg_atomic_uint32 free_payload_count;
+	YaapAtomicU32 free_payload_count;
 	uint32_t next_segment_id;
 	uint64_t segment_index_bytes;
-	dsa_pointer self_dp;
-	dsa_pointer segment_index_root_dp;
-	dsa_pointer first_segment_dp;
-	dsa_pointer last_segment_dp;
-	dsa_pointer eviction_cursor_dp;
-	/* Payload-less FREE descriptors (payload_dp == InvalidDsaPointer). */
-	dsa_pointer free_segment_dp;
-	/* Payload-bearing FREE descriptors (DsaPointerIsValid(payload_dp)). */
-	dsa_pointer free_payload_segment_dp;
+	YaapShmemPtr self_dp;
+	YaapShmemPtr segment_index_root_dp;
+	YaapShmemPtr first_segment_dp;
+	YaapShmemPtr last_segment_dp;
+	YaapShmemPtr eviction_cursor_dp;
+	/* Payload-less FREE descriptors (payload_dp == kInvalidShmemPtr). */
+	YaapShmemPtr free_segment_dp;
+	/* Payload-bearing FREE descriptors (ShmemPtrIsValid(payload_dp)). */
+	YaapShmemPtr free_payload_segment_dp;
 };
 
 struct YaapSharedSegmentReadLease
@@ -104,85 +99,85 @@ struct YaapSegmentSpillImageHeader
 
 /* Release a published segment's resident payload.  When a shared spill image
  * already exists, preserve and reuse it without requiring a spill store. */
-bool YaapSharedSegmentSpill(dsa_area *dsa,
-							 YaapBufferSharedState *buffer_state,
-							 const YaapSegmentHandle &handle,
-							 dsa_pointer arena_dp,
-							 YaapSpillStore *store,
-							 YaapSpillExtent *extent);
+bool YaapSharedSegmentSpill(YaapShmemArea *dsa,
+                            YaapBufferSharedState *buffer_state,
+                            const YaapSegmentHandle &handle,
+                            YaapShmemPtr arena_dp,
+                            YaapSpillStore *store,
+                            YaapSpillExtent *extent);
 
-bool YaapSharedSegmentReload(dsa_area *dsa,
-							  YaapBufferSharedState *buffer_state,
-							  const YaapSegmentHandle &handle,
-							  dsa_pointer arena_dp,
-							  YaapSpillStore *store,
-							  const YaapSpillExtent &extent,
-							  YaapSharedSegmentReadLease *lease = nullptr);
+bool YaapSharedSegmentReload(YaapShmemArea *dsa,
+                             YaapBufferSharedState *buffer_state,
+                             const YaapSegmentHandle &handle,
+                             YaapShmemPtr arena_dp,
+                             YaapSpillStore *store,
+                             const YaapSpillExtent &extent,
+                             YaapSharedSegmentReadLease *lease = nullptr);
 
-bool YaapSharedSegmentGetSpillExtent(dsa_area *dsa,
-									 const YaapSegmentHandle &handle,
-									 dsa_pointer arena_dp,
-									 YaapSpillExtent *extent);
+bool YaapSharedSegmentGetSpillExtent(YaapShmemArea *dsa,
+                                     const YaapSegmentHandle &handle,
+                                     YaapShmemPtr arena_dp,
+                                     YaapSpillExtent *extent);
 
-dsa_pointer YaapSharedSegmentArenaCreate(dsa_area *dsa,
-										 YaapBufferSharedState *buffer_state,
-										 uint32_t arena_id,
-										 uint32_t segment_size);
+YaapShmemPtr YaapSharedSegmentArenaCreate(YaapShmemArea *dsa,
+                                          YaapBufferSharedState *buffer_state,
+                                          uint32_t arena_id,
+                                          uint32_t segment_size);
 
-YaapSharedSegmentArena *YaapSharedSegmentArenaResolve(dsa_area *dsa,
-												   dsa_pointer arena_dp);
+YaapSharedSegmentArena *YaapSharedSegmentArenaResolve(YaapShmemArea *dsa,
+                                                      YaapShmemPtr arena_dp);
 
-YaapSharedSegmentDesc *YaapSharedSegmentResolve(dsa_area *dsa,
-												 dsa_pointer arena_dp,
-												 const YaapSegmentHandle &handle);
+YaapSharedSegmentDesc *YaapSharedSegmentResolve(YaapShmemArea *dsa,
+                                                YaapShmemPtr arena_dp,
+                                                const YaapSegmentHandle &handle);
 
-YaapSegmentHandle YaapSharedSegmentArenaAllocate(dsa_area *dsa,
-														 YaapBufferSharedState *buffer_state,
-														 dsa_pointer arena_dp,
-														 uint32_t owner_worker,
-														 uint64_t owner_tag = 0,
-														 bool zero_payload = true,
-														 uint32_t min_capacity = 0);
+YaapSegmentHandle YaapSharedSegmentArenaAllocate(YaapShmemArea *dsa,
+                                                 YaapBufferSharedState *buffer_state,
+                                                 YaapShmemPtr arena_dp,
+                                                 uint32_t owner_worker,
+                                                 uint64_t owner_tag = 0,
+                                                 bool zero_payload = true,
+                                                 uint32_t min_capacity = 0);
 
 void YaapSharedSegmentSetUsed(YaapSharedSegmentDesc *segment, uint32_t used);
 void YaapSharedSegmentSeal(YaapSharedSegmentDesc *segment);
 void YaapSharedSegmentPublish(YaapSharedSegmentDesc *segment);
 
-bool YaapSharedSegmentAcquireRead(dsa_area *dsa,
-									 dsa_pointer arena_dp,
-									 const YaapSegmentHandle &handle,
-									 YaapSharedSegmentReadLease *lease);
-void YaapSharedSegmentReleaseRead(dsa_area *dsa,
-									 dsa_pointer arena_dp,
-									 YaapSharedSegmentReadLease *lease);
+bool YaapSharedSegmentAcquireRead(YaapShmemArea *dsa,
+                                  YaapShmemPtr arena_dp,
+                                  const YaapSegmentHandle &handle,
+                                  YaapSharedSegmentReadLease *lease);
+void YaapSharedSegmentReleaseRead(YaapShmemArea *dsa,
+                                  YaapShmemPtr arena_dp,
+                                  YaapSharedSegmentReadLease *lease);
 
-bool YaapSharedSegmentRetire(dsa_area *dsa,
-								 YaapBufferSharedState *buffer_state,
-								 dsa_pointer arena_dp,
-									 const YaapSegmentHandle &handle,
-									 bool discard_payload = false);
+bool YaapSharedSegmentRetire(YaapShmemArea *dsa,
+                             YaapBufferSharedState *buffer_state,
+                             YaapShmemPtr arena_dp,
+                             const YaapSegmentHandle &handle,
+                             bool discard_payload = false);
 
-void YaapSharedSegmentArenaDestroy(dsa_area *dsa,
-										YaapBufferSharedState *buffer_state,
-										dsa_pointer arena_dp);
+void YaapSharedSegmentArenaDestroy(YaapShmemArea *dsa,
+                                   YaapBufferSharedState *buffer_state,
+                                   YaapShmemPtr arena_dp);
 
-uint64_t YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
-												   YaapBufferSharedState *buffer_state,
-												   dsa_pointer arena_dp);
+uint64_t YaapSharedSegmentArenaReleaseFreePayloads(YaapShmemArea *dsa,
+                                                   YaapBufferSharedState *buffer_state,
+                                                   YaapShmemPtr arena_dp);
 
 /* Reclaim resident memory from free payloads and idle (readers == 0)
  * PUBLISHED segments in the given arena until at least bytes_needed bytes
  * have been freed or no evictable segments remain.
  * When spill_fileset is nullptr, eviction is reclaim-only (releases FREE and
  * already-spilled PUBLISHED payloads without performing new disk spills). */
-uint64_t YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
-											  YaapBufferSharedState *buffer_state,
-											  dsa_pointer arena_dp,
-											  SharedFileSet *spill_fileset,
-											  MemoryContext mcxt,
-											  uint64_t bytes_needed,
-											  const YaapSegmentHandle &exclude = YaapSegmentHandle{},
-											  uint64_t owner_tag = 0);
+uint64_t YaapSharedSegmentArenaEvictPublished(YaapShmemArea *dsa,
+                                              YaapBufferSharedState *buffer_state,
+                                              YaapShmemPtr arena_dp,
+                                              YaapSpillFileSet *spill_fileset,
+                                              YaapMemoryContext mcxt,
+                                              uint64_t bytes_needed,
+                                              const YaapSegmentHandle &exclude = YaapSegmentHandle{},
+                                              uint64_t owner_tag = 0);
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

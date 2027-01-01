@@ -173,8 +173,7 @@ TdcHasHeapSpace(const TupleDataCollection *tdc, uint32_t required_heap_bytes)
 {
 	if (required_heap_bytes == 0)
 		return true;
-	const uint32_t heap_used = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+	const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 	return heap_used <= tdc->heap_capacity &&
 		required_heap_bytes <= tdc->heap_capacity - heap_used;
 }
@@ -294,7 +293,7 @@ CompactLocalTdc(const TupleDataLayout *layout,
                 uint64_t &out_live_string_bytes)
 {
 	const uint32_t row_count = old_tdc != nullptr
-		? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&old_tdc->row_count))
+		? YaapAtomicRead(&old_tdc->row_count)
 		: 0;
 	const uint32_t needed_rows = row_count +
 		((replace_slot == UINT32_MAX && append_chunk != nullptr) ? 1u : 0u);
@@ -368,7 +367,7 @@ AppendLocalTieRow(TupleDataCollection *&tie_tdc,
 	}
 	else if (!TupleDataCollectionHasSpaceForAppend(tie_tdc, req_heap))
 	{
-		const uint32_t old_count = pg_atomic_read_u32(&tie_tdc->row_count);
+		const uint32_t old_count = YaapAtomicRead(&tie_tdc->row_count);
 		const uint32_t new_cap = (old_count >= tie_tdc->row_capacity)
 			? std::max<uint32_t>(64u, tie_tdc->row_capacity * 2u)
 			: tie_tdc->row_capacity;
@@ -408,8 +407,8 @@ ResetTdcInPlace(TupleDataCollection *tdc) noexcept
 {
 	if (tdc == nullptr)
 		return;
-	pg_atomic_write_u32(&tdc->row_count, 0);
-	pg_atomic_write_u32(&tdc->heap_used, 0);
+	YaapAtomicWrite(&tdc->row_count, 0);
+	YaapAtomicWrite(&tdc->heap_used, 0);
 }
 
 static dsa_pointer
@@ -420,7 +419,7 @@ RebuildGlobalTdc(ExecCtx &ctx,
                  const uint8_t *append_row_ptr)
 {
 	TupleDataCollection *old_tdc = global.global_tdc;
-	const uint32_t row_count = old_tdc != nullptr ? pg_atomic_read_u32(&old_tdc->row_count) : 0;
+	const uint32_t row_count = old_tdc != nullptr ? YaapAtomicRead(&old_tdc->row_count) : 0;
 	const uint32_t needed_rows = row_count +
 		((replace_slot == UINT32_MAX && append_tdc != nullptr && append_row_ptr != nullptr) ? 1u : 0u);
 	const uint32_t cur_cap = old_tdc != nullptr
@@ -491,7 +490,7 @@ AppendGlobalTieRow(ExecCtx &ctx,
 	}
 	else if (!TupleDataCollectionHasSpaceForAppend(tie_tdc, req_heap))
 	{
-		const uint32_t old_count = pg_atomic_read_u32(&tie_tdc->row_count);
+		const uint32_t old_count = YaapAtomicRead(&tie_tdc->row_count);
 		const uint32_t new_cap = (old_count >= tie_tdc->row_capacity)
 			? std::max<uint32_t>(64u, tie_tdc->row_capacity * 2u)
 			: tie_tdc->row_capacity;
@@ -532,12 +531,12 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 {
 	if (src_tdc == nullptr)
 		return;
-	const uint32_t src_count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&src_tdc->row_count));
+	const uint32_t src_count = YaapAtomicRead(&src_tdc->row_count);
 	for (uint32_t i = 0; i < src_count; ++i)
 	{
 		const uint8_t *src_row = TupleDataCollectionGetRowConst(src_tdc, i);
 		const uint64_t w0 = EncodeStoredRowW0(global.prefix_plan, global.layout, src_tdc, src_row);
-		const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+		const uint32_t row_count = YaapAtomicRead(&global.global_tdc->row_count);
 
 		if (row_count >= global.max_rows)
 		{
@@ -595,7 +594,7 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 			{
 				auto *tie_tdc = static_cast<TupleDataCollection *>(
 					dsa_get_address(ctx.dsa, global.payload->tie_tdc_dp));
-				const uint32_t tie_cnt = pg_atomic_read_u32(&tie_tdc->row_count);
+				const uint32_t tie_cnt = YaapAtomicRead(&tie_tdc->row_count);
 				if (tie_cnt > 0)
 				{
 					const uint8_t *evicted_row = TupleDataCollectionGetRowConst(tie_tdc, tie_cnt - 1);
@@ -767,7 +766,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		if (w0 > cached_global_bound)
 			continue;
 
-		const uint32_t row_count = pg_atomic_read_u32(&local.local_tdc->row_count);
+		const uint32_t row_count = YaapAtomicRead(&local.local_tdc->row_count);
 		if (row_count >= global.max_rows)
 		{
 			if (!local.heap_built)
@@ -848,7 +847,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 			if (global.with_ties && local.tie_tdc != nullptr)
 			{
-				const uint32_t tie_cnt = pg_atomic_read_u32(&local.tie_tdc->row_count);
+				const uint32_t tie_cnt = YaapAtomicRead(&local.tie_tdc->row_count);
 				if (tie_cnt > 0)
 				{
 					const uint8_t *evicted_row = TupleDataCollectionGetRowConst(local.tie_tdc, tie_cnt - 1);
@@ -875,7 +874,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 				old_tdc, &in, row_idx, UINT32_MAX, local.live_string_bytes);
 			pfree(old_tdc);
 			local.dead_string_bytes = 0;
-			slot_id = pg_atomic_read_u32(&local.local_tdc->row_count) - 1;
+			slot_id = YaapAtomicRead(&local.local_tdc->row_count) - 1;
 		}
 		else
 		{
@@ -910,7 +909,7 @@ ExecTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (local.local_tdc == nullptr)
 		return SinkCombineResultType::FINISHED;
 
-	const uint32_t local_count = pg_atomic_read_u32(&local.local_tdc->row_count);
+	const uint32_t local_count = YaapAtomicRead(&local.local_tdc->row_count);
 	if (local_count == 0)
 	{
 		pfree(local.local_tdc);
@@ -970,10 +969,10 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		auto *tie_tdc = static_cast<TupleDataCollection *>(
 			dsa_get_address(ctx.dsa, global.payload->tie_tdc_dp));
-		const uint32_t tie_count = pg_atomic_read_u32(&tie_tdc->row_count);
+		const uint32_t tie_count = YaapAtomicRead(&tie_tdc->row_count);
 		if (tie_count > 0)
 		{
-			const uint32_t base_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+			const uint32_t base_count = YaapAtomicRead(&global.global_tdc->row_count);
 			const uint32_t total_count = base_count + tie_count;
 			uint64_t heap_needed = 0;
 			for (uint32_t i = 0; i < base_count; ++i)
@@ -1016,7 +1015,7 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.payload->tie_tdc_dp = InvalidDsaPointer;
 	}
 
-	const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&global.global_tdc->row_count);
 	const Size indices_bytes = sizeof(OrderSortIndices) + static_cast<Size>(row_count) * sizeof(uint32_t);
 	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(indices_bytes);
 	RuntimeAcquireExternalBytes(ctx, charged_bytes, "top-n sort indices");

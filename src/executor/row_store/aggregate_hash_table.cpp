@@ -6,52 +6,43 @@
  */
 
 #include "row_store/aggregate_hash_table.hpp"
-#include "buffer_manager/yaap_segment_row_refs.hpp"
 
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
+#include "buffer_manager/yaap_segment_row_refs.hpp"
+#include "common/exec_error.hpp"
+#include "row_store/tuple_data_ops.hpp"
 
 #include <cstring>
-
-#include "row_store/tuple_data_ops.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 
 namespace {
 
-struct AhtLwLockGuard
+struct AhtRwLockGuard
 {
-	LWLock *lock = nullptr;
-	bool    held = false;
+	YaapSharedRwLock *lock = nullptr;
+	bool              held = false;
 
-	explicit AhtLwLockGuard(LWLock *l) : lock(l)
+	explicit AhtRwLockGuard(YaapSharedRwLock *l) : lock(l)
 	{
 		if (lock != nullptr)
 		{
-			yaap::postgres::InvokePgKernelCall([&]() {
-				LWLockAcquire(lock, LW_EXCLUSIVE);
-			});
+			YaapRwLockAcquire(lock, YaapRwLockMode::EXCLUSIVE);
 			held = true;
 		}
 	}
-	~AhtLwLockGuard() noexcept
+	~AhtRwLockGuard() noexcept
 	{
 		if (held && lock != nullptr)
 		{
-			LWLock *l = lock;
+			YaapSharedRwLock *l = lock;
 			held = false;
 			lock = nullptr;
-			yaap::postgres::InvokePgCleanupNoThrow([l]() {
-				LWLockRelease(l);
-			});
+			YaapRwLockRelease(l);
 		}
 	}
-	AhtLwLockGuard(const AhtLwLockGuard &) = delete;
-	AhtLwLockGuard &operator=(const AhtLwLockGuard &) = delete;
+	AhtRwLockGuard(const AhtRwLockGuard &) = delete;
+	AhtRwLockGuard &operator=(const AhtRwLockGuard &) = delete;
 };
 
 static inline bool
@@ -100,18 +91,18 @@ AggregateHashTableChooseCapacity(uint32_t max_groups)
 }
 
 void
-AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, dsa_pointer tdc_dp)
+AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, YaapShmemPtr tdc_dp)
 {
-	Assert(aht != nullptr);
-	Assert(capacity >= AHT_GROUP_WIDTH && (capacity & (capacity - 1)) == 0);
+	YAAP_ASSERT(aht != nullptr);
+	YAAP_ASSERT(capacity >= AHT_GROUP_WIDTH && (capacity & (capacity - 1)) == 0);
 
 	aht->capacity         = capacity;
 	aht->capacity_mask    = capacity - 1u;
 	aht->tdc_dp           = tdc_dp;
-	aht->row_refs_dp      = InvalidDsaPointer;
+	aht->row_refs_dp      = kInvalidShmemPtr;
 	aht->row_ref_capacity = 0;
 	aht->_pad             = 0;
-	LWLockInitialize(&aht->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	YaapRwLockInit(&aht->mutex);
 
 	/* Fill fingerprints[0 .. capacity + AHT_GROUP_WIDTH - 1] with AHT_EMPTY_FP (0xFFFF). */
 	std::memset(AggregateHashTableFingerprints(aht),
@@ -120,32 +111,32 @@ AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, dsa_pointer t
 }
 
 void
-AggregateHashTableEnableSegmentRefs(dsa_area *dsa, AggregateHashTable *aht,
-                                    uint32_t row_capacity, dsa_pointer budget_dp)
+AggregateHashTableEnableSegmentRefs(YaapShmemArea *dsa, AggregateHashTable *aht,
+                                    uint32_t row_capacity, YaapShmemPtr budget_dp)
 {
 	if (dsa == nullptr || aht == nullptr || row_capacity == 0)
-		YAAP_ERROR("pg_yaap: invalid AHT segment reference parameters");
-	if (DsaPointerIsValid(aht->row_refs_dp))
+		YaapThrowInternalError("pg_yaap: invalid AHT segment reference parameters");
+	if (ShmemPtrIsValid(aht->row_refs_dp))
 		return;
 	aht->row_refs_dp = buffer::YaapSegmentRowRefTableCreate(dsa, row_capacity, budget_dp);
 	aht->row_ref_capacity = row_capacity;
 }
 
 bool
-AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
+AggregateHashTableRecordSegmentRow(YaapShmemArea *dsa, AggregateHashTable *aht,
                                    uint32_t row_index,
-                                   dsa_pointer arena_dp,
-                                   dsa_pointer segment_desc_dp,
+                                   YaapShmemPtr arena_dp,
+                                   YaapShmemPtr segment_desc_dp,
                                    const buffer::YaapSegmentHandle &segment,
                                    uint32_t segment_row_index)
 {
-	if (aht == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
+	if (aht == nullptr || !ShmemPtrIsValid(aht->row_refs_dp))
 		return true;
 	auto *table = static_cast<buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, aht->row_refs_dp));
+		YaapShmemGetAddress(dsa, aht->row_refs_dp));
 	if (table == nullptr)
 		return false;
-	const uint32_t count = pg_atomic_read_u32(&table->count);
+	const uint32_t count = YaapAtomicRead(&table->count);
 	if (row_index < count)
 	{
 		const auto *existing = buffer::YaapSegmentRowRefGet(dsa, table, row_index);
@@ -157,8 +148,8 @@ AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
 	if (row_index != count)
 		return false;
 	(void) arena_dp;
-	auto *segment_desc = segment_desc_dp != InvalidDsaPointer
-		? static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(dsa, segment_desc_dp))
+	auto *segment_desc = ShmemPtrIsValid(segment_desc_dp)
+		? static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(dsa, segment_desc_dp))
 		: nullptr;
 	if (segment_desc == nullptr)
 		return false;
@@ -171,16 +162,16 @@ AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
 }
 
 static inline const uint8_t *
-ResolveSegmentedHitRowAndStore(dsa_area *dsa,
+ResolveSegmentedHitRowAndStore(YaapShmemArea *dsa,
                                const AggregateHashTable *aht,
                                uint32_t row_index,
-                               dsa_pointer arena_dp,
+                               YaapShmemPtr arena_dp,
                                const TupleDataCollection **store_out)
 {
-	if (aht == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
+	if (aht == nullptr || !ShmemPtrIsValid(aht->row_refs_dp))
 		return nullptr;
 	const auto *table = static_cast<const buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, aht->row_refs_dp));
+		YaapShmemGetAddress(dsa, aht->row_refs_dp));
 	const auto *ref = buffer::YaapSegmentRowRefGet(dsa, table, row_index);
 	if (ref == nullptr)
 		return nullptr;
@@ -191,12 +182,11 @@ ResolveSegmentedHitRowAndStore(dsa_area *dsa,
 		segment->segment_id != ref->segment.segment_id ||
 		segment->generation != ref->segment.generation ||
 		segment->arena_id != arena->arena_id ||
-		!DsaPointerIsValid(segment->payload_dp))
+		!ShmemPtrIsValid(segment->payload_dp))
 		return nullptr;
 	const auto *store = static_cast<const TupleDataCollection *>(
-		dsa_get_address(dsa, segment->payload_dp));
-	if (store == nullptr ||
-		ref->row_index >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count)))
+		YaapShmemGetAddress(dsa, segment->payload_dp));
+	if (store == nullptr || ref->row_index >= YaapAtomicRead(&store->row_count))
 		return nullptr;
 	if (store_out != nullptr)
 		*store_out = store;
@@ -204,14 +194,14 @@ ResolveSegmentedHitRowAndStore(dsa_area *dsa,
 }
 
 const uint8_t *
-AggregateHashTableResolveRow(dsa_area *dsa, const AggregateHashTable *aht,
+AggregateHashTableResolveRow(YaapShmemArea *dsa, const AggregateHashTable *aht,
                              const TupleDataCollection *flat_tdc,
-                             uint32_t row_index, dsa_pointer arena_dp)
+                             uint32_t row_index, YaapShmemPtr arena_dp)
 {
-	if (aht != nullptr && DsaPointerIsValid(aht->row_refs_dp))
+	if (aht != nullptr && ShmemPtrIsValid(aht->row_refs_dp))
 	{
 		auto *table = static_cast<const buffer::YaapSegmentRowRefTable *>(
-			dsa_get_address(dsa, aht->row_refs_dp));
+			YaapShmemGetAddress(dsa, aht->row_refs_dp));
 		const auto *ref = buffer::YaapSegmentRowRefGet(dsa, table, row_index);
 		if (ref == nullptr)
 			return nullptr;
@@ -223,14 +213,12 @@ AggregateHashTableResolveRow(dsa_area *dsa, const AggregateHashTable *aht,
 			segment->arena_id != arena->arena_id)
 			return nullptr;
 		auto *store = static_cast<const TupleDataCollection *>(
-			dsa_get_address(dsa, segment->payload_dp));
-		if (store == nullptr || ref->row_index >= pg_atomic_read_u32(
-			const_cast<pg_atomic_uint32 *>(&store->row_count)))
+			YaapShmemGetAddress(dsa, segment->payload_dp));
+		if (store == nullptr || ref->row_index >= YaapAtomicRead(&store->row_count))
 			return nullptr;
 		return TupleDataCollectionGetRowConst(store, ref->row_index);
 	}
-	if (flat_tdc == nullptr || row_index >= pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&flat_tdc->row_count)))
+	if (flat_tdc == nullptr || row_index >= YaapAtomicRead(&flat_tdc->row_count))
 		return nullptr;
 	return TupleDataCollectionGetRowConst(flat_tdc, row_index);
 }
@@ -240,50 +228,51 @@ AggregateHashTableRehash(AggregateHashTable *aht,
                          TupleDataCollection *tdc,
                          const TupleDataLayout *layout)
 {
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr && layout != nullptr);
 
 	std::memset(AggregateHashTableFingerprints(aht),
 	            0xFF,
 	            (static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
 
-	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
 		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(tdc, row_idx);
 		const uint64_t hash = HashGroupRow(layout, tdc, row_ptr);
-		if (unlikely(!InsertUniqueSlot(aht, hash, row_idx)))
-			YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable rehash failed (capacity=%u)",
-			                aht->capacity);
+		if (YAAP_UNLIKELY(!InsertUniqueSlot(aht, hash, row_idx)))
+			YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+			               "pg_yaap: AggregateHashTable rehash failed (capacity=%u)",
+			               aht->capacity);
 	}
 }
 
 void
-AggregateHashTableRehashSegmented(AggregateHashTable *aht, dsa_area *dsa,
-                                  dsa_pointer arena_dp, TupleDataCollection *flat_tdc,
+AggregateHashTableRehashSegmented(AggregateHashTable *aht, YaapShmemArea *dsa,
+                                  YaapShmemPtr arena_dp, TupleDataCollection *flat_tdc,
                                   const TupleDataLayout *layout)
 {
-	Assert(aht != nullptr && dsa != nullptr && flat_tdc != nullptr && layout != nullptr);
+	YAAP_ASSERT(aht != nullptr && dsa != nullptr && flat_tdc != nullptr && layout != nullptr);
 
 	std::memset(AggregateHashTableFingerprints(aht),
 	            0xFF,
 	            (static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
 
 	const auto *table = static_cast<const buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, aht->row_refs_dp));
-	const uint32_t row_count = pg_atomic_read_u32(&flat_tdc->row_count);
+		YaapShmemGetAddress(dsa, aht->row_refs_dp));
+	const uint32_t row_count = YaapAtomicRead(&flat_tdc->row_count);
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
 		const auto *ref = buffer::YaapSegmentRowRefGet(dsa, table, row_idx);
 		if (ref == nullptr)
-			YAAP_ERROR("pg_yaap: segmented AHT row reference missing during rehash");
+			YaapThrowInternalError("pg_yaap: segmented AHT row reference missing during rehash");
 		const auto segmented = buffer::YaapSegmentedRowHandle{ref->segment, ref->row_index};
 		auto *store = buffer::YaapSegmentedTdcResolveStore(dsa, segmented, arena_dp);
 		const uint8_t *row = buffer::YaapSegmentedTdcResolveRow(dsa, segmented, arena_dp);
 		if (store == nullptr || row == nullptr)
-			YAAP_ERROR("pg_yaap: segmented AHT row unavailable during rehash");
+			YaapThrowInternalError("pg_yaap: segmented AHT row unavailable during rehash");
 		const uint64_t hash = HashGroupRow(layout, store, row);
-		if (unlikely(!InsertUniqueSlot(aht, hash, row_idx)))
-			YAAP_ERROR("pg_yaap: segmented AHT rehash failed");
+		if (YAAP_UNLIKELY(!InsertUniqueSlot(aht, hash, row_idx)))
+			YaapThrowInternalError("pg_yaap: segmented AHT rehash failed");
 	}
 }
 
@@ -291,8 +280,8 @@ bool
 AggregateHashTableShouldResize(const AggregateHashTable *aht,
                                TupleDataCollection *tdc)
 {
-	Assert(aht != nullptr && tdc != nullptr);
-	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr);
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 	return AggregateHashTableNeedsResizeForCount(aht->capacity, row_count);
 }
 
@@ -304,12 +293,12 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
                                     const AggregateHashTableBatchProbeInput *inputs,
                                     uint16_t count,
                                     AggregateHashTableBatchProbeResult *results,
-                                    dsa_area *segment_dsa,
-                                    dsa_pointer segment_arena_dp)
+                                    YaapShmemArea *segment_dsa,
+                                    YaapShmemPtr segment_arena_dp)
 {
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
-	Assert(inputs != nullptr && results != nullptr);
-	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr && layout != nullptr);
+	YAAP_ASSERT(inputs != nullptr && results != nullptr);
+	YAAP_ASSERT(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 
 	const uint32_t capacity = aht->capacity;
 	const uint32_t mask = aht->capacity_mask;
@@ -318,7 +307,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 	uint32_t *const __restrict idxs = AggregateHashTableRowIndices(aht);
 
 	if (segment_dsa == nullptr &&
-		!DsaPointerIsValid(aht->row_refs_dp) &&
+		!ShmemPtrIsValid(aht->row_refs_dp) &&
 		layout->column_count == 1 &&
 		layout->columns[0].kind == TdcColumnKind::INT32 &&
 		!chunk.has_any_dictionary_on_slot(layout->columns[0].src_col_idx) &&
@@ -367,9 +356,9 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				for (uint16_t p = 0; p < pre; ++p)
 					AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
 
-				AhtLwLockGuard aht_guard(&aht->mutex);
-				SpinLockAcquire(&tdc->mutex);
-				uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+				AhtRwLockGuard aht_guard(&aht->mutex);
+				YaapSpinLockAcquire(&tdc->mutex);
+				uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 				const uint32_t row_cap = tdc->row_capacity;
 				const uint32_t row_width = tdc->row_width;
 				uint8_t *const rows_base = tdc->rows;
@@ -411,11 +400,11 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 						const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
 						if (em != 0)
 						{
-							if (unlikely(row_count >= row_cap))
+							if (YAAP_UNLIKELY(row_count >= row_cap))
 							{
-								pg_atomic_write_u32(&tdc->row_count, row_count);
-								SpinLockRelease(&tdc->mutex);
-								YAAP_ERROR("pg_yaap: local hash aggregate row capacity exceeded");
+								YaapAtomicWrite(&tdc->row_count, row_count);
+								YaapSpinLockRelease(&tdc->mutex);
+								YaapThrowInternalError("pg_yaap: local hash aggregate row capacity exceeded");
 							}
 							const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 							const uint32_t cand = row_count++;
@@ -433,16 +422,17 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 						jump += AHT_GROUP_WIDTH;
 						pos = (pos + jump) & mask;
 					}
-					if (unlikely(!found))
+					if (YAAP_UNLIKELY(!found))
 					{
-						pg_atomic_write_u32(&tdc->row_count, row_count);
-						SpinLockRelease(&tdc->mutex);
-						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable full (capacity=%u)",
-						                capacity);
+						YaapAtomicWrite(&tdc->row_count, row_count);
+						YaapSpinLockRelease(&tdc->mutex);
+						YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+						               "pg_yaap: AggregateHashTable full (capacity=%u)",
+						               capacity);
 					}
 				}
-				pg_atomic_write_u32(&tdc->row_count, row_count);
-				SpinLockRelease(&tdc->mutex);
+				YaapAtomicWrite(&tdc->row_count, row_count);
+				YaapSpinLockRelease(&tdc->mutex);
 				return;
 			}
 		}
@@ -453,13 +443,13 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 	for (uint16_t p = 0; p < pre; ++p)
 		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
 
-	const bool segmented_mode = (segment_dsa != nullptr && DsaPointerIsValid(aht->row_refs_dp));
+	const bool segmented_mode = (segment_dsa != nullptr && ShmemPtrIsValid(aht->row_refs_dp));
 	const auto *refs = segmented_mode
 		? static_cast<const buffer::YaapSegmentRowRefTable *>(
-			dsa_get_address(segment_dsa, aht->row_refs_dp))
+			YaapShmemGetAddress(segment_dsa, aht->row_refs_dp))
 		: nullptr;
 
-	AhtLwLockGuard aht_guard(&aht->mutex);
+	AhtRwLockGuard aht_guard(&aht->mutex);
 	for (uint16_t i = 0; i < count; ++i)
 	{
 		if (i + kPrefetchDist < count)
@@ -483,16 +473,16 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				{
 					const auto *ref = buffer::YaapSegmentRowRefGet(segment_dsa, refs, existing_idx);
 					if (ref == nullptr)
-						YAAP_ERROR("pg_yaap: segmented AHT match reference missing");
+						YaapThrowInternalError("pg_yaap: segmented AHT match reference missing");
 					auto *segment = buffer::YaapSharedSegmentResolve(
 						segment_dsa, segment_arena_dp, ref->segment);
 					auto *row_store = segment != nullptr
-						? static_cast<TupleDataCollection *>(dsa_get_address(segment_dsa, segment->payload_dp))
+						? static_cast<TupleDataCollection *>(YaapShmemGetAddress(segment_dsa, segment->payload_dp))
 						: nullptr;
 					const uint8_t *row = AggregateHashTableResolveRow(
 						segment_dsa, aht, tdc, existing_idx, segment_arena_dp);
 					if (row_store == nullptr || row == nullptr)
-						YAAP_ERROR("pg_yaap: segmented AHT match row unavailable");
+						YaapThrowInternalError("pg_yaap: segmented AHT match row unavailable");
 					matched = MatchGroup(layout, row_store, row, chunk, input_row_idx);
 				}
 				else
@@ -519,7 +509,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				uint8_t *candidate_row = nullptr;
 				const uint32_t candidate_idx = TupleDataCollectionAppendRow(tdc, &candidate_row);
 				if (candidate_idx == TDC_INVALID_ROW_INDEX)
-					YAAP_ERROR("pg_yaap: local hash aggregate row capacity exceeded");
+					YaapThrowInternalError("pg_yaap: local hash aggregate row capacity exceeded");
 				ScatterGroupOnly(layout, tdc, candidate_row, chunk, input_row_idx);
 				AggregateHashTableSetSlot(aht, slot, tag, candidate_idx);
 				results[i].row_idx = input_row_idx;
@@ -531,9 +521,10 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			jump += AHT_GROUP_WIDTH;
 			pos = (pos + jump) & mask;
 		}
-		if (unlikely(!resolved))
-			YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTable full (capacity=%u)",
-			                capacity);
+		if (YAAP_UNLIKELY(!resolved))
+			YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+			               "pg_yaap: AggregateHashTable full (capacity=%u)",
+			               capacity);
 	}
 }
 
@@ -546,9 +537,9 @@ AggregateHashTableProbeOnlyBatch(const AggregateHashTable *aht,
                                  uint16_t count,
                                  AggregateHashTableBatchProbeResult *results)
 {
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
-	Assert(inputs != nullptr && results != nullptr);
-	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr && layout != nullptr);
+	YAAP_ASSERT(inputs != nullptr && results != nullptr);
+	YAAP_ASSERT(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 
 	const uint32_t mask = aht->capacity_mask;
 	const uint32_t max_groups = aht->capacity >> 3;
@@ -558,7 +549,7 @@ AggregateHashTableProbeOnlyBatch(const AggregateHashTable *aht,
 	const uint8_t *const __restrict rows_base = tdc->rows;
 	uint16_t hits = 0;
 
-	if (!DsaPointerIsValid(aht->row_refs_dp) &&
+	if (!ShmemPtrIsValid(aht->row_refs_dp) &&
 	    layout->column_count == 1 &&
 	    (layout->columns[0].kind == TdcColumnKind::INT32 ||
 	     layout->columns[0].kind == TdcColumnKind::INT64) &&
@@ -683,9 +674,9 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
                              const TupleDataCollection *src_tdc,
                              const uint8_t *src_row,
                              uint64_t hash,
-                             dsa_area *dsa)
+                             YaapShmemArea *dsa)
 {
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_row != nullptr);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr && layout != nullptr && src_row != nullptr);
 
 	const uint16_t tag = AggregateHashTableSalt(hash);
 	const uint32_t mask = aht->capacity_mask;
@@ -699,7 +690,7 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 	bool     overflow      = false;
 
 	{
-		AhtLwLockGuard aht_guard(&aht->mutex);
+		AhtRwLockGuard aht_guard(&aht->mutex);
 		for (uint32_t g = 0; g < max_groups; ++g)
 		{
 			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
@@ -744,17 +735,19 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 	}
 
 	if (overflow)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRow TDC full");
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+		               "pg_yaap: AggregateHashTableCombineRow TDC full");
 
 	if (canonical_row == nullptr)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRow AHT full (capacity=%u)",
-		                aht->capacity);
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+		               "pg_yaap: AggregateHashTableCombineRow AHT full (capacity=%u)",
+		               aht->capacity);
 }
 
 bool
 AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
-                                        dsa_area *dsa,
-                                        dsa_pointer arena_dp,
+                                        YaapShmemArea *dsa,
+                                        YaapShmemPtr arena_dp,
                                         buffer::YaapBufferSharedState *buffer_state,
                                         buffer::YaapSegmentedTdc *segmented_tdc,
                                         uint32_t *row_count,
@@ -768,7 +761,7 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
 		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
 		row_store == nullptr || row == nullptr || input_row_idx >= chunk.count)
-		YAAP_ERROR("pg_yaap: invalid segmented aggregate probe state");
+		YaapThrowInternalError("pg_yaap: invalid segmented aggregate probe state");
 
 	const uint16_t tag = AggregateHashTableSalt(hash);
 	const uint32_t mask = aht->capacity_mask;
@@ -778,7 +771,7 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 	uint32_t pos = static_cast<uint32_t>(hash) & mask;
 	uint32_t jump = 0;
 
-	AhtLwLockGuard aht_guard(&aht->mutex);
+	AhtRwLockGuard aht_guard(&aht->mutex);
 	for (uint32_t g = 0; g < max_groups; ++g)
 	{
 		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
@@ -790,7 +783,7 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
 				dsa, aht, existing_idx, arena_dp, &store);
 			if (existing == nullptr || store == nullptr)
-				YAAP_ERROR("pg_yaap: segmented aggregate probe referenced unavailable row %u",
+				YaapThrowInternalError("pg_yaap: segmented aggregate probe referenced unavailable row %u",
 					existing_idx);
 			if (MatchGroup(layout, store, existing, chunk, input_row_idx))
 			{
@@ -809,14 +802,15 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
 				TupleDataCollectionRequiredHeapBytesForChunkRow(layout, chunk, input_row_idx),
 				&handle, row_store, row))
-				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented aggregate row append failed");
-			/* A retired DSA segment may be reused with stale payload bytes. */
+				YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+				               "pg_yaap: segmented aggregate row append failed");
+			/* A retired shared-memory segment may be reused with stale payload bytes. */
 			std::memset(*row, 0, layout->row_width);
 			ScatterGroupOnly(layout, *row_store, *row, chunk, input_row_idx);
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				stable_row_idx, arena_dp, segment->self_dp, handle.segment, handle.row_index))
-				YAAP_ERROR("pg_yaap: segmented aggregate row reference append failed");
+				YaapThrowInternalError("pg_yaap: segmented aggregate row reference append failed");
 			AggregateHashTableSetSlot(aht, slot, tag, stable_row_idx);
 			++*row_count;
 			return true;
@@ -824,7 +818,9 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 		jump += AHT_GROUP_WIDTH;
 		pos = (pos + jump) & mask;
 	}
-	YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented aggregate AHT full (capacity=%u)", aht->capacity);
+	YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+	               "pg_yaap: segmented aggregate AHT full (capacity=%u)",
+	               aht->capacity);
 }
 
 static inline bool
@@ -856,9 +852,9 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
                                       const uint64_t *hashes,
                                       uint8_t *inserted_out,
                                       bool src_rows_known_unique,
-                                      dsa_area *dsa)
+                                      YaapShmemArea *dsa)
 {
-	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_tdc != nullptr && hashes != nullptr);
+	YAAP_ASSERT(aht != nullptr && tdc != nullptr && layout != nullptr && src_tdc != nullptr && hashes != nullptr);
 	const uint32_t mask = aht->capacity_mask;
 	const uint32_t max_groups = aht->capacity >> 3;
 	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
@@ -888,7 +884,8 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 					uint8_t *new_row = nullptr;
 					const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
 					if (new_idx == TDC_INVALID_ROW_INDEX)
-						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full");
+						YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+						               "pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full");
 					CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, tdc, new_row);
 					AggregateHashTableSetSlot(aht, slot, tag, new_idx);
 					if (inserted_out != nullptr)
@@ -900,8 +897,9 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 				pos = (pos + jump) & mask;
 			}
 			if (!done)
-				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRowBatchFlat AHT full (capacity=%u)",
-				                aht->capacity);
+				YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+				               "pg_yaap: AggregateHashTableCombineRowBatchFlat AHT full (capacity=%u)",
+				               aht->capacity);
 			continue;
 		}
 
@@ -933,7 +931,8 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 				uint8_t *new_row = nullptr;
 				const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
 				if (new_idx == TDC_INVALID_ROW_INDEX)
-					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full");
+					YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+					               "pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full");
 				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, tdc, new_row);
 				AggregateHashTableSetSlot(aht, slot, tag, new_idx);
 				if (inserted_out != nullptr)
@@ -945,15 +944,16 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 			pos = (pos + jump) & mask;
 		}
 		if (!done)
-			YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: AggregateHashTableCombineRowBatchFlat AHT full (capacity=%u)",
-			                aht->capacity);
+			YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+			               "pg_yaap: AggregateHashTableCombineRowBatchFlat AHT full (capacity=%u)",
+			               aht->capacity);
 	}
 }
 
 void
 AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
-                                           dsa_area *dsa,
-                                           dsa_pointer arena_dp,
+                                           YaapShmemArea *dsa,
+                                           YaapShmemPtr arena_dp,
                                            buffer::YaapBufferSharedState *buffer_state,
                                            buffer::YaapSegmentedTdc *segmented_tdc,
                                            uint32_t *row_count,
@@ -966,8 +966,8 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 {
 	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
 		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
-		src_tdc == nullptr || hashes == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
-		YAAP_ERROR("pg_yaap: invalid segmented hash aggregate batch combine state");
+		src_tdc == nullptr || hashes == nullptr || !ShmemPtrIsValid(aht->row_refs_dp))
+		YaapThrowInternalError("pg_yaap: invalid segmented hash aggregate batch combine state");
 
 	const uint32_t mask = aht->capacity_mask;
 	const uint32_t max_groups = aht->capacity >> 3;
@@ -975,9 +975,9 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
 	const bool has_strings = LayoutHasStringCols(layout);
 	auto *row_refs_table = static_cast<buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(dsa, aht->row_refs_dp));
+		YaapShmemGetAddress(dsa, aht->row_refs_dp));
 	if (row_refs_table == nullptr)
-		YAAP_ERROR("pg_yaap: segmented hash aggregate row ref table missing");
+		YaapThrowInternalError("pg_yaap: segmented hash aggregate row ref table missing");
 
 	for (uint32_t i = 0; i < count; ++i)
 		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hashes[i]) & mask);
@@ -989,13 +989,13 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 	{
 		auto *active_seg = buffer::YaapSharedSegmentResolve(dsa, arena_dp, segmented_tdc->active);
 		if (active_seg != nullptr &&
-			pg_atomic_read_u32(&active_seg->state) ==
+			YaapAtomicRead(&active_seg->state) ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL) &&
-			DsaPointerIsValid(active_seg->payload_dp))
+			ShmemPtrIsValid(active_seg->payload_dp))
 		{
 			active_handle = segmented_tdc->active;
 			active_store = static_cast<TupleDataCollection *>(
-				dsa_get_address(dsa, active_seg->payload_dp));
+				YaapShmemGetAddress(dsa, active_seg->payload_dp));
 		}
 	}
 
@@ -1030,11 +1030,11 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 
 					if (active_store != nullptr)
 					{
-						const uint32_t cur_rows = pg_atomic_read_u32(&active_store->row_count);
+						const uint32_t cur_rows = YaapAtomicRead(&active_store->row_count);
 						if (cur_rows < active_store->row_capacity &&
 							(!has_strings || TupleDataCollectionHasSpaceForAppend(active_store, req_heap)))
 						{
-							pg_atomic_write_u32(&active_store->row_count, cur_rows + 1u);
+							YaapAtomicWrite(&active_store->row_count, cur_rows + 1u);
 							canonical_row = TupleDataCollectionGetRow(active_store, cur_rows);
 							handle = buffer::YaapSegmentedRowHandle{active_handle, cur_rows};
 							store = active_store;
@@ -1045,7 +1045,8 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					{
 						if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
 							req_heap, &handle, &store, &canonical_row) || store == nullptr)
-							YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate row append failed");
+							YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+							               "pg_yaap: segmented hash aggregate row append failed");
 						active_handle = handle.segment;
 						active_store = store;
 						hit_stores[0] = nullptr;
@@ -1056,7 +1057,7 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
 						buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
 					if (ref_id != global_row_index)
-						YAAP_ERROR("pg_yaap: segmented hash aggregate row reference append failed");
+						YaapThrowInternalError("pg_yaap: segmented hash aggregate row reference append failed");
 					aht->row_ref_capacity = row_refs_table->capacity;
 
 					AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
@@ -1068,8 +1069,9 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 				pos = (pos + jump) & mask;
 			}
 			if (!done)
-				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
-									aht->capacity);
+				YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+				               "pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
+				               aht->capacity);
 			continue;
 		}
 
@@ -1108,10 +1110,10 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					else
 					{
 						const auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment);
-						if (segment != nullptr && DsaPointerIsValid(segment->payload_dp))
+						if (segment != nullptr && ShmemPtrIsValid(segment->payload_dp))
 						{
 							store = static_cast<TupleDataCollection *>(
-								dsa_get_address(dsa, segment->payload_dp));
+								YaapShmemGetAddress(dsa, segment->payload_dp));
 							hit_handles[hit_next] = ref->segment;
 							hit_stores[hit_next] = store;
 							hit_next ^= 1u;
@@ -1119,9 +1121,9 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					}
 				}
 				if (store == nullptr || ref == nullptr ||
-					ref->row_index >= pg_atomic_read_u32(&store->row_count))
+					ref->row_index >= YaapAtomicRead(&store->row_count))
 				{
-					YAAP_ERROR("pg_yaap: segmented global aggregate combine referenced unavailable row %u",
+					YaapThrowInternalError("pg_yaap: segmented global aggregate combine referenced unavailable row %u",
 						existing_index);
 				}
 				uint8_t *existing_row = TupleDataCollectionGetRow(store, ref->row_index);
@@ -1149,13 +1151,13 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 
 				if (active_store != nullptr)
 				{
-					const uint32_t cur_rows = pg_atomic_read_u32(&active_store->row_count);
+					const uint32_t cur_rows = YaapAtomicRead(&active_store->row_count);
 					if (cur_rows < active_store->row_capacity &&
 						(!has_strings || TupleDataCollectionHasSpaceForAppend(active_store, req_heap)))
 					{
-						/* Global partition LWLock is held exclusively by combine;
+						/* Global partition RWLock is held exclusively by combine;
 						 * avoid a per-row spinlock on active_store. */
-						pg_atomic_write_u32(&active_store->row_count, cur_rows + 1u);
+						YaapAtomicWrite(&active_store->row_count, cur_rows + 1u);
 						canonical_row = TupleDataCollectionGetRow(active_store, cur_rows);
 						handle = buffer::YaapSegmentedRowHandle{active_handle, cur_rows};
 						store = active_store;
@@ -1166,7 +1168,8 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 				{
 					if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
 						req_heap, &handle, &store, &canonical_row) || store == nullptr)
-						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate row append failed");
+						YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+						               "pg_yaap: segmented hash aggregate row append failed");
 					active_handle = handle.segment;
 					active_store = store;
 					hit_stores[0] = nullptr;
@@ -1177,7 +1180,7 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 				const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
 					buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
 				if (ref_id != global_row_index)
-					YAAP_ERROR("pg_yaap: segmented hash aggregate row reference append failed");
+					YaapThrowInternalError("pg_yaap: segmented hash aggregate row reference append failed");
 				aht->row_ref_capacity = row_refs_table->capacity;
 
 				AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
@@ -1189,8 +1192,9 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 			pos = (pos + jump) & mask;
 		}
 		if (!done)
-			YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
-								aht->capacity);
+			YaapThrowError(YaapSqlState::kProgramLimitExceeded,
+			               "pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
+			               aht->capacity);
 	}
 }
 

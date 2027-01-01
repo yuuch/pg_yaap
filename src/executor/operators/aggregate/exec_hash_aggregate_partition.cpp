@@ -52,7 +52,7 @@ PrepareSegmentForRead(ExecCtx &ctx, HashAggPartition &part)
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: hash aggregate local segment missing");
 		const dsa_pointer next = segment->chain_next_dp;
-		const uint32_t st = pg_atomic_read_u32(&segment->state);
+		const uint32_t st = YaapAtomicRead(&segment->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		{
 			if (DsaPointerIsValid(segment->payload_dp))
@@ -60,10 +60,10 @@ PrepareSegmentForRead(ExecCtx &ctx, HashAggPartition &part)
 				if (auto *store = static_cast<TupleDataCollection *>(
 						dsa_get_address(ctx.dsa, segment->payload_dp)))
 				{
-					const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+					const uint32_t heap_used = YaapAtomicRead(&store->heap_used);
 					const uint64_t used = offsetof(TupleDataCollection, rows) +
 						static_cast<uint64_t>(heap_used > 0 ? store->row_capacity :
-							pg_atomic_read_u32(&store->row_count)) * store->row_width + heap_used;
+							YaapAtomicRead(&store->row_count)) * store->row_width + heap_used;
 					if (used <= segment->capacity)
 						buffer::YaapSharedSegmentSetUsed(segment, static_cast<uint32_t>(used));
 				}
@@ -101,7 +101,7 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		if (segment == nullptr)
 			YAAP_ERROR("pg_yaap: hash aggregate local spill descriptor missing");
 		const dsa_pointer next = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) !=
+		if (YaapAtomicRead(&segment->state) !=
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{
 			dp = next;
@@ -123,7 +123,7 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		if (!buffer::YaapSharedSegmentSpill(ctx.dsa, state, handle,
 			part.segment_arena_dp, store_ptr, &extent))
 		{
-			const uint32_t after_st = pg_atomic_read_membarrier_u32(&segment->state);
+			const uint32_t after_st = YaapAtomicReadMembarrier(&segment->state);
 			if (after_st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) &&
 				after_st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
 				after_st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED))
@@ -147,7 +147,7 @@ RetireSegmentBackingAfterGrow(ExecCtx &ctx, dsa_pointer arena_dp,
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, handle);
 	if (state == nullptr || segment == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate segment missing during grow");
-	if (pg_atomic_read_u32(&segment->state) ==
+	if (YaapAtomicRead(&segment->state) ==
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
 		buffer::YaapSharedSegmentSeal(segment);
@@ -173,8 +173,7 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 {
 	if (!global_part.segment_backed || local_tdc == nullptr || layout == nullptr)
 		YAAP_ERROR("pg_yaap: invalid segmented global hash aggregate state");
-	const uint32_t row_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&local_tdc->row_count));
+	const uint32_t row_count = YaapAtomicRead(&local_tdc->row_count);
 	if (row_count == 0)
 		return;
 	auto *state = ResolveBufferState(ctx);
@@ -304,17 +303,17 @@ SealPublishHashAggGlobalTail(ExecCtx &ctx, HashAggPartition &part)
 		if (seg == nullptr)
 			YAAP_ERROR("pg_yaap: segmented global hash aggregate segment descriptor missing");
 		const dsa_pointer next = seg->chain_next_dp;
-		const uint32_t st = pg_atomic_read_u32(&seg->state);
+		const uint32_t st = YaapAtomicRead(&seg->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		{
 			auto *store = static_cast<TupleDataCollection *>(
 				dsa_get_address(ctx.dsa, seg->payload_dp));
 			if (store == nullptr)
 				YAAP_ERROR("pg_yaap: segmented global hash aggregate tail store missing");
-			const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+			const uint32_t heap_used = YaapAtomicRead(&store->heap_used);
 			const uint64_t used = offsetof(TupleDataCollection, rows) +
 				static_cast<uint64_t>(heap_used > 0 ? store->row_capacity :
-					pg_atomic_read_u32(&store->row_count)) * store->row_width + heap_used;
+					YaapAtomicRead(&store->row_count)) * store->row_width + heap_used;
 			if (used > seg->capacity)
 				YAAP_ERROR("pg_yaap: segmented global hash aggregate tail exceeds capacity");
 			buffer::YaapSharedSegmentSetUsed(seg, static_cast<uint32_t>(used));
@@ -367,9 +366,9 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 			dp = next;
 			continue;
 		}
-		const uint32_t seg_state = pg_atomic_read_u32(&segment->state);
+		const uint32_t seg_state = YaapAtomicRead(&segment->state);
 		if (seg_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-			pg_atomic_read_u32(&segment->readers) == 0)
+			YaapAtomicRead(&segment->readers) == 0)
 		{
 			buffer::YaapSpillStore *spill_ptr = nullptr;
 			if (segment->spill_extent.file_name[0] == '\0')
@@ -565,7 +564,7 @@ EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &glob
 							{
 								auto *ltdc = ResolveTdc(ctx.dsa, parts[p].tdc_dp);
 								const uint32_t lrows = ltdc != nullptr
-									? pg_atomic_read_u32(&ltdc->row_count) : 0u;
+									? YaapAtomicRead(&ltdc->row_count) : 0u;
 								if (lrows > 0)
 								{
 									buffer::YaapSpillStore spill(ctx.mcxt);
@@ -681,7 +680,7 @@ GrowSegmentedAhtToCapacity(ExecCtx &ctx, HashAggPartition &part,
 	if (row_count > 0)
 	{
 		TupleDataCollection row_count_header{};
-		pg_atomic_init_u32(&row_count_header.row_count, row_count);
+		YaapAtomicInit(&row_count_header.row_count, row_count);
 		AggregateHashTableRehashSegmented(new_aht, ctx.dsa, part.segment_arena_dp,
 			&row_count_header, layout);
 	}
@@ -698,8 +697,7 @@ NextTdcRowCapacity(const TupleDataCollection *old_tdc,
                    uint32_t required_heap_bytes,
                    uint32_t incoming_rows)
 {
-	const uint32_t old_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&old_tdc->row_count));
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint64_t needed = static_cast<uint64_t>(old_count) +
 		std::max<uint64_t>(1u, incoming_rows);
 	uint64_t new_capacity = old_tdc->row_capacity;
@@ -743,7 +741,7 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 			const dsa_pointer next_dp = segment->chain_next_dp;
 			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 				segment->generation};
-			const uint32_t cur_seg_state = pg_atomic_read_membarrier_u32(&segment->state);
+			const uint32_t cur_seg_state = YaapAtomicReadMembarrier(&segment->state);
 			if (cur_seg_state ==
 					static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) ||
 				segment->generation != handle.generation)
@@ -1009,9 +1007,9 @@ SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 			dp = next;
 			continue;
 		}
-		if (pg_atomic_read_u32(&segment->state) !=
+		if (YaapAtomicRead(&segment->state) !=
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
-			pg_atomic_read_u32(&segment->readers) != 0)
+			YaapAtomicRead(&segment->readers) != 0)
 		{
 			dp = next;
 			continue;
@@ -1044,10 +1042,8 @@ SyncSegmentUsed(ExecCtx &ctx, HashAggPartition &part, const TupleDataCollection 
 		dsa_get_address(ctx.dsa, part.segment_desc_dp));
 	if (segment == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate segment descriptor missing");
-	const uint32_t row_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->row_count));
-	const uint32_t heap_used = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
+	const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 	const uint64_t used = offsetof(TupleDataCollection, rows) +
 		static_cast<uint64_t>(heap_used > 0 ? tdc->row_capacity : row_count) * tdc->row_width +
 		heap_used;
@@ -1169,7 +1165,7 @@ RetireHashAggSegmentWithRetry(ExecCtx &ctx,
 		buffer::YaapSegmentSealPublishIfWritable(segment);
 		if (buffer::YaapSharedSegmentRetire(ctx.dsa, buffer_state, arena_dp, handle, discard_resident))
 			return;
-		const uint32_t st = pg_atomic_read_membarrier_u32(&segment->state);
+		const uint32_t st = YaapAtomicReadMembarrier(&segment->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) ||
 			segment->generation != handle.generation)
 			return;
@@ -1205,7 +1201,7 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 		const dsa_pointer next_dp = segment->chain_next_dp;
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
-		const uint32_t cur_seg_state = pg_atomic_read_membarrier_u32(&segment->state);
+		const uint32_t cur_seg_state = YaapAtomicReadMembarrier(&segment->state);
 		if (cur_seg_state ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) ||
 			segment->generation != handle.generation)
@@ -1299,7 +1295,7 @@ ResizeAhtForTdc(ExecCtx &ctx,
 	if (old_aht == nullptr)
 		return;
 	const uint64_t total_rows = static_cast<uint64_t>(
-		pg_atomic_read_u32(&tdc->row_count)) + extra_rows;
+		YaapAtomicRead(&tdc->row_count)) + extra_rows;
 	if (!AggregateHashTableNeedsResizeForCount(old_aht->capacity, total_rows))
 		return;
 
@@ -1350,7 +1346,7 @@ GrowTdcForPartition(ExecCtx &ctx,
 	if (old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate partition TDC missing");
 
-	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t new_capacity = NextTdcRowCapacity(old_tdc,
 		layout->row_width,
 		required_heap_bytes,
@@ -1372,7 +1368,7 @@ GrowTdcForPartition(ExecCtx &ctx,
 		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
 			TupleDataCollectionGetRowConst(old_tdc, 0),
 			static_cast<size_t>(old_count) * layout->row_width);
-		pg_atomic_write_u32(&new_tdc->row_count, old_count);
+		YaapAtomicWrite(&new_tdc->row_count, old_count);
 	}
 	else
 	{
@@ -1458,7 +1454,7 @@ GrowLocalTdc(ExecCtx &ctx,
 	TupleDataCollection *old_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
-	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t new_capacity = NextTdcRowCapacity(old_tdc,
 		layout->row_width,
 		required_heap_bytes,
@@ -1480,7 +1476,7 @@ GrowLocalTdc(ExecCtx &ctx,
 		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
 			TupleDataCollectionGetRowConst(old_tdc, 0),
 			static_cast<size_t>(old_count) * layout->row_width);
-		pg_atomic_write_u32(&new_tdc->row_count, old_count);
+		YaapAtomicWrite(&new_tdc->row_count, old_count);
 	}
 	else
 	{
@@ -1564,7 +1560,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			global.layout_dp, global.layout, &global, partition_id, src_rows_unique);
 		return;
 	}
-	const uint32_t count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&local_tdc->row_count));
+	const uint32_t count = YaapAtomicRead(&local_tdc->row_count);
 	if (count == 0)
 		return;
 	const bool has_strings = TdcLayoutHasAnyString(global.layout);
@@ -1577,7 +1573,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 	AggregateHashTable *aht = ResolveAht(ctx.dsa, global_part.aht_dp);
 	if (aht == nullptr)
 		YAAP_ERROR("pg_yaap: hash aggregate partition AHT missing");
-	const bool fast_unique_insert = src_rows_unique && (pg_atomic_read_u32(&tdc->row_count) == 0);
+	const bool fast_unique_insert = src_rows_unique && (YaapAtomicRead(&tdc->row_count) == 0);
 	const bool fast_single_key = (global.layout->column_count == 1 &&
 		(global.layout->columns[0].kind == TdcColumnKind::INT32 ||
 		 global.layout->columns[0].kind == TdcColumnKind::INT64));
@@ -1638,7 +1634,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		}
 		const uint32_t req_heap = req_heap_total > UINT32_MAX ? UINT32_MAX
 			: static_cast<uint32_t>(req_heap_total);
-		while (static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + batch > tdc->row_capacity ||
+		while (static_cast<uint64_t>(YaapAtomicRead(&tdc->row_count)) + batch > tdc->row_capacity ||
 			   !TupleDataCollectionHasSpaceForAppend(tdc, req_heap))
 		{
 			if (partition_id != UINT32_MAX)
@@ -1654,7 +1650,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash aggregate flat TDC cannot grow further");
 		}
 		while (AggregateHashTableNeedsResizeForCount(
-			   aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + batch))
+			   aht->capacity, static_cast<uint64_t>(YaapAtomicRead(&tdc->row_count)) + batch))
 		{
 			if (aht->capacity >= kMaxSegmentedAhtCapacity)
 				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash aggregate combine exceeds maximum AHT capacity");
@@ -1697,7 +1693,7 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 	}
 	const uint32_t req_heap = req_group_heap > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(req_group_heap);
 	TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
-	while (static_cast<uint64_t>(pg_atomic_read_u32(&group_tdc->row_count)) + new_count > group_tdc->row_capacity ||
+	while (static_cast<uint64_t>(YaapAtomicRead(&group_tdc->row_count)) + new_count > group_tdc->row_capacity ||
 		   !TupleDataCollectionHasSpaceForAppend(group_tdc, req_heap))
 	{
 		GrowTdcForPartition(ctx, global.layout_dp, global.layout, group_part, req_heap, new_count);
@@ -1765,8 +1761,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 	if (local_distinct_tdc == nullptr || global.distinct_partitions == nullptr ||
 		global.distinct_layout == nullptr)
 		return;
-	const uint32_t count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&local_distinct_tdc->row_count));
+	const uint32_t count = YaapAtomicRead(&local_distinct_tdc->row_count);
 	if (count == 0)
 		return;
 
@@ -1801,7 +1796,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 		}
 		const uint32_t req_heap = req_heap_total > UINT32_MAX ? UINT32_MAX
 			: static_cast<uint32_t>(req_heap_total);
-		while (static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + batch > distinct_tdc->row_capacity ||
+		while (static_cast<uint64_t>(YaapAtomicRead(&distinct_tdc->row_count)) + batch > distinct_tdc->row_capacity ||
 			   !TupleDataCollectionHasSpaceForAppend(distinct_tdc, req_heap))
 		{
 			GrowTdcForPartition(ctx, global.distinct_layout_dp, global.distinct_layout,
@@ -1810,7 +1805,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 			distinct_aht = ResolveAht(ctx.dsa, distinct_part.aht_dp);
 		}
 		while (AggregateHashTableNeedsResizeForCount(
-			   distinct_aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + batch))
+			   distinct_aht->capacity, static_cast<uint64_t>(YaapAtomicRead(&distinct_tdc->row_count)) + batch))
 		{
 			ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc, global.distinct_layout,
 				&distinct_part.aht_dp, batch, distinct_part.segment_arena_dp);
@@ -1850,7 +1845,7 @@ ForEachLocalPartitionTdc(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			auto *block = static_cast<const HashAggBypassBlock *>(dsa_get_address(ctx.dsa, bdp));
 			if (block == nullptr)
 				break;
-			if (pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&block->tdc.row_count)) > 0)
+			if (YaapAtomicRead(&block->tdc.row_count) > 0)
 				emit_tdc(&block->tdc, false);
 			bdp = block->next_dp;
 		}
@@ -2005,7 +2000,7 @@ FlushAggSubPartBucket(AggSubPartBucket &bucket,
 {
 	if (bucket.stage == nullptr)
 		return;
-	const uint32_t rows = pg_atomic_read_u32(&bucket.stage->row_count);
+	const uint32_t rows = YaapAtomicRead(&bucket.stage->row_count);
 	if (rows == 0)
 		return;
 	yaap::postgres::ScopedMemoryContextSwitch sw(level_mcxt);
@@ -2015,8 +2010,8 @@ FlushAggSubPartBucket(AggSubPartBucket &bucket,
 	bucket.extents.push_back(extent);
 	bucket.row_count += rows;
 	bucket.total_bytes += extent.bytes;
-	pg_atomic_write_u32(&bucket.stage->row_count, 0);
-	pg_atomic_write_u32(&bucket.stage->heap_used, 0);
+	YaapAtomicWrite(&bucket.stage->row_count, 0);
+	YaapAtomicWrite(&bucket.stage->heap_used, 0);
 }
 
 static void
@@ -2031,8 +2026,7 @@ RouteTdcToAggSubPartBuckets(const TupleDataLayout *layout,
 {
 	if (src_tdc == nullptr)
 		return;
-	const uint32_t count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&src_tdc->row_count));
+	const uint32_t count = YaapAtomicRead(&src_tdc->row_count);
 	const bool has_strings = TdcLayoutHasAnyString(layout);
 	for (uint32_t i = 0; i < count; ++i)
 	{
@@ -2069,7 +2063,7 @@ RouteTdcToAggSubPartBuckets(const TupleDataLayout *layout,
 			bucket.total_bytes += extent.bytes;
 			continue;
 		}
-		if (pg_atomic_read_u32(&stage->row_count) >= stage->row_capacity ||
+		if (YaapAtomicRead(&stage->row_count) >= stage->row_capacity ||
 			(has_strings && !TupleDataCollectionHasSpaceForAppend(stage, req_heap)))
 			FlushAggSubPartBucket(bucket, spill, level_mcxt);
 		uint8_t *dst = nullptr;
@@ -2137,7 +2131,7 @@ CombineSubPartExtentsLeaf(ExecCtx &ctx,
 
 	const auto *final_tdc = ResolveTdc(ctx.dsa, tmp.part.tdc_dp);
 	const uint32_t out_rows = final_tdc != nullptr
-		? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&final_tdc->row_count))
+		? YaapAtomicRead(&final_tdc->row_count)
 		: 0u;
 	if (out_rows > 0)
 	{
@@ -2390,7 +2384,7 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	AggregateHashTable *aht = ResolveAht(ctx.dsa, local_part.aht_dp);
 	if (tdc == nullptr || (local_part.local_mode != HashAggLocalMode::BYPASS_AHT && aht == nullptr))
 		return;
-	const uint32_t prev_rows = pg_atomic_read_u32(&tdc->row_count);
+	const uint32_t prev_rows = YaapAtomicRead(&tdc->row_count);
 	if (prev_rows == 0)
 		return;
 
@@ -2450,8 +2444,8 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 		 * (COUNT/SUM/AVG) assume zero-initialized backing on append. */
 		FreeAggListBlocksForTdc(ctx.dsa, local_layout, tdc, ResolveBufferState(ctx));
 		std::memset(tdc->rows, 0, static_cast<size_t>(prev_rows) * tdc->row_width);
-		pg_atomic_write_u32(&tdc->row_count, 0);
-		pg_atomic_write_u32(&tdc->heap_used, 0);
+		YaapAtomicWrite(&tdc->row_count, 0);
+		YaapAtomicWrite(&tdc->heap_used, 0);
 		if (aht != nullptr)
 			AggregateHashTableInit(aht, aht->capacity, local_part.tdc_dp);
 		return;
@@ -2521,7 +2515,7 @@ FlushSegmentedLocalPartitionToSpill(ExecCtx &ctx,
 				YAAP_ERROR("pg_yaap: segmented local hash aggregate payload missing on flush");
 			auto *seg_tdc = ResolveTdc(ctx.dsa, seg->payload_dp);
 			const uint32_t seg_rows = seg_tdc != nullptr
-				? pg_atomic_read_u32(&seg_tdc->row_count) : 0u;
+				? YaapAtomicRead(&seg_tdc->row_count) : 0u;
 			if (seg_rows > 0)
 			{
 				++local.spill_seq;
@@ -2618,14 +2612,14 @@ FlushSegmentedLocalPartitionToSpill(ExecCtx &ctx,
 		: nullptr;
 	const bool reuse_std_tail = tail_seg != nullptr && arena != nullptr &&
 		tail_seg->capacity == arena->segment_size &&
-		pg_atomic_read_u32(&tail_seg->state) ==
+		YaapAtomicRead(&tail_seg->state) ==
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL) &&
 		DsaPointerIsValid(tail_seg->payload_dp);
 
 	if (reuse_std_tail)
 	{
 		auto *tail_tdc = ResolveTdc(ctx.dsa, tail_seg->payload_dp);
-		const uint32_t prev_tail_rows = pg_atomic_read_u32(&tail_tdc->row_count);
+		const uint32_t prev_tail_rows = YaapAtomicRead(&tail_tdc->row_count);
 		if (tail_tdc->row_capacity < 16u)
 		{
 			uint32_t std_rows = init_rows;
@@ -2641,8 +2635,8 @@ FlushSegmentedLocalPartitionToSpill(ExecCtx &ctx,
 			if (prev_tail_rows > 0)
 				std::memset(tail_tdc->rows, 0,
 					static_cast<size_t>(prev_tail_rows) * tail_tdc->row_width);
-			pg_atomic_write_u32(&tail_tdc->row_count, 0);
-			pg_atomic_write_u32(&tail_tdc->heap_used, 0);
+			YaapAtomicWrite(&tail_tdc->row_count, 0);
+			YaapAtomicWrite(&tail_tdc->heap_used, 0);
 		}
 		buffer::YaapSharedSegmentSetUsed(tail_seg, 0);
 		tail_seg->chain_next_dp = InvalidDsaPointer;
@@ -2732,7 +2726,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 			auto *block = static_cast<HashAggBypassBlock *>(dsa_get_address(ctx.dsa, bdp));
 			if (block == nullptr)
 				break;
-			const uint32_t rows = pg_atomic_read_u32(&block->tdc.row_count);
+			const uint32_t rows = YaapAtomicRead(&block->tdc.row_count);
 			if (rows > 0)
 			{
 				total_rows += rows;
@@ -2776,7 +2770,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 				auto flush_merged_chunk = [&]() {
 					if (chunk_rows == 0)
 						return;
-					pg_atomic_write_u32(&merged->row_count, chunk_rows);
+					YaapAtomicWrite(&merged->row_count, chunk_rows);
 					++local.spill_seq;
 					buffer::YaapSpillExtent extent{};
 					if (!buffer::YaapSegmentedTdcSpill(merged, &spill, &extent))
@@ -2811,7 +2805,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 					auto *block = static_cast<HashAggBypassBlock *>(dsa_get_address(ctx.dsa, bdp));
 					if (block == nullptr)
 						break;
-					const uint32_t rows = pg_atomic_read_u32(&block->tdc.row_count);
+					const uint32_t rows = YaapAtomicRead(&block->tdc.row_count);
 					uint32_t offset = 0;
 					while (offset < rows)
 					{
@@ -2826,7 +2820,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 						if (chunk_rows == max_chunk_rows)
 							flush_merged_chunk();
 					}
-					pg_atomic_write_u32(&block->tdc.row_count, 0);
+					YaapAtomicWrite(&block->tdc.row_count, 0);
 					bdp = block->next_dp;
 				}
 				flush_merged_chunk();
@@ -2867,7 +2861,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 			auto *block = static_cast<HashAggBypassBlock *>(dsa_get_address(ctx.dsa, bdp));
 			if (block == nullptr)
 				break;
-			const uint32_t rows = pg_atomic_read_u32(&block->tdc.row_count);
+			const uint32_t rows = YaapAtomicRead(&block->tdc.row_count);
 			if (rows > 0)
 			{
 				::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
@@ -2880,7 +2874,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 					LWLockRelease(&global_part.mutex);
 									});
 				LWLockRelease(&global_part.mutex);
-				pg_atomic_write_u32(&block->tdc.row_count, 0);
+				YaapAtomicWrite(&block->tdc.row_count, 0);
 			}
 			bdp = block->next_dp;
 		}
@@ -3001,8 +2995,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				const HashAggPartition &lp = parts[input.partition_id];
 				if (const auto *ltdc = ResolveTdc(ctx.dsa, lp.tdc_dp); ltdc != nullptr)
 				{
-					total_incoming_rows += pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&ltdc->row_count));
-					total_incoming_heap += pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&ltdc->heap_used));
+					total_incoming_rows += YaapAtomicRead(&ltdc->row_count);
+					total_incoming_heap += YaapAtomicRead(&ltdc->heap_used);
 				}
 			}
 			if (total_incoming_rows > 0)
@@ -3015,7 +3009,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				const uint32_t incoming_heap_u32 = static_cast<uint32_t>(
 					std::min<uint64_t>(total_incoming_heap, 128ULL * 1024ULL * 1024ULL));
 				if (distinct_tdc != nullptr &&
-					(static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + incoming_rows_u32 > distinct_tdc->row_capacity ||
+					(static_cast<uint64_t>(YaapAtomicRead(&distinct_tdc->row_count)) + incoming_rows_u32 > distinct_tdc->row_capacity ||
 					 !TupleDataCollectionHasSpaceForAppend(distinct_tdc, incoming_heap_u32)))
 				{
 					GrowTdcForPartition(ctx, global.distinct_layout_dp, global.distinct_layout,
@@ -3069,10 +3063,8 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				{
 					if (const auto *ltdc = ResolveTdc(ctx.dsa, lp.tdc_dp); ltdc != nullptr)
 					{
-						const uint32_t lrows = pg_atomic_read_u32(
-							const_cast<pg_atomic_uint32 *>(&ltdc->row_count));
-						const uint32_t lheap = pg_atomic_read_u32(
-							const_cast<pg_atomic_uint32 *>(&ltdc->heap_used));
+						const uint32_t lrows = YaapAtomicRead(&ltdc->row_count);
+						const uint32_t lheap = YaapAtomicRead(&ltdc->heap_used);
 						total_incoming_rows += lrows;
 						total_incoming_bytes += static_cast<uint64_t>(lrows) * ltdc->row_width + lheap;
 					}
@@ -3091,7 +3083,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			{
 				const auto *flat_tdc = ResolveTdc(ctx.dsa, global_part.tdc_dp);
 				const uint32_t flat_rows = flat_tdc != nullptr
-					? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&flat_tdc->row_count))
+					? YaapAtomicRead(&flat_tdc->row_count)
 					: 0u;
 				if (flat_rows == 0)
 				{
@@ -3266,14 +3258,13 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			const TupleDataCollection *dtdc = ResolveTdc(ctx.dsa,
 				global.distinct_partitions[part_idx].tdc_dp);
 			if (dtdc != nullptr)
-				total_distinct += pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&dtdc->row_count));
+				total_distinct += YaapAtomicRead(&dtdc->row_count);
 		}
 		TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
 		if (out_tdc != nullptr)
 		{
 			uint8_t *row_ptr = nullptr;
-			if (pg_atomic_read_u32(&out_tdc->row_count) == 0)
+			if (YaapAtomicRead(&out_tdc->row_count) == 0)
 			{
 				const uint32_t row_idx = TupleDataCollectionAppendRow(out_tdc, &row_ptr);
 				if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
@@ -3301,7 +3292,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			{
 				const TupleDataCollection *ptdc = ResolveTdc(global.dsa, part.tdc_dp);
 				if (ptdc != nullptr)
-					total_rows += pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&ptdc->row_count));
+					total_rows += YaapAtomicRead(&ptdc->row_count);
 			}
 		}
 		TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
@@ -3340,7 +3331,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				if (segment == nullptr)
 					YAAP_ERROR("pg_yaap: hash aggregate global segment missing during finalize");
 				const dsa_pointer next_dp = segment->chain_next_dp;
-				const uint32_t seg_state = pg_atomic_read_membarrier_u32(&segment->state);
+				const uint32_t seg_state = YaapAtomicReadMembarrier(&segment->state);
 				if (seg_state ==
 					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 				{
@@ -3348,8 +3339,8 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 						YAAP_ERROR("pg_yaap: hash aggregate global segment payload missing during finalize");
 					auto *segment_tdc = static_cast<TupleDataCollection *>(
 						dsa_get_address(global.dsa, segment->payload_dp));
-					const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
-					const uint32_t heap_used = pg_atomic_read_u32(&segment_tdc->heap_used);
+					const uint32_t row_count = YaapAtomicRead(&segment_tdc->row_count);
+					const uint32_t heap_used = YaapAtomicRead(&segment_tdc->heap_used);
 					const uint64_t used = offsetof(TupleDataCollection, rows) +
 						static_cast<uint64_t>(heap_used > 0 ? segment_tdc->row_capacity : row_count) *
 						segment_tdc->row_width + heap_used;
@@ -3381,7 +3372,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				elog(DEBUG2,
 					 "pg_yaap: HashAgg.Finalize part=%u rows=%u",
 					 part_idx,
-					 pg_atomic_read_u32(&tdc->row_count));
+					 YaapAtomicRead(&tdc->row_count));
 			tdc->finalized = true;
 		}
 	}
@@ -3427,7 +3418,7 @@ ExecHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					if (segment == nullptr)
 						YAAP_ERROR("pg_yaap: hash aggregate global spill segment missing");
 					const dsa_pointer next_dp = segment->chain_next_dp;
-					if (pg_atomic_read_u32(&segment->state) ==
+					if (YaapAtomicRead(&segment->state) ==
 						static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 					{
 						const buffer::YaapSegmentHandle handle{segment->arena_id,

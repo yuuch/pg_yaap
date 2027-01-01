@@ -279,6 +279,23 @@ yaap_executor_compiler = static_library(
   install: false,
 )
 
+yaap_executor_storage_hot = static_library(
+  'yaap_executor_storage_hot',
+  yaap_executor_storage_hot_sources,
+  include_directories: pg_yaap_inc,
+  cpp_args: yaap_core_kernel_cpp_args,
+  install: false,
+)
+
+yaap_executor_storage = static_library(
+  'yaap_executor_storage',
+  yaap_executor_storage_sources,
+  include_directories: pg_yaap_inc,
+  link_whole: [yaap_executor_storage_hot],
+  cpp_args: yaap_core_cpp_args,
+  install: false,
+)
+
 if llvm_config.found()
   yaap_llvmjit_cpp_args = ['-fPIC'] + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags_sys
   yaap_llvmjit = static_library(
@@ -387,7 +404,7 @@ if not standalone_no_pg
     include_directories: pg_yaap_inc,
     dependencies: pg_icu_dep,
     link_whole: [yaap_executor_hot],
-    link_with: [yaap_core, yaap_optimizer, yaap_executor_compiler, yaap_llvmjit],
+    link_with: [yaap_executor_compiler, yaap_executor_storage, yaap_optimizer, yaap_core, yaap_llvmjit],
     c_args: common_c_args,
     cpp_args: common_cpp_args_no_force_inc,
     cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',

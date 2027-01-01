@@ -205,12 +205,12 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		(!force && !buffer::YaapBufferOverSoftLimit(buffer_state)))
 		return;
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, tdc.arena_dp, tdc.active);
-	if (segment == nullptr || pg_atomic_read_u32(&segment->state) !=
+	if (segment == nullptr || YaapAtomicRead(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		return;
 	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
 		segment->payload_dp));
-	if (store == nullptr || pg_atomic_read_u32(&store->row_count) == 0)
+	if (store == nullptr || YaapAtomicRead(&store->row_count) == 0)
 		return;
 	/* Spill before the next append can force a successor allocation.  Waiting
 	 * for half a segment is unsafe at the hard limit because one input chunk
@@ -223,7 +223,7 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		if (buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
 			tdc.arena_dp, s, &extent))
 			return true;
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		const uint32_t state = YaapAtomicRead(&segment->state);
 		return state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
 			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) ||
 			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED);
@@ -279,7 +279,7 @@ SpillDirectHashJoinPublishedSegments(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc
 		if (segment == nullptr)
 			return;
 		const dsa_pointer next = segment->chain_next_dp;
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		const uint32_t state = YaapAtomicRead(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{
 			if (spill_ptr == nullptr)
@@ -393,7 +393,7 @@ GrowJoinTdc(ExecCtx &ctx,
 	if (old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: hash join TDC missing during grow");
 
-	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	uint32_t new_capacity = std::max(old_tdc->row_capacity * 2u, old_count + 1u);
 	new_capacity = TupleDataCollectionClampRowCapacity(new_capacity,
 		layout->row_width,
@@ -645,7 +645,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 	{
 		if (PipelineCancelRequested(ctx))
 			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: hash join segment reload canceled");
-		const uint32_t state = pg_atomic_read_membarrier_u32(&segment->state);
+		const uint32_t state = YaapAtomicReadMembarrier(&segment->state);
 		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{
 			const bool acquired = buffer::YaapSharedSegmentAcquireRead(ctx.dsa,
@@ -661,7 +661,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 				if (row == nullptr)
 					YAAP_ERROR("pg_yaap: hash join segment %u ref row %u exceeds row_count %u",
 					segment->segment_id, ref->row_index,
-					pg_atomic_read_u32(&(*store)->row_count));
+					YaapAtomicRead(&(*store)->row_count));
 				return row;
 			}
 			/* A spiller may have claimed the segment just before this reader. */
@@ -726,7 +726,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		pg_usleep(kHashJoinSegmentWaitPollUs);
 	}
 	YAAP_ERROR("pg_yaap: hash join timed out waiting for segment %u to become readable; state=%u",
-		segment->segment_id, pg_atomic_read_u32(&segment->state));
+		segment->segment_id, YaapAtomicRead(&segment->state));
 	return nullptr;
 }
 
@@ -1329,15 +1329,15 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 						{
 							auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 								writer.arena_dp, writer.active);
-							if (segment != nullptr && pg_atomic_read_u32(&segment->state) ==
+							if (segment != nullptr && YaapAtomicRead(&segment->state) ==
 								static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 							{
 								auto *store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
 									segment->payload_dp));
 								if (store != nullptr)
 								{
-									const uint32_t row_count = pg_atomic_read_u32(&store->row_count);
-									const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+									const uint32_t row_count = YaapAtomicRead(&store->row_count);
+									const uint32_t heap_used = YaapAtomicRead(&store->heap_used);
 									const bool half_full =
 										(store->row_capacity > 0 &&
 										 row_count >= std::max<uint32_t>(1u, store->row_capacity / 2u)) ||
@@ -1393,7 +1393,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				if (!needs_segment)
 				{
 					auto *seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-					if (seg == nullptr || pg_atomic_read_u32(&seg->state) !=
+					if (seg == nullptr || YaapAtomicRead(&seg->state) !=
 						static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 					{
 						needs_segment = true;
@@ -1563,9 +1563,9 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					YAAP_ERROR("pg_yaap: direct segmented hash join key append failed (active=%u generation=%u state=%u row_capacity=%u rows=%u heap_need=%u heap_capacity=%u segment_used=%u segment_capacity=%u resident=%llu hard=%llu)",
 						local.key_segmented.active.segment_id,
 						local.key_segmented.active.generation,
-						active != nullptr ? pg_atomic_read_u32(&active->state) : UINT32_MAX,
+						active != nullptr ? YaapAtomicRead(&active->state) : UINT32_MAX,
 						store != nullptr ? store->row_capacity : 0,
-						store != nullptr ? pg_atomic_read_u32(&store->row_count) : 0,
+						store != nullptr ? YaapAtomicRead(&store->row_count) : 0,
 						key_heap,
 						store != nullptr ? store->heap_capacity : 0,
 						active != nullptr ? active->used : 0,
@@ -1751,8 +1751,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					YAAP_ERROR("pg_yaap: local radix writer row count mismatch");
 			}
 			if (DsaPointerIsValid(part.build_key_refs_dp))
-				part.row_count = pg_atomic_read_u32(
-					&static_cast<buffer::YaapSegmentRowRefTable *>(
+				part.row_count = YaapAtomicRead(&static_cast<buffer::YaapSegmentRowRefTable *>(
 						dsa_get_address(ctx.dsa, part.build_key_refs_dp))->count);
 		}
 		if (local.spill_store)
@@ -1772,7 +1771,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			auto *parts = ResolveHashJoinPartitions(ctx.dsa, global.payload);
 			if (parts == nullptr || leader_local.build_keys == nullptr || leader_local.build_rows == nullptr)
 				YAAP_ERROR("pg_yaap: hash join leader partition state missing");
-			const uint32_t count = pg_atomic_read_u32(&leader_local.build_keys->row_count);
+			const uint32_t count = YaapAtomicRead(&leader_local.build_keys->row_count);
 			for (uint32_t row_idx = 0; row_idx < count; ++row_idx)
 			{
 				const uint8_t *src_key = TupleDataCollectionGetRowConst(leader_local.build_keys, row_idx);
@@ -1814,7 +1813,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				ResolveTdc(ctx.dsa, registry[slot].build_rows_dp);
 			if (local_keys == nullptr || local_rows == nullptr)
 				continue;
-			const uint32_t local_count = pg_atomic_read_u32(&local_keys->row_count);
+			const uint32_t local_count = YaapAtomicRead(&local_keys->row_count);
 			for (uint32_t row_idx = 0; row_idx < local_count; ++row_idx)
 			{
 				const uint8_t *src_key = TupleDataCollectionGetRowConst(local_keys, row_idx);
@@ -1843,7 +1842,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					CopyBuildRow(global.build_layout, local_rows, src_row, rows, dst_row);
 			}
 		}
-		part.row_count = pg_atomic_read_u32(&ResolveTdc(ctx.dsa, part.build_keys_dp)->row_count);
+		part.row_count = YaapAtomicRead(&ResolveTdc(ctx.dsa, part.build_keys_dp)->row_count);
 		pg_atomic_add_fetch_u32(&global.payload->combine_partitions_done, 1);
 		return SinkCombineResultType::FINISHED;
 	}
@@ -1915,8 +1914,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 
 	if (TdcLayoutHasAnyString(global.build_key_layout))
 	{
-		const uint32_t local_row_count = pg_atomic_read_u32(&local.build_keys->row_count);
-		if (local_row_count != pg_atomic_read_u32(&local.build_rows->row_count))
+		const uint32_t local_row_count = YaapAtomicRead(&local.build_keys->row_count);
+		if (local_row_count != YaapAtomicRead(&local.build_rows->row_count))
 			YAAP_ERROR("pg_yaap: hash join local build key/payload row counts diverged");
 		uint32_t row_idx = 0;
 		while (row_idx < local_row_count)
@@ -2036,8 +2035,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		{
 			auto *local_refs = static_cast<const buffer::YaapSegmentRowRefTable *>(
 				dsa_get_address(ctx.dsa, local_part.build_key_refs_dp));
-			total_rows += pg_atomic_read_u32(
-				const_cast<pg_atomic_uint32 *>(&local_refs->count));
+			total_rows += YaapAtomicRead(&local_refs->count);
 		}
 	}
 	if (total_rows > UINT32_MAX / 2u)
@@ -2101,8 +2099,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 				continue;
 			const auto *local_keys = static_cast<const buffer::YaapSegmentRowRefTable *>(
 				dsa_get_address(ctx.dsa, local_part.build_key_refs_dp));
-			const uint32_t count = pg_atomic_read_u32(
-				const_cast<pg_atomic_uint32 *>(&local_keys->count));
+			const uint32_t count = YaapAtomicRead(&local_keys->count);
 			for (uint32_t local_idx = 0; local_idx < count; ++local_idx)
 			{
 				row_slots[offset] = slot;
@@ -2250,7 +2247,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
 			if (keys == nullptr)
 				YAAP_ERROR("pg_yaap: hash join partition keys missing during finalize");
-			const uint32_t row_count = pg_atomic_read_u32(&keys->row_count);
+			const uint32_t row_count = YaapAtomicRead(&keys->row_count);
 			part.row_count = row_count;
 			if (row_count == 0)
 				continue;
@@ -2324,8 +2321,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				dsa_get_address(ctx.dsa, entry.build_key_refs_dp));
 			auto *key_dst = static_cast<buffer::YaapSegmentRowRefTable *>(
 				dsa_get_address(ctx.dsa, global.payload->build_key_refs_dp));
-			const uint32_t local_count = pg_atomic_read_u32(
-				const_cast<pg_atomic_uint32 *>(&key_src->count));
+			const uint32_t local_count = YaapAtomicRead(&key_src->count);
 			for (uint32_t i = 0; i < local_count; ++i)
 			{
 				const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, key_src, i);
@@ -2336,7 +2332,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 						buffer::YAAP_INVALID_SEGMENT_ROW_REF)
 						YAAP_ERROR("pg_yaap: direct hash join key ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
 							ref->row_index, ref->segment.segment_id, ref->segment.generation,
-							pg_atomic_read_u32(&key_dst->count), key_dst->capacity);
+							YaapAtomicRead(&key_dst->count), key_dst->capacity);
 			}
 			if (!global.payload->build_rows_use_keys)
 			{
@@ -2344,8 +2340,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					dsa_get_address(ctx.dsa, entry.build_row_refs_dp));
 				auto *row_dst = static_cast<buffer::YaapSegmentRowRefTable *>(
 					dsa_get_address(ctx.dsa, global.payload->build_row_refs_dp));
-				const uint32_t row_count = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&row_src->count));
+				const uint32_t row_count = YaapAtomicRead(&row_src->count);
 				for (uint32_t i = 0; i < row_count; ++i)
 				{
 					const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, row_src, i);
@@ -2356,7 +2351,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 							buffer::YAAP_INVALID_SEGMENT_ROW_REF)
 							YAAP_ERROR("pg_yaap: direct hash join payload ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
 								ref->row_index, ref->segment.segment_id, ref->segment.generation,
-								pg_atomic_read_u32(&row_dst->count), row_dst->capacity);
+								YaapAtomicRead(&row_dst->count), row_dst->capacity);
 				}
 			}
 			if (local_count > UINT32_MAX - global.payload->segmented_row_count)
@@ -2447,9 +2442,9 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	}
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		YAAP_ERROR("pg_yaap: hash join finalize missing global build rows");
-	const uint32_t row_count = pg_atomic_read_u32(&global.build_keys->row_count);
+	const uint32_t row_count = YaapAtomicRead(&global.build_keys->row_count);
 	if (!global.payload->build_rows_use_keys &&
-		row_count != pg_atomic_read_u32(&global.build_rows->row_count))
+		row_count != YaapAtomicRead(&global.build_rows->row_count))
 		YAAP_ERROR("pg_yaap: hash join finalize key/payload row counts diverged");
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		ereport(DEBUG1,

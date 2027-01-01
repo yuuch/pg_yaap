@@ -79,7 +79,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 	{
 		if (PipelineCancelRequested(ctx))
 			return false;
-		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
+		const uint32_t cur_state = YaapAtomicRead(&segment->state);
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 			break;
@@ -109,7 +109,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 					continue;
 			}
 		}
-		const uint32_t after_state = pg_atomic_read_u32(&segment->state);
+		const uint32_t after_state = YaapAtomicRead(&segment->state);
 		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 			break;
@@ -123,13 +123,13 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 		}
 		YAAP_ERROR("pg_yaap: delim segment reload entered invalid state");
 	}
-	if (pg_atomic_read_u32(&segment->state) ==
+	if (YaapAtomicRead(&segment->state) ==
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
 		buffer::YaapSharedSegmentSeal(segment);
 		buffer::YaapSharedSegmentPublish(segment);
 	}
-	if (pg_atomic_read_u32(&segment->state) !=
+	if (YaapAtomicRead(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 		!DsaPointerIsValid(segment->payload_dp))
 		YAAP_ERROR("pg_yaap: delim segment is not readable");
@@ -355,7 +355,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 					YAAP_ERROR("pg_yaap: delim scan partition payload missing");
 				if (!local.tdc->finalized)
 					YAAP_ERROR("pg_yaap: delim scan partition not finalized before scan");
-				local.row_count = pg_atomic_read_u32(&local.tdc->row_count);
+				local.row_count = YaapAtomicRead(&local.tdc->row_count);
 			}
 		}
 
@@ -373,7 +373,7 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 				break;
 			auto *segment_tdc = const_cast<TupleDataCollection *>(
 				static_cast<const TupleDataCollection *>(lease.data));
-			const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
+			const uint32_t segment_rows = YaapAtomicRead(&segment_tdc->row_count);
 			yaap::postgres::InvokePgTryWithCleanup(
 				[&]() {
 					while (local.segment_row_cursor < segment_rows &&

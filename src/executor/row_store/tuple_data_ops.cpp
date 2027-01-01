@@ -9,7 +9,6 @@
 
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -106,7 +105,7 @@ GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
 			std::memcpy(&chunk.double_col(out_col)[row_idx], out_buf, sizeof(double));
 			break;
 		default:
-			YAAP_ERROR("pg_yaap: unsupported generic aggregate output bank %u",
+			YaapThrowInternalError("pg_yaap: unsupported generic aggregate output bank %u",
 				 static_cast<unsigned>(bank));
 	}
 }
@@ -121,7 +120,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(col.src_col_idx < kDataChunkMaxSlots);
 		if (layout->validity_width > 0 && chunk.is_null(col.src_col_idx, row_idx))
 		{
 			std::memset(row_ptr + col.offset, 0, col.width);
@@ -185,12 +184,12 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 				TdcStringRef dst{};
 				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-					YAAP_ERROR("pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u inline=%d heap_used=%u heap_capacity=%u)",
+					YaapThrowInternalError("pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u inline=%d heap_used=%u heap_capacity=%u)",
 						static_cast<unsigned>(col.src_col_idx),
 						static_cast<unsigned>(row_idx),
 						src.len,
 						VecStringRefIsInline(src) ? 1 : 0,
-						tdc != nullptr ? pg_atomic_read_u32(&tdc->heap_used) : 0,
+						tdc != nullptr ? YaapAtomicRead(&tdc->heap_used) : 0,
 						tdc != nullptr ? tdc->heap_capacity : 0);
 				std::memcpy(row_ptr + col.offset, &dst, sizeof(dst));
 				break;
@@ -214,8 +213,8 @@ ScatterGroupOnly(const TupleDataLayout *layout,
                  const PipelineChunk &chunk,
                  uint16_t row_idx)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 	ScatterGroupColumns(layout, tdc, row_ptr, chunk, row_idx);
 	InitAggregateRowStates(layout, row_ptr);
 }
@@ -227,8 +226,8 @@ Scatter(const TupleDataLayout *layout,
         const PipelineChunk &chunk,
         uint16_t row_idx)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 
 	ScatterGroupColumns(layout, tdc, row_ptr, chunk, row_idx);
 
@@ -298,7 +297,7 @@ Scatter(const TupleDataLayout *layout,
 				const char *ptr = chunk.get_string_ptr(agg_chunk_base + a, row_idx);
 				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF scatter failed");
+					YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF scatter failed");
 			}
 			std::memcpy(row_ptr + agg.offset, &dst, sizeof(dst));
 		}
@@ -335,17 +334,17 @@ GatherImpl(const TupleDataLayout *layout,
            const uint8_t *row_ptr,
            PipelineChunk &chunk,
            uint16_t row_idx,
-           dsa_area *dsa,
+           YaapShmemArea *dsa,
            const yaap::core::RuntimeParamTableView *runtime_params)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
-	Assert(layout->aggregate_count == 0 || layout->column_count + layout->aggregate_count <= kDataChunkMaxSlots);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(layout->aggregate_count == 0 || layout->column_count + layout->aggregate_count <= kDataChunkMaxSlots);
 
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		const uint16_t dst_col = DenseGroupSlots ? i : col.src_col_idx;
-		Assert(dst_col < kDataChunkMaxSlots);
+		YAAP_ASSERT(dst_col < kDataChunkMaxSlots);
 		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 		{
 			chunk.set_null(dst_col, row_idx);
@@ -430,7 +429,7 @@ GatherImpl(const TupleDataLayout *layout,
 				const char *ptr = TdcStringRefDataPtr(v,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && v.len != 0)
-					YAAP_ERROR("pg_yaap: STRING_REF gather missing backing storage");
+					YaapThrowInternalError("pg_yaap: STRING_REF gather missing backing storage");
 				chunk.string_col(dst_col)[row_idx] =
 					chunk.store_column_string_bytes(dst_col, ptr, v.len);
 				break;
@@ -467,7 +466,7 @@ GatherImpl(const TupleDataLayout *layout,
 			NumericWideInt sum = WideIntFromInt64(0);
 			if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeSum(
 					row_ptr + agg.offset, has_val, is_special, sum))
-				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+				YaapThrowError(YaapSqlState::kNumericValueOutOfRange, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -494,7 +493,7 @@ GatherImpl(const TupleDataLayout *layout,
 				scale_factor *= 10;
 			if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeAvg(
 					row_ptr + agg.offset, scale_factor, has_val, is_special, widened))
-				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+				YaapThrowError(YaapSqlState::kNumericValueOutOfRange, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -532,7 +531,7 @@ GatherImpl(const TupleDataLayout *layout,
 						has_val,
 						wire_buf,
 						wire_len))
-					YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for variance/stddev aggregate");
+					YaapThrowError(YaapSqlState::kNumericValueOutOfRange, "numeric value out of range for variance/stddev aggregate");
 				if (has_val)
 				{
 					chunk.string_col(out_col)[row_idx] = chunk.store_column_string_bytes(
@@ -558,7 +557,7 @@ GatherImpl(const TupleDataLayout *layout,
 					has_val,
 					is_special,
 					widened))
-				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
+				YaapThrowError(YaapSqlState::kNumericValueOutOfRange, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -637,7 +636,7 @@ GatherImpl(const TupleDataLayout *layout,
 				const char *ptr = TdcStringRefDataPtr(ref,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && ref.len != 0)
-					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
+					YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
 				chunk.string_col(out_col)[row_idx] =
 					chunk.store_column_string_bytes(out_col, ptr, ref.len);
 				chunk.set_valid(out_col, row_idx);
@@ -668,7 +667,7 @@ Gather(const TupleDataLayout *layout,
        const uint8_t *row_ptr,
        PipelineChunk &chunk,
        uint16_t row_idx,
-       dsa_area *dsa,
+       YaapShmemArea *dsa,
        const yaap::core::RuntimeParamTableView *runtime_params)
 {
 	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx, dsa, runtime_params);
@@ -680,7 +679,7 @@ GatherDense(const TupleDataLayout *layout,
             const uint8_t *row_ptr,
             PipelineChunk &chunk,
             uint16_t row_idx,
-            dsa_area *dsa,
+            YaapShmemArea *dsa,
             const yaap::core::RuntimeParamTableView *runtime_params)
 {
 	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx, dsa, runtime_params);

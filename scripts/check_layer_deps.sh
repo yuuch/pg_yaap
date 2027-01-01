@@ -860,16 +860,14 @@ check_zero_matches \
   src/executor/compiler/
 
 check_zero_matches \
-  "src/executor/compiler/, src/executor/runtime/plan/, tuple_data_layout.{hpp,cpp}, and common/{codec_spec,exec_host_ops,exec_runtime_config}.hpp must have ZERO PostgreSQL headers, typedefs, or macros" \
+  "src/executor/{common,buffer_manager,row_store,compiler}/ and src/executor/runtime/plan/ must have ZERO PostgreSQL headers, typedefs, or macros" \
   '(postgres\.h|pg_yaap_postgres\.h|utils/dsa\.h|utils/errcodes\.h|PG_VERSION_NUM|\bOid\b|\bInvalidOid\b|\bOidIsValid\b|\bRegProcedure\b|\bdsa_pointer\b|\bInvalidDsaPointer\b|\bDsaPointerIsValid\b|\bDatum\b|\bBlockNumber\b|\bOffsetNumber\b|\bFLEXIBLE_ARRAY_MEMBER\b|\bAssert\b|ERRCODE_|\bYAAP_ERROR\b|\bYAAP_ERROR_CODE\b|\bInvokePgKernelCall\b)' \
   --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/ \
+  src/executor/buffer_manager/ \
+  src/executor/row_store/ \
   src/executor/compiler/ \
-  src/executor/runtime/plan/ \
-  src/executor/row_store/tuple_data_layout.hpp \
-  src/executor/row_store/tuple_data_layout.cpp \
-  src/executor/common/codec_spec.hpp \
-  src/executor/common/exec_host_ops.hpp \
-  src/executor/common/exec_runtime_config.hpp
+  src/executor/runtime/plan/
 
 check_zero_matches \
   "Host-neutral contract headers (common/codec_spec.hpp, pg_codec_spec.hpp, exec_runtime_config.hpp, exec_host_ops.hpp, pipeline_chunk.hpp) must not include PostgreSQL backend headers" \
@@ -894,7 +892,7 @@ STD_SYSTEM_HEADERS = {
     "exception", "fcntl.h", "functional", "immintrin.h", "initializer_list",
     "iterator", "limits", "list", "map", "memory", "mutex", "new",
     "numeric", "optional", "pthread.h", "queue", "set",
-    "span", "sstream", "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
+    "csignal", "signal.h", "span", "sstream", "stdbool.h", "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
     "string", "string.h", "string_view", "sys/mman.h", "sys/resource.h",
     "sys/stat.h", "sys/time.h", "sys/types.h", "time.h", "tuple",
     "type_traits", "unistd.h", "unordered_map", "unordered_set", "utility",
@@ -1014,7 +1012,6 @@ EDGE_EXEC_ALLOWED_PG_HEADERS = {
     "postgres/compat/pg_tupdesc_compat.h",
     "postgres/types/pg_edge_codec.hpp",
     "postgres/types/pg_numeric_layout.h",
-    "stdbool.h",
     "storage/block.h",
     "storage/buf.h",
     "storage/bufmgr.h",
@@ -1059,16 +1056,16 @@ def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
 
 TIERS = [
     (
-        "pure-C++ plan/compiler/contract modules (compiler, runtime/plan, tuple_data_layout, common/{codec_spec,exec_host_ops,exec_runtime_config}.hpp, pg_codec_spec.hpp)",
+        "pure-C++ executor base, storage, plan & compiler modules (common, buffer_manager, row_store, compiler, runtime/plan, pg_codec_spec.hpp)",
         ZERO_PG_ALLOWED_HEADERS,
         [
+            "src/executor/common",
+            "src/executor/buffer_manager",
+            "src/executor/row_store",
+            "src/executor/vector/pipeline_chunk.hpp",
+            "src/executor/vector/chunk_pool.hpp",
             "src/executor/compiler",
             "src/executor/runtime/plan",
-            "src/executor/row_store/tuple_data_layout.hpp",
-            "src/executor/row_store/tuple_data_layout.cpp",
-            "src/executor/common/codec_spec.hpp",
-            "src/executor/common/exec_host_ops.hpp",
-            "src/executor/common/exec_runtime_config.hpp",
             "src/postgres/types/pg_codec_spec.hpp",
         ],
     ),
@@ -1083,12 +1080,9 @@ TIERS = [
         ["src/executor/runtime/recursive"],
     ),
     (
-        "non-edge executor modules (common, buffer_manager, row_store, operators/{source,filter_proj,join,aggregate,sort_window})",
+        "non-edge executor operator modules (operators/{source,filter_proj,join,aggregate,sort_window})",
         NON_EDGE_EXEC_ALLOWED_PG_HEADERS,
         [
-            "src/executor/common",
-            "src/executor/buffer_manager",
-            "src/executor/row_store",
             "src/executor/operators/source",
             "src/executor/operators/filter_proj",
             "src/executor/operators/join",
@@ -1124,7 +1118,11 @@ for tier_name, allowed_pg, targets in TIERS:
                 for fn in sorted(fns):
                     if fn.endswith((".h", ".hpp", ".c", ".cpp")):
                         full_path = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
-                        if full_path == "src/executor/vector/yaap_llvmjit.cpp":
+                        if full_path in (
+                            "src/executor/vector/yaap_llvmjit.cpp",
+                            "src/executor/vector/pipeline_chunk.hpp",
+                            "src/executor/vector/chunk_pool.hpp",
+                        ):
                             continue
                         candidate_files.append(full_path)
         for full in candidate_files:
@@ -1235,6 +1233,7 @@ check_no_bare_stl_in_executor() {
 import os, re, sys
 
 EXEMPT_FILES = {
+    "src/executor/common/exec_host_runtime.cpp",
     "src/executor/common/memory.hpp",
     "src/executor/row_store/tuple_data_layout.hpp",
     "src/executor/runtime/pipeline_dsm_lookup.hpp",

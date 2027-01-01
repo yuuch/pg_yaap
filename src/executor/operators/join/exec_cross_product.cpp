@@ -172,7 +172,7 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 					break;
 				const dsa_pointer next_seg = other->chain_next_dp;
 				if (other != segment &&
-				    pg_atomic_read_u32(&other->readers) == 0 &&
+				    YaapAtomicRead(&other->readers) == 0 &&
 				    buffer::YaapSegmentSpillSingleIfPublished(
 						ctx.dsa, budget, arena_dp, other,
 						spill_fs, ctx.mcxt, "crossproduct"))
@@ -279,7 +279,7 @@ GrowTdcCopyRows(ExecCtx &ctx,
 {
 	if (layout == nullptr || old_tdc == nullptr)
 		YAAP_ERROR("pg_yaap: cross product grow TDC missing layout/state");
-	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint32_t old_capacity = old_tdc->row_capacity;
 	uint32_t new_capacity = old_capacity;
 	if (row_count >= old_capacity || minimum_row_capacity > old_capacity)
@@ -516,7 +516,7 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		{
 			const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
 				local.build_layout, in, row_idx);
-			const uint32_t cur_rows = pg_atomic_read_u32(&local.build_rows->row_count);
+			const uint32_t cur_rows = YaapAtomicRead(&local.build_rows->row_count);
 			local.build_rows = GrowTdcCopyRows(ctx, local.build_layout, local.build_layout_dp,
 				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp,
 				&local.charged_bytes);
@@ -548,7 +548,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (local.build_rows == nullptr || global.payload == nullptr)
 		YAAP_ERROR("pg_yaap: cross product combine build rows missing");
 
-	const uint32_t local_row_count = pg_atomic_read_u32(&local.build_rows->row_count);
+	const uint32_t local_row_count = YaapAtomicRead(&local.build_rows->row_count);
 	if (global.payload->segment_backed)
 	{
 		if (local_row_count == 0)
@@ -604,8 +604,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			LWLockRelease(&global.payload->mutex);
 					});
 		LWLockRelease(&global.payload->mutex);
-		pg_atomic_write_u32(&local.build_rows->row_count, 0);
-		pg_atomic_write_u32(&local.build_rows->heap_used, 0);
+		YaapAtomicWrite(&local.build_rows->row_count, 0);
+		YaapAtomicWrite(&local.build_rows->heap_used, 0);
 		return SinkCombineResultType::FINISHED;
 	}
 	volatile uint32_t row_idx = 0;
@@ -631,7 +631,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					{
 						const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
 							global.right_layout, local.build_rows, src_row);
-						const uint32_t cur_rows = pg_atomic_read_u32(&global.build_rows->row_count);
+						const uint32_t cur_rows = YaapAtomicRead(&global.build_rows->row_count);
 						global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
 							global.build_rows, cur_rows + 1u, req_heap,
 							&global.payload->build_rows_dp,
@@ -650,8 +650,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					});
 		LWLockRelease(&global.payload->mutex);
 	}
-	pg_atomic_write_u32(&local.build_rows->row_count, 0);
-	pg_atomic_write_u32(&local.build_rows->heap_used, 0);
+	YaapAtomicWrite(&local.build_rows->row_count, 0);
+	YaapAtomicWrite(&local.build_rows->heap_used, 0);
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -669,7 +669,7 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		YAAP_ERROR("pg_yaap: cross product finalize missing global state");
 	global.payload->combined_row_count = global.payload->segment_backed
 		? global.payload->segment_row_count
-		: pg_atomic_read_u32(&global.build_rows->row_count);
+		: YaapAtomicRead(&global.build_rows->row_count);
 	if (global.payload->segment_backed)
 	{
 		for (dsa_pointer desc_dp = global.payload->segment_first_desc_dp;
@@ -680,7 +680,7 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			if (segment == nullptr)
 				YAAP_ERROR("pg_yaap: cross product segment missing during finalize");
 			const dsa_pointer next_dp = segment->chain_next_dp;
-			const uint32_t seg_state = pg_atomic_read_u32(&segment->state);
+			const uint32_t seg_state = YaapAtomicRead(&segment->state);
 			if (seg_state ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 			{
@@ -688,8 +688,8 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					YAAP_ERROR("pg_yaap: cross product segment missing payload during finalize");
 				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
 					segment->payload_dp));
-				const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
-				const uint32_t heap_used = pg_atomic_read_u32(&tdc->heap_used);
+				const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
+				const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 				const uint64_t used = offsetof(TupleDataCollection, rows) +
 					static_cast<uint64_t>(heap_used > 0 ? tdc->row_capacity : row_count) *
 						tdc->row_width +
@@ -917,7 +917,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				lease_guard.active = true;
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
 					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
-				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&segment_tdc->row_count);
 				uint16_t batch_count = 0;
 				uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const uint8_t *matched_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -990,7 +990,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				lease_guard.active = true;
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
 					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
-				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&segment_tdc->row_count);
 				if (op_state.segment_row_idx >= row_count)
 				{
 					lease_guard.Release();
@@ -1042,7 +1042,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 
 	out.reset();
-	const uint32_t build_row_count = pg_atomic_read_u32(&build_rows->row_count);
+	const uint32_t build_row_count = YaapAtomicRead(&build_rows->row_count);
 	while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE &&
 	       (out.count == 0 || !out.string_budget_reached()))
 	{

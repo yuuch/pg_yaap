@@ -204,7 +204,7 @@ PublishOutputRingLeasedSlot(ExecCtx &ctx,
 
 	const uint32_t slot_idx = local.leased_slot;
 	TupleDataCollection *tdc = local.leased_tdc;
-	const uint32_t rows = tdc != nullptr ? pg_atomic_read_u32(&tdc->row_count) : 0;
+	const uint32_t rows = tdc != nullptr ? YaapAtomicRead(&tdc->row_count) : 0;
 
 	bool wake_leader = false;
 	bool keep_running = true;

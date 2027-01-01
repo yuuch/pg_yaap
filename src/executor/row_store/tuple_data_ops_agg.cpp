@@ -2,7 +2,6 @@
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -149,7 +148,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 			cur,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (cur.len != 0 && cur_ptr == nullptr)
-			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF update missing heap backing");
+			YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF update missing heap backing");
 		const int cmp = CompareStringAggBytes(
 			cand_ptr, cand_len, cur_ptr, cur.len, input_flags, collation_oid);
 		take = is_max ? (cmp > 0) : (cmp < 0);
@@ -168,7 +167,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 	else
 	{
 		if (tdc == nullptr || !TupleDataCollectionStoreStringBytes(tdc, cand_ptr, cand_len, &stored))
-			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF update ran out of TDC heap (len=%u)", cand_len);
+			YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF update ran out of TDC heap (len=%u)", cand_len);
 	}
 	std::memcpy(row_ptr + agg_offset, &stored, sizeof(stored));
 }
@@ -195,7 +194,7 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
 				delta.values[a] += ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
@@ -203,7 +202,7 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 				break;
 			case TdcAggKind::SUM_NUMERIC:
 			{
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
 				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
@@ -231,13 +230,13 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 				break;
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (!chunk.is_null(agg.src_col_idx, row_idx))
 					delta.values[a] += 1;
 				break;
 			case TdcAggKind::AVG_NUMERIC:
 			{
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
 				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
@@ -263,7 +262,7 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_INT64:
 			case TdcAggKind::MIN_NUMERIC:
 			{
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
 				const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
@@ -275,7 +274,7 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MAX_INT64:
 			case TdcAggKind::MAX_NUMERIC:
 			{
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
+				YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
 				const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
@@ -392,7 +391,7 @@ UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
 
 	for (uint16_t i = 0; i < count; ++i)
 	{
-		Assert(row_indices[i] < chunk.count);
+		YAAP_ASSERT(row_indices[i] < chunk.count);
 		const uint32_t canonical_idx = canonical_row_indices[i];
 		uint16_t delta_idx = AGG_DELTA_EMPTY_SLOT;
 		uint16_t slot = static_cast<uint16_t>(canonical_idx & (AGG_DELTA_HASH_SLOTS - 1));
@@ -430,7 +429,7 @@ UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
 void
 InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
@@ -496,7 +495,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
                    const PipelineChunk &chunk,
                    uint16_t row_idx,
                    TupleDataCollection *tdc,
-                   dsa_area *dsa,
+                   YaapShmemArea *dsa,
                    buffer::YaapBufferSharedState *buffer_state = nullptr)
 {
 	if (agg.kind == TdcAggKind::LIST_AGG)
@@ -510,7 +509,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	switch (agg.kind)
 	{
 	case TdcAggKind::SUM_INT64:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		AddInt64At(row_ptr,
@@ -519,7 +518,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 		AddInt64At(row_ptr, agg.offset + 8, 1);
 		break;
 	case TdcAggKind::SUM_NUMERIC:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
@@ -531,12 +530,12 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 		break;
 	case TdcAggKind::COUNT_NONNULL:
 	case TdcAggKind::COUNT_DISTINCT_NONNULL:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (!chunk.is_null(agg.src_col_idx, row_idx))
 			AddInt64At(row_ptr, agg.offset, 1);
 		break;
 	case TdcAggKind::AVG_NUMERIC:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
@@ -547,7 +546,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	case TdcAggKind::STDDEV_POP:
 	case TdcAggKind::VAR_SAMP:
 	case TdcAggKind::VAR_POP:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::WelfordStddevStateOps::UpdateDecimalFinite(
@@ -557,7 +556,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	case TdcAggKind::MIN_INT64:
 	case TdcAggKind::MAX_INT64:
 	{
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
@@ -569,7 +568,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	case TdcAggKind::MIN_NUMERIC:
 	case TdcAggKind::MAX_NUMERIC:
 	{
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
@@ -580,7 +579,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	}
 	case TdcAggKind::MIN_INT128:
 	case TdcAggKind::MAX_INT128:
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		yaap::core::agg_kernels::Wide128MinMaxOps::Update(
@@ -591,7 +590,7 @@ UpdateOneAggregate(const TupleDataLayout *layout,
 	case TdcAggKind::MIN_STRING:
 	case TdcAggKind::MAX_STRING:
 	{
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
 		const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
@@ -616,11 +615,11 @@ UpdateAggregates(const TupleDataLayout *layout,
                  const PipelineChunk &chunk,
                  uint16_t row_idx,
                  TupleDataCollection *tdc,
-                 dsa_area *dsa,
+                 YaapShmemArea *dsa,
                  buffer::YaapBufferSharedState *buffer_state)
 {
-	Assert(layout != nullptr && row_ptr != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr && row_ptr != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
@@ -661,7 +660,7 @@ UpdateAggregateSpecial(const TupleDataLayout *layout,
                        const PipelineChunk &chunk,
                        uint16_t row_idx,
                        TupleDataCollection *tdc,
-                       dsa_area *dsa,
+                       YaapShmemArea *dsa,
                        buffer::YaapBufferSharedState *buffer_state)
 {
 	if (!AggFilterPasses(agg, chunk, row_idx))
@@ -675,7 +674,7 @@ UpdateAggregateSpecial(const TupleDataLayout *layout,
 		case TdcAggKind::SUM_NUMERIC:
 		case TdcAggKind::AVG_NUMERIC:
 		{
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			yaap::core::agg_kernels::DecimalSumStateOps::AddValue(
@@ -687,7 +686,7 @@ UpdateAggregateSpecial(const TupleDataLayout *layout,
 		case TdcAggKind::VAR_SAMP:
 		case TdcAggKind::VAR_POP:
 		{
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			yaap::core::agg_kernels::WelfordStddevStateOps::UpdateDecimal(
@@ -706,7 +705,7 @@ UpdateAggregatesSpecial(const TupleDataLayout *layout,
                         const PipelineChunk &chunk,
                         uint16_t row_idx,
                         TupleDataCollection *tdc,
-                        dsa_area *dsa,
+                        YaapShmemArea *dsa,
                         buffer::YaapBufferSharedState *buffer_state)
 {
 	const TdcAggregateDesc *aggs = layout->aggregates();
@@ -727,7 +726,7 @@ UpdateSingleAggregateRow(const TupleDataLayout *layout,
                          const PipelineChunk &chunk,
                          uint16_t row_idx,
                          TupleDataCollection *tdc,
-                         dsa_area *dsa,
+                         YaapShmemArea *dsa,
                          bool decimal_special_input,
                          buffer::YaapBufferSharedState *buffer_state)
 {
@@ -766,13 +765,13 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
                        const uint16_t *row_indices,
                        uint16_t count,
                        TupleDataCollection *tdc,
-                       dsa_area *dsa,
+                       YaapShmemArea *dsa,
                        buffer::YaapBufferSharedState *buffer_state)
 {
-	Assert(layout != nullptr && tdc_base != nullptr);
-	Assert(canonical_row_indices != nullptr && row_indices != nullptr);
-	Assert(row_width == layout->row_width);
-	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+	YAAP_ASSERT(layout != nullptr && tdc_base != nullptr);
+	YAAP_ASSERT(canonical_row_indices != nullptr && row_indices != nullptr);
+	YAAP_ASSERT(row_width == layout->row_width);
+	YAAP_ASSERT(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (count == 0 || layout->aggregate_count == 0)
 		return;
 
@@ -1282,7 +1281,7 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 			for (uint16_t i = 0; i < count; ++i)
 			{
 				const uint16_t d = d_sel[i];
-				Assert(d < dsize);
+				YAAP_ASSERT(d < dsize);
 				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
 			}
 		}
@@ -1291,7 +1290,7 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 			for (uint16_t i = 0; i < count; ++i)
 			{
 				const uint16_t d = d_sel[row_indices[i]];
-				Assert(d < dsize);
+				YAAP_ASSERT(d < dsize);
 				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
 			}
 		}
@@ -1311,7 +1310,7 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 	{
 		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
 		const uint16_t d = d_sel[r];
-		Assert(d < dsize);
+		YAAP_ASSERT(d < dsize);
 		if (d_vm->row_is_null(d))
 			continue;
 		const uint32_t g = canonical_row_indices[i];
@@ -1384,7 +1383,7 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 			for (uint16_t i = 0; i < count; ++i)
 			{
 				const uint16_t d = d_sel[i];
-				Assert(d < dsize);
+				YAAP_ASSERT(d < dsize);
 				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
 			}
 		}
@@ -1393,7 +1392,7 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 			for (uint16_t i = 0; i < count; ++i)
 			{
 				const uint16_t d = d_sel[row_indices[i]];
-				Assert(d < dsize);
+				YAAP_ASSERT(d < dsize);
 				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
 			}
 		}
@@ -1412,7 +1411,7 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 	{
 		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
 		const uint16_t d = d_sel[r];
-		Assert(d < dsize);
+		YAAP_ASSERT(d < dsize);
 		if (d_vm->row_is_null(d))
 			continue;
 		const uint32_t g = canonical_row_indices[i];
@@ -1441,13 +1440,13 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
                                      uint16_t count,
                                      uint32_t distinct_count,
                                      TupleDataCollection *tdc,
-                                     dsa_area *dsa,
+                                     YaapShmemArea *dsa,
                                      buffer::YaapBufferSharedState *buffer_state)
 {
-	Assert(layout != nullptr && canonical_row_indices != nullptr);
-	Assert(UseGroupPtrs ? (group_row_ptrs != nullptr) : (tdc_base != nullptr));
-	Assert(row_width == layout->row_width);
-	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+	YAAP_ASSERT(layout != nullptr && canonical_row_indices != nullptr);
+	YAAP_ASSERT(UseGroupPtrs ? (group_row_ptrs != nullptr) : (tdc_base != nullptr));
+	YAAP_ASSERT(row_width == layout->row_width);
+	YAAP_ASSERT(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (count == 0 || layout->aggregate_count == 0)
 		return;
 	if (DecimalAggInputMayHaveSpecial(layout, chunk))
@@ -1575,8 +1574,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						default:
-							Assert(false);
-							YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+							YAAP_ASSERT(false);
+							YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 							           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 					}
 					break;
@@ -1612,8 +1611,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							have_group_counts, group_counts);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -1681,8 +1680,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 								have_group_counts, group_counts);
 							break;
 						default:
-							Assert(false);
-							YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+							YAAP_ASSERT(false);
+							YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 							           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 					}
 					break;
@@ -1747,7 +1746,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 									fold |= static_cast<uint64_t>(v) ^ static_cast<uint64_t>(v >> 63);
 								}
 							}
-							if (fold < (UINT64CONST(1) << 51))
+							if (fold < (UINT64_C(1) << 51))
 							{
 								int64_t acc64[64]{};
 								if (row_indices == nullptr)
@@ -1805,8 +1804,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							have_group_counts, group_counts);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -1859,7 +1858,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						{
 							const uint16_t r = row_indices == nullptr ? i : row_indices[i];
 							const uint16_t d = d_sel[r];
-							Assert(d < dsize);
+							YAAP_ASSERT(d < dsize);
 							acc[canonical_row_indices[i]] += (d_vm->row_is_valid(d) ? 1 : 0);
 						}
 					}
@@ -1915,8 +1914,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -1947,8 +1946,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -1979,8 +1978,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -2011,8 +2010,8 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
-						Assert(false);
-						YAAP_ERROR("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
+						YAAP_ASSERT(false);
+						YaapThrowInternalError("pg_yaap: unsupported physical bank type %u for aggregate kind %u",
 						           static_cast<unsigned>(in_bank), static_cast<unsigned>(agg.kind));
 				}
 				break;
@@ -2042,7 +2041,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                  uint16_t count,
                                  uint32_t distinct_count,
                                  TupleDataCollection *tdc,
-                                 dsa_area *dsa,
+                                 YaapShmemArea *dsa,
                                  buffer::YaapBufferSharedState *buffer_state)
 {
 	UpdateAggregatesGatherDenseSmallImpl<false>(layout,
@@ -2068,7 +2067,7 @@ UpdateAggregatesGatherDenseSmallPtrs(const TupleDataLayout *layout,
                                      uint16_t count,
                                      uint32_t distinct_count)
 {
-	Assert(layout != nullptr && group_row_ptrs != nullptr);
+	YAAP_ASSERT(layout != nullptr && group_row_ptrs != nullptr);
 	UpdateAggregatesGatherDenseSmallImpl<true>(layout,
 		nullptr,
 		layout->row_width,
@@ -2089,9 +2088,9 @@ CombineAggregates(const TupleDataLayout *layout,
                   const uint8_t *src_row,
                   TupleDataCollection *dst_tdc,
                   const TupleDataCollection *src_tdc,
-                  dsa_area *dsa)
+                  YaapShmemArea *dsa)
 {
-	Assert(layout != nullptr && dst_row != nullptr && src_row != nullptr);
+	YAAP_ASSERT(layout != nullptr && dst_row != nullptr && src_row != nullptr);
 
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
@@ -2145,7 +2144,7 @@ CombineAggregates(const TupleDataLayout *layout,
 					src_ref,
 					src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
 				if (src_ref.len != 0 && src_ptr == nullptr)
-					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
+					YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
 					agg.kind == TdcAggKind::MAX_STRING,
 					agg.input_flags,

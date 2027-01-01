@@ -77,9 +77,9 @@ ResolveOutputRingTdc(dsa_area *dsa, dsa_pointer tdc_dp) noexcept
 inline void
 ResetOutputRingSlotTdc(TupleDataCollection *tdc) noexcept
 {
-	pg_atomic_write_u32(&tdc->row_count, 0);
-	pg_atomic_write_u32(&tdc->heap_used, 0);
-	pg_atomic_write_u32(&tdc->scan_cursor, 0);
+	YaapAtomicWrite(&tdc->row_count, 0);
+	YaapAtomicWrite(&tdc->heap_used, 0);
+	YaapAtomicWrite(&tdc->scan_cursor, 0);
 	tdc->finalized = false;
 }
 

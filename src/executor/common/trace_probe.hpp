@@ -16,7 +16,7 @@
  *     keep OFF and BASIC fast paths to a single null-pointer check.
  *   - Asymmetric clock sampling: CLOCK_MONOTONIC only for Instant events;
  *     CLOCK_MONOTONIC + CLOCK_THREAD_CPUTIME_ID for Duration and Wait events.
- *   - PG siglongjmp-safe: Wait scopes are plain stack POD structs with no
+ *   - Host-unwind-safe: Wait scopes are plain stack POD structs with no
  *     mutable runtime nesting stack; exclusive wait attribution happens offline
  *     during Chrome Trace JSON export.
  */
@@ -24,14 +24,9 @@
 #include <cstdint>
 #include <ctime>
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
-
+#include "common/exec_host_runtime.hpp"
 #include "common/pipeline_types.hpp"
+#include "common/yaap_atomics.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -204,10 +199,10 @@ enum class YaapTraceBufferState : uint32_t {
 };
 
 /*
- * Per-process Trace Buffer header stored in query DSA.
+ * Per-process Trace Buffer header stored in query shared memory.
  * Cache-line aligned so each process writes exclusively to its own cache lines.
  */
-struct alignas(PG_CACHE_LINE_SIZE) YaapTraceBufferHeader {
+struct alignas(kYaapCacheLineSize) YaapTraceBufferHeader {
 	uint32_t         format_version;
 	uint32_t         state;                  /* YaapTraceBufferState */
 	uint64_t         execution_id;
@@ -215,8 +210,8 @@ struct alignas(PG_CACHE_LINE_SIZE) YaapTraceBufferHeader {
 	int32_t          pid;                    /* OS process ID */
 	uint32_t         capacity;               /* Maximum YaapTraceEvent entries */
 	uint32_t         cpu_clock_available;    /* 1 if CLOCK_THREAD_CPUTIME_ID succeeded */
-	pg_atomic_uint64 event_count;            /* Published event count [0..capacity] */
-	pg_atomic_uint64 dropped_count;          /* Events dropped when buffer full */
+	YaapAtomicU64    event_count;            /* Published event count [0..capacity] */
+	YaapAtomicU64    dropped_count;          /* Events dropped when buffer full */
 	uint64_t         cpu_origin_ns;          /* Slot-local CLOCK_THREAD_CPUTIME_ID origin */
 	uint64_t         rusage_user_ns;         /* Accumulated getrusage user CPU ns */
 	uint64_t         rusage_sys_ns;          /* Accumulated getrusage system CPU ns */
@@ -227,8 +222,8 @@ struct alignas(PG_CACHE_LINE_SIZE) YaapTraceBufferHeader {
 	uint32_t         cpu_origin_initialized; /* 1 once cpu_origin_ns is anchored */
 	uint32_t         _pad0;
 };
-static_assert(sizeof(YaapTraceBufferHeader) % PG_CACHE_LINE_SIZE == 0,
-              "YaapTraceBufferHeader must be a multiple of PG_CACHE_LINE_SIZE");
+static_assert(sizeof(YaapTraceBufferHeader) % kYaapCacheLineSize == 0,
+              "YaapTraceBufferHeader must be a multiple of kYaapCacheLineSize");
 
 /*
  * Cross-platform monotonic wall + thread CPU time capture.
@@ -328,7 +323,7 @@ YaapTraceSetCurrentTask(uint32_t pipeline_id,
                         uint32_t task_id,
                         uint32_t event_id) noexcept
 {
-	if (unlikely(g_yaap_trace_local != nullptr))
+	if (YAAP_UNLIKELY(g_yaap_trace_local != nullptr))
 	{
 		g_yaap_trace_local->current_pipeline_id = pipeline_id;
 		g_yaap_trace_local->current_task_id = task_id;
@@ -339,7 +334,7 @@ YaapTraceSetCurrentTask(uint32_t pipeline_id,
 inline void
 YaapTraceClearCurrentTask() noexcept
 {
-	if (unlikely(g_yaap_trace_local != nullptr))
+	if (YAAP_UNLIKELY(g_yaap_trace_local != nullptr))
 	{
 		g_yaap_trace_local->current_pipeline_id = YAAP_TRACE_INVALID_ID;
 		g_yaap_trace_local->current_task_id = YAAP_TRACE_INVALID_ID;
@@ -370,7 +365,7 @@ YaapTraceInstant(YaapTraceEventType event_type,
                  uint32_t task_id = YAAP_TRACE_INVALID_ID,
                  uint64_t arg = 0) noexcept
 {
-	if (unlikely(YaapTraceIsEnabled()))
+	if (YAAP_UNLIKELY(YaapTraceIsEnabled()))
 		YaapTraceRecordInstantImpl(event_type, category, pipeline_id, task_id, arg);
 }
 
@@ -395,7 +390,7 @@ YaapTraceBegin(YaapTraceEventType event_type,
                uint64_t arg = 0) noexcept
 {
 	YaapTraceScope scope{};
-	if (unlikely(YaapTraceIsEnabled()))
+	if (YAAP_UNLIKELY(YaapTraceIsEnabled()))
 	{
 		scope.begin_time = YaapTraceCaptureTime();
 		scope.event_type = static_cast<uint32_t>(event_type);
@@ -411,7 +406,7 @@ YaapTraceBegin(YaapTraceEventType event_type,
 inline void
 YaapTraceEnd(YaapTraceScope *scope) noexcept
 {
-	if (unlikely(scope != nullptr && scope->active))
+	if (YAAP_UNLIKELY(scope != nullptr && scope->active))
 	{
 		scope->active = false;
 		if (YaapTraceIsEnabled())
@@ -466,7 +461,7 @@ private:
 /*
  * Explicit POD wait scope for DETAIL mode instrumentation.
  * Automatically inherits current_pipeline_id / current_task_id from
- * g_yaap_trace_detail_local. Safe across PG siglongjmp (no heap, no global
+ * g_yaap_trace_detail_local. Safe across host unwind (no heap, no global
  * nesting stack).
  */
 struct YaapTraceWaitScope {
@@ -483,7 +478,7 @@ YaapTraceWaitBegin(YaapTraceCategory category,
                    uint64_t arg = 0) noexcept
 {
 	YaapTraceWaitScope scope{};
-	if (unlikely(YaapTraceIsDetailEnabled()))
+	if (YAAP_UNLIKELY(YaapTraceIsDetailEnabled()))
 	{
 		scope.begin_time = YaapTraceCaptureTime();
 		scope.category = static_cast<uint32_t>(category);
@@ -497,7 +492,7 @@ YaapTraceWaitBegin(YaapTraceCategory category,
 inline void
 YaapTraceWaitEnd(YaapTraceWaitScope *scope) noexcept
 {
-	if (unlikely(scope != nullptr && scope->active))
+	if (YAAP_UNLIKELY(scope != nullptr && scope->active))
 	{
 		scope->active = false;
 		YaapTraceLocalState *local = g_yaap_trace_detail_local;
@@ -525,19 +520,39 @@ YaapTraceWaitEnd(YaapTraceWaitScope *scope, uint64_t override_arg) noexcept
 }
 
 /*
- * Zero-overhead-on-uncontended LWLock acquire helper for DETAIL mode.
- *
- * - OFF / BASIC: single null-pointer check -> direct LWLockAcquire.
- * - DETAIL: tries LWLockConditionalAcquire first; uncontended acquires take
- *   zero clock reads and emit zero trace events. Only genuinely contended
- *   acquires record a SYNC / LWLOCK_CONTENDED wait interval.
+ * Zero-overhead-on-uncontended host-neutral RWLock acquire helper for DETAIL mode.
  */
 inline void
-YaapLWLockAcquireTraced(LWLock *lock,
-                        LWLockMode mode,
+YaapRwLockAcquireTraced(YaapSharedRwLock *lock,
+                        YaapRwLockMode mode,
                         YaapTraceLockSite site)
 {
-	if (likely(!YaapTraceIsDetailEnabled()))
+	if (YAAP_LIKELY(!YaapTraceIsDetailEnabled()))
+	{
+		YaapRwLockAcquire(lock, mode);
+		return;
+	}
+	if (YaapRwLockTryAcquire(lock, mode))
+		return;
+	YaapTraceWaitScope wait_scope = YaapTraceWaitBegin(
+		YaapTraceCategory::SYNC,
+		YaapTraceWaitKind::LWLOCK_CONTENDED,
+		static_cast<uint64_t>(site));
+	YaapRwLockAcquire(lock, mode);
+	YaapTraceWaitEnd(&wait_scope);
+}
+
+/*
+ * Dependent template overload for edge/legacy callers still holding native
+ * host LWLock pointers (resolved via ADL only in host-coupled edge TUs).
+ */
+template <typename HostLock, typename HostMode>
+inline void
+YaapLWLockAcquireTraced(HostLock *lock,
+                        HostMode mode,
+                        YaapTraceLockSite site)
+{
+	if (YAAP_LIKELY(!YaapTraceIsDetailEnabled()))
 	{
 		LWLockAcquire(lock, mode);
 		return;
@@ -557,7 +572,7 @@ YaapLWLockAcquireTraced(LWLock *lock,
  */
 #define YAAP_TRACE_INSTANT(type, cat, pid, tid, arg) \
 	do { \
-		if (unlikely(::pg_yaap::pipeline::YaapTraceIsEnabled())) \
+		if (YAAP_UNLIKELY(::pg_yaap::pipeline::YaapTraceIsEnabled())) \
 			::pg_yaap::pipeline::YaapTraceRecordInstantImpl( \
 				(type), (cat), (pid), (tid), (arg)); \
 	} while (0)

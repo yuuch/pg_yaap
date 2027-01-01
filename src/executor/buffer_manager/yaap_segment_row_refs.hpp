@@ -17,45 +17,45 @@ struct YaapSegmentRowRef
 struct YaapSegmentRowRefTable
 {
 	uint32_t capacity;
-	pg_atomic_uint32 count;
-	dsa_pointer refs_dp; /* dsa_pointer page directory */
+	YaapAtomicU32 count;
+	YaapShmemPtr refs_dp; /* YaapShmemPtr page directory */
 	uint32_t page_count;
 	uint32_t _pad;
-	dsa_pointer budget_dp; /* optional YaapBufferSharedState for exact page accounting */
+	YaapShmemPtr budget_dp; /* optional YaapBufferSharedState for exact page accounting */
 };
 
 struct YaapSegmentRowRefCache
 {
-	dsa_pointer cached_dir_dp = InvalidDsaPointer;
-	dsa_pointer *cached_dir = nullptr;
+	YaapShmemPtr cached_dir_dp = kInvalidShmemPtr;
+	YaapShmemPtr *cached_dir = nullptr;
 	uint32_t cached_append_page = UINT32_MAX;
 	YaapSegmentRowRef *cached_append_ptr = nullptr;
 	uint32_t cached_read_page = UINT32_MAX;
 	const YaapSegmentRowRef *cached_read_ptr = nullptr;
 };
 
-dsa_pointer YaapSegmentRowRefTableCreate(dsa_area *dsa,
-										 uint32_t capacity,
-										 dsa_pointer budget_dp = InvalidDsaPointer);
-void YaapSegmentRowRefTableDestroy(dsa_area *dsa, dsa_pointer table_dp);
+YaapShmemPtr YaapSegmentRowRefTableCreate(YaapShmemArea *dsa,
+                                          uint32_t capacity,
+                                          YaapShmemPtr budget_dp = kInvalidShmemPtr);
+void YaapSegmentRowRefTableDestroy(YaapShmemArea *dsa, YaapShmemPtr table_dp);
 
-YaapSegmentRowRefId YaapSegmentRowRefAppend(dsa_area *dsa,
-										YaapSegmentRowRefTable *table,
-										const YaapSegmentRowRef &ref);
+YaapSegmentRowRefId YaapSegmentRowRefAppend(YaapShmemArea *dsa,
+                                            YaapSegmentRowRefTable *table,
+                                            const YaapSegmentRowRef &ref);
 
-YaapSegmentRowRefId YaapSegmentRowRefAppendCached(dsa_area *dsa,
-											  YaapSegmentRowRefTable *table,
-											  const YaapSegmentRowRef &ref,
-											  YaapSegmentRowRefCache &cache);
+YaapSegmentRowRefId YaapSegmentRowRefAppendCached(YaapShmemArea *dsa,
+                                                  YaapSegmentRowRefTable *table,
+                                                  const YaapSegmentRowRef &ref,
+                                                  YaapSegmentRowRefCache &cache);
 
-const YaapSegmentRowRef *YaapSegmentRowRefGet(dsa_area *dsa,
-										  const YaapSegmentRowRefTable *table,
-										  YaapSegmentRowRefId ref_id);
+const YaapSegmentRowRef *YaapSegmentRowRefGet(YaapShmemArea *dsa,
+                                              const YaapSegmentRowRefTable *table,
+                                              YaapSegmentRowRefId ref_id);
 
-const YaapSegmentRowRef *YaapSegmentRowRefGetCached(dsa_area *dsa,
-												const YaapSegmentRowRefTable *table,
-												YaapSegmentRowRefId ref_id,
-												YaapSegmentRowRefCache &cache);
+const YaapSegmentRowRef *YaapSegmentRowRefGetCached(YaapShmemArea *dsa,
+                                                    const YaapSegmentRowRefTable *table,
+                                                    YaapSegmentRowRefId ref_id,
+                                                    YaapSegmentRowRefCache &cache);
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

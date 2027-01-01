@@ -168,8 +168,7 @@ NextRangeJoinTdcRowCapacity(const TupleDataCollection *old_tdc,
                             uint32_t required_heap_bytes,
                             uint32_t incoming_rows)
 {
-	const uint32_t old_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&old_tdc->row_count));
+	const uint32_t old_count = YaapAtomicRead(&old_tdc->row_count);
 	const uint64_t needed = static_cast<uint64_t>(old_count) +
 		std::max<uint64_t>(1u, incoming_rows);
 	uint64_t new_capacity = old_tdc->row_capacity;
@@ -212,7 +211,7 @@ GrowTdcCopyRows(ExecCtx &ctx,
 		ctx, new_capacity, layout->row_width, heap_capacity, what, new_charged_bytes);
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
-	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
+	const uint32_t row_count = YaapAtomicRead(&old_tdc->row_count);
 	yaap::postgres::InvokePgTryWithCleanup(
 		[&]() {
 			for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
@@ -963,7 +962,7 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (local.build_rows == nullptr || !DsaPointerIsValid(local.build_rows_dp))
 		return SinkCombineResultType::FINISHED;
 
-	const uint32_t local_row_count = pg_atomic_read_u32(&local.build_rows->row_count);
+	const uint32_t local_row_count = YaapAtomicRead(&local.build_rows->row_count);
 	uint32_t row_idx = 0;
 	while (row_idx < local_row_count)
 	{
@@ -1046,7 +1045,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (global.build_rows == nullptr)
 		YAAP_ERROR("pg_yaap: range join finalize missing build_rows TDC");
 
-	const uint32_t M = pg_atomic_read_u32(&global.build_rows->row_count);
+	const uint32_t M = YaapAtomicRead(&global.build_rows->row_count);
 	global.payload->combined_row_count = M;
 	global.payload->mode = n_preds_;
 

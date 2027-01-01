@@ -39,8 +39,7 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 						dsa_get_address(ctx.dsa, sdp));
 					if (seg == nullptr)
 						break;
-					const uint32_t st = pg_atomic_read_u32(
-						const_cast<pg_atomic_uint32 *>(&seg->state));
+					const uint32_t st = YaapAtomicRead(&seg->state);
 					if (st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
 						st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) &&
 						st != static_cast<uint32_t>(buffer::YaapSharedSegmentState::FREE))
@@ -50,10 +49,8 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 			}
 			else if (const auto *gtdc = ResolveTdc(ctx.dsa, gparts[p].tdc_dp); gtdc != nullptr)
 			{
-				const uint32_t r = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&gtdc->row_count));
-				const uint32_t h = pg_atomic_read_u32(
-					const_cast<pg_atomic_uint32 *>(&gtdc->heap_used));
+				const uint32_t r = YaapAtomicRead(&gtdc->row_count);
+				const uint32_t h = YaapAtomicRead(&gtdc->heap_used);
 				part_rows += r;
 				global_resident_bytes += static_cast<uint64_t>(r) * lay->row_width + h;
 			}
@@ -103,10 +100,8 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 					{
 						if (const auto *ltdc = ResolveTdc(ctx.dsa, lp.tdc_dp); ltdc != nullptr)
 						{
-							const uint32_t r = pg_atomic_read_u32(
-								const_cast<pg_atomic_uint32 *>(&ltdc->row_count));
-							const uint32_t h = pg_atomic_read_u32(
-								const_cast<pg_atomic_uint32 *>(&ltdc->heap_used));
+							const uint32_t r = YaapAtomicRead(&ltdc->row_count);
+							const uint32_t h = YaapAtomicRead(&ltdc->heap_used);
 							part_rows += r;
 							slot_bytes += static_cast<uint64_t>(r) * lay->row_width + h;
 						}
@@ -881,7 +876,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			{
 				HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
 				TupleDataCollection *btdc = &block->tdc;
-				const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+				const uint32_t row_count = YaapAtomicRead(&btdc->row_count);
 				const uint32_t avail = btdc->row_capacity - row_count;
 				const uint16_t take = static_cast<uint16_t>(
 					std::min<uint32_t>(avail, probe_count - done));
@@ -903,7 +898,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 								btdc, ctx.dsa, buf_state);
 					}
 				}
-				pg_atomic_write_u32(&btdc->row_count, row_count + take);
+				YaapAtomicWrite(&btdc->row_count, row_count + take);
 				done += take;
 			}
 			if (topn_filter_.enabled != 0 &&
@@ -985,7 +980,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				{
 					HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
 					TupleDataCollection *btdc = &block->tdc;
-					const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+					const uint32_t row_count = YaapAtomicRead(&btdc->row_count);
 					const uint32_t avail = btdc->row_capacity - row_count;
 					const uint16_t take = static_cast<uint16_t>(
 						std::min<uint32_t>(avail, miss_count - done));
@@ -1007,7 +1002,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 									btdc, ctx.dsa, buf_state);
 						}
 					}
-					pg_atomic_write_u32(&btdc->row_count, row_count + take);
+					YaapAtomicWrite(&btdc->row_count, row_count + take);
 					done += take;
 				}
 				part.bypass_row_count += miss_count;
@@ -1072,7 +1067,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				update_row_indices[i] = probe_results[i].row_idx;
 				update_canonical_rows[i] = probe_results[i].canonical_row_idx;
 			}
-			const uint32_t distinct = pg_atomic_read_u32(&tdc->row_count);
+			const uint32_t distinct = YaapAtomicRead(&tdc->row_count);
 			if (probe_count > 128 && distinct <= 64u)
 			{
 				UpdateAggregatesGatherDenseSmall(local.layout,
@@ -1200,7 +1195,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 				 * free the segment payload right up until readers > 0. */
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
 					static_cast<const TupleDataCollection *>(lease.data));
-				const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
+				const uint32_t segment_rows = YaapAtomicRead(&segment_tdc->row_count);
 				struct SegmentReadLeaseGuard
 				{
 					dsa_area *dsa;
@@ -1330,7 +1325,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		if (tdc == nullptr || !tdc->finalized)
 			return SourceResultType::FINISHED;
 
-		const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+		const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 		if (local.source_cursor < row_count && CanBatchGatherDenseOutput(global.layout))
 		{
 			if (out.count > 0 && out.string_budget_reached())

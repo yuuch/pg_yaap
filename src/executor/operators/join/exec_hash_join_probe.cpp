@@ -194,7 +194,7 @@ void PrefetchProbeWindow(ExecCtx &ctx, ProbeSourceLocal &local) {
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 			dsa_get_address(ctx.dsa, local.prefetch_cursor));
 		const uint64_t bytes = segment->spill_extent.bytes;
-		const bool advise = pg_atomic_read_u32(&segment->state) ==
+		const bool advise = YaapAtomicRead(&segment->state) ==
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
 			bytes > 0 && bytes <= ProbeSourceLocal::kPrefetchBytes;
 		if (advise && bytes > ProbeSourceLocal::kPrefetchBytes - local.prefetch_bytes)
@@ -240,7 +240,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 			AcquireHybridSegment(ctx, join, global.payload->arena_dp, segment, local.spill, &local.probe_lease);
 		}
 		auto *tdc = static_cast<const TupleDataCollection *>(local.probe_lease.data);
-		if (local.row == pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count))) {
+		if (local.row == YaapAtomicRead(&tdc->row_count)) {
 			const dsa_pointer next = segment->chain_next_dp;
 			const auto handle = local.probe_lease.handle;
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, global.payload->arena_dp, &local.probe_lease);

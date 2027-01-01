@@ -10,6 +10,7 @@
  * can emit trace events without violating layer dependency rules.
  */
 
+#include "common/exec_host_runtime.hpp"
 #include "common/trace_probe.hpp"
 
 namespace pg_yaap {
@@ -17,31 +18,31 @@ namespace pipeline {
 
 struct PipelineSharedControl;
 
-/* Shared header stored at PipelineSharedControl::trace_root in query DSA. */
+/* Shared header stored at PipelineSharedControl::trace_root in query shared memory. */
 struct YaapTraceSharedHeader {
-	uint32_t    format_version;
-	uint32_t    trace_mode;           /* YaapTraceLevel */
-	uint32_t    num_slots;
-	uint32_t    capacity_per_slot;
-	uint32_t    reported;
-	int32_t     leader_pid;
-	uint64_t    execution_id;
-	uint64_t    origin_ns;
-	uint32_t    header_stride;
-	uint32_t    _pad0;
-	uint64_t    events_stride;
-	dsa_pointer headers_dp;
-	dsa_pointer events_dp;
+	uint32_t     format_version;
+	uint32_t     trace_mode;           /* YaapTraceLevel */
+	uint32_t     num_slots;
+	uint32_t     capacity_per_slot;
+	uint32_t     reported;
+	int32_t      leader_pid;
+	uint64_t     execution_id;
+	uint64_t     origin_ns;
+	uint32_t     header_stride;
+	uint32_t     _pad0;
+	uint64_t     events_stride;
+	YaapShmemPtr headers_dp;
+	YaapShmemPtr events_dp;
 };
 
 /* Internal helpers shared by execution_trace.cpp and execution_trace_export.cpp. */
 YaapTraceSharedHeader *YaapTraceResolveSharedHeader(PipelineSharedControl *control,
-                                                    dsa_area *dsa) noexcept;
+                                                    YaapShmemArea *dsa) noexcept;
 YaapTraceBufferHeader *YaapTraceResolveBufferHeader(YaapTraceSharedHeader *shared,
-                                                    dsa_area *dsa,
+                                                    YaapShmemArea *dsa,
                                                     uint32_t slot) noexcept;
 YaapTraceEvent        *YaapTraceResolveBufferEvents(YaapTraceSharedHeader *shared,
-                                                    dsa_area *dsa,
+                                                    YaapShmemArea *dsa,
                                                     uint32_t slot) noexcept;
 
 /* ---- Query lifecycle & offline collector/exporter API ---- */
@@ -65,7 +66,7 @@ struct YaapTraceExportSummary {
  * Allocation failures degrade gracefully (WARNING + disabled, never throws).
  */
 bool YaapTraceInitQuery(PipelineSharedControl *control,
-                        dsa_area *dsa,
+                        YaapShmemArea *dsa,
                         uint32_t num_workers);
 
 /*
@@ -73,7 +74,7 @@ bool YaapTraceInitQuery(PipelineSharedControl *control,
  * directly without PostgreSQL GUC globals.
  */
 bool YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
-                                  dsa_area *dsa,
+                                  YaapShmemArea *dsa,
                                   uint32_t num_workers,
                                   YaapTraceLevel mode,
                                   uint32_t capacity_per_slot,
@@ -85,7 +86,7 @@ bool YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
  * flushes the previous slot's getrusage delta without finalizing it.
  */
 bool YaapTraceAttachProcess(PipelineSharedControl *control,
-                            dsa_area *dsa,
+                            YaapShmemArea *dsa,
                             int worker_index,
                             int pid) noexcept;
 
@@ -103,7 +104,7 @@ void YaapTraceDetachProcess(bool aborted = false) noexcept;
  * Never throws; export errors are logged as WARNING.
  */
 YaapTraceExportSummary YaapTraceCollectAndExport(PipelineSharedControl *control,
-                                                 dsa_area *dsa,
+                                                 YaapShmemArea *dsa,
                                                  bool query_succeeded);
 
 /*
@@ -111,7 +112,7 @@ YaapTraceExportSummary YaapTraceCollectAndExport(PipelineSharedControl *control,
  * Writes Chrome Trace Event JSON to an already-opened fd using a bounded buffer.
  */
 bool YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
-                                  dsa_area *dsa,
+                                  YaapShmemArea *dsa,
                                   bool query_succeeded,
                                   int fd,
                                   YaapTraceExportSummary *summary_out);

@@ -1,20 +1,14 @@
-#include "common/dsa_allocation.hpp"
 /*
  * row_store/tuple_data_collection.cpp
  *
- * Implementation of the DSA-resident append-only row buffer and heap arena.
+ * Implementation of the shared-memory-resident append-only row buffer and heap arena.
  */
 
 #include "row_store/tuple_data_collection.hpp"
 
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/dsa_allocation.hpp"
+#include "common/exec_error.hpp"
 #include "row_store/tuple_data_layout.hpp"
-
-extern "C" {
-#include "postgres.h"
-
-#include "utils/elog.h"
-}
 
 #include <algorithm>
 #include <cstring>
@@ -36,25 +30,25 @@ static constexpr uint64_t kTupleDataCollectionMaxFlatAllocBytes = 3ull * 1024ull
 void
 TupleDataCollectionInit(TupleDataCollection *tdc,
                         uint32_t row_capacity,
-						uint32_t row_width,
-						dsa_pointer layout_dp,
-						uint32_t heap_capacity)
+                        uint32_t row_width,
+                        YaapShmemPtr layout_dp,
+                        uint32_t heap_capacity)
 {
 	if (tdc == nullptr)
-		YAAP_ERROR("pg_yaap: TupleDataCollectionInit called with null pointer");
-	Assert(row_capacity > 0);
-	Assert(row_width > 0);
-	Assert(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
+		YaapThrowInternalError("pg_yaap: TupleDataCollectionInit called with null pointer");
+	YAAP_ASSERT(row_capacity > 0);
+	YAAP_ASSERT(row_width > 0);
+	YAAP_ASSERT(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
 
 	std::memset(tdc, 0, offsetof(TupleDataCollection, rows));
 	tdc->row_width    = row_width;
 	tdc->row_capacity = row_capacity;
 	tdc->layout_dp    = layout_dp;
-	SpinLockInit(&tdc->mutex);
-	pg_atomic_init_u32(&tdc->row_count, 0);
-	pg_atomic_init_u32(&tdc->scan_cursor, 0);
+	YaapSpinLockInit(&tdc->mutex);
+	YaapAtomicInit(&tdc->row_count, 0);
+	YaapAtomicInit(&tdc->scan_cursor, 0);
 	tdc->heap_capacity = heap_capacity;
-	pg_atomic_init_u32(&tdc->heap_used, 0);
+	YaapAtomicInit(&tdc->heap_used, 0);
 	tdc->finalized = false;
 	tdc->_pad[0] = 0;
 	tdc->_pad[1] = 0;
@@ -65,7 +59,7 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 
 uint32_t
 TupleDataCollectionDefaultHeapCapacity(const TupleDataLayout *layout,
-	                                   uint32_t row_capacity)
+                                       uint32_t row_capacity)
 {
 	if (layout == nullptr)
 		return 0;
@@ -80,7 +74,7 @@ TupleDataCollectionDefaultHeapCapacity(const TupleDataLayout *layout,
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		if (aggs[a].kind == TdcAggKind::MIN_STRING ||
-			aggs[a].kind == TdcAggKind::MAX_STRING)
+		    aggs[a].kind == TdcAggKind::MAX_STRING)
 			string_columns++;
 	}
 	if (string_columns == 0)
@@ -93,14 +87,14 @@ TupleDataCollectionDefaultHeapCapacity(const TupleDataLayout *layout,
 
 void
 TupleDataCollectionCheckFlatAllocSize(uint32_t row_capacity,
-	                                    uint32_t row_width,
-	                                    uint32_t heap_capacity)
+                                      uint32_t row_width,
+                                      uint32_t heap_capacity)
 {
 	const uint64_t alloc_size = static_cast<uint64_t>(offsetof(TupleDataCollection, rows)) +
 		static_cast<uint64_t>(row_capacity) * static_cast<uint64_t>(row_width) +
 		static_cast<uint64_t>(heap_capacity);
 	if (alloc_size >= kTupleDataCollectionMaxFlatAllocBytes)
-		YAAP_ERROR(
+		YaapThrowInternalError(
 			"pg_yaap: TDC flat allocation exceeds limit (rows=%u row_width=%u heap=%u size=%llu limit=%llu)",
 			row_capacity,
 			row_width,
@@ -111,34 +105,32 @@ TupleDataCollectionCheckFlatAllocSize(uint32_t row_capacity,
 
 size_t
 TupleDataCollectionCheckedAllocSize(uint32_t row_capacity,
-	                                  uint32_t row_width,
-	                                  uint32_t heap_capacity)
+                                    uint32_t row_width,
+                                    uint32_t heap_capacity)
 {
 	TupleDataCollectionCheckFlatAllocSize(row_capacity, row_width, heap_capacity);
 	return TupleDataCollectionAllocSize(row_capacity, row_width, heap_capacity);
 }
 
-dsa_pointer
-TupleDataCollectionAllocate(dsa_area *dsa,
-	                       uint32_t row_capacity,
-	                       uint32_t row_width,
-	                       uint32_t heap_capacity)
+YaapShmemPtr
+TupleDataCollectionAllocate(YaapShmemArea *dsa,
+                            uint32_t row_capacity,
+                            uint32_t row_width,
+                            uint32_t heap_capacity)
 {
 	const size_t alloc_size = TupleDataCollectionCheckedAllocSize(row_capacity,
 		row_width,
 		heap_capacity);
-	return yaap::postgres::InvokePgKernelCall([&]() {
-		return YaapDsaAllocateZero(dsa, alloc_size);
-	});
+	return YaapDsaAllocateZero(dsa, alloc_size);
 }
 
 uint32_t
 TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
-	                                  const TupleDataCollection *old_tdc,
-	                                  uint32_t new_row_capacity,
-	                                  uint32_t required_heap_bytes)
+                                    const TupleDataCollection *old_tdc,
+                                    uint32_t new_row_capacity,
+                                    uint32_t required_heap_bytes)
 {
-	Assert(old_tdc != nullptr);
+	YAAP_ASSERT(old_tdc != nullptr);
 
 	if (layout == nullptr || old_tdc->heap_capacity == 0)
 	{
@@ -147,8 +139,7 @@ TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
 		return heap_capacity;
 	}
 
-	const uint32_t heap_used = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&old_tdc->heap_used));
+	const uint32_t heap_used = YaapAtomicRead(&old_tdc->heap_used);
 	const uint64_t min_required = static_cast<uint64_t>(heap_used) +
 		static_cast<uint64_t>(required_heap_bytes);
 	uint64_t next_capacity = static_cast<uint64_t>(old_tdc->heap_capacity);
@@ -162,11 +153,11 @@ TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
 	const uint64_t row_bytes = TupleDataCollectionRowBytes(new_row_capacity,
 		old_tdc->row_width);
 	if (row_bytes + offsetof(TupleDataCollection, rows) >= kTupleDataCollectionMaxFlatAllocBytes)
-		YAAP_ERROR("pg_yaap: TDC row buffer exceeds flat allocation limit");
+		YaapThrowInternalError("pg_yaap: TDC row buffer exceeds flat allocation limit");
 	const uint64_t max_heap_capacity = kTupleDataCollectionMaxFlatAllocBytes -
 		row_bytes - offsetof(TupleDataCollection, rows);
 	if (min_required > max_heap_capacity)
-		YAAP_ERROR("pg_yaap: TDC string heap exceeds flat allocation limit");
+		YaapThrowInternalError("pg_yaap: TDC string heap exceeds flat allocation limit");
 	if (next_capacity > max_heap_capacity)
 		next_capacity = max_heap_capacity;
 	return next_capacity > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(next_capacity);
@@ -174,9 +165,9 @@ TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
 
 uint32_t
 TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
-	                                uint32_t row_width,
-	                                uint32_t required_heap_bytes,
-	                                uint32_t minimum_row_capacity)
+                                    uint32_t row_width,
+                                    uint32_t required_heap_bytes,
+                                    uint32_t minimum_row_capacity)
 {
 	/* A zero-width layout is legitimate: a join whose build side carries no
 	 * columns (e.g. COUNT(*) over a non-equi join) still stores one row per
@@ -184,13 +175,13 @@ TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 	 * as if a row were one byte wide instead of failing to grow. */
 	const uint32_t limit_row_width = row_width == 0 ? 1u : row_width;
 	if (required_heap_bytes >= kTupleDataCollectionMaxFlatAllocBytes)
-		YAAP_ERROR("pg_yaap: TDC required heap exceeds flat allocation limit");
+		YaapThrowInternalError("pg_yaap: TDC required heap exceeds flat allocation limit");
 	const uint64_t max_row_bytes = kTupleDataCollectionMaxFlatAllocBytes -
 		offsetof(TupleDataCollection, rows) -
 		static_cast<uint64_t>(required_heap_bytes);
 	const uint64_t max_rows = max_row_bytes / static_cast<uint64_t>(limit_row_width);
 	if (max_rows < minimum_row_capacity)
-		YAAP_ERROR(
+		YaapThrowInternalError(
 			"pg_yaap: TDC row buffer exceeds flat allocation limit (min_rows=%u row_width=%u required_heap=%u max_rows=%llu)",
 			minimum_row_capacity,
 			row_width,
@@ -201,11 +192,11 @@ TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 
 bool
 TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
-	                                const char *data,
-	                                uint32_t len,
-	                                TdcStringRef *out_ref)
+                                    const char *data,
+                                    uint32_t len,
+                                    TdcStringRef *out_ref)
 {
-	Assert(tdc != nullptr && out_ref != nullptr);
+	YAAP_ASSERT(tdc != nullptr && out_ref != nullptr);
 
 	if (len == 0 || data == nullptr)
 	{
@@ -220,18 +211,18 @@ TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
 	}
 
 	uint32_t heap_offset = 0;
-	SpinLockAcquire(&tdc->mutex);
+	YaapSpinLockAcquire(&tdc->mutex);
 	{
-		const uint32_t heap_used = pg_atomic_read_u32(&tdc->heap_used);
+		const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 		if (heap_used > tdc->heap_capacity || len > tdc->heap_capacity - heap_used)
 		{
-			SpinLockRelease(&tdc->mutex);
+			YaapSpinLockRelease(&tdc->mutex);
 			return false;
 		}
 		heap_offset = heap_used;
-		pg_atomic_write_u32(&tdc->heap_used, heap_used + len);
+		YaapAtomicWrite(&tdc->heap_used, heap_used + len);
 	}
-	SpinLockRelease(&tdc->mutex);
+	YaapSpinLockRelease(&tdc->mutex);
 
 	uint8_t *heap = TupleDataCollectionHeap(tdc);
 	std::memcpy(heap + heap_offset, data, len);
@@ -241,11 +232,11 @@ TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
 
 uint32_t
 TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
-	                                           const PipelineChunk &chunk,
-	                                           uint16_t row_idx)
+                                                const PipelineChunk &chunk,
+                                                uint16_t row_idx)
 {
-	Assert(layout != nullptr);
-	Assert(row_idx < chunk.count);
+	YAAP_ASSERT(layout != nullptr);
+	YAAP_ASSERT(row_idx < chunk.count);
 
 	uint64_t required = 0;
 	for (uint16_t i = 0; i < layout->column_count; ++i)
@@ -253,7 +244,7 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		const TdcColumnDesc &col = layout->columns[i];
 		if (col.kind != TdcColumnKind::STRING_REF)
 			continue;
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(col.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(col.src_col_idx, row_idx))
 			continue;
 		required += TdcStringRefHeapBytes(
@@ -265,7 +256,7 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		const TdcAggregateDesc &agg = aggs[a];
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		YAAP_ASSERT(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			continue;
 		required += TdcStringRefHeapBytes(
@@ -277,11 +268,11 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 
 uint32_t
 TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
-	                                      const TupleDataCollection *tdc,
-	                                      const uint8_t *row_ptr)
+                                           const TupleDataCollection *tdc,
+                                           const uint8_t *row_ptr)
 {
-	Assert(layout != nullptr);
-	Assert(row_ptr != nullptr);
+	YAAP_ASSERT(layout != nullptr);
+	YAAP_ASSERT(row_ptr != nullptr);
 
 	uint64_t required = 0;
 	for (uint16_t i = 0; i < layout->column_count; ++i)
@@ -297,7 +288,7 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
-			YAAP_ERROR("pg_yaap: STRING_REF row-store copy missing heap backing");
+			YaapThrowInternalError("pg_yaap: STRING_REF row-store copy missing heap backing");
 		required += TdcStringRefHeapBytes(ref.len);
 	}
 	const TdcAggregateDesc *aggs = layout->aggregates();
@@ -314,7 +305,7 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
-			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF row-store copy missing heap backing");
+			YaapThrowInternalError("pg_yaap: MIN/MAX STRING_REF row-store copy missing heap backing");
 		required += TdcStringRefHeapBytes(ref.len);
 	}
 
@@ -323,20 +314,18 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 
 bool
 TupleDataCollectionHasSpaceForAppend(const TupleDataCollection *tdc,
-	                                uint32_t required_heap_bytes)
+                                     uint32_t required_heap_bytes)
 {
-	Assert(tdc != nullptr);
+	YAAP_ASSERT(tdc != nullptr);
 
-	const uint32_t row_count = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+	const uint32_t row_count = YaapAtomicRead(&tdc->row_count);
 	if (row_count >= tdc->row_capacity)
 		return false;
 
 	if (required_heap_bytes == 0)
 		return true;
 
-	const uint32_t heap_used = pg_atomic_read_u32(
-		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+	const uint32_t heap_used = YaapAtomicRead(&tdc->heap_used);
 	return heap_used <= tdc->heap_capacity &&
 		required_heap_bytes <= tdc->heap_capacity - heap_used;
 }
@@ -344,37 +333,22 @@ TupleDataCollectionHasSpaceForAppend(const TupleDataCollection *tdc,
 uint32_t
 TupleDataCollectionAppendRow(TupleDataCollection *tdc, uint8_t **out_row)
 {
-	Assert(tdc != nullptr && out_row != nullptr);
+	YAAP_ASSERT(tdc != nullptr && out_row != nullptr);
 
 	uint32_t my_idx;
-	SpinLockAcquire(&tdc->mutex);
+	YaapSpinLockAcquire(&tdc->mutex);
 	{
-		const uint32_t cur = pg_atomic_read_u32(&tdc->row_count);
+		const uint32_t cur = YaapAtomicRead(&tdc->row_count);
 		if (cur >= tdc->row_capacity)
 		{
-			SpinLockRelease(&tdc->mutex);
+			YaapSpinLockRelease(&tdc->mutex);
 			*out_row = nullptr;
 			return TDC_INVALID_ROW_INDEX;
 		}
 		my_idx = cur;
-		/*
-		 * Publish row_count BEFORE releasing the lock. Readers that observe
-		 * row_count >= my_idx+1 are guaranteed to see a row buffer slot
-		 * that the caller is about to write into. The slot itself is
-		 * already zeroed by dsa_allocate0, so a reader racing the caller's
-		 * Scatter sees zeros (which would be a logic bug — readers MUST
-		 * bound by their own snapshot of row_count taken AFTER the
-		 * appender finished, not during).
-		 *
-		 * In practice TDC has a strict sink-then-source phase boundary
-		 * (HashAggregate sinks all rows before any source-side scan
-		 * starts — enforced by the MetaPipeline DAG), so the race window
-		 * is closed at the architectural level. The atomic publish is
-		 * defense in depth.
-		 */
-		pg_atomic_write_u32(&tdc->row_count, my_idx + 1);
+		YaapAtomicWrite(&tdc->row_count, my_idx + 1);
 	}
-	SpinLockRelease(&tdc->mutex);
+	YaapSpinLockRelease(&tdc->mutex);
 
 	*out_row = TupleDataCollectionGetRow(tdc, my_idx);
 	return my_idx;
@@ -383,8 +357,8 @@ TupleDataCollectionAppendRow(TupleDataCollection *tdc, uint8_t **out_row)
 void
 TupleDataCollectionResetScan(TupleDataCollection *tdc)
 {
-	Assert(tdc != nullptr);
-	pg_atomic_write_u32(&tdc->scan_cursor, 0);
+	YAAP_ASSERT(tdc != nullptr);
+	YaapAtomicWrite(&tdc->scan_cursor, 0);
 }
 
 }  /* namespace pipeline */

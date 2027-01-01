@@ -10,17 +10,7 @@
  *   - Read-lease acquisition with transparent spill reload, arena eviction
  *     fallback, generation validation, and caller-supplied wait polling
  *   - Segment-chain retirement
- *
- * Operators retain full ownership of logical eviction policies (which
- * partition, run, or batch to spill/retire) while delegating physical segment
- * state transitions and reload/pin coordination here.
  */
-
-extern "C" {
-#include "postgres.h"
-#include "storage/sharedfileset.h"
-#include "utils/dsa.h"
-}
 
 #include <cstdint>
 #include <functional>
@@ -32,43 +22,43 @@ namespace buffer {
 
 void YaapSegmentSealPublishIfWritable(YaapSharedSegmentDesc *segment);
 
-uint64_t YaapSegmentEvictFromArenas(dsa_area *dsa,
+uint64_t YaapSegmentEvictFromArenas(YaapShmemArea *dsa,
                                     YaapBufferSharedState *buffer_state,
-                                    dsa_pointer large_arena_dp,
-                                    dsa_pointer std_arena_dp,
-                                    SharedFileSet *spill_fileset,
-                                    MemoryContext mcxt,
+                                    YaapShmemPtr large_arena_dp,
+                                    YaapShmemPtr std_arena_dp,
+                                    YaapSpillFileSet *spill_fileset,
+                                    YaapMemoryContext mcxt,
                                     uint64_t bytes_needed,
                                     const YaapSegmentHandle &exclude = YaapSegmentHandle{},
                                     uint64_t owner_tag = 0);
 
-bool YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
+bool YaapSegmentSpillSingleIfPublished(YaapShmemArea *dsa,
                                        YaapBufferSharedState *buffer_state,
-                                       dsa_pointer arena_dp,
+                                       YaapShmemPtr arena_dp,
                                        YaapSharedSegmentDesc *segment,
-                                       SharedFileSet *spill_fileset,
-                                       MemoryContext mcxt,
+                                       YaapSpillFileSet *spill_fileset,
+                                       YaapMemoryContext mcxt,
                                        const char *file_prefix_tag = "seg",
                                        YaapSpillStore *shared_spill = nullptr);
 
-uint32_t YaapSegmentSpillPublishedChain(dsa_area *dsa,
+uint32_t YaapSegmentSpillPublishedChain(YaapShmemArea *dsa,
                                         YaapBufferSharedState *buffer_state,
-                                        dsa_pointer arena_dp,
-                                        dsa_pointer first_desc_dp,
-                                        SharedFileSet *spill_fileset,
-                                        MemoryContext mcxt,
+                                        YaapShmemPtr arena_dp,
+                                        YaapShmemPtr first_desc_dp,
+                                        YaapSpillFileSet *spill_fileset,
+                                        YaapMemoryContext mcxt,
                                         const char *file_prefix_tag,
                                         bool force,
                                         bool stop_when_under_soft_limit = true,
                                         YaapSpillStore *shared_spill = nullptr);
 
-void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
+void YaapSegmentAcquireReadOrReload(YaapShmemArea *dsa,
                                     YaapBufferSharedState *buffer_state,
-                                    dsa_pointer arena_dp,
-                                    dsa_pointer large_arena_dp,
-                                    dsa_pointer std_arena_dp,
-                                    SharedFileSet *spill_fileset,
-                                    MemoryContext mcxt,
+                                    YaapShmemPtr arena_dp,
+                                    YaapShmemPtr large_arena_dp,
+                                    YaapShmemPtr std_arena_dp,
+                                    YaapSpillFileSet *spill_fileset,
+                                    YaapMemoryContext mcxt,
                                     YaapSharedSegmentDesc *segment,
                                     const YaapSegmentHandle &handle,
                                     YaapSharedSegmentReadLease *lease,
@@ -78,10 +68,10 @@ void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                     const std::function<bool()> &on_try_evict = {},
                                     YaapSpillStore *shared_spill = nullptr);
 
-[[nodiscard]] uint32_t YaapSegmentRetireChain(dsa_area *dsa,
+[[nodiscard]] uint32_t YaapSegmentRetireChain(YaapShmemArea *dsa,
                                               YaapBufferSharedState *buffer_state,
-                                              dsa_pointer arena_dp,
-                                              dsa_pointer first_desc_dp,
+                                              YaapShmemPtr arena_dp,
+                                              YaapShmemPtr first_desc_dp,
                                               bool discard_payload = false,
                                               const std::function<void()> &on_retry_poll = {},
                                               uint32_t max_attempts_per_segment = 50000,

@@ -903,8 +903,8 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 	{
 		YaapTraceBufferHeader *hdr = YaapTraceResolveBufferHeader(shared, dsa, slot);
 		const uint64_t count = std::min<uint64_t>(
-			pg_atomic_read_u64(&hdr->event_count), hdr->capacity);
-		const uint64_t dropped = pg_atomic_read_u64(&hdr->dropped_count);
+			YaapAtomicRead(&hdr->event_count), hdr->capacity);
+		const uint64_t dropped = YaapAtomicRead(&hdr->dropped_count);
 		total_events += count;
 		dropped_events += dropped;
 		if (hdr->cpu_clock_available != 0)
@@ -1153,7 +1153,7 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 	{
 		YaapTraceBufferHeader *hdr = YaapTraceResolveBufferHeader(shared, dsa, slot);
 		const uint64_t count = std::min<uint64_t>(
-			pg_atomic_read_u64(&hdr->event_count), hdr->capacity);
+			YaapAtomicRead(&hdr->event_count), hdr->capacity);
 		if (count == 0)
 			continue;
 

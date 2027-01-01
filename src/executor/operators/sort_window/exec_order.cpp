@@ -366,12 +366,12 @@ BuildOrderRunDescFromWriter(ExecCtx &ctx,
 		if (seg == nullptr)
 			break;
 		const dsa_pointer next_dp = seg->chain_next_dp;
-		uint32_t st = pg_atomic_read_u32(&seg->state);
+		uint32_t st = YaapAtomicRead(&seg->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		{
 			buffer::YaapSharedSegmentSeal(seg);
 			buffer::YaapSharedSegmentPublish(seg);
-			st = pg_atomic_read_u32(&seg->state);
+			st = YaapAtomicRead(&seg->state);
 		}
 		uint32_t rc = (idx < tracker.seg_row_counts.size()) ? tracker.seg_row_counts[idx] : 0;
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
@@ -382,7 +382,7 @@ BuildOrderRunDescFromWriter(ExecCtx &ctx,
 		{
 			const auto *store = static_cast<const TupleDataCollection *>(
 				dsa_get_address(ctx.dsa, seg->payload_dp));
-			rc = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
+			rc = YaapAtomicRead(&store->row_count);
 		}
 		table[idx].handle = buffer::YaapSegmentHandle{
 			seg->arena_id, seg->segment_id, seg->generation};
@@ -629,7 +629,7 @@ struct OrderStreamingRunCursor {
 			cur_leased_seg_idx = seg_idx;
 			has_lease = true;
 			cur_tdc = static_cast<const TupleDataCollection *>(cur_lease.data);
-			cur_seg_rows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count));
+			cur_seg_rows = YaapAtomicRead(&cur_tdc->row_count);
 			row_in_seg = 0;
 			if (cur_seg_rows > 0)
 			{
@@ -748,8 +748,7 @@ struct OrderPinnedRunView {
 			AcquireOrderSegmentRead(ctx, run.arena_dp, seg, table[s].handle, &ps.lease);
 			ps.leased = true;
 			ps.tdc = static_cast<const TupleDataCollection *>(ps.lease.data);
-			ps.row_count = pg_atomic_read_u32(
-				const_cast<pg_atomic_uint32 *>(&ps.tdc->row_count));
+			ps.row_count = YaapAtomicRead(&ps.tdc->row_count);
 			ps.prefix_row_offset = prefix;
 			if (ps.row_count > 0)
 			{
@@ -1487,7 +1486,7 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 					dsa_get_address(ctx.dsa, seg_table[s].seg_desc_dp));
 				if (seg == nullptr ||
 				    seg->generation != seg_table[s].handle.generation ||
-				    pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&seg->state)) !=
+				    YaapAtomicRead(&seg->state) !=
 				    static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 				{
 					all_resident = false;
@@ -1511,7 +1510,7 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 			static_cast<uint32_t>(std::max<uint64_t>(2u, shared->total_rows / 16384u)));
 		const bool fits_budget = (budget == nullptr || budget->soft_limit == 0) ||
 			(!buffer::YaapBufferOverSoftLimit(budget) &&
-			 pg_atomic_read_u64(&budget->resident_bytes) + total_run_bytes +
+			 YaapAtomicRead(&budget->resident_bytes) + total_run_bytes +
 			 static_cast<uint64_t>(parts) * seg_size <= budget->soft_limit);
 		if (fits_budget)
 		{

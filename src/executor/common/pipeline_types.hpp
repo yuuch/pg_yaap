@@ -10,20 +10,15 @@
  *   The `BLOCKED` enumerator on `{Operator,Source,Sink,SinkCombine,SinkFinalize}ResultType`
  *   is a RESERVED protocol slot for potential future cooperative task suspension.
  *   Under the current whole-task execution model, operators wait internally
- *   (invoking `ctx.PollLeaderWork()` + `CHECK_FOR_INTERRUPTS()`) and MUST NOT
+ *   (invoking `ctx.PollLeaderWork()` + `YaapCheckForInterrupts()`) and MUST NOT
  *   return `BLOCKED`; `runtime/task.cpp` enforces this contract via
  *   `RaiseBlockedForbidden()`.
  */
 
 #include <cstdint>
 
+#include "common/exec_host_runtime.hpp"
 #include "eval/eval_batch.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
 
 namespace yaap::core {
 
@@ -80,8 +75,8 @@ constexpr EventId INVALID_EVENT_ID = static_cast<EventId>(-1);
 constexpr int LEADER_WORKER_INDEX = -1;
 
 struct ExecCtx {
-	MemoryContext          mcxt;
-	dsa_area              *dsa;
+	YaapMemoryContext      mcxt;
+	YaapShmemArea         *dsa;
 	int                    worker_index;
 	PipelineSharedControl *control = nullptr;
 	/* Scheduled logical task index within the active Event [0, event.task_count),
