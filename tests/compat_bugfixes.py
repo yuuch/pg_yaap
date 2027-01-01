@@ -8279,6 +8279,91 @@ ANALYZE pr355_many;
             )
     print('[PASS] pr355_p2_5_param_sublink_nullif_generic_plan_yaap', flush=True)
 
+    # Nightly SQLsmith run 53124499011 (#358, #359, #360):
+    # - #358 / #359: zero-key SINGLE broadcast (both 1-row and 0-row NULL) emits
+    #   constant vectors and PgScalarFunction / PgArrayConstructFunction evaluate
+    #   STABLE functions with constant inputs once per chunk instead of per row.
+    # - #360: SingleJoinPlacement pushes uncorrelated single-only filters below
+    #   INNER JOIN onto the smaller arm so a false filter short-circuits the join.
+    run_sql("""
+        DROP TABLE IF EXISTS ss53124_chunk, ss53124_toast, ss53124_dim, ss53124_empty;
+        CREATE TABLE ss53124_chunk (id int, grp int, val bigint, payload text);
+        INSERT INTO ss53124_chunk
+        SELECT g, g % 16, g * 3, 'p_' || g::text FROM generate_series(1, 2048) AS g;
+        CREATE TABLE ss53124_toast (id int, big_txt text);
+        INSERT INTO ss53124_toast
+        SELECT g, CASE WHEN g % 3 = 0 THEN repeat('toast_payload_' || g::text || '_', 250)
+                       ELSE 'short_' || g::text END
+        FROM generate_series(1, 240) AS g;
+        CREATE TABLE ss53124_dim (id int, s text);
+        INSERT INTO ss53124_dim VALUES (1, ''), (2, 'normal_ascii'), (3, 'inline12');
+        CREATE TABLE ss53124_empty (k int);
+        ANALYZE ss53124_chunk, ss53124_toast, ss53124_dim, ss53124_empty;
+    """)
+    fast_timeout_setup = verify_setup + "SET statement_timeout = 3000;\n"
+
+    # #359: STABLE ts_match_tt(text, text) over two 1-row SINGLE broadcasts
+    assert_parity(
+        'sqlsmith_53124_359_single_broadcast_stable_const_fastpath',
+        "SELECT ref_0.id, ref_0.val, 69 "
+        "FROM ss53124_chunk AS ref_0 "
+        "WHERE (SELECT s FROM ss53124_dim ORDER BY id LIMIT 1 OFFSET 1) "
+        "   @@ (SELECT big_txt FROM ss53124_toast WHERE id = 6 LIMIT 1);",
+        expect_yaap=True,
+        extra_setup=fast_timeout_setup,
+        workers_list=(1, 2),
+    )
+
+    # #358: chained 1-row + 0-row (NULL) SINGLE broadcasts + STABLE get_current_ts_config /
+    # concat_ws (PgArrayConstructFunction) / to_tsvector(text)
+    assert_parity(
+        'sqlsmith_53124_358_chained_single_null_and_variadic_const_fastpath',
+        "SELECT ref_0.id, ref_0.val "
+        "FROM ss53124_chunk AS ref_0 "
+        "WHERE pg_catalog.to_tsquery("
+        "  pg_catalog.get_current_ts_config(),"
+        "  pg_catalog.concat_ws("
+        "    (SELECT max(s) FROM ss53124_dim),"
+        "    (SELECT k FROM ss53124_empty LIMIT 1)"
+        "  )) @@ pg_catalog.to_tsvector("
+        "    (SELECT big_txt FROM ss53124_toast WHERE id = 6 LIMIT 1)"
+        "  ) LIMIT 159;",
+        expect_yaap=True,
+        extra_setup=fast_timeout_setup,
+        workers_list=(1, 2),
+    )
+
+    # #360: single-only IS NULL filter over expensive non-equi INNER JOIN pushed
+    # onto the smaller arm (ss53124_toast, 240 rows) so 0-row build short-circuits.
+    sql_360 = (
+        "SELECT ref_0.grp, ref_1.id "
+        "FROM ss53124_chunk AS ref_0 "
+        "INNER JOIN ss53124_toast AS ref_1 ON (ref_1.big_txt @@ ref_0.payload) "
+        "WHERE (SELECT grp FROM ss53124_chunk ORDER BY id LIMIT 1 OFFSET 75) IS NULL "
+        "LIMIT 73;"
+    )
+    assert_parity(
+        'sqlsmith_53124_360_single_only_filter_pushdown_below_inner_join',
+        sql_360,
+        expect_yaap=True,
+        extra_setup=fast_timeout_setup,
+        workers_list=(1, 2),
+    )
+    exp_360 = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=fast_timeout_setup)
+        + "EXPLAIN (COSTS OFF) " + sql_360
+    )
+    if 'HASH_JOIN' not in exp_360 or 'type=SINGLE' not in exp_360:
+        raise AssertionError(f'sqlsmith_53124_360 unexpected plan:\n{exp_360}')
+    # Verify INNER JOIN sits above SINGLE join (pushed into the smaller join arm).
+    inner_pos = exp_360.find('type=INNER')
+    single_pos = exp_360.find('type=SINGLE')
+    if inner_pos == -1 or single_pos == -1 or inner_pos > single_pos:
+        raise AssertionError(
+            f'sqlsmith_53124_360 expected JOIN_SINGLE pushed below INNER JOIN:\n{exp_360}'
+        )
+    print('[PASS] sqlsmith_53124_360_explain_single_pushed_below_inner', flush=True)
+
 
 if __name__ == '__main__':
     main()

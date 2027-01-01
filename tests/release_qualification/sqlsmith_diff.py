@@ -3054,6 +3054,78 @@ class SqlsmithHarness:
                     return True
         return False
 
+    def _probe_pg_empty_from_clause(self, sql: str) -> bool:
+        """Return True iff the top-level FROM clause alone evaluates to 0 rows
+        on PG itself without error, proving a PG One-Time Filter failure came
+        from an outer predicate ahead of a runtime-empty FROM subquery."""
+        s = sql.strip().rstrip(";")
+        ms = _find_top_level_keyword(s, r"\bSELECT\b")
+        if not ms:
+            return False
+        mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end())
+        if not mf:
+            return False
+        if _find_top_level_keyword(s, r"\b(?:UNION|INTERSECT|EXCEPT)\b", start=mf.end()):
+            return False
+        mt = _find_top_level_keyword(
+            s,
+            r"\b(?:WHERE|GROUP\s+BY|HAVING|WINDOW|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR)\b",
+            start=mf.end(),
+        )
+        end_pos = mt.start() if mt else len(s)
+        from_body = s[mf.end() : end_pos].strip()
+        if not from_body:
+            return False
+        prefix = s[: ms.start()].strip()
+        t_ms = min(self.timeout_ms, 5000)
+        probe = f"{prefix} SELECT 1 FROM {from_body} LIMIT 1".strip()
+        p_from = self.pg_session.execute(probe, timeout_ms=t_ms, explain=False)
+        return bool(p_from.ok and len(p_from.rows) == 0)
+
+    def _probe_yaap_reproduces_42p22_with_reversed_where_and(self, sql: str) -> bool:
+        """Return True iff reversing top-level WHERE AND conjuncts with
+        predicate_ordering disabled reproduces PG 42P22 on YAAP itself, proving
+        YAAP's collation check is intact when the SQL already places a NULL/
+        filtering conjunct first (e.g. `s_ci IS NULL AND session_user() <= s_ci`)."""
+        s = sql.strip().rstrip(";")
+        ms = _find_top_level_keyword(s, r"\bSELECT\b")
+        if not ms:
+            return False
+        mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end())
+        if not mf:
+            return False
+        if _find_top_level_keyword(s, r"\b(?:UNION|INTERSECT|EXCEPT)\b", start=mf.end()):
+            return False
+        mw = _find_top_level_keyword(s, r"\bWHERE\b", start=mf.end())
+        if not mw:
+            return False
+        mt = _find_top_level_keyword(
+            s,
+            r"\b(?:GROUP\s+BY|HAVING|WINDOW|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR)\b",
+            start=mw.end(),
+        )
+        end_pos = mt.start() if mt else len(s)
+        where_body = s[mw.end() : end_pos].strip()
+        conjuncts = _split_top_level_and(where_body)
+        if len(conjuncts) < 2:
+            return False
+        from_body = s[mf.end() : mw.start()].strip()
+        if not from_body:
+            return False
+        prefix = s[: ms.start()].strip()
+        rev_where = " AND ".join(f"({c})" for c in reversed(conjuncts))
+        t_ms = min(self.timeout_ms, 5000)
+        probe_sql = (
+            "SET LOCAL pg_yaap.disabled_optimizers = 'predicate_ordering';\n"
+            + f"{prefix} SELECT 1 FROM {from_body} WHERE {rev_where} LIMIT 1".strip()
+        )
+        res = self.yaap_session.execute(probe_sql, timeout_ms=t_ms, explain=False)
+        if res.crashed or res.hard_hung or res.timed_out:
+            return False
+        return (not res.ok) and _is_pg_indeterminate_collation_error(
+            res.sqlstate, res.error_msg
+        )
+
     def _probe_yaap_reproduces_42p22_without_predicate_ordering(self, sql: str) -> bool:
         """Return True iff disabling YAAP's predicate_ordering pass causes YAAP
         itself to raise PG 42P22, proving YAAP's collation check is intact and
@@ -3627,8 +3699,11 @@ class SqlsmithHarness:
             #    (`EMPTY_RESULT` / `[rows=0,` on the root node, never a child node)
             #    and short-circuits before evaluating a One-Time Filter.
             # 3) PG plan-time selectivity estimation (scalarineqsel / eqsel) fails
-            #    during EXPLAIN itself with 42P22 on a subquery query where YAAP
-            #    returns 0 rows.
+            #    during EXPLAIN itself with 42P22 on a subquery/join query where
+            #    YAAP returns 0 rows, OR on a syntactic AND query where reversing
+            #    the top-level WHERE AND conjuncts reproduces 42P22 on YAAP itself
+            #    (confirming YAAP's collation check is intact and only a preceding
+            #    NULL/filtering conjunct prevented reaching the operator).
             # 4) Proven undefined conjunction evaluation order (`props.has_and` or
             #    cross-WHERE subquery/window pushdown merged into a conjunction):
             #    only skipped when runtime probing PROVES either (a) disabling YAAP's
@@ -3636,6 +3711,11 @@ class SqlsmithHarness:
             #    collation checking is intact), or (b) on 0-row YAAP output with
             #    syntactic AND an individual top-level WHERE AND conjunct produces
             #    0 rows on PG itself.
+            # 5) PG lifts an outer uncorrelated-subquery predicate into a top-level
+            #    `One-Time Filter:` ahead of a runtime-empty `FROM (...)` subquery
+            #    (proven by `SELECT 1 FROM <from_body> LIMIT 1` returning 0 rows on
+            #    PG itself) while YAAP lowers the uncorrelated subquery into an
+            #    uncorrelated join and short-circuits on the 0-row FROM stream.
             # Standalone, guarded-branch, or real collation-drop bugs (including
             # `WHERE s_c = s_icu AND id > 0`) still fail as BUG_ERROR_MISMATCH.
             if (
@@ -3664,17 +3744,46 @@ class SqlsmithHarness:
                         category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
                         actual_path=actual_path,
                     )
-                if props.has_subquery_or_window or props.has_join:
+                if props.has_subquery_or_window or props.has_join or props.has_and:
                     pg_exp = self.pg_session.execute(
                         sql, timeout_ms=min(self.timeout_ms, 5000), explain=True
                     )
                     if (not pg_exp.ok) and _is_pg_indeterminate_collation_error(
                         pg_exp.sqlstate, pg_exp.error_msg
                     ):
-                        return EvalOutcome(
-                            category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
-                            actual_path=actual_path,
-                        )
+                        if (
+                            props.has_subquery_or_window
+                            or props.has_join
+                            or (
+                                props.has_and
+                                and not _is_case_guarding_indet_collation_err(
+                                    props, pg_res.error_msg
+                                )
+                                and self._probe_yaap_reproduces_42p22_with_reversed_where_and(
+                                    sql
+                                )
+                            )
+                        ):
+                            return EvalOutcome(
+                                category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                                actual_path=actual_path,
+                            )
+                    elif (
+                        pg_exp.ok
+                        and props.has_subquery_or_window
+                        and yaap_explain_has_uncorrelated_subquery_join(explain_text)
+                    ):
+                        pg_exp_txt = "\n".join(
+                            str(r[0]) for r in pg_exp.rows if r and r[0] is not None
+                        ).lower()
+                        if (
+                            "one-time filter:" in pg_exp_txt
+                            and self._probe_pg_empty_from_clause(sql)
+                        ):
+                            return EvalOutcome(
+                                category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                                actual_path=actual_path,
+                            )
 
             # Join-side / empty-subquery / conjunction evaluation order on empty-result
             # queries without CASE/COALESCE/NULLIF (or uncorrelated subquery lowered into

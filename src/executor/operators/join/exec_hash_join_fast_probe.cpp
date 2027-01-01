@@ -161,7 +161,8 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
                    ::yaap::core::PhysicalType bank_phys,
                    PipelineChunk &out,
                    uint16_t out_row_base,
-                   uint16_t batch_count)
+                   uint16_t batch_count,
+                   bool uniform_right_row)
 {
 	const uint16_t out_slot = desc.output_chunk_slot;
 	if (desc.side == HashJoinOutputSide::LEFT)
@@ -174,7 +175,7 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 			return;
 		}
 		const uint16_t in_slot = desc.input_chunk_slot;
-		if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+		if (out_row_base == 0 && (uniform_right_row || batch_count >= 4) && left_chunk->is_constant(in_slot))
 		{
 			const bool is_n = left_chunk->is_null(in_slot, 0);
 			if constexpr (std::is_same_v<T, uint8_t>)
@@ -272,11 +273,37 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 	}
 	else
 	{
-		T *const dst = OutBankColumn<T>(out, out_slot) + out_row_base;
 		const TupleDataLayout *const rlay = desc.right_layout;
 		const uint16_t rcidx = desc.right_col_idx;
 		const uint16_t roff = desc.right_col->offset;
 		const bool has_nulls = (rlay != nullptr && rlay->validity_width > 0 && rcidx != UINT16_MAX);
+		if (uniform_right_row && out_row_base == 0)
+		{
+			const uint8_t *const rrow = right_rows[0];
+			const bool is_n = (rrow == nullptr ||
+				(has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)));
+			T val{};
+			if (!is_n)
+				std::memcpy(&val, rrow + roff, sizeof(T));
+			if constexpr (std::is_same_v<T, uint8_t>)
+				out.set_uint8_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, int16_t>)
+				out.set_int16_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, int32_t>)
+				out.set_int32_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, uint32_t>)
+				out.set_uint32_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, int64_t>)
+				out.set_int64_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, NumericWideInt>)
+				out.set_int128_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, float>)
+				out.set_float32_constant(out_slot, val, is_n);
+			else if constexpr (std::is_same_v<T, double>)
+				out.set_double_constant(out_slot, val, is_n);
+			return;
+		}
+		T *const dst = OutBankColumn<T>(out, out_slot) + out_row_base;
 		auto *dst_vm = out.try_validity(out_slot);
 		for (uint16_t b = 0; b < batch_count; ++b)
 		{
@@ -567,7 +594,8 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 				    uint16_t output_column_count,
 				    PipelineChunk &out,
 				    uint16_t out_row_base,
-				    uint16_t batch_count)
+				    uint16_t batch_count,
+				    bool uniform_right_row)
 {
 	if (batch_count == 0)
 		return;
@@ -660,35 +688,35 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 		{
 			case PhysicalType::INT8:
 				CopyBatchScalarCol<uint8_t>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::INT16:
 				CopyBatchScalarCol<int16_t>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::INT32:
 				CopyBatchScalarCol<int32_t>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::UINT32:
 				CopyBatchScalarCol<uint32_t>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::INT64:
 				CopyBatchScalarCol<int64_t>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::INT128:
 				CopyBatchScalarCol<NumericWideInt>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::FLOAT32:
 				CopyBatchScalarCol<float>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::FLOAT64:
 				CopyBatchScalarCol<double>(left_chunk, left_no_dict, left_row_indices,
-					right_rows, desc, bank_phys, out, out_row_base, batch_count);
+					right_rows, desc, bank_phys, out, out_row_base, batch_count, uniform_right_row);
 				break;
 			case PhysicalType::STRING:
 			{
@@ -703,7 +731,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 						break;
 					}
 					const uint16_t in_slot = desc.input_chunk_slot;
-					if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+					if (out_row_base == 0 && (uniform_right_row || batch_count >= 4) && left_chunk->is_constant(in_slot))
 					{
 						if (left_chunk->is_null(in_slot, 0))
 							out.set_string_constant(out_slot, nullptr, 0, true);
@@ -818,11 +846,35 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 				}
 				else
 				{
-					VecStringRef *const dst = out.string_col(out_slot) + out_row_base;
 					const TupleDataLayout *const rlay = desc.right_layout;
 					const uint16_t rcidx = desc.right_col_idx;
 					const uint16_t roff = desc.right_col->offset;
 					const bool has_nulls = (rlay != nullptr && rlay->validity_width > 0 && rcidx != UINT16_MAX);
+					if (uniform_right_row && out_row_base == 0)
+					{
+						const uint8_t *const rrow = right_rows[0];
+						if (rrow == nullptr ||
+							(has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)))
+						{
+							out.set_string_constant(out_slot, nullptr, 0, true);
+						}
+						else
+						{
+							TdcStringRef ref;
+							std::memcpy(&ref, rrow + roff, sizeof(ref));
+							const TupleDataCollection *const rtdc =
+								right_tdcs != nullptr ? right_tdcs[0] : nullptr;
+							const char *ptr = TdcStringRefDataPtr(ref,
+								rtdc != nullptr
+									? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
+									: nullptr);
+							if (ptr == nullptr && ref.len != 0)
+								YaapThrowInternalError("pg_yaap: hash join output string missing backing storage");
+							out.set_string_constant(out_slot, ptr, ref.len, false);
+						}
+						break;
+					}
+					VecStringRef *const dst = out.string_col(out_slot) + out_row_base;
 					auto *dst_vm = out.try_validity(out_slot);
 					for (uint16_t b = 0; b < batch_count; ++b)
 					{
@@ -871,10 +923,11 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			       uint16_t output_column_count,
 			       PipelineChunk &out,
 			       uint16_t out_row_base,
-			       uint16_t batch_count)
+			       uint16_t batch_count,
+			       bool uniform_right_row)
 {
 	CopyRowsByResolvedMappingBatchImpl(&left_chunk, left_row_indices, right_tdcs, right_rows,
-		resolved_columns, output_column_count, out, out_row_base, batch_count);
+		resolved_columns, output_column_count, out, out_row_base, batch_count, uniform_right_row);
 }
 
 void
@@ -887,7 +940,7 @@ CopyUnmatchedBuildRowsBatch(const TupleDataCollection *const *right_tdcs,
 			    uint16_t batch_count)
 {
 	CopyRowsByResolvedMappingBatchImpl(nullptr, nullptr, right_tdcs, right_rows,
-		resolved_columns, output_column_count, out, out_row_base, batch_count);
+		resolved_columns, output_column_count, out, out_row_base, batch_count, false);
 }
 
 void

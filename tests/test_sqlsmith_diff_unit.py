@@ -3395,6 +3395,162 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
                 unguarded_sql,
             )
 
+    def test_run_53124499011_361_42p22_scalarineqsel_and_onetime_filter(self) -> None:
+        err_42p22 = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        uncorr_single_exp = [
+            ("Planner: YAAP optimizer",),
+            ("YAAP Physical Plan:",),
+            ("PROJECTION [rows=1, cols=1, exprs=1]",),
+            ("`- FILTER [rows=1, cols=2, preds=1]",),
+            ("   `- HASH_JOIN [rows=1, cols=2, type=SINGLE, build=right]",),
+        ]
+
+        # 1. #361 Hit 1 (force_spill_strict_w1): PG EXPLAIN fails at plan time
+        #    (scalarineqsel) with 42P22 on `WHERE s_ci IS NULL AND session_user() <= s_ci`.
+        #    Skips ONLY when reversing top-level WHERE AND conjuncts with
+        #    predicate_ordering disabled reproduces 42P22 on YAAP itself.
+        sql_hit1 = (
+            "SELECT NULL AS c0 FROM rq.collation_nondet_t AS ref_0 "
+            'WHERE ref_0.s_ci IS NULL AND pg_catalog."session_user"() <= ref_0.s_ci'
+        )
+        h_hit1_ok = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_42p22,
+        )
+        orig_yaap_hit1 = h_hit1_ok.yaap_session.execute
+        h_hit1_ok.yaap_session.execute = (  # type: ignore[method-assign]
+            lambda q, timeout_ms=5000, explain=False, _orig=orig_yaap_hit1: err_42p22
+            if (
+                not explain
+                and "predicate_ordering" in q
+                and 'WHERE (pg_catalog."session_user"() <= ref_0.s_ci) AND (ref_0.s_ci IS NULL)' in q
+            )
+            else _orig(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_hit1_ok.evaluate_statement(
+                sql_hit1, analyze_sql_determinism(sql_hit1), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Negative: without YAAP reproducing 42P22 on reversed WHERE AND, MUST still fail!
+        h_hit1_bad = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=err_42p22,
+        )
+        self.assertEqual(
+            h_hit1_bad.evaluate_statement(
+                sql_hit1, analyze_sql_determinism(sql_hit1), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # Negative: PG EXPLAIN succeeds (runtime 42P22 drop) MUST still fail even if
+        # reversed AND would raise 42P22.
+        h_hit1_runtime = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan on collation_nondet_t",)]),
+        )
+        self.assertEqual(
+            h_hit1_runtime.evaluate_statement(
+                sql_hit1, analyze_sql_determinism(sql_hit1), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # 2. #361 Hits 2-4: PG lifts outer uncorrelated-subquery predicate into
+        #    Result -> One-Time Filter ahead of a runtime-empty FROM (...) subquery,
+        #    while YAAP lowers it to an uncorrelated HASH_JOIN [type=SINGLE] and
+        #    short-circuits on the 0-row FROM stream (matching DuckDB).
+        sql_hit4 = (
+            "SELECT NULL AS c4 FROM ("
+            "SELECT WHERE (SELECT f4 FROM rq.type_matrix OFFSET 5) > "
+            "(SELECT pg_catalog.sum(f4) FROM rq.type_matrix) LIMIT ALL"
+            ") AS subq_0 "
+            "WHERE pg_catalog.pg_client_encoding() <= (SELECT s_ci FROM rq.collation_nondet_t LIMIT 1)"
+        )
+        pg_exp_onetime = SessionResult(
+            ok=True,
+            rows=[
+                ("Result",),
+                ("  One-Time Filter: (pg_client_encoding() <= (InitPlan expr_1).col1)",),
+                ("  ->  Result",),
+            ],
+        )
+        h_hit4_ok = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=uncorr_single_exp,
+            pg_exp_res=pg_exp_onetime,
+            pg_probe_map={"SELECT 1 FROM (SELECT WHERE": SessionResult(ok=True, rows=[])},
+        )
+        self.assertEqual(
+            h_hit4_ok.evaluate_statement(
+                sql_hit4, analyze_sql_determinism(sql_hit4), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Negative: non-empty FROM table with One-Time Filter MUST still fail!
+        sql_nonempty_from = (
+            "SELECT NULL FROM rq.one_t AS ref_0 "
+            "WHERE pg_catalog.pg_client_encoding() <= (SELECT s_ci FROM rq.collation_nondet_t LIMIT 1)"
+        )
+        h_nonempty = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=uncorr_single_exp,
+            pg_exp_res=pg_exp_onetime,
+            pg_probe_map={"SELECT 1 FROM rq.one_t": SessionResult(ok=True, rows=[("1",)])},
+        )
+        self.assertEqual(
+            h_nonempty.evaluate_statement(
+                sql_nonempty_from, analyze_sql_determinism(sql_nonempty_from), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # Negative: no FROM clause at all with One-Time Filter MUST still fail!
+        sql_no_from = (
+            "SELECT NULL WHERE pg_catalog.pg_client_encoding() <= "
+            "(SELECT s_ci FROM rq.collation_nondet_t LIMIT 1)"
+        )
+        h_no_from = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=uncorr_single_exp,
+            pg_exp_res=pg_exp_onetime,
+        )
+        self.assertEqual(
+            h_no_from.evaluate_statement(
+                sql_no_from, analyze_sql_determinism(sql_no_from), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # Negative: empty FROM without PG One-Time Filter MUST still fail!
+        h_no_onetime = self._make_harness(
+            pg_res=err_42p22,
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=uncorr_single_exp,
+            pg_exp_res=SessionResult(ok=True, rows=[("Seq Scan on orders",)]),
+            pg_probe_map={"SELECT 1 FROM (SELECT WHERE": SessionResult(ok=True, rows=[])},
+        )
+        self.assertEqual(
+            h_no_onetime.evaluate_statement(
+                sql_hit4, analyze_sql_determinism(sql_hit4), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

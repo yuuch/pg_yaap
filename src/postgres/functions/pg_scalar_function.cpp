@@ -64,7 +64,12 @@ CanUsePgFuncConstFastPath(const EvalCtx &ctx,
 {
 	if (ctx.active_rows_override != nullptr || batch.physical_count == 0)
 		return false;
-	if (payload.provolatile != PROVOLATILE_IMMUTABLE)
+	if (batch.has_selection && batch.sel_count == 0)
+		return false;
+	/* Both IMMUTABLE and STABLE functions are invariant across rows of a
+	 * single statement/chunk when given constant inputs. */
+	if (payload.provolatile != PROVOLATILE_IMMUTABLE &&
+		payload.provolatile != PROVOLATILE_STABLE)
 		return false;
 	for (uint8_t a = 0; a < step.n_args; ++a)
 	{
@@ -84,7 +89,9 @@ CanUseUnaryDictPeeling(const EvalCtx &ctx,
 {
 	if (ctx.active_rows_override != nullptr || batch.has_selection)
 		return false;
-	if (step.n_args != 1 || payload.provolatile != PROVOLATILE_IMMUTABLE)
+	if (step.n_args != 1 ||
+		(payload.provolatile != PROVOLATILE_IMMUTABLE &&
+		 payload.provolatile != PROVOLATILE_STABLE))
 		return false;
 	const StepOperand &op = program.GetArg(step, 0);
 	return !arena.IsConstant(op.slot) && arena.HasDictionary(op.slot) && op.slot != step.out.slot;
@@ -412,7 +419,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 							 nullptr,
 							 nullptr);
 
-	/* 1. Constant fast-path for immutable functions with constant inputs */
+	/* 1. Constant fast-path for immutable/stable functions with constant inputs */
 	if (CanUsePgFuncConstFastPath(ctx, batch, *arena, step, program, payload_))
 	{
 		bool any_null = false;
@@ -602,6 +609,7 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 	yaap::core::CoreHostVector<uint8_t> arg_const(n_elems, 0);
 	yaap::core::CoreHostVector<uint8_t> arg_const_null(n_elems, 0);
 	yaap::core::CoreHostVector<const ::yaap::core::EvalValidityMask *> arg_validity(n_elems, nullptr);
+	bool all_const = (ctx.active_rows_override == nullptr);
 	for (uint16_t a = 0; a < n_elems; ++a)
 	{
 		arg_ops[a] = program.GetArg(step, static_cast<uint8_t>(a));
@@ -612,14 +620,12 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 		}
 		else
 		{
+			all_const = false;
 			if (arena->HasDictionary(arg_ops[a].slot))
 				arena->MaterializeDictionary(arg_ops[a].slot);
 			arg_validity[a] = arena->TryValiditySlot(arg_ops[a].slot);
 		}
 	}
-
-	arena->ClearConstant(step.out.slot);
-	(void) arena->EnsureValiditySlot(step.out.slot);
 
 	yaap::core::CoreHostVector<Datum> datums(std::max<uint16_t>(1, n_elems));
 	auto *nulls_raw = static_cast<bool *>(
@@ -638,6 +644,37 @@ PgArrayConstructFunction::Execute(EvalCtx &ctx,
 	const Oid elem_oid = static_cast<Oid>(header_.elem_type_oid);
 	const int dims[1] = {static_cast<int>(n_elems)};
 	const int lbound[1] = {1};
+
+	if (all_const)
+	{
+		InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext) {
+			for (uint16_t a = 0; a < n_elems; ++a)
+			{
+				const bool is_n = (arg_const_null[a] != 0);
+				nulls_raw[a] = is_n;
+				datums[a] = is_n
+					? (Datum) 0
+					: PgEdgeCodec::EncodeDatumFromEvalRow(arg_codecs_[a], batch, arg_ops[a], 0);
+			}
+			ArrayType *arr = (n_elems == 0)
+				? construct_empty_array(elem_oid)
+				: construct_md_array(datums.data(),
+									 nulls_raw,
+									 1,
+									 const_cast<int *>(dims),
+									 const_cast<int *>(lbound),
+									 elem_oid,
+									 header_.typlen,
+									 header_.typbyval != 0,
+									 header_.typalign);
+			PgEdgeCodec::DecodeDatumToEvalConst(
+				header_.return_codec, PointerGetDatum(arr), false, *arena, step.out);
+		});
+		return;
+	}
+
+	arena->ClearConstant(step.out.slot);
+	(void) arena->EnsureValiditySlot(step.out.slot);
 
 	InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
 		for (uint16_t i = 0; i < active_count; ++i)
