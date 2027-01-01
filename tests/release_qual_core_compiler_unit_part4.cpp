@@ -1464,12 +1464,11 @@ TestOptimizerAuditReviews1And2Remediation()
 			agg->estimated_cardinality = 100;
 			agg->children.push_back(std::move(g));
 
-			auto dummy_gate = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{base_tid + 4});
-			dummy_gate->estimated_cardinality = 1;
+			auto cond_sibling = make_int_get(base_tid + 4, "cond_gate", 1, /*ncols=*/1);
 			auto gated_cp = std::make_unique<yaap::LogicalCrossProduct>();
 			gated_cp->estimated_cardinality = 100;
 			gated_cp->children.push_back(std::move(agg));
-			gated_cp->children.push_back(std::move(dummy_gate));
+			gated_cp->children.push_back(std::move(cond_sibling));
 			auto gate_proj = std::make_unique<yaap::LogicalProjection>(
 				yaap::TableIndex{base_tid + 3});
 			gate_proj->output_names = {"c0"};

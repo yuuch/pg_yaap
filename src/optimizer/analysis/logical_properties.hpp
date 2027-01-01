@@ -59,9 +59,6 @@ bool IsSubtreeStaticallyEmpty(const LogicalOperator *op,
 bool SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *op) noexcept;
 bool IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept;
 
-bool IsDummyRootedGateSubtree(const LogicalOperator *op,
-							  bool include_row_gates_and_joins = false) noexcept;
-
 bool IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 									bool allow_single_join_if_at_most_one = false,
 									bool allow_setop_and_cte = true);

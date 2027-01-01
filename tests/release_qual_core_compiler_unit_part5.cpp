@@ -557,9 +557,11 @@ TestOptimizerCorrectnessAuditFixes()
 			const auto &cp_probe_ps = cp_pipes[static_cast<uint32_t>(cp_probe_pid)];
 			assert(cp_probe_ps.gate_channels.count >= 1);
 
-			/* By contrast, a true one-time dummy gate CROSS_PRODUCT (DUMMY_SCAN build side)
-			 * must still gate every non-dependent pipeline inside the probe subtree so a
-			 * false gate short-circuits across inner pipeline breakers (DISTINCT/ORDER). */
+			/* By contrast, a correlated CASE/COALESCE branch-guard CROSS_PRODUCT
+			 * (DELIM_SCAN gate build side, IsPhysicalDelimGateSubtree) must still
+			 * gate every non-dependent pipeline inside the probe subtree so a
+			 * false branch guard short-circuits across inner pipeline breakers. */
+			auto gate_outer = make_get(29, "gate_outer", 1, 32);
 			auto gate_probe_base = make_get(30, "gate_p_base", 1, 10000);
 			auto gate_inner_build = make_get(31, "gate_b_inner", 1, 64);
 			auto gate_inner_hj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
@@ -568,16 +570,39 @@ TestOptimizerCorrectnessAuditFixes()
 			gate_inner_hj->children.push_back(std::move(gate_probe_base));
 			gate_inner_hj->children.push_back(std::move(gate_inner_build));
 
-			auto dummy_gate = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{32});
-			dummy_gate->estimated_cardinality = 1;
+			auto delim_gate = std::make_unique<yaap::LogicalDelimGet>(yaap::TableIndex{32});
+			delim_gate->output_names = {"c0"};
+			delim_gate->output_types = {LogicalType::Integer()};
+			delim_gate->correlated_columns = {
+				yaap::ColumnBinding{yaap::TableIndex{32}, yaap::ProjectionIndex{0}}};
+			delim_gate->outer_bindings = {
+				yaap::ColumnBinding{yaap::TableIndex{29}, yaap::ProjectionIndex{0}}};
+			delim_gate->estimated_cardinality = 1;
+			auto gate_lim = std::make_unique<yaap::LogicalLimit>();
+			gate_lim->estimated_cardinality = 1;
+			gate_lim->limit_count =
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1, "1"));
+			gate_lim->children.push_back(std::move(delim_gate));
+
 			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
 			gate_cp->estimated_cardinality = 1000;
 			gate_cp->children.push_back(std::move(gate_inner_hj));
-			gate_cp->children.push_back(std::move(dummy_gate));
+			gate_cp->children.push_back(std::move(gate_lim));
+
+			auto delim_lj = std::make_unique<yaap::LogicalComparisonJoin>(
+				yaap::JOIN_LEFT, yaap::CorrelationMode::DELIM);
+			delim_lj->has_branch_guard = true;
+			delim_lj->null_keys_match = true;
+			delim_lj->estimated_cardinality = 32;
+			delim_lj->correlated_columns = {
+				yaap::ColumnBinding{yaap::TableIndex{29}, yaap::ProjectionIndex{0}}};
+			delim_lj->conditions.push_back(make_native_eq(29, 0, 32, 0));
+			delim_lj->children.push_back(std::move(gate_outer));
+			delim_lj->children.push_back(std::move(gate_cp));
 
 			pg_yaap::OptimizerPlanBundle gate_bundle;
 			gate_bundle.physical_plan = pp.CreatePlan(
-				std::move(gate_cp), nullptr, {}, /*verify_plan=*/true);
+				std::move(delim_lj), nullptr, {}, /*verify_plan=*/true);
 			assert(gate_bundle.physical_plan);
 			auto frozen_gate = pg_yaap::CompileOptimizerPlan(gate_bundle, nullptr, pspecs);
 			assert(!frozen_gate.empty());
@@ -598,7 +623,7 @@ TestOptimizerCorrectnessAuditFixes()
 				{
 					g_inner_build_pid = ps.pipeline_id;
 				}
-				else if (src.kind == pg_yaap::pipeline::OpKind::DUMMY_SCAN &&
+				else if (src.kind == pg_yaap::pipeline::OpKind::DELIM_SCAN &&
 				         snk.kind == pg_yaap::pipeline::OpKind::CROSS_PRODUCT)
 				{
 					g_outer_build_pid = ps.pipeline_id;
@@ -2361,11 +2386,9 @@ TestSqlsmithRun52790298479Remediation()
 			NativeKernelId::kCastReinterpret, KernelBindData::None()));
 	}
 
-	/* 2. 78501eed4a3d: IsPhysicalDummyGateSubtree must look through LIMIT,
-	 *    PhysicalSubtreeMayThrow must recognize provably <= 1-row SINGLE joins
-	 *    (LIMIT 1 / UNGROUPED_AGGREGATE), and ChooseCrossProductBuildLeft must
-	 *    choose the 1-row LIMIT->DUMMY_SCAN gate on the right over a large
-	 *    delim-containing subtree on the left. */
+	/* 2. 78501eed4a3d: ChooseCrossProductBuildLeft must choose a 1-row
+	 *    LIMIT->PROJECTION->FILTER->JOIN_SINGLE->DUMMY_SCAN arm on the right
+	 *    over a large 13,448-row delim-containing subtree on the left. */
 	{
 		std::vector<std::unique_ptr<Expression>> owned_exprs;
 		auto dummy = std::make_unique<PhysicalDummyScan>(TableIndex{10}, 1);
@@ -2405,8 +2428,6 @@ TestSqlsmithRun52790298479Remediation()
 		gate_proj->children.push_back(std::move(gate_flt));
 		auto right_gate = std::make_unique<PhysicalLimit>(lim_one_ptr, nullptr, 1);
 		right_gate->children.push_back(std::move(gate_proj));
-
-		assert(IsPhysicalDummyGateSubtree(right_gate.get()));
 
 		auto toast_scan = std::make_unique<PhysicalTableScan>(
 			TableIndex{20}, 2001, "toast_hot", std::vector<ColumnTypeInfo>{},

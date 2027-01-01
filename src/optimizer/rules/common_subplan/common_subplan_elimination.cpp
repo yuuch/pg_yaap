@@ -460,7 +460,6 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 
 	auto is_safe_sibling = [&](const LogicalOperator *op) {
 		return op != nullptr &&
-			   !IsDummyRootedGateSubtree(op, /*include_row_gates_and_joins=*/true) &&
 			   DeriveCardinalityBounds(op).min_rows >= 1;
 	};
 

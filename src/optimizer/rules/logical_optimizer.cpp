@@ -22,7 +22,6 @@
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/rules/projection/empty_projection_elimination.hpp"
 #include "optimizer/rules/simplification/constant_simplification.hpp"
-#include "optimizer/rules/subquery/onetime_gate_extraction.hpp"
 #include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/window/window_rank_pushdown.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
@@ -199,8 +198,6 @@ OptimizerPassName(OptimizerPass pass) noexcept
 			return "join_predicate_extraction";
 		case OptimizerPass::FILTER_PUSHDOWN:
 			return "filter_pushdown";
-		case OptimizerPass::ONETIME_GATE_EXTRACTION:
-			return "onetime_gate_extraction";
 		case OptimizerPass::SINGLE_JOIN_PLACEMENT:
 			return "single_join_placement";
 		case OptimizerPass::EMPTY_RESULT_PULLUP:
@@ -405,7 +402,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
 	 * counter through all TableIndex-allocating optimizer passes
-	 * (OnetimeGateExtraction, WindowRankPushdown, EagerAggregation,
+	 * (WindowRankPushdown, EagerAggregation,
 	 * ScalarAggregateFusion, CorrelatedAggregateReuse,
 	 * SelfJoinAggregateRewrite, and CommonSubplanElimination).
 	 */
@@ -416,7 +413,6 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	OuterJoinSimplification outer_join_simplification;
 	JoinPredicateExtraction join_predicate_extraction;
 	FilterPushdown filter_pushdown;
-	OnetimeGateExtraction onetime_gate_extraction(&next_table_index);
 	SingleJoinPlacement single_join_placement;
 	EmptyResultPullup empty_result_pullup;
 	PredicatePropagation predicate_propagation;
@@ -451,8 +447,6 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(true, OptimizerPass::CONSTANT_SIMPLIFICATION, constant_simplification);
 	run_pass(shape.has_mark_join, OptimizerPass::MARK_JOIN_SIMPLIFICATION, mark_join_simplification);
 	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
-	run_pass(shape.has_filter && (shape.has_projection || shape.has_single_join),
-			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
 	run_pass(shape.has_single_join && shape.has_filter,
 			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
 	run_pass(shape.has_filter || shape.has_join_conditions,
@@ -495,8 +489,6 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	run_pass(shape.has_outer_join, OptimizerPass::OUTER_JOIN_SIMPLIFICATION, outer_join_simplification);
 	run_pass(shape.has_filter || shape.has_join_conditions,
 			 OptimizerPass::FILTER_PUSHDOWN, filter_pushdown);
-	run_pass(shape.has_filter && (shape.has_projection || shape.has_single_join),
-			 OptimizerPass::ONETIME_GATE_EXTRACTION, onetime_gate_extraction);
 	run_pass(shape.has_single_join && shape.has_filter,
 			 OptimizerPass::SINGLE_JOIN_PLACEMENT, single_join_placement);
 	run_pass(shape.has_filter || shape.has_join_conditions,

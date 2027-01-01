@@ -1891,7 +1891,7 @@ PhysicalSubtreeContainsDelimScan(const PhysicalOperator *op) noexcept
 	return false;
 }
 
-static bool
+bool
 IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
 {
 	const PhysicalOperator *cur = op;
@@ -1924,11 +1924,9 @@ ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator
 	const bool right_delim_gate =
 		IsPhysicalDelimGateSubtree(&right) || (right_has_delim && !left_has_delim);
 	const bool left_is_gate =
-		IsPhysicalDummyGateSubtree(&left) ||
-		(left_delim_gate && !right_delim_gate && left.estimated_cardinality <= 1);
+		left_delim_gate && !right_delim_gate && left.estimated_cardinality <= 1;
 	const bool right_is_gate =
-		IsPhysicalDummyGateSubtree(&right) ||
-		(right_delim_gate && !left_delim_gate && right.estimated_cardinality <= 1);
+		right_delim_gate && !left_delim_gate && right.estimated_cardinality <= 1;
 	if (right_is_gate && !left_is_gate) {
 		return false;
 	}

@@ -1,6 +1,6 @@
 #include "compiler/compile_join_internal.hpp"
 #include "expression/expression.hpp"
-#include "optimizer/physical/physical_plan_validator.hpp"
+#include "optimizer/physical/physical_operator_selection.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -976,11 +976,11 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	 * Regular cross products gate only the probe MetaPipeline members (which
 	 * already depend on `build_child.pipeline_id`) so independent inner build
 	 * pipelines inside the probe subtree are not serialized behind the cross
-	 * product. When the build side is a true one-time gate
-	 * (`IsPhysicalDummyGateSubtree`, e.g. from OnetimeGateExtraction), gate
-	 * every non-dependent pipeline inside the probe subtree so a false gate
-	 * short-circuits even across inner pipeline breakers (DISTINCT/ORDER). */
-	const bool build_is_dummy_gate = yaap::IsPhysicalDummyGateSubtree(&build_op);
+	 * product. When the build side is a correlated CASE/COALESCE branch-guard
+	 * gate (`IsPhysicalDelimGateSubtree`), gate every non-dependent pipeline
+	 * inside the probe subtree so a false branch guard short-circuits even
+	 * across inner pipeline breakers. */
+	const bool build_is_delim_gate = yaap::IsPhysicalDelimGateSubtree(&build_op);
 	CompiledStream build_child;
 	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
@@ -1069,7 +1069,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		if (mpid != build_child.pipeline_id)
 			lctx.builder->AddGateChannel(mpid, cp_ch_id);
 	}
-	if (build_is_dummy_gate)
+	if (build_is_delim_gate)
 	{
 		for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
 		{

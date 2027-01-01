@@ -45,13 +45,6 @@ SubtreeHasReorderableCrossProduct(const LogicalOperator *sub) noexcept
 		return false;
 	if (sub->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
 	{
-		if (sub->children.size() == 2)
-		{
-			if (IsDummyRootedGateSubtree(sub->children[0].get()))
-				return SubtreeHasReorderableCrossProduct(sub->children[1].get());
-			if (IsDummyRootedGateSubtree(sub->children[1].get()))
-				return SubtreeHasReorderableCrossProduct(sub->children[0].get());
-		}
 		return true;
 	}
 	if (sub->type == LogicalOperatorType::LOGICAL_FILTER ||
@@ -298,8 +291,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		inner_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
 		inner_op->children.size() == 1 &&
 		inner_op->children[0] &&
-		!inner_has_barrier &&
-		!IsDummyRootedGateSubtree(inner_op))
+		!inner_has_barrier)
 	{
 		auto *proj = static_cast<LogicalProjection *>(inner_op);
 		bool single_used_above = false;
@@ -419,8 +411,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			agg != nullptr &&
 			agg->children.size() == 1 &&
 			agg->children[0] != nullptr &&
-			!agg->groups.empty() &&
-			!IsDummyRootedGateSubtree(agg->children[0].get());
+			!agg->groups.empty();
 		if (post_agg_ok && post_agg_filter != nullptr)
 		{
 			for (const auto &pe : post_agg_filter->expressions)
@@ -584,8 +575,7 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		inner_op->type == LogicalOperatorType::LOGICAL_FILTER &&
 		inner_op->children.size() == 1 &&
 		inner_op->children[0] &&
-		!inner_has_barrier &&
-		!IsDummyRootedGateSubtree(inner_op))
+		!inner_has_barrier)
 	{
 		bool has_pushable_single_filter = false;
 		for (const auto &f : keep_filters)
@@ -662,7 +652,6 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 		inner_op->children.size() == 2 &&
 		inner_op->children[0] && inner_op->children[1] &&
 		HasTopSpineLimit(inner_op->children[1].get()) &&
-		!IsDummyRootedGateSubtree(inner_op->children[1].get()) &&
 		!IsSubtreeStaticallyEmpty(inner_op->children[1].get());
 
 	bool can_push_inner_left = false;
@@ -708,13 +697,11 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 	const bool right_arm_non_empty =
 		inner_op->children.size() == 2 && inner_op->children[1] &&
 		inner_op->children[1]->estimated_cardinality > 0 &&
-		!IsSubtreeStaticallyEmpty(inner_op->children[1].get()) &&
-		!IsDummyRootedGateSubtree(inner_op->children[1].get());
+		!IsSubtreeStaticallyEmpty(inner_op->children[1].get());
 	const bool left_arm_non_empty =
 		inner_op->children.size() == 2 && inner_op->children[0] &&
 		inner_op->children[0]->estimated_cardinality > 0 &&
-		!IsSubtreeStaticallyEmpty(inner_op->children[0].get()) &&
-		!IsDummyRootedGateSubtree(inner_op->children[0].get());
+		!IsSubtreeStaticallyEmpty(inner_op->children[0].get());
 	if (other_side_can_filter_rows && !chain_all_safe)
 	{
 		const bool allow_body_safe_cross_left =

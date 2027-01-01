@@ -1,5 +1,4 @@
 #include "optimizer/physical/physical_plan_generator.hpp"
-#include "optimizer/physical/physical_plan_validator.hpp"
 
 #include "functions/aggregate_function.hpp"
 #include "optimizer/physical/physical_operator_selection.hpp"
@@ -31,10 +30,6 @@ std::string ExprColumnName(Expression *expr, const std::string &fallback) {
 }
 
 bool ChooseHashJoinBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) {
-	const bool left_gate = IsPhysicalDummyGateSubtree(&left);
-	const bool right_gate = IsPhysicalDummyGateSubtree(&right);
-	if (left_gate != right_gate)
-		return left_gate;
 	if (left.estimated_cardinality != right.estimated_cardinality)
 		return left.estimated_cardinality < right.estimated_cardinality;
 	return left.outputs.size() < right.outputs.size();
@@ -695,8 +690,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
 	const bool right_delim_gate = right->estimated_cardinality <= 1 &&
 								  SubtreeHasPhysicalDelimScan(right.get()) &&
 								  !SubtreeHasPhysicalDelimScan(left.get());
-	if (!IsPhysicalDummyGateSubtree(left.get()) && !IsPhysicalDummyGateSubtree(right.get()) &&
-		!left_delim_gate && !right_delim_gate &&
+	if (!left_delim_gate && !right_delim_gate &&
 		(IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get()))) {
 		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), op.estimated_cardinality);
 	}

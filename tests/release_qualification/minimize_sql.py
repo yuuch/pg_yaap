@@ -118,7 +118,6 @@ ALL_OPTIMIZER_PASSES: tuple[str, ...] = (
     "outer_join_simplification",
     "join_predicate_extraction",
     "filter_pushdown",
-    "onetime_gate_extraction",
     "single_join_placement",
     "empty_result_pullup",
     "predicate_propagation",

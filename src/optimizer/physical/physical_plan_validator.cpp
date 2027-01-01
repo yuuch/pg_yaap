@@ -181,58 +181,6 @@ VerifyNoUnloweredExpressions(const std::vector<Expression *> &expressions,
 
 }  // namespace
 
-bool
-IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept
-{
-	const PhysicalOperator *cur = op;
-	while (cur != nullptr)
-	{
-		switch (cur->type)
-		{
-			case PhysicalOperatorType::DUMMY_SCAN:
-				return true;
-			case PhysicalOperatorType::PROJECTION:
-			case PhysicalOperatorType::FILTER:
-			case PhysicalOperatorType::LIMIT:
-				if (cur->children.size() != 1 || cur->children[0] == nullptr)
-					return false;
-				cur = cur->children[0].get();
-				continue;
-			case PhysicalOperatorType::CROSS_PRODUCT:
-			case PhysicalOperatorType::RANGE_JOIN:
-				return cur->children.size() == 2 &&
-					   cur->children[0] != nullptr &&
-					   cur->children[1] != nullptr &&
-					   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
-					   IsPhysicalDummyGateSubtree(cur->children[1].get());
-			case PhysicalOperatorType::HASH_JOIN:
-			{
-				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
-				if (cur->children.size() != 2 || cur->children[0] == nullptr)
-					return false;
-				if (hj->join_type == JoinType::INNER)
-				{
-					return cur->children[1] != nullptr &&
-						   IsPhysicalDummyGateSubtree(cur->children[0].get()) &&
-						   IsPhysicalDummyGateSubtree(cur->children[1].get());
-				}
-				if (hj->join_type == JoinType::SEMI ||
-					hj->join_type == JoinType::ANTI ||
-					hj->join_type == JoinType::MARK ||
-					hj->join_type == JoinType::SINGLE)
-				{
-					cur = cur->children[0].get();
-					continue;
-				}
-				return false;
-			}
-			default:
-				return false;
-		}
-	}
-	return false;
-}
-
 void
 ValidatePhysicalPlan(const PhysicalOperator &op)
 {

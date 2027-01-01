@@ -19,9 +19,6 @@ namespace yaap {
  *  2. Pushes uncorrelated JOIN_SINGLE chains + referencing filters into the
  *     owning arm of an underlying CROSS_PRODUCT, COMPARISON_JOIN, or DELIM_JOIN
  *     whenever cardinality and exception-safety invariants permit.
- *
- * One-time gate synthesis (0-table and single-only predicates) lives in
- * OnetimeGateExtraction.
  */
 class SingleJoinPlacement : public OptimizerRule {
 public:
