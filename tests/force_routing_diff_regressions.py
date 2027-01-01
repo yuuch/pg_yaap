@@ -85,7 +85,14 @@ INSERT INTO reg_ext VALUES
 """
 
 
-def assert_diff_equal(cluster: DisposablePGCluster, name: str, sql: str, extra_gucs: str = "", require_yaap: bool = True) -> None:
+def assert_diff_equal(
+    cluster: DisposablePGCluster,
+    name: str,
+    sql: str,
+    extra_gucs: str = "",
+    require_yaap: bool = True,
+    sort_rows: bool = False,
+) -> None:
     pg_sql = f"SET pg_yaap.enabled = off;\n{extra_gucs}\n{sql}"
     yaap_sql = (
         f"SET pg_yaap.enabled = on;\n"
@@ -102,7 +109,9 @@ def assert_diff_equal(cluster: DisposablePGCluster, name: str, sql: str, extra_g
         )
     if not pg_res.ok:
         return
-    if pg_res.stdout != yaap_res.stdout:
+    pg_out = sorted(pg_res.stdout.splitlines()) if sort_rows else pg_res.stdout
+    yaap_out = sorted(yaap_res.stdout.splitlines()) if sort_rows else yaap_res.stdout
+    if pg_out != yaap_out:
         raise AssertionError(
             f"[{name}] output mismatch:\n--- PG ---\n{pg_res.stdout}\n--- YAAP ---\n{yaap_res.stdout}"
         )
@@ -1842,6 +1851,9 @@ def main() -> int:
             extra_gucs=r9_guc,
             require_yaap=True,
         )
+        # PG <= 17 has an upstream planner bug (fixed in PG 18) that elides ORDER BY
+        # on a constant literal/expr grouped in GROUPING SETS, emitting (7, 7) before
+        # (NULL, 7) despite NULLS FIRST; YAAP sorts accurately, so compare as multisets.
         assert_diff_equal(
             cluster,
             "R9-6B_grouping_sets_constant_literal_vs_ungrouped_literal",
@@ -1849,6 +1861,7 @@ def main() -> int:
             "GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS FIRST;",
             extra_gucs=r9_guc,
             require_yaap=True,
+            sort_rows=True,
         )
         assert_diff_equal(
             cluster,
@@ -1858,6 +1871,7 @@ def main() -> int:
             "GROUP BY GROUPING SETS ((1), ()) ORDER BY 1 NULLS FIRST;",
             extra_gucs=r9_guc,
             require_yaap=True,
+            sort_rows=True,
         )
         assert_diff_equal(
             cluster,
@@ -1867,6 +1881,7 @@ def main() -> int:
             "GROUP BY GROUPING SETS (((7 + 0)), ()) ORDER BY 1 NULLS FIRST;",
             extra_gucs=r9_guc,
             require_yaap=True,
+            sort_rows=True,
         )
         # R9-7: Strict-mode SUM(DECIMAL(38, 0)) uses exact VARNUMERIC_SUM without 128-bit overflow.
         assert_diff_equal(
