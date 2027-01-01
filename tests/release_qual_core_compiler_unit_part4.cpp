@@ -1364,13 +1364,13 @@ TestOptimizerAuditReviews1And2Remediation()
 	}
 
 	/* 6. PR #272 Self-Review Follow-Ups:
-	 *    (a) PushInnerJoinsBelowLeftJoins reverse throwing guard: non-throwing INNER JOIN C
-	 *        must NOT push below LEFT JOIN when LEFT JOIN ON contains a throwing expression;
+	 *    (a) PushInnerJoinsBelowLeftJoins pushes selective INNER JOIN C below LEFT JOIN
+	 *        even when LEFT JOIN ON contains checked division (matching DuckDB & default PG);
 	 *    (b) CommonSubplanElimination must NOT hoist even non-throwing join/agg subtrees out
 	 *        from underneath `is_onetime_gate` projections;
 	 *    (c) ValidatePhysicalPlanBindings rejects out-of-scope CTE_SCAN and unbound DELIM_SCAN. */
 	{
-		/* (a) Reverse throwing LEFT JOIN ON guard */
+		/* (a) Selective INNER JOIN C pushes below LEFT JOIN despite throwing LEFT JOIN ON */
 		auto ga = make_int_get(70, "a", 1000);
 		auto gb = make_int_get(71, "b", 1000);
 		auto gc = make_int_get(72, "c", 5);
@@ -1426,7 +1426,11 @@ TestOptimizerAuditReviews1And2Remediation()
 		assert(out != nullptr);
 		assert(out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		assert(static_cast<const yaap::LogicalComparisonJoin *>(out.get())->join_type ==
-			   yaap::JOIN_INNER);
+			   yaap::JOIN_LEFT);
+		assert(out->children[0] != nullptr &&
+			   out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			   static_cast<const yaap::LogicalComparisonJoin *>(out->children[0].get())->join_type ==
+				   yaap::JOIN_INNER);
 
 		/* (b) CSE shares non-throwing agg subtrees freely while refusing to hoist
 		 *     throwing subtrees out of a LogicalDummyScan-gated CROSS_PRODUCT. */
@@ -2534,6 +2538,159 @@ TestOptimizerAuditReviewFixes()
 		proj->output_names[0] = "alias_b";
 		const LogicalPlanSignature sig_b = ComputeLogicalPlanSignature(*proj);
 		assert(sig_a != sig_b);
+	}
+
+	// 5. Invariant #8 optimizer rule de-PGification checks (DuckDB-aligned):
+	//    - ChildAncestorMayThrow ignores uncorrelated sibling throwing joins;
+	//    - ConstantNullFolding folds all-NULL CASE conjuncts in truth context despite throwing siblings;
+	//    - PredicatePropagation extracts exception-free OR envelopes past throwing conjuncts;
+	//    - StripSemiAntiMarkRedundantLimit skips throwing RHS projections above LIMIT;
+	//    - EagerAggregation pushes checked BIGINT SUM below INNER JOIN.
+	{
+		auto &freg = core::FunctionRegistry::Instance();
+		const auto div_bf = freg.MakeNativeBoundFunction(
+			core::NativeKernelId::kDivI32Checked, "/",
+			{core::LogicalType::Integer(), core::LogicalType::Integer()},
+			core::LogicalType::Integer());
+		const auto eq_bf = freg.MakeNativeBoundFunction(
+			core::NativeKernelId::kCmpI32, "=",
+			{core::LogicalType::Integer(), core::LogicalType::Integer()},
+			core::LogicalType::Boolean(), core::KernelBindData::Cmp(core::CmpKind::EQ));
+
+		auto make_throwing_get = [&](size_t tid, const char *name, size_t card) {
+			auto g = std::make_unique<LogicalGet>(TableIndex{tid}, static_cast<uint32_t>(8100 + tid), name);
+			g->output_names = {"k", "d"};
+			g->output_types = {ColumnTypeInfo{core::LogicalType::Integer()},
+							   ColumnTypeInfo{core::LogicalType::Integer()}};
+			g->estimated_cardinality = card;
+			return g;
+		};
+
+		// (a) ChildAncestorMayThrow: uncorrelated CROSS_PRODUCT & JOIN_INNER do not propagate sibling may-throw.
+		{
+			auto g_throw = make_throwing_get(1, "gt", 10);
+			auto div_e = std::make_unique<BoundFunctionExpression>("/", div_bf, core::LogicalType::Integer());
+			div_e->children.push_back(std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			div_e->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{1}}, "gt", "d", core::LogicalType::Integer()));
+			auto gt_cmp = MakeBoundComparison(
+				"=", std::move(div_e), std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			gt_cmp->bound_fn = eq_bf;
+			g_throw->filters.push_back(std::move(gt_cmp));
+
+			auto cp = std::make_unique<LogicalCrossProduct>();
+			cp->children.push_back(std::move(g_throw));
+			cp->children.push_back(make_throwing_get(2, "gs", 10));
+			assert(!ChildAncestorMayThrow(cp.get(), 1, /*base_anc_throwing=*/false));
+
+			auto dep_j = std::make_unique<LogicalComparisonJoin>(JOIN_INNER, CorrelationMode::DEPENDENT);
+			dep_j->children.push_back(std::move(cp->children[0]));
+			dep_j->children.push_back(std::move(cp->children[1]));
+			assert(ChildAncestorMayThrow(dep_j.get(), 1, /*base_anc_throwing=*/false));
+		}
+
+		// (b) ConstantNullFolding: WHERE (1/d = 1) AND (all-NULL CASE = 1) folds to FALSE.
+		{
+			auto g = make_throwing_get(1, "cf", 10);
+			auto flt = std::make_unique<LogicalFilter>();
+			auto div_e = std::make_unique<BoundFunctionExpression>("/", div_bf, core::LogicalType::Integer());
+			div_e->children.push_back(std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			div_e->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{1}}, "cf", "d", core::LogicalType::Integer()));
+			auto c1 = MakeBoundComparison(
+				"=", std::move(div_e), std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			c1->bound_fn = eq_bf;
+
+			auto all_null_case = std::make_unique<BoundCaseExpression>(core::LogicalType::Integer());
+			auto wcmp = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "cf", "k", core::LogicalType::Integer()),
+				std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			wcmp->bound_fn = eq_bf;
+			all_null_case->case_checks.push_back(CaseCheck{
+				std::move(wcmp),
+				std::make_unique<BoundConstantExpression>(core::Value::Null(core::LogicalType::Integer()))});
+			all_null_case->else_expr =
+				std::make_unique<BoundConstantExpression>(core::Value::Null(core::LogicalType::Integer()));
+			auto c2 = MakeBoundComparison(
+				"=", std::move(all_null_case), std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			c2->bound_fn = eq_bf;
+
+			flt->expressions.push_back(std::move(c1));
+			flt->expressions.push_back(std::move(c2));
+			flt->children.push_back(std::move(g));
+			FoldConstantNullExpressionsInPlan(flt.get());
+			assert(flt->expressions.size() == 1);
+			assert(IsConstFalseOrNullFilterExpr(flt->expressions[0].get()));
+		}
+
+		// (c) PredicatePropagation: OR branch envelope extracted even after throwing first conjunct.
+		{
+			auto g1 = make_throwing_get(1, "p1", 100);
+			auto g2 = make_throwing_get(2, "p2", 100);
+			auto cp = std::make_unique<LogicalCrossProduct>();
+			cp->children.push_back(std::move(g1));
+			cp->children.push_back(std::move(g2));
+
+			auto make_branch = [&](int target_k) {
+				auto b_and = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
+				b_and->return_type = core::LogicalType::Boolean();
+				auto div_e = std::make_unique<BoundFunctionExpression>("/", div_bf, core::LogicalType::Integer());
+				div_e->children.push_back(std::make_unique<BoundConstantExpression>(core::Value::Integer(10)));
+				div_e->children.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{2}, ProjectionIndex{1}}, "p2", "d", core::LogicalType::Integer()));
+				auto throw_c = MakeBoundComparison(
+					"=", std::move(div_e), std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+				throw_c->bound_fn = eq_bf;
+				auto env_c = MakeBoundComparison(
+					"=",
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "p1", "k", core::LogicalType::Integer()),
+					std::make_unique<BoundConstantExpression>(core::Value::Integer(target_k)));
+				env_c->bound_fn = eq_bf;
+				b_and->children.push_back(std::move(throw_c));
+				b_and->children.push_back(std::move(env_c));
+				return b_and;
+			};
+
+			auto top_or = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
+			top_or->return_type = core::LogicalType::Boolean();
+			top_or->children.push_back(make_branch(10));
+			top_or->children.push_back(make_branch(20));
+			auto flt = std::make_unique<LogicalFilter>();
+			flt->expressions.push_back(std::move(top_or));
+			flt->children.push_back(std::move(cp));
+
+			PredicatePropagation pp;
+			auto out = pp.Optimize(std::move(flt));
+			const auto *pushed_g1 = static_cast<const LogicalGet *>(out->children[0]->children[0].get());
+			assert(!pushed_g1->filters.empty());
+		}
+
+		// (d) SimplifySemiAntiMarkJoinNode strips LIMIT NULL beneath throwing RHS projection.
+		{
+			auto lhs = make_throwing_get(1, "sl", 10);
+			auto rhs = make_throwing_get(2, "sr", 10);
+			auto lim = std::make_unique<LogicalLimit>();
+			lim->limit_count = std::make_unique<BoundConstantExpression>(
+				core::Value::Null(core::LogicalType::Bigint()));
+			lim->children.push_back(std::move(rhs));
+			auto rproj = std::make_unique<LogicalProjection>(TableIndex{3});
+			auto div_e = std::make_unique<BoundFunctionExpression>("/", div_bf, core::LogicalType::Integer());
+			div_e->children.push_back(std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+			div_e->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{2}, ProjectionIndex{1}}, "sr", "d", core::LogicalType::Integer()));
+			rproj->expressions.push_back(std::move(div_e));
+			rproj->output_names = {"x"};
+			rproj->children.push_back(std::move(lim));
+
+			std::unique_ptr<LogicalOperator> semi = std::make_unique<LogicalComparisonJoin>(JOIN_SEMI);
+			semi->children.push_back(std::move(lhs));
+			semi->children.push_back(std::move(rproj));
+			assert(SimplifySemiAntiMarkJoinNode(semi));
+			assert(semi->children[1]->children[0]->type == LogicalOperatorType::LOGICAL_GET);
+		}
 	}
 }
 

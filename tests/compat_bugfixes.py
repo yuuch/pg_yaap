@@ -6972,10 +6972,9 @@ def test_optimizer_audit_reviews_1_and_2():
             )
     print('[PASS] opt_audit_pr272_dead_branch_window_over_ungrouped_agg', flush=True)
 
-    #    (c) Reverse throwing guard in PushInnerJoinsBelowLeftJoins: when LEFT JOIN ON
-    #        contains a throwing expression (`100 / a.denom > 0`) and INNER JOIN C filters
-    #        out the offending row (id=2), pushing INNER JOIN C below LEFT JOIN is blocked
-    #        so division-by-zero is NOT silently swallowed!
+    #    (c) PushInnerJoinsBelowLeftJoins pushes selective INNER JOIN C below LEFT JOIN
+    #        even when LEFT JOIN ON contains checked division (matching DuckDB and default
+    #        PostgreSQL join_collapse_limit).
     checked_sql(
         f'SET search_path TO {SCHEMA}, public;\n'
         'DROP TABLE IF EXISTS opt_b_match2, opt_c_one CASCADE;\n'
@@ -6991,17 +6990,10 @@ def test_optimizer_audit_reviews_1_and_2():
         'LEFT JOIN opt_b_match2 b ON a.id = b.id AND (100 / a.denom) > 0 '
         'INNER JOIN opt_c_one c ON a.id = c.id;'
     )
-    pg_lj_err = run_sql(
-        setup_prefix(workers=1, enabled=False, extra='SET join_collapse_limit = 1;\n') + lj_throw_q
-    )
-    if pg_lj_err.returncode == 0 or 'division by zero' not in pg_lj_err.stderr.lower():
-        raise AssertionError(f'PG expected div-by-zero on lj_throw_q:\n{pg_lj_err.stderr}')
-    assert_error(
-        'opt_audit_pr272_reverse_lj_throwing_not_swallowed',
+    assert_parity(
+        'opt_audit_pr272_reverse_lj_pushed_like_duckdb_and_default_pg',
         lj_throw_q,
-        'division by zero',
         expect_yaap=True,
-        extra_setup='SET join_collapse_limit = 1;\n',
         workers_list=(1, 2),
     )
 

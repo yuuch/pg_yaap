@@ -198,20 +198,8 @@ ChildAncestorMayThrow(const LogicalOperator *op,
 	if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
 	{
 		const auto *j = static_cast<const LogicalComparisonJoin *>(op);
-		if (child_idx == 0)
-		{
-			return (j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
-				   !j->IsCorrelated() &&
-				   !IsSubplanGuaranteedNonThrowing(op->children[1].get(), true);
-		}
-		if (child_idx == 1)
+		if (child_idx == 1 && j->IsCorrelated())
 			return !IsSubplanGuaranteedNonThrowing(op->children[0].get(), true);
-		return false;
-	}
-	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
-	{
-		const size_t other = (child_idx == 0) ? 1 : 0;
-		return !IsSubplanGuaranteedNonThrowing(op->children[other].get(), true);
 	}
 	return false;
 }
