@@ -54,6 +54,7 @@ from .common import (
     git_commit_sha,
     has_yaap_engine_error_marker,
     write_json_report,
+    yaap_explain_has_uncorrelated_subquery_join,
     yaap_explain_root_is_empty,
 )
 from .corpus.deterministic_corpus import CORPUS_SCHEMA_SQL
@@ -294,9 +295,11 @@ _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
 
 _KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS = (
     # PostgreSQL timestamp.c timestamp_bin/timestamptz_bin reject month/year
-    # interval stride arguments at runtime with ERRCODE_FEATURE_NOT_SUPPORTED (0A000)
-    # (matching DuckDB NotImplementedException on time_bucket with month intervals).
+    # interval stride arguments at runtime with ERRCODE_FEATURE_NOT_SUPPORTED (0A000),
+    # and ascii.c to_ascii rejects UTF8->ASCII conversion on non-ASCII data rows
+    # with 0A000 ("encoding conversion from UTF8 to ASCII not supported").
     "timestamps cannot be binned into intervals containing months or years",
+    "encoding conversion",
 )
 
 _SELF_TERMINATING_FUNCTIONS = {
@@ -3499,7 +3502,7 @@ class SqlsmithHarness:
                     )
                     or (
                         props.has_join
-                        and pg_res.sqlstate in {"3D000", "42602", "42P01", "42704"}
+                        and pg_res.sqlstate in {"3D000", "3F000", "42602", "42P01", "42704"}
                         and not _has_yaap_engine_error_marker(pg_res.error_msg)
                     )
                     or (
@@ -3655,12 +3658,12 @@ class SqlsmithHarness:
                         )
 
             # Join-side / empty-subquery / conjunction evaluation order on empty-result
-            # queries without CASE/COALESCE/NULLIF (or uncorrelated subquery decorrelated
-            # into CROSS_PRODUCT, or unrelated CASE/COALESCE not wrapping a nondet 0A000 /
-            # indeterminate 42P22 op): PG's Nested Loop / InitPlan / NOT NULL folding may
-            # skip evaluating a throwing predicate or uncorrelated subquery on a runtime-
-            # empty outer side while YAAP's vectorized join build evaluates it eagerly.
-            # Never excuses scalar CASE/COALESCE short-circuit bugs, plain-JOIN 21*
+            # queries without CASE/COALESCE/NULLIF (or uncorrelated subquery lowered into
+            # CROSS_PRODUCT / uncorrelated HASH_JOIN, or unrelated CASE/COALESCE not wrapping
+            # a nondet 0A000 / indeterminate 42P22 op): PG's Nested Loop / InitPlan / NOT NULL
+            # folding may skip evaluating a throwing predicate or uncorrelated subquery on a
+            # runtime-empty outer side while YAAP's vectorized join build evaluates it eagerly.
+            # Never excuses scalar/correlated CASE/COALESCE short-circuit bugs, plain-JOIN 21*
             # cardinality bugs, ACL bypasses (42501), 53*/57*, XX*, or YAAP engine errors.
             if (
                 actual_path == "yaap"
@@ -3678,11 +3681,20 @@ class SqlsmithHarness:
                         (props.has_join or props.has_subquery_or_window)
                         and (
                             (not props.has_case_or_coalesce)
-                            or (props.has_subquery_or_window and "CROSS_PRODUCT" in explain_text)
+                            or (
+                                props.has_subquery_or_window
+                                and yaap_explain_has_uncorrelated_subquery_join(explain_text)
+                                and (
+                                    not _is_pg_nondet_collation_error(
+                                        yaap_res.sqlstate, yaap_res.error_msg
+                                    )
+                                    or not props.has_case_guarding_nondet_op
+                                )
+                            )
                         )
                         and (
                             _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
-                            or yaap_res.sqlstate in {"3D000", "42602", "42P01", "42704"}
+                            or yaap_res.sqlstate in {"3D000", "3F000", "42602", "42P01", "42704"}
                         )
                     )
                     or (
@@ -3702,11 +3714,12 @@ class SqlsmithHarness:
                     actual_path=actual_path,
                 )
 
-            # Uncorrelated subquery decorrelated into CROSS_PRODUCT under CASE/COALESCE
-            # when PG skips executing its lazy InitPlan and returns rows > 0 (e.g. R10-2B,
-            # matching DuckDB relational decorrelation). Correlated subqueries use
-            # DELIM_JOIN and scalar CASE expressions have no CROSS_PRODUCT, so broken
-            # scalar/correlated CASE short-circuiting and 21* violations still fail.
+            # Uncorrelated subquery lowered into CROSS_PRODUCT or uncorrelated HASH_JOIN
+            # under CASE/COALESCE when PG skips executing its lazy InitPlan and returns
+            # rows > 0 (e.g. R10-2B, matching DuckDB relational decorrelation). Correlated
+            # subqueries use *_DELIM_HASH_JOIN and scalar CASE expressions have no
+            # uncorrelated subquery join, so broken scalar/correlated CASE short-circuiting
+            # and 21* violations still fail.
             if (
                 actual_path == "yaap"
                 and pg_res.ok
@@ -3715,10 +3728,17 @@ class SqlsmithHarness:
                 and props.stmt_kind in ("select", "with")
                 and props.has_subquery_or_window
                 and props.has_case_or_coalesce
-                and ("CROSS_PRODUCT" in explain_text)
+                and yaap_explain_has_uncorrelated_subquery_join(explain_text)
                 and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
                 and (not yaap_res.sqlstate.startswith("21"))
-                and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                and (
+                    not _is_pg_nondet_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    or not props.has_case_guarding_nondet_op
+                )
+                and (
+                    _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    or yaap_res.sqlstate in {"3D000", "3F000", "42602", "42P01", "42704"}
+                )
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,

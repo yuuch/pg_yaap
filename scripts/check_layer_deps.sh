@@ -730,10 +730,16 @@ check_zero_matches \
   src/core/ src/optimizer/ src/executor/
 
 check_zero_matches \
-  "SingleJoinPlacement must remain a pure relational-algebra placement rule (no LogicalDummyScan gate synthesis or TableIndex allocation; use OnetimeGateExtraction)" \
+  "SingleJoinPlacement must remain a pure relational-algebra placement rule (no LogicalDummyScan gate synthesis or TableIndex allocation)" \
   '(\bLogicalDummyScan\b|\bnext_table_index\b|\bAllocTableIndex\b)' \
   src/optimizer/rules/subquery/single_join_placement.hpp \
   src/optimizer/rules/subquery/single_join_placement.cpp
+
+check_zero_matches \
+  "Retired OnetimeGateExtraction and LogicalDummyScan gate special-casing must not be reintroduced" \
+  '\b(OnetimeGateExtraction|IsDummyRootedGateSubtree|IsPhysicalDummyGateSubtree)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
 
 check_zero_matches \
   "optimizer_registry.h C ABI must use typed uint64 plan_id handles instead of raw void* OptimizerPlanBundle pointers" \

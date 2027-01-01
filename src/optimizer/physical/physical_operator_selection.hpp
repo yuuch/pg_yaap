@@ -6,6 +6,7 @@
 
 namespace yaap {
 
+bool IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept;
 bool ChooseCrossProductBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) noexcept;
 void FinalizePhysicalHashJoinExecMode(PhysicalHashJoin &join,
                                       bool has_right_output_hint = false,

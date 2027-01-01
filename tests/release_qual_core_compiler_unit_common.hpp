@@ -87,7 +87,6 @@
 #include "optimizer/rules/predicate/empty_result_pullup.hpp"
 #include "optimizer/rules/projection/empty_projection_elimination.hpp"
 #include "optimizer/rules/simplification/constant_simplification.hpp"
-#include "optimizer/rules/subquery/onetime_gate_extraction.hpp"
 #include "optimizer/rules/subquery/single_join_placement.hpp"
 #include "optimizer/rules/predicate/filter_pushdown.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"

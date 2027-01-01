@@ -8,12 +8,6 @@
 namespace yaap {
 
 /*
- * Shared physical-plan one-time-gate predicates consumed across optimizer
- * physical planning and executor pipeline lowering.
- */
-bool IsPhysicalDummyGateSubtree(const PhysicalOperator *op) noexcept;
-
-/*
  * Validates physical plan structural invariants:
  *  - ValidatePhysicalPlan: rejects unlowered / un-decorrelated query shapes
  *    (surviving BOUND_SUBQUERY, BOUND_BINDER_DEFERRED, sublink BOUND_PARAM,

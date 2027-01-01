@@ -29,21 +29,6 @@ IsReorderableJoinNode(LogicalOperator *op)
 		return false;
 	}
 	if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
-		if (op->children.size() == 2 && op->children[0] && op->children[1]) {
-			const bool c0_gated = IsDummyRootedGateSubtree(
-				op->children[0].get(), /*include_row_gates_and_joins=*/true);
-			const bool c1_gated = IsDummyRootedGateSubtree(
-				op->children[1].get(), /*include_row_gates_and_joins=*/true);
-			if (c0_gated || c1_gated) {
-				const bool c0_throws = !IsSubplanGuaranteedNonThrowing(
-					op->children[0].get(), /*allow_single_join_if_at_most_one=*/false, true);
-				const bool c1_throws = !IsSubplanGuaranteedNonThrowing(
-					op->children[1].get(), /*allow_single_join_if_at_most_one=*/false, true);
-				if (c0_throws || c1_throws) {
-					return false;
-				}
-			}
-		}
 		return true;
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {

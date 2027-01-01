@@ -1366,8 +1366,8 @@ TestOptimizerAuditReviews1And2Remediation()
 	/* 6. PR #272 Self-Review Follow-Ups:
 	 *    (a) PushInnerJoinsBelowLeftJoins pushes selective INNER JOIN C below LEFT JOIN
 	 *        even when LEFT JOIN ON contains checked division (matching DuckDB & default PG);
-	 *    (b) CommonSubplanElimination must NOT hoist even non-throwing join/agg subtrees out
-	 *        from underneath `is_onetime_gate` projections;
+	 *    (b) CommonSubplanElimination must NOT hoist throwing join/agg subtrees out
+	 *        from underneath conditionally executed cross-product branches;
 	 *    (c) ValidatePhysicalPlanBindings rejects out-of-scope CTE_SCAN and unbound DELIM_SCAN. */
 	{
 		/* (a) Selective INNER JOIN C pushes below LEFT JOIN despite throwing LEFT JOIN ON */
@@ -1433,7 +1433,7 @@ TestOptimizerAuditReviews1And2Remediation()
 				   yaap::JOIN_INNER);
 
 		/* (b) CSE shares non-throwing agg subtrees freely while refusing to hoist
-		 *     throwing subtrees out of a LogicalDummyScan-gated CROSS_PRODUCT. */
+		 *     throwing subtrees out of a potentially empty CROSS_PRODUCT sibling. */
 		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
 			"count", {}, true, LogicalType::Bigint());
 		auto build_gated_agg_branch = [&](size_t base_tid, bool throwing_group) {
@@ -1464,12 +1464,11 @@ TestOptimizerAuditReviews1And2Remediation()
 			agg->estimated_cardinality = 100;
 			agg->children.push_back(std::move(g));
 
-			auto dummy_gate = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{base_tid + 4});
-			dummy_gate->estimated_cardinality = 1;
+			auto cond_sibling = make_int_get(base_tid + 4, "cond_gate", 1, /*ncols=*/1);
 			auto gated_cp = std::make_unique<yaap::LogicalCrossProduct>();
 			gated_cp->estimated_cardinality = 100;
 			gated_cp->children.push_back(std::move(agg));
-			gated_cp->children.push_back(std::move(dummy_gate));
+			gated_cp->children.push_back(std::move(cond_sibling));
 			auto gate_proj = std::make_unique<yaap::LogicalProjection>(
 				yaap::TableIndex{base_tid + 3});
 			gate_proj->output_names = {"c0"};

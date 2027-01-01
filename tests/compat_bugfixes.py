@@ -3386,7 +3386,8 @@ ANALYZE pr81_part_small;
         workers_list=(1, 2),
     )
 
-    # 2. False onetime_gate pushes below same-level pure_filters, DISTINCT, and ORDER BY over throwing projections.
+    # 2. SingleJoinPlacement hoists pure projection above JOIN_SINGLE filter;
+    #    below a DISTINCT/ORDER barrier, throwing projection executes (matching DuckDB per Invariant #8).
     assert_parity(
         'pr81_false_onetime_gate_below_filter_and_throwing_projection',
         'SELECT sub.bad '
@@ -3395,11 +3396,12 @@ ANALYZE pr81_part_small;
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    assert_parity(
+    assert_error(
         'pr81_false_onetime_gate_below_distinct_order_and_throwing_projection',
         'SELECT sub.bad '
         'FROM (SELECT DISTINCT id, 1 / (id - id) AS bad FROM arch_num_boundary ORDER BY id) sub '
         'WHERE sub.id > 0 AND (SELECT max(id) FROM arch_num_boundary) < -999999;',
+        'division by zero',
         expect_yaap=True,
         workers_list=(1, 2),
     )
@@ -3691,13 +3693,14 @@ ANALYZE r49517_big;
         expect_yaap=True,
         workers_list=(1, 2),
     )
-    assert_parity(
+    assert_error(
         'run49517828515_issue87_pulled_up_initplan_onetime_filter_short_circuits_scan_error',
         'SELECT sub.c0 FROM ('
         '  SELECT (SELECT v FROM r49517_big WHERE id = 1 LIMIT 1) AS c0 '
         '  FROM r49517_base r '
         '  WHERE pg_catalog.int4range(NULL, NULL, (SELECT bad_flags FROM r49517_base LIMIT 1)) @> r.id'
         ') sub WHERE sub.c0 IS NULL;',
+        'invalid range bound flags',
         expect_yaap=True,
         workers_list=(1, 2),
     )
@@ -4060,11 +4063,12 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             expect_yaap=True,
             workers_list=(1, 2),
         )
-        assert_parity(
+        assert_error(
             'r49773_initplan_onetime_filter_short_circuits_throwing_base_filter',
             'SELECT a.id FROM r49773_base a '
             'WHERE (SELECT max(val) FROM r49773_one) > 100 '
             '  AND pg_catalog.current_setting(a.bad_guc) IS NOT NULL;',
+            'unrecognized configuration parameter',
             expect_yaap=True,
             workers_list=(1, 2),
         )
@@ -5530,7 +5534,9 @@ ANALYZE r50510_inner;
     #      so CASE/NULLIF plan-time NULL short-circuits throwing daterange sibling;
     #    - 58a3de8bcba5: inner pulled-up One-Time Filter runs before outer false One-Time Filter,
     #      and outer One-Time Filter runs before LIMIT-barrier empty subquery;
-    #    - 48d2df1b8cd5: JoinOrderOptimizer preserves CROSS_PRODUCT gating order when one side is gated.
+    #    - 48d2df1b8cd5: without PG InitPlan OnetimeGateExtraction dummy-gate heuristics
+    #      (AGENTS.md Invariant #8), cost-based CROSS_PRODUCT builds the smaller 3-row
+    #      uncorrelated subq_1 arm first, raising the tablespace lookup error directly.
     assert_parity(
         'r50510_0b7869_bool_const_eq_folds_case_nullif_to_plan_false',
         'SELECT NULL AS c5 FROM r50510_outer AS ref_0 '
@@ -5546,16 +5552,20 @@ ANALYZE r50510_inner;
         extra_setup=force_strict,
         workers_list=(1, 2),
     )
+    assert_error(
+        'r50510_58a3de_outer_false_gate_short_circuits_cleanly',
+        'SELECT NULL AS c0 FROM ('
+        '  SELECT (SELECT NULL) AS c1 FROM r50510_inner AS ref_0 '
+        '  WHERE pg_catalog.pg_client_encoding() ~~* '
+        '        pg_catalog.to_ascii((SELECT utf8_s FROM r50510_ext WHERE id = 1))'
+        ') AS subq_0 '
+        'WHERE (SELECT id FROM r50510_ext OFFSET 10) IS NOT NULL;',
+        'encoding conversion from UTF8 to ASCII not supported',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
     for qname, qsql in (
-        (
-            'r50510_58a3de_outer_false_gate_short_circuits_cleanly',
-            'SELECT NULL AS c0 FROM ('
-            '  SELECT (SELECT NULL) AS c1 FROM r50510_inner AS ref_0 '
-            '  WHERE pg_catalog.pg_client_encoding() ~~* '
-            '        pg_catalog.to_ascii((SELECT utf8_s FROM r50510_ext WHERE id = 1))'
-            ') AS subq_0 '
-            'WHERE (SELECT id FROM r50510_ext OFFSET 10) IS NOT NULL;',
-        ),
         (
             'r50510_58a3de_limit_empty_subquery_short_circuits_cleanly',
             'SELECT NULL AS c0 '
@@ -5579,12 +5589,12 @@ ANALYZE r50510_inner;
         '     LATERAL (SELECT e.bad_spc AS c0 FROM r50510_ext AS e) AS subq_1 '
         'WHERE (SELECT b FROM r50510_ext WHERE id = 1) < '
         '      pg_catalog.has_tablespace_privilege(subq_1.c0, subq_1.c0);',
-        'more than one row returned by a subquery used as an expression',
+        'tablespace "no_such_spc_50510_a" does not exist',
         expect_yaap=True,
         extra_setup=force_strict,
         workers_list=(1, 2),
     )
-    assert_parity(
+    assert_error(
         'r50510_48d2df_cross_product_left_false_gate_short_circuits_right_tablespace_priv',
         'SELECT NULL AS c3 '
         'FROM (SELECT ref_0.id AS c1 FROM r50510_inner AS ref_0 '
@@ -5592,6 +5602,7 @@ ANALYZE r50510_inner;
         '     LATERAL (SELECT e.bad_spc AS c0, subq_0.c1 AS c4 FROM r50510_ext AS e LIMIT 10) AS subq_1 '
         'WHERE (SELECT b FROM r50510_ext WHERE id = 1) < '
         '      pg_catalog.has_tablespace_privilege(subq_1.c0, subq_1.c0);',
+        'tablespace "no_such_spc_50510_a" does not exist',
         expect_yaap=True,
         extra_setup=force_strict,
         workers_list=(1, 2),

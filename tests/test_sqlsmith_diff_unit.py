@@ -3055,6 +3055,221 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
             BUG_ERROR_MISMATCH,
         )
 
+    def test_pr348_retire_onetime_gate_oracle_sync(self) -> None:
+        from tests.release_qualification.common import (
+            QueryOutcome,
+            STATUS_YAAP_ERROR_MISMATCH,
+            STATUS_YAAP_PASS,
+            yaap_explain_has_uncorrelated_subquery_join,
+        )
+        from tests.release_qualification.diff_runner import DiffCase, run_diff_case
+
+        # 1. Physical EXPLAIN detector distinguishes uncorrelated subquery joins
+        #    (CROSS_PRODUCT, uncorrelated SINGLE/MARK/SEMI/ANTI, conditionless broadcast INNER)
+        #    from correlated *_DELIM_HASH_JOIN and keyed INNER joins.
+        for pos_exp in (
+            "`- CROSS_PRODUCT [rows=1, cols=2, build=left]",
+            "`- HASH_JOIN [rows=8, cols=2, type=SINGLE, build=right]",
+            "|- HASH_JOIN [rows=8, cols=2, type=MARK, build=right]",
+            "|- HASH_JOIN [rows=8, cols=1, type=SEMI, build=right, output=probe]",
+            "`- HASH_JOIN [rows=1, cols=2, type=INNER, build=right]",
+        ):
+            self.assertTrue(yaap_explain_has_uncorrelated_subquery_join(pos_exp), pos_exp)
+
+        for neg_exp in (
+            "`- LEFT_DELIM_HASH_JOIN [rows=8, cols=2, type=SINGLE, build=right, conds=1, corr=1]",
+            "`- RIGHT_DELIM_HASH_JOIN [rows=8, cols=1, type=RIGHT_SEMI, build=left, output=build, conds=1, corr=1]",
+            "`- HASH_JOIN [rows=8, cols=2, type=SINGLE, build=right, dependent=true]",
+            "`- HASH_JOIN [rows=8, cols=2, type=INNER, build=right, conds=1]",
+            "PROJECTION [rows=8, cols=1, exprs=1]\n`- TABLE_SCAN [rows=8, cols=1, table=one_t]",
+        ):
+            self.assertFalse(yaap_explain_has_uncorrelated_subquery_join(neg_exp), neg_exp)
+
+        # 2. Exact r50510_58a3de_outer_false_gate_short_circuits_cleanly shape:
+        #    PG short-circuits outer empty InitPlan (0 rows) while YAAP evaluates
+        #    inner uncorrelated subquery raising 0A000 encoding conversion or 3F000.
+        sql_58a3de = (
+            "SELECT NULL AS c0 FROM ("
+            "  SELECT (SELECT NULL) AS c1 FROM rq.one_t AS ref_0 "
+            "  WHERE pg_catalog.pg_client_encoding() ~~* "
+            "        pg_catalog.to_ascii((SELECT txt FROM rq.one_t WHERE id = 1))"
+            ") AS subq_0 "
+            "WHERE (SELECT id FROM rq.one_t OFFSET 10) IS NOT NULL"
+        )
+        for yaap_err in (
+            SessionResult(
+                ok=False,
+                sqlstate="0A000",
+                error_msg="encoding conversion from UTF8 to ASCII not supported",
+            ),
+            SessionResult(
+                ok=False,
+                sqlstate="3F000",
+                error_msg='schema "no_such" does not exist',
+            ),
+        ):
+            h_58 = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=[]),
+                yaap_res=yaap_err,
+            )
+            self.assertEqual(
+                h_58.evaluate_statement(
+                    sql_58a3de, analyze_sql_determinism(sql_58a3de), recover_on_crash=False
+                ).category,
+                STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                yaap_err.sqlstate,
+            )
+
+        # Generic 0A000 ("feature not supported") must STILL report BUG_ERROR_MISMATCH.
+        h_58_gen = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="0A000", error_msg="feature not supported"),
+        )
+        self.assertEqual(
+            h_58_gen.evaluate_statement(
+                sql_58a3de, analyze_sql_determinism(sql_58a3de), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # 3. Uncorrelated HASH_JOIN [type=SINGLE] under CASE/COALESCE skips cleanly
+        #    (both 0-row and >0-row PG results), while correlated LEFT_DELIM_HASH_JOIN,
+        #    21000 cardinality violations under CASE, and CASE guarding nondet 0A000 STILL fail!
+        sql_uncorr_case = (
+            "SELECT CASE WHEN a.id < 0 THEN (SELECT pg_catalog.to_ascii(b.txt) FROM rq.one_t b WHERE b.id = 1) "
+            "ELSE 'ok' END FROM rq.one_t a"
+        )
+        uncorr_single_exp = [
+            ("Planner: YAAP optimizer",),
+            ("YAAP Physical Plan:",),
+            ("PROJECTION [rows=1, cols=1, exprs=1]",),
+            ("`- HASH_JOIN [rows=1, cols=2, type=SINGLE, build=right]",),
+        ]
+        corr_single_exp = [
+            ("Planner: YAAP optimizer",),
+            ("YAAP Physical Plan:",),
+            ("PROJECTION [rows=1, cols=1, exprs=1]",),
+            ("`- LEFT_DELIM_HASH_JOIN [rows=1, cols=2, type=SINGLE, build=right, conds=1, corr=1]",),
+        ]
+        for pg_rows in ([], [("ok",)]):
+            for code, msg in (
+                ("22012", "division by zero"),
+                ("0A000", "encoding conversion from UTF8 to ASCII not supported"),
+                ("3F000", 'schema "no_such" does not exist'),
+                ("42704", 'tablespace "no_such_spc" does not exist'),
+            ):
+                h_uc = self._make_harness(
+                    pg_res=SessionResult(ok=True, rows=pg_rows),
+                    yaap_res=SessionResult(ok=False, sqlstate=code, error_msg=msg),
+                    yaap_exp_rows=uncorr_single_exp,
+                )
+                self.assertEqual(
+                    h_uc.evaluate_statement(
+                        sql_uncorr_case, analyze_sql_determinism(sql_uncorr_case), recover_on_crash=False
+                    ).category,
+                    STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+                    f"pg_rows={pg_rows} code={code}",
+                )
+
+            # Correlated LEFT_DELIM_HASH_JOIN with broken CASE short-circuit MUST fail!
+            h_corr_fail = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=pg_rows),
+                yaap_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+                yaap_exp_rows=corr_single_exp,
+            )
+            self.assertEqual(
+                h_corr_fail.evaluate_statement(
+                    sql_uncorr_case, analyze_sql_determinism(sql_uncorr_case), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+            )
+
+            # 21000 cardinality violation inside dead CASE branch MUST STILL fail!
+            h_21_fail = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=pg_rows),
+                yaap_res=SessionResult(
+                    ok=False,
+                    sqlstate="21000",
+                    error_msg="more than one row returned by a subquery used as an expression",
+                ),
+                yaap_exp_rows=uncorr_single_exp,
+            )
+            self.assertEqual(
+                h_21_fail.evaluate_statement(
+                    sql_uncorr_case, analyze_sql_determinism(sql_uncorr_case), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+            )
+
+        # Guarded nondeterministic collation op inside dead CASE branch MUST STILL fail
+        # even if the query also has an uncorrelated HASH_JOIN [type=SINGLE]!
+        sql_guarded_nondet = (
+            "SELECT CASE WHEN false THEN a.s_ci ~~* a.s_ci ELSE (SELECT TRUE FROM rq.one_t WHERE id = 1) END "
+            "FROM rq.collation_nondet_t a"
+        )
+        for pg_rows_gn in ([], [("t",)]):
+            h_gn_fail = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=pg_rows_gn),
+                yaap_res=SessionResult(
+                    ok=False,
+                    sqlstate="0A000",
+                    error_msg="nondeterministic collations are not supported for ILIKE",
+                ),
+                yaap_exp_rows=uncorr_single_exp,
+            )
+            self.assertEqual(
+                h_gn_fail.evaluate_statement(
+                    sql_guarded_nondet, analyze_sql_determinism(sql_guarded_nondet), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+            )
+
+        # 4. diff_runner parity on uncorrelated HASH_JOIN [type=SINGLE] vs correlated LEFT_DELIM_HASH_JOIN
+        class _MiniDiffCluster:
+            def __init__(self, pg_out: QueryOutcome, yaap_out: QueryOutcome, exp_txt: str) -> None:
+                self.pg_out = pg_out
+                self.yaap_out = yaap_out
+                self.exp_txt = exp_txt
+
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+            @staticmethod
+            def read_log_tail(_n: int = 80) -> str:
+                return ""
+
+            def fetch_query(self, _sql: str, gucs: Optional[dict[str, str]] = None, **_kw) -> QueryOutcome:
+                return self.pg_out if (gucs and gucs.get("pg_yaap.enabled") == "off") else self.yaap_out
+
+            def explain_query(self, _sql: str, gucs: Optional[dict[str, str]] = None, **_kw) -> tuple[bool, str, bool]:
+                if gucs and gucs.get("pg_yaap.enabled") == "off":
+                    return True, "Seq Scan", False
+                return True, self.exp_txt, True
+
+        dc_uncorr = _MiniDiffCluster(
+            pg_out=QueryOutcome(ok=True, rows=[("ok",)]),
+            yaap_out=QueryOutcome(
+                ok=False,
+                stderr="ERROR: encoding conversion from UTF8 to ASCII not supported",
+                sqlstate="0A000",
+            ),
+            exp_txt="\n".join(r[0] for r in uncorr_single_exp),
+        )
+        self.assertEqual(
+            run_diff_case(dc_uncorr, DiffCase("pr348_u", "cat", sql_uncorr_case)).status,  # type: ignore[arg-type]
+            STATUS_YAAP_PASS,
+        )
+        dc_corr = _MiniDiffCluster(
+            pg_out=QueryOutcome(ok=True, rows=[("ok",)]),
+            yaap_out=QueryOutcome(ok=False, stderr="ERROR: division by zero", sqlstate="22012"),
+            exp_txt="\n".join(r[0] for r in corr_single_exp),
+        )
+        self.assertEqual(
+            run_diff_case(dc_corr, DiffCase("pr348_c", "cat", sql_uncorr_case)).status,  # type: ignore[arg-type]
+            STATUS_YAAP_ERROR_MISMATCH,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
