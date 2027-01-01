@@ -40,7 +40,7 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 	YAAP_ASSERT(row_width > 0);
 	YAAP_ASSERT(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
 
-	std::memset(tdc, 0, offsetof(TupleDataCollection, rows));
+	std::memset(static_cast<void *>(tdc), 0, offsetof(TupleDataCollection, rows));
 	tdc->row_width    = row_width;
 	tdc->row_capacity = row_capacity;
 	tdc->layout_dp    = layout_dp;

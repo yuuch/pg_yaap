@@ -162,8 +162,7 @@ struct TestArena {
         ptr += YaapAlignToMax(sizeof(PipelineSharedControl));
         queue = DsmTaskQueue::InitInPlace(ptr, queue_cap, static_cast<uint32_t>(num_workers));
         ptr += YaapAlignToMax(qbytes);
-        mock = reinterpret_cast<SharedMockState *>(ptr);
-        std::memset(mock, 0, sizeof(SharedMockState));
+        mock = new (ptr) SharedMockState{};
         ptr += YaapAlignToMax(sizeof(SharedMockState));
         g_dsa_base = ptr;
         auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
