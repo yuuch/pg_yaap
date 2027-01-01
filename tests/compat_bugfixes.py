@@ -7696,12 +7696,12 @@ ANALYZE pr323_t;
             workers_list=(1, 2),
         )
         assert_parity(
-            f'pr323_varnumeric_window_sum_delegates_{num_mode}',
+            f'pr323_varnumeric_window_sum_{num_mode}',
             f"SELECT id, (SUM(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text "
             f"FROM pr323_t ORDER BY id;",
-            expect_yaap=False,
+            expect_yaap=True,
             extra_setup=mode_setup,
-            workers_list=(1,),
+            workers_list=(1, 2),
         )
 
     # 2. Constant 128-bit DECIMAL overflow in bounded mode delegates cleanly to PG
