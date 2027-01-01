@@ -393,6 +393,7 @@ jobs:
           ./sqlsmith-bundle/sqlsmith --version
           mkdir -p /tmp/sqlsmith_cores
           sudo sysctl -w kernel.core_pattern="/tmp/sqlsmith_cores/core.%e.%p.%t" || true
+          sudo sysctl -w kernel.yama.ptrace_scope=0 || true
           ulimit -c unlimited
 
           DURATION_MIN="${{ inputs.duration_minutes || '270' }}"
