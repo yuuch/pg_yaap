@@ -20,4 +20,12 @@ std::unique_ptr<Expression> SubstituteBindingsWithExprMap(
 	const std::map<BindingKey, const Expression *> &subst_map,
 	bool &ok);
 
+void ReplaceExpressionBindingsInPlace(
+	std::unique_ptr<Expression> &expression,
+	const std::map<BindingKey, Expression *> &replacements);
+
+void RemapExpressionBindingsInPlace(
+	Expression *expression,
+	const std::map<BindingKey, ColumnBinding> &replacements);
+
 }  // namespace yaap

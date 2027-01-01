@@ -85,7 +85,7 @@ IsIndexScalarOperand(const Expression *expr) noexcept
 		return !static_cast<const BoundConstantExpression *>(expr)->IsNull();
 	}
 	if (expr->type == ExpressionType::BOUND_PARAM) {
-		return static_cast<const BoundParamExpression *>(expr)->IsExtern();
+		return true;
 	}
 	return expr->type == ExpressionType::BOUND_SQL_VALUE;
 }

@@ -100,6 +100,7 @@ struct BinderSharedState {
 	std::unordered_map<size_t, std::vector<BinderExprKey>> output_semantic_keys;
 	std::unordered_map<size_t, std::vector<BinderExprKey>> raw_group_keys;
 	std::unordered_map<size_t, std::vector<BinderExprKey>> raw_aggregate_keys;
+	std::unordered_map<size_t, std::vector<BinderExprKey>> raw_grouping_func_keys;
 	std::unordered_map<size_t, std::vector<WindowSemanticKeys>> window_semantic_keys;
 
 	void RollbackTableIndexesFrom(size_t threshold) noexcept
@@ -116,6 +117,7 @@ struct BinderSharedState {
 		erase_from(output_semantic_keys);
 		erase_from(raw_group_keys);
 		erase_from(raw_aggregate_keys);
+		erase_from(raw_grouping_func_keys);
 		erase_from(window_semantic_keys);
 	}
 };
@@ -197,7 +199,16 @@ private:
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<ActiveRecursiveCteEntry> active_recursive_ctes_;
 	std::vector<::Node *> case_test_arg_stack_;
-	std::vector<std::vector<yaap::core::LogicalType>> sublink_param_types_stack_;
+	struct SublinkParamOutput {
+		yaap::ColumnBinding binding;
+		std::string name;
+		yaap::core::LogicalType logical_type;
+	};
+	struct SublinkParamScope {
+		std::vector<SublinkParamOutput> outputs;
+		std::set<size_t> matched_outputs;
+	};
+	std::vector<SublinkParamScope> sublink_param_stack_;
 	std::shared_ptr<BinderSharedState> shared_state_;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;

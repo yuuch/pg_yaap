@@ -275,7 +275,7 @@ std::unique_ptr<Expression>
 BoundParamExpression::Copy() const
 {
 	return std::make_unique<BoundParamExpression>(
-		param_id, type_tag, typmod, collation_tag, name, return_type, param_kind);
+		param_id, type_tag, typmod, collation_tag, name, return_type);
 }
 
 bool
@@ -284,8 +284,7 @@ BoundParamExpression::Equals(const Expression &other) const
 	if (other.type != ExpressionType::BOUND_PARAM)
 		return false;
 	const auto &o = static_cast<const BoundParamExpression &>(other);
-	return param_kind == o.param_kind &&
-		   param_id == o.param_id &&
+	return param_id == o.param_id &&
 		   type_tag == o.type_tag &&
 		   typmod == o.typmod &&
 		   collation_tag == o.collation_tag &&
@@ -297,7 +296,6 @@ BoundParamExpression::Hash() const
 {
 	uint64_t h = 14695981039346656037ULL;
 	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_PARAM));
-	HashMix(h, static_cast<uint64_t>(param_kind));
 	HashMix(h, static_cast<uint64_t>(param_id));
 	HashMix(h, static_cast<uint64_t>(type_tag));
 	HashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(typmod)));
@@ -598,6 +596,392 @@ BoundCastExpression::Hash() const
 	HashMix(h, HashBoundFunction(bound_fn));
 	HashMix(h, child ? child->Hash() : 0ULL);
 	return h;
+}
+
+namespace {
+
+bool
+EqualsExprInScope(
+	const Expression *a,
+	const Expression *b,
+	std::vector<std::pair<size_t, size_t>> &let_pairs,
+	const std::vector<std::pair<ColumnBinding, ColumnBinding>> *col_pairs)
+{
+	if (a == b)
+		return true;
+	if (a == nullptr || b == nullptr || a->type != b->type)
+		return false;
+	if (let_pairs.empty() && (col_pairs == nullptr || col_pairs->empty()))
+		return a->Equals(*b);
+
+	switch (a->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+		{
+			const auto *ca = static_cast<const BoundColumnRefExpression *>(a);
+			const auto *cb = static_cast<const BoundColumnRefExpression *>(b);
+			for (auto it = let_pairs.rbegin(); it != let_pairs.rend(); ++it)
+			{
+				const bool match_a = (ca->binding.table_index.index == it->first);
+				const bool match_b = (cb->binding.table_index.index == it->second);
+				if (match_a || match_b)
+				{
+					return match_a && match_b &&
+						   ca->binding.column_index.index == cb->binding.column_index.index &&
+						   ca->return_type.ExactEquals(cb->return_type);
+				}
+			}
+			if (col_pairs != nullptr)
+			{
+				for (const auto &cp : *col_pairs)
+				{
+					const bool match_a = (ca->binding == cp.first);
+					const bool match_b = (cb->binding == cp.second);
+					if (match_a || match_b)
+					{
+						return match_a && match_b &&
+							   ca->return_type.ExactEquals(cb->return_type);
+					}
+				}
+			}
+			return ca->Equals(*cb);
+		}
+		case ExpressionType::BOUND_LET:
+		{
+			const auto *la = static_cast<const BoundLetExpression *>(a);
+			const auto *lb = static_cast<const BoundLetExpression *>(b);
+			if (!la->return_type.ExactEquals(lb->return_type) ||
+				la->bindings.size() != lb->bindings.size())
+				return false;
+			for (size_t i = 0; i < la->bindings.size(); ++i)
+			{
+				if (!EqualsExprInScope(la->bindings[i].get(), lb->bindings[i].get(), let_pairs, col_pairs))
+					return false;
+			}
+			let_pairs.emplace_back(la->let_table_index.index, lb->let_table_index.index);
+			const bool body_eq =
+				EqualsExprInScope(la->body.get(), lb->body.get(), let_pairs, col_pairs);
+			let_pairs.pop_back();
+			return body_eq;
+		}
+		case ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fa = static_cast<const BoundFunctionExpression *>(a);
+			const auto *fb = static_cast<const BoundFunctionExpression *>(b);
+			if (fa->function_name != fb->function_name ||
+				fa->winref != fb->winref ||
+				!fa->return_type.ExactEquals(fb->return_type) ||
+				!BoundFunctionsEqual(fa->bound_fn, fb->bound_fn) ||
+				fa->children.size() != fb->children.size() ||
+				!EqualsExprInScope(fa->filter_expr.get(), fb->filter_expr.get(), let_pairs, col_pairs))
+				return false;
+			for (size_t i = 0; i < fa->children.size(); ++i)
+			{
+				if (!EqualsExprInScope(fa->children[i].get(), fb->children[i].get(), let_pairs, col_pairs))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *aa = static_cast<const BoundAggregateExpression *>(a);
+			const auto *ab = static_cast<const BoundAggregateExpression *>(b);
+			if (aa->function_name != ab->function_name ||
+				!aa->bound_agg.Equals(ab->bound_agg) ||
+				aa->is_distinct != ab->is_distinct ||
+				aa->is_ordered_set != ab->is_ordered_set ||
+				aa->distinct_keep_nulls != ab->distinct_keep_nulls ||
+				!aa->return_type.ExactEquals(ab->return_type) ||
+				aa->children.size() != ab->children.size() ||
+				aa->order_by.size() != ab->order_by.size() ||
+				aa->direct_args.size() != ab->direct_args.size() ||
+				!EqualsExprInScope(aa->filter_expr.get(), ab->filter_expr.get(), let_pairs, col_pairs))
+				return false;
+			for (size_t i = 0; i < aa->children.size(); ++i)
+			{
+				if (!EqualsExprInScope(aa->children[i].get(), ab->children[i].get(), let_pairs, col_pairs))
+					return false;
+			}
+			for (size_t i = 0; i < aa->order_by.size(); ++i)
+			{
+				if (aa->order_by[i].ascending != ab->order_by[i].ascending ||
+					aa->order_by[i].nulls_first != ab->order_by[i].nulls_first ||
+					aa->order_by[i].collation_tag != ab->order_by[i].collation_tag ||
+					aa->order_by[i].byte_orderable != ab->order_by[i].byte_orderable ||
+					!EqualsExprInScope(aa->order_by[i].expr.get(), ab->order_by[i].expr.get(), let_pairs, col_pairs))
+					return false;
+			}
+			for (size_t i = 0; i < aa->direct_args.size(); ++i)
+			{
+				if (!EqualsExprInScope(aa->direct_args[i].get(), ab->direct_args[i].get(), let_pairs, col_pairs))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *ca = static_cast<const BoundConjunctionExpression *>(a);
+			const auto *cb = static_cast<const BoundConjunctionExpression *>(b);
+			if (ca->conjunction_kind != cb->conjunction_kind ||
+				!ca->return_type.ExactEquals(cb->return_type) ||
+				ca->children.size() != cb->children.size())
+				return false;
+			for (size_t i = 0; i < ca->children.size(); ++i)
+			{
+				if (!EqualsExprInScope(ca->children[i].get(), cb->children[i].get(), let_pairs, col_pairs))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *ca = static_cast<const BoundCaseExpression *>(a);
+			const auto *cb = static_cast<const BoundCaseExpression *>(b);
+			if (!ca->return_type.ExactEquals(cb->return_type) ||
+				ca->case_checks.size() != cb->case_checks.size())
+				return false;
+			for (size_t i = 0; i < ca->case_checks.size(); ++i)
+			{
+				if (!EqualsExprInScope(
+						ca->case_checks[i].when_expr.get(), cb->case_checks[i].when_expr.get(), let_pairs, col_pairs) ||
+					!EqualsExprInScope(
+						ca->case_checks[i].then_expr.get(), cb->case_checks[i].then_expr.get(), let_pairs, col_pairs))
+					return false;
+			}
+			return EqualsExprInScope(ca->else_expr.get(), cb->else_expr.get(), let_pairs, col_pairs);
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *ca = static_cast<const BoundCastExpression *>(a);
+			const auto *cb = static_cast<const BoundCastExpression *>(b);
+			if (!ca->return_type.ExactEquals(cb->return_type) ||
+				ca->try_cast != cb->try_cast ||
+				!BoundFunctionsEqual(ca->bound_fn, cb->bound_fn))
+				return false;
+			return EqualsExprInScope(ca->child.get(), cb->child.get(), let_pairs, col_pairs);
+		}
+		default:
+			return a->Equals(*b);
+	}
+}
+
+uint64_t
+HashExprInScope(
+	const Expression *expr,
+	std::vector<size_t> &let_stack,
+	const std::vector<ColumnBinding> *bound_cols) noexcept
+{
+	if (expr == nullptr)
+		return 0ULL;
+	if (let_stack.empty() && (bound_cols == nullptr || bound_cols->empty()))
+		return expr->Hash();
+
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+		{
+			const auto *col = static_cast<const BoundColumnRefExpression *>(expr);
+			for (size_t depth = 0; depth < let_stack.size(); ++depth)
+			{
+				if (col->binding.table_index.index == let_stack[let_stack.size() - 1 - depth])
+				{
+					uint64_t h = 14695981039346656037ULL;
+					HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_COLUMN_REF));
+					HashMix(h, 0x4c45545f53434f50ULL);
+					HashMix(h, static_cast<uint64_t>(depth));
+					HashMix(h, static_cast<uint64_t>(col->binding.column_index.index));
+					HashLogicalType(h, col->return_type);
+					return h;
+				}
+			}
+			if (bound_cols != nullptr)
+			{
+				for (size_t idx = 0; idx < bound_cols->size(); ++idx)
+				{
+					if (col->binding == (*bound_cols)[idx])
+					{
+						uint64_t h = 14695981039346656037ULL;
+						HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_COLUMN_REF));
+						HashMix(h, 0x535542515f4f5554ULL);
+						HashMix(h, static_cast<uint64_t>(idx));
+						HashLogicalType(h, col->return_type);
+						return h;
+					}
+				}
+			}
+			return col->Hash();
+		}
+		case ExpressionType::BOUND_LET:
+		{
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_LET));
+			HashLogicalType(h, let->return_type);
+			HashMix(h, static_cast<uint64_t>(let->bindings.size()));
+			for (const auto &b : let->bindings)
+				HashMix(h, HashExprInScope(b.get(), let_stack, bound_cols));
+			let_stack.push_back(let->let_table_index.index);
+			HashMix(h, HashExprInScope(let->body.get(), let_stack, bound_cols));
+			let_stack.pop_back();
+			return h;
+		}
+		case ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_FUNCTION));
+			HashString(h, fn->function_name);
+			HashMix(h, static_cast<uint64_t>(fn->winref));
+			HashLogicalType(h, fn->return_type);
+			HashMix(h, HashBoundFunction(fn->bound_fn));
+			HashMix(h, static_cast<uint64_t>(fn->children.size()));
+			for (const auto &ch : fn->children)
+				HashMix(h, HashExprInScope(ch.get(), let_stack, bound_cols));
+			HashMix(h, HashExprInScope(fn->filter_expr.get(), let_stack, bound_cols));
+			return h;
+		}
+		case ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_AGGREGATE));
+			HashString(h, agg->function_name);
+			HashMix(h, agg->bound_agg.Hash());
+			HashMix(h, static_cast<uint64_t>(agg->is_distinct ? 1 : 0));
+			HashMix(h, static_cast<uint64_t>(agg->is_ordered_set ? 1 : 0));
+			HashMix(h, static_cast<uint64_t>(agg->distinct_keep_nulls ? 1 : 0));
+			HashLogicalType(h, agg->return_type);
+			HashMix(h, static_cast<uint64_t>(agg->children.size()));
+			for (const auto &ch : agg->children)
+				HashMix(h, HashExprInScope(ch.get(), let_stack, bound_cols));
+			HashMix(h, HashExprInScope(agg->filter_expr.get(), let_stack, bound_cols));
+			HashMix(h, static_cast<uint64_t>(agg->order_by.size()));
+			for (const auto &ok : agg->order_by)
+			{
+				HashMix(h, HashExprInScope(ok.expr.get(), let_stack, bound_cols));
+				HashMix(h, static_cast<uint64_t>(
+					(ok.ascending ? 1 : 0) | (ok.nulls_first ? 2 : 0) | (ok.byte_orderable ? 4 : 0)));
+				HashMix(h, static_cast<uint64_t>(ok.collation_tag));
+			}
+			HashMix(h, static_cast<uint64_t>(agg->direct_args.size()));
+			for (const auto &da : agg->direct_args)
+				HashMix(h, HashExprInScope(da.get(), let_stack, bound_cols));
+			return h;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CONJUNCTION));
+			HashMix(h, static_cast<uint64_t>(conj->conjunction_kind));
+			HashLogicalType(h, conj->return_type);
+			HashMix(h, static_cast<uint64_t>(conj->children.size()));
+			for (const auto &ch : conj->children)
+				HashMix(h, HashExprInScope(ch.get(), let_stack, bound_cols));
+			return h;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CASE));
+			HashLogicalType(h, c->return_type);
+			HashMix(h, static_cast<uint64_t>(c->case_checks.size()));
+			for (const auto &chk : c->case_checks)
+			{
+				HashMix(h, HashExprInScope(chk.when_expr.get(), let_stack, bound_cols));
+				HashMix(h, HashExprInScope(chk.then_expr.get(), let_stack, bound_cols));
+			}
+			HashMix(h, HashExprInScope(c->else_expr.get(), let_stack, bound_cols));
+			return h;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			uint64_t h = 14695981039346656037ULL;
+			HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CAST));
+			HashLogicalType(h, cast->return_type);
+			HashMix(h, static_cast<uint64_t>(cast->try_cast ? 1 : 0));
+			HashMix(h, HashBoundFunction(cast->bound_fn));
+			HashMix(h, HashExprInScope(cast->child.get(), let_stack, bound_cols));
+			return h;
+		}
+		default:
+			return expr->Hash();
+	}
+}
+
+}  // namespace
+
+std::unique_ptr<Expression>
+BoundLetExpression::Copy() const
+{
+	std::vector<std::unique_ptr<Expression>> copied_bindings;
+	copied_bindings.reserve(bindings.size());
+	for (const auto &b : bindings)
+		copied_bindings.push_back(b ? b->Copy() : nullptr);
+	return std::make_unique<BoundLetExpression>(
+		let_table_index,
+		std::move(copied_bindings),
+		body ? body->Copy() : nullptr,
+		return_type);
+}
+
+bool
+BoundLetExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_LET)
+		return false;
+	const auto &o = static_cast<const BoundLetExpression &>(other);
+	if (!return_type.ExactEquals(o.return_type) ||
+		bindings.size() != o.bindings.size())
+		return false;
+	for (size_t i = 0; i < bindings.size(); ++i)
+	{
+		if ((bindings[i] == nullptr) != (o.bindings[i] == nullptr))
+			return false;
+		if (bindings[i] && !bindings[i]->Equals(*o.bindings[i]))
+			return false;
+	}
+	if ((body == nullptr) != (o.body == nullptr))
+		return false;
+	if (body == nullptr)
+		return true;
+	std::vector<std::pair<size_t, size_t>> let_pairs{{let_table_index.index, o.let_table_index.index}};
+	return EqualsExprInScope(body.get(), o.body.get(), let_pairs, nullptr);
+}
+
+uint64_t
+BoundLetExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_LET));
+	HashLogicalType(h, return_type);
+	HashMix(h, static_cast<uint64_t>(bindings.size()));
+	for (const auto &b : bindings)
+		HashMix(h, b ? b->Hash() : 0ULL);
+	std::vector<size_t> let_stack{let_table_index.index};
+	HashMix(h, HashExprInScope(body.get(), let_stack, nullptr));
+	return h;
+}
+
+bool
+ExpressionsAlphaEqual(
+	const Expression *lhs,
+	const Expression *rhs,
+	const std::vector<std::pair<ColumnBinding, ColumnBinding>> &bound_col_pairs)
+{
+	std::vector<std::pair<size_t, size_t>> let_pairs;
+	return EqualsExprInScope(lhs, rhs, let_pairs, &bound_col_pairs);
+}
+
+uint64_t
+HashExpressionAlpha(
+	const Expression *expr,
+	const std::vector<ColumnBinding> &bound_cols)
+{
+	std::vector<size_t> let_stack;
+	return HashExprInScope(expr, let_stack, &bound_cols);
 }
 
 bool
@@ -1276,6 +1660,14 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 				if (!IsGuaranteedNonThrowingExpr(da.get(), allow_window_ref, allow_single_table_i16_sum_i64))
 					return false;
 			return true;
+		}
+		case yaap::ExpressionType::BOUND_LET:
+		{
+			const auto *let = static_cast<const yaap::BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+				if (!IsGuaranteedNonThrowingExpr(b.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			return IsGuaranteedNonThrowingExpr(let->body.get(), allow_window_ref, allow_single_table_i16_sum_i64);
 		}
 		default:
 			return false;

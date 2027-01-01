@@ -747,6 +747,15 @@ ExprMayThrow(const Expression *expr) noexcept
 			}
 			return false;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+			{
+				if (ExprMayThrow(b.get()))
+					return true;
+			}
+			return ExprMayThrow(let->body.get());
+		}
 		case ExpressionType::BOUND_SUBQUERY:
 			return true;
 		default:
@@ -885,6 +894,15 @@ ExprIsDeterministicForBoolShortCircuit(const Expression *e) noexcept
 					return false;
 			}
 			return ExprIsDeterministicForBoolShortCircuit(fn->filter_expr.get());
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(e);
+			for (const auto &b : let->bindings)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(b.get()))
+					return false;
+			}
+			return ExprIsDeterministicForBoolShortCircuit(let->body.get());
 		}
 		default:
 			return false;

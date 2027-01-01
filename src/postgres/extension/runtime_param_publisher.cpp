@@ -156,8 +156,6 @@ EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
 	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
 	{
 		const auto *p = static_cast<const yaap::BoundParamExpression *>(&expr);
-		if (!p->IsExtern())
-			return false;
 		return EvalBoundParamSpec(
 			p->param_id, p->type_tag, p->typmod, p->collation_tag, p->return_type,
 			queryDesc != nullptr ? queryDesc->params : nullptr,

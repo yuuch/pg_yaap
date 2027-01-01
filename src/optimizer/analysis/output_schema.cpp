@@ -31,6 +31,8 @@ CollectOutputTables(const LogicalOperator *op, std::set<size_t> &table_indexes)
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			table_indexes.insert(agg->group_index.index);
 			table_indexes.insert(agg->aggregate_index.index);
+			if (!agg->grouping_functions.empty())
+				table_indexes.insert(agg->grouping_func_index.index);
 			for (const auto &child : op->children)
 				CollectOutputTables(child.get(), table_indexes);
 			return;
@@ -103,6 +105,8 @@ CollectExposedOutputTables(const LogicalOperator *op, std::set<size_t> &out)
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			out.insert(agg->group_index.index);
 			out.insert(agg->aggregate_index.index);
+			if (!agg->grouping_functions.empty())
+				out.insert(agg->grouping_func_index.index);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION:
@@ -194,7 +198,7 @@ TryCollectLogicalOutputs(const LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
-			out.reserve(agg->groups.size() + agg->expressions.size());
+			out.reserve(agg->groups.size() + agg->expressions.size() + agg->grouping_functions.size());
 			for (size_t i = 0; i < agg->groups.size(); ++i)
 			{
 				LogicalOutputColumn d;
@@ -217,6 +221,14 @@ TryCollectLogicalOutputs(const LogicalOperator *op,
 				d.type = agg->expressions[i]
 					? agg->expressions[i]->return_type
 					: core::LogicalType::Invalid();
+				out.push_back(std::move(d));
+			}
+			for (size_t i = 0; i < agg->grouping_functions.size(); ++i)
+			{
+				LogicalOutputColumn d;
+				d.binding = ColumnBinding{agg->grouping_func_index, ProjectionIndex{i}};
+				d.name = "grouping" + std::to_string(i + 1);
+				d.type = core::LogicalType::Integer();
 				out.push_back(std::move(d));
 			}
 			return !out.empty();
@@ -535,6 +547,77 @@ TryExtractBranchOutputs(const LogicalOperator *branch,
 	return false;
 }
 
+namespace {
+
+size_t
+FindMaxTableIndexInExpr(const Expression *expr) noexcept
+{
+	if (expr == nullptr)
+		return 0;
+	size_t max_idx = 0;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &ch : fn->children)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ch.get()));
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(fn->filter_expr.get()));
+			break;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			for (const auto &ch : agg->children)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ch.get()));
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(agg->filter_expr.get()));
+			for (const auto &ok : agg->order_by)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ok.expr.get()));
+			for (const auto &da : agg->direct_args)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(da.get()));
+			break;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ch.get()));
+			break;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(chk.when_expr.get()));
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(chk.then_expr.get()));
+			}
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(c->else_expr.get()));
+			break;
+		}
+		case ExpressionType::BOUND_CAST:
+			max_idx = std::max(
+				max_idx,
+				FindMaxTableIndexInExpr(static_cast<const BoundCastExpression *>(expr)->child.get()));
+			break;
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subq = static_cast<const BoundSubqueryExpression *>(expr);
+			for (const auto &ch : subq->children)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ch.get()));
+			if (subq->subquery_plan)
+				max_idx = std::max(max_idx, FindMaxTableIndex(subq->subquery_plan.get()));
+			break;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			max_idx = std::max(max_idx, let->let_table_index.index);
+			for (const auto &b : let->bindings)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(b.get()));
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(let->body.get()));
+			break;
+		}
+		default:
+			break;
+	}
+	return max_idx;
+}
+
+}  // namespace
+
 size_t
 FindMaxTableIndex(const LogicalOperator *op) noexcept
 {
@@ -546,32 +629,85 @@ FindMaxTableIndex(const LogicalOperator *op) noexcept
 		if (tidx.index > max_idx)
 			max_idx = tidx.index;
 	};
+	auto bump_list = [&](const std::vector<std::unique_ptr<Expression>> &exprs) {
+		for (const auto &e : exprs)
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(e.get()));
+	};
 
 	switch (op->type)
 	{
-		case LogicalOperatorType::LOGICAL_GET:
-			bump(static_cast<const LogicalGet *>(op)->table_index);
+		case LogicalOperatorType::LOGICAL_GET: {
+			const auto *get = static_cast<const LogicalGet *>(op);
+			bump(get->table_index);
+			bump_list(get->filters);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_DUMMY:
 			bump(static_cast<const LogicalDummyScan *>(op)->table_index);
 			break;
-		case LogicalOperatorType::LOGICAL_VALUES:
-			bump(static_cast<const LogicalValues *>(op)->table_index);
+		case LogicalOperatorType::LOGICAL_VALUES: {
+			const auto *vals = static_cast<const LogicalValues *>(op);
+			bump(vals->table_index);
+			for (const auto &row : vals->rows)
+				bump_list(row);
 			break;
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-			bump(static_cast<const LogicalProjection *>(op)->table_index);
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto *proj = static_cast<const LogicalProjection *>(op);
+			bump(proj->table_index);
+			bump_list(proj->expressions);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			bump(agg->group_index);
 			bump(agg->aggregate_index);
+			if (!agg->grouping_functions.empty())
+				bump(agg->grouping_func_index);
+			bump_list(agg->groups);
+			bump_list(agg->expressions);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION:
 			bump(static_cast<const LogicalSetOperation *>(op)->table_index);
 			break;
-		case LogicalOperatorType::LOGICAL_WINDOW:
-			bump(static_cast<const LogicalWindow *>(op)->table_index);
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			const auto *win = static_cast<const LogicalWindow *>(op);
+			bump(win->table_index);
+			bump_list(win->partitions);
+			for (const auto &ord : win->orders)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ord.expression.get()));
+			for (const auto &we : win->window_exprs)
+			{
+				bump_list(we.args);
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(we.filter_expr.get()));
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+			bump_list(static_cast<const LogicalFilter *>(op)->expressions);
+			break;
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &ord : static_cast<const LogicalOrder *>(op)->orders)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ord.expression.get()));
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *dist = static_cast<const LogicalDistinct *>(op);
+			bump_list(dist->expressions);
+			for (const auto &ord : dist->distinct_on_orders)
+				max_idx = std::max(max_idx, FindMaxTableIndexInExpr(ord.expression.get()));
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			const auto *lim = static_cast<const LogicalLimit *>(op);
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(lim->limit_count.get()));
+			max_idx = std::max(max_idx, FindMaxTableIndexInExpr(lim->limit_offset.get()));
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			max_idx = std::max(
+				max_idx,
+				FindMaxTableIndexInExpr(static_cast<const LogicalExpandRows *>(op)->repeat_count.get()));
 			break;
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			bump(static_cast<const LogicalDelimGet *>(op)->table_index);
@@ -595,6 +731,7 @@ FindMaxTableIndex(const LogicalOperator *op) noexcept
 			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
 			if (join->mark_index.has_value())
 				bump(*join->mark_index);
+			bump_list(join->conditions);
 			break;
 		}
 		default:

@@ -382,6 +382,10 @@ InferTightDecimalBounds(const Expression *expr,
 			out_scale = max_s;
 			return true;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto &let = static_cast<const BoundLetExpression &>(*expr);
+			return InferTightDecimalBounds(let.body.get(), out_int_digits, out_scale, depth + 1);
+		}
 		default:
 			return false;
 	}

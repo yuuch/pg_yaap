@@ -152,7 +152,7 @@ SerializeExpression(const Expression *expression)
 		}
 		case ExpressionType::BOUND_PARAM: {
 			const auto *p = static_cast<const BoundParamExpression *>(expression);
-			ss << "param(" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			ss << "param(" << p->param_id << ":"
 			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ")";
 			break;
 		}
@@ -208,7 +208,7 @@ SerializeExpression(const Expression *expression)
 		}
 		case ExpressionType::BOUND_SUBQUERY: {
 			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
-			ss << "subquery(" << subquery->sublink_name << ":";
+			ss << "subquery(" << subquery->KindName() << ":";
 			for (size_t i = 0; i < subquery->children.size(); ++i)
 			{
 				if (i > 0)
@@ -216,6 +216,18 @@ SerializeExpression(const Expression *expression)
 				ss << SerializeExpression(subquery->children[i].get());
 			}
 			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expression);
+			ss << "let:" << let->let_table_index.index << "(";
+			for (size_t i = 0; i < let->bindings.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(let->bindings[i].get());
+			}
+			ss << "=>" << SerializeExpression(let->body.get()) << ")";
 			break;
 		}
 		case ExpressionType::BOUND_CASE: {
@@ -283,7 +295,7 @@ CanonicalizeExpr(const Expression *expr,
 		}
 		case ExpressionType::BOUND_PARAM: {
 			const auto *p = static_cast<const BoundParamExpression *>(expr);
-			ss << "P:" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			ss << "P:" << p->param_id << ":"
 			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ":" << p->Hash();
 			break;
 		}

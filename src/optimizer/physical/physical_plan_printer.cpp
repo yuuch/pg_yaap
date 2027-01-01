@@ -36,6 +36,10 @@ const char *FormatSetOperationName(SetOperationType setop_type) noexcept {
     switch (setop_type) {
         case SetOperationType::UNION:
             return "UNION";
+        case SetOperationType::INTERSECT:
+            return "INTERSECT";
+        case SetOperationType::EXCEPT:
+            return "EXCEPT";
     }
     return "UNKNOWN";
 }

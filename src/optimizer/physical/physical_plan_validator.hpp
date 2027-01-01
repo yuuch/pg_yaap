@@ -10,7 +10,7 @@ namespace yaap {
 /*
  * Validates physical plan structural invariants:
  *  - ValidatePhysicalPlan: rejects unlowered / un-decorrelated query shapes
- *    (surviving BOUND_SUBQUERY, BOUND_BINDER_DEFERRED, sublink BOUND_PARAM,
+ *    (surviving BOUND_SUBQUERY, BOUND_LET,
  *    unresolved window functions, uncanonicalized BoundAggregateExpression
  *    outside PhysicalHashAggregate::expressions, or un-decorrelated dependent
  *    PhysicalHashJoin) with UnsupportedQueryException before normalization.

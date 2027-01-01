@@ -50,6 +50,13 @@ CollectExpressionBindings(const Expression *expression, std::set<BindingKey> &ou
 				CollectSubtreeBindings(subq->subquery_plan.get(), out);
 			return;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expression);
+			for (const auto &b : let->bindings)
+				CollectExpressionBindings(b.get(), out);
+			CollectExpressionBindings(let->body.get(), out);
+			return;
+		}
 		case ExpressionType::BOUND_CASE: {
 			const auto *c = static_cast<const BoundCaseExpression *>(expression);
 			for (const auto &chk : c->case_checks)
@@ -124,6 +131,14 @@ CollectDefinedTablesInExpr(const Expression *expr, std::set<size_t> &defined)
 				CollectDefinedTablesInSubtree(subq->subquery_plan.get(), defined);
 			return;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			defined.insert(let->let_table_index.index);
+			for (const auto &b : let->bindings)
+				CollectDefinedTablesInExpr(b.get(), defined);
+			CollectDefinedTablesInExpr(let->body.get(), defined);
+			return;
+		}
 		default:
 			return;
 	}
@@ -172,6 +187,8 @@ CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defin
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			defined.insert(agg->group_index.index);
 			defined.insert(agg->aggregate_index.index);
+			if (!agg->grouping_functions.empty())
+				defined.insert(agg->grouping_func_index.index);
 			walk_list(agg->groups);
 			walk_list(agg->expressions);
 			break;
@@ -199,9 +216,13 @@ CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defin
 			for (const auto &ord : static_cast<const LogicalOrder *>(op)->orders)
 				CollectDefinedTablesInExpr(ord.expression.get(), defined);
 			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			walk_list(static_cast<const LogicalDistinct *>(op)->expressions);
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *dist = static_cast<const LogicalDistinct *>(op);
+			walk_list(dist->expressions);
+			for (const auto &ord : dist->distinct_on_orders)
+				CollectDefinedTablesInExpr(ord.expression.get(), defined);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto *lim = static_cast<const LogicalLimit *>(op);
 			CollectDefinedTablesInExpr(lim->limit_count.get(), defined);
@@ -272,12 +293,21 @@ CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBind
 			return;
 		case ExpressionType::BOUND_SUBQUERY: {
 			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
+			std::set<size_t> defined_tables;
+			if (subquery->subquery_plan)
+				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
 			for (const auto &ch : subquery->children)
-				CollectExpressionColumnRefs(ch.get(), out);
+			{
+				std::vector<ColumnBinding> ch_refs;
+				CollectExpressionColumnRefs(ch.get(), ch_refs);
+				for (const auto &r : ch_refs)
+				{
+					if (defined_tables.count(r.table_index.index) == 0)
+						out.push_back(r);
+				}
+			}
 			if (subquery->subquery_plan)
 			{
-				std::set<size_t> defined_tables;
-				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
 				std::set<BindingKey> sub_bindings;
 				CollectSubtreeBindings(subquery->subquery_plan.get(), sub_bindings);
 				for (const auto &bk : sub_bindings)
@@ -285,6 +315,19 @@ CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBind
 					if (defined_tables.count(bk.first) == 0)
 						out.push_back(ColumnBinding{TableIndex{bk.first}, ProjectionIndex{bk.second}});
 				}
+			}
+			return;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expression);
+			for (const auto &b : let->bindings)
+				CollectExpressionColumnRefs(b.get(), out);
+			std::vector<ColumnBinding> body_refs;
+			CollectExpressionColumnRefs(let->body.get(), body_refs);
+			for (const auto &r : body_refs)
+			{
+				if (r.table_index != let->let_table_index)
+					out.push_back(r);
 			}
 			return;
 		}
@@ -346,12 +389,21 @@ CollectReferencedTables(const Expression *expression, std::set<size_t> &table_in
 		}
 		case ExpressionType::BOUND_SUBQUERY: {
 			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
+			std::set<size_t> defined_tables;
+			if (subquery->subquery_plan)
+				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
 			for (const auto &child : subquery->children)
-				CollectReferencedTables(child.get(), table_indexes);
+			{
+				std::set<size_t> ch_tables;
+				CollectReferencedTables(child.get(), ch_tables);
+				for (size_t ti : ch_tables)
+				{
+					if (defined_tables.count(ti) == 0)
+						table_indexes.insert(ti);
+				}
+			}
 			if (subquery->subquery_plan)
 			{
-				std::set<size_t> defined_tables;
-				CollectDefinedTablesInSubtree(subquery->subquery_plan.get(), defined_tables);
 				std::set<BindingKey> sub_bindings;
 				CollectSubtreeBindings(subquery->subquery_plan.get(), sub_bindings);
 				for (const auto &bk : sub_bindings)
@@ -360,6 +412,16 @@ CollectReferencedTables(const Expression *expression, std::set<size_t> &table_in
 						table_indexes.insert(bk.first);
 				}
 			}
+			return;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expression);
+			for (const auto &b : let->bindings)
+				CollectReferencedTables(b.get(), table_indexes);
+			std::set<size_t> body_tables;
+			CollectReferencedTables(let->body.get(), body_tables);
+			body_tables.erase(let->let_table_index.index);
+			table_indexes.insert(body_tables.begin(), body_tables.end());
 			return;
 		}
 		case ExpressionType::BOUND_CASE: {
@@ -415,9 +477,13 @@ CollectReferencedBindingsOutside(const LogicalOperator *op,
 			collect_vec(agg->expressions);
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			collect_vec(static_cast<const LogicalDistinct *>(op)->expressions);
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *dist = static_cast<const LogicalDistinct *>(op);
+			collect_vec(dist->expressions);
+			for (const auto &ord : dist->distinct_on_orders)
+				CollectExpressionBindings(ord.expression.get(), out);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_ORDER:
 			for (const auto &node : static_cast<const LogicalOrder *>(op)->orders)
 				CollectExpressionBindings(node.expression.get(), out);
@@ -626,9 +692,13 @@ CollectUniqueSubtreeColumnRefs(const LogicalOperator *op,
 				append_list(agg->expressions);
 				break;
 			}
-			case LogicalOperatorType::LOGICAL_DISTINCT:
-				append_list(static_cast<const LogicalDistinct *>(node)->expressions);
+			case LogicalOperatorType::LOGICAL_DISTINCT: {
+				const auto *dist = static_cast<const LogicalDistinct *>(node);
+				append_list(dist->expressions);
+				for (const auto &ord : dist->distinct_on_orders)
+					append_expr(ord.expression.get());
 				break;
+			}
 			case LogicalOperatorType::LOGICAL_ORDER:
 				for (const auto &o : static_cast<const LogicalOrder *>(node)->orders)
 					append_expr(o.expression.get());
@@ -736,10 +806,14 @@ CollectOperatorAncestorTables(const LogicalOperator &op, std::set<size_t> &ances
 			for (const auto &o : static_cast<const LogicalOrder &>(op).orders)
 				add_expr_refs(o.expression.get());
 			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (const auto &e : static_cast<const LogicalDistinct &>(op).expressions)
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto &dist = static_cast<const LogicalDistinct &>(op);
+			for (const auto &e : dist.expressions)
 				add_expr_refs(e.get());
+			for (const auto &o : dist.distinct_on_orders)
+				add_expr_refs(o.expression.get());
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto &lim = static_cast<const LogicalLimit &>(op);
 			add_expr_refs(lim.limit_count.get());

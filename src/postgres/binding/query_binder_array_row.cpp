@@ -13,105 +13,6 @@ namespace yaap::postgres {
 
 using namespace binder_detail;
 
-namespace {
-
-bool
-TryParsePositiveIntConstant(yaap::Expression *expr, int &out_value)
-{
-	const auto *constant = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
-	if (constant == nullptr || constant->IsNull())
-		return false;
-	if (constant->val.HasInt64())
-	{
-		const int64_t iv = constant->val.GetInt64();
-		if (iv <= 0 || iv > std::numeric_limits<int>::max())
-			return false;
-		out_value = static_cast<int>(iv);
-		return true;
-	}
-	char *end = nullptr;
-	errno = 0;
-	const std::string &txt = constant->Text();
-	long parsed = std::strtol(txt.c_str(), &end, 10);
-	if (errno != 0 || end == txt.c_str())
-		return false;
-	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
-		++end;
-	if (*end != '\0' || parsed <= 0 || parsed > std::numeric_limits<int>::max())
-		return false;
-	out_value = static_cast<int>(parsed);
-	return true;
-}
-
-const yaap::BoundColumnRefExpression *
-UnwrapPrefixBaseColumn(const yaap::Expression *expr)
-{
-	if (expr == nullptr)
-		return nullptr;
-	if (const auto *column = dynamic_cast<const yaap::BoundColumnRefExpression *>(expr))
-		return column;
-	if (expr->type == yaap::ExpressionType::BOUND_CAST)
-	{
-		const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
-		const NativeKernelId kid = cast->bound_fn.native_kernel_id;
-		/* Never strip kCastBpcharTrim: rewriting substring(char(n), 1, k) to
-		 * LIKE on the raw padded column would skip trailing-space trimming. */
-		if (kid == NativeKernelId::kCastReinterpret)
-			return UnwrapPrefixBaseColumn(cast->child.get());
-		return nullptr;
-	}
-	const auto *func = dynamic_cast<const yaap::BoundFunctionExpression *>(expr);
-	if (func == nullptr || func->children.size() != 1)
-		return nullptr;
-	const bool transparent_cast =
-		func->function_name == "text" ||
-		func->function_name == "varchar";
-	if (!transparent_cast)
-		return nullptr;
-	return UnwrapPrefixBaseColumn(func->children[0].get());
-}
-
-bool
-IsPrefixSliceExpr(const yaap::Expression *expr,
-				  const yaap::BoundColumnRefExpression *&out_base,
-				  int &out_len)
-{
-	const auto *func = dynamic_cast<const yaap::BoundFunctionExpression *>(expr);
-	if (func == nullptr || func->function_name != "prefix_slice" || func->children.size() != 2)
-		return false;
-	out_base = UnwrapPrefixBaseColumn(func->children[0].get());
-	if (out_base == nullptr)
-		return false;
-	return TryParsePositiveIntConstant(func->children[1].get(), out_len);
-}
-
-std::unique_ptr<yaap::Expression>
-BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
-						 const std::string &prefix)
-{
-	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		NativeKernelId::kStrLike, "like",
-		{column.return_type, LogicalType::Varchar(0, LogicalType::kFullCaps)},
-		LogicalType::Boolean());
-	auto like = std::make_unique<yaap::BoundFunctionExpression>("like", std::move(bf), LogicalType::Boolean());
-	like->children.push_back(column.Clone());
-	std::string pat;
-	pat.reserve(prefix.size() + 1);
-	for (char ch : prefix)
-	{
-		if (ch == '\\' || ch == '%' || ch == '_')
-			pat.push_back('\\');
-		pat.push_back(ch);
-	}
-	pat.push_back('%');
-	auto pat_c = std::make_unique<yaap::BoundConstantExpression>(
-		yaap::core::Value::Varchar(pat, LogicalType::Varchar(0, LogicalType::kFullCaps)));
-	like->children.push_back(std::move(pat_c));
-	return like;
-}
-
-}  // namespace
-
 namespace binder_detail {
 
 std::unique_ptr<yaap::Expression>
@@ -251,6 +152,7 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 		std::vector<std::unique_ptr<yaap::Expression>> elem_exprs;
 		bool expand_inline = false;
 		bool all_const_elems = false;
+		(void) all_const_elems;
 
 		if (rhs_node != nullptr && IsA(rhs_node, Const))
 		{
@@ -446,57 +348,43 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 			}
 			if (has_subquery)
 			{
-				auto deferred = std::make_unique<BinderDeferredExpression>(
-					BinderDeferredKind::SCALAR_ARRAY_OP, LogicalType::Boolean());
-				deferred->flag = saop->useOr;
-				deferred->opfuncid = static_cast<uint32_t>(opfuncid);
-				deferred->inputcollid = static_cast<uint32_t>(saop->inputcollid);
-				deferred->opname = opname;
-				deferred->children.reserve(1 + elem_exprs.size());
-				deferred->children.push_back(std::move(lhs));
-				for (auto &ec : elem_exprs)
-					deferred->children.push_back(std::move(ec));
-				return deferred;
-			}
-
-			if (all_const_elems)
-			{
-				const yaap::BoundColumnRefExpression *base = nullptr;
-				int prefix_len = 0;
-				const bool det_coll =
-					OidIsValid(saop->inputcollid) &&
-					InvokePgKernelCall([&]() { return get_collation_isdeterministic(saop->inputcollid); });
-				if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
-					GetDatabaseEncoding() == PG_UTF8 &&
-					IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
-					base->return_type.id == LogicalTypeId::VARCHAR &&
-					base->return_type.SupportsByteHashEq())
+				const yaap::TableIndex let_ti = GenerateTableIndex();
+				std::vector<std::unique_ptr<yaap::Expression>> let_bindings;
+				if (ExpressionContainsSubquery(lhs.get()))
 				{
-					bool prefix_ok = true;
-					for (const auto &ec : elem_exprs)
+					const LogicalType lhs_lt = lhs->return_type;
+					const size_t b_idx = let_bindings.size();
+					let_bindings.push_back(std::move(lhs));
+					lhs = std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{let_ti, yaap::ProjectionIndex{b_idx}},
+						"let",
+						"saop_lhs",
+						lhs_lt);
+				}
+				for (size_t i = 0; i < elem_exprs.size(); ++i)
+				{
+					if (ExpressionContainsSubquery(elem_exprs[i].get()))
 					{
-						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ec.get());
-						if (c->IsNull() ||
-							c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-							InvokePgKernelCall([&]() {
-								return pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size()));
-							}) != prefix_len)
-						{
-							prefix_ok = false;
-							break;
-						}
-					}
-					if (prefix_ok)
-					{
-						auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
-						for (const auto &ec : elem_exprs)
-						{
-							const auto *c = static_cast<const yaap::BoundConstantExpression *>(ec.get());
-							disj->children.push_back(BuildPrefixLikePredicate(*base, c->Text()));
-						}
-						return (disj->children.size() == 1) ? std::move(disj->children[0]) : std::move(disj);
+						const LogicalType elem_lt = elem_exprs[i]->return_type;
+						const size_t b_idx = let_bindings.size();
+						let_bindings.push_back(std::move(elem_exprs[i]));
+						elem_exprs[i] = std::make_unique<yaap::BoundColumnRefExpression>(
+							yaap::ColumnBinding{let_ti, yaap::ProjectionIndex{b_idx}},
+							"let",
+							"saop_elem",
+							elem_lt);
 					}
 				}
+				auto body = ExpandScalarArrayOp(
+					std::move(lhs),
+					std::move(elem_exprs),
+					saop->useOr,
+					opname,
+					static_cast<uint32_t>(opfuncid),
+					static_cast<uint32_t>(saop->inputcollid),
+					type_registry_);
+				return std::make_unique<yaap::BoundLetExpression>(
+					let_ti, std::move(let_bindings), std::move(body), LogicalType::Boolean());
 			}
 
 			return ExpandScalarArrayOp(
@@ -802,20 +690,39 @@ QueryBinder::BindArrayOrRowExpr(::Node *pg_expr)
 			largs.push_back(std::move(le));
 			rargs.push_back(std::move(re));
 		}
-
 		if (has_subquery)
 		{
-			auto deferred = std::make_unique<BinderDeferredExpression>(
-				BinderDeferredKind::ROW_COMPARE, LogicalType::Boolean());
-			deferred->row_cmptype = static_cast<int32_t>(rc_cmptype);
-			deferred->row_pairs = std::move(pairs);
-			deferred->children.reserve(static_cast<size_t>(n) * 2);
-			for (int i = 0; i < n; ++i)
+			const yaap::TableIndex let_ti = GenerateTableIndex();
+			std::vector<std::unique_ptr<yaap::Expression>> let_bindings;
+			for (size_t i = 0; i < static_cast<size_t>(n); ++i)
 			{
-				deferred->children.push_back(std::move(largs[static_cast<size_t>(i)]));
-				deferred->children.push_back(std::move(rargs[static_cast<size_t>(i)]));
+				if (ExpressionContainsSubquery(largs[i].get()))
+				{
+					const LogicalType l_lt = largs[i]->return_type;
+					const size_t b_idx = let_bindings.size();
+					let_bindings.push_back(std::move(largs[i]));
+					largs[i] = std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{let_ti, yaap::ProjectionIndex{b_idx}},
+						"let",
+						"rc_lhs",
+						l_lt);
+				}
+				if (ExpressionContainsSubquery(rargs[i].get()))
+				{
+					const LogicalType r_lt = rargs[i]->return_type;
+					const size_t b_idx = let_bindings.size();
+					let_bindings.push_back(std::move(rargs[i]));
+					rargs[i] = std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{let_ti, yaap::ProjectionIndex{b_idx}},
+						"let",
+						"rc_rhs",
+						r_lt);
+				}
 			}
-			return deferred;
+			auto body = ExpandRowCompareExpr(
+				rc_cmptype, pairs, largs, rargs, type_registry_);
+			return std::make_unique<yaap::BoundLetExpression>(
+				let_ti, std::move(let_bindings), std::move(body), LogicalType::Boolean());
 		}
 
 		return ExpandRowCompareExpr(

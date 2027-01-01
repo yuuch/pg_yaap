@@ -1,10 +1,14 @@
 #include "optimizer/planner/logical_planner.hpp"
 
 #include "optimizer/analysis/logical_plan_verifier.hpp"
+#include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
+#include "optimizer/planner/lowering/algebraic_plan_lowering.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
 #include "optimizer/planner/lowering/dependent_join_preparation.hpp"
+#include "optimizer/planner/lowering/grouping_sets_lowering.hpp"
+#include "optimizer/planner/lowering/subquery_plan_lowering.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/column_pruning_rewriter.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
@@ -155,10 +159,35 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 	}
 
 	/*
-	 * Prune dead subquery outputs up front before constant-NULL folding collapses
-	 * live CASE/boolean expressions that reference scalar subqueries.
+	 * Prune dead projection outputs up front and fold constant/NULL short-circuit
+	 * branches before lowering subqueries, GROUPING SETS, and algebraic operators.
 	 */
 	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/true);
+	if (!plan) {
+		return nullptr;
+	}
+	FoldConstantNullExpressionsInPlan(plan.get());
+
+	size_t next_table_index = FindMaxTableIndex(plan.get()) + 1;
+	LowerSubqueriesInPlan(plan, next_table_index);
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Always;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::LowerSubqueries", opts);
+	}
+	LowerGroupingSetsInPlan(plan, next_table_index);
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Always;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::LowerGroupingSets", opts);
+	}
+	LowerAlgebraicConstructsInPlan(plan, next_table_index);
+	if (plan && ShouldVerify()) {
+		LogicalPlanVerifyOptions opts{};
+		opts.level = InvariantLevel::Always;
+		VerifyLogicalPlan(*plan, "LogicalPlanner::LowerAlgebraic", opts);
+	}
+	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/false);
 	if (!plan) {
 		return nullptr;
 	}

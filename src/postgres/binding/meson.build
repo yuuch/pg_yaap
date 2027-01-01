@@ -4,7 +4,6 @@ pg_yaap_sources += files(
   'query_binder.cpp',
   'query_binder_from.cpp',
   'query_binder_output_rewrite.cpp',
-  'query_binder_subquery.cpp',
   'query_binder_expr.cpp',
   'query_binder_expr_call.cpp',
   'query_binder_array_row.cpp',

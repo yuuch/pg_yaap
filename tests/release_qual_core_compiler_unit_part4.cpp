@@ -2052,6 +2052,7 @@ TestOptimizerAuditM3Invariants()
 	using yaap::BoundColumnRefExpression;
 	using yaap::BoundConstantExpression;
 	using yaap::BoundFunctionExpression;
+	using yaap::BoundLetExpression;
 	using yaap::BoundParamExpression;
 	using yaap::BoundSubqueryExpression;
 	using yaap::ColumnBinding;
@@ -2063,8 +2064,8 @@ TestOptimizerAuditM3Invariants()
 	using yaap::LogicalProjection;
 	using yaap::LogicalSetOperation;
 	using yaap::LogicalValues;
-	using yaap::ParamKind;
 	using yaap::ProjectionIndex;
+	using yaap::SubqueryKind;
 	using yaap::TableIndex;
 
 	auto expect_invariant_throw = [](auto &&fn) {
@@ -2107,7 +2108,7 @@ TestOptimizerAuditM3Invariants()
 	}
 
 	/* 2. Executable invariants: reject nullptr expr, Invalid return_type, BOUND_SUBQUERY,
-	 *    ParamKind::SUBLINK, winref != 0, BOUND_BINDER_DEFERRED, and BOUND_AGGREGATE outside LogicalAggregate. */
+	 *    winref != 0, BOUND_LET, and BOUND_AGGREGATE outside LogicalAggregate. */
 	{
 		auto make_proj = [&](std::unique_ptr<yaap::Expression> expr) {
 			auto p = std::make_unique<LogicalProjection>(TableIndex{10});
@@ -2127,17 +2128,10 @@ TestOptimizerAuditM3Invariants()
 			});
 		}
 		{
-			auto subq = std::make_unique<BoundSubqueryExpression>(0, "sub");
+			auto subq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::SCALAR);
 			subq->return_type = LogicalType::Integer();
 			expect_invariant_throw([&]() {
 				yaap::VerifyLogicalPlan(*make_proj(std::move(subq)), "M3::BoundSubquery");
-			});
-		}
-		{
-			auto sp = std::make_unique<BoundParamExpression>(
-				1, 23, -1, 0, "$sub", LogicalType::Integer(), ParamKind::SUBLINK);
-			expect_invariant_throw([&]() {
-				yaap::VerifyLogicalPlan(*make_proj(std::move(sp)), "M3::SublinkParam");
 			});
 		}
 		{
@@ -2149,23 +2143,18 @@ TestOptimizerAuditM3Invariants()
 			});
 		}
 		{
-			class DummyDeferredExpr final : public yaap::Expression {
-			public:
-				DummyDeferredExpr()
-					: yaap::Expression(yaap::ExpressionType::BOUND_BINDER_DEFERRED, LogicalType::Integer()) {}
-				std::unique_ptr<yaap::Expression> Copy() const override
-				{
-					return std::make_unique<DummyDeferredExpr>();
-				}
-				bool Equals(const yaap::Expression &other) const override
-				{
-					return other.type == yaap::ExpressionType::BOUND_BINDER_DEFERRED;
-				}
-				uint64_t Hash() const override { return 0xDEFE22EDULL; }
-			};
-			auto df = std::make_unique<DummyDeferredExpr>();
+			std::vector<std::unique_ptr<yaap::Expression>> let_binds;
+			let_binds.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(7, "7")));
+			auto let_body = std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{99}, ProjectionIndex{0}}, "$let", "b0", LogicalType::Integer());
+			auto let_e = std::make_unique<BoundLetExpression>(
+				TableIndex{99}, std::move(let_binds), std::move(let_body), LogicalType::Integer());
+			auto let_proj = make_proj(std::move(let_e));
+			LogicalPlanVerifyOptions always_opts;
+			always_opts.level = InvariantLevel::Always;
+			yaap::VerifyLogicalPlan(*let_proj, "M3::BoundLetAllowedInAlways", always_opts);
 			expect_invariant_throw([&]() {
-				yaap::VerifyLogicalPlan(*make_proj(std::move(df)), "M3::BinderDeferred");
+				yaap::VerifyLogicalPlan(*let_proj, "M3::BoundLetRejectedInExecutable");
 			});
 		}
 		{
@@ -2214,7 +2203,7 @@ TestOptimizerAuditM3Invariants()
 	/* 4. BoundSubqueryExpression::Copy throws if subquery_plan != nullptr, and
 	 *    CloneExpressionWithBindingReplacements preserves not_null. */
 	{
-		BoundSubqueryExpression subq(0, "live");
+		BoundSubqueryExpression subq(SubqueryKind::SCALAR);
 		subq.return_type = LogicalType::Integer();
 		subq.subquery_plan = make_get2(30);
 		expect_invariant_throw([&]() { (void) subq.Copy(); });

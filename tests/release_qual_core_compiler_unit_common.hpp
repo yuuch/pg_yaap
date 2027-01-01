@@ -63,7 +63,10 @@
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_rewrite_utils.hpp"
+#include "optimizer/planner/lowering/algebraic_plan_lowering.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
+#include "optimizer/planner/lowering/grouping_sets_lowering.hpp"
+#include "optimizer/planner/lowering/subquery_plan_lowering.hpp"
 #include "optimizer/partition_pruner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rewrite/column_pruning_rewriter.hpp"
@@ -186,5 +189,6 @@ void TestSqlsmithRun52729176724Remediation();
 void TestSqlsmithRun52790298479Remediation();
 void TestPr323ThinQueryBinderReviewFixes();
 void TestPostBatch4ReviewRemediation();
+void TestDepgifyBatch5ThinBinderAndOptimizerLowering();
 
 #endif  // RELEASE_QUAL_CORE_COMPILER_UNIT_COMMON_HPP

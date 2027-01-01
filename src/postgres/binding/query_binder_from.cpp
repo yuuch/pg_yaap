@@ -337,8 +337,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					if (std::isnan(percent) || percent < 0.0 || percent > 100.0)
 						throw yaap::UnsupportedQueryException("TABLESAMPLE percentage out of [0, 100]");
 					spec.sample_percent = percent;
-					const double dcutoff = std::rint((static_cast<double>(PG_UINT32_MAX) + 1.0) * percent / 100.0);
-					spec.sample_cutoff = static_cast<uint64_t>(dcutoff);
 
 					if (tsc->repeatable != nullptr)
 					{
@@ -893,183 +891,32 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 	coerce_branch_outputs(left, left_outputs);
 	coerce_branch_outputs(right, right_outputs);
 
-	if (setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT)
+	yaap::SetOperationType setop_type = yaap::SetOperationType::UNION;
+	if (setop_stmt->op == SETOP_INTERSECT)
+		setop_type = yaap::SetOperationType::INTERSECT;
+	else if (setop_stmt->op == SETOP_EXCEPT)
+		setop_type = yaap::SetOperationType::EXCEPT;
+
+	if (setop_type == yaap::SetOperationType::UNION && !setop_stmt->all)
 	{
-		if (!setop_stmt->all)
+		for (const auto &ct : common_types)
 		{
-			auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(
-				setop_stmt->op == SETOP_INTERSECT ? yaap::JOIN_SEMI : yaap::JOIN_ANTI);
-			join_op->null_keys_match = true;
-			for (size_t idx = 0; idx < col_count; ++idx)
-			{
-				const LogicalType &ct = common_types[idx];
-				auto lref = std::make_unique<yaap::BoundColumnRefExpression>(
-					left_outputs[idx].binding, "setop_l", left_outputs[idx].name, ct);
-				auto rref = std::make_unique<yaap::BoundColumnRefExpression>(
-					right_outputs[idx].binding, "setop_r", right_outputs[idx].name, ct);
-				auto eq = yaap::MakeBoundComparison("=", std::move(lref), std::move(rref));
-				if (!eq->bound_fn.IsValid() && ct.SupportsByteHashEq())
-				{
-					eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
-						NativeKernelId::kCmpBytesEqNe,
-						"=",
-						{ct, ct},
-						LogicalType::Boolean(),
-						core::KernelBindData::Cmp(CmpKind::EQ));
-				}
-				if (!eq->bound_fn.IsValid())
-					throw yaap::UnsupportedQueryException("Unsupported INTERSECT/EXCEPT column type");
-				join_op->conditions.push_back(std::move(eq));
-			}
-			join_op->children.push_back(std::move(left));
-			join_op->children.push_back(std::move(right));
-
-			auto distinct = std::make_unique<yaap::LogicalDistinct>();
-			for (size_t idx = 0; idx < col_count; ++idx)
-			{
-				distinct->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-					left_outputs[idx].binding, "setop_l", left_outputs[idx].name, common_types[idx]));
-			}
-			distinct->children.push_back(std::move(join_op));
-			remap_pg_bindings(right_outputs, left_outputs);
-			return distinct;
+			if (!ct.SupportsHashEq())
+				throw yaap::UnsupportedQueryException("Unsupported UNION column type");
 		}
-
-		/* INTERSECT ALL / EXCEPT ALL:
-		 * Group both branches by all output columns + COUNT(*), join on all keys
-		 * (null_keys_match = true), compute exact output multiplicity:
-		 *   INTERSECT ALL: CASE WHEN cnt_l <= cnt_r THEN cnt_l ELSE cnt_r END
-		 *   EXCEPT ALL   : CASE WHEN cnt_r IS NULL THEN cnt_l
-		 *                       WHEN cnt_l > cnt_r THEN cnt_l - cnt_r ELSE 0 END
-		 * and replicate each surviving row via LogicalExpandRows. */
-		auto make_branch_agg = [&](std::unique_ptr<yaap::LogicalOperator> branch,
-								   const std::vector<ProducedOutput> &outs,
-								   const char *side_tag) -> std::unique_ptr<yaap::LogicalAggregate> {
-			auto agg = std::make_unique<yaap::LogicalAggregate>(GenerateTableIndex(), GenerateTableIndex());
-			agg->groups.reserve(col_count);
-			agg->group_names.reserve(col_count);
-			for (size_t idx = 0; idx < col_count; ++idx)
-			{
-				agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-					outs[idx].binding, side_tag, outs[idx].name, common_types[idx]));
-				agg->group_names.push_back(outs[idx].name);
-			}
-			bool found_cnt = false;
-			auto count_star = yaap::core::AggregateRegistry::Instance().Resolve(
-				"count", {}, true, LogicalType::Bigint(), &found_cnt);
-			if (!found_cnt || !count_star.IsValid())
-				throw yaap::UnsupportedQueryException("count(*) aggregate not registered");
-			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
-				"count", std::move(count_star), false, LogicalType::Bigint()));
-			agg->aggregate_names.push_back("__setop_cnt");
-			agg->children.push_back(std::move(branch));
-			return agg;
-		};
-
-		auto agg_l = make_branch_agg(std::move(left), left_outputs, "setop_l");
-		auto agg_r = make_branch_agg(std::move(right), right_outputs, "setop_r");
-		const yaap::TableIndex l_grp_tbl = agg_l->group_index;
-		const yaap::TableIndex l_agg_tbl = agg_l->aggregate_index;
-		const yaap::TableIndex r_grp_tbl = agg_r->group_index;
-		const yaap::TableIndex r_agg_tbl = agg_r->aggregate_index;
-
-		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(
-			setop_stmt->op == SETOP_INTERSECT ? yaap::JOIN_INNER : yaap::JOIN_LEFT);
-		join_op->null_keys_match = true;
-		for (size_t idx = 0; idx < col_count; ++idx)
+	}
+	else if (setop_type != yaap::SetOperationType::UNION)
+	{
+		for (const auto &ct : common_types)
 		{
-			const LogicalType &ct = common_types[idx];
-			auto lref = std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{l_grp_tbl, yaap::ProjectionIndex{idx}},
-				"setop_l", left_outputs[idx].name, ct);
-			auto rref = std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{r_grp_tbl, yaap::ProjectionIndex{idx}},
-				"setop_r", right_outputs[idx].name, ct);
-			auto eq = yaap::MakeBoundComparison("=", std::move(lref), std::move(rref));
-			if (!eq->bound_fn.IsValid() && ct.SupportsByteHashEq())
-			{
-				eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
-					NativeKernelId::kCmpBytesEqNe,
-					"=",
-					{ct, ct},
-					LogicalType::Boolean(),
-					core::KernelBindData::Cmp(CmpKind::EQ));
-			}
-			if (!eq->bound_fn.IsValid())
-				throw yaap::UnsupportedQueryException("Unsupported INTERSECT ALL / EXCEPT ALL column type");
-			join_op->conditions.push_back(std::move(eq));
+			yaap::SynthesizedBinaryBinding synth{};
+			if (!yaap::TryResolveComparisonBinding("=", ct, ct, synth) && !ct.SupportsByteHashEq())
+				throw yaap::UnsupportedQueryException("Unsupported INTERSECT/EXCEPT column type");
 		}
-		join_op->children.push_back(std::move(agg_l));
-		join_op->children.push_back(std::move(agg_r));
-
-		auto pre_expand_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		pre_expand_proj->expressions.reserve(col_count + 1);
-		pre_expand_proj->output_names.reserve(col_count + 1);
-		for (size_t idx = 0; idx < col_count; ++idx)
-		{
-			pre_expand_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{l_grp_tbl, yaap::ProjectionIndex{idx}},
-				"setop_l", left_outputs[idx].name, common_types[idx]));
-			pre_expand_proj->output_names.push_back(left_outputs[idx].name);
-		}
-		auto make_l_cnt = [&]() {
-			return std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{l_agg_tbl, yaap::ProjectionIndex{0}},
-				"agg", "__setop_cnt", LogicalType::Bigint());
-		};
-		auto make_r_cnt = [&]() {
-			return std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{r_agg_tbl, yaap::ProjectionIndex{0}},
-				"agg", "__setop_cnt", LogicalType::Bigint());
-		};
-		auto emit_cnt = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Bigint());
-		if (setop_stmt->op == SETOP_INTERSECT)
-		{
-			auto cmp_le = yaap::MakeBoundComparison("<=", make_l_cnt(), make_r_cnt());
-			emit_cnt->case_checks.push_back(yaap::CaseCheck{std::move(cmp_le), make_l_cnt()});
-			emit_cnt->else_expr = make_r_cnt();
-		}
-		else
-		{
-			auto r_is_null = MakeNullCheckExpr(false, make_r_cnt());
-			auto l_gt_r = yaap::MakeBoundComparison(">", make_l_cnt(), make_r_cnt());
-			auto l_sub_r = yaap::MakeBoundBinaryArith("-", make_l_cnt(), make_r_cnt());
-			auto zero_cnt = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Bigint(0));
-			emit_cnt->case_checks.push_back(yaap::CaseCheck{std::move(r_is_null), make_l_cnt()});
-			emit_cnt->case_checks.push_back(yaap::CaseCheck{std::move(l_gt_r), std::move(l_sub_r)});
-			emit_cnt->else_expr = std::move(zero_cnt);
-		}
-		pre_expand_proj->expressions.push_back(std::move(emit_cnt));
-		pre_expand_proj->output_names.push_back("__setop_repeat_cnt");
-		pre_expand_proj->children.push_back(std::move(join_op));
-
-		const yaap::TableIndex pre_expand_tbl = pre_expand_proj->table_index;
-		auto expand = std::make_unique<yaap::LogicalExpandRows>();
-		expand->repeat_count = std::make_unique<yaap::BoundColumnRefExpression>(
-			yaap::ColumnBinding{pre_expand_tbl, yaap::ProjectionIndex{col_count}},
-			"proj", "__setop_repeat_cnt", LogicalType::Bigint());
-		expand->children.push_back(std::move(pre_expand_proj));
-
-		auto out_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
-		out_proj->expressions.reserve(col_count);
-		out_proj->output_names.reserve(col_count);
-		for (size_t idx = 0; idx < col_count; ++idx)
-		{
-			out_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{pre_expand_tbl, yaap::ProjectionIndex{idx}},
-				"setop_l", left_outputs[idx].name, common_types[idx]));
-			out_proj->output_names.push_back(left_outputs[idx].name);
-		}
-		out_proj->children.push_back(std::move(expand));
-
-		auto out_proj_outs = CollectProducedOutputs(out_proj.get(), shared_state_.get());
-		remap_pg_bindings(left_outputs, out_proj_outs);
-		remap_pg_bindings(right_outputs, out_proj_outs);
-		return out_proj;
 	}
 
 	auto setop = std::make_unique<yaap::LogicalSetOperation>(
-		GenerateTableIndex(), yaap::SetOperationType::UNION, true);
+		GenerateTableIndex(), setop_type, static_cast<bool>(setop_stmt->all));
 	setop->output_names.reserve(col_count);
 	for (const auto &output : left_outputs)
 		setop->output_names.push_back(output.name);
@@ -1080,21 +927,6 @@ QueryBinder::BindSetOperation(const ::Query *pg_query, ::Node *setop_node)
 	auto setop_outs = CollectProducedOutputs(setop.get(), shared_state_.get());
 	remap_pg_bindings(left_outputs, setop_outs);
 	remap_pg_bindings(right_outputs, setop_outs);
-
-	if (!setop_stmt->all)
-	{
-		auto distinct = std::make_unique<yaap::LogicalDistinct>();
-		for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
-		{
-			distinct->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
-				"setop",
-				setop->output_names[idx],
-				common_types[idx]));
-		}
-		distinct->children.push_back(std::move(setop));
-		return distinct;
-	}
 	return setop;
 }
 

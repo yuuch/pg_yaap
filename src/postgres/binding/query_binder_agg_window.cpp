@@ -509,23 +509,19 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
-	/*
-	 * SQL semantics: a HAVING clause without GROUP BY defines one implicit group
-	 * even when the query has no aggregate function, and that group exists
-	 * unconditionally regardless of FROM/WHERE rows (returning 1 row when HAVING
-	 * is true and 0 rows otherwise on all valid inputs, including empty tables
-	 * and WHERE FALSE).  Because the constant-only output does not depend on any
-	 * FROM column, bind directly over LogicalDummyScan in O(1) and let BindHaving
-	 * attach the post-group filter.
-	 */
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
 	{
 		if (pg_query->havingQual != nullptr)
-			return std::make_unique<yaap::LogicalDummyScan>(GenerateTableIndex());
+		{
+			auto bare_having_agg = std::make_unique<yaap::LogicalAggregate>(
+				GenerateTableIndex(), GenerateTableIndex());
+			bare_having_agg->children.push_back(std::move(input));
+			return bare_having_agg;
+		}
 		return input;
 	}
 
-	if (pg_query->groupingSets != nullptr)
+	if (pg_query->groupingSets != nullptr || pg_query->hasAggs)
 	{
 		if (auto gs_plan = BindGroupingSetsAggregate(pg_query, input))
 			return gs_plan;
@@ -543,7 +539,6 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 			throw yaap::UnsupportedQueryException("Group reference not found in targetList");
 		auto group_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 		const BinderExprKey raw_group_key = MakeBinderExprKey(group_expr.get());
-		PromoteScalarSubqueryExpression(group_expr, input, *this);
 		aggregate->groups.push_back(std::move(group_expr));
 		shared_state_->raw_group_keys[aggregate->group_index.index].push_back(raw_group_key);
 		aggregate->group_names.push_back(
@@ -558,7 +553,6 @@ QueryBinder::BindAggregate(const ::Query *pg_query, std::unique_ptr<yaap::Logica
 		const BinderExprKey raw_fp = MakeBinderExprKey(aggregate_expr.get());
 		if (!aggregate_fingerprints.insert(raw_fp).second)
 			continue;
-		PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
 		aggregate->expressions.push_back(std::move(aggregate_expr));
 		shared_state_->raw_aggregate_keys[aggregate->aggregate_index.index].push_back(raw_fp);
 		aggregate->aggregate_names.push_back(
@@ -642,8 +636,10 @@ QueryBinder::BindHaving(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr), shared_state_.get());
-	return BindFilterWithSubqueries(
-		*this, std::move(input), std::move(having_expr));
+	auto filter = std::make_unique<yaap::LogicalFilter>();
+	filter->expressions.push_back(std::move(having_expr));
+	filter->children.push_back(std::move(input));
+	return filter;
 }
 
 std::unique_ptr<yaap::LogicalOperator>
@@ -785,8 +781,6 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 			if (!pexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind window partition expression");
 			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr), shared_state_.get());
-			if (PromoteScalarSubqueryExpression(pexpr, input, *this))
-				pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr), shared_state_.get());
 			window->partitions.push_back(std::move(pexpr));
 		}
 
@@ -820,8 +814,6 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
-			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
-				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression), shared_state_.get());
 			window->orders.push_back(std::move(order_node));
 		}
 
@@ -855,7 +847,6 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 			wnode.start_range_offset = start_range_offset;
 			wnode.end_range_offset = end_range_offset;
 			WindowSemanticKeys wsem;
-			std::unique_ptr<yaap::Expression> win_arg_guard;
 			if (pg_yaap_compat_windowfunc_has_ignore_nulls(window_func))
 			{
 				throw yaap::UnsupportedQueryException(
@@ -878,13 +869,6 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
 				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
 				wsem.raw_filter_key = MakeBinderExprKey(filter_expr.get());
-				PromoteScalarSubqueryExpression(filter_expr, input, *this);
-				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr), shared_state_.get());
-				auto guard_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
-				guard_case->case_checks.push_back(
-					yaap::CaseCheck{filter_expr->Copy(), MakeTypedBoolConst(true)});
-				guard_case->else_expr = MakeTypedBoolConst(false);
-				win_arg_guard = std::move(guard_case);
 				wnode.filter_expr = std::move(filter_expr);
 			}
 			std::vector<std::unique_ptr<yaap::Expression>> raw_args;
@@ -901,11 +885,8 @@ QueryBinder::BindWindow(const ::Query *pg_query, std::unique_ptr<yaap::LogicalOp
 			for (auto &arg_expr : raw_args)
 			{
 				wsem.raw_arg_keys.push_back(MakeBinderExprKey(arg_expr.get()));
-				PromoteScalarSubqueryExpressionWithGuard(arg_expr, input, *this, win_arg_guard.get());
-				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr), shared_state_.get());
 				wnode.args.push_back(std::move(arg_expr));
 			}
-			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
 			if ((kind == yaap::WindowFunctionKind::SUM ||
 				 kind == yaap::WindowFunctionKind::AVG) &&
 				(wnode.args.size() != 1 || !wnode.args[0] ||

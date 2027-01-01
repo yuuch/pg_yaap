@@ -983,7 +983,7 @@ TestPhysicalPlanValidatorUnsupportedVsInvariant()
 	{
 		auto outer = make_get(1, "outer_t");
 		auto sub_inner = make_get(2, "sub_t");
-		auto sq = std::make_unique<yaap::BoundSubqueryExpression>(1, "ALL");
+		auto sq = std::make_unique<yaap::BoundSubqueryExpression>(yaap::SubqueryKind::ALL);
 		sq->return_type = LogicalType::Boolean();
 		sq->subquery_plan = std::move(sub_inner);
 		outer->filters.push_back(std::move(sq));

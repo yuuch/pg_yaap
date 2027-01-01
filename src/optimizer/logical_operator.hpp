@@ -70,6 +70,8 @@ IsSemiOrAntiJoinType(int join_type)
 
 enum class SetOperationType : int {
 	UNION = 0,
+	INTERSECT = 1,
+	EXCEPT = 2,
 };
 
 class LogicalOperator {
@@ -98,14 +100,24 @@ public:
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
 };
 
+class OrderByNode {
+public:
+	std::unique_ptr<Expression> expression;
+	bool ascending = true;
+	bool nulls_first = false;
+};
+
 class LogicalAggregate : public LogicalOperator {
 public:
 	TableIndex group_index;
 	TableIndex aggregate_index;
+	TableIndex grouping_func_index{0};
 	std::vector<std::unique_ptr<Expression>> groups;
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> group_names;
 	std::vector<std::string> aggregate_names;
+	std::vector<std::set<size_t>> grouping_sets;
+	std::vector<std::vector<size_t>> grouping_functions;
 	LogicalAggregate(TableIndex group_index, TableIndex aggregate_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY),
 		  group_index(group_index),
@@ -114,7 +126,9 @@ public:
 
 class LogicalDistinct : public LogicalOperator {
 public:
+	bool is_distinct_on = false;
 	std::vector<std::unique_ptr<Expression>> expressions;
+	std::vector<OrderByNode> distinct_on_orders;
 	LogicalDistinct() : LogicalOperator(LogicalOperatorType::LOGICAL_DISTINCT) {}
 };
 
@@ -200,12 +214,6 @@ FinalizeDecorrelatedJoinState(LogicalComparisonJoin *join,
 	join->correlated_columns.clear();
 }
 
-class OrderByNode {
-public:
-	std::unique_ptr<Expression> expression;
-	bool ascending = true;
-	bool nulls_first = false;
-};
 
 class LogicalOrder : public LogicalOperator {
 public:
@@ -391,7 +399,6 @@ enum class TableSampleMethod : uint8_t {
 struct TableSampleSpec {
 	TableSampleMethod method = TableSampleMethod::NONE;
 	double sample_percent = 100.0;
-	uint64_t sample_cutoff = 0;
 	uint32_t repeat_seed = 0;
 	bool has_repeat_seed = false;
 };
@@ -428,18 +435,46 @@ public:
 		  table_name(std::move(table_name)) {}
 };
 
+enum class SubqueryKind : uint8_t {
+	EXISTS = 0,
+	ALL = 1,
+	ANY = 2,
+	ROWCOMPARE = 3,
+	SCALAR = 4,
+	MULTIEXPR = 5,
+	ARRAY = 6,
+};
+
+inline const char *
+SubqueryKindName(SubqueryKind kind) noexcept
+{
+	switch (kind)
+	{
+		case SubqueryKind::EXISTS:     return "exists";
+		case SubqueryKind::ALL:        return "all";
+		case SubqueryKind::ANY:        return "any";
+		case SubqueryKind::ROWCOMPARE: return "rowcompare";
+		case SubqueryKind::SCALAR:     return "scalar";
+		case SubqueryKind::MULTIEXPR:  return "multiexpr";
+		case SubqueryKind::ARRAY:      return "array";
+	}
+	return "unknown";
+}
+
 class BoundSubqueryExpression : public Expression {
 public:
-	int sublink_type;
-	std::string sublink_name;
+	SubqueryKind subquery_kind;
 	std::string subplan_semantic_key;
 	std::unique_ptr<LogicalOperator> subquery_plan;
+	std::vector<ColumnBinding> inner_output_bindings;
 	std::vector<std::unique_ptr<Expression>> children;
+	std::unique_ptr<BoundConstantExpression> empty_array_const;
 
-	BoundSubqueryExpression(int sublink_type, std::string sublink_name)
+	explicit BoundSubqueryExpression(SubqueryKind subquery_kind)
 		: Expression(ExpressionType::BOUND_SUBQUERY),
-		  sublink_type(sublink_type),
-		  sublink_name(std::move(sublink_name)) {}
+		  subquery_kind(subquery_kind) {}
+
+	const char *KindName() const noexcept { return SubqueryKindName(subquery_kind); }
 
 	std::unique_ptr<Expression> Copy() const override
 	{
@@ -448,9 +483,12 @@ public:
 			throw InternalPlanInvariantException(
 				"BoundSubqueryExpression::Copy() cannot clone a live subquery_plan");
 		}
-		auto copy = std::make_unique<BoundSubqueryExpression>(sublink_type, sublink_name);
+		auto copy = std::make_unique<BoundSubqueryExpression>(subquery_kind);
 		copy->return_type = return_type;
 		copy->subplan_semantic_key = subplan_semantic_key;
+		copy->inner_output_bindings = inner_output_bindings;
+		if (empty_array_const != nullptr)
+			copy->empty_array_const = empty_array_const->Clone();
 		copy->children.reserve(children.size());
 		for (const auto &ch : children)
 			copy->children.push_back(ch ? ch->Copy() : nullptr);
@@ -466,17 +504,21 @@ public:
 			(!subplan_semantic_key.empty() && !o.subplan_semantic_key.empty())
 				? (subplan_semantic_key == o.subplan_semantic_key)
 				: (subquery_plan.get() == o.subquery_plan.get());
-		if (sublink_type != o.sublink_type ||
-			sublink_name != o.sublink_name ||
+		if (subquery_kind != o.subquery_kind ||
 			!return_type.ExactEquals(o.return_type) ||
 			!plan_eq ||
+			inner_output_bindings.size() != o.inner_output_bindings.size() ||
+			(empty_array_const == nullptr) != (o.empty_array_const == nullptr) ||
+			(empty_array_const && !empty_array_const->Equals(*o.empty_array_const)) ||
 			children.size() != o.children.size())
 			return false;
+		std::vector<std::pair<ColumnBinding, ColumnBinding>> col_pairs;
+		col_pairs.reserve(inner_output_bindings.size());
+		for (size_t i = 0; i < inner_output_bindings.size(); ++i)
+			col_pairs.emplace_back(inner_output_bindings[i], o.inner_output_bindings[i]);
 		for (size_t i = 0; i < children.size(); ++i)
 		{
-			if ((children[i] == nullptr) != (o.children[i] == nullptr))
-				return false;
-			if (children[i] && !children[i]->Equals(*o.children[i]))
+			if (!ExpressionsAlphaEqual(children[i].get(), o.children[i].get(), col_pairs))
 				return false;
 		}
 		return true;
@@ -490,9 +532,7 @@ public:
 			h *= 1099511628211ULL;
 		};
 		mix(static_cast<uint64_t>(ExpressionType::BOUND_SUBQUERY));
-		mix(static_cast<uint64_t>(sublink_type));
-		for (unsigned char c : sublink_name)
-			mix(static_cast<uint64_t>(c));
+		mix(static_cast<uint64_t>(subquery_kind));
 		if (!subplan_semantic_key.empty())
 		{
 			for (unsigned char c : subplan_semantic_key)
@@ -502,9 +542,10 @@ public:
 		{
 			mix(reinterpret_cast<uintptr_t>(subquery_plan.get()));
 		}
+		mix(empty_array_const ? empty_array_const->Hash() : 0ULL);
 		mix(static_cast<uint64_t>(children.size()));
 		for (const auto &ch : children)
-			mix(ch ? ch->Hash() : 0ULL);
+			mix(HashExpressionAlpha(ch.get(), inner_output_bindings));
 		return h;
 	}
 };

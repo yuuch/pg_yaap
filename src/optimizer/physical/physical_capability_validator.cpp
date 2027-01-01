@@ -127,8 +127,8 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 	if (expr->type == ExpressionType::BOUND_SUBQUERY) {
 		return Reject("unsupported expression type (BOUND_SUBQUERY)");
 	}
-	if (expr->type == ExpressionType::BOUND_BINDER_DEFERRED) {
-		return Reject("un-expanded binder-deferred expression");
+	if (expr->type == ExpressionType::BOUND_LET) {
+		return Reject("unlowered BOUND_LET expression");
 	}
 	if (!expr->return_type.IsValid()) {
 		return Reject("expression missing bound LogicalType");
@@ -139,9 +139,6 @@ ValidateExpression(const Expression *expr, bool allow_root_aggregate = false)
 		case ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
 		case ExpressionType::BOUND_PARAM: {
-			if (static_cast<const BoundParamExpression &>(*expr).IsSublink()) {
-				return Reject("unrewritten sublink parameter");
-			}
 			if (!expr->return_type.IsPassThroughSafe()) {
 				return Reject("runtime value/param has unsupported pass-through type");
 			}

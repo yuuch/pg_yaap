@@ -247,8 +247,10 @@ IsSubplanProvablyAtMostOneRow(const LogicalOperator *op)
 					return false;
 				op = op->children[2].get();
 				continue;
-			case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-				return static_cast<const LogicalAggregate *>(op)->groups.empty();
+			case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+				const auto *agg = static_cast<const LogicalAggregate *>(op);
+				return agg->groups.empty() && agg->grouping_sets.size() <= 1;
+			}
 			case LogicalOperatorType::LOGICAL_DUMMY:
 				return true;
 			case LogicalOperatorType::LOGICAL_VALUES:
@@ -441,17 +443,26 @@ IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
-			if ((!agg->groups.empty() && child_statically_empty()))
+			if (agg->grouping_sets.empty() && !agg->groups.empty() && child_statically_empty())
 				break;
 			if (!all_safe(agg->groups) || !all_safe(agg->expressions))
 				return false;
 			break;
 		}
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			if (!child_statically_empty() &&
-				!all_safe(static_cast<const LogicalDistinct *>(op)->expressions))
-				return false;
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *dist = static_cast<const LogicalDistinct *>(op);
+			if (!child_statically_empty())
+			{
+				if (!all_safe(dist->expressions))
+					return false;
+				for (const auto &o : dist->distinct_on_orders)
+				{
+					if (!IsGuaranteedNonThrowingOptimizerExpr(o.expression.get()))
+						return false;
+				}
+			}
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_ORDER:
 			if (!child_statically_empty())
 			{
@@ -744,6 +755,36 @@ DeriveCardinalityBounds(const LogicalOperator *op)
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
+			if (!agg->grouping_sets.empty())
+			{
+				size_t empty_sets = 0;
+				for (const auto &gs : agg->grouping_sets)
+				{
+					if (gs.empty())
+						++empty_sets;
+				}
+				const size_t non_empty_sets = agg->grouping_sets.size() - empty_sets;
+				if (op->children.size() == 1 && op->children[0] != nullptr)
+				{
+					const CardinalityBounds child = DeriveCardinalityBounds(op->children[0].get());
+					bounds.min_rows = empty_sets + ((non_empty_sets > 0 && child.min_rows >= 1) ? 1 : 0);
+					if (non_empty_sets == 0)
+					{
+						bounds.has_upper_bound = true;
+						bounds.max_rows = empty_sets;
+					}
+					else if (child.has_upper_bound)
+					{
+						bounds.has_upper_bound = true;
+						bounds.max_rows = SaturatingAdd(empty_sets, SaturatingMul(non_empty_sets, child.max_rows));
+					}
+				}
+				else
+				{
+					bounds.min_rows = empty_sets;
+				}
+				return bounds;
+			}
 			if (agg->groups.empty())
 			{
 				bounds.min_rows = 1;
@@ -977,19 +1018,49 @@ DeriveCardinalityBounds(const LogicalOperator *op)
 				op->children[1] != nullptr)
 			{
 				const auto *setop = static_cast<const LogicalSetOperation *>(op);
-				if (setop->setop_type == SetOperationType::UNION)
+				const CardinalityBounds l = DeriveCardinalityBounds(op->children[0].get());
+				const CardinalityBounds r = DeriveCardinalityBounds(op->children[1].get());
+				switch (setop->setop_type)
 				{
-					const CardinalityBounds l = DeriveCardinalityBounds(op->children[0].get());
-					const CardinalityBounds r = DeriveCardinalityBounds(op->children[1].get());
-					bounds.min_rows = setop->all
-						? SaturatingAdd(l.min_rows, r.min_rows)
-						: ((l.min_rows >= 1 || r.min_rows >= 1) ? 1 : 0);
-					if (l.has_upper_bound && r.has_upper_bound &&
-						l.max_rows <= SIZE_MAX - r.max_rows)
-					{
-						bounds.has_upper_bound = true;
-						bounds.max_rows = l.max_rows + r.max_rows;
-					}
+					case SetOperationType::UNION:
+						bounds.min_rows = setop->all
+							? SaturatingAdd(l.min_rows, r.min_rows)
+							: ((l.min_rows >= 1 || r.min_rows >= 1) ? 1 : 0);
+						if (l.has_upper_bound && r.has_upper_bound &&
+							l.max_rows <= SIZE_MAX - r.max_rows)
+						{
+							bounds.has_upper_bound = true;
+							bounds.max_rows = l.max_rows + r.max_rows;
+						}
+						break;
+					case SetOperationType::INTERSECT:
+						bounds.min_rows = 0;
+						if (l.has_upper_bound && r.has_upper_bound)
+						{
+							bounds.has_upper_bound = true;
+							bounds.max_rows = std::min(l.max_rows, r.max_rows);
+						}
+						else if (l.has_upper_bound)
+						{
+							bounds.has_upper_bound = true;
+							bounds.max_rows = l.max_rows;
+						}
+						else if (r.has_upper_bound)
+						{
+							bounds.has_upper_bound = true;
+							bounds.max_rows = r.max_rows;
+						}
+						break;
+					case SetOperationType::EXCEPT:
+						bounds.min_rows = (setop->all && r.has_upper_bound && l.min_rows > r.max_rows)
+							? (l.min_rows - r.max_rows)
+							: 0;
+						if (l.has_upper_bound)
+						{
+							bounds.has_upper_bound = true;
+							bounds.max_rows = l.max_rows;
+						}
+						break;
 				}
 			}
 			return bounds;

@@ -215,15 +215,8 @@ VerifyExpression(const Expression *expr,
 			}
 			return;
 		}
-		case ExpressionType::BOUND_PARAM: {
-			const auto *param = static_cast<const BoundParamExpression *>(expr);
-			if (is_executable && param->IsSublink())
-			{
-				ThrowInvariant(ctx.stage_name,
-							   std::string("unlowered ParamKind::SUBLINK parameter in ") + op_label);
-			}
+		case ExpressionType::BOUND_PARAM:
 			return;
-		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (is_executable && fn->winref != 0)
@@ -302,11 +295,7 @@ VerifyExpression(const Expression *expr,
 							   std::string("unlowered BOUND_SUBQUERY expression in ") + op_label);
 			}
 			const auto *subq = static_cast<const BoundSubqueryExpression *>(expr);
-			for (const auto &ch : subq->children)
-			{
-				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
-								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
-			}
+			BindingTypeMap sub_out;
 			if (subq->subquery_plan != nullptr)
 			{
 				BindingTypeMap merged_outer = outer_avail;
@@ -319,18 +308,54 @@ VerifyExpression(const Expression *expr,
 					for (const auto &kv : *secondary_local_avail)
 						merged_outer[kv.first] = kv.second;
 				}
-				BindingTypeMap sub_out;
 				VerifyNode(*subq->subquery_plan, ctx, merged_outer, sub_out);
+			}
+			BindingTypeMap children_sec = sub_out;
+			if (secondary_local_avail != nullptr)
+			{
+				for (const auto &kv : *secondary_local_avail)
+					children_sec[kv.first] = kv.second;
+			}
+			for (const auto &ch : subq->children)
+			{
+				VerifyExpression(ch.get(), local_avail, outer_avail, ctx, op_label,
+								 /*allow_aggregate=*/false, /*required=*/true,
+								 children_sec.empty() ? nullptr : &children_sec);
+			}
+			if (subq->empty_array_const != nullptr)
+			{
+				VerifyExpression(subq->empty_array_const.get(), local_avail, outer_avail, ctx, op_label,
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
 			}
 			return;
 		}
-		case ExpressionType::BOUND_BINDER_DEFERRED:
+		case ExpressionType::BOUND_LET: {
 			if (is_executable)
 			{
 				ThrowInvariant(ctx.stage_name,
-							   std::string("unlowered BOUND_BINDER_DEFERRED expression in ") + op_label);
+							   std::string("unlowered BOUND_LET expression in ") + op_label);
 			}
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			RegisterUniqueTableIndex(ctx, let->let_table_index.index, "BoundLet");
+			BindingTypeMap let_avail = local_avail;
+			if (secondary_local_avail != nullptr)
+			{
+				for (const auto &kv : *secondary_local_avail)
+					let_avail[kv.first] = kv.second;
+			}
+			for (size_t i = 0; i < let->bindings.size(); ++i)
+			{
+				VerifyExpression(let->bindings[i].get(), local_avail, outer_avail, ctx, op_label,
+								 /*allow_aggregate=*/false, /*required=*/true, secondary_local_avail);
+				const core::LogicalType lt = let->bindings[i]
+					? let->bindings[i]->return_type
+					: core::LogicalType::Invalid();
+				let_avail[BindingKey{let->let_table_index.index, i}] = lt;
+			}
+			VerifyExpression(let->body.get(), let_avail, outer_avail, ctx, op_label,
+							 allow_aggregate, /*required=*/true, nullptr);
 			return;
+		}
 		default:
 			return;
 	}
@@ -407,7 +432,7 @@ ComputeLogicalPositionalWidth(const LogicalOperator &op) noexcept
 			return static_cast<const LogicalProjection &>(op).expressions.size();
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto &agg = static_cast<const LogicalAggregate &>(op);
-			return agg.groups.size() + agg.expressions.size();
+			return agg.groups.size() + agg.expressions.size() + agg.grouping_functions.size();
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto &setop = static_cast<const LogicalSetOperation &>(op);
@@ -712,6 +737,19 @@ VerifyNode(const LogicalOperator &op,
 			const auto &agg = static_cast<const LogicalAggregate &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalAggregate expects one non-null child");
+			if (ctx.opts.level == InvariantLevel::Executable)
+			{
+				if (!agg.grouping_sets.empty() || !agg.grouping_functions.empty())
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "unlowered GROUPING SETS / GROUPING() in LogicalAggregate");
+				}
+				if (agg.groups.empty() && agg.expressions.empty())
+				{
+					ThrowInvariant(ctx.stage_name,
+								   "unlowered 0-group 0-aggregate LogicalAggregate");
+				}
+			}
 			if (agg.group_index.index == agg.aggregate_index.index)
 			{
 				if (!agg.groups.empty() && !agg.expressions.empty())
@@ -726,12 +764,41 @@ VerifyNode(const LogicalOperator &op,
 				RegisterUniqueTableIndex(ctx, agg.group_index.index, "LogicalAggregate(group)");
 				RegisterUniqueTableIndex(ctx, agg.aggregate_index.index, "LogicalAggregate(agg)");
 			}
+			if (!agg.grouping_functions.empty())
+			{
+				RegisterUniqueTableIndex(ctx, agg.grouping_func_index.index,
+										 "LogicalAggregate(grouping_func)");
+			}
+			for (const auto &gs : agg.grouping_sets)
+			{
+				for (size_t idx : gs)
+				{
+					if (idx >= agg.groups.size())
+					{
+						ThrowInvariant(ctx.stage_name,
+									   "LogicalAggregate grouping_sets index out of range");
+					}
+				}
+			}
+			for (const auto &gf : agg.grouping_functions)
+			{
+				for (size_t idx : gf)
+				{
+					if (idx >= agg.groups.size())
+					{
+						ThrowInvariant(ctx.stage_name,
+									   "LogicalAggregate grouping_functions index out of range");
+					}
+				}
+			}
 			BindingTypeMap child_avail;
 			VerifyNode(*op.children[0], ctx, outer_avail, child_avail);
 			VerifyExpressionList(agg.groups, child_avail, outer_avail, ctx, "LogicalAggregate(groups)");
 			VerifyExpressionList(agg.expressions, child_avail, outer_avail, ctx, "LogicalAggregate(aggs)",
 								 /*allow_aggregate=*/true);
-			out_avail.reserve(out_avail.size() + agg.groups.size() + agg.expressions.size());
+			out_avail.reserve(
+				out_avail.size() + agg.groups.size() + agg.expressions.size() +
+				agg.grouping_functions.size());
 			for (size_t i = 0; i < agg.groups.size(); ++i)
 			{
 				const core::LogicalType lt = agg.groups[i]
@@ -746,12 +813,23 @@ VerifyNode(const LogicalOperator &op,
 					: core::LogicalType::Invalid();
 				out_avail[BindingKey{agg.aggregate_index.index, i}] = lt;
 			}
+			for (size_t i = 0; i < agg.grouping_functions.size(); ++i)
+			{
+				out_avail[BindingKey{agg.grouping_func_index.index, i}] =
+					core::LogicalType::Integer();
+			}
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto &setop = static_cast<const LogicalSetOperation &>(op);
 			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalSetOperation expects two non-null children");
+			if (ctx.opts.level == InvariantLevel::Executable &&
+				(setop.setop_type != SetOperationType::UNION || !setop.all))
+			{
+				ThrowInvariant(ctx.stage_name,
+							   "unlowered non-UNION-ALL LogicalSetOperation");
+			}
 			RegisterUniqueTableIndex(ctx, setop.table_index.index, "LogicalSetOperation");
 			BindingTypeMap branch_avail;
 			VerifyNode(*op.children[0], ctx, outer_avail, branch_avail);
@@ -855,8 +933,18 @@ VerifyNode(const LogicalOperator &op,
 			const auto &dist = static_cast<const LogicalDistinct &>(op);
 			if (op.children.size() != 1 || op.children[0] == nullptr)
 				ThrowInvariant(ctx.stage_name, "LogicalDistinct expects one non-null child");
+			if (ctx.opts.level == InvariantLevel::Executable &&
+				(dist.is_distinct_on || !dist.distinct_on_orders.empty()))
+			{
+				ThrowInvariant(ctx.stage_name, "unlowered DISTINCT ON LogicalDistinct");
+			}
 			VerifyNode(*op.children[0], ctx, outer_avail, out_avail);
 			VerifyExpressionList(dist.expressions, out_avail, outer_avail, ctx, "LogicalDistinct");
+			for (const auto &ord : dist.distinct_on_orders)
+			{
+				VerifyExpression(ord.expression.get(), out_avail, outer_avail, ctx,
+								 "LogicalDistinct(order)", /*allow_aggregate=*/false, /*required=*/true);
+			}
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -1275,6 +1363,13 @@ HashExpressionNotNullFlags(const Expression *expr, uint64_t &h) noexcept
 				HashExpressionNotNullFlags(ch.get(), h);
 			return;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+				HashExpressionNotNullFlags(b.get(), h);
+			HashExpressionNotNullFlags(let->body.get(), h);
+			return;
+		}
 		default:
 			return;
 	}
@@ -1320,7 +1415,6 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			uint64_t pct_bits = 0;
 			std::memcpy(&pct_bits, &g.tablesample.sample_percent, sizeof(pct_bits));
 			HashMixU64(h, pct_bits);
-			HashMixU64(h, g.tablesample.sample_cutoff);
 			HashMixU64(h, g.tablesample.repeat_seed);
 			HashMixU64(h, g.tablesample.has_repeat_seed ? 1ULL : 0ULL);
 			HashStringVec(g.output_names, h);
@@ -1371,9 +1465,17 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			const auto &d = static_cast<const LogicalDistinct &>(op);
+			HashMixU64(h, d.is_distinct_on ? 1ULL : 0ULL);
 			HashMixU64(h, d.expressions.size());
 			for (const auto &e : d.expressions)
 				HashExpression(e.get(), h);
+			HashMixU64(h, d.distinct_on_orders.size());
+			for (const auto &ord : d.distinct_on_orders)
+			{
+				HashMixU64(h, ord.ascending ? 1ULL : 0ULL);
+				HashMixU64(h, ord.nulls_first ? 1ULL : 0ULL);
+				HashExpression(ord.expression.get(), h);
+			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
@@ -1440,6 +1542,7 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			const auto &a = static_cast<const LogicalAggregate &>(op);
 			HashMixU64(h, a.group_index.index);
 			HashMixU64(h, a.aggregate_index.index);
+			HashMixU64(h, a.grouping_func_index.index);
 			HashStringVec(a.group_names, h);
 			HashStringVec(a.aggregate_names, h);
 			HashMixU64(h, a.groups.size());
@@ -1448,6 +1551,20 @@ HashLogicalOperator(const LogicalOperator &op, LogicalPlanSignature &sig) noexce
 			HashMixU64(h, a.expressions.size());
 			for (const auto &e : a.expressions)
 				HashExpression(e.get(), h);
+			HashMixU64(h, a.grouping_sets.size());
+			for (const auto &gs : a.grouping_sets)
+			{
+				HashMixU64(h, gs.size());
+				for (size_t idx : gs)
+					HashMixU64(h, idx);
+			}
+			HashMixU64(h, a.grouping_functions.size());
+			for (const auto &gf : a.grouping_functions)
+			{
+				HashMixU64(h, gf.size());
+				for (size_t idx : gf)
+					HashMixU64(h, idx);
+			}
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_ORDER: {

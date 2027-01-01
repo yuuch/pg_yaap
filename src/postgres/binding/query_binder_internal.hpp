@@ -269,96 +269,6 @@ struct RowComparePairMeta {
 	}
 };
 
-enum class BinderDeferredKind : uint8_t {
-	NULLIF,
-	SCALAR_ARRAY_OP,
-	DISTINCT_FROM,
-	ROW_COMPARE,
-};
-
-/*
- * Binder-private typed AST placeholder for constructs (NULLIF, ScalarArrayOp,
- * DistinctExpr, RowCompareExpr) whose operands contain subqueries and must wait
- * until subquery lowering runs before expanding into CASE / boolean trees.
- */
-class BinderDeferredExpression : public yaap::Expression {
-public:
-	BinderDeferredKind kind;
-	std::vector<std::unique_ptr<yaap::Expression>> children;
-
-	/* NULLIF (reconcile_untyped) / SCALAR_ARRAY_OP (use_or) metadata */
-	bool flag = false;
-	uint32_t opfuncid = 0;
-	uint32_t inputcollid = 0;
-	std::string opname;
-
-	/* ROW_COMPARE metadata */
-	int32_t row_cmptype = 0;
-	std::vector<RowComparePairMeta> row_pairs;
-
-	BinderDeferredExpression(BinderDeferredKind kind, LogicalType ret_type)
-		: yaap::Expression(yaap::ExpressionType::BOUND_BINDER_DEFERRED, ret_type),
-		  kind(kind) {}
-
-	std::unique_ptr<yaap::Expression> Copy() const override
-	{
-		auto copy = std::make_unique<BinderDeferredExpression>(kind, return_type);
-		copy->flag = flag;
-		copy->opfuncid = opfuncid;
-		copy->inputcollid = inputcollid;
-		copy->opname = opname;
-		copy->row_cmptype = row_cmptype;
-		copy->row_pairs = row_pairs;
-		copy->children.reserve(children.size());
-		for (const auto &ch : children)
-			copy->children.push_back(ch ? ch->Copy() : nullptr);
-		return copy;
-	}
-
-	bool Equals(const yaap::Expression &other) const override
-	{
-		if (other.type != yaap::ExpressionType::BOUND_BINDER_DEFERRED)
-			return false;
-		const auto &o = static_cast<const BinderDeferredExpression &>(other);
-		if (kind != o.kind || flag != o.flag || opfuncid != o.opfuncid ||
-			inputcollid != o.inputcollid || opname != o.opname ||
-			row_cmptype != o.row_cmptype || row_pairs != o.row_pairs ||
-			!return_type.ExactEquals(o.return_type) ||
-			children.size() != o.children.size())
-		{
-			return false;
-		}
-		for (size_t i = 0; i < children.size(); ++i)
-		{
-			if ((children[i] == nullptr) != (o.children[i] == nullptr))
-				return false;
-			if (children[i] != nullptr && !children[i]->Equals(*o.children[i]))
-				return false;
-		}
-		return true;
-	}
-
-	uint64_t Hash() const override
-	{
-		uint64_t h = 14695981039346656037ULL;
-		auto mix = [&h](uint64_t v) {
-			h ^= v;
-			h *= 1099511628211ULL;
-		};
-		mix(static_cast<uint64_t>(yaap::ExpressionType::BOUND_BINDER_DEFERRED));
-		mix(static_cast<uint64_t>(kind));
-		mix(flag ? 1ULL : 0ULL);
-		mix(opfuncid);
-		mix(inputcollid);
-		mix(std::hash<std::string>{}(opname));
-		mix(static_cast<uint64_t>(row_cmptype));
-		mix(row_pairs.size());
-		for (const auto &ch : children)
-			mix(ch ? ch->Hash() : 0ULL);
-		return h;
-	}
-};
-
 std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
 	int cmptype,
 	const std::vector<RowComparePairMeta> &pairs,
@@ -436,27 +346,10 @@ LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
                        std::vector<std::unique_ptr<yaap::Expression>> &args,
                        TypeRegistry &reg);
-bool IsGuaranteedNonThrowingSubplan(const yaap::LogicalOperator *op) noexcept;
-bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
-                                     std::unique_ptr<yaap::LogicalOperator> &input,
-                                     QueryBinder &binder);
-bool PromoteScalarSubqueryExpressionWithGuard(std::unique_ptr<yaap::Expression> &expression,
-                                              std::unique_ptr<yaap::LogicalOperator> &input,
-                                              QueryBinder &binder,
-                                              const yaap::Expression *active_guard);
-std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
-    QueryBinder &binder,
-    std::unique_ptr<yaap::LogicalOperator> plan,
-    std::unique_ptr<yaap::Expression> expr);
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
     std::unique_ptr<yaap::Expression> expression,
     const BinderSharedState *state);
-std::unique_ptr<yaap::LogicalOperator> WrapArraySublinkPlan(
-    QueryBinder &binder,
-    std::unique_ptr<yaap::LogicalOperator> sub_plan,
-    const LogicalType &sublink_lt,
-    std::unique_ptr<yaap::BoundConstantExpression> empty_arr_const);
 
 }  // namespace binder_detail
 

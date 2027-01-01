@@ -49,7 +49,7 @@ enum class ExpressionType {
 	BOUND_CASE,
 	BOUND_CAST,
 	BOUND_SUBQUERY,
-	BOUND_BINDER_DEFERRED
+	BOUND_LET
 };
 
 struct TableIndex {
@@ -226,18 +226,12 @@ public:
 	uint64_t Hash() const override;
 };
 
-enum class ParamKind : uint8_t {
-	EXTERN = 0,
-	SUBLINK = 1,
-};
-
 class BoundParamExpression : public Expression {
 public:
 	uint32_t param_id = 0;
 	uint32_t type_tag = 0;
 	int32_t typmod = -1;
 	uint32_t collation_tag = 0;
-	ParamKind param_kind = ParamKind::EXTERN;
 	std::string name;
 
 	BoundParamExpression(uint32_t param_id,
@@ -245,30 +239,13 @@ public:
 						 int32_t typmod,
 						 uint32_t collation_tag,
 						 std::string name,
-						 core::LogicalType ret_type,
-						 ParamKind kind = ParamKind::EXTERN)
+						 core::LogicalType ret_type)
 		: Expression(ExpressionType::BOUND_PARAM, ret_type),
 		  param_id(param_id),
 		  type_tag(type_tag),
 		  typmod(typmod),
 		  collation_tag(collation_tag),
-		  param_kind(kind),
 		  name(std::move(name)) {}
-
-	static std::unique_ptr<BoundParamExpression> MakeSublink(uint32_t param_id,
-															 uint32_t type_tag,
-															 int32_t typmod,
-															 uint32_t collation_tag,
-															 core::LogicalType ret_type)
-	{
-		return std::make_unique<BoundParamExpression>(
-			param_id, type_tag, typmod, collation_tag,
-			"$sublink" + std::to_string(param_id),
-			ret_type, ParamKind::SUBLINK);
-	}
-
-	bool IsExtern() const noexcept { return param_kind == ParamKind::EXTERN; }
-	bool IsSublink() const noexcept { return param_kind == ParamKind::SUBLINK; }
 
 	std::unique_ptr<Expression> Copy() const override;
 	bool Equals(const Expression &other) const override;
@@ -400,6 +377,35 @@ public:
 	bool Equals(const Expression &other) const override;
 	uint64_t Hash() const override;
 };
+
+class BoundLetExpression : public Expression {
+public:
+	TableIndex let_table_index;
+	std::vector<std::unique_ptr<Expression>> bindings;
+	std::unique_ptr<Expression> body;
+
+	BoundLetExpression(TableIndex let_table_index,
+					   std::vector<std::unique_ptr<Expression>> bindings,
+					   std::unique_ptr<Expression> body,
+					   core::LogicalType ret_type = core::LogicalType::Invalid())
+		: Expression(ExpressionType::BOUND_LET, ret_type),
+		  let_table_index(let_table_index),
+		  bindings(std::move(bindings)),
+		  body(std::move(body)) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+bool ExpressionsAlphaEqual(
+	const Expression *lhs,
+	const Expression *rhs,
+	const std::vector<std::pair<ColumnBinding, ColumnBinding>> &bound_col_pairs);
+
+uint64_t HashExpressionAlpha(
+	const Expression *expr,
+	const std::vector<ColumnBinding> &bound_cols);
 
 struct SynthesizedBinaryBinding {
 	core::BoundFunction bound_fn{};
@@ -811,7 +817,6 @@ IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
 	const auto *inner = UnwrapLimitCoercionExpr(expr);
 	return inner != nullptr &&
 		   inner->type == yaap::ExpressionType::BOUND_PARAM &&
-		   static_cast<const yaap::BoundParamExpression &>(*inner).IsExtern() &&
 		   inner->return_type.IsIntegral();
 }
 
