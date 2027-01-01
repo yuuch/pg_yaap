@@ -85,7 +85,14 @@ INSERT INTO reg_ext VALUES
 """
 
 
-def assert_diff_equal(cluster: DisposablePGCluster, name: str, sql: str, extra_gucs: str = "", require_yaap: bool = True) -> None:
+def assert_diff_equal(
+    cluster: DisposablePGCluster,
+    name: str,
+    sql: str,
+    extra_gucs: str = "",
+    require_yaap: bool = True,
+    sort_rows: bool = False,
+) -> None:
     pg_sql = f"SET pg_yaap.enabled = off;\n{extra_gucs}\n{sql}"
     yaap_sql = (
         f"SET pg_yaap.enabled = on;\n"
@@ -102,7 +109,9 @@ def assert_diff_equal(cluster: DisposablePGCluster, name: str, sql: str, extra_g
         )
     if not pg_res.ok:
         return
-    if pg_res.stdout != yaap_res.stdout:
+    pg_out = sorted(pg_res.stdout.splitlines()) if sort_rows else pg_res.stdout
+    yaap_out = sorted(yaap_res.stdout.splitlines()) if sort_rows else yaap_res.stdout
+    if pg_out != yaap_out:
         raise AssertionError(
             f"[{name}] output mismatch:\n--- PG ---\n{pg_res.stdout}\n--- YAAP ---\n{yaap_res.stdout}"
         )
@@ -339,6 +348,10 @@ def main() -> int:
         init = cluster.exec_sql(SCHEMA_SQL)
         if not init.ok:
             raise RuntimeError(f"Schema init failed:\n{init.stderr}")
+        ver_res = cluster.exec_sql("SHOW server_version_num;")
+        if not ver_res.ok:
+            raise RuntimeError(f"SHOW server_version_num failed:\n{ver_res.stderr}")
+        server_version_num = int(ver_res.stdout.strip())
 
         # BUG-1: Filter must not push below LOGICAL_LIMIT / OFFSET
         assert_diff_equal(
@@ -1842,6 +1855,9 @@ def main() -> int:
             extra_gucs=r9_guc,
             require_yaap=True,
         )
+        # PG <= 17 has an upstream planner bug (fixed in PG 18) that elides ORDER BY
+        # on a constant literal/expr grouped in GROUPING SETS, emitting (7, 7) before
+        # (NULL, 7) despite NULLS FIRST; YAAP sorts accurately, so compare as multisets.
         assert_diff_equal(
             cluster,
             "R9-6B_grouping_sets_constant_literal_vs_ungrouped_literal",
@@ -1849,25 +1865,42 @@ def main() -> int:
             "GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS FIRST;",
             extra_gucs=r9_guc,
             require_yaap=True,
+            sort_rows=True,
         )
-        assert_diff_equal(
-            cluster,
-            "R9-6C_grouping_sets_constant_literal_in_window_partition",
-            "SELECT 7 AS k, COUNT(*) OVER (PARTITION BY 7) "
-            "FROM (VALUES (1), (2)) t(i) "
-            "GROUP BY GROUPING SETS ((1), ()) ORDER BY 1 NULLS FIRST;",
-            extra_gucs=r9_guc,
-            require_yaap=True,
-        )
-        assert_diff_equal(
-            cluster,
-            "R9-6D_grouping_sets_constant_expr_in_window_partition",
-            "SELECT (7 + 0) AS k, COUNT(*) OVER (PARTITION BY (7 + 0)) "
-            "FROM (VALUES (1), (2)) t(i) "
-            "GROUP BY GROUPING SETS (((7 + 0)), ()) ORDER BY 1 NULLS FIRST;",
-            extra_gucs=r9_guc,
-            require_yaap=True,
-        )
+        # PG 17 has an upstream planner bug (fixed in PG 18; absent in PG 15-16) where
+        # constant PARTITION BY expressions matching a GROUPING SETS column get folded
+        # away, collapsing (7) and (NULL) into one partition (COUNT(*) = 2 instead of 1).
+        for r9_6_name, r9_6_sql in (
+            (
+                "R9-6C_grouping_sets_constant_literal_in_window_partition",
+                "SELECT 7 AS k, COUNT(*) OVER (PARTITION BY 7) "
+                "FROM (VALUES (1), (2)) t(i) "
+                "GROUP BY GROUPING SETS ((1), ()) ORDER BY 1 NULLS FIRST;",
+            ),
+            (
+                "R9-6D_grouping_sets_constant_expr_in_window_partition",
+                "SELECT (7 + 0) AS k, COUNT(*) OVER (PARTITION BY (7 + 0)) "
+                "FROM (VALUES (1), (2)) t(i) "
+                "GROUP BY GROUPING SETS (((7 + 0)), ()) ORDER BY 1 NULLS FIRST;",
+            ),
+        ):
+            if 170000 <= server_version_num < 180000:
+                assert_yaap_result(
+                    cluster,
+                    r9_6_name,
+                    r9_6_sql,
+                    "|1\n7|1",
+                    extra_gucs=r9_guc,
+                )
+            else:
+                assert_diff_equal(
+                    cluster,
+                    r9_6_name,
+                    r9_6_sql,
+                    extra_gucs=r9_guc,
+                    require_yaap=True,
+                    sort_rows=True,
+                )
         # R9-7: Strict-mode SUM(DECIMAL(38, 0)) uses exact VARNUMERIC_SUM without 128-bit overflow.
         assert_diff_equal(
             cluster,
