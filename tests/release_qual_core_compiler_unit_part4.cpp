@@ -1366,8 +1366,8 @@ TestOptimizerAuditReviews1And2Remediation()
 	/* 6. PR #272 Self-Review Follow-Ups:
 	 *    (a) PushInnerJoinsBelowLeftJoins pushes selective INNER JOIN C below LEFT JOIN
 	 *        even when LEFT JOIN ON contains checked division (matching DuckDB & default PG);
-	 *    (b) CommonSubplanElimination must NOT hoist even non-throwing join/agg subtrees out
-	 *        from underneath `is_onetime_gate` projections;
+	 *    (b) CommonSubplanElimination must NOT hoist throwing join/agg subtrees out
+	 *        from underneath conditionally executed cross-product branches;
 	 *    (c) ValidatePhysicalPlanBindings rejects out-of-scope CTE_SCAN and unbound DELIM_SCAN. */
 	{
 		/* (a) Selective INNER JOIN C pushes below LEFT JOIN despite throwing LEFT JOIN ON */
@@ -1433,7 +1433,7 @@ TestOptimizerAuditReviews1And2Remediation()
 				   yaap::JOIN_INNER);
 
 		/* (b) CSE shares non-throwing agg subtrees freely while refusing to hoist
-		 *     throwing subtrees out of a LogicalDummyScan-gated CROSS_PRODUCT. */
+		 *     throwing subtrees out of a potentially empty CROSS_PRODUCT sibling. */
 		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
 			"count", {}, true, LogicalType::Bigint());
 		auto build_gated_agg_branch = [&](size_t base_tid, bool throwing_group) {

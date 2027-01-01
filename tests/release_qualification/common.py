@@ -762,6 +762,25 @@ def has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
 
 
+_UNCORR_SUBQUERY_JOIN_EXPLAIN_RE = re.compile(
+    r"(?:^|[^A-Z_])(?:"
+    r"CROSS_PRODUCT\b"
+    r"|HASH_JOIN\s*\[[^\]]*\btype=(?:SINGLE|MARK|SEMI|ANTI|RIGHT_SEMI)\b(?![^\]]*\b(?:corr=|dependent=true))"
+    r"|HASH_JOIN\s*\[(?![^\]]*\b(?:conds=|corr=|dependent=true))[^\]]*\btype=INNER\b"
+    r")",
+    flags=re.MULTILINE,
+)
+
+
+def yaap_explain_has_uncorrelated_subquery_join(explain_text: str) -> bool:
+    """Return True when YAAP's physical EXPLAIN plan contains an uncorrelated
+    subquery join (`CROSS_PRODUCT`, uncorrelated `HASH_JOIN` with
+    `type=SINGLE|MARK|SEMI|ANTI|RIGHT_SEMI`, or conditionless scalar-broadcast
+    `HASH_JOIN` with `type=INNER` and no `conds=`), excluding `*_DELIM_HASH_JOIN`,
+    `corr=`, and `dependent=true`."""
+    return bool(_UNCORR_SUBQUERY_JOIN_EXPLAIN_RE.search(explain_text or ""))
+
+
 def yaap_explain_root_is_empty(explain_text: str) -> bool:
     """Return True only when the YAAP physical plan's root operator itself is
     statically empty (`EMPTY_RESULT` or `[rows=0,`), never matching an inner

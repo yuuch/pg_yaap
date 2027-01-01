@@ -684,12 +684,16 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
 	}
 	auto left = CreatePlan(*op.children[0]);
 	auto right = CreatePlan(*op.children[1]);
-	const bool left_delim_gate = left->estimated_cardinality <= 1 &&
-								 SubtreeHasPhysicalDelimScan(left.get()) &&
-								 !SubtreeHasPhysicalDelimScan(right.get());
-	const bool right_delim_gate = right->estimated_cardinality <= 1 &&
-								  SubtreeHasPhysicalDelimScan(right.get()) &&
-								  !SubtreeHasPhysicalDelimScan(left.get());
+	const bool left_has_delim = SubtreeHasPhysicalDelimScan(left.get());
+	const bool right_has_delim = SubtreeHasPhysicalDelimScan(right.get());
+	const bool left_delim_gate =
+		left->estimated_cardinality <= 1 &&
+		(IsPhysicalDelimGateSubtree(left.get()) || (left_has_delim && !right_has_delim)) &&
+		!IsPhysicalDelimGateSubtree(right.get());
+	const bool right_delim_gate =
+		right->estimated_cardinality <= 1 &&
+		(IsPhysicalDelimGateSubtree(right.get()) || (right_has_delim && !left_has_delim)) &&
+		!IsPhysicalDelimGateSubtree(left.get());
 	if (!left_delim_gate && !right_delim_gate &&
 		(IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get()))) {
 		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), op.estimated_cardinality);

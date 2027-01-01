@@ -1895,12 +1895,19 @@ bool
 IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
 {
 	const PhysicalOperator *cur = op;
+	bool saw_filter_or_limit = false;
 	while (cur != nullptr) {
 		switch (cur->type) {
 			case PhysicalOperatorType::DELIM_SCAN:
-				return true;
+				return saw_filter_or_limit;
 			case PhysicalOperatorType::FILTER:
 			case PhysicalOperatorType::LIMIT:
+				saw_filter_or_limit = true;
+				if (cur->children.size() != 1 || cur->children[0] == nullptr) {
+					return false;
+				}
+				cur = cur->children[0].get();
+				continue;
 			case PhysicalOperatorType::PROJECTION:
 				if (cur->children.size() != 1 || cur->children[0] == nullptr) {
 					return false;

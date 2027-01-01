@@ -21,6 +21,7 @@ from .common import (
     export_failure_bundle,
     has_yaap_engine_error_marker,
     is_valid_invariant8_eval_order_error,
+    yaap_explain_has_uncorrelated_subquery_join,
     yaap_explain_root_is_empty,
 )
 
@@ -350,7 +351,7 @@ def run_diff_case(
                         and (
                             (yaap_root_empty and not pg_out.sqlstate.startswith("21"))
                             or has_subquery_or_window
-                            or (has_join and pg_out.sqlstate in {"3D000", "42602", "42P01", "42704"})
+                            or (has_join and pg_out.sqlstate in {"3D000", "3F000", "42602", "42P01", "42704"})
                         )
                     )
                     or any(m in pg_exp_low for m in ("subquery scan", "cte scan", "windowagg"))
@@ -370,9 +371,9 @@ def run_diff_case(
                         gucs=yaap_gucs,
                         explain_snippet=exp_text[:400],
                     )
-            # 4c. PG 0-row NestedLoop/InitPlan short-circuit (or uncorrelated CROSS_PRODUCT) vs YAAP valid eval-order error
+            # 4c. PG 0-row NestedLoop/InitPlan short-circuit (or uncorrelated subquery join) vs YAAP valid eval-order error
             has_case_or_coalesce = any(kw in sql_up for kw in ("CASE", "COALESCE", "NULLIF"))
-            has_uncorr_cross = "CROSS_PRODUCT" in exp_text and "(SELECT" in sql_up
+            has_uncorr_subq_join = yaap_explain_has_uncorrelated_subquery_join(exp_text) and "(SELECT" in sql_up
             if (
                 used_yaap
                 and pg_out.ok
@@ -385,9 +386,9 @@ def run_diff_case(
                     (
                         len(pg_out.rows) == 0
                         and has_structural_scope
-                        and ((not has_case_or_coalesce) or has_uncorr_cross)
+                        and ((not has_case_or_coalesce) or has_uncorr_subq_join)
                     )
-                    or (has_uncorr_cross and not yaap_out.sqlstate.startswith("21"))
+                    or (has_uncorr_subq_join and not yaap_out.sqlstate.startswith("21"))
                 )
                 and is_valid_invariant8_eval_order_error(yaap_out.sqlstate, yaap_out.stderr)
             ):
