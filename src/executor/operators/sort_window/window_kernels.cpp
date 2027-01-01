@@ -1,7 +1,8 @@
+#include "common/exec_error.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/sort_window/window_kernels.hpp"
 
 #include <limits>
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/exec_host_ops.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
@@ -102,7 +103,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						continue;
 					}
 					if (nbuckets <= 0)
-						YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTILE,
+						YaapThrowError(YaapSqlState::kInvalidArgumentForNtile,
 						                "argument of ntile must be greater than zero");
 					ntile = 1;
 					rows_per_bucket = 0;
@@ -145,7 +146,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				}
 				return;
 			}
-			Assert(peer_info != nullptr);
+			YAAP_ASSERT(peer_info != nullptr);
 			const double denom = static_cast<double>(run_len - 1);
 			for (const WindowPeerGroup &pg : peer_info->groups)
 			{
@@ -160,7 +161,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		}
 		case WindowFuncKind::CUME_DIST:
 		{
-			Assert(peer_info != nullptr);
+			YAAP_ASSERT(peer_info != nullptr);
 			const double denom = static_cast<double>(run_len);
 			for (const WindowPeerGroup &pg : peer_info->groups)
 			{
@@ -264,7 +265,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				return;
 			}
 			if (nth <= 0)
-				YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+				YaapThrowError(YaapSqlState::kInvalidArgumentForNthValue,
 				                "argument of nth_value must be greater than zero");
 			FrameSlice slices[3];
 			const uint8_t ns = BuildFrameSlices(f_lo, f_hi, dst_idx, wf.frame_exclude, peer_info, run_start, slices);
@@ -480,7 +481,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (is_double_out)
 		{
 			auto throw_float_ovf = []() {
-				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+				YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 				                "value out of range: overflow");
 			};
 			const bool is_f32_sum =
@@ -622,7 +623,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			return;
 		}
-		/* int64 / int32 / scaled numeric */
+		/* int64_t / int32_t / scaled numeric */
 		if (prefix_int_accel.Ready())
 		{
 			NumericWideInt acc = WideIntFromInt64(0);
@@ -713,7 +714,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
 	{
 		auto throw_float_ovf = []() {
-			YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+			YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 			                "value out of range: overflow");
 		};
 		const bool is_f32_sum =
@@ -1218,7 +1219,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	/* GROUPS frame mode */
 	if (wf.frame_mode == WindowFrameModeDesc::GROUPS)
 	{
-		Assert(peer_info != nullptr);
+		YAAP_ASSERT(peer_info != nullptr);
 		const size_t m = peer_info->groups.size();
 		for (size_t g = 0; g < m; ++g)
 		{

@@ -1,10 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <memory>
 #include <optional>
@@ -28,7 +25,7 @@ namespace pipeline {
 struct OpDescriptor;
 
 struct WindowPartitionShared {
-	pg_atomic_uint64 chains_head;
+	YaapAtomicU64 chains_head;
 };
 
 struct WindowSharedPayload {
@@ -36,16 +33,16 @@ struct WindowSharedPayload {
 	uint32_t         partition_mask;
 	bool             finalized;
 	uint8_t          _pad[3];
-	pg_atomic_uint32 next_partition;
-	pg_atomic_uint32 active_pinners;
-	pg_atomic_uint64 pinned_bytes;
-	dsa_pointer      partitions_dp; /* WindowPartitionShared[partition_count] */
-	dsa_pointer      arena_dp;
+	YaapAtomicU32 next_partition;
+	YaapAtomicU32 active_pinners;
+	YaapAtomicU64 pinned_bytes;
+	YaapShmemPtr      partitions_dp; /* WindowPartitionShared[partition_count] */
+	YaapShmemPtr      arena_dp;
 };
 
 class WindowGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_pointer            layout_dp = InvalidDsaPointer;
+	YaapShmemPtr            layout_dp = kInvalidShmemPtr;
 	const TupleDataLayout *layout = nullptr;
 	const uint16_t        *partition_keys = nullptr;
 	uint16_t               n_partition_keys = 0;
@@ -55,13 +52,13 @@ public:
 	uint16_t               n_window_funcs = 0;
 	uint64_t               rank_limit = 0;
 	bool                   use_local_topk = false;
-	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
+	YaapShmemPtr            shared_payload_dp = kInvalidShmemPtr;
 	WindowSharedPayload   *payload = nullptr;
 	WindowPartitionShared *partitions = nullptr;
 };
 
 struct WindowLocalTopKBuffer {
-	explicit WindowLocalTopKBuffer(MemoryContext mcxt)
+	explicit WindowLocalTopKBuffer(YaapMemoryContext mcxt)
 		: row_bytes(PgMemoryContextAllocator<uint8_t>(mcxt)),
 		  str_heap(PgMemoryContextAllocator<char>(mcxt))
 	{
@@ -75,7 +72,7 @@ struct WindowLocalTopKBuffer {
 
 class WindowLocalSinkState final : public LocalSinkState {
 public:
-	explicit WindowLocalSinkState(MemoryContext mcxt)
+	explicit WindowLocalSinkState(YaapMemoryContext mcxt)
 		: writers(PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(mcxt)),
 		  initialized(PgMemoryContextAllocator<uint8_t>(mcxt)),
 		  last_used(PgMemoryContextAllocator<uint64_t>(mcxt)),
@@ -86,7 +83,7 @@ public:
 
 	~WindowLocalSinkState() override;
 
-	dsa_area *dsa = nullptr;
+	YaapShmemArea *dsa = nullptr;
 	buffer::YaapBufferSharedState *budget = nullptr;
 	PgVector<buffer::YaapSegmentedTdc> writers;
 	PgVector<uint8_t> initialized;
@@ -103,7 +100,7 @@ public:
 class WindowGlobalSourceState final : public GlobalSourceState {
 public:
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer            layout_dp = InvalidDsaPointer;
+	YaapShmemPtr            layout_dp = kInvalidShmemPtr;
 	const uint16_t        *partition_keys = nullptr;
 	uint16_t               n_partition_keys = 0;
 	const SortKeyDesc     *order_keys = nullptr;
@@ -121,7 +118,7 @@ struct WindowRowPtr {
 };
 
 struct WindowPinnedSeg {
-	dsa_pointer arena_dp = InvalidDsaPointer;
+	YaapShmemPtr arena_dp = kInvalidShmemPtr;
 	buffer::YaapSegmentHandle handle{};
 	buffer::YaapSharedSegmentReadLease lease{};
 	bool leased = false;
@@ -132,7 +129,7 @@ struct WindowOwnedByteArena {
 	PgVector<PgVector<char>> slabs;
 	size_t tail_used = 0;
 
-	explicit WindowOwnedByteArena(MemoryContext mcxt)
+	explicit WindowOwnedByteArena(YaapMemoryContext mcxt)
 		: slabs(PgMemoryContextAllocator<PgVector<char>>(mcxt))
 	{
 	}
@@ -163,7 +160,7 @@ struct WindowOwnedByteArena {
 };
 
 struct WindowFuncOutputCol {
-	explicit WindowFuncOutputCol(MemoryContext mcxt)
+	explicit WindowFuncOutputCol(YaapMemoryContext mcxt)
 		: int64_vals(PgMemoryContextAllocator<int64_t>(mcxt)),
 		  wide_vals(PgMemoryContextAllocator<NumericWideInt>(mcxt)),
 		  double_vals(PgMemoryContextAllocator<double>(mcxt)),
@@ -187,16 +184,16 @@ struct WindowFuncOutputCol {
 };
 
 struct WindowPendingSubPart {
-	dsa_pointer arena_dp = InvalidDsaPointer;
-	dsa_pointer first_desc_dp = InvalidDsaPointer;
+	YaapShmemPtr arena_dp = kInvalidShmemPtr;
+	YaapShmemPtr first_desc_dp = kInvalidShmemPtr;
 	uint64_t    bytes = 0;
 	uint32_t    rehash_depth = 0;
 };
 
 class WindowLocalSourceState final : public LocalSourceState {
 public:
-	explicit WindowLocalSourceState(MemoryContext mcxt,
-	                                dsa_area *dsa,
+	explicit WindowLocalSourceState(YaapMemoryContext mcxt,
+	                                YaapShmemArea *dsa,
 	                                WindowSharedPayload *payload = nullptr,
 	                                buffer::YaapBufferSharedState *budget = nullptr)
 		: dsa_(dsa),
@@ -206,12 +203,12 @@ public:
 		  pending_sub_parts(PgMemoryContextAllocator<WindowPendingSubPart>(mcxt)),
 		  rows(PgMemoryContextAllocator<WindowRowPtr>(mcxt)),
 		  func_outputs(PgMemoryContextAllocator<WindowFuncOutputCol>(mcxt)),
-		  stream_chains(PgMemoryContextAllocator<std::pair<dsa_pointer, dsa_pointer>>(mcxt)) {}
+		  stream_chains(PgMemoryContextAllocator<std::pair<YaapShmemPtr, YaapShmemPtr>>(mcxt)) {}
 	~WindowLocalSourceState() override;
 
 	void ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget);
 
-	dsa_area *dsa_ = nullptr;
+	YaapShmemArea *dsa_ = nullptr;
 	WindowSharedPayload *payload_ = nullptr;
 	buffer::YaapBufferSharedState *budget_ = nullptr;
 	bool holding_pinner_ = false;
@@ -226,9 +223,9 @@ public:
 	bool finished = false;
 	/* 2-pass O(1)-memory streaming state for oversized unordered full-partition aggs */
 	bool stream_active = false;
-	PgVector<std::pair<dsa_pointer, dsa_pointer>> stream_chains;
+	PgVector<std::pair<YaapShmemPtr, YaapShmemPtr>> stream_chains;
 	size_t stream_chain_idx = 0;
-	dsa_pointer stream_seg_dp = InvalidDsaPointer;
+	YaapShmemPtr stream_seg_dp = kInvalidShmemPtr;
 	WindowPinnedSeg stream_seg{};
 	uint32_t stream_row_idx = 0;
 	std::optional<buffer::YaapSpillStore> spill_store;
@@ -237,11 +234,11 @@ public:
 class ExecWindow final : public ExecOperator {
 public:
 	ExecWindow(const TupleDataLayout *layout,
-	               dsa_pointer layout_dp,
+	               YaapShmemPtr layout_dp,
 	               std::span<const uint16_t> partition_keys,
 	               std::span<const SortKeyDesc> order_keys,
 	               std::span<const WindowFuncDesc> window_funcs,
-	               dsa_pointer shared_payload_dp = InvalidDsaPointer,
+	               YaapShmemPtr shared_payload_dp = kInvalidShmemPtr,
 	               uint64_t rank_limit = 0)
 		: ExecOperator(ExecOperatorType::WINDOW)
 		, layout_(layout)
@@ -275,26 +272,26 @@ public:
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout *layout() const { return layout_; }
-	dsa_pointer            layout_dp() const { return layout_dp_; }
+	YaapShmemPtr            layout_dp() const { return layout_dp_; }
 	const uint16_t        *partition_keys() const { return partition_keys_; }
 	uint16_t               n_partition_keys() const { return n_partition_keys_; }
 	const SortKeyDesc     *order_keys() const { return order_keys_; }
 	uint16_t               n_order_keys() const { return n_order_keys_; }
 	const WindowFuncDesc  *window_funcs() const { return window_funcs_; }
 	uint16_t               n_window_funcs() const { return n_window_funcs_; }
-	dsa_pointer            shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr            shared_payload_dp() const { return shared_payload_dp_; }
 	uint64_t               rank_limit() const { return rank_limit_; }
 
 private:
 	const TupleDataLayout *layout_ = nullptr;
-	dsa_pointer            layout_dp_;
+	YaapShmemPtr            layout_dp_;
 	const uint16_t        *partition_keys_ = nullptr;
 	uint16_t               n_partition_keys_;
 	const SortKeyDesc     *order_keys_ = nullptr;
 	uint16_t               n_order_keys_;
 	const WindowFuncDesc  *window_funcs_ = nullptr;
 	uint16_t               n_window_funcs_;
-	dsa_pointer            shared_payload_dp_;
+	YaapShmemPtr            shared_payload_dp_;
 	uint64_t               rank_limit_ = 0;
 };
 

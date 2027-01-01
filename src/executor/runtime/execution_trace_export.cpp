@@ -1,6 +1,7 @@
 #include "runtime/execution_trace.hpp"
 
 extern "C" {
+#include "utils/dsa.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "utils/elog.h"

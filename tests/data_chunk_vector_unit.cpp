@@ -18,6 +18,7 @@ extern "C" {
 #include "functions/kernels/like_match.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
+#include "types/decimal.hpp"
 #include "util/bitmask_util.hpp"
 
 sigjmp_buf *PG_exception_stack = nullptr;
@@ -2020,6 +2021,8 @@ int
 main()
 {
 	pg_yaap::RegisterPgChunkAllocator();
+	uint32_t dec_special_flag = 0;
+	yaap::core::decimal_special::ScopedAttach dec_special_scope(&dec_special_flag);
 	{
 		pg_yaap::ExecHostRuntimeOps mock_ops{};
 		mock_ops.current_memory_context = []() noexcept -> pg_yaap::YaapMemoryContext {

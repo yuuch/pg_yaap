@@ -1,14 +1,9 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "miscadmin.h"
-#include "storage/procarray.h"
-}
-
-#include "postgres/compat/pg_cpp_guard.hpp"
-#include "runtime/dsm_control.hpp"
+#include "common/exec_host_runtime.hpp"
 #include "common/pipeline_types.hpp"
+#include "common/yaap_atomics.hpp"
+#include "runtime/dsm_control.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -16,11 +11,12 @@ namespace pipeline {
 static inline bool
 LatchShutdownIfLeaderDead(PipelineSharedControl *ctl)
 {
-	if (ctl == nullptr || ctl->leader_pid == 0 || ctl->leader_pid == MyProcPid)
+	const auto &ops = GetExecHostRuntimeOps();
+	if (ctl == nullptr || ctl->leader_pid == 0 || ctl->leader_pid == ops.current_process_pid())
 		return false;
-	if (BackendPidGetProc(ctl->leader_pid) != nullptr)
+	if (ops.is_process_alive(ctl->leader_pid))
 		return false;
-	pg_atomic_write_membarrier_u32(&ctl->shutdown_requested, 1u);
+	YaapAtomicWriteMembarrier(&ctl->shutdown_requested, 1u);
 	return true;
 }
 
@@ -28,19 +24,16 @@ static inline bool
 PipelineCancelRequested(ExecCtx &ctx)
 {
 	if (ctx.control != nullptr &&
-		pg_atomic_read_u32(&ctx.control->shutdown_requested) != 0)
+	    YaapAtomicRead(&ctx.control->shutdown_requested) != 0)
 		return true;
-	/* BackendPidGetProc acquires ProcArrayLock globally across backends; probe
-	 * it periodically per worker process instead of on every chunk/row check.
-	 * Latch shutdown_requested on leader disappearance so task-completion hooks
-	 * observe cancellation deterministically and never mark truncated tasks OK. */
+	/* Process liveness checks may acquire a global process-table lock on the host;
+	 * probe periodically per worker process instead of on every chunk/row check. */
 	static uint32_t s_leader_liveness_tick = 0;
 	if (ctx.control != nullptr &&
-		(++s_leader_liveness_tick & 1023u) == 0 &&
-		LatchShutdownIfLeaderDead(ctx.control))
+	    (++s_leader_liveness_tick & 1023u) == 0 &&
+	    LatchShutdownIfLeaderDead(ctx.control))
 		return true;
-	if (unlikely(InterruptPending))
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+	YaapCheckForInterrupts();
 	return false;
 }
 

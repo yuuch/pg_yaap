@@ -395,11 +395,11 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 							pc.deformer->set_jit_func(fn);
 							if (ctx.control != nullptr)
 							{
-								pg_atomic_fetch_add_u32(&ctx.control->jit_compiled_count, 1);
+								YaapAtomicFetchAdd(&ctx.control->jit_compiled_count, 1);
 								if (cache_hit)
-									pg_atomic_fetch_add_u32(&ctx.control->jit_cache_hit_count, 1);
+									YaapAtomicFetchAdd(&ctx.control->jit_cache_hit_count, 1);
 								else if (compile_ns > 0)
-									pg_atomic_fetch_add_u64(&ctx.control->jit_compile_ns, compile_ns);
+									YaapAtomicFetchAdd(&ctx.control->jit_compile_ns, compile_ns);
 							}
 						}
 					}

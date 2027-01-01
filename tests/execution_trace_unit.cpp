@@ -32,6 +32,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_trace.hpp"
+using namespace pg_yaap;
 
 /* ---- Minimal PostgreSQL backend stubs ---- */
 
@@ -94,7 +95,7 @@ int geterrcode(void) { return ERRCODE_INTERNAL_ERROR; }
 int errcode(int) { return 0; }
 
 struct FakeDsaHeader {
-	pg_atomic_uint64 offset;
+	YaapAtomicU64 offset;
 	size_t           capacity;
 };
 
@@ -106,7 +107,7 @@ dsa_allocate_extended(dsa_area *, size_t size, int flags)
 	assert(g_dsa_base != nullptr);
 	auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
 	const size_t aligned = MAXALIGN(size ? size : 8);
-	uint64_t cur = pg_atomic_read_u64(&hdr->offset);
+	uint64_t cur = YaapAtomicRead(&hdr->offset);
 	for (;;)
 	{
 		if (cur + aligned > hdr->capacity)
@@ -115,7 +116,7 @@ dsa_allocate_extended(dsa_area *, size_t size, int flags)
 				return InvalidDsaPointer;
 			std::abort();
 		}
-		if (pg_yaap_atomic_compare_exchange_u64(&hdr->offset, &cur, cur + aligned))
+		if (YaapAtomicCompareExchange(&hdr->offset, &cur, cur + aligned))
 			break;
 	}
 	if (flags & DSA_ALLOC_ZERO)
@@ -241,12 +242,12 @@ struct SharedTestRegion {
 		control->plan_image_bytes = 0;
 		control->plan_image_align_pad = 0;
 		control->dsa_limit_bytes = dsa_bytes;
-		pg_atomic_init_u32(&control->trace_mode, 0);
+		YaapAtomicInit(&control->trace_mode, 0);
 		control->trace_root = InvalidDsaPointer;
 
 		g_dsa_base = ptr + MAXALIGN(sizeof(PipelineSharedControl));
 		auto *hdr = reinterpret_cast<FakeDsaHeader *>(g_dsa_base);
-		pg_atomic_init_u64(&hdr->offset, MAXALIGN(sizeof(FakeDsaHeader)));
+		YaapAtomicInit(&hdr->offset, MAXALIGN(sizeof(FakeDsaHeader)));
 		hdr->capacity = dsa_bytes;
 	}
 
@@ -680,7 +681,7 @@ TestGracefulOomDegradation()
 		                                     YaapTraceLevel::DETAIL, 1024, 1024 * 1024));
 		assert(!YaapTraceIsEnabled());
 		assert(!YaapTraceIsDetailEnabled());
-		assert(pg_atomic_read_u32(&region.control->trace_mode) == 0);
+		assert(YaapAtomicRead(&region.control->trace_mode) == 0);
 	}
 	/* 2. Mid-init OOM on events_dp rolls back shared_dp and raw_headers_dp via dsa_free. */
 	{
@@ -693,7 +694,7 @@ TestGracefulOomDegradation()
 		                                     YaapTraceLevel::DETAIL, 2048, 16 * 1024 * 1024));
 		assert(g_dsa_free_calls == 2);
 		assert(!YaapTraceIsEnabled());
-		assert(pg_atomic_read_u32(&region.control->trace_mode) == 0);
+		assert(YaapAtomicRead(&region.control->trace_mode) == 0);
 	}
 }
 

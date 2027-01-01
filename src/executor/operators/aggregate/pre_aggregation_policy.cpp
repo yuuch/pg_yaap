@@ -1,5 +1,7 @@
-#include "postgres/compat/pg_yaap_postgres.h"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/dsa_allocation.hpp"
 #include "operators/aggregate/pre_aggregation_policy.hpp"
 
 #include "row_store/prefix_sort.hpp"
@@ -45,10 +47,10 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 		{
 			HashAggPartition &part = local.local_partitions[p];
 			part.local_mode = HashAggLocalMode::BYPASS_AHT;
-			if (DsaPointerIsValid(part.aht_dp))
+			if (ShmemPtrIsValid(part.aht_dp))
 			{
 				DestroyAht(ctx, part.aht_dp);
-				part.aht_dp = InvalidDsaPointer;
+				part.aht_dp = kInvalidShmemPtr;
 			}
 		}
 		return;
@@ -65,7 +67,7 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 			const uint32_t existing = tdc != nullptr
 				? YaapAtomicRead(&tdc->row_count)
 				: 0u;
-			if (existing > 0 && DsaPointerIsValid(part.aht_dp))
+			if (existing > 0 && ShmemPtrIsValid(part.aht_dp))
 			{
 				part.local_mode = HashAggLocalMode::FROZEN_AHT;
 				any_frozen = true;
@@ -73,10 +75,10 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 			else
 			{
 				part.local_mode = HashAggLocalMode::BYPASS_AHT;
-				if (DsaPointerIsValid(part.aht_dp))
+				if (ShmemPtrIsValid(part.aht_dp))
 				{
 					DestroyAht(ctx, part.aht_dp);
-					part.aht_dp = InvalidDsaPointer;
+					part.aht_dp = kInvalidShmemPtr;
 				}
 			}
 		}
@@ -103,10 +105,10 @@ MaybePromoteFrozenLocalAhtToBypass(ExecCtx &ctx, HashAggLocalSinkState &local)
 	{
 		HashAggPartition &part = local.local_partitions[p];
 		part.local_mode = HashAggLocalMode::BYPASS_AHT;
-		if (DsaPointerIsValid(part.aht_dp))
+		if (ShmemPtrIsValid(part.aht_dp))
 		{
 			DestroyAht(ctx, part.aht_dp);
-			part.aht_dp = InvalidDsaPointer;
+			part.aht_dp = kInvalidShmemPtr;
 		}
 	}
 }
@@ -118,10 +120,10 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
                             uint32_t part_idx)
 {
 	HashAggPartition &part = local.local_partitions[part_idx];
-	if (DsaPointerIsValid(part.bypass_tail_dp))
+	if (ShmemPtrIsValid(part.bypass_tail_dp))
 	{
 		auto *tail = static_cast<HashAggBypassBlock *>(
-			dsa_get_address(ctx.dsa, part.bypass_tail_dp));
+			YaapShmemGetAddress(ctx.dsa, part.bypass_tail_dp));
 		if (tail != nullptr &&
 			YaapAtomicRead(&tail->tdc.row_count) < tail->tdc.row_capacity)
 			return tail;
@@ -136,7 +138,7 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 			for (uint32_t p = 0; p < local.partition_count; ++p)
 				FlushBypassPartitionToSpill(ctx, global, local, p);
 			ReleaseWorkerBypassSlabs(ctx, global.payload, slot);
-			local.bypass_slab_dp = InvalidDsaPointer;
+			local.bypass_slab_dp = kInvalidShmemPtr;
 			local.bypass_slab_base = nullptr;
 			local.bypass_slab_offset = 0;
 			local.bypass_slab_capacity = 0;
@@ -162,8 +164,8 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 			}
 		}
 
-		volatile dsa_pointer new_slab_dp = InvalidDsaPointer;
-		yaap::postgres::InvokePgTryWithCleanup(
+		volatile YaapShmemPtr new_slab_dp = kInvalidShmemPtr;
+		RunWithErrorCleanup(
 			[&]() {
 			new_slab_dp = YaapDsaAllocate(ctx.dsa, kHashAggBypassSlabBytes, 0);
 					},
@@ -171,12 +173,12 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 			if (budget != nullptr)
 				buffer::YaapBufferReleaseExternalBytes(budget, kHashAggBypassSlabBytes);
 					});
-		auto *new_slab_base = static_cast<uint8_t *>(dsa_get_address(ctx.dsa, new_slab_dp));
+		auto *new_slab_base = static_cast<uint8_t *>(YaapShmemGetAddress(ctx.dsa, new_slab_dp));
 		auto *hdr = reinterpret_cast<HashAggBypassSlabHeader *>(new_slab_base);
 		auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
 		hdr->next_slab_dp = (slabs != nullptr && slot < global.payload->local_state_slot_count)
 			? slabs[slot]
-			: InvalidDsaPointer;
+			: kInvalidShmemPtr;
 		hdr->_pad = 0;
 		if (slabs != nullptr && slot < global.payload->local_state_slot_count)
 			slabs[slot] = new_slab_dp;
@@ -189,9 +191,9 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 
 	const uint32_t block_off = local.bypass_slab_offset;
 	local.bypass_slab_offset += kHashAggBypassBlockBytes;
-	const dsa_pointer block_dp = local.bypass_slab_dp + block_off;
+	const YaapShmemPtr block_dp = local.bypass_slab_dp + block_off;
 	auto *block = reinterpret_cast<HashAggBypassBlock *>(local.bypass_slab_base + block_off);
-	block->next_dp = InvalidDsaPointer;
+	block->next_dp = kInvalidShmemPtr;
 	block->_pad = 0;
 	const uint32_t header_bytes =
 		static_cast<uint32_t>(offsetof(HashAggBypassBlock, tdc)) +
@@ -199,10 +201,10 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 	const uint32_t row_cap = (kHashAggBypassBlockBytes - header_bytes) / local.layout->row_width;
 	TupleDataCollectionInit(&block->tdc, row_cap, local.layout->row_width, local.layout_dp, 0);
 
-	if (DsaPointerIsValid(part.bypass_tail_dp))
+	if (ShmemPtrIsValid(part.bypass_tail_dp))
 	{
 		auto *prev_tail = static_cast<HashAggBypassBlock *>(
-			dsa_get_address(ctx.dsa, part.bypass_tail_dp));
+			YaapShmemGetAddress(ctx.dsa, part.bypass_tail_dp));
 		if (prev_tail != nullptr)
 			prev_tail->next_dp = block_dp;
 	}
@@ -215,16 +217,16 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 }
 
 static inline void
-TightenHashAggTopNBound(pg_atomic_uint64 *global_bound,
+TightenHashAggTopNBound(YaapAtomicU64 *global_bound,
                         uint64_t new_w0,
                         uint64_t &cached) noexcept
 {
 	if (new_w0 >= cached)
 		return;
-	uint64_t cur = pg_atomic_read_u64(global_bound);
+	uint64_t cur = YaapAtomicRead(global_bound);
 	while (new_w0 < cur)
 	{
-		if (pg_yaap_atomic_compare_exchange_u64(global_bound, &cur, new_w0))
+		if (YaapAtomicCompareExchange(global_bound, &cur, new_w0))
 		{
 			cached = new_w0;
 			return;
@@ -394,7 +396,7 @@ ScreenHashAggChunkByTopNBound(const HashAggTopNFilterSpec &tf,
 	    local.layout == nullptr || tf.group_col_idx >= local.layout->column_count)
 		return logical_n;
 
-	const uint64_t bound_w0 = pg_atomic_read_u64(&global.payload->topn_bound_w0);
+	const uint64_t bound_w0 = YaapAtomicRead(&global.payload->topn_bound_w0);
 	local.topn_cached_bound = bound_w0;
 	if (bound_w0 == UINT64_MAX)
 		return logical_n;

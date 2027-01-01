@@ -1,15 +1,12 @@
-#include "postgres/compat/pg_yaap_postgres.h"
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/sort_window/exec_window.hpp"
 #include "operators/sort_window/window_frame.hpp"
 #include "operators/sort_window/window_kernels.hpp"
 #include "operators/sort_window/window_partition.hpp"
 #include "operators/sort_window/window_peer_index.hpp"
 #include "operators/sort_window/window_topk.hpp"
-
-extern "C" {
-#include "miscadmin.h"
-#include "utils/elog.h"
-}
 
 #include "common/dsa_allocation.hpp"
 #include "row_store/prefix_sort.hpp"
@@ -20,8 +17,6 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/runtime_dsm.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 #include <algorithm>
 
 namespace pg_yaap::pipeline {
@@ -45,17 +40,17 @@ WindowLocalSinkState::~WindowLocalSinkState()
 
 WindowLocalSourceState::~WindowLocalSourceState()
 {
-	yaap::postgres::InvokePgCleanupNoThrow([&]() {
+	RunCleanupNoThrow([&]() {
 		ReleaseCurrentPartition(false, nullptr);
 		if (dsa_ != nullptr && budget_ != nullptr)
 		{
 			for (const auto &sp : pending_sub_parts)
 			{
-				for (dsa_pointer seg_dp = sp.first_desc_dp; DsaPointerIsValid(seg_dp);)
+				for (YaapShmemPtr seg_dp = sp.first_desc_dp; ShmemPtrIsValid(seg_dp);)
 				{
 					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-						dsa_get_address(dsa_, seg_dp));
-					const dsa_pointer next_seg = segment != nullptr ? segment->chain_next_dp : InvalidDsaPointer;
+						YaapShmemGetAddress(dsa_, seg_dp));
+					const YaapShmemPtr next_seg = segment != nullptr ? segment->chain_next_dp : kInvalidShmemPtr;
 					if (segment != nullptr)
 					{
 						const buffer::YaapSegmentHandle handle{
@@ -78,17 +73,17 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 	{
 		buffer::YaapSharedSegmentReleaseRead(dsa_, stream_seg.arena_dp, &stream_seg.lease);
 		stream_seg.leased = false;
-		if (retire_segments && eff_budget != nullptr && DsaPointerIsValid(stream_seg.arena_dp))
+		if (retire_segments && eff_budget != nullptr && ShmemPtrIsValid(stream_seg.arena_dp))
 			(void) buffer::YaapSharedSegmentRetire(dsa_, eff_budget, stream_seg.arena_dp, stream_seg.handle, true);
 	}
 	if (retire_segments && eff_budget != nullptr && dsa_ != nullptr && stream_active)
 	{
-		auto retire_from = [&](dsa_pointer arena_dp, dsa_pointer seg_dp) {
-			for (; DsaPointerIsValid(seg_dp);)
+		auto retire_from = [&](YaapShmemPtr arena_dp, YaapShmemPtr seg_dp) {
+			for (; ShmemPtrIsValid(seg_dp);)
 			{
 				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(dsa_, seg_dp));
-				const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+					YaapShmemGetAddress(dsa_, seg_dp));
+				const YaapShmemPtr next_seg = seg != nullptr ? seg->chain_next_dp : kInvalidShmemPtr;
 				if (seg != nullptr)
 				{
 					const buffer::YaapSegmentHandle h{seg->arena_id, seg->segment_id, seg->generation};
@@ -98,7 +93,7 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 			}
 		};
 		size_t next_chain = stream_chain_idx;
-		if (DsaPointerIsValid(stream_seg_dp) && stream_chain_idx < stream_chains.size())
+		if (ShmemPtrIsValid(stream_seg_dp) && stream_chain_idx < stream_chains.size())
 		{
 			retire_from(stream_chains[stream_chain_idx].first, stream_seg_dp);
 			next_chain = stream_chain_idx + 1;
@@ -108,7 +103,7 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 	}
 	stream_chains.clear();
 	stream_chain_idx = 0;
-	stream_seg_dp = InvalidDsaPointer;
+	stream_seg_dp = kInvalidShmemPtr;
 	stream_seg = WindowPinnedSeg{};
 	stream_row_idx = 0;
 	stream_active = false;
@@ -119,7 +114,7 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 			buffer::YaapSharedSegmentReleaseRead(dsa_, seg.arena_dp, &seg.lease);
 			seg.leased = false;
 		}
-		if (retire_segments && eff_budget != nullptr && DsaPointerIsValid(seg.arena_dp))
+		if (retire_segments && eff_budget != nullptr && ShmemPtrIsValid(seg.arena_dp))
 		{
 			(void) buffer::YaapSharedSegmentRetire(dsa_, eff_budget, seg.arena_dp, seg.handle, true);
 		}
@@ -139,10 +134,10 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 	{
 		if (reserved_pin_bytes_ > 0)
 		{
-			pg_atomic_sub_fetch_u64(&payload_->pinned_bytes, reserved_pin_bytes_);
+			YaapAtomicSubFetch(&payload_->pinned_bytes, reserved_pin_bytes_);
 			reserved_pin_bytes_ = 0;
 		}
-		pg_atomic_sub_fetch_u32(&payload_->active_pinners, 1);
+		YaapAtomicSubFetch(&payload_->active_pinners, 1);
 		holding_pinner_ = false;
 	}
 }
@@ -150,25 +145,25 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 int
 ExecWindow::MaxThreads(ExecCtx &ctx) const
 {
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return n_partition_keys_ == 0 ? 1 : static_cast<int>(ExecutionWorkerCount(ctx));
-	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	auto *payload = static_cast<WindowSharedPayload *>(YaapShmemGetAddress(ctx.dsa, payload_dp));
 	if (payload == nullptr || payload->partition_count <= 1)
 		return 1;
 	return std::max(1, std::min(static_cast<int>(ExecutionWorkerCount(ctx)),
 		static_cast<int>(payload->partition_count)));
 }
 
-static dsa_pointer
+static YaapShmemPtr
 SelectWindowSegmentArena(const ExecCtx &ctx, uint32_t parts)
 {
 	if (ctx.control == nullptr)
-		return InvalidDsaPointer;
+		return kInvalidShmemPtr;
 	auto *budget = ResolveWindowBufferState(ctx);
-	if (budget != nullptr && DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+	if (budget != nullptr && ShmemPtrIsValid(ctx.control->large_shared_segment_arena_root))
 	{
 		auto *large_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
 			ctx.control->large_shared_segment_arena_root);
@@ -184,9 +179,9 @@ SelectWindowSegmentArena(const ExecCtx &ctx, uint32_t parts)
 void
 ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	if (DsaPointerIsValid(payload_dp))
+	if (ShmemPtrIsValid(payload_dp))
 		return;
 
 	const uint16_t n_part_keys = n_partition_keys_;
@@ -201,8 +196,8 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 			/* Bound worst-case concurrent writable tails (workers * parts * seg_bytes)
 			 * to <= min(25% of hard_limit, soft_limit) while preserving 64 buckets
 			 * whenever headroom allows. */
-			const dsa_pointer base_arena = ctx.control->shared_segment_arena_root;
-			const auto *arena = DsaPointerIsValid(base_arena)
+			const YaapShmemPtr base_arena = ctx.control->shared_segment_arena_root;
+			const auto *arena = ShmemPtrIsValid(base_arena)
 				? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, base_arena)
 				: nullptr;
 			const uint64_t seg_bytes = (arena != nullptr && arena->segment_size > 0)
@@ -218,18 +213,18 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 		}
 	}
 	payload_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(WindowSharedPayload));
-	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	auto *payload = static_cast<WindowSharedPayload *>(YaapShmemGetAddress(ctx.dsa, payload_dp));
 	payload->partition_count = parts;
 	payload->partition_mask = parts - 1u;
 	payload->finalized = false;
-	pg_atomic_init_u32(&payload->next_partition, 0);
-	pg_atomic_init_u32(&payload->active_pinners, 0);
-	pg_atomic_init_u64(&payload->pinned_bytes, 0);
+	YaapAtomicInit(&payload->next_partition, 0);
+	YaapAtomicInit(&payload->active_pinners, 0);
+	YaapAtomicInit(&payload->pinned_bytes, 0);
 	payload->partitions_dp = YaapDsaAllocateZero(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
 	payload->arena_dp = SelectWindowSegmentArena(ctx, parts);
-	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
+	auto *part_arr = static_cast<WindowPartitionShared *>(YaapShmemGetAddress(ctx.dsa, payload->partitions_dp));
 	for (uint32_t p = 0; p < parts; ++p)
-		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
+		YaapAtomicInit(&part_arr[p].chains_head, kInvalidShmemPtr);
 	shared_payload_dp_ = payload_dp;
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
 }
@@ -258,13 +253,13 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 		  (state->window_funcs[0].kind == WindowFuncKind::RANK ||
 		   state->window_funcs[0].kind == WindowFuncKind::DENSE_RANK))));
 
-	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(payload_dp))
-		YAAP_ERROR("pg_yaap: window shared payload not initialized");
+	if (!ShmemPtrIsValid(payload_dp))
+		YaapThrowInternalError("pg_yaap: window shared payload not initialized");
 	state->shared_payload_dp = payload_dp;
-	state->payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
-	state->partitions = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp));
+	state->payload = static_cast<WindowSharedPayload *>(YaapShmemGetAddress(ctx.dsa, payload_dp));
+	state->partitions = static_cast<WindowPartitionShared *>(YaapShmemGetAddress(ctx.dsa, state->payload->partitions_dp));
 	return state;
 }
 
@@ -311,13 +306,13 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &local = static_cast<WindowLocalSinkState &>(input.local_state);
 	const TupleDataLayout *layout = global.layout;
 	if (layout == nullptr)
-		YAAP_ERROR("pg_yaap: window layout missing during sink");
-	const dsa_pointer arena_dp =
-		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+		YaapThrowInternalError("pg_yaap: window layout missing during sink");
+	const YaapShmemPtr arena_dp =
+		(global.payload != nullptr && ShmemPtrIsValid(global.payload->arena_dp))
 			? global.payload->arena_dp
-			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
-	if (!DsaPointerIsValid(arena_dp))
-		YAAP_ERROR("pg_yaap: window requires shared segment arena");
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : kInvalidShmemPtr);
+	if (!ShmemPtrIsValid(arena_dp))
+		YaapThrowInternalError("pg_yaap: window requires shared segment arena");
 	auto *budget = ResolveWindowBufferState(ctx);
 	local.dsa = ctx.dsa;
 	local.budget = budget;
@@ -464,10 +459,10 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
 	local.unordered_key_counts.Release();
 	const uint32_t nparts = global.payload->partition_count;
-	const dsa_pointer arena_dp =
-		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+	const YaapShmemPtr arena_dp =
+		(global.payload != nullptr && ShmemPtrIsValid(global.payload->arena_dp))
 			? global.payload->arena_dp
-			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : kInvalidShmemPtr);
 	auto *budget = ResolveWindowBufferState(ctx);
 	for (uint32_t p = 0; p < nparts; ++p)
 	{
@@ -483,21 +478,21 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto &writer = local.writers[p];
 		(void) buffer::YaapSegmentedTdcSpillChain(
 			ctx.dsa, budget, &writer,
-			ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+			ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr,
 			ctx.mcxt, "win", /*force=*/false,
 			/*stop_when_under_soft_limit=*/false,
 			EnsureWindowSpillStore(ctx, local.spill_store),
 			/*seal_active=*/true);
-		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
-			return dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
-		});
-		auto *node = static_cast<WindowChainNode *>(dsa_get_address(ctx.dsa, node_dp));
-		node->data_desc = yaap::postgres::InvokePgKernelCall([&]() {
+		const YaapShmemPtr node_dp = ([&]() {
+			return YaapDsaAllocateZero(ctx.dsa, sizeof(WindowChainNode));
+		})();
+		auto *node = static_cast<WindowChainNode *>(YaapShmemGetAddress(ctx.dsa, node_dp));
+		node->data_desc = ([&]() {
 			return buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, writer);
-		});
-		uint64_t head = pg_atomic_read_u64(&global.partitions[p].chains_head);
-		do { node->next = static_cast<dsa_pointer>(head); }
-		while (!pg_yaap_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
+		})();
+		uint64_t head = YaapAtomicRead(&global.partitions[p].chains_head);
+		do { node->next = static_cast<YaapShmemPtr>(head); }
+		while (!YaapAtomicCompareExchange(&global.partitions[p].chains_head, &head, node_dp));
 		local.initialized[p] = 0;
 	}
 	PgVector<WindowLocalTopKBuffer>(local.topk_bufs.get_allocator()).swap(local.topk_bufs);
@@ -531,15 +526,15 @@ ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 	state->n_window_funcs = n_window_funcs_;
 	state->window_funcs = state->n_window_funcs > 0 ? window_funcs_ : nullptr;
 
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	state->payload = DsaPointerIsValid(payload_dp)
-		? static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp)) : nullptr;
-	state->partitions = (state->payload != nullptr && DsaPointerIsValid(state->payload->partitions_dp))
-		? static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp)) : nullptr;
+	state->payload = ShmemPtrIsValid(payload_dp)
+		? static_cast<WindowSharedPayload *>(YaapShmemGetAddress(ctx.dsa, payload_dp)) : nullptr;
+	state->partitions = (state->payload != nullptr && ShmemPtrIsValid(state->payload->partitions_dp))
+		? static_cast<WindowPartitionShared *>(YaapShmemGetAddress(ctx.dsa, state->payload->partitions_dp)) : nullptr;
 
 	if (state->layout == nullptr || state->payload == nullptr || state->partitions == nullptr)
-		YAAP_ERROR("pg_yaap: window source state not initialized");
+		YaapThrowInternalError("pg_yaap: window source state not initialized");
 	return state;
 }
 
@@ -653,7 +648,7 @@ TryStartUnorderedFullPartStream(
 	ExecCtx &ctx,
 	const WindowGlobalSourceState &global,
 	WindowLocalSourceState &local,
-	const PgVector<std::pair<dsa_pointer, dsa_pointer>> &input_chains)
+	const PgVector<std::pair<YaapShmemPtr, YaapShmemPtr>> &input_chains)
 {
 	if (global.n_order_keys != 0 || global.layout == nullptr)
 		return UnorderedStreamResult::kIneligible;
@@ -709,22 +704,22 @@ TryStartUnorderedFullPartStream(
 	auto *spill_ptr = EnsureWindowSpillStore(ctx, local.spill_store);
 	for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 	{
-		for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+		for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 		{
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 			if (PipelineCancelRequested(ctx))
 				return UnorderedStreamResult::kCanceled;
 
 			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, seg_dp));
-			const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+				YaapShmemGetAddress(ctx.dsa, seg_dp));
+			const YaapShmemPtr next_seg = seg != nullptr ? seg->chain_next_dp : kInvalidShmemPtr;
 			if (seg != nullptr)
 			{
 				buffer::YaapSharedSegmentReadLease lease{};
 				AcquireWindowSegmentRead(ctx, in_arena_dp, seg, &lease, spill_ptr);
 				struct LeaseGuard {
-					dsa_area *dsa;
-					dsa_pointer arena_dp;
+					YaapShmemArea *dsa;
+					YaapShmemPtr arena_dp;
 					buffer::YaapSharedSegmentReadLease *lease;
 					~LeaseGuard() { buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, lease); }
 				} guard{ctx.dsa, in_arena_dp, &lease};
@@ -804,7 +799,7 @@ TryStartUnorderedFullPartStream(
 
 	local.stream_chains.assign(input_chains.begin(), input_chains.end());
 	local.stream_chain_idx = 0;
-	local.stream_seg_dp = InvalidDsaPointer;
+	local.stream_seg_dp = kInvalidShmemPtr;
 	local.stream_seg = WindowPinnedSeg{};
 	local.stream_row_idx = 0;
 	local.stream_active = true;
@@ -833,7 +828,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 
 		if (!local.active)
 		{
-			PgVector<std::pair<dsa_pointer, dsa_pointer>> input_chains;
+			PgVector<std::pair<YaapShmemPtr, YaapShmemPtr>> input_chains;
 			uint64_t part_bytes = 0;
 			uint32_t rehash_depth = 0;
 
@@ -847,34 +842,34 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			}
 			else
 			{
-				const uint32_t part = pg_atomic_fetch_add_u32(&global.payload->next_partition, 1);
+				const uint32_t part = YaapAtomicFetchAdd(&global.payload->next_partition, 1);
 				if (part >= global.payload->partition_count)
 				{
 					local.finished = true;
 					break;
 				}
-				const dsa_pointer chains_head = static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&global.partitions[part].chains_head));
-				if (!DsaPointerIsValid(chains_head))
+				const YaapShmemPtr chains_head = static_cast<YaapShmemPtr>(
+					YaapAtomicRead(&global.partitions[part].chains_head));
+				if (!ShmemPtrIsValid(chains_head))
 					continue;
 				/* Collect chain nodes in FIFO publication order (FinishLocalSink
 				 * prepends onto chains_head in LIFO order). */
 				PgVector<const WindowChainNode *> chain_nodes;
-				for (dsa_pointer ndp = chains_head; DsaPointerIsValid(ndp);)
+				for (YaapShmemPtr ndp = chains_head; ShmemPtrIsValid(ndp);)
 				{
-					const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
+					const auto *node = static_cast<const WindowChainNode *>(YaapShmemGetAddress(ctx.dsa, ndp));
 					chain_nodes.push_back(node);
 					ndp = node->next;
 				}
 				for (auto it = chain_nodes.rbegin(); it != chain_nodes.rend(); ++it)
 				{
 					const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, (*it)->data_desc);
-					if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
+					if (desc != nullptr && ShmemPtrIsValid(desc->first_desc_dp))
 					{
 						input_chains.emplace_back(desc->arena_dp, desc->first_desc_dp);
-						for (dsa_pointer sdp = desc->first_desc_dp; DsaPointerIsValid(sdp);)
+						for (YaapShmemPtr sdp = desc->first_desc_dp; ShmemPtrIsValid(sdp);)
 						{
-							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
+							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(ctx.dsa, sdp));
 							part_bytes += seg->capacity;
 							sdp = seg->chain_next_dp;
 						}
@@ -952,11 +947,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				auto *spill_ptr = EnsureWindowSpillStore(ctx, local.spill_store);
 				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 				{
-					for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+					for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 					{
 						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-							dsa_get_address(ctx.dsa, seg_dp));
-						const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+							YaapShmemGetAddress(ctx.dsa, seg_dp));
+						const YaapShmemPtr next_seg = seg != nullptr ? seg->chain_next_dp : kInvalidShmemPtr;
 						if (seg != nullptr)
 						{
 							buffer::YaapSharedSegmentReadLease lease{};
@@ -974,7 +969,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			/* Oversized single partition exceeding hard memory_limit: try the
 			 * 2-pass O(1)-memory streaming path for unordered full-partition
 			 * aggregates (e.g. MAX(x) OVER () or MAX(x) OVER (PARTITION BY p))
-			 * before failing fast with ERRCODE_OUT_OF_MEMORY. */
+			 * before failing fast with YaapSqlState::kOutOfMemory. */
 			if (budget != nullptr && final_est_bytes > budget->hard_limit)
 			{
 				const UnorderedStreamResult stream_res =
@@ -987,11 +982,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				{
 					for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 					{
-						for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+						for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 						{
 							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-								dsa_get_address(ctx.dsa, seg_dp));
-							const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+								YaapShmemGetAddress(ctx.dsa, seg_dp));
+							const YaapShmemPtr next_seg = seg != nullptr ? seg->chain_next_dp : kInvalidShmemPtr;
 							if (seg != nullptr)
 							{
 								const buffer::YaapSegmentHandle handle{
@@ -1005,11 +1000,11 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				}
 				for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 				{
-					for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+					for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 					{
 						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-							dsa_get_address(ctx.dsa, seg_dp));
-						const dsa_pointer next_seg = seg != nullptr ? seg->chain_next_dp : InvalidDsaPointer;
+							YaapShmemGetAddress(ctx.dsa, seg_dp));
+						const YaapShmemPtr next_seg = seg != nullptr ? seg->chain_next_dp : kInvalidShmemPtr;
 						if (seg != nullptr)
 						{
 							const buffer::YaapSegmentHandle handle{
@@ -1019,7 +1014,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 						seg_dp = next_seg;
 					}
 				}
-				YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
+				YaapThrowError(YaapSqlState::kOutOfMemory,
 				                "pg_yaap: window partition (%llu bytes) exceeds memory_limit (%llu bytes)",
 				                static_cast<unsigned long long>(final_est_bytes),
 				                static_cast<unsigned long long>(budget->hard_limit));
@@ -1033,52 +1028,52 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			uint32_t pinner_wait_attempts = 0;
 			for (;;)
 			{
-				const uint32_t cur_pinners = pg_atomic_read_u32(&global.payload->active_pinners);
+				const uint32_t cur_pinners = YaapAtomicRead(&global.payload->active_pinners);
 				if (cur_pinners == 0)
 				{
 					uint32_t expected_pinners = 0;
-					if (pg_atomic_compare_exchange_u32(&global.payload->active_pinners,
+					if (YaapAtomicCompareExchange(&global.payload->active_pinners,
 						&expected_pinners, 1u))
 					{
-						pg_atomic_add_fetch_u64(&global.payload->pinned_bytes, final_est_bytes);
+						YaapAtomicAddFetch(&global.payload->pinned_bytes, final_est_bytes);
 						local.holding_pinner_ = true;
 						local.reserved_pin_bytes_ = final_est_bytes;
 						break;
 					}
 					continue;
 				}
-				const uint64_t cur_pinned = pg_atomic_read_u64(&global.payload->pinned_bytes);
+				const uint64_t cur_pinned = YaapAtomicRead(&global.payload->pinned_bytes);
 				const bool under_pressure = budget != nullptr && buffer::YaapBufferOverSoftLimit(budget);
 				if (!under_pressure && cur_pinned + final_est_bytes <= pin_cap)
 				{
 					uint64_t expected_bytes = cur_pinned;
-					if (pg_yaap_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
+					if (YaapAtomicCompareExchange(&global.payload->pinned_bytes,
 						&expected_bytes, cur_pinned + final_est_bytes))
 					{
-						pg_atomic_add_fetch_u32(&global.payload->active_pinners, 1);
+						YaapAtomicAddFetch(&global.payload->active_pinners, 1);
 						local.holding_pinner_ = true;
 						local.reserved_pin_bytes_ = final_est_bytes;
 						break;
 					}
 					continue;
 				}
-				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+				YaapCheckForInterrupts();
 				if (PipelineCancelRequested(ctx))
 					return SourceResultType::FINISHED;
 				if (++pinner_wait_attempts >= kMaxWindowPinnerWaitAttempts)
-					YAAP_ERROR("pg_yaap: timed out waiting for window pinner admission");
+					YaapThrowInternalError("pg_yaap: timed out waiting for window pinner admission");
 				ctx.PollLeaderWork();
-				pg_usleep(500L);
+				YaapSleepMicros(500L);
 			}
 
 			uint32_t seq = 0;
 			for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 			{
-				for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+				for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 				{
 					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-						dsa_get_address(ctx.dsa, seg_dp));
-					const dsa_pointer next_seg = segment->chain_next_dp;
+						YaapShmemGetAddress(ctx.dsa, seg_dp));
+					const YaapShmemPtr next_seg = segment->chain_next_dp;
 					WindowPinnedSeg ps{};
 					ps.arena_dp = in_arena_dp;
 					ps.handle = buffer::YaapSegmentHandle{segment->arena_id, segment->segment_id, segment->generation};
@@ -1211,20 +1206,20 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 			{
 				if (!local.stream_seg.leased)
 				{
-					while (!DsaPointerIsValid(local.stream_seg_dp) &&
+					while (!ShmemPtrIsValid(local.stream_seg_dp) &&
 					       local.stream_chain_idx < local.stream_chains.size())
 					{
 						local.stream_seg_dp = local.stream_chains[local.stream_chain_idx].second;
-						if (!DsaPointerIsValid(local.stream_seg_dp))
+						if (!ShmemPtrIsValid(local.stream_seg_dp))
 							++local.stream_chain_idx;
 					}
 					if (local.stream_chain_idx >= local.stream_chains.size())
 						break;
-					const dsa_pointer arena_dp = local.stream_chains[local.stream_chain_idx].first;
+					const YaapShmemPtr arena_dp = local.stream_chains[local.stream_chain_idx].first;
 					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-						dsa_get_address(ctx.dsa, local.stream_seg_dp));
+						YaapShmemGetAddress(ctx.dsa, local.stream_seg_dp));
 					local.stream_seg_dp = segment->chain_next_dp;
-					if (!DsaPointerIsValid(local.stream_seg_dp))
+					if (!ShmemPtrIsValid(local.stream_seg_dp))
 						++local.stream_chain_idx;
 					local.stream_seg = WindowPinnedSeg{};
 					local.stream_seg.arena_dp = arena_dp;
@@ -1249,13 +1244,13 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				{
 					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, local.stream_seg.arena_dp, &local.stream_seg.lease);
 					local.stream_seg.leased = false;
-					if (budget != nullptr && DsaPointerIsValid(local.stream_seg.arena_dp))
+					if (budget != nullptr && ShmemPtrIsValid(local.stream_seg.arena_dp))
 						(void) buffer::YaapSharedSegmentRetire(
 							ctx.dsa, budget, local.stream_seg.arena_dp, local.stream_seg.handle, true);
 				}
 			}
 			if (!local.stream_seg.leased &&
-			    !DsaPointerIsValid(local.stream_seg_dp) &&
+			    !ShmemPtrIsValid(local.stream_seg_dp) &&
 			    local.stream_chain_idx >= local.stream_chains.size())
 			{
 				local.ReleaseCurrentPartition(true, budget);
@@ -1292,42 +1287,42 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
 	if (ctx.dsa == nullptr)
 		return;
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return;
-	auto *wp = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	auto *wp = static_cast<WindowSharedPayload *>(YaapShmemGetAddress(ctx.dsa, payload_dp));
 	if (wp == nullptr)
 		return;
-	if (DsaPointerIsValid(wp->partitions_dp))
+	if (ShmemPtrIsValid(wp->partitions_dp))
 	{
 		auto *parts = static_cast<WindowPartitionShared *>(
-			dsa_get_address(ctx.dsa, wp->partitions_dp));
+			YaapShmemGetAddress(ctx.dsa, wp->partitions_dp));
 		auto *budget = ResolveWindowBufferState(ctx);
 		if (parts != nullptr)
 		{
 			for (uint32_t p = 0; p < wp->partition_count; ++p)
 			{
-				const dsa_pointer head = static_cast<dsa_pointer>(
-					pg_atomic_exchange_u64(&parts[p].chains_head, InvalidDsaPointer));
-				for (dsa_pointer node_dp = head; DsaPointerIsValid(node_dp);)
+				const YaapShmemPtr head = static_cast<YaapShmemPtr>(
+					YaapAtomicExchange(&parts[p].chains_head, kInvalidShmemPtr));
+				for (YaapShmemPtr node_dp = head; ShmemPtrIsValid(node_dp);)
 				{
 					auto *node = static_cast<const WindowChainNode *>(
-						dsa_get_address(ctx.dsa, node_dp));
-					const dsa_pointer next_node = node != nullptr ? node->next : InvalidDsaPointer;
-					if (node != nullptr && DsaPointerIsValid(node->data_desc))
+						YaapShmemGetAddress(ctx.dsa, node_dp));
+					const YaapShmemPtr next_node = node != nullptr ? node->next : kInvalidShmemPtr;
+					if (node != nullptr && ShmemPtrIsValid(node->data_desc))
 					{
 						const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
-						if (desc != nullptr && DsaPointerIsValid(desc->arena_dp) && budget != nullptr)
+						if (desc != nullptr && ShmemPtrIsValid(desc->arena_dp) && budget != nullptr)
 						{
-							for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);)
+							for (YaapShmemPtr seg_dp = desc->first_desc_dp; ShmemPtrIsValid(seg_dp);)
 							{
 								auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-									dsa_get_address(ctx.dsa, seg_dp));
-								const dsa_pointer next_seg = segment != nullptr
+									YaapShmemGetAddress(ctx.dsa, seg_dp));
+								const YaapShmemPtr next_seg = segment != nullptr
 									? segment->chain_next_dp
-									: InvalidDsaPointer;
+									: kInvalidShmemPtr;
 								if (segment != nullptr)
 								{
 									const buffer::YaapSegmentHandle handle{
@@ -1338,27 +1333,27 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 								seg_dp = next_seg;
 							}
 						}
-						yaap::postgres::InvokePgKernelCall([&]() {
-							dsa_free(ctx.dsa, node->data_desc);
-						});
+						([&]() {
+							YaapShmemFree(ctx.dsa, node->data_desc);
+						})();
 					}
-					yaap::postgres::InvokePgKernelCall([&]() {
-						dsa_free(ctx.dsa, node_dp);
-					});
+					([&]() {
+						YaapShmemFree(ctx.dsa, node_dp);
+					})();
 					node_dp = next_node;
 				}
 			}
 		}
-		const dsa_pointer pdp = wp->partitions_dp;
-		wp->partitions_dp = InvalidDsaPointer;
-		yaap::postgres::InvokePgCleanupNoThrow([&]() {
-			dsa_free(ctx.dsa, pdp);
+		const YaapShmemPtr pdp = wp->partitions_dp;
+		wp->partitions_dp = kInvalidShmemPtr;
+		RunCleanupNoThrow([&]() {
+			YaapShmemFree(ctx.dsa, pdp);
 		});
 	}
 	ClearSharedPayloadOnDescriptor(this);
-	shared_payload_dp_ = InvalidDsaPointer;
-	yaap::postgres::InvokePgCleanupNoThrow([&]() {
-		dsa_free(ctx.dsa, payload_dp);
+	shared_payload_dp_ = kInvalidShmemPtr;
+	RunCleanupNoThrow([&]() {
+		YaapShmemFree(ctx.dsa, payload_dp);
 	});
 }
 

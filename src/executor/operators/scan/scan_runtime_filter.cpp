@@ -30,7 +30,7 @@ InitSeqScanActiveRuntimeFilters(SeqScanLocalState &local,
 			continue;
 		const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
 			dsa_get_address(dsa, rf_desc.filter_dp));
-		if (rf == nullptr || pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&rf->ready)) == 0)
+		if (rf == nullptr || YaapAtomicRead(&rf->ready) == 0)
 			continue;
 		pg_read_barrier();
 		if (rf->empty_build != 0)
@@ -95,7 +95,7 @@ InitSeqScanActiveRuntimeFilters(SeqScanLocalState &local,
 		af.has_minmax = (rf->has_minmax != 0);
 		af.bloom_usable = (rf->bloom_usable != 0 && DsaPointerIsValid(rf->words_dp));
 		af.words = af.bloom_usable
-			? static_cast<const pg_atomic_uint64 *>(dsa_get_address(dsa, rf->words_dp))
+			? static_cast<const YaapAtomicU64 *>(dsa_get_address(dsa, rf->words_dp))
 			: nullptr;
 		af.word_mask = rf->word_mask;
 	}

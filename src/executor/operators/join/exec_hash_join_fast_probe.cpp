@@ -1,17 +1,12 @@
+#include "common/exec_error.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
 
 #include <cstring>
 
 #include "vector/pipeline_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -230,7 +225,7 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 		if ((left_no_dict || !left_chunk->has_any_dictionary_on_slot(in_slot)) && !left_chunk->is_constant(in_slot))
 		{
 			const T *const src = InBankColumn<T>(*left_chunk, in_slot);
-			if (unlikely(src == nullptr))
+			if (YAAP_UNLIKELY(src == nullptr))
 			{
 				std::memset(dst, 0, batch_count * sizeof(T));
 				out.validity(out_slot).set_range_null(out_row_base, batch_count);
@@ -290,14 +285,14 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 			if (rrow == nullptr || (has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)))
 			{
 				dst[b] = T{};
-				if (unlikely(dst_vm == nullptr))
+				if (YAAP_UNLIKELY(dst_vm == nullptr))
 					dst_vm = &out.validity(out_slot);
 				dst_vm->set_null(out_r);
 			}
 			else
 			{
 				std::memcpy(&dst[b], rrow + roff, sizeof(T));
-				if (unlikely(dst_vm != nullptr))
+				if (YAAP_UNLIKELY(dst_vm != nullptr))
 					dst_vm->set_valid(out_r);
 			}
 		}
@@ -394,14 +389,14 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 					const char *ptr = TdcStringRefDataPtr(ref,
 						right_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(right_tdc)) : nullptr);
 					if (ptr == nullptr && ref.len != 0)
-						YAAP_ERROR("pg_yaap: hash join output string missing backing storage");
+						YaapThrowInternalError("pg_yaap: hash join output string missing backing storage");
 					out.string_col(desc.output_chunk_slot)[out_row_idx] =
 						out.store_column_string_bytes(desc.output_chunk_slot, ptr, ref.len);
 					out.set_valid(desc.output_chunk_slot, out_row_idx);
 				}
 				break;
 			default:
-				YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in CopyResolvedJoinRow",
+				YaapThrowInternalError("pg_yaap: unsupported storage_phys=%u in CopyResolvedJoinRow",
 				     static_cast<unsigned>(desc.storage_phys));
 		}
 	}
@@ -497,7 +492,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			state.resolved_output_columns[i].right_col_idx = right_col_idx;
 			state.resolved_output_columns[i].right_layout = build_row_layout;
 			if (state.resolved_output_columns[i].right_col == nullptr)
-				YAAP_ERROR("pg_yaap: hash join output column mapping missing right payload column");
+				YaapThrowInternalError("pg_yaap: hash join output column mapping missing right payload column");
 		}
 	}
 
@@ -591,7 +586,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 		for (uint16_t b = 0; b < batch_count; ++b)
 		{
 			const uint16_t r = left_row_indices[b];
-			if (unlikely(r >= left_chunk->count))
+			if (YAAP_UNLIKELY(r >= left_chunk->count))
 			{
 				indices_valid = false;
 				break;
@@ -629,7 +624,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 	for (uint16_t col = 0; col < output_column_count; ++col)
 	{
 		const HashJoinResolvedOutputColumn &desc = resolved_columns[col];
-		if (unlikely(check_out_encoded))
+		if (YAAP_UNLIKELY(check_out_encoded))
 		{
 			if (out.has_any_dictionary_on_slot(desc.output_chunk_slot))
 				out.materialize_dictionary_slot(desc.output_chunk_slot, out_row_base);
@@ -767,7 +762,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 									{
 										const char *ptr = ref.data();
 										if (ptr == nullptr)
-											YAAP_ERROR("pg_yaap: hash join dict string missing backing storage");
+											YaapThrowInternalError("pg_yaap: hash join dict string missing backing storage");
 										dst_vals[d] = out.store_column_string_bytes(out_slot, ptr, ref.len);
 									}
 								}
@@ -793,7 +788,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 						: nullptr;
 					auto *dst_vm = has_left_nulls ? &out.validity(out_slot) : nullptr;
 					const VecStringRef *const src_col = left_flat ? left_chunk->try_string_col(in_slot) : nullptr;
-					if (unlikely(left_flat && src_col == nullptr))
+					if (YAAP_UNLIKELY(left_flat && src_col == nullptr))
 					{
 						for (uint16_t b = 0; b < batch_count; ++b)
 							dst[b] = VecStringRef::MakeEmpty();
@@ -835,7 +830,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 						const uint16_t out_r = static_cast<uint16_t>(out_row_base + b);
 						if (rrow == nullptr || (has_nulls && TupleDataLayoutColumnIsNull(rlay, rrow, rcidx)))
 						{
-							if (unlikely(dst_vm == nullptr))
+							if (YAAP_UNLIKELY(dst_vm == nullptr))
 								dst_vm = &out.validity(out_slot);
 							dst_vm->set_null(out_r);
 							dst[b] = VecStringRef::MakeEmpty();
@@ -851,9 +846,9 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 									? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
 									: nullptr);
 							if (ptr == nullptr && ref.len != 0)
-								YAAP_ERROR("pg_yaap: hash join output string missing backing storage");
+								YaapThrowInternalError("pg_yaap: hash join output string missing backing storage");
 							dst[b] = out.store_column_string_bytes(out_slot, ptr, ref.len);
-							if (unlikely(dst_vm != nullptr))
+							if (YAAP_UNLIKELY(dst_vm != nullptr))
 								dst_vm->set_valid(out_r);
 						}
 					}
@@ -861,7 +856,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 				break;
 			}
 			default:
-				YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in CopyRowsByResolvedMappingBatch",
+				YaapThrowInternalError("pg_yaap: unsupported storage_phys=%u in CopyRowsByResolvedMappingBatch",
 				     static_cast<unsigned>(desc.storage_phys));
 		}
 	}
@@ -1046,14 +1041,14 @@ ResolveBatchRowCached(TupleDataCollection *const *segment_tdcs,
                       uint32_t row,
                       TupleDataCollection **store)
 {
-	if (unlikely(row >= batch_row_count || refs[row].segment_index >= segment_count))
-		YAAP_ERROR("pg_yaap: batch hash join row reference out of bounds");
+	if (YAAP_UNLIKELY(row >= batch_row_count || refs[row].segment_index >= segment_count))
+		YaapThrowInternalError("pg_yaap: batch hash join row reference out of bounds");
 	const HashJoinBatchRowRef ref = refs[row];
 	TupleDataCollection *const tdc = segment_tdcs[ref.segment_index];
 	const uint32_t cap = segment_caps[ref.segment_index];
-	if (unlikely(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
+	if (YAAP_UNLIKELY(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
 	             ref.row_offset > cap || tdc->row_width > cap - ref.row_offset))
-		YAAP_ERROR("pg_yaap: batch hash join row offset out of bounds");
+		YaapThrowInternalError("pg_yaap: batch hash join row offset out of bounds");
 	*store = tdc;
 	return reinterpret_cast<const uint8_t *>(tdc) + ref.row_offset;
 }
@@ -1067,13 +1062,13 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
                           const uint32_t *bucket_masks,
                           uint8_t build_partition_shift,
                           uint32_t build_partition_mask,
-                          const pg_atomic_uint32 *batch_heads,
+                          const YaapAtomicU32 *batch_heads,
                           const uint32_t *links,
                           const uint16_t *salts,
                           const HashJoinBatchRowRef *key_refs,
                           const HashJoinBatchRowRef *row_refs,
-                          pg_atomic_uint32 *matched_bitmap,
-                          pg_atomic_uint32 *matched_build_rows_counter,
+                          YaapAtomicU32 *matched_bitmap,
+                          YaapAtomicU32 *matched_build_rows_counter,
                           TupleDataCollection *const *segment_tdcs,
                           const uint32_t *segment_caps,
                           uint32_t segment_count,
@@ -1099,7 +1094,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		(join_mode == HashJoinMatchMode::RIGHT || build_semi_or_anti);
 
 	if (build_semi_or_anti && batch_row_count > 0 && matched_build_rows_counter != nullptr &&
-	    pg_atomic_read_u32(matched_build_rows_counter) >= batch_row_count)
+	    YaapAtomicRead(matched_build_rows_counter) >= batch_row_count)
 	{
 		cursor.active_probe = false;
 		cursor.current_input_drained = false;
@@ -1162,18 +1157,18 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 
 	auto is_build_matched = [&](uint32_t row_idx) -> bool {
 		return matched_bitmap != nullptr &&
-			(pg_atomic_read_u32(&matched_bitmap[row_idx >> 5]) & (UINT32_C(1) << (row_idx & 31u))) != 0;
+			(YaapAtomicRead(&matched_bitmap[row_idx >> 5]) & (UINT32_C(1) << (row_idx & 31u))) != 0;
 	};
 
 	auto mark_build_matched = [&](uint32_t row_idx) {
 		if (!track_build_matches || matched_bitmap == nullptr)
 			return;
 		const uint32_t bit = UINT32_C(1) << (row_idx & 31u);
-		if ((pg_atomic_read_u32(&matched_bitmap[row_idx >> 5]) & bit) == 0)
+		if ((YaapAtomicRead(&matched_bitmap[row_idx >> 5]) & bit) == 0)
 		{
-			const uint32_t old = pg_atomic_fetch_or_u32(&matched_bitmap[row_idx >> 5], bit);
+			const uint32_t old = YaapAtomicFetchOr(&matched_bitmap[row_idx >> 5], bit);
 			if ((old & bit) == 0 && matched_build_rows_counter != nullptr)
-				pg_atomic_fetch_add_u32(matched_build_rows_counter, 1);
+				YaapAtomicFetchAdd(matched_build_rows_counter, 1);
 		}
 	};
 
@@ -1339,18 +1334,18 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				uint32_t cur;
 				if (build_semi_or_anti)
 				{
-					pg_atomic_uint32 *const slot =
-						const_cast<pg_atomic_uint32 *>(&batch_heads[off_arr[i]]);
-					uint32_t old_head = pg_atomic_read_u32(slot);
+					YaapAtomicU32 *const slot =
+						const_cast<YaapAtomicU32 *>(&batch_heads[off_arr[i]]);
+					uint32_t old_head = YaapAtomicRead(slot);
 					cur = old_head;
 					while (cur != UINT32_MAX && is_build_matched(cur))
 						cur = links[cur];
 					if (cur != old_head)
-						pg_atomic_compare_exchange_u32(slot, &old_head, cur);
+						YaapAtomicCompareExchange(slot, &old_head, cur);
 				}
 				else
 				{
-					cur = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[off_arr[i]]));
+					cur = YaapAtomicRead(&batch_heads[off_arr[i]]);
 				}
 				head_arr[i] = cur;
 				if (cur != UINT32_MAX)
@@ -1732,8 +1727,8 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				hash = HashPairGroupInt32Values(v0, v1);
 			}
 			const uint32_t part = static_cast<uint32_t>(hash >> build_partition_shift) & build_partition_mask;
-			if (unlikely(((partition_mask >> part) & 1u) == 0))
-				YAAP_ERROR("pg_yaap: probe row belongs to a partition outside the resident hash batch");
+			if (YAAP_UNLIKELY(((partition_mask >> part) & 1u) == 0))
+				YaapThrowInternalError("pg_yaap: probe row belongs to a partition outside the resident hash batch");
 			const uint32_t bkt = bucket_offsets[part] + (static_cast<uint32_t>(hash) & bucket_masks[part]);
 			bucket_arr[i] = bkt;
 			salt_arr[i] = HashJoinSalt(hash);
@@ -1750,18 +1745,18 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			uint32_t cur;
 			if (build_semi_or_anti)
 			{
-				pg_atomic_uint32 *const slot =
-					const_cast<pg_atomic_uint32 *>(&batch_heads[bucket_arr[i]]);
-				uint32_t old_head = pg_atomic_read_u32(slot);
+				YaapAtomicU32 *const slot =
+					const_cast<YaapAtomicU32 *>(&batch_heads[bucket_arr[i]]);
+				uint32_t old_head = YaapAtomicRead(slot);
 				cur = old_head;
 				while (cur != UINT32_MAX && is_build_matched(cur))
 					cur = links[cur];
 				if (cur != old_head)
-					pg_atomic_compare_exchange_u32(slot, &old_head, cur);
+					YaapAtomicCompareExchange(slot, &old_head, cur);
 			}
 			else
 			{
-				cur = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket_arr[i]]));
+				cur = YaapAtomicRead(&batch_heads[bucket_arr[i]]);
 			}
 			head_arr[i] = cur;
 			if (cur != UINT32_MAX)

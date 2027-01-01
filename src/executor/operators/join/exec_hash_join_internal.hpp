@@ -1,15 +1,10 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 #include "common/dsa_allocation.hpp"
 #include "operators/join/exec_hash_join.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "miscadmin.h"
-#include "storage/ipc.h"
-#include "utils/elog.h"
-}
 
 #include "common/exec_runtime_config.hpp"
 
@@ -34,7 +29,6 @@ extern "C" {
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
-
 namespace pg_yaap {
 namespace pipeline {
 namespace hash_join_detail {
@@ -52,10 +46,10 @@ HashJoinPartitionIndex(uint64_t hash, const HashJoinSharedPayload *payload)
 }
 
 inline HashJoinPartition *
-ResolveHashJoinPartitions(dsa_area *dsa, HashJoinSharedPayload *payload)
+ResolveHashJoinPartitions(YaapShmemArea *dsa, HashJoinSharedPayload *payload)
 {
-	return payload != nullptr && DsaPointerIsValid(payload->partitions_dp)
-		? static_cast<HashJoinPartition *>(dsa_get_address(dsa, payload->partitions_dp)) : nullptr;
+	return payload != nullptr && ShmemPtrIsValid(payload->partitions_dp)
+		? static_cast<HashJoinPartition *>(YaapShmemGetAddress(dsa, payload->partitions_dp)) : nullptr;
 }
 
 inline uint16_t
@@ -65,64 +59,63 @@ HashJoinSalt(uint64_t hash)
 }
 
 inline HashJoinSharedPayload *
-ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
+ResolvePayload(YaapShmemArea *dsa, YaapShmemPtr payload_dp)
 {
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return nullptr;
-	return static_cast<HashJoinSharedPayload *>(dsa_get_address(dsa, payload_dp));
+	return static_cast<HashJoinSharedPayload *>(YaapShmemGetAddress(dsa, payload_dp));
 }
 
 inline HashJoinRuntimeFilter *
-ResolveRuntimeFilter(dsa_area *dsa, dsa_pointer rf_dp)
+ResolveRuntimeFilter(YaapShmemArea *dsa, YaapShmemPtr rf_dp)
 {
-	if (!DsaPointerIsValid(rf_dp))
+	if (!ShmemPtrIsValid(rf_dp))
 		return nullptr;
-	return static_cast<HashJoinRuntimeFilter *>(dsa_get_address(dsa, rf_dp));
+	return static_cast<HashJoinRuntimeFilter *>(YaapShmemGetAddress(dsa, rf_dp));
 }
 
 inline const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
+ResolveLayout(YaapShmemArea *dsa, YaapShmemPtr layout_dp)
 {
-	if (!DsaPointerIsValid(layout_dp))
+	if (!ShmemPtrIsValid(layout_dp))
 		return nullptr;
-	return static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp));
+	return static_cast<const TupleDataLayout *>(YaapShmemGetAddress(dsa, layout_dp));
 }
 
 inline TupleDataCollection *
-ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
+ResolveTdc(YaapShmemArea *dsa, YaapShmemPtr tdc_dp)
 {
-	if (!DsaPointerIsValid(tdc_dp))
+	if (!ShmemPtrIsValid(tdc_dp))
 		return nullptr;
-	return static_cast<TupleDataCollection *>(dsa_get_address(dsa, tdc_dp));
+	return static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, tdc_dp));
 }
 
 inline HashJoinLocalBuildRegistryEntry *
-ResolveLocalBuildRegistry(dsa_area *dsa, HashJoinSharedPayload *payload)
+ResolveLocalBuildRegistry(YaapShmemArea *dsa, HashJoinSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_build_registry_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->local_build_registry_dp))
 		return nullptr;
 	return static_cast<HashJoinLocalBuildRegistryEntry *>(
-		dsa_get_address(dsa, payload->local_build_registry_dp));
+		YaapShmemGetAddress(dsa, payload->local_build_registry_dp));
 }
 
 inline void
-FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
+FreeDsaPointerIfValid(YaapShmemArea *dsa, YaapShmemPtr *dp)
 {
-	if (dp != nullptr && DsaPointerIsValid(*dp))
+	if (dp != nullptr && ShmemPtrIsValid(*dp))
 	{
-		dsa_free(dsa, *dp);
-		*dp = InvalidDsaPointer;
+		YaapShmemFree(dsa, *dp);
+		*dp = kInvalidShmemPtr;
 	}
 }
-
 
 inline buffer::YaapBufferSharedState *
 ResolveBufferState(const ExecCtx &ctx)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->buffer_state_root))
+	if (ctx.control == nullptr || !ShmemPtrIsValid(ctx.control->buffer_state_root))
 		return nullptr;
 	return static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+		YaapShmemGetAddress(ctx.dsa, ctx.control->buffer_state_root));
 }
 
 /* Small per-chunk lease caches keep nearby probe rows on resident segments.
@@ -133,8 +126,8 @@ class HashJoinSegmentLeaseCache
 public:
 	static constexpr uint32_t kCapacity = 4;
 
-	buffer::YaapSharedSegmentReadLease *Get(dsa_area *dsa,
-											 dsa_pointer arena_dp,
+	buffer::YaapSharedSegmentReadLease *Get(YaapShmemArea *dsa,
+											 YaapShmemPtr arena_dp,
 											 const buffer::YaapSegmentHandle &handle)
 	{
 		for (uint32_t i = 0; i < leases_.size(); ++i)
@@ -165,7 +158,7 @@ public:
 		return &leases_[victim];
 	}
 
-	void ReleaseAll(dsa_area *dsa, dsa_pointer arena_dp)
+	void ReleaseAll(YaapShmemArea *dsa, YaapShmemPtr arena_dp)
 	{
 		for (auto &lease : leases_)
 			buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, &lease);
@@ -173,7 +166,7 @@ public:
 		clock_ = 0;
 	}
 
-	void Release(dsa_area *dsa, dsa_pointer arena_dp)
+	void Release(YaapShmemArea *dsa, YaapShmemPtr arena_dp)
 	{
 		ReleaseAll(dsa, arena_dp);
 	}
@@ -194,17 +187,17 @@ private:
 
 struct HashJoinReadWindow
 {
-	dsa_area *dsa;
-	dsa_pointer arena_dp;
+	YaapShmemArea *dsa;
+	YaapShmemPtr arena_dp;
 	HashJoinSegmentLeaseCache key;
 	HashJoinSegmentLeaseCache row;
 	buffer::YaapSpillStore spill_store;
 
-	HashJoinReadWindow(ExecCtx &ctx, dsa_pointer segment_arena_dp)
+	HashJoinReadWindow(ExecCtx &ctx, YaapShmemPtr segment_arena_dp)
 		: dsa(ctx.dsa), arena_dp(segment_arena_dp), spill_store(ctx.mcxt)
 	{
 		if (ctx.control != nullptr)
-			spill_store.AttachSharedFileSet(&ctx.control->spill_fileset);
+			spill_store.AttachSharedFileSet(ctx.control->spill_fileset_ptr());
 	}
 
 	~HashJoinReadWindow() noexcept
@@ -239,7 +232,6 @@ struct HashJoinReadWindow
 		spill_store.Close();
 	}
 };
-
 
 inline bool
 OutputColumnsReferenceRight(const HashJoinOutputColumnDesc *output_columns,
@@ -293,12 +285,11 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 	return false;
 }
 
-
 bool EvictOneHashJoinSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude,
     uint64_t owner_tag);
 const uint8_t *AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
     const HashJoinSharedPayload *payload,
-    dsa_pointer refs_dp,
+    YaapShmemPtr refs_dp,
     uint32_t row_idx,
     HashJoinReadWindow *window,
     bool key_row,

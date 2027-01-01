@@ -14,8 +14,11 @@
  * extension startup (`RegisterPgExecHostRuntime()`).
  */
 
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <sys/types.h>
 
 struct MemoryContextData;
@@ -247,6 +250,59 @@ inline void
 YaapResumeInterrupts() noexcept
 {
 	GetExecHostRuntimeOps().resume_interrupts();
+}
+
+inline void
+YaapSleepMicros(long micros) noexcept
+{
+	if (micros <= 0)
+		return;
+	struct timespec req{};
+	req.tv_sec = static_cast<time_t>(micros / 1000000L);
+	req.tv_nsec = static_cast<long>((micros % 1000000L) * 1000L);
+	(void) ::nanosleep(&req, nullptr);
+}
+
+inline constexpr size_t
+YaapAlignToMax(size_t sz) noexcept
+{
+	return (sz + 7u) & ~size_t(7u);
+}
+
+__attribute__((format(printf, 1, 2))) inline void
+YaapLogWarningf(const char *fmt, ...) noexcept
+{
+	const auto fn = GetExecHostRuntimeOps().log_warning;
+	if (fn == nullptr || fmt == nullptr)
+		return;
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+#ifdef vsnprintf
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+#else
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+#endif
+	va_end(ap);
+	fn(buf);
+}
+
+__attribute__((format(printf, 1, 2))) inline void
+YaapLogNoticef(const char *fmt, ...) noexcept
+{
+	const auto fn = GetExecHostRuntimeOps().log_notice;
+	if (fn == nullptr || fmt == nullptr)
+		return;
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+#ifdef vsnprintf
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+#else
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+#endif
+	va_end(ap);
+	fn(buf);
 }
 
 /*

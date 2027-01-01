@@ -4,6 +4,7 @@
 #include <cstdint>
 
 extern "C" {
+#include "utils/dsa.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
 #include "storage/s_lock.h"
@@ -197,11 +198,11 @@ public:
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
 				dsa_get_address(ctx.dsa, control->meta_pipeline_states_root));
-			auto *all_locks = static_cast<pg_atomic_uint32 *>(
+			auto *all_locks = static_cast<YaapAtomicU32 *>(
 				dsa_get_address(ctx.dsa, control->meta_slot_locks_root));
 			MetaPipelineShmState &meta = metas[meta_pipeline_id];
 			const uint32_t cap = std::max<uint32_t>(1u, meta.slot_capacity);
-			pg_atomic_uint32 *locks = all_locks + meta.slot_locks_offset;
+			YaapAtomicU32 *locks = all_locks + meta.slot_locks_offset;
 			uint32_t spin_iters = 0;
 			for (;;)
 			{
@@ -214,7 +215,7 @@ public:
 				for (uint32_t s = 0; s < cap; ++s)
 				{
 					uint32_t expected = 0;
-					if (pg_atomic_compare_exchange_u32(&locks[s], &expected, 1))
+					if (YaapAtomicCompareExchange(&locks[s], &expected, 1))
 					{
 						lock_ = &locks[s];
 						slot_ = s;
@@ -235,9 +236,9 @@ public:
 			}
 			if (acquired_)
 			{
-				uint32_t cur_used = pg_atomic_read_u32(&meta.used_slot_count);
+				uint32_t cur_used = YaapAtomicRead(&meta.used_slot_count);
 				while (slot_ + 1u > cur_used &&
-				       !pg_atomic_compare_exchange_u32(&meta.used_slot_count, &cur_used, slot_ + 1u))
+				       !YaapAtomicCompareExchange(&meta.used_slot_count, &cur_used, slot_ + 1u))
 				{
 				}
 			}
@@ -255,7 +256,7 @@ public:
 	{
 		if (lock_ != nullptr)
 		{
-			pg_atomic_write_membarrier_u32(lock_, 0);
+			YaapAtomicWriteMembarrier(lock_, 0);
 			lock_ = nullptr;
 		}
 		ctx_.partial_slot_index = previous_partial_slot_;
@@ -271,7 +272,7 @@ private:
 	ExecCtx &ctx_;
 	uint32_t previous_partial_slot_;
 	uint32_t slot_;
-	pg_atomic_uint32 *lock_ = nullptr;
+	YaapAtomicU32 *lock_ = nullptr;
 	bool acquired_ = true;
 };
 
@@ -293,15 +294,15 @@ RecordOpStatsShared(ExecCtx &ctx,
 	if (slots == nullptr)
 		return;
 	OpRuntimeStats &stats = slots[op->stage_id()].stats;
-	pg_atomic_fetch_add_u64(&stats.calls, 1);
+	YaapAtomicFetchAdd(&stats.calls, 1);
 	if (rows > 0)
-		pg_atomic_fetch_add_u64(&stats.rows_out, rows);
+		YaapAtomicFetchAdd(&stats.rows_out, rows);
 	if (has_start)
 	{
 		instr_time end;
 		INSTR_TIME_SET_CURRENT(end);
 		INSTR_TIME_SUBTRACT(end, start);
-		pg_atomic_fetch_add_u64(&stats.elapsed_ns,
+		YaapAtomicFetchAdd(&stats.elapsed_ns,
 		                        static_cast<uint64_t>(PG_YAAP_INSTR_TIME_GET_NANOSEC(end)));
 	}
 }
@@ -364,11 +365,11 @@ public:
 				continue;
 			OpRuntimeStats &stats = slots[sid].stats;
 			if (d.calls > 0)
-				pg_atomic_fetch_add_u64(&stats.calls, d.calls);
+				YaapAtomicFetchAdd(&stats.calls, d.calls);
 			if (d.rows_out > 0)
-				pg_atomic_fetch_add_u64(&stats.rows_out, d.rows_out);
+				YaapAtomicFetchAdd(&stats.rows_out, d.rows_out);
 			if (d.elapsed_ns > 0)
-				pg_atomic_fetch_add_u64(&stats.elapsed_ns, d.elapsed_ns);
+				YaapAtomicFetchAdd(&stats.elapsed_ns, d.elapsed_ns);
 		}
 	}
 
@@ -578,7 +579,7 @@ PipelineRunTask::Execute()
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
 				dsa_get_address(ctx.dsa, rt.control->meta_pipeline_states_root));
-			pg_atomic_write_u32(&metas[pipeline_->meta_pipeline_id].sink_saturated, 1);
+			YaapAtomicWrite(&metas[pipeline_->meta_pipeline_id].sink_saturated, 1);
 		}
 	};
 
@@ -589,7 +590,7 @@ PipelineRunTask::Execute()
 		{
 			auto *metas = static_cast<MetaPipelineShmState *>(
 				dsa_get_address(ctx.dsa, rt.control->meta_pipeline_states_root));
-			if (pg_atomic_read_u32(&metas[pipeline_->meta_pipeline_id].sink_saturated) != 0)
+			if (YaapAtomicRead(&metas[pipeline_->meta_pipeline_id].sink_saturated) != 0)
 				return true;
 		}
 		return pipeline_->sink->IsSinkSaturated(ctx);
@@ -602,7 +603,7 @@ PipelineRunTask::Execute()
 		{
 			auto *events = static_cast<EventShmState *>(
 				dsa_get_address(ctx.dsa, rt.control->event_states_root));
-			pg_atomic_write_u32(&events[event_id_].pipeline_early_finished, 1);
+			YaapAtomicWrite(&events[event_id_].pipeline_early_finished, 1);
 		}
 	};
 
@@ -613,13 +614,13 @@ PipelineRunTask::Execute()
 		{
 			auto *events = static_cast<EventShmState *>(
 				dsa_get_address(ctx.dsa, rt.control->event_states_root));
-			if (pg_atomic_read_u32(&events[event_id_].pipeline_early_finished) != 0)
+			if (YaapAtomicRead(&events[event_id_].pipeline_early_finished) != 0)
 				return true;
 		}
 		return false;
 	};
 
-	if (rt.control != nullptr && pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
+	if (rt.control != nullptr && YaapAtomicRead(&rt.control->shutdown_requested) != 0)
 		return TaskExecutionResult::TASK_FINISHED;
 	if (is_sink_saturated() || is_pipeline_finished())
 		return TaskExecutionResult::TASK_FINISHED;
@@ -663,7 +664,7 @@ PipelineRunTask::Execute()
 	PipelineChunk &src_chunk = *run.run_src_chunk.chunk;
 
 	auto finish_run = [&]() {
-		if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
+		if (rt.control == nullptr || YaapAtomicRead(&rt.control->shutdown_requested) == 0)
 		{
 			OperatorSinkCombineInput local{run.local_sink.get(), *shared.global_sink, UINT32_MAX};
 			instr_time start{};
@@ -689,7 +690,7 @@ PipelineRunTask::Execute()
 	for (;;)
 	{
 		if (rt.control != nullptr &&
-		    pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
+		    YaapAtomicRead(&rt.control->shutdown_requested) != 0)
 			return finish_run();
 		if (unlikely(InterruptPending))
 			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
@@ -793,7 +794,7 @@ OperatorWorkTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
-	if (rt.control != nullptr && pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
+	if (rt.control != nullptr && YaapAtomicRead(&rt.control->shutdown_requested) != 0)
 		return TaskExecutionResult::TASK_FINISHED;
 
 	yaap::core::decimal_special::ScopedAttach decimal_special_scope(

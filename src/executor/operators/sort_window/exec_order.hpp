@@ -1,10 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -41,7 +38,7 @@ struct OrderSortIndices {
  * and generation-safe idempotent segment retirement. */
 struct OrderRunSegEntry {
 	buffer::YaapSegmentHandle handle{};
-	dsa_pointer               seg_desc_dp = InvalidDsaPointer;
+	YaapShmemPtr               seg_desc_dp = kInvalidShmemPtr;
 	uint32_t                  row_count = 0;
 	uint8_t                   retired = 0;
 	uint8_t                   _pad[3] = {0, 0, 0};
@@ -50,9 +47,9 @@ struct OrderRunSegEntry {
 
 /* Descriptor for one sorted run backed by a chain of YaapSharedSegmentDesc. */
 struct OrderRunDesc {
-	dsa_pointer arena_dp = InvalidDsaPointer;
-	dsa_pointer first_seg_dp = InvalidDsaPointer;
-	dsa_pointer seg_table_dp = InvalidDsaPointer;
+	YaapShmemPtr arena_dp = kInvalidShmemPtr;
+	YaapShmemPtr first_seg_dp = kInvalidShmemPtr;
+	YaapShmemPtr seg_table_dp = kInvalidShmemPtr;
 	uint32_t    seg_count = 0;
 	uint8_t     has_spilled = 0;
 	uint8_t     retired = 0;
@@ -63,7 +60,7 @@ struct OrderRunDesc {
 /* Lock-free CAS linked-list node pushed by workers during SinkChunk / FinishLocalSink. */
 struct OrderSortedRunNode {
 	OrderRunDesc run;
-	dsa_pointer  next = InvalidDsaPointer;
+	YaapShmemPtr  next = kInvalidShmemPtr;
 };
 
 enum class OrderSourcePhase : uint8_t {
@@ -75,11 +72,11 @@ enum class OrderSourcePhase : uint8_t {
 };
 
 struct OrderSharedPayload {
-	pg_atomic_uint64 runs_head;
-	dsa_pointer      arena_dp = InvalidDsaPointer;
-	dsa_pointer      active_runs_dp = InvalidDsaPointer;
-	dsa_pointer      next_runs_dp = InvalidDsaPointer;
-	dsa_pointer      merged_parts_dp = InvalidDsaPointer;
+	YaapAtomicU64 runs_head;
+	YaapShmemPtr      arena_dp = kInvalidShmemPtr;
+	YaapShmemPtr      active_runs_dp = kInvalidShmemPtr;
+	YaapShmemPtr      next_runs_dp = kInvalidShmemPtr;
+	YaapShmemPtr      merged_parts_dp = kInvalidShmemPtr;
 	uint32_t         active_run_count = 0;
 	uint32_t         next_run_count = 0;
 	uint32_t         merged_part_count = 0;
@@ -93,9 +90,9 @@ struct OrderSharedPayload {
 
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
-	dsa_area              *dsa = nullptr;
-	dsa_pointer            payload_layout_dp = InvalidDsaPointer;
-	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
+	YaapShmemArea              *dsa = nullptr;
+	YaapShmemPtr            payload_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr            shared_payload_dp = kInvalidShmemPtr;
 	OrderSharedPayload    *shared_payload = nullptr;
 	const SortKeyDesc     *sort_keys = nullptr;
 	uint16_t               n_sort_keys = 0;
@@ -109,7 +106,7 @@ public:
 
 class OrderLocalSinkState final : public LocalSinkState {
 public:
-	explicit OrderLocalSinkState(MemoryContext mcxt)
+	explicit OrderLocalSinkState(YaapMemoryContext mcxt)
 		: row_bytes(PgMemoryContextAllocator<uint8_t>(mcxt)),
 		  str_heap(PgMemoryContextAllocator<char>(mcxt))
 	{
@@ -141,8 +138,8 @@ public:
 	explicit ExecOrder(std::span<const SortKeyDesc> sort_keys = {},
 	                   const TupleDataLayout *key_layout = nullptr,
 	                   const TupleDataLayout *payload_layout = nullptr,
-	                   dsa_pointer payload_layout_dp = InvalidDsaPointer,
-	                   dsa_pointer shared_payload_dp = InvalidDsaPointer,
+	                   YaapShmemPtr payload_layout_dp = kInvalidShmemPtr,
+	                   YaapShmemPtr shared_payload_dp = kInvalidShmemPtr,
 	                   uint32_t max_rows = 256,
 	                   uint64_t limit_count = 0,
 	                   uint64_t limit_offset = 0,
@@ -198,8 +195,8 @@ public:
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
 	const TupleDataLayout             *key_layout() const { return key_layout_; }
 	const TupleDataLayout             *payload_layout() const { return payload_layout_; }
-	dsa_pointer                        payload_layout_dp() const { return payload_layout_dp_; }
-	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr                        payload_layout_dp() const { return payload_layout_dp_; }
+	YaapShmemPtr                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
 	uint64_t                           limit_count() const { return limit_count_; }
 	uint64_t                           limit_offset() const { return limit_offset_; }
@@ -212,8 +209,8 @@ private:
 	uint16_t               n_sort_keys_;
 	const TupleDataLayout *key_layout_ = nullptr;
 	const TupleDataLayout *payload_layout_ = nullptr;
-	dsa_pointer            payload_layout_dp_;
-	dsa_pointer            shared_payload_dp_;
+	YaapShmemPtr            payload_layout_dp_;
+	YaapShmemPtr            shared_payload_dp_;
 	uint32_t               max_rows_;
 	uint64_t               limit_count_;
 	uint64_t               limit_offset_;

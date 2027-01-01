@@ -23,7 +23,7 @@ struct SharedChannelState;
 
 struct Pipeline : public PgMemoryContextObject {
 	Pipeline() = default;
-	explicit Pipeline(MemoryContext mcxt)
+	explicit Pipeline(YaapMemoryContext mcxt)
 		: ops(PgMemoryContextAllocator<ExecOperator *>(mcxt)),
 		  gate_channels(PgMemoryContextAllocator<SharedChannelState *>(mcxt)),
 		  owned_stages(PgMemoryContextAllocator<std::unique_ptr<ExecOperator>>(mcxt))

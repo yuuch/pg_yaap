@@ -1,10 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-#include "utils/memutils.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/memory.hpp"
 
 #include <memory>
 #include <utility>
@@ -23,7 +20,7 @@ class DelimScanGlobalSourceState final : public GlobalSourceState {
 public:
 	HashAggSharedPayload *payload = nullptr;
 	HashAggPartition     *partitions = nullptr;
-	dsa_pointer           layout_dp = InvalidDsaPointer;
+	YaapShmemPtr           layout_dp = kInvalidShmemPtr;
 	const TupleDataLayout *layout = nullptr;
 	uint32_t              partition_count = 0;
 };
@@ -37,12 +34,12 @@ public:
 		reload_mcxt.Reset();
 	}
 
-	yaap::postgres::ScopedMemoryContext reload_mcxt;
+	ScopedHostMemoryContext reload_mcxt;
 	uint32_t            source_partition = UINT32_MAX;
 	uint32_t            source_cursor = 0;
 	uint32_t            row_count = 0;
 	TupleDataCollection *tdc = nullptr;
-	dsa_pointer         segment_desc_dp = InvalidDsaPointer;
+	YaapShmemPtr         segment_desc_dp = kInvalidShmemPtr;
 	uint32_t            segment_row_cursor = 0;
 	bool                segment_backed = false;
 	TupleDataCollection *reloaded_tdc = nullptr;
@@ -50,7 +47,7 @@ public:
 
 class ExecDelimScan final : public ExecOperator {
 public:
-	explicit ExecDelimScan(dsa_pointer shared_payload_dp)
+	explicit ExecDelimScan(YaapShmemPtr shared_payload_dp)
 		: ExecOperator(ExecOperatorType::DELIM_SCAN)
 		, shared_payload_dp_(shared_payload_dp)
 	{}
@@ -63,10 +60,10 @@ public:
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
-	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr shared_payload_dp() const { return shared_payload_dp_; }
 
 private:
-	dsa_pointer shared_payload_dp_;
+	YaapShmemPtr shared_payload_dp_;
 };
 
 }  /* namespace pipeline */

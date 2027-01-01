@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 #include "operators/aggregate/exec_hash_aggregate.hpp"
 
 namespace pg_yaap {
@@ -7,10 +9,10 @@ namespace pipeline {
 
 class PerfectHashAggGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area                    *dsa = nullptr;
-	dsa_pointer                  layout_dp = InvalidDsaPointer;
+	YaapShmemArea                    *dsa = nullptr;
+	YaapShmemPtr                  layout_dp = kInvalidShmemPtr;
 	const TupleDataLayout       *layout = nullptr;
-	dsa_pointer                  shared_payload_dp = InvalidDsaPointer;
+	YaapShmemPtr                  shared_payload_dp = kInvalidShmemPtr;
 	PerfectHashAggSharedPayload *payload = nullptr;
 	TupleDataCollection         *global_tdc = nullptr;
 	uint32_t                    *global_index = nullptr;
@@ -30,16 +32,16 @@ public:
 
 class PerfectHashAggLocalSinkState final : public LocalSinkState {
 public:
-	explicit PerfectHashAggLocalSinkState(MemoryContext mcxt)
+	explicit PerfectHashAggLocalSinkState(YaapMemoryContext mcxt)
 		: perfect_row_indices(PgMemoryContextAllocator<uint32_t>(mcxt))
 	{
 	}
 
-	dsa_pointer              local_tdc_dp = InvalidDsaPointer;
+	YaapShmemPtr              local_tdc_dp = kInvalidShmemPtr;
 	uint64_t                 local_charged_bytes = 0;
 	TupleDataCollection     *local_tdc = nullptr;
 	const TupleDataLayout   *layout = nullptr;
-	dsa_pointer              layout_dp = InvalidDsaPointer;
+	YaapShmemPtr              layout_dp = kInvalidShmemPtr;
 	uint32_t                 max_groups = 256;
 	uint32_t                 perfect_capacity = 0;
 	PgVector<uint32_t>       perfect_row_indices;
@@ -59,8 +61,8 @@ public:
 class ExecPerfectHashAggregate final : public ExecOperator {
 public:
 	ExecPerfectHashAggregate(const TupleDataLayout *layout,
-	                            dsa_pointer layout_dp,
-	                            dsa_pointer shared_payload_dp,
+	                            YaapShmemPtr layout_dp,
+	                            YaapShmemPtr shared_payload_dp,
 	                            uint32_t max_groups = 256,
 	                            uint32_t perfect_hash_capacity = 0)
 		: ExecOperator(ExecOperatorType::PERFECT_HASH_AGGREGATE)
@@ -94,21 +96,21 @@ public:
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout             *layout() const { return layout_; }
-	dsa_pointer                        layout_dp() const { return layout_dp_; }
-	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr                        layout_dp() const { return layout_dp_; }
+	YaapShmemPtr                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_groups() const { return max_groups_; }
 	uint32_t                           perfect_hash_capacity() const { return perfect_hash_capacity_; }
 
 private:
-	dsa_pointer ResolveSharedPayloadDp() const {
-		return DsaPointerIsValid(shared_payload_dp_)
+	YaapShmemPtr ResolveSharedPayloadDp() const {
+		return ShmemPtrIsValid(shared_payload_dp_)
 			? shared_payload_dp_
 			: LoadSharedPayloadFromDescriptor(this);
 	}
 
 	const TupleDataLayout *layout_ = nullptr;
-	dsa_pointer            layout_dp_;
-	dsa_pointer            shared_payload_dp_;
+	YaapShmemPtr            layout_dp_;
+	YaapShmemPtr            shared_payload_dp_;
 	uint32_t               max_groups_;
 	uint32_t               perfect_hash_capacity_;
 };

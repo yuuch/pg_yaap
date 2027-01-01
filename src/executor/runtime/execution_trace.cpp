@@ -1,6 +1,7 @@
 #include "runtime/execution_trace.hpp"
 
 extern "C" {
+#include "utils/dsa.h"
 #include "utils/elog.h"
 }
 
@@ -133,7 +134,7 @@ YaapTraceSharedHeader *
 YaapTraceResolveSharedHeader(PipelineSharedControl *control, dsa_area *dsa) noexcept
 {
 	if (control == nullptr || dsa == nullptr ||
-		pg_atomic_read_u32(&control->trace_mode) == 0 ||
+		YaapAtomicRead(&control->trace_mode) == 0 ||
 		!DsaPointerIsValid(control->trace_root))
 		return nullptr;
 	return static_cast<YaapTraceSharedHeader *>(
@@ -170,7 +171,7 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 		return false;
 
 	control->trace_root = InvalidDsaPointer;
-	pg_atomic_write_u32(&control->trace_mode, 0u);
+	YaapAtomicWrite(&control->trace_mode, 0u);
 
 	if (mode == YaapTraceLevel::OFF || capacity_per_slot == 0)
 		return false;
@@ -289,7 +290,7 @@ YaapTraceInitQueryWithConfig(PipelineSharedControl *control,
 
 	control->trace_root = shared_dp;
 	pg_write_barrier();
-	pg_atomic_write_u32(&control->trace_mode, static_cast<uint32_t>(mode));
+	YaapAtomicWrite(&control->trace_mode, static_cast<uint32_t>(mode));
 
 	return YaapTraceAttachProcess(control, dsa, LEADER_WORKER_INDEX, control->leader_pid);
 }
@@ -307,7 +308,7 @@ YaapTraceInitQuery(PipelineSharedControl *control,
 		if (control != nullptr)
 		{
 			control->trace_root = InvalidDsaPointer;
-			pg_atomic_write_u32(&control->trace_mode, 0u);
+			YaapAtomicWrite(&control->trace_mode, 0u);
 		}
 		return false;
 	}
@@ -341,7 +342,7 @@ YaapTraceAttachProcess(PipelineSharedControl *control,
 
 	if (control == nullptr || dsa == nullptr)
 		return false;
-	const uint32_t raw_mode = pg_atomic_read_u32(&control->trace_mode);
+	const uint32_t raw_mode = YaapAtomicRead(&control->trace_mode);
 	if (raw_mode == 0)
 		return false;
 	pg_read_barrier();

@@ -18,27 +18,6 @@ static constexpr uint32_t kSegmentIndexLeafEntries = 4096;
 
 static constexpr uint32_t kSegmentSpillMagic = 0x59415350; /* YASP */
 
-template <typename BodyFn, typename CleanupFn>
-inline void
-RunWithErrorCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
-{
-	try
-	{
-		body();
-	}
-	catch (...)
-	{
-		try
-		{
-			on_error_cleanup();
-		}
-		catch (...)
-		{
-		}
-		throw;
-	}
-}
-
 static uint64_t
 SegmentChecksum(const void *data, uint32_t bytes) noexcept
 {

@@ -9,6 +9,7 @@
  */
 
 extern "C" {
+#include "utils/dsa.h"
 #include "postgres.h"
 #include "miscadmin.h"
 #include "utils/elog.h"
@@ -451,7 +452,7 @@ BindChannelsForReconstructedOp(ExecOperator &op,
 }  // namespace
 
 std::unique_ptr<AbstractLeaderOutputSession>
-CreateLeaderOutputSession(MemoryContext mcxt)
+CreateLeaderOutputSession(YaapMemoryContext mcxt)
 {
 	return MakePgUnique<LeaderOutputSession>(mcxt);
 }
@@ -530,7 +531,7 @@ CreateRecursiveMaterializeSpoolOps()
 		const auto *ms = static_cast<const MaterializeShared *>(
 			dsa_get_address(dsa, spool_dp));
 		return ms != nullptr
-			? pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&ms->total_rows))
+			? YaapAtomicRead(&ms->total_rows)
 			: 0;
 	};
 	ops.append_chains_copy = [](dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) {
@@ -627,7 +628,7 @@ AllocateChannelSharedPayload(
 				return CreateMaterializeShared(dsa);
 			});
 			auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
-			pg_atomic_write_u32(&sh->remaining_consumers, spec.consumer_count);
+			YaapAtomicWrite(&sh->remaining_consumers, spec.consumer_count);
 			return payload_dp;
 		}
 
@@ -644,7 +645,7 @@ AllocateChannelSharedPayload(
 			if (spec.consumer_count > 0)
 			{
 				auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
-				pg_atomic_fetch_add_u32(&sh->remaining_consumers, spec.consumer_count);
+				YaapAtomicFetchAdd(&sh->remaining_consumers, spec.consumer_count);
 			}
 			return payload_dp;
 		}
@@ -656,8 +657,8 @@ AllocateChannelSharedPayload(
 			});
 			auto *op = static_cast<OutputSharedPayload *>(dsa_get_address(dsa, payload_dp));
 			LWLockInitialize(&op->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-			pg_atomic_init_u32(&op->ready_slots_approx, 0);
-			pg_atomic_init_u32(&op->receiver_done, 0);
+			YaapAtomicInit(&op->ready_slots_approx, 0);
+			YaapAtomicInit(&op->receiver_done, 0);
 			return payload_dp;
 		}
 	}
@@ -679,8 +680,8 @@ AppendOperatorCustomStats(OpKind kind,
 		if (bp != nullptr)
 		{
 			std::snprintf(buf, sizeof(buf), ", exact_pages=%llu, lossy_pages=%llu",
-			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->exact_pages)),
-			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->lossy_pages)));
+			              static_cast<unsigned long long>(YaapAtomicRead(&bp->exact_pages)),
+			              static_cast<unsigned long long>(YaapAtomicRead(&bp->lossy_pages)));
 			out += buf;
 		}
 	}
@@ -690,7 +691,7 @@ AppendOperatorCustomStats(OpKind kind,
 		if (ip != nullptr)
 		{
 			std::snprintf(buf, sizeof(buf), ", heap_fetches=%llu",
-			              static_cast<unsigned long long>(pg_atomic_read_u64(&ip->heap_fetches)));
+			              static_cast<unsigned long long>(YaapAtomicRead(&ip->heap_fetches)));
 			out += buf;
 		}
 	}

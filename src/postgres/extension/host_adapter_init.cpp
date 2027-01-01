@@ -39,6 +39,17 @@ HostTraceLog(const char *msg) noexcept
 	}
 }
 
+void
+HostExecTraceLog(const char *msg) noexcept
+{
+	if (msg == nullptr)
+		return;
+	const int elevel = pg_yaap_debug_path_enabled() ? DEBUG1 : DEBUG2;
+	yaap::postgres::InvokePgCleanupNoThrow([elevel, msg]() {
+		elog(elevel, "%s", msg);
+	});
+}
+
 bool
 HostTraceEnabled()
 {
@@ -241,7 +252,7 @@ pg_yaap_init_host_adapter(void)
 	yaap::SetOptimizerTraceLogger(HostTraceLog, HostTraceEnabled);
 
 	pg_yaap::ExecHostTypeOps host_ops{};
-	host_ops.trace_log = HostTraceLog;
+	host_ops.trace_log = HostExecTraceLog;
 	host_ops.build_column_codec_spec = yaap::postgres::BuildColumnCodecSpec;
 	host_ops.element_oid_for_array_oid = HostElementOidForArrayOid;
 	host_ops.bind_logical_type_fallback = HostBindLogicalTypeFallback;

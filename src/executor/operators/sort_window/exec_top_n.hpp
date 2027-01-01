@@ -1,11 +1,6 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
 
 #include <span>
 
@@ -34,19 +29,19 @@ static_assert(sizeof(TopNHeapEntry) == 16);
 
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
-	explicit TopNGlobalState(MemoryContext mcxt)
+	explicit TopNGlobalState(YaapMemoryContext mcxt)
 		: chunk_slots(PgMemoryContextAllocator<uint16_t>(mcxt))
 	{
 	}
-	dsa_area                *dsa = nullptr;
-	dsa_pointer              layout_dp = InvalidDsaPointer;
-	dsa_pointer              shared_payload_dp = InvalidDsaPointer;
+	YaapShmemArea                *dsa = nullptr;
+	YaapShmemPtr              layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr              shared_payload_dp = kInvalidShmemPtr;
 	const SchemaDescriptor  *input_schema = nullptr;
 	const TupleDataLayout   *layout = nullptr;
 	const SortKeyDesc       *sort_keys = nullptr;
 	TopNSharedPayload       *payload = nullptr;
 	TupleDataCollection     *global_tdc = nullptr;
-	dsa_pointer              sort_indices_dp = InvalidDsaPointer;
+	YaapShmemPtr              sort_indices_dp = kInvalidShmemPtr;
 	PrefixSortPlan           prefix_plan{};
 	PgVector<uint16_t>       chunk_slots;
 	uint16_t                 n_sort_keys = 0;
@@ -56,7 +51,7 @@ public:
 
 class TopNLocalSinkState final : public LocalSinkState {
 public:
-	explicit TopNLocalSinkState(MemoryContext mcxt)
+	explicit TopNLocalSinkState(YaapMemoryContext mcxt)
 		: heap(PgMemoryContextAllocator<TopNHeapEntry>(mcxt))
 	{
 	}
@@ -81,9 +76,9 @@ class ExecTopN final : public ExecOperator {
 public:
 	ExecTopN(const SchemaDescriptor *input_schema,
 	         const TupleDataLayout *layout,
-	         dsa_pointer layout_dp,
+	         YaapShmemPtr layout_dp,
 	         std::span<const SortKeyDesc> sort_keys,
-	         dsa_pointer shared_payload_dp,
+	         YaapShmemPtr shared_payload_dp,
 	         uint32_t max_rows,
 	         uint32_t offset_rows = 0,
 	         bool with_ties = false)
@@ -119,20 +114,20 @@ public:
 
 	const SchemaDescriptor            *input_schema() const { return input_schema_; }
 	const TupleDataLayout             *layout() const { return layout_; }
-	dsa_pointer                        layout_dp() const { return layout_dp_; }
+	YaapShmemPtr                        layout_dp() const { return layout_dp_; }
 	const SortKeyDesc                 *sort_keys() const { return sort_keys_; }
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
-	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
+	YaapShmemPtr                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
 	bool                               with_ties() const { return with_ties_; }
 
 private:
 	const SchemaDescriptor *input_schema_ = nullptr;
 	const TupleDataLayout  *layout_ = nullptr;
-	dsa_pointer             layout_dp_;
+	YaapShmemPtr             layout_dp_;
 	const SortKeyDesc      *sort_keys_ = nullptr;
 	uint16_t                n_sort_keys_;
-	dsa_pointer             shared_payload_dp_;
+	YaapShmemPtr             shared_payload_dp_;
 	uint32_t                max_rows_;
 	uint32_t                offset_rows_ = 0;
 	bool                    with_ties_ = false;

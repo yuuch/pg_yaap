@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 /*
  * operators/join/hash_join_repartition.hpp
  *
@@ -11,19 +13,19 @@
 
 namespace pg_yaap::pipeline::hash_join_hybrid {
 
-void RetireSegmentChain(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_dp);
+void RetireSegmentChain(ExecCtx &ctx, YaapShmemPtr arena_dp, YaapShmemPtr first_dp);
 
 void RetireSubPartitionBuild(ExecCtx &ctx,
                              HashJoinSharedPayload *build,
-                             dsa_pointer key_first_dp,
-                             dsa_pointer row_first_dp);
+                             YaapShmemPtr key_first_dp,
+                             YaapShmemPtr row_first_dp);
 
 BatchPlan DescribeSubPartitionBatch(ExecCtx &ctx,
                                     ExecHashJoin &join,
                                     HashJoinSharedPayload *build,
                                     const SubPartitionItem &item);
 
-dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx,
+YaapShmemPtr CreateSubPartitionBatch(ExecCtx &ctx,
                                     ExecHashJoin &join,
                                     HashJoinSharedPayload *build,
                                     ProbePayload *p,
@@ -41,7 +43,7 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
                                    const SubPartitionItem &item,
                                    uint64_t hard_avail);
 
-dsa_pointer CreateSkewChunkBatch(ExecCtx &ctx,
+YaapShmemPtr CreateSkewChunkBatch(ExecCtx &ctx,
                                  ExecHashJoin &join,
                                  HashJoinSharedPayload *build,
                                  ProbePayload *p);

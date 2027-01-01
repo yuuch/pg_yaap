@@ -1,3 +1,4 @@
+#include "common/yaap_atomics.hpp"
 #include "operators/sort_window/window_frame.hpp"
 
 #include "common/exec_host_ops.hpp"
@@ -214,7 +215,7 @@ BuildFrameSlices(size_t f_lo,
 		push(cur_row + 1, f_hi);
 		return n;
 	}
-	Assert(peer_info != nullptr);
+	YAAP_ASSERT(peer_info != nullptr);
 	const WindowPeerGroup &pg = peer_info->groups[peer_info->row_to_group[cur_row - run_start]];
 	if (excl == WindowFrameExcludeDesc::GROUP)
 	{

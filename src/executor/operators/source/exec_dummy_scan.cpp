@@ -1,10 +1,8 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/memory.hpp"
 #include "operators/source/exec_dummy_scan.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-#include "utils/memutils.h"
-}
 
 #include <algorithm>
 
@@ -12,8 +10,6 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
 #include "types/decimal.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -35,7 +31,7 @@ public:
 
 class ValuesScanLocalSourceState final : public LocalSourceState {
 public:
-	yaap::postgres::ScopedMemoryContext               eval_mcxt;
+	ScopedHostMemoryContext               eval_mcxt;
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> cell_chunk;
 	ExprEvalScratchState                              scratch{};
 
@@ -48,18 +44,18 @@ public:
 };
 
 static DummyScanSharedPayload *
-ResolveDummyPayload(dsa_area *dsa, dsa_pointer dp)
+ResolveDummyPayload(YaapShmemArea *dsa, YaapShmemPtr dp)
 {
-	return DsaPointerIsValid(dp)
-		? static_cast<DummyScanSharedPayload *>(dsa_get_address(dsa, dp))
+	return ShmemPtrIsValid(dp)
+		? static_cast<DummyScanSharedPayload *>(YaapShmemGetAddress(dsa, dp))
 		: nullptr;
 }
 
 static ValuesScanSharedPayload *
-ResolveValuesPayload(dsa_area *dsa, dsa_pointer dp)
+ResolveValuesPayload(YaapShmemArea *dsa, YaapShmemPtr dp)
 {
-	return DsaPointerIsValid(dp)
-		? static_cast<ValuesScanSharedPayload *>(dsa_get_address(dsa, dp))
+	return ShmemPtrIsValid(dp)
+		? static_cast<ValuesScanSharedPayload *>(YaapShmemGetAddress(dsa, dp))
 		: nullptr;
 }
 
@@ -173,13 +169,13 @@ CopyEvaluatedValuesCell(const PipelineChunk &cell_chunk,
 			const yaap::core::VecStringRef &ref = cell_chunk.get_string_ref(src_slot, 0);
 			const char *ptr = cell_chunk.get_string_ptr(src_slot, 0);
 			if (ptr == nullptr && ref.len != 0)
-				YAAP_ERROR("pg_yaap: values scan string cell missing backing bytes");
+				YaapThrowInternalError("pg_yaap: values scan string cell missing backing bytes");
 			out.string_col(dst_slot)[dst_row] =
 				out.store_column_string_bytes(dst_slot, ptr, ref.len);
 			return;
 		}
 		default:
-			YAAP_ERROR("pg_yaap: unsupported values scan output physical type %u",
+			YaapThrowInternalError("pg_yaap: unsupported values scan output physical type %u",
 			     static_cast<unsigned>(eff_phys));
 	}
 }
@@ -196,32 +192,31 @@ ExecDummyScan::MaxThreads(ExecCtx &ctx) const
 void
 ExecDummyScan::InitializeSharedSourceState(ExecCtx &ctx)
 {
-	const dsa_pointer existing = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr existing = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
-	if (DsaPointerIsValid(existing))
+	if (ShmemPtrIsValid(existing))
 		return;
-	const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
+	const YaapShmemPtr fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
 	auto *payload = ResolveDummyPayload(ctx.dsa, fresh_dp);
-	pg_atomic_init_u32(&payload->emitted, 0);
+	YaapAtomicInit(&payload->emitted, 0);
 	shared_payload_dp_ = fresh_dp;
 	StoreSharedPayloadOnDescriptor(this, fresh_dp);
 }
-
 
 std::unique_ptr<GlobalSourceState>
 ExecDummyScan::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = MakePgUnique<DummyScanGlobalSourceState>(ctx.mcxt);
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolveDummyPayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
 	{
-		const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
+		const YaapShmemPtr fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(DummyScanSharedPayload));
 		state->payload = ResolveDummyPayload(ctx.dsa, fresh_dp);
-		pg_atomic_init_u32(&state->payload->emitted, 0);
+		YaapAtomicInit(&state->payload->emitted, 0);
 		shared_payload_dp_ = fresh_dp;
 		StoreSharedPayloadOnDescriptor(this, fresh_dp);
 	}
@@ -241,8 +236,8 @@ ExecDummyScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	(void) ctx;
 	auto &global = static_cast<DummyScanGlobalSourceState &>(input.global_state);
 	if (global.payload == nullptr)
-		YAAP_ERROR("pg_yaap: dummy scan shared payload not initialized");
-	if (pg_atomic_exchange_u32(&global.payload->emitted, 1) != 0)
+		YaapThrowInternalError("pg_yaap: dummy scan shared payload not initialized");
+	if (YaapAtomicExchange(&global.payload->emitted, 1) != 0)
 		return SourceResultType::FINISHED;
 
 	out.reset();
@@ -255,7 +250,7 @@ ExecDummyScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 int
 ExecValuesScan::MaxThreads(ExecCtx &ctx) const
 {
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
 	ValuesScanSharedPayload *payload = ResolveValuesPayload(ctx.dsa, payload_dp);
@@ -273,34 +268,33 @@ ExecValuesScan::MaxThreads(ExecCtx &ctx) const
 void
 ExecValuesScan::InitializeSharedSourceState(ExecCtx &ctx)
 {
-	const dsa_pointer existing = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr existing = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
-	if (DsaPointerIsValid(existing))
+	if (ShmemPtrIsValid(existing))
 		return;
-	const dsa_pointer fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(ValuesScanSharedPayload));
+	const YaapShmemPtr fresh_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(ValuesScanSharedPayload));
 	auto *payload = ResolveValuesPayload(ctx.dsa, fresh_dp);
-	pg_atomic_init_u32(&payload->next_row, 0);
+	YaapAtomicInit(&payload->next_row, 0);
 	payload->total_rows = static_cast<uint32_t>(row_programs_.size());
 	shared_payload_dp_ = fresh_dp;
 	StoreSharedPayloadOnDescriptor(this, fresh_dp);
 }
 
-
 std::unique_ptr<GlobalSourceState>
 ExecValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = MakePgUnique<ValuesScanGlobalSourceState>(ctx.mcxt);
-	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+	const YaapShmemPtr payload_dp = ShmemPtrIsValid(shared_payload_dp_)
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolveValuesPayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
-		YAAP_ERROR("pg_yaap: values scan shared payload not initialized");
+		YaapThrowInternalError("pg_yaap: values scan shared payload not initialized");
 
 	state->schema = output_schema_;
 	if (state->schema == nullptr)
-		YAAP_ERROR("pg_yaap: values scan descriptor missing output schema");
+		YaapThrowInternalError("pg_yaap: values scan descriptor missing output schema");
 	return state;
 }
 
@@ -317,20 +311,20 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 	auto &global = static_cast<ValuesScanGlobalSourceState &>(input.global_state);
 	auto &local = static_cast<ValuesScanLocalSourceState &>(input.local_state);
 	if (global.payload == nullptr || global.schema == nullptr)
-		YAAP_ERROR("pg_yaap: values scan state not initialized");
+		YaapThrowInternalError("pg_yaap: values scan state not initialized");
 
 	const uint32_t total = std::min<uint32_t>(
 		global.payload->total_rows, static_cast<uint32_t>(row_programs_.size()));
-	const uint32_t start = pg_atomic_fetch_add_u32(&global.payload->next_row,
+	const uint32_t start = YaapAtomicFetchAdd(&global.payload->next_row,
 		PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (start >= total)
 		return SourceResultType::FINISHED;
 
 	if (!local.eval_mcxt)
 	{
-		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-		local.eval_mcxt = yaap::postgres::ScopedMemoryContext::Create(
-			parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
+		YaapMemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
+		local.eval_mcxt = ScopedHostMemoryContext::Create(
+			parent, "yaap_values_row_eval");
 	}
 	if (local.cell_chunk == nullptr)
 		local.cell_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
@@ -345,12 +339,12 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 		const auto exprs = row_prog.ExprsView();
 		const auto steps = row_prog.StepsView();
 		if (exprs.size() != n_cols)
-			YAAP_ERROR("pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
+			YaapThrowInternalError("pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
 			     r, exprs.size(), static_cast<unsigned>(n_cols));
 
 		local.cell_chunk->reset_lightweight();
 		local.cell_chunk->count = 1;
-		MemoryContextReset(local.eval_mcxt.get());
+		YaapMcxtReset(local.eval_mcxt.get());
 		local.scratch.Init(local.eval_mcxt.get(), row_prog);
 		EvalExprProgramExecute(ctx, *local.cell_chunk, local.scratch);
 		local.scratch.Destroy();

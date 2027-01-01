@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +33,7 @@ public:
 		uint64_t count = 0;
 	};
 
-	explicit WindowUnorderedKeyCounter(MemoryContext mcxt)
+	explicit WindowUnorderedKeyCounter(YaapMemoryContext mcxt)
 		: slots_(PgMemoryContextAllocator<Slot>(mcxt))
 	{
 	}

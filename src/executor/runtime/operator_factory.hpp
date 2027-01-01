@@ -8,14 +8,10 @@
  * to include concrete `operators/...` headers.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-}
-
 #include <cstdint>
 #include <memory>
 
+#include "common/exec_host_runtime.hpp"
 #include "common/memory.hpp"
 #include "runtime/leader_output_session.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
@@ -34,23 +30,23 @@ namespace recursive {
 struct RecursiveSpoolOps;
 }  // namespace recursive
 
-std::unique_ptr<AbstractLeaderOutputSession> CreateLeaderOutputSession(MemoryContext mcxt);
+std::unique_ptr<AbstractLeaderOutputSession> CreateLeaderOutputSession(YaapMemoryContext mcxt);
 
 recursive::RecursiveSpoolOps CreateRecursiveMaterializeSpoolOps();
 
-dsa_pointer AllocateStageAuxState(OpKind kind,
-                                  bool is_source_stage,
-                                  dsa_area *dsa);
+YaapShmemPtr AllocateStageAuxState(OpKind kind,
+                                   bool is_source_stage,
+                                   YaapShmemArea *dsa);
 
-dsa_pointer AllocateChannelSharedPayload(
+YaapShmemPtr AllocateChannelSharedPayload(
 	const SharedChannelSpec &spec,
-	dsa_area *dsa,
+	YaapShmemArea *dsa,
 	const ExternalSpoolMap *external_spools,
 	uint32_t &out_borrowed);
 
 void AppendOperatorCustomStats(OpKind kind,
-                               dsa_area *dsa,
-                               dsa_pointer payload_dp,
+                               YaapShmemArea *dsa,
+                               YaapShmemPtr payload_dp,
                                PgString &out);
 
 /* Symmetric Leader & Background Worker kernel attachment entry point. */

@@ -543,31 +543,6 @@ YaapRwLockAcquireTraced(YaapSharedRwLock *lock,
 }
 
 /*
- * Dependent template overload for edge/legacy callers still holding native
- * host LWLock pointers (resolved via ADL only in host-coupled edge TUs).
- */
-template <typename HostLock, typename HostMode>
-inline void
-YaapLWLockAcquireTraced(HostLock *lock,
-                        HostMode mode,
-                        YaapTraceLockSite site)
-{
-	if (YAAP_LIKELY(!YaapTraceIsDetailEnabled()))
-	{
-		LWLockAcquire(lock, mode);
-		return;
-	}
-	if (LWLockConditionalAcquire(lock, mode))
-		return;
-	YaapTraceWaitScope wait_scope = YaapTraceWaitBegin(
-		YaapTraceCategory::SYNC,
-		YaapTraceWaitKind::LWLOCK_CONTENDED,
-		static_cast<uint64_t>(site));
-	LWLockAcquire(lock, mode);
-	YaapTraceWaitEnd(&wait_scope);
-}
-
-/*
  * Fast-path macros that skip argument evaluation completely when trace is off.
  */
 #define YAAP_TRACE_INSTANT(type, cat, pid, tid, arg) \

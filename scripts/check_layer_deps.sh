@@ -860,13 +860,18 @@ check_zero_matches \
   src/executor/compiler/
 
 check_zero_matches \
-  "src/executor/{common,buffer_manager,row_store,compiler}/ and src/executor/runtime/plan/ must have ZERO PostgreSQL headers, typedefs, or macros" \
+  "src/executor/{common,buffer_manager,row_store,compiler}/, non-leaf operators/{source,filter_proj,join,aggregate,sort_window}/, and src/executor/runtime/plan/ must have ZERO PostgreSQL headers, typedefs, or macros" \
   '(postgres\.h|pg_yaap_postgres\.h|utils/dsa\.h|utils/errcodes\.h|PG_VERSION_NUM|\bOid\b|\bInvalidOid\b|\bOidIsValid\b|\bRegProcedure\b|\bdsa_pointer\b|\bInvalidDsaPointer\b|\bDsaPointerIsValid\b|\bDatum\b|\bBlockNumber\b|\bOffsetNumber\b|\bFLEXIBLE_ARRAY_MEMBER\b|\bAssert\b|ERRCODE_|\bYAAP_ERROR\b|\bYAAP_ERROR_CODE\b|\bInvokePgKernelCall\b)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ \
   src/executor/buffer_manager/ \
   src/executor/row_store/ \
   src/executor/compiler/ \
+  src/executor/operators/source/ \
+  src/executor/operators/filter_proj/ \
+  src/executor/operators/join/ \
+  src/executor/operators/aggregate/ \
+  src/executor/operators/sort_window/ \
   src/executor/runtime/plan/
 
 check_zero_matches \
@@ -894,7 +899,7 @@ STD_SYSTEM_HEADERS = {
     "numeric", "optional", "pthread.h", "queue", "set",
     "csignal", "signal.h", "span", "sstream", "stdbool.h", "stddef.h", "stdexcept", "stdint.h", "stdio.h", "stdlib.h",
     "string", "string.h", "string_view", "sys/mman.h", "sys/resource.h",
-    "sys/stat.h", "sys/time.h", "sys/types.h", "time.h", "tuple",
+    "sys/stat.h", "sys/time.h", "sys/types.h", "thread", "time.h", "tuple",
     "type_traits", "unistd.h", "unordered_map", "unordered_set", "utility",
     "variant", "vector",
 }
@@ -902,29 +907,6 @@ STD_SYSTEM_HEADERS = {
 PROJECT_INCLUDE_ROOTS = ("src", "src/executor", "src/optimizer", "src/core")
 
 ZERO_PG_ALLOWED_HEADERS = set()
-
-NON_EDGE_EXEC_ALLOWED_PG_HEADERS = {
-    "postgres.h",
-    "postgres/compat/pg_yaap_postgres.h",
-    "postgres/compat/pg_cpp_guard.hpp",
-    "postgres/compat/pg_dsm_compat.h",
-    "miscadmin.h",
-    "port/atomics.h",
-    "utils/dsa.h",
-    "utils/elog.h",
-    "utils/errcodes.h",
-    "utils/memutils.h",
-    "utils/palloc.h",
-    "utils/resowner.h",
-    "utils/wait_event.h",
-    "storage/buffile.h",
-    "storage/fd.h",
-    "storage/fileset.h",
-    "storage/ipc.h",
-    "storage/lwlock.h",
-    "storage/sharedfileset.h",
-    "storage/spin.h",
-}
 
 RUNTIME_ALLOWED_PG_HEADERS = {
     "access/parallel.h",
@@ -1056,7 +1038,7 @@ def is_non_postgres_project_header(inc: str, file_dir: str) -> bool:
 
 TIERS = [
     (
-        "pure-C++ executor base, storage, plan & compiler modules (common, buffer_manager, row_store, compiler, runtime/plan, pg_codec_spec.hpp)",
+        "pure-C++ executor base, storage, non-leaf operators, plan & compiler modules",
         ZERO_PG_ALLOWED_HEADERS,
         [
             "src/executor/common",
@@ -1065,6 +1047,11 @@ TIERS = [
             "src/executor/vector/pipeline_chunk.hpp",
             "src/executor/vector/chunk_pool.hpp",
             "src/executor/compiler",
+            "src/executor/operators/source",
+            "src/executor/operators/filter_proj",
+            "src/executor/operators/join",
+            "src/executor/operators/aggregate",
+            "src/executor/operators/sort_window",
             "src/executor/runtime/plan",
             "src/postgres/types/pg_codec_spec.hpp",
         ],
@@ -1078,17 +1065,6 @@ TIERS = [
         "executor recursive runtime (src/executor/runtime/recursive)",
         RUNTIME_RECURSIVE_ALLOWED_PG_HEADERS,
         ["src/executor/runtime/recursive"],
-    ),
-    (
-        "non-edge executor operator modules (operators/{source,filter_proj,join,aggregate,sort_window})",
-        NON_EDGE_EXEC_ALLOWED_PG_HEADERS,
-        [
-            "src/executor/operators/source",
-            "src/executor/operators/filter_proj",
-            "src/executor/operators/join",
-            "src/executor/operators/aggregate",
-            "src/executor/operators/sort_window",
-        ],
     ),
     (
         "edge executor modules (vector excluding yaap_llvmjit.cpp, operators/scan, operators/sink)",

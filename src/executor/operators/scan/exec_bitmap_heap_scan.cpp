@@ -98,9 +98,9 @@ LoadNextBitmapScanPage(BitmapHeapScanLocalState &local,
 	if (shared != nullptr)
 	{
 		if (is_lossy)
-			pg_atomic_fetch_add_u64(&shared->lossy_pages, 1);
+			YaapAtomicFetchAdd(&shared->lossy_pages, 1);
 		else
-			pg_atomic_fetch_add_u64(&shared->exact_pages, 1);
+			YaapAtomicFetchAdd(&shared->exact_pages, 1);
 	}
 
 	local.page_requires_recheck = needs_recheck;
@@ -284,7 +284,7 @@ ExecBitmapHeapScan::OpenNextPartition(BitmapHeapScanLocalState &local,
 	for (;;)
 	{
 		const uint32_t idx = (global.shared->claim_partitions_atomically != 0)
-			? pg_atomic_fetch_add_u32(&global.shared->next_partition, 1)
+			? YaapAtomicFetchAdd(&global.shared->next_partition, 1)
 			: local.next_partition_idx++;
 		if (idx >= n_partitions_)
 			break;
@@ -343,9 +343,9 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 		auto *payload = static_cast<BitmapScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->shared_tbm_dp = InvalidDsaPointer;
-		pg_atomic_init_u64(&payload->exact_pages, 0);
-		pg_atomic_init_u64(&payload->lossy_pages, 0);
-		pg_atomic_init_u32(&payload->next_partition, 0);
+		YaapAtomicInit(&payload->exact_pages, 0);
+		YaapAtomicInit(&payload->lossy_pages, 0);
+		YaapAtomicInit(&payload->next_partition, 0);
 		payload->n_partitions = n_partitions_;
 		payload->estimated_heap_pages = estimated_heap_pages_;
 		payload->wave_phase = 0;
@@ -425,9 +425,9 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 	auto *payload = static_cast<BitmapScanSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	payload->shared_tbm_dp = InvalidDsaPointer;
-	pg_atomic_init_u64(&payload->exact_pages, 0);
-	pg_atomic_init_u64(&payload->lossy_pages, 0);
-	pg_atomic_init_u32(&payload->next_partition, 0);
+	YaapAtomicInit(&payload->exact_pages, 0);
+	YaapAtomicInit(&payload->lossy_pages, 0);
+	YaapAtomicInit(&payload->next_partition, 0);
 	payload->total_blocks = total;
 	payload->n_partitions = 0;
 	payload->estimated_heap_pages = estimated_heap_pages_;
@@ -459,7 +459,7 @@ ExecBitmapHeapScan::PlanNextSourceWave(ExecCtx &ctx,
 		const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
 			dsa_get_address(ctx.dsa, runtime_filters_[rfi].filter_dp));
 		if (rf != nullptr &&
-		    pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&rf->ready)) != 0 &&
+		    YaapAtomicRead(&rf->ready) != 0 &&
 		    rf->empty_build != 0)
 		{
 			payload->wave_phase = 2;
@@ -546,7 +546,7 @@ ExecBitmapHeapScan::PlanNextSourceWave(ExecCtx &ctx,
 			if (avg_pages_per_part < 64u)
 			{
 				payload->claim_partitions_atomically = 1;
-				pg_atomic_write_u32(&payload->next_partition, 0);
+				YaapAtomicWrite(&payload->next_partition, 0);
 			}
 			else
 			{

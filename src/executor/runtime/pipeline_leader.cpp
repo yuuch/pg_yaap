@@ -96,7 +96,7 @@ SignalShutdownAndWaitRaw(LeaderCleanupState &cleanup,
 						 bool terminate_workers = false)
 {
 	if (cleanup.control != nullptr)
-		pg_atomic_write_membarrier_u32(&cleanup.control->shutdown_requested, 1u);
+		YaapAtomicWriteMembarrier(&cleanup.control->shutdown_requested, 1u);
 
 	if (cleanup.parallel_context != nullptr)
 	{
@@ -257,7 +257,7 @@ CheckWorkerFailure(PipelineSharedControl *control,
                    const PgVector<BackgroundWorkerHandle *> &handles,
                    LeaderCleanupState &cleanup)
 {
-	bool failed = pg_atomic_read_u32(&control->shutdown_requested) != 0;
+	bool failed = YaapAtomicRead(&control->shutdown_requested) != 0;
 	for (BackgroundWorkerHandle *handle : handles)
 	{
 		pid_t pid = 0;
@@ -315,9 +315,9 @@ FormatEpochPipelineStats(const void *plan_base,
 			if (stage_slots != nullptr && op.stage_id < control->num_stages)
 			{
 				OpRuntimeStats &st = stage_slots[op.stage_id].stats;
-				rows = pg_atomic_read_u64(&st.rows_out);
-				calls = pg_atomic_read_u64(&st.calls);
-				ns = pg_atomic_read_u64(&st.elapsed_ns);
+				rows = YaapAtomicRead(&st.rows_out);
+				calls = YaapAtomicRead(&st.calls);
+				ns = YaapAtomicRead(&st.elapsed_ns);
 			}
 			out += OpKindName(op.kind);
 			std::snprintf(num_buf, sizeof(num_buf), "(rows=%llu, calls=%llu",
@@ -336,7 +336,7 @@ FormatEpochPipelineStats(const void *plan_base,
 			if (channels != nullptr && op.shared_channel_id < control->num_shared_channels)
 			{
 				const dsa_pointer pdp = static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&channels[op.shared_channel_id].payload_dp));
+					YaapAtomicRead(&channels[op.shared_channel_id].payload_dp));
 				if (DsaPointerIsValid(pdp))
 				{
 					AppendOperatorCustomStats(op.kind, dsa, pdp, out);
@@ -479,12 +479,12 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		control->instrument_timing = inst_timing ? 1 : 0;
 		state->explain_analyze_stats = nullptr;
 
-		pg_atomic_init_u32(&control->epoch_state, EpochStateValue(0u, EpochPhase::IDLE));
-		pg_atomic_init_u32(&control->workers_in_epoch, 0);
-		pg_atomic_init_u32(&control->shutdown_requested, 0);
+		YaapAtomicInit(&control->epoch_state, EpochStateValue(0u, EpochPhase::IDLE));
+		YaapAtomicInit(&control->workers_in_epoch, 0);
+		YaapAtomicInit(&control->shutdown_requested, 0);
 
 		ExecCtx base_leader_ctx{leader_mcxt, dsa, LEADER_WORKER_INDEX, control};
-		pg_atomic_write_u32(&control->trace_execution_path,
+		YaapAtomicWrite(&control->trace_execution_path,
 							 pg_yaap::GetExecRuntimeConfig().trace_execution_path ? 1u : 0u);
 		YaapTraceInitQuery(control, dsa, static_cast<uint32_t>(control->num_workers));
 		YaapTraceScope query_trace_scope = YaapTraceBegin(
@@ -525,7 +525,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			}
 		}
 
-		auto *ready_array = static_cast<pg_atomic_uint32 *>(
+		auto *ready_array = static_cast<YaapAtomicU32 *>(
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
 		Assert(ready_array != nullptr);
 
@@ -600,7 +600,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					return FailEarly(failure_reason, reason, cleanup, state);
 				}
 
-				while (pg_atomic_read_membarrier_u32(&ready_array[worker_idx]) == 0)
+				while (YaapAtomicReadMembarrier(&ready_array[worker_idx]) == 0)
 				{
 					ResetLatch(MyLatch);
 					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
@@ -614,7 +614,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					}
 					if (poll_status == BGWH_POSTMASTER_DIED)
 						return FailEarly(failure_reason, "pg_yaap: postmaster died while waiting for worker ready", cleanup, state);
-					if (pg_atomic_read_membarrier_u32(&ready_array[worker_idx]) != 0)
+					if (YaapAtomicReadMembarrier(&ready_array[worker_idx]) != 0)
 						break;
 
 					int rc;
@@ -763,10 +763,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					std::chrono::duration_cast<std::chrono::nanoseconds>(t_attach_start - t_shared_start).count());
 
 				const uint32_t next_epoch =
-					EpochStateEpoch(pg_atomic_read_u32(&control->epoch_state)) + 1u;
+					EpochStateEpoch(YaapAtomicRead(&control->epoch_state)) + 1u;
 				if (next_epoch >= (1u << 31))
 					YAAP_ERROR("pg_yaap: pipeline epoch counter overflow");
-				pg_atomic_write_membarrier_u32(&control->epoch_state,
+				YaapAtomicWriteMembarrier(&control->epoch_state,
 				                               EpochStateValue(next_epoch, EpochPhase::ACTIVE));
 				if (!handles.empty())
 					WakeStartedWorkers(handles);
@@ -820,13 +820,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 							CheckWorkerFailure(control, handles, cleanup);
 							if (is_final_output_epoch)
 								(void) leader_session.DrainReadyRingSlots();
-							return pg_atomic_read_membarrier_u32(&control->events_remaining) == 0;
+							return YaapAtomicReadMembarrier(&control->events_remaining) == 0;
 						}
 						bool PollWhileEmptyAndShouldStop() const {
 							CheckWorkerFailure(control, handles, cleanup);
 							if (is_final_output_epoch)
 								(void) leader_session.DrainReadyRingSlots();
-							return pg_atomic_read_membarrier_u32(&control->events_remaining) == 0;
+							return YaapAtomicReadMembarrier(&control->events_remaining) == 0;
 						}
 						bool OnPostmasterDeath() const {
 							cleanup.control = control;
@@ -862,10 +862,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						CheckWorkerFailure(control, handles, cleanup);
 						if (is_final_output_epoch)
 							(void) leader_session.DrainReadyRingSlots();
-						if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
+						if (YaapAtomicReadMembarrier(&control->events_remaining) == 0)
 							break;
 						yaap::postgres::InvokePgKernelCall([&]() { (void) leader_sched.Advance(); });
-						if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
+						if (YaapAtomicReadMembarrier(&control->events_remaining) == 0)
 							break;
 						if (is_final_output_epoch)
 							(void) leader_session.DrainReadyRingSlots();
@@ -895,18 +895,18 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				total_exec_ns += static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_exec_start).count());
 				const uint32_t closing_epoch =
-					EpochStateEpoch(pg_atomic_read_u32(&control->epoch_state));
-				(void) pg_atomic_exchange_u32(&control->epoch_state,
+					EpochStateEpoch(YaapAtomicRead(&control->epoch_state));
+				(void) YaapAtomicExchange(&control->epoch_state,
 				                              EpochStateValue(closing_epoch, EpochPhase::IDLE));
 				if (!handles.empty())
 				{
 					WakeStartedWorkers(handles);
-					while (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) != 0)
+					while (YaapAtomicReadMembarrier(&control->workers_in_epoch) != 0)
 					{
 						ResetLatch(MyLatch);
 						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 						CheckWorkerFailure(control, handles, cleanup);
-						if (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) == 0)
+						if (YaapAtomicReadMembarrier(&control->workers_in_epoch) == 0)
 							break;
 						auto barrier_wait = YaapTraceWaitBegin(
 							YaapTraceCategory::SYNC,
@@ -1057,10 +1057,10 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
 		{
-			const uint32 jit_compiled = pg_atomic_read_u32(&control->jit_compiled_count);
-			const uint32 jit_cache_hits = pg_atomic_read_u32(&control->jit_cache_hit_count);
-			const uint32 generic_count = pg_atomic_read_u32(&control->generic_deform_count);
-			const uint64 compile_ns = pg_atomic_read_u64(&control->jit_compile_ns);
+			const uint32 jit_compiled = YaapAtomicRead(&control->jit_compiled_count);
+			const uint32 jit_cache_hits = YaapAtomicRead(&control->jit_cache_hit_count);
+			const uint32 generic_count = YaapAtomicRead(&control->generic_deform_count);
+			const uint64 compile_ns = YaapAtomicRead(&control->jit_compile_ns);
 			if (jit_compiled > 0 || generic_count > 0)
 			{
 				const char *deform_method = jit_compiled > 0 ? "LLVM JIT" : "Generic";

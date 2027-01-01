@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "operators/sink/output_ring.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/leader_output_session.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -51,8 +52,8 @@ public:
 	          bool ring_needed,
 	          const SchemaDescriptor *input_schema,
 	          const TupleDataLayout *layout,
-	          dsa_pointer layout_dp,
-	          dsa_pointer shared_payload_dp) override;
+	          YaapShmemPtr layout_dp,
+	          YaapShmemPtr shared_payload_dp) override;
 
 	void Startup() override;
 	void SetRingNeeded(bool ring_needed) override;
@@ -107,8 +108,8 @@ class OutputSink final : public ExecOperator {
 public:
 	OutputSink(const SchemaDescriptor *input_schema,
 	           const TupleDataLayout *layout,
-	           dsa_pointer layout_dp,
-	           dsa_pointer shared_payload_dp)
+	           YaapShmemPtr layout_dp,
+	           YaapShmemPtr shared_payload_dp)
 		: ExecOperator(ExecOperatorType::OUTPUT)
 		, input_schema_(input_schema)
 		, layout_(layout)

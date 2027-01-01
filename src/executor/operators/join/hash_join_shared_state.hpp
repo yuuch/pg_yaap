@@ -1,5 +1,9 @@
 #pragma once
 
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+
 /*
  * operators/join/hash_join_shared_state.hpp
  *
@@ -7,27 +11,18 @@
  * ExecHashJoinProbe, and ExecHashJoinSource.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
-
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 #include <cstdint>
 
 namespace pg_yaap::pipeline {
 
 struct HashJoinLocalBuildRegistryEntry {
-	dsa_pointer build_keys_dp;
-	dsa_pointer build_rows_dp;
-	dsa_pointer build_key_segment_desc_dp;
-	dsa_pointer build_row_segment_desc_dp;
-	dsa_pointer build_key_refs_dp;
-	dsa_pointer build_row_refs_dp;
-	dsa_pointer partition_state_dp;
+	YaapShmemPtr build_keys_dp;
+	YaapShmemPtr build_rows_dp;
+	YaapShmemPtr build_key_segment_desc_dp;
+	YaapShmemPtr build_row_segment_desc_dp;
+	YaapShmemPtr build_key_refs_dp;
+	YaapShmemPtr build_row_refs_dp;
+	YaapShmemPtr partition_state_dp;
 	uint32_t    row_count;
 	uint32_t    key_heap_used;
 	uint32_t    row_heap_used;
@@ -37,10 +32,10 @@ struct HashJoinLocalBuildRegistryEntry {
 };
 
 struct HashJoinLocalPartitionState {
-	dsa_pointer build_key_segment_desc_dp;
-	dsa_pointer build_row_segment_desc_dp;
-	dsa_pointer build_key_refs_dp;
-	dsa_pointer build_row_refs_dp;
+	YaapShmemPtr build_key_segment_desc_dp;
+	YaapShmemPtr build_row_segment_desc_dp;
+	YaapShmemPtr build_key_refs_dp;
+	YaapShmemPtr build_row_refs_dp;
 	uint32_t    row_count;
 	uint32_t    _pad;
 };
@@ -51,8 +46,8 @@ struct HashJoinBatchRowRef {
 };
 
 struct HashJoinBatchSegment {
-	dsa_pointer descriptor_dp;
-	dsa_pointer payload_dp;
+	YaapShmemPtr descriptor_dp;
+	YaapShmemPtr payload_dp;
 	uint32_t    arena_id;
 	uint32_t    segment_id;
 	uint32_t    generation;
@@ -73,45 +68,45 @@ struct HashJoinBatch {
 	uint32_t          hash_capacity;
 	uint32_t          segment_count;
 	uint32_t          segment_map_count;
-	dsa_pointer       segments_dp;
-	dsa_pointer       segment_map_dp;
-	dsa_pointer       hash_table_dp;
-	dsa_pointer       hash_links_dp;
-	dsa_pointer       hash_salts_dp;
-	dsa_pointer       key_refs_dp;
-	dsa_pointer       row_refs_dp;
+	YaapShmemPtr       segments_dp;
+	YaapShmemPtr       segment_map_dp;
+	YaapShmemPtr       hash_table_dp;
+	YaapShmemPtr       hash_links_dp;
+	YaapShmemPtr       hash_salts_dp;
+	YaapShmemPtr       key_refs_dp;
+	YaapShmemPtr       row_refs_dp;
 	uint32_t          partition_offsets[64];
 	uint32_t          bucket_offsets[64];
 	uint32_t          bucket_masks[64];
-	pg_atomic_uint32  next_pin;
-	pg_atomic_uint32  next_partition;
-	dsa_pointer       matched_bitmap_dp;
-	pg_atomic_uint32  unmatched_cursor;
-	pg_atomic_uint32  matched_build_rows;
+	YaapAtomicU32  next_pin;
+	YaapAtomicU32  next_partition;
+	YaapShmemPtr       matched_bitmap_dp;
+	YaapAtomicU32  unmatched_cursor;
+	YaapAtomicU32  matched_build_rows;
 	HashJoinBatchKind batch_kind;
 	uint8_t           _sub_pad[7];
-	dsa_pointer      sub_build_key_first_dp;
-	dsa_pointer      sub_build_row_first_dp;
-	dsa_pointer      skew_probe_state_dp;
+	YaapShmemPtr      sub_build_key_first_dp;
+	YaapShmemPtr      sub_build_row_first_dp;
+	YaapShmemPtr      skew_probe_state_dp;
 	uint64_t         skew_probe_state_words;
 	int64_t          perfect_min_key;
 	uint32_t         perfect_range;
-	pg_atomic_uint32 perfect_has_duplicates;
+	YaapAtomicU32 perfect_has_duplicates;
 	uint8_t          perfect_hash_enabled;
 	uint8_t          _perfect_pad[7];
 };
 
 struct HashJoinPartition {
-	dsa_pointer build_keys_dp;
-	dsa_pointer build_rows_dp;
-	dsa_pointer build_key_refs_dp;
-	dsa_pointer build_row_refs_dp;
-	dsa_pointer build_row_slots_dp;
-	dsa_pointer build_row_local_idxs_dp;
-	dsa_pointer hash_table_dp;
-	dsa_pointer hash_links_dp;
-	dsa_pointer hash_salts_dp;
-	dsa_pointer hash_key_values_dp;
+	YaapShmemPtr build_keys_dp;
+	YaapShmemPtr build_rows_dp;
+	YaapShmemPtr build_key_refs_dp;
+	YaapShmemPtr build_row_refs_dp;
+	YaapShmemPtr build_row_slots_dp;
+	YaapShmemPtr build_row_local_idxs_dp;
+	YaapShmemPtr hash_table_dp;
+	YaapShmemPtr hash_links_dp;
+	YaapShmemPtr hash_salts_dp;
+	YaapShmemPtr hash_key_values_dp;
 	uint64_t    directory_charged_bytes;
 	uint32_t    hash_table_capacity;
 	uint32_t    row_count;
@@ -135,7 +130,7 @@ enum class HashJoinProbeMode : uint8_t {
 };
 
 struct HashJoinSharedPayload {
-	LWLock            mutex;
+	YaapSharedRwLock            mutex;
 	uint64_t          directory_charged_bytes;
 	uint64_t          owner_tag;
 	uint32_t          local_state_slot_count;
@@ -146,27 +141,27 @@ struct HashJoinSharedPayload {
 	bool              finalized;
 	HashJoinBuildMode build_mode;
 	uint8_t           _pad0[4];
-	pg_atomic_uint32  release_state;
-	pg_atomic_uint32  build_has_null_key;
-	pg_atomic_uint32  combine_prepare_state;
+	YaapAtomicU32  release_state;
+	YaapAtomicU32  build_has_null_key;
+	YaapAtomicU32  combine_prepare_state;
 	uint32_t          combined_row_count;
 	uint32_t          combined_key_heap_used;
 	uint32_t          combined_row_heap_used;
-	dsa_pointer       local_build_registry_dp;
-	dsa_pointer       build_keys_dp;
-	dsa_pointer       build_rows_dp;
-	dsa_pointer       hash_table_dp;
-	dsa_pointer       hash_buckets_dp;
-	dsa_pointer       hash_links_dp;
-	dsa_pointer       hash_salts_dp;
-	dsa_pointer       partitions_dp;
+	YaapShmemPtr       local_build_registry_dp;
+	YaapShmemPtr       build_keys_dp;
+	YaapShmemPtr       build_rows_dp;
+	YaapShmemPtr       hash_table_dp;
+	YaapShmemPtr       hash_buckets_dp;
+	YaapShmemPtr       hash_links_dp;
+	YaapShmemPtr       hash_salts_dp;
+	YaapShmemPtr       partitions_dp;
 	uint32_t          partition_mask;
 	uint32_t          partition_shift;
-	pg_atomic_uint32  combine_partitions_done;
-	pg_atomic_uint32  finalize_partitions_done;
-	dsa_pointer       segment_arena_dp;
-	dsa_pointer       build_key_refs_dp;
-	dsa_pointer       build_row_refs_dp;
+	YaapAtomicU32  combine_partitions_done;
+	YaapAtomicU32  finalize_partitions_done;
+	YaapShmemPtr       segment_arena_dp;
+	YaapShmemPtr       build_key_refs_dp;
+	YaapShmemPtr       build_row_refs_dp;
 	uint32_t          segmented_row_count;
 	uint8_t           _segmented_pad[4];
 	int64_t           build_key_min;
@@ -216,30 +211,30 @@ inline void
 ValidateHashJoinBatch(const HashJoinBatch *batch)
 {
 	if (batch == nullptr) [[unlikely]]
-		YAAP_ERROR("pg_yaap: ValidateHashJoinBatch called with null batch");
+		YaapThrowInternalError("pg_yaap: ValidateHashJoinBatch called with null batch");
 	switch (batch->batch_kind)
 	{
 		case HashJoinBatchKind::NORMAL:
-			if (DsaPointerIsValid(batch->sub_build_key_first_dp) ||
-			    DsaPointerIsValid(batch->sub_build_row_first_dp) ||
-			    DsaPointerIsValid(batch->skew_probe_state_dp) ||
+			if (ShmemPtrIsValid(batch->sub_build_key_first_dp) ||
+			    ShmemPtrIsValid(batch->sub_build_row_first_dp) ||
+			    ShmemPtrIsValid(batch->skew_probe_state_dp) ||
 			    batch->skew_probe_state_words != 0) [[unlikely]]
-				YAAP_ERROR("pg_yaap: invalid NORMAL hash join batch pointers");
+				YaapThrowInternalError("pg_yaap: invalid NORMAL hash join batch pointers");
 			break;
 		case HashJoinBatchKind::SUB_PARTITION:
-			if (DsaPointerIsValid(batch->skew_probe_state_dp) ||
+			if (ShmemPtrIsValid(batch->skew_probe_state_dp) ||
 			    batch->skew_probe_state_words != 0) [[unlikely]]
-				YAAP_ERROR("pg_yaap: invalid SUB_PARTITION hash join batch skew state");
+				YaapThrowInternalError("pg_yaap: invalid SUB_PARTITION hash join batch skew state");
 			break;
 		case HashJoinBatchKind::SKEW_INTERMEDIATE:
 		case HashJoinBatchKind::SKEW_FINAL:
-			if (DsaPointerIsValid(batch->skew_probe_state_dp) !=
+			if (ShmemPtrIsValid(batch->skew_probe_state_dp) !=
 			    (batch->skew_probe_state_words > 0)) [[unlikely]]
-				YAAP_ERROR("pg_yaap: invalid SKEW hash join batch probe state");
+				YaapThrowInternalError("pg_yaap: invalid SKEW hash join batch probe state");
 			break;
 		default:
-			Assert(false);
-			YAAP_ERROR("pg_yaap: invalid hash join batch_kind=%u",
+			YAAP_ASSERT(false);
+			YaapThrowInternalError("pg_yaap: invalid hash join batch_kind=%u",
 			           static_cast<unsigned>(batch->batch_kind));
 	}
 }

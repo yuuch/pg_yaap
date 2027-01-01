@@ -174,8 +174,8 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 		auto *payload = static_cast<IndexScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->pscan_dp = InvalidDsaPointer;
-		pg_atomic_init_u64(&payload->heap_fetches, 0);
-		pg_atomic_init_u32(&payload->next_partition, 0);
+		YaapAtomicInit(&payload->heap_fetches, 0);
+		YaapAtomicInit(&payload->next_partition, 0);
 		payload->n_partitions = n_partitions_;
 		payload->claim_partitions_atomically = 0;
 
@@ -357,8 +357,8 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 	auto *payload = static_cast<IndexScanSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	payload->pscan_dp = pscan_dp;
-	pg_atomic_init_u64(&payload->heap_fetches, 0);
-	pg_atomic_init_u32(&payload->next_partition, 0);
+	YaapAtomicInit(&payload->heap_fetches, 0);
+	YaapAtomicInit(&payload->next_partition, 0);
 	payload->total_blocks = total_blocks;
 	payload->n_partitions = 0;
 	payload->max_workers = max_workers;
@@ -475,7 +475,7 @@ ExecIndexScan::OpenNextPartition(IndexScanLocalState &local,
 	for (;;)
 	{
 		const uint32_t idx = (global.shared->claim_partitions_atomically != 0)
-			? pg_atomic_fetch_add_u32(&global.shared->next_partition, 1)
+			? YaapAtomicFetchAdd(&global.shared->next_partition, 1)
 			: local.next_partition_idx++;
 		if (idx >= n_partitions_)
 			break;
@@ -520,7 +520,7 @@ ExecIndexScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 			const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
 				dsa_get_address(global.dsa, runtime_filters_[rfi].filter_dp));
 			if (rf != nullptr &&
-			    pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&rf->ready)) != 0 &&
+			    YaapAtomicRead(&rf->ready) != 0 &&
 			    rf->empty_build != 0)
 			{
 				local->exhausted = true;
@@ -938,7 +938,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 				local.idx_proj_deformer = MakePgUnique<DataChunkDeformer>(
 					parent_mcxt, parent_mcxt, local.index_tupdesc, &local.idx_proj_program);
 				if (ctx.control != nullptr)
-					pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
+					YaapAtomicFetchAdd(&ctx.control->generic_deform_count, 1);
 			}
 
 			if ((has_residual_tape || has_recheck_tape) && local.filter_chunk == nullptr)
@@ -963,7 +963,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 					local.idx_residual_deformer = MakePgUnique<DataChunkDeformer>(
 						parent_mcxt, parent_mcxt, local.index_tupdesc, &local.idx_residual_program);
 					if (ctx.control != nullptr)
-						pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
+						YaapAtomicFetchAdd(&ctx.control->generic_deform_count, 1);
 				}
 			}
 
@@ -1207,7 +1207,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 		}
 
 		if (local_heap_fetches > 0)
-			pg_atomic_fetch_add_u64(&global.shared->heap_fetches, local_heap_fetches);
+			YaapAtomicFetchAdd(&global.shared->heap_fetches, local_heap_fetches);
 
 		flush_staged_itups();
 		local.ReleaseCachedHeapBuffer();

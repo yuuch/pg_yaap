@@ -52,9 +52,9 @@ struct BitmapScanPartitionRuntimeState {
 
 struct BitmapScanSharedPayload {
 	dsa_pointer      shared_tbm_dp;
-	pg_atomic_uint64 exact_pages;
-	pg_atomic_uint64 lossy_pages;
-	pg_atomic_uint32 next_partition;
+	YaapAtomicU64 exact_pages;
+	YaapAtomicU64 lossy_pages;
+	YaapAtomicU32 next_partition;
 	BlockNumber      total_blocks;
 	uint32_t         n_partitions;
 	uint32_t         estimated_heap_pages;
@@ -92,7 +92,7 @@ namespace scan_detail {
 #ifndef PG_YAAP_ACTIVE_SCAN_RUNTIME_FILTER_DEFINED
 #define PG_YAAP_ACTIVE_SCAN_RUNTIME_FILTER_DEFINED
 struct ActiveScanRuntimeFilter {
-	const pg_atomic_uint64  *words = nullptr;
+	const YaapAtomicU64  *words = nullptr;
 	uint32_t                 word_mask = 0;
 	int64_t                  min_val = 0;
 	int64_t                  max_val = 0;

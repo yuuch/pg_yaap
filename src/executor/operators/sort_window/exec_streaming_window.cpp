@@ -1,3 +1,7 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/memory.hpp"
 #include "operators/sort_window/exec_streaming_window.hpp"
 #include "operators/sort_window/window_frame.hpp"
 #include "operators/sort_window/window_partition.hpp"
@@ -10,8 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap::pipeline {
 
 using namespace window_detail;
@@ -20,7 +22,7 @@ namespace {
 
 class StreamingWindowOperatorState final : public OperatorState {
 public:
-	explicit StreamingWindowOperatorState(MemoryContext mcxt)
+	explicit StreamingWindowOperatorState(YaapMemoryContext mcxt)
 		: mcxt(mcxt),
 		  prev_partition_keys(PgMemoryContextAllocator<StreamingSavedVal>(mcxt)),
 		  prev_order_keys(PgMemoryContextAllocator<StreamingSavedVal>(mcxt)),
@@ -42,7 +44,7 @@ public:
 		peer_spill_mcxt.reset();
 	}
 
-	MemoryContext                   mcxt = nullptr;
+	YaapMemoryContext                   mcxt = nullptr;
 	uint64_t                        row_num = 0;
 	uint64_t                        peer_start_row = 0;
 	int64_t                         dense_rank = 0;
@@ -58,8 +60,8 @@ public:
 	bool                                           peer_open = false;
 	bool                                           draining_peer = false;
 	TupleDataCollection                           *peer_stage = nullptr;
-	std::optional<yaap::postgres::ScopedMemoryContext> peer_spill_mcxt;
-	std::optional<yaap::postgres::ScopedMemoryContext> drain_mcxt;
+	std::optional<ScopedHostMemoryContext> peer_spill_mcxt;
+	std::optional<ScopedHostMemoryContext> drain_mcxt;
 	std::optional<buffer::YaapSpillStore>          peer_spill;
 	PgVector<buffer::YaapSpillExtent>              peer_extents;
 	size_t                                         drain_extent_idx = 0;
@@ -576,7 +578,7 @@ SnapshotStreamingPeerOutputs(const WindowFuncDesc *window_funcs,
 				break;
 			}
 			default:
-				YAAP_ERROR("pg_yaap: unsupported window function kind %u in peer-buffered ExecStreamingWindow",
+				YaapThrowInternalError("pg_yaap: unsupported window function kind %u in peer-buffered ExecStreamingWindow",
 				           static_cast<unsigned>(wf.kind));
 		}
 	}
@@ -593,12 +595,12 @@ EnsurePeerStageAllocated(const TupleDataLayout *layout, StreamingWindowOperatorS
 			std::max<uint32_t>(32u * 1024u, TupleDataCollectionDefaultHeapCapacity(layout, cap_rows)))
 		: 0u;
 	const size_t alloc_size = TupleDataCollectionAllocSize(cap_rows, layout->row_width, heap_cap);
-	st.peer_stage = yaap::postgres::InvokePgKernelCall([&]() {
-		const int flags = MCXT_ALLOC_ZERO | ((alloc_size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+	st.peer_stage = ([&]() {
+		const uint32_t flags = kHostAllocZero | ((alloc_size > kYaapMaxStandardAllocBytes) ? kHostAllocHuge : 0);
 		return static_cast<TupleDataCollection *>(
-			MemoryContextAllocExtended(st.mcxt, alloc_size, flags));
-	});
-	TupleDataCollectionInit(st.peer_stage, cap_rows, layout->row_width, InvalidDsaPointer, heap_cap);
+			YaapMcxtAlloc(st.mcxt, alloc_size, flags));
+	})();
+	TupleDataCollectionInit(st.peer_stage, cap_rows, layout->row_width, kInvalidShmemPtr, heap_cap);
 }
 
 static void
@@ -607,14 +609,14 @@ SpillPeerStage(StreamingWindowOperatorState &st)
 	if (st.peer_stage == nullptr || YaapAtomicRead(&st.peer_stage->row_count) == 0)
 		return;
 	if (!st.peer_spill_mcxt)
-		st.peer_spill_mcxt.emplace(yaap::postgres::ScopedMemoryContext::Create(
-			st.mcxt, "StreamingWinPeerSpill", ALLOCSET_DEFAULT_SIZES));
+		st.peer_spill_mcxt.emplace(ScopedHostMemoryContext::Create(
+			st.mcxt, "StreamingWinPeerSpill"));
 	if (!st.peer_spill)
 		st.peer_spill.emplace(st.peer_spill_mcxt->get());
-	yaap::postgres::ScopedMemoryContextSwitch sw(st.peer_spill_mcxt->get());
+	ScopedHostMemoryContextSwitch sw(st.peer_spill_mcxt->get());
 	buffer::YaapSpillExtent extent{};
 	if (!buffer::YaapSegmentedTdcSpill(st.peer_stage, &*st.peer_spill, &extent))
-		YAAP_ERROR("pg_yaap: streaming window peer-group spill failed");
+		YaapThrowInternalError("pg_yaap: streaming window peer-group spill failed");
 	st.peer_extents.push_back(extent);
 	YaapAtomicWrite(&st.peer_stage->row_count, 0);
 	YaapAtomicWrite(&st.peer_stage->heap_used, 0);
@@ -635,28 +637,28 @@ AppendRowToPeerBuffer(const TupleDataLayout *layout,
 	{
 		SpillPeerStage(st);
 		if (!st.peer_spill_mcxt)
-			st.peer_spill_mcxt.emplace(yaap::postgres::ScopedMemoryContext::Create(
-				st.mcxt, "StreamingWinPeerSpill", ALLOCSET_DEFAULT_SIZES));
+			st.peer_spill_mcxt.emplace(ScopedHostMemoryContext::Create(
+				st.mcxt, "StreamingWinPeerSpill"));
 		if (!st.peer_spill)
 			st.peer_spill.emplace(st.peer_spill_mcxt->get());
-		yaap::postgres::ScopedMemoryContext row_mcxt =
-			yaap::postgres::ScopedMemoryContext::Create(
-				st.peer_spill_mcxt->get(), "StreamingWinOversizedPeerRow", ALLOCSET_DEFAULT_SIZES);
+		ScopedHostMemoryContext row_mcxt =
+			ScopedHostMemoryContext::Create(
+				st.peer_spill_mcxt->get(), "StreamingWinOversizedPeerRow");
 		const size_t sz = TupleDataCollectionAllocSize(1u, layout->row_width, req_heap);
-		auto *single = yaap::postgres::InvokePgKernelCall([&]() {
-			const int flags = MCXT_ALLOC_ZERO | ((sz > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		auto *single = ([&]() {
+			const uint32_t flags = kHostAllocZero | ((sz > kYaapMaxStandardAllocBytes) ? kHostAllocHuge : 0);
 			return static_cast<TupleDataCollection *>(
-				MemoryContextAllocExtended(row_mcxt.get(), sz, flags));
-		});
-		TupleDataCollectionInit(single, 1u, layout->row_width, InvalidDsaPointer, req_heap);
+				YaapMcxtAlloc(row_mcxt.get(), sz, flags));
+		})();
+		TupleDataCollectionInit(single, 1u, layout->row_width, kInvalidShmemPtr, req_heap);
 		uint8_t *dst = nullptr;
 		if (TupleDataCollectionAppendRow(single, &dst) == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: streaming window oversized peer row append failed");
+			YaapThrowInternalError("pg_yaap: streaming window oversized peer row append failed");
 		Scatter(layout, single, dst, in, r);
-		yaap::postgres::ScopedMemoryContextSwitch sw(st.peer_spill_mcxt->get());
+		ScopedHostMemoryContextSwitch sw(st.peer_spill_mcxt->get());
 		buffer::YaapSpillExtent extent{};
 		if (!buffer::YaapSegmentedTdcSpill(single, &*st.peer_spill, &extent))
-			YAAP_ERROR("pg_yaap: streaming window oversized peer row spill failed");
+			YaapThrowInternalError("pg_yaap: streaming window oversized peer row spill failed");
 		st.peer_extents.push_back(extent);
 		return;
 	}
@@ -665,7 +667,7 @@ AppendRowToPeerBuffer(const TupleDataLayout *layout,
 		SpillPeerStage(st);
 	uint8_t *dst = nullptr;
 	if (TupleDataCollectionAppendRow(st.peer_stage, &dst) == TDC_INVALID_ROW_INDEX)
-		YAAP_ERROR("pg_yaap: streaming window peer stage overflow");
+		YaapThrowInternalError("pg_yaap: streaming window peer stage overflow");
 	Scatter(layout, st.peer_stage, dst, in, r);
 }
 
@@ -690,7 +692,7 @@ FinishPeerDrain(StreamingWindowOperatorState &st)
 	}
 	st.peer_extents.clear();
 	if (st.peer_spill_mcxt)
-		yaap::postgres::InvokePgKernelCall([&]() { MemoryContextReset(st.peer_spill_mcxt->get()); });
+		([&]() { YaapMcxtReset(st.peer_spill_mcxt->get()); })();
 }
 
 static void
@@ -715,11 +717,11 @@ DrainPeerIntoChunk(ExecCtx &ctx,
 			if (st.drain_reloaded == nullptr)
 			{
 				st.drain_mcxt.reset();
-				st.drain_mcxt.emplace(yaap::postgres::ScopedMemoryContext::Create(
-					st.mcxt, "StreamingWinPeerReload", ALLOCSET_DEFAULT_SIZES));
+				st.drain_mcxt.emplace(ScopedHostMemoryContext::Create(
+					st.mcxt, "StreamingWinPeerReload"));
 				st.drain_reloaded = buffer::YaapSegmentedTdcReload(
 					st.peer_extents[st.drain_extent_idx], &*st.peer_spill,
-					st.drain_mcxt->get(), InvalidDsaPointer);
+					st.drain_mcxt->get(), kInvalidShmemPtr);
 				st.drain_row_idx = 0;
 			}
 			cur_tdc = st.drain_reloaded;
@@ -865,7 +867,7 @@ AccumulateStreamingAggRow(const TupleDataLayout *layout,
 		if (!is_null)
 		{
 			auto throw_float_ovf = []() {
-				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+				YaapThrowError(YaapSqlState::kNumericValueOutOfRange,
 				                "value out of range: overflow");
 			};
 			if (is_f32_sum)
@@ -1136,7 +1138,7 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 	if (chunk.count == 0)
 		return OperatorResultType::NEED_MORE_INPUT;
 	if (layout_ == nullptr)
-		YAAP_ERROR("pg_yaap: streaming window layout missing");
+		YaapThrowInternalError("pg_yaap: streaming window layout missing");
 
 	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
 	const uint16_t eff_n_order_keys = (n_order_keys_ > n_partition_keys_)
@@ -1284,7 +1286,7 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 					break;
 
 				default:
-					YAAP_ERROR("pg_yaap: unsupported window function kind %u in ExecStreamingWindow",
+					YaapThrowInternalError("pg_yaap: unsupported window function kind %u in ExecStreamingWindow",
 					           static_cast<unsigned>(wf.kind));
 			}
 		}
@@ -1300,7 +1302,7 @@ ExecStreamingWindow::Execute(ExecCtx &ctx,
                              OperatorState &op_state)
 {
 	if (layout_ == nullptr)
-		YAAP_ERROR("pg_yaap: streaming window layout missing");
+		YaapThrowInternalError("pg_yaap: streaming window layout missing");
 
 	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
 	const uint16_t eff_n_order_keys = (n_order_keys_ > n_partition_keys_)
@@ -1403,7 +1405,7 @@ ExecStreamingWindow::Execute(ExecCtx &ctx,
 					AccumulateStreamingAggRow(layout_, wf, in, r, fs);
 					break;
 				default:
-					YAAP_ERROR("pg_yaap: unsupported window function kind %u in peer-buffered ExecStreamingWindow",
+					YaapThrowInternalError("pg_yaap: unsupported window function kind %u in peer-buffered ExecStreamingWindow",
 					           static_cast<unsigned>(wf.kind));
 			}
 		}
@@ -1420,7 +1422,7 @@ OperatorResultType
 ExecStreamingWindow::FinalExecute(ExecCtx &ctx, PipelineChunk &out, OperatorState &op_state)
 {
 	if (layout_ == nullptr)
-		YAAP_ERROR("pg_yaap: streaming window layout missing");
+		YaapThrowInternalError("pg_yaap: streaming window layout missing");
 
 	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
 	if (st.peer_open)

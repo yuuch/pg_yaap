@@ -9,6 +9,7 @@
  */
 
 extern "C" {
+#include "utils/dsa.h"
 #include "postgres.h"
 #include "storage/dsm.h"
 #include "storage/shm_toc.h"
@@ -28,29 +29,6 @@ extern "C" {
 #include "types/decimal.hpp"
 
 namespace pg_yaap::pipeline {
-
-dsa_pointer
-SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
-{
-	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
-	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(dsa, bytes);
-	});
-	TupleDataLayoutSerializeTo(spec, dsa_get_address(dsa, layout_dp), bytes);
-	return layout_dp;
-}
-
-dsa_pointer
-CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa)
-{
-	if (src == nullptr || src->total_bytes < offsetof(TupleDataLayout, columns))
-		YAAP_ERROR("pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
-	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
-		return dsa_allocate0(dsa, src->total_bytes);
-	});
-	std::memcpy(dsa_get_address(dsa, layout_dp), src, src->total_bytes);
-	return layout_dp;
-}
 
 bool
 PublishEvaluatedRuntimeParams(PgYaapQueryState *state,
@@ -333,9 +311,9 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 				stage_slots[sid].pipeline_id = ps.pipeline_id;
 				stage_slots[sid].aux_dp = AllocateStageAuxState(
 					stages[sid].kind, /*is_source_stage=*/(i == 0), dsa);
-				pg_atomic_init_u64(&stage_slots[sid].stats.rows_out, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.elapsed_ns, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.calls, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.rows_out, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.elapsed_ns, 0);
+				YaapAtomicInit(&stage_slots[sid].stats.calls, 0);
 			}
 		}
 	}
@@ -359,8 +337,8 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 			if (DsaPointerIsValid(rf_dp))
 			{
 				auto *rf = static_cast<HashJoinRuntimeFilter *>(dsa_get_address(dsa, rf_dp));
-				SpinLockInit(&rf->mutex);
-				pg_atomic_init_u32(&rf->ready, 0);
+				YaapSpinLockInit(&rf->mutex);
+				YaapAtomicInit(&rf->ready, 0);
 				rf->key_phys = rf_specs[f].key_phys;
 				rf->estimated_rows = rf_specs[f].estimated_rows;
 				rf->min_val = INT64_MAX;
@@ -392,9 +370,9 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 			channels[c].producer_stage_id = spec.producer_stage_id;
 			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
 			channels[c].payload_borrowed = borrowed;
-			pg_atomic_init_u32(&channels[c].remaining_consumers, spec.consumer_count);
-			pg_atomic_init_u32(&channels[c].short_circuited_empty, 0);
-			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
+			YaapAtomicInit(&channels[c].remaining_consumers, spec.consumer_count);
+			YaapAtomicInit(&channels[c].short_circuited_empty, 0);
+			YaapAtomicInit(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
 		}
 	}
 
@@ -534,7 +512,7 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 				if (channels[c].payload_borrowed != 0)
 					continue; /* borrowed external CTE spool owned by query driver */
 				const dsa_pointer payload_dp = static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&channels[c].payload_dp));
+					YaapAtomicRead(&channels[c].payload_dp));
 				if (!DsaPointerIsValid(payload_dp))
 					continue;
 				mark(payload_dp);
@@ -572,35 +550,6 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 			dsa_free(dsa, dp);
 		});
 	}
-}
-
-void
-StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer payload_dp)
-{
-	if (op == nullptr)
-		return;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch != nullptr)
-		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(payload_dp));
-}
-
-void
-ClearSharedPayloadOnDescriptor(const ExecOperator *op)
-{
-	StoreSharedPayloadOnDescriptor(op, InvalidDsaPointer);
-}
-
-dsa_pointer
-LoadSharedPayloadFromDescriptor(const ExecOperator *op)
-{
-	if (op == nullptr)
-		return InvalidDsaPointer;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch == nullptr)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));
 }
 
 }  // namespace pg_yaap::pipeline

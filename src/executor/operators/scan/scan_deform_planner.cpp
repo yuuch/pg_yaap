@@ -19,7 +19,7 @@ bool
 SeqScanTraceEnabled(const ExecCtx &ctx) noexcept
 {
 	return ctx.control != nullptr &&
-		pg_atomic_read_u32(&ctx.control->trace_execution_path) != 0;
+		YaapAtomicRead(&ctx.control->trace_execution_path) != 0;
 }
 
 static inline YaapJitMode
@@ -117,11 +117,11 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 				deformer.set_jit_batch_func(batch_fn);
 			if (ctx.control != nullptr)
 			{
-				pg_atomic_fetch_add_u32(&ctx.control->jit_compiled_count, 1);
+				YaapAtomicFetchAdd(&ctx.control->jit_compiled_count, 1);
 				if (cache_hit)
-					pg_atomic_fetch_add_u32(&ctx.control->jit_cache_hit_count, 1);
+					YaapAtomicFetchAdd(&ctx.control->jit_cache_hit_count, 1);
 				else if (compile_ns > 0)
-					pg_atomic_fetch_add_u64(&ctx.control->jit_compile_ns, compile_ns);
+					YaapAtomicFetchAdd(&ctx.control->jit_compile_ns, compile_ns);
 			}
 		}
 		else
@@ -142,7 +142,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 	if (!compiled)
 	{
 		if (ctx.control != nullptr)
-			pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
+			YaapAtomicFetchAdd(&ctx.control->generic_deform_count, 1);
 
 		const char *detail = (reason != nullptr && reason[0] != '\0')
 			? reason : "unknown reason";

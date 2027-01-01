@@ -335,6 +335,13 @@ YaapMcxtFree(void *ptr, bool aligned = false) noexcept
 		GetExecHostRuntimeOps().mcxt_free(ptr, aligned);
 }
 
+inline void
+YaapMcxtReset(YaapMemoryContext mcxt) noexcept
+{
+	if (mcxt != nullptr)
+		GetExecHostRuntimeOps().mcxt_reset(mcxt);
+}
+
 template <typename T = void>
 class ScopedHostMcxtPtr {
 public:

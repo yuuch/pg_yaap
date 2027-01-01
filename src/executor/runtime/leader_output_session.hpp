@@ -8,16 +8,13 @@
  * operators/sink/output_sink.hpp.
  */
 
-extern "C" {
-#include "postgres.h"
-#include "utils/dsa.h"
-struct QueryDesc;
-}
-
 #include <cstdint>
 
+#include "common/exec_host_runtime.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
+
+struct QueryDesc;
 
 namespace pg_yaap::pipeline {
 
@@ -31,15 +28,15 @@ public:
 	virtual ~AbstractLeaderOutputSession() = default;
 
 	virtual void Init(ExecCtx ctx,
-	                  QueryDesc *query_desc,
+	                  ::QueryDesc *query_desc,
 	                  PipelineSharedControl *control,
 	                  DsmTaskQueue *queue,
 	                  uint32_t output_meta_pipeline_id,
 	                  bool ring_needed,
 	                  const SchemaDescriptor *input_schema,
 	                  const TupleDataLayout *layout,
-	                  dsa_pointer layout_dp,
-	                  dsa_pointer shared_payload_dp) = 0;
+	                  YaapShmemPtr layout_dp,
+	                  YaapShmemPtr shared_payload_dp) = 0;
 
 	virtual void Startup() = 0;
 	virtual void SetRingNeeded(bool ring_needed) = 0;

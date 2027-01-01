@@ -1,10 +1,9 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/exec_host_ops.hpp"
 #include "operators/join/exec_range_join.hpp"
 #include "common/trace_probe.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/elog.h"
-}
 
 #include "common/exec_runtime_config.hpp"
 
@@ -19,7 +18,6 @@ extern "C" {
 #include "expression/expr_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
@@ -45,39 +43,39 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 }
 
 static RangeJoinSharedPayload *
-ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
+ResolvePayload(YaapShmemArea *dsa, YaapShmemPtr payload_dp)
 {
-	if (!DsaPointerIsValid(payload_dp))
+	if (!ShmemPtrIsValid(payload_dp))
 		return nullptr;
-	return static_cast<RangeJoinSharedPayload *>(dsa_get_address(dsa, payload_dp));
+	return static_cast<RangeJoinSharedPayload *>(YaapShmemGetAddress(dsa, payload_dp));
 }
 
 static TupleDataCollection *
-ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
+ResolveTdc(YaapShmemArea *dsa, YaapShmemPtr tdc_dp)
 {
-	if (!DsaPointerIsValid(tdc_dp))
+	if (!ShmemPtrIsValid(tdc_dp))
 		return nullptr;
-	return static_cast<TupleDataCollection *>(dsa_get_address(dsa, tdc_dp));
+	return static_cast<TupleDataCollection *>(YaapShmemGetAddress(dsa, tdc_dp));
 }
 
 static RangeJoinLocalBuildRegistryEntry *
-ResolveLocalBuildRegistry(dsa_area *dsa, RangeJoinSharedPayload *payload)
+ResolveLocalBuildRegistry(YaapShmemArea *dsa, RangeJoinSharedPayload *payload)
 {
-	if (payload == nullptr || !DsaPointerIsValid(payload->local_build_registry_dp))
+	if (payload == nullptr || !ShmemPtrIsValid(payload->local_build_registry_dp))
 		return nullptr;
 	return static_cast<RangeJoinLocalBuildRegistryEntry *>(
-		dsa_get_address(dsa, payload->local_build_registry_dp));
+		YaapShmemGetAddress(dsa, payload->local_build_registry_dp));
 }
 
 static void
-FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
+FreeDsaPointerIfValid(YaapShmemArea *dsa, YaapShmemPtr *dp)
 {
-	if (dp != nullptr && DsaPointerIsValid(*dp))
+	if (dp != nullptr && ShmemPtrIsValid(*dp))
 	{
-		yaap::postgres::InvokePgKernelCall([&]() {
-			dsa_free(dsa, *dp);
-		});
-		*dp = InvalidDsaPointer;
+		([&]() {
+			YaapShmemFree(dsa, *dp);
+		})();
+		*dp = kInvalidShmemPtr;
 	}
 }
 
@@ -114,7 +112,7 @@ CopyBuildRow(const TupleDataLayout *layout,
 	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "range join build-row copy");
 }
 
-static dsa_pointer
+static YaapShmemPtr
 AllocateChargedRangeJoinTdc(ExecCtx &ctx,
                             uint32_t row_capacity,
                             uint32_t row_width,
@@ -125,11 +123,11 @@ AllocateChargedRangeJoinTdc(ExecCtx &ctx,
 	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(
 		row_capacity, row_width, heap_capacity);
 	if (alloc_bytes > kYaapMaxSafeDsaSingleAllocBytes)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded, "pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
 		                what, alloc_bytes, kYaapMaxSafeDsaSingleAllocBytes);
 	RuntimeAcquireExternalBytes(ctx, alloc_bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
-	yaap::postgres::InvokePgTryWithCleanup(
+	YaapShmemPtr dp = kInvalidShmemPtr;
+	RunWithErrorCleanup(
 		[&]() {
 		dp = YaapDsaAllocateZero(ctx.dsa, alloc_bytes);
 			},
@@ -140,18 +138,18 @@ AllocateChargedRangeJoinTdc(ExecCtx &ctx,
 	return dp;
 }
 
-static dsa_pointer
+static YaapShmemPtr
 AllocateChargedRangeJoinIndexArray(ExecCtx &ctx,
                                    RangeJoinSharedPayload *payload,
                                    size_t bytes,
                                    const char *what)
 {
 	if (bytes > kYaapMaxSafeDsaSingleAllocBytes)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded, "pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
 		                what, bytes, kYaapMaxSafeDsaSingleAllocBytes);
 	RuntimeAcquireExternalBytes(ctx, bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
-	yaap::postgres::InvokePgTryWithCleanup(
+	YaapShmemPtr dp = kInvalidShmemPtr;
+	RunWithErrorCleanup(
 		[&]() {
 		dp = YaapDsaAllocate(ctx.dsa, bytes);
 			},
@@ -188,53 +186,53 @@ NextRangeJoinTdcRowCapacity(const TupleDataCollection *old_tdc,
 static TupleDataCollection *
 GrowTdcCopyRows(ExecCtx &ctx,
                 const TupleDataLayout *layout,
-                dsa_pointer layout_dp,
+                YaapShmemPtr layout_dp,
                 TupleDataCollection *old_tdc,
                 uint32_t required_heap_bytes,
                 uint32_t incoming_rows,
-                dsa_pointer *root_dp,
+                YaapShmemPtr *root_dp,
                 uint64_t *charged_bytes_slot,
                 const char *what)
 {
 	if (layout == nullptr || old_tdc == nullptr || root_dp == nullptr || charged_bytes_slot == nullptr)
-		YAAP_ERROR("pg_yaap: range join grow TDC missing layout/state");
+		YaapThrowInternalError("pg_yaap: range join grow TDC missing layout/state");
 	const uint32_t new_capacity = NextRangeJoinTdcRowCapacity(
 		old_tdc, layout->row_width, required_heap_bytes, incoming_rows);
 	const uint32_t heap_capacity = TdcLayoutHasAnyString(layout)
 		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, required_heap_bytes)
 		: 0;
 	if (new_capacity == old_tdc->row_capacity && heap_capacity == old_tdc->heap_capacity)
-		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: %s cannot grow further", what);
+		YaapThrowError(YaapSqlState::kProgramLimitExceeded, "pg_yaap: %s cannot grow further", what);
 
 	uint64_t new_charged_bytes = 0;
-	dsa_pointer new_tdc_dp = AllocateChargedRangeJoinTdc(
+	YaapShmemPtr new_tdc_dp = AllocateChargedRangeJoinTdc(
 		ctx, new_capacity, layout->row_width, heap_capacity, what, new_charged_bytes);
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
 	const uint32_t row_count = YaapAtomicRead(&old_tdc->row_count);
-	yaap::postgres::InvokePgTryWithCleanup(
+	RunWithErrorCleanup(
 		[&]() {
 			for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 			{
 				const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
 				uint8_t *dst = nullptr;
 				if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-					YAAP_ERROR("pg_yaap: range join grow TDC capacity copy failed");
+					YaapThrowInternalError("pg_yaap: range join grow TDC capacity copy failed");
 				CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
 			}
 		
 			},
 		[&]() {
-		dsa_free(ctx.dsa, new_tdc_dp);
+		YaapShmemFree(ctx.dsa, new_tdc_dp);
 		RuntimeReleaseExternalBytes(ctx, new_charged_bytes);
 			});
 
-	const dsa_pointer old_dp = *root_dp;
+	const YaapShmemPtr old_dp = *root_dp;
 	const uint64_t old_charged = *charged_bytes_slot;
 	*root_dp = new_tdc_dp;
 	*charged_bytes_slot = new_charged_bytes;
-	if (DsaPointerIsValid(old_dp))
-		dsa_free(ctx.dsa, old_dp);
+	if (ShmemPtrIsValid(old_dp))
+		YaapShmemFree(ctx.dsa, old_dp);
 	if (old_charged > 0)
 		RuntimeReleaseExternalBytes(ctx, old_charged);
 	return new_tdc;
@@ -374,7 +372,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					break;
 				case PhysicalType::INT64:
 					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_col(i)[0]))
-						YAAP_ERROR("pg_yaap: unsupported LEFT promoted range join filter storage phys %u->%u",
+						YaapThrowInternalError("pg_yaap: unsupported LEFT promoted range join filter storage phys %u->%u",
 						     static_cast<unsigned>(input.source_phys),
 						     static_cast<unsigned>(input.storage_phys));
 					break;
@@ -385,7 +383,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					{
 						int64_t tmp = 0;
 						if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, tmp))
-							YAAP_ERROR("pg_yaap: unsupported LEFT promoted range join filter storage phys %u->%u",
+							YaapThrowInternalError("pg_yaap: unsupported LEFT promoted range join filter storage phys %u->%u",
 							     static_cast<unsigned>(input.source_phys),
 							     static_cast<unsigned>(input.storage_phys));
 						filter_chunk.int128_col(i)[0] = input.source_is_decimal()
@@ -410,7 +408,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					break;
 				}
 				default:
-					YAAP_ERROR("pg_yaap: unsupported LEFT range join filter storage_phys %u",
+					YaapThrowInternalError("pg_yaap: unsupported LEFT range join filter storage_phys %u",
 					     static_cast<unsigned>(input.storage_phys));
 			}
 			continue;
@@ -420,7 +418,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 		const TdcColumnDesc *right_col = FindRightColumnBySlotAndKind(
 			build_layout, input.input_chunk_slot, input.source_phys, &right_col_idx);
 		if (right_col == nullptr)
-			YAAP_ERROR("pg_yaap: range join filter mapping missing right payload column");
+			YaapThrowInternalError("pg_yaap: range join filter mapping missing right payload column");
 		if (build_row == nullptr ||
 		    (right_col_idx != UINT16_MAX && TupleDataLayoutColumnIsNull(build_layout, build_row, right_col_idx)))
 		{
@@ -445,7 +443,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				break;
 			case PhysicalType::INT64:
 				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_col(i)[0]))
-					YAAP_ERROR("pg_yaap: unsupported RIGHT promoted range join filter storage phys %u->%u",
+					YaapThrowInternalError("pg_yaap: unsupported RIGHT promoted range join filter storage phys %u->%u",
 					     static_cast<unsigned>(input.source_phys),
 					     static_cast<unsigned>(input.storage_phys));
 				break;
@@ -456,7 +454,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				{
 					int64_t tmp = 0;
 					if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, tmp))
-						YAAP_ERROR("pg_yaap: unsupported RIGHT promoted range join filter storage phys %u->%u",
+						YaapThrowInternalError("pg_yaap: unsupported RIGHT promoted range join filter storage phys %u->%u",
 						     static_cast<unsigned>(input.source_phys),
 						     static_cast<unsigned>(input.storage_phys));
 					filter_chunk.int128_col(i)[0] = input.source_is_decimal()
@@ -490,7 +488,7 @@ PopulateRangeJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				break;
 			}
 			default:
-				YAAP_ERROR("pg_yaap: unsupported RIGHT range join filter storage_phys %u",
+				YaapThrowInternalError("pg_yaap: unsupported RIGHT range join filter storage_phys %u",
 				     static_cast<unsigned>(input.storage_phys));
 		}
 	}
@@ -671,7 +669,7 @@ struct IeJoinProbeEntry {
 
 class RangeJoinOperatorState final : public OperatorState {
 public:
-	explicit RangeJoinOperatorState(MemoryContext mcxt)
+	explicit RangeJoinOperatorState(YaapMemoryContext mcxt)
 		: output_state(mcxt),
 		  chunk_slots{PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt)),
 		              PgVector<uint16_t>(PgMemoryContextAllocator<uint16_t>(mcxt))},
@@ -724,14 +722,14 @@ ExecRangeJoin::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 int
 ExecRangeJoin::MaxThreads(ExecCtx &ctx) const
 {
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	RangeJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return 1;
 	return std::max(1, static_cast<int>(payload->local_state_slot_count));
 }
 
-dsa_pointer
+YaapShmemPtr
 ExecRangeJoin::shared_payload_dp() const
 {
 	return shared_channel() != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
@@ -742,12 +740,12 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 {
 	const TupleDataLayout *right_layout = right_payload_layout_;
 	if (right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join missing build-side payload layout");
+		YaapThrowInternalError("pg_yaap: range join missing build-side payload layout");
 
-	dsa_pointer payload_dp = shared_payload_dp();
-	if (!DsaPointerIsValid(payload_dp))
+	YaapShmemPtr payload_dp = shared_payload_dp();
+	if (!ShmemPtrIsValid(payload_dp))
 		payload_dp = LoadSharedPayloadFromDescriptor(this);
-	if (DsaPointerIsValid(payload_dp))
+	if (ShmemPtrIsValid(payload_dp))
 		return;
 
 	payload_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(RangeJoinSharedPayload));
@@ -757,9 +755,9 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	payload->finalized = false;
 	payload->mode = n_preds_;
-	pg_atomic_init_u32(&payload->release_state, 0);
+	YaapAtomicInit(&payload->release_state, 0);
 	payload->combined_row_count = 0;
-	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	YaapRwLockInit(&payload->mutex);
 	payload->local_build_registry_dp = YaapDsaAllocateZero(
 		ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(RangeJoinLocalBuildRegistryEntry));
@@ -767,7 +765,7 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	const uint32_t global_row_capacity =
 		TupleDataCollectionInitialRowCapacity(max_rows_, 1u, kInitialRangeJoinRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(right_layout, global_row_capacity);
-	yaap::postgres::InvokePgTryWithCleanup(
+	RunWithErrorCleanup(
 		[&]() {
 			payload->build_rows_dp = AllocateChargedRangeJoinTdc(
 				ctx,
@@ -780,18 +778,18 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			},
 		[&]() {
 		FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
-		dsa_free(ctx.dsa, payload_dp);
+		YaapShmemFree(ctx.dsa, payload_dp);
 			});
 	TupleDataCollectionInit(ResolveTdc(ctx.dsa, payload->build_rows_dp),
 	                        global_row_capacity,
 	                        right_layout->row_width,
 	                        right_payload_layout_dp_,
 	                        heap_capacity);
-	payload->sorted_l1_dp = InvalidDsaPointer;
-	payload->sorted_l2_dp = InvalidDsaPointer;
-	payload->perm_p_dp = InvalidDsaPointer;
-	payload->prefix_l1_dp = InvalidDsaPointer;
-	payload->prefix_l2_dp = InvalidDsaPointer;
+	payload->sorted_l1_dp = kInvalidShmemPtr;
+	payload->sorted_l2_dp = kInvalidShmemPtr;
+	payload->perm_p_dp = kInvalidShmemPtr;
+	payload->prefix_l1_dp = kInvalidShmemPtr;
+	payload->prefix_l2_dp = kInvalidShmemPtr;
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
 }
 
@@ -802,18 +800,18 @@ ExecRangeJoin::GetGlobalSinkState(ExecCtx &ctx)
 	state->dsa = ctx.dsa;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
-	if (!DsaPointerIsValid(state->shared_payload_dp))
+	if (!ShmemPtrIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	state->right_layout = right_payload_layout_;
 	if (state->right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join missing build-side payload layout");
+		YaapThrowInternalError("pg_yaap: range join missing build-side payload layout");
 
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 	if (state->payload == nullptr)
-		YAAP_ERROR("pg_yaap: range join shared payload missing");
+		YaapThrowInternalError("pg_yaap: range join shared payload missing");
 	state->build_rows = ResolveTdc(ctx.dsa, state->payload->build_rows_dp);
 	if (state->build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: range join global build rows missing");
+		YaapThrowInternalError("pg_yaap: range join global build rows missing");
 	return state;
 }
 
@@ -822,23 +820,23 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<RangeJoinGlobalSinkState &>(gstate);
 	if (global.payload == nullptr || global.right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join local sink state missing global payload");
+		YaapThrowInternalError("pg_yaap: range join local sink state missing global payload");
 
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		YAAP_ERROR("pg_yaap: range join local build registry missing");
+		YaapThrowInternalError("pg_yaap: range join local build registry missing");
 
 	auto state = MakePgUnique<RangeJoinLocalSinkState>(ctx.mcxt);
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
 	state->registry_slot = slot;
-	if (DsaPointerIsValid(registry[slot].build_rows_dp))
+	if (ShmemPtrIsValid(registry[slot].build_rows_dp))
 	{
 		state->build_rows_dp = registry[slot].build_rows_dp;
 		state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 		if (state->build_rows == nullptr)
-			YAAP_ERROR("pg_yaap: range join registered local build rows missing");
+			YaapThrowInternalError("pg_yaap: range join registered local build rows missing");
 		return state;
 	}
 
@@ -862,7 +860,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	                        state->build_layout_dp,
 	                        heap_capacity);
 	if (state->build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: range join local build rows allocation failed");
+		YaapThrowInternalError("pg_yaap: range join local build rows allocation failed");
 
 	registry[slot].build_rows_dp = state->build_rows_dp;
 	registry[slot].charged_bytes = charged_bytes;
@@ -874,7 +872,7 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 {
 	auto &local = static_cast<RangeJoinLocalSinkState &>(input.local_state);
 	if (local.build_rows == nullptr || local.build_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join sink missing build rows/layout");
+		YaapThrowInternalError("pg_yaap: range join sink missing build rows/layout");
 
 	const uint16_t in_logical = in.logical_count();
 	if (in_logical == 0)
@@ -927,7 +925,7 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 				? local.registry_slot
 				: ExecutionPartialSlot(ctx);
 			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-				YAAP_ERROR("pg_yaap: range join local registry missing during growth");
+				YaapThrowInternalError("pg_yaap: range join local registry missing during growth");
 			local.build_rows = GrowTdcCopyRows(
 				ctx,
 				local.build_layout,
@@ -942,7 +940,7 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 		}
 		uint8_t *row_ptr = nullptr;
 		if (TupleDataCollectionAppendRow(local.build_rows, &row_ptr) == TDC_INVALID_ROW_INDEX)
-			YAAP_ERROR("pg_yaap: range join local build row capacity exceeded");
+			YaapThrowInternalError("pg_yaap: range join local build row capacity exceeded");
 		ScatterGroupOnly(local.build_layout, local.build_rows, row_ptr, in, row_idx);
 		++local.build_input_rows;
 	}
@@ -955,11 +953,11 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<RangeJoinGlobalSinkState &>(input.global_state);
 	if (input.local_state == nullptr)
-		YAAP_ERROR("pg_yaap: range join combine local state missing");
+		YaapThrowInternalError("pg_yaap: range join combine local state missing");
 	auto &local = static_cast<RangeJoinLocalSinkState &>(*input.local_state);
 	if (global.payload == nullptr)
-		YAAP_ERROR("pg_yaap: range join combine global payload missing");
-	if (local.build_rows == nullptr || !DsaPointerIsValid(local.build_rows_dp))
+		YaapThrowInternalError("pg_yaap: range join combine global payload missing");
+	if (local.build_rows == nullptr || !ShmemPtrIsValid(local.build_rows_dp))
 		return SinkCombineResultType::FINISHED;
 
 	const uint32_t local_row_count = YaapAtomicRead(&local.build_rows->row_count);
@@ -969,8 +967,8 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (PipelineCancelRequested(ctx))
 			return SinkCombineResultType::FINISHED;
 		const uint32_t batch_end = std::min(row_idx + 64u, local_row_count);
-		YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::RANGE_JOIN);
-		yaap::postgres::InvokePgTryWithCleanup(
+		YaapRwLockAcquireTraced(&global.payload->mutex, YaapRwLockMode::EXCLUSIVE, YaapTraceLockSite::RANGE_JOIN);
+		RunWithErrorCleanup(
 			[&]() {
 				global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 				for (; row_idx < batch_end; ++row_idx)
@@ -993,15 +991,15 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					}
 					uint8_t *dst_row = nullptr;
 					if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
-						YAAP_ERROR("pg_yaap: range join global build row capacity exceeded during combine");
+						YaapThrowInternalError("pg_yaap: range join global build row capacity exceeded during combine");
 					CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
 				}
 			
 					},
 			[&]() {
-			LWLockRelease(&global.payload->mutex);
+			YaapRwLockRelease(&global.payload->mutex);
 					});
-		LWLockRelease(&global.payload->mutex);
+		YaapRwLockRelease(&global.payload->mutex);
 	}
 
 	/* Release worker-local build TDC immediately so duplicate build memory is
@@ -1022,7 +1020,7 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	{
 		FreeDsaPointerIfValid(ctx.dsa, &local.build_rows_dp);
 	}
-	local.build_rows_dp = InvalidDsaPointer;
+	local.build_rows_dp = kInvalidShmemPtr;
 	local.build_rows = nullptr;
 	return SinkCombineResultType::FINISHED;
 }
@@ -1038,12 +1036,12 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<RangeJoinGlobalSinkState &>(gstate);
 	if (global.payload == nullptr || global.right_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join finalize missing global state");
+		YaapThrowInternalError("pg_yaap: range join finalize missing global state");
 
 	/* Refresh authoritative build_rows pointer in case another worker grew it. */
 	global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 	if (global.build_rows == nullptr)
-		YAAP_ERROR("pg_yaap: range join finalize missing build_rows TDC");
+		YaapThrowInternalError("pg_yaap: range join finalize missing build_rows TDC");
 
 	const uint32_t M = YaapAtomicRead(&global.build_rows->row_count);
 	global.payload->combined_row_count = M;
@@ -1053,10 +1051,10 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		TupleDataCollectionResetScan(global.build_rows);
 		global.build_rows->finalized = true;
-		pg_write_barrier();
+		YaapWriteBarrier();
 		global.payload->finalized = true;
 		if (M == 0 && shared_channel() != nullptr)
-			pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
+			YaapAtomicWrite(&shared_channel()->short_circuited_empty, 1);
 		return SinkFinalizeType::READY;
 	}
 
@@ -1069,7 +1067,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	const SortKeyDesc sk1 = MakeSortKeyForPred(preds_[0]);
 	global.payload->sorted_l1_dp = AllocateChargedRangeJoinIndexArray(
 		ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join L1 index");
-	auto *l1 = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->sorted_l1_dp));
+	auto *l1 = static_cast<uint32_t *>(YaapShmemGetAddress(ctx.dsa, global.payload->sorted_l1_dp));
 	for (uint32_t i = 0; i < M; ++i)
 		l1[i] = i;
 	PrefixSortTdcIndices(layout, &sk1, 1, build_rows, l1, M);
@@ -1077,7 +1075,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	const PrefixSortPlan plan1 = PrefixSortPlan::Build(layout, &sk1, 1, &kNoNull, nullptr, nullptr, 1);
 	global.payload->prefix_l1_dp = AllocateChargedRangeJoinIndexArray(
 		ctx, global.payload, static_cast<size_t>(M) * sizeof(uint64_t), "range join L1 prefixes");
-	auto *prefix_l1 = static_cast<uint64_t *>(dsa_get_address(ctx.dsa, global.payload->prefix_l1_dp));
+	auto *prefix_l1 = static_cast<uint64_t *>(YaapShmemGetAddress(ctx.dsa, global.payload->prefix_l1_dp));
 	for (uint32_t i = 0; i < M; ++i)
 		plan1.EncodeTdcRow<1>(layout, heap_base, TupleDataCollectionGetRowConst(build_rows, l1[i]), &prefix_l1[i]);
 
@@ -1087,7 +1085,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		const SortKeyDesc sk2 = MakeSortKeyForPred(preds_[1]);
 		global.payload->sorted_l2_dp = AllocateChargedRangeJoinIndexArray(
 			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join L2 index");
-		auto *l2 = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->sorted_l2_dp));
+		auto *l2 = static_cast<uint32_t *>(YaapShmemGetAddress(ctx.dsa, global.payload->sorted_l2_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			l2[i] = i;
 		PrefixSortTdcIndices(layout, &sk2, 1, build_rows, l2, M);
@@ -1095,33 +1093,32 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		const PrefixSortPlan plan2 = PrefixSortPlan::Build(layout, &sk2, 1, &kNoNull, nullptr, nullptr, 1);
 		global.payload->prefix_l2_dp = AllocateChargedRangeJoinIndexArray(
 			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint64_t), "range join L2 prefixes");
-		auto *prefix_l2 = static_cast<uint64_t *>(dsa_get_address(ctx.dsa, global.payload->prefix_l2_dp));
+		auto *prefix_l2 = static_cast<uint64_t *>(YaapShmemGetAddress(ctx.dsa, global.payload->prefix_l2_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			plan2.EncodeTdcRow<1>(layout, heap_base, TupleDataCollectionGetRowConst(build_rows, l2[i]), &prefix_l2[i]);
 
-		MemoryContext mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		YaapMemoryContext mcxt = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
 		PgVector<uint32_t> inv_l2(M, 0, PgMemoryContextAllocator<uint32_t>(mcxt));
 		for (uint32_t j = 0; j < M; ++j)
 			inv_l2[l2[j]] = j;
 
 		global.payload->perm_p_dp = AllocateChargedRangeJoinIndexArray(
 			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join permutation P");
-		auto *perm_p = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->perm_p_dp));
+		auto *perm_p = static_cast<uint32_t *>(YaapShmemGetAddress(ctx.dsa, global.payload->perm_p_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			perm_p[i] = inv_l2[l1[i]];
 	}
 
 	TupleDataCollectionResetScan(global.build_rows);
 	global.build_rows->finalized = true;
-	pg_write_barrier();
+	YaapWriteBarrier();
 	global.payload->finalized = true;
 
 	if (pg_yaap::GetExecRuntimeConfig().trace_execution_path)
-		ereport(DEBUG1,
-		        (errmsg("pg_yaap rangejoin finalize mode=%u build_rows=%u payload_width=%u",
+		pg_yaap::host_ops::TraceLogf("pg_yaap rangejoin finalize mode=%u build_rows=%u payload_width=%u",
 		                static_cast<unsigned>(n_preds_),
 		                M,
-		                layout->row_width)));
+		                layout->row_width);
 	return SinkFinalizeType::READY;
 }
 
@@ -1129,12 +1126,12 @@ bool
 ExecRangeJoin::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 {
 	if (shared_channel() != nullptr &&
-	    pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0)
+	    YaapAtomicRead(&shared_channel()->short_circuited_empty) != 0)
 		return true;
 	const RangeJoinSharedPayload *p = ResolvePayload(ctx.dsa, shared_payload_dp());
 	if (p == nullptr || !p->finalized)
 		return false;
-	pg_read_barrier();
+	YaapReadBarrier();
 	return p->combined_row_count == 0;
 }
 
@@ -1147,16 +1144,16 @@ ExecRangeJoin::GetOperatorState(ExecCtx &ctx)
 void
 ExecRangeJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 {
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	RangeJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return;
 	if (!force_at_query_end && shared_channel() != nullptr)
 	{
-		uint32 cur = pg_atomic_read_u32(&shared_channel()->remaining_consumers);
+		uint32_t cur = YaapAtomicRead(&shared_channel()->remaining_consumers);
 		while (cur > 0)
 		{
-			if (pg_atomic_compare_exchange_u32(&shared_channel()->remaining_consumers, &cur, cur - 1))
+			if (YaapAtomicCompareExchange(&shared_channel()->remaining_consumers, &cur, cur - 1))
 			{
 				if (cur > 1)
 					return;
@@ -1165,8 +1162,8 @@ ExecRangeJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		}
 	}
 
-	uint32 expected = 0;
-	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
+	uint32_t expected = 0;
+	if (!YaapAtomicCompareExchange(&payload->release_state, &expected, 1))
 		return;
 
 	uint64_t total_released = 0;
@@ -1194,9 +1191,9 @@ ExecRangeJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 		RuntimeReleaseExternalBytes(ctx, total_released);
 
 	ClearSharedPayloadOnDescriptor(this);
-	shared_payload_dp_ = InvalidDsaPointer;
-	pg_atomic_write_u32(&payload->release_state, 2);
-	dsa_free(ctx.dsa, payload_dp);
+	shared_payload_dp_ = kInvalidShmemPtr;
+	YaapAtomicWrite(&payload->release_state, 2);
+	YaapShmemFree(ctx.dsa, payload_dp);
 }
 
 OperatorResultType
@@ -1217,12 +1214,12 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	dsa_pointer payload_dp = shared_payload_dp();
+	YaapShmemPtr payload_dp = shared_payload_dp();
 	RangeJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
-		YAAP_ERROR("pg_yaap: range join probe ran before build/finalize completed");
-	if (pg_atomic_read_u32(&payload->release_state) != 0)
-		YAAP_ERROR("pg_yaap: range join payload used after release");
+		YaapThrowInternalError("pg_yaap: range join probe ran before build/finalize completed");
+	if (YaapAtomicRead(&payload->release_state) != 0)
+		YaapThrowInternalError("pg_yaap: range join payload used after release");
 
 	const uint32_t M = payload->combined_row_count;
 	if (M == 0 || n_preds_ == 0)
@@ -1234,14 +1231,14 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 	const TupleDataCollection *build_rows = ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	const TupleDataLayout *build_layout = right_payload_layout_;
 	if (build_rows == nullptr || build_layout == nullptr)
-		YAAP_ERROR("pg_yaap: range join probe missing build rows/layout");
+		YaapThrowInternalError("pg_yaap: range join probe missing build rows/layout");
 	if (output_columns_ == nullptr || output_column_count_ == 0)
-		YAAP_ERROR("pg_yaap: range join probe missing output column mapping");
+		YaapThrowInternalError("pg_yaap: range join probe missing output column mapping");
 
 	const bool has_join_filter = !filter_program_.Empty();
 	if (!op_state.initialized)
 	{
-		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		YaapMemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
 		InitializeHashJoinFastProbeState(op_state.output_state,
 		                                 output_columns_,
 		                                 output_column_count_,
@@ -1306,8 +1303,8 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 		}
 	}
 
-	const auto *sorted_l1 = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->sorted_l1_dp));
-	const auto *prefix_l1 = static_cast<const uint64_t *>(dsa_get_address(ctx.dsa, payload->prefix_l1_dp));
+	const auto *sorted_l1 = static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, payload->sorted_l1_dp));
+	const auto *prefix_l1 = static_cast<const uint64_t *>(YaapShmemGetAddress(ctx.dsa, payload->prefix_l1_dp));
 
 	out.reset();
 	uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -1405,9 +1402,9 @@ ExecRangeJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Oper
 	}
 
 	/* ---- IEJoin (n_preds_ == 2) ---- */
-	const auto *sorted_l2 = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->sorted_l2_dp));
-	const auto *prefix_l2 = static_cast<const uint64_t *>(dsa_get_address(ctx.dsa, payload->prefix_l2_dp));
-	const auto *perm_p = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->perm_p_dp));
+	const auto *sorted_l2 = static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, payload->sorted_l2_dp));
+	const auto *prefix_l2 = static_cast<const uint64_t *>(YaapShmemGetAddress(ctx.dsa, payload->prefix_l2_dp));
+	const auto *perm_p = static_cast<const uint32_t *>(YaapShmemGetAddress(ctx.dsa, payload->perm_p_dp));
 
 	if (!op_state.active_chunk)
 	{

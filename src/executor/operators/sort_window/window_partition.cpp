@@ -1,15 +1,11 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/sort_window/window_partition.hpp"
-
-extern "C" {
-#include "miscadmin.h"
-#include "utils/elog.h"
-}
 
 #include "runtime/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap::pipeline::window_detail {
 
 namespace {
@@ -260,14 +256,14 @@ void
 RepartitionOversizedWindowBucket(ExecCtx &ctx,
                                  const WindowGlobalSourceState &global,
                                  WindowLocalSourceState &local,
-                                 const PgVector<std::pair<dsa_pointer, dsa_pointer>> &input_chains,
+                                 const PgVector<std::pair<YaapShmemPtr, YaapShmemPtr>> &input_chains,
                                  uint32_t rehash_depth,
                                  PgVector<WindowPendingSubPart> &out_sub_parts)
 {
 	auto *budget = ResolveWindowBufferState(ctx);
 	const TupleDataLayout *layout = global.layout;
-	const dsa_pointer out_arena_dp =
-		(ctx.control != nullptr && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+	const YaapShmemPtr out_arena_dp =
+		(ctx.control != nullptr && ShmemPtrIsValid(ctx.control->shared_segment_arena_root))
 			? ctx.control->shared_segment_arena_root
 			: global.payload->arena_dp;
 	const auto *out_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, out_arena_dp);
@@ -299,11 +295,11 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 
 	for (const auto &[in_arena_dp, first_seg_dp] : input_chains)
 	{
-		for (dsa_pointer seg_dp = first_seg_dp; DsaPointerIsValid(seg_dp);)
+		for (YaapShmemPtr seg_dp = first_seg_dp; ShmemPtrIsValid(seg_dp);)
 		{
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, seg_dp));
-			const dsa_pointer next_seg = segment->chain_next_dp;
+				YaapShmemGetAddress(ctx.dsa, seg_dp));
+			const YaapShmemPtr next_seg = segment->chain_next_dp;
 			const buffer::YaapSegmentHandle seg_handle{
 				segment->arena_id, segment->segment_id, segment->generation};
 			buffer::YaapSharedSegmentReadLease lease{};
@@ -357,7 +353,7 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 						const char *p = TdcStringRefDataPtr(ref, heap_base);
 						TdcStringRef stored{};
 						if (!TupleDataCollectionStoreStringBytes(dst_store, p, ref.len, &stored))
-							YAAP_ERROR("pg_yaap: window sub-partition string heap overflow");
+							YaapThrowInternalError("pg_yaap: window sub-partition string heap overflow");
 						std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
 					}
 				}
@@ -371,11 +367,11 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 			{
 				if (budget != nullptr)
 				{
-					while (DsaPointerIsValid(seg_dp))
+					while (ShmemPtrIsValid(seg_dp))
 					{
 						auto *rem = static_cast<buffer::YaapSharedSegmentDesc *>(
-							dsa_get_address(ctx.dsa, seg_dp));
-						const dsa_pointer rem_next = rem != nullptr ? rem->chain_next_dp : InvalidDsaPointer;
+							YaapShmemGetAddress(ctx.dsa, seg_dp));
+						const YaapShmemPtr rem_next = rem != nullptr ? rem->chain_next_dp : kInvalidShmemPtr;
 						if (rem != nullptr)
 						{
 							const buffer::YaapSegmentHandle rem_handle{
@@ -399,16 +395,16 @@ RepartitionOversizedWindowBucket(ExecCtx &ctx,
 		auto &writer = sub_sink.writers[s];
 		(void) buffer::YaapSegmentedTdcSpillChain(
 			ctx.dsa, budget, &writer,
-			ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+			ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr,
 			ctx.mcxt, "win", /*force=*/true,
 			/*stop_when_under_soft_limit=*/false, spill_ptr, /*seal_active=*/true);
-		const dsa_pointer first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
-		if (DsaPointerIsValid(first_dp))
+		const YaapShmemPtr first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
+		if (ShmemPtrIsValid(first_dp))
 		{
 			uint64_t sub_bytes = 0;
-			for (dsa_pointer sdp = first_dp; DsaPointerIsValid(sdp);)
+			for (YaapShmemPtr sdp = first_dp; ShmemPtrIsValid(sdp);)
 			{
-				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
+				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(ctx.dsa, sdp));
 				sub_bytes += seg->capacity;
 				sdp = seg->chain_next_dp;
 			}
@@ -428,39 +424,39 @@ EnsureWindowSpillStore(ExecCtx &ctx, std::optional<buffer::YaapSpillStore> &slot
 	if (!slot.has_value())
 	{
 		slot.emplace(ctx.mcxt);
-		slot->AttachSharedFileSet(&ctx.control->spill_fileset);
+		slot->AttachSharedFileSet(ctx.control->spill_fileset_ptr());
 	}
 	return &(*slot);
 }
 
 void
 AcquireWindowSegmentRead(ExecCtx &ctx,
-                         dsa_pointer arena_dp,
+                         YaapShmemPtr arena_dp,
                          buffer::YaapSharedSegmentDesc *segment,
                          buffer::YaapSharedSegmentReadLease *lease,
                          buffer::YaapSpillStore *shared_spill)
 {
 	if (segment == nullptr)
-		YAAP_ERROR("pg_yaap: window segment descriptor missing");
+		YaapThrowInternalError("pg_yaap: window segment descriptor missing");
 	const buffer::YaapSegmentHandle handle{
 		segment->arena_id, segment->segment_id, segment->generation};
 	buffer::YaapSegmentAcquireReadOrReload(
 		ctx.dsa,
 		ResolveWindowBufferState(ctx),
 		arena_dp,
-		ctx.control != nullptr ? ctx.control->large_shared_segment_arena_root : InvalidDsaPointer,
-		ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer,
-		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.control != nullptr ? ctx.control->large_shared_segment_arena_root : kInvalidShmemPtr,
+		ctx.control != nullptr ? ctx.control->shared_segment_arena_root : kInvalidShmemPtr,
+		ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr,
 		ctx.mcxt,
 		segment,
 		handle,
 		lease,
 		[&]() {
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 			if (PipelineCancelRequested(ctx))
-				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: window segment reload canceled");
+				YaapThrowError(YaapSqlState::kQueryCanceled, "pg_yaap: window segment reload canceled");
 			ctx.PollLeaderWork();
-			pg_usleep(200L);
+			YaapSleepMicros(200L);
 		},
 		"window segment",
 		50000u,
@@ -473,7 +469,7 @@ EnsureWindowWriterInitialized(ExecCtx &ctx,
                               const WindowGlobalSinkState &global,
                               WindowLocalSinkState &local,
                               uint32_t part,
-                              dsa_pointer arena_dp,
+                              YaapShmemPtr arena_dp,
                               uint32_t first_row_heap)
 {
 	if (local.initialized[part])
@@ -519,22 +515,22 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 			return false;
 		return buffer::YaapSegmentedTdcSealAndSpillActive(
 			ctx.dsa, budget, &local.writers[oldest],
-			&ctx.control->spill_fileset, ctx.mcxt, "win",
+			ctx.control->spill_fileset_ptr(), ctx.mcxt, "win",
 			/*force_spill=*/true, shared_spill);
 	};
 
 	buffer::YaapSegmentedTdcSpillRetryOptions opts{};
-	opts.spill_fileset = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	opts.spill_fileset = ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr;
 	opts.mcxt = ctx.mcxt;
 	opts.file_prefix_tag = "win";
 	opts.shared_spill = shared_spill;
 	opts.rotate_policy = buffer::YaapSegmentedTdcRotatePolicy::SINGLE_ON_SOFT_LIMIT;
 	opts.large_arena_dp = ctx.control != nullptr
 		? ctx.control->large_shared_segment_arena_root
-		: InvalidDsaPointer;
+		: kInvalidShmemPtr;
 	opts.std_arena_dp = ctx.control != nullptr
 		? ctx.control->shared_segment_arena_root
-		: InvalidDsaPointer;
+		: kInvalidShmemPtr;
 	opts.oom_err_msg = "window memory budget exhausted";
 	opts.on_before_new_segment = [&]() {
 		if (budget == nullptr || ctx.control == nullptr ||
@@ -563,7 +559,7 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 				budget,
 				ctx.control->large_shared_segment_arena_root,
 				ctx.control->shared_segment_arena_root,
-				&ctx.control->spill_fileset,
+				ctx.control->spill_fileset_ptr(),
 				ctx.mcxt,
 				1024u * 1024u);
 		}

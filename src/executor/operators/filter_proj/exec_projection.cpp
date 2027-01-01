@@ -1,9 +1,5 @@
+#include "common/exec_host_runtime.hpp"
 #include "operators/filter_proj/exec_projection.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/memutils.h"
-}
 
 namespace pg_yaap {
 namespace pipeline {
@@ -11,7 +7,7 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 ExecProjection::GetOperatorState(ExecCtx &ctx)
 {
-	MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	YaapMemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
 	auto st = MakePgUnique<ProjectionOperatorState>(parent);
 	st->eval_state.Init(parent, program_);
 	return st;

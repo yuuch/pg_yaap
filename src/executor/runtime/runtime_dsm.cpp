@@ -4,6 +4,7 @@ extern "C" {
 #include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/lwlock.h"
+#include "storage/sharedfileset.h"
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
 #include "postgres/compat/pg_dsm_compat.h"
@@ -99,7 +100,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	shm_toc_estimate_chunk(&estimator,
 						   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
 	const Size worker_ready_bytes =
-		static_cast<Size>(num_workers) * sizeof(pg_atomic_uint32);
+		static_cast<Size>(num_workers) * sizeof(YaapAtomicU32);
 	shm_toc_estimate_chunk(&estimator, worker_ready_bytes);
 	shm_toc_estimate_keys(&estimator, kRuntimeTocNumKeys);
 	const Size segsize = shm_toc_estimate(&estimator);
@@ -155,7 +156,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		control->runtime_param_str_root = InvalidDsaPointer;
 		control->runtime_param_str_bytes = 0;
 		control->leader_pid = MyProcPid;
-		pg_atomic_init_u32(&control->shutdown_requested, 0);
+		YaapAtomicInit(&control->shutdown_requested, 0);
 		control->meta_pipeline_states_root = InvalidDsaPointer;
 		control->meta_slot_locks_root = InvalidDsaPointer;
 		control->meta_pipeline_count = 0;
@@ -166,26 +167,26 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 		control->num_workers = num_workers;
 		control->runtime_config = pg_yaap::GetExecRuntimeConfig();
 		control->jit_mode = static_cast<uint8>(pg_yaap::GetExecRuntimeConfig().jit_mode);
-		pg_atomic_init_u64(&control->jit_compile_ns, 0);
-		pg_atomic_init_u32(&control->jit_compiled_count, 0);
-		pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
-		pg_atomic_init_u32(&control->generic_deform_count, 0);
-		pg_atomic_init_u32(&control->decimal_special_seen, 0);
-		pg_atomic_init_u32(&control->trace_mode, 0);
-		pg_atomic_init_u32(&control->trace_execution_path, 0);
+		YaapAtomicInit(&control->jit_compile_ns, 0);
+		YaapAtomicInit(&control->jit_compiled_count, 0);
+		YaapAtomicInit(&control->jit_cache_hit_count, 0);
+		YaapAtomicInit(&control->generic_deform_count, 0);
+		__atomic_store_n(&control->decimal_special_seen, 0u, __ATOMIC_RELAXED);
+		YaapAtomicInit(&control->trace_mode, 0);
+		YaapAtomicInit(&control->trace_execution_path, 0);
 		control->trace_root = InvalidDsaPointer;
 		control->buffer_state_root = InvalidDsaPointer;
 		control->shared_segment_arena_root = InvalidDsaPointer;
 		control->large_shared_segment_arena_root = InvalidDsaPointer;
-		pg_atomic_init_u32(&control->next_partition_probe_arena_id, 3);
-		pg_atomic_init_u64(&control->hybrid_resident_bytes, 0);
+		YaapAtomicInit(&control->next_partition_probe_arena_id, 3);
+		YaapAtomicInit(&control->hybrid_resident_bytes, 0);
 		control->spill_fileset_initialized = 0;
 		shm_toc_insert(toc, PIPELINE_DSM_KEY_CONTROL, control);
 
 		void *ready_mem = shm_toc_allocate(toc, worker_ready_bytes);
-		auto *ready_array = static_cast<pg_atomic_uint32 *>(ready_mem);
+		auto *ready_array = static_cast<YaapAtomicU32 *>(ready_mem);
 		for (int i = 0; i < num_workers; ++i)
-			pg_atomic_init_u32(&ready_array[i], 0);
+			YaapAtomicInit(&ready_array[i], 0);
 		shm_toc_insert(toc, PIPELINE_DSM_KEY_WORKER_READY, ready_mem);
 
 		void *dsa_place = shm_toc_allocate(toc, runtime_dsa_size);
@@ -241,10 +242,11 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 										 control->shared_segment_arena_root,
 										 control->large_shared_segment_arena_root);
 		yaap::postgres::InvokePgKernelCall([&]() {
-			SharedFileSetInit(&control->spill_fileset, seg);
+			static_assert(sizeof(SharedFileSet) <= kYaapInlineSpillFileSetBytes, "SharedFileSet exceeds inline storage");
+			SharedFileSetInit(control->raw_spill_fileset_ptr(), seg);
 		});
 		control->spill_fileset_initialized = 1;
-		buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, &control->spill_fileset);
+		buffer::YaapBufferRegisterLocalSpillFileSet(buffer_state, control->spill_fileset_ptr());
 
 		void *queue_mem = shm_toc_allocate(toc,
 										   DsmTaskQueue::EstimateSize(kRuntimeTaskQueueCapacity, num_workers));
@@ -327,7 +329,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 			if (control->spill_fileset_initialized != 0)
 			{
 				yaap::postgres::InvokePgCleanupNoThrow([&]() {
-					SharedFileSetDeleteAll(&control->spill_fileset);
+					SharedFileSetDeleteAll(control->spill_fileset_ptr());
 				});
 			}
 		}
@@ -349,135 +351,6 @@ DestroyRuntimeDsm(PgYaapQueryState *state) noexcept
 		});
 	}
 	pg_yaap::ResumeInterrupts();
-}
-
-void
-RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
-{
-	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
-		!DsaPointerIsValid(ctx.control->buffer_state_root))
-		return;
-
-	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-	if (budget == nullptr)
-		return;
-
-	uint32_t empty_retries = 0;
-	while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
-	{
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		uint64_t freed = 0;
-		const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
-		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-		{
-			freed += buffer::YaapSharedSegmentArenaEvictPublished(
-				ctx.dsa,
-				budget,
-				ctx.control->large_shared_segment_arena_root,
-				&ctx.control->spill_fileset,
-				ctx.mcxt,
-				target);
-		}
-		if (freed < target && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-		{
-			freed += buffer::YaapSharedSegmentArenaEvictPublished(
-				ctx.dsa,
-				budget,
-				ctx.control->shared_segment_arena_root,
-				&ctx.control->spill_fileset,
-				ctx.mcxt,
-				target - freed);
-		}
-		if (freed > 0)
-		{
-			empty_retries = 0;
-			continue;
-		}
-		if (++empty_retries >= 100)
-		{
-			YAAP_ERROR_CODE(ERRCODE_OUT_OF_MEMORY,
-				 "pg_yaap: %s exceeds query memory limit (req=%llu res=%llu hard=%llu)",
-				 what != nullptr ? what : "runtime reservation",
-				 (unsigned long long) bytes,
-				 (unsigned long long) buffer::YaapBufferResidentBytes(budget),
-				 (unsigned long long) budget->hard_limit);
-		}
-		YaapTraceWaitScope backoff_scope = YaapTraceWaitBegin(
-			YaapTraceCategory::MEMORY,
-			YaapTraceWaitKind::MEMORY_RESERVATION_BACKOFF,
-			bytes);
-		pg_usleep(200L);
-		YaapTraceWaitEnd(&backoff_scope);
-	}
-}
-
-void
-RuntimeReleaseExternalBytes(ExecCtx &ctx, uint64_t bytes)
-{
-	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
-		!DsaPointerIsValid(ctx.control->buffer_state_root))
-		return;
-
-	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-	if (budget != nullptr)
-		buffer::YaapBufferReleaseExternalBytes(budget, bytes);
-}
-
-bool
-RuntimeOverSoftMemoryLimit(const ExecCtx &ctx)
-{
-	return PipelineMemoryOverSoftLimit(ctx.dsa, ctx.control);
-}
-
-static constexpr uint8_t kTdcFlagBudgetCharged = 1u;
-
-dsa_pointer
-AllocateChargedTdc(ExecCtx &ctx,
-                   uint32_t row_capacity,
-                   uint32_t row_width,
-                   dsa_pointer layout_dp,
-                   uint32_t heap_capacity,
-                   const char *what)
-{
-	const size_t raw_bytes = TupleDataCollectionCheckedAllocSize(
-		row_capacity, row_width, heap_capacity);
-	const uint64_t charged_bytes = YaapDsaSafeAllocBytes(raw_bytes);
-	RuntimeAcquireExternalBytes(ctx, charged_bytes, what);
-	dsa_pointer dp = InvalidDsaPointer;
-	try
-	{
-		dp = TupleDataCollectionAllocate(ctx.dsa, row_capacity, row_width, heap_capacity);
-	}
-	catch (...)
-	{
-		RuntimeReleaseExternalBytes(ctx, charged_bytes);
-		throw;
-	}
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, dp));
-	TupleDataCollectionInit(tdc, row_capacity, row_width, layout_dp, heap_capacity);
-	tdc->_pad[0] = kTdcFlagBudgetCharged;
-	return dp;
-}
-
-void
-FreeChargedTdc(ExecCtx &ctx, dsa_pointer tdc_dp)
-{
-	if (ctx.dsa == nullptr || !DsaPointerIsValid(tdc_dp))
-		return;
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, tdc_dp));
-	uint64_t release_bytes = 0;
-	if (tdc != nullptr && (tdc->_pad[0] & kTdcFlagBudgetCharged) != 0)
-	{
-		release_bytes = YaapDsaSafeAllocBytes(TupleDataCollectionAllocSize(
-			tdc->row_capacity, tdc->row_width, tdc->heap_capacity));
-	}
-	yaap::postgres::InvokePgKernelCall([&]() {
-		dsa_free(ctx.dsa, tdc_dp);
-	});
-	if (release_bytes > 0)
-		RuntimeReleaseExternalBytes(ctx, release_bytes);
 }
 
 }

@@ -1,11 +1,12 @@
+#include "common/exec_error.hpp"
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
 #include "operators/join/hash_join_batch_manager.hpp"
 
 #include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "vector/pipeline_chunk.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -46,10 +47,10 @@ struct ProbeSourceGlobal final : GlobalSourceState {
 };
 
 struct ProbeSourceLocal final : LocalSourceState {
-	dsa_area *dsa = nullptr;
+	YaapShmemArea *dsa = nullptr;
 	ProbePayload *payload = nullptr;
-	dsa_pointer arena = InvalidDsaPointer;
-	dsa_pointer probe_arena = InvalidDsaPointer;
+	YaapShmemPtr arena = kInvalidShmemPtr;
+	YaapShmemPtr probe_arena = kInvalidShmemPtr;
 	bool is_unmatched_scan = false;
 	uint32_t unmatched_cursor = 0;
 	uint32_t unmatched_end = 0;
@@ -58,29 +59,29 @@ struct ProbeSourceLocal final : LocalSourceState {
 	uint32_t slot_end = 0;
 	uint64_t skew_slot_base_ord = 0;
 	uint64_t skew_slot_rows_read = 0;
-	dsa_pointer batch_dp = InvalidDsaPointer;
+	YaapShmemPtr batch_dp = kInvalidShmemPtr;
 	static constexpr uint32_t kPrefetchSegments = 4;
 	static constexpr uint64_t kPrefetchBytes = 4u * 1024u * 1024u;
-	dsa_pointer prefetch_cursor = InvalidDsaPointer;
+	YaapShmemPtr prefetch_cursor = kInvalidShmemPtr;
 	uint32_t prefetch_head = 0;
 	uint32_t prefetch_count = 0;
 	uint64_t prefetch_bytes = 0;
 	uint64_t prefetch_charges[kPrefetchSegments]{};
 	uint32_t row = 0;
-	dsa_pointer segment = InvalidDsaPointer;
+	YaapShmemPtr segment = kInvalidShmemPtr;
 	buffer::YaapSharedSegmentReadLease probe_lease;
 	std::unique_ptr<PipelineChunk> chunk;
 	std::unique_ptr<OperatorState> join_state;
 	buffer::YaapSpillStore spill;
 	bool have_input = false;
 
-	explicit ProbeSourceLocal(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer probe_arena_dp)
+	explicit ProbeSourceLocal(ExecCtx &ctx, YaapShmemPtr arena_dp, YaapShmemPtr probe_arena_dp)
 		: dsa(ctx.dsa)
 		, arena(arena_dp)
 		, probe_arena(probe_arena_dp)
 		, spill(ctx.mcxt) {
 		if (ctx.control != nullptr)
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset);
+			spill.AttachSharedFileSet(ctx.control->spill_fileset_ptr());
 	}
 
 	void ReleaseReads() {
@@ -90,9 +91,9 @@ struct ProbeSourceLocal final : LocalSourceState {
 	~ProbeSourceLocal() override {
 		ReleaseReads();
 		if (partition != UINT32_MAX && payload != nullptr && dsa != nullptr &&
-			DsaPointerIsValid(payload->pairs_dp)) {
-			auto *pairs = static_cast<ProbePair *>(dsa_get_address(dsa, payload->pairs_dp));
-			SpinLockAcquire(&payload->mutex);
+			ShmemPtrIsValid(payload->pairs_dp)) {
+			auto *pairs = static_cast<ProbePair *>(YaapShmemGetAddress(dsa, payload->pairs_dp));
+			YaapSpinLockAcquire(&payload->mutex);
 			if (payload->active_pairs > 0)
 				--payload->active_pairs;
 			if (pairs != nullptr && partition < payload->partitions) {
@@ -102,7 +103,7 @@ struct ProbeSourceLocal final : LocalSourceState {
 				if (pair.next_slot == payload->slots && pair.active_chains == 0)
 					pair.state = 2;
 			}
-			SpinLockRelease(&payload->mutex);
+			YaapSpinLockRelease(&payload->mutex);
 			partition = UINT32_MAX;
 		}
 	}
@@ -112,14 +113,14 @@ void CompletePair(ExecCtx &ctx, ProbeSourceGlobal &global, ProbeSourceLocal &loc
 	local.ReleaseReads();
 	/* The batch owns its table and Build leases until every worker finishes. */
 	auto *pairs = Pairs(ctx, global.payload);
-	SpinLockAcquire(&global.payload->mutex);
+	YaapSpinLockAcquire(&global.payload->mutex);
 	--global.payload->active_pairs;
 	auto &pair = pairs[local.partition];
-	Assert(pair.active_chains > 0);
+	YAAP_ASSERT(pair.active_chains > 0);
 	--pair.active_chains;
 	if (pair.next_slot == global.payload->slots && pair.active_chains == 0)
 		pair.state = 2;
-	SpinLockRelease(&global.payload->mutex);
+	YaapSpinLockRelease(&global.payload->mutex);
 	local.partition = UINT32_MAX;
 	local.join_state.reset();
 	local.have_input = false;
@@ -130,20 +131,20 @@ enum class PairClaimResult { CLAIMED, EXHAUSTED };
 PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	auto *p = global.payload;
 	auto *pairs = Pairs(ctx, p);
-	if (!DsaPointerIsValid(p->current_batch_dp))
+	if (!ShmemPtrIsValid(p->current_batch_dp))
 		return PairClaimResult::EXHAUSTED;
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
+	auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, p->current_batch_dp));
 	local.batch_dp = p->current_batch_dp;
 	uint32_t chosen = UINT32_MAX;
 	uint32_t chosen_slot = 0;
 	auto *chains = Chains(ctx, p);
-	SpinLockAcquire(&p->mutex);
+	YaapSpinLockAcquire(&p->mutex);
 	for (uint32_t i = 0; i < p->partitions; ++i) {
 		if (((batch->partition_mask >> i) & 1u) == 0 || pairs[i].state == 2)
 			continue;
 		auto &pair = pairs[i];
 		while (pair.next_slot < p->slots &&
-			!DsaPointerIsValid(chains[pair.next_slot * p->partitions + i].first))
+			!ShmemPtrIsValid(chains[pair.next_slot * p->partitions + i].first))
 			++pair.next_slot;
 		if (pair.next_slot == p->slots) {
 			if (pair.active_chains == 0)
@@ -157,7 +158,7 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 		++p->active_pairs;
 		break;
 	}
-	SpinLockRelease(&p->mutex);
+	YaapSpinLockRelease(&p->mutex);
 	if (chosen == UINT32_MAX)
 		return PairClaimResult::EXHAUSTED;
 	local.partition = chosen;
@@ -166,10 +167,10 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 	local.slot = chosen_slot;
 	local.slot_end = chosen_slot + 1;
 	local.skew_slot_rows_read = 0;
-	if (IsSkewBatch(batch) && DsaPointerIsValid(p->skew_saved_base_ords_dp) &&
+	if (IsSkewBatch(batch) && ShmemPtrIsValid(p->skew_saved_base_ords_dp) &&
 		chosen_slot < p->slots) {
 		const auto *ords = static_cast<const uint64_t *>(
-			dsa_get_address(ctx.dsa, p->skew_saved_base_ords_dp));
+			YaapShmemGetAddress(ctx.dsa, p->skew_saved_base_ords_dp));
 		local.skew_slot_base_ord = ords[chosen_slot];
 	} else {
 		local.skew_slot_base_ord = 0;
@@ -177,7 +178,7 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 	local.prefetch_cursor = chains[chosen_slot * p->partitions + chosen].first;
 	local.prefetch_head = local.prefetch_count = 0;
 	local.prefetch_bytes = 0;
-	local.segment = InvalidDsaPointer;
+	local.segment = kInvalidShmemPtr;
 	local.row = 0;
 	if (!local.chunk)
 		local.chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
@@ -190,9 +191,9 @@ void PrefetchProbeWindow(ExecCtx &ctx, ProbeSourceLocal &local) {
 	/* This cursor belongs to one producer chain of a selected batch partition.
 	 * Do not prefetch another partition or reload/pin DSM ahead of demand. */
 	while (local.prefetch_count < ProbeSourceLocal::kPrefetchSegments &&
-		DsaPointerIsValid(local.prefetch_cursor)) {
+		ShmemPtrIsValid(local.prefetch_cursor)) {
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, local.prefetch_cursor));
+			YaapShmemGetAddress(ctx.dsa, local.prefetch_cursor));
 		const uint64_t bytes = segment->spill_extent.bytes;
 		const bool advise = YaapAtomicRead(&segment->state) ==
 			static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
@@ -215,8 +216,8 @@ void PrefetchProbeWindow(ExecCtx &ctx, ProbeSourceLocal &local) {
 bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	auto *p = global.payload;
 	auto *chains = Chains(ctx, p);
-	const auto *batch = DsaPointerIsValid(local.batch_dp)
-		? static_cast<const HashJoinBatch *>(dsa_get_address(ctx.dsa, local.batch_dp))
+	const auto *batch = ShmemPtrIsValid(local.batch_dp)
+		? static_cast<const HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, local.batch_dp))
 		: nullptr;
 	const bool keep_probe_segments =
 		(batch != nullptr && batch->batch_kind == HashJoinBatchKind::SKEW_INTERMEDIATE);
@@ -226,22 +227,22 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 	       (local.chunk->count == 0 || !local.chunk->string_budget_reached()) &&
 	       local.slot < local.slot_end) {
 		auto &chain = chains[local.slot * p->partitions + local.partition];
-		if (!DsaPointerIsValid(local.segment)) {
+		if (!ShmemPtrIsValid(local.segment)) {
 			local.segment = chain.first;
 			local.row = 0;
-			if (!DsaPointerIsValid(local.segment)) {
+			if (!ShmemPtrIsValid(local.segment)) {
 				++local.slot;
 				continue;
 			}
 		}
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, local.segment));
+		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(YaapShmemGetAddress(ctx.dsa, local.segment));
 		if (!local.probe_lease.IsValid()) {
 			PrefetchProbeWindow(ctx, local);
 			AcquireHybridSegment(ctx, join, global.payload->arena_dp, segment, local.spill, &local.probe_lease);
 		}
 		auto *tdc = static_cast<const TupleDataCollection *>(local.probe_lease.data);
 		if (local.row == YaapAtomicRead(&tdc->row_count)) {
-			const dsa_pointer next = segment->chain_next_dp;
+			const YaapShmemPtr next = segment->chain_next_dp;
 			const auto handle = local.probe_lease.handle;
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, global.payload->arena_dp, &local.probe_lease);
 			if (!keep_probe_segments) {
@@ -257,7 +258,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 			chain.first = next;
 			local.segment = next;
 			local.row = 0;
-			if (!DsaPointerIsValid(next))
+			if (!ShmemPtrIsValid(next))
 				++local.slot;
 			continue;
 		}
@@ -279,7 +280,7 @@ buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeWriterLoca
 		return nullptr;
 	if (!local.spill_store) {
 		local.spill_store = MakePgUnique<buffer::YaapSpillStore>(ctx.mcxt, ctx.mcxt);
-		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset);
+		local.spill_store->AttachSharedFileSet(ctx.control->spill_fileset_ptr());
 	}
 	return local.spill_store.get();
 }
@@ -309,13 +310,13 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 	for (uint16_t item = 0; item < item_count; ++item) {
 		const uint16_t row_idx = local.selected ? local.selection[item] : in.physical_row(item);
 		if ((item & 1023u) == 0)
-			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			YaapCheckForInterrupts();
 		const uint64_t hash = use_batch_hashes
 			? batch_hashes[item]
 			: HashGroup(global.keys, in, row_idx);
 		const uint32_t part = Partition(hash, global.build);
 		auto &writer = local.writers[part];
-		if (!DsaPointerIsValid(writer.arena_dp)) {
+		if (!ShmemPtrIsValid(writer.arena_dp)) {
 			uint32_t capacity = 1u;
 			uint32_t heap_cap = 0u;
 			buffer::YaapSegmentedTdcComputeDefaultGeometry(
@@ -327,7 +328,7 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 				"hash join radix probe input");
 		}
 		const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row_idx);
-		SharedFileSet *spill_fs = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+		YaapSpillFileSet *spill_fs = ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr;
 		if (buffer::YaapSegmentedTdcHasWritableActive(ctx.dsa, writer) &&
 			!buffer::YaapSegmentedTdcActiveHasSpace(ctx.dsa, writer, heap)) {
 			(void) buffer::YaapSegmentedTdcSealAndSpillActive(
@@ -348,7 +349,7 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 					oldest = i;
 			}
 			if (oldest == UINT32_MAX)
-				YAAP_ERROR("pg_yaap: probe tail accounting mismatch");
+				YaapThrowInternalError("pg_yaap: probe tail accounting mismatch");
 			(void) buffer::YaapSegmentedTdcSealAndSpillActive(
 				ctx.dsa, Budget(ctx), &local.writers[oldest], spill_fs, ctx.mcxt,
 				"probe partition", /*force_spill=*/true,
@@ -364,23 +365,23 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 					ctx.control->large_shared_segment_arena_root,
 					ctx.control->shared_segment_arena_root,
 					spill_fs, ctx.mcxt, allocation_headroom);
-				if (freed < allocation_headroom && DsaPointerIsValid(writer.arena_dp))
-					(void) yaap::postgres::InvokePgKernelCall([&]() {
+				if (freed < allocation_headroom && ShmemPtrIsValid(writer.arena_dp))
+					(void) ([&]() {
 						return buffer::YaapSharedSegmentArenaEvictPublished(
 							ctx.dsa, budget, writer.arena_dp,
 							spill_fs, ctx.mcxt, allocation_headroom - freed);
-					});
+					})();
 			}
 		}
 		buffer::YaapSegmentedRowHandle handle;
 		TupleDataCollection *tdc = nullptr;
 		uint8_t *row = nullptr;
-		const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
+		const bool appended = ([&]() {
 			return buffer::YaapSegmentedTdcAppendWithHeap(
 				ctx.dsa, Budget(ctx), &writer, heap, &handle, &tdc, &row);
-		});
+		})();
 		if (!appended)
-			YAAP_ERROR("pg_yaap: probe partition append failed");
+			YaapThrowInternalError("pg_yaap: probe partition append failed");
 		if (needs_segment)
 			++local.active_tails;
 		local.last_used[part] = ++local.clock;
@@ -392,7 +393,7 @@ void PublishLocalDeferredProbeChains(ExecCtx &ctx,
                                      const ProbeWriterGlobal &global,
                                      ProbeWriterLocal &local) {
 	auto *chains = Chains(ctx, global.payload);
-	SharedFileSet *spill_fs = ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr;
+	YaapSpillFileSet *spill_fs = ctx.control != nullptr ? ctx.control->spill_fileset_ptr() : nullptr;
 	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
 		auto &writer = local.writers[part];
 		if (!writer.first.IsValid())
@@ -402,9 +403,9 @@ void PublishLocalDeferredProbeChains(ExecCtx &ctx,
 			/*force_spill=*/true, EnsureProbeLocalSpillStore(ctx, local),
 			/*strict_spill_error=*/true);
 		auto *active_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-		const dsa_pointer first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
+		const YaapShmemPtr first_dp = buffer::YaapSegmentedTdcFirstDescDp(ctx.dsa, writer);
 		auto &chain = chains[local.slot * global.payload->partitions + part];
-		if (DsaPointerIsValid(chain.first))
+		if (ShmemPtrIsValid(chain.first))
 			active_seg->chain_next_dp = chain.first;
 		chain.first = first_dp;
 		chain.rows += writer.row_count;
@@ -433,14 +434,14 @@ struct HybridProbeState final : OperatorState {
 		, writer_local(ctx, p->partitions) {
 		writer_global.payload = p;
 		writer_global.build = build;
-		writer_global.layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
+		writer_global.layout = static_cast<const TupleDataLayout *>(YaapShmemGetAddress(ctx.dsa, p->layout_dp));
 		writer_global.keys = join.left_key_layout();
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		if (p->initial_mask != 0 && p->initial_mask != all) {
 			const uint64_t need = sizeof(PipelineChunk);
-			yaap::postgres::InvokePgKernelCall([&]() {
+			([&]() {
 				RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
-			});
+			})();
 			chunk_charged_bytes = need;
 			stream_chunk = MakePgDataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>(ctx.mcxt);
 		}
@@ -477,9 +478,9 @@ void CopyHybridInputRow(ExecCtx &ctx, ExecHashJoin &join, HybridProbeState &stat
 					if (!ref.is_inline()) {
 						const uint64_t charge = static_cast<uint64_t>(ref.len);
 						(void) join;
-						yaap::postgres::InvokePgKernelCall([&]() {
+						([&]() {
 							RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
-						});
+						})();
 						state.chunk_charged_bytes += charge;
 					}
 					out.string_col(slot)[dst] = out.store_column_string_bytes(
@@ -505,10 +506,10 @@ std::unique_ptr<OperatorState> ExecHashJoinProbe::GetOperatorState(ExecCtx &ctx)
 	auto *p = PayloadFromOp(ctx, *this);
 	auto *build = BuildPayload(ctx, *join_);
 	if (p == nullptr || !p->hybrid || build == nullptr || !build->finalized)
-		YAAP_ERROR("pg_yaap: hybrid hash join probe ran before build preparation completed");
+		YaapThrowInternalError("pg_yaap: hybrid hash join probe ran before build preparation completed");
 	auto state = MakePgUnique<HybridProbeState>(ctx.mcxt, ctx, *join_, build, p);
 	state->stream_join = join_->GetOperatorState(ctx);
-	if (DsaPointerIsValid(p->initial_batch_dp))
+	if (ShmemPtrIsValid(p->initial_batch_dp))
 		join_->SetProbeBatch(*state->stream_join, p->initial_batch_dp);
 	return state;
 }
@@ -557,7 +558,7 @@ OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
 				for (uint16_t lrow = 0; lrow < in_logical; ++lrow) {
 					const uint16_t prow = in.physical_row(lrow);
 					if ((lrow & 1023u) == 0)
-						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+						YaapCheckForInterrupts();
 					const uint32_t part = Partition(batch_hashes[lrow], global.build);
 					if ((p->initial_mask >> part) & 1u)
 						CopyHybridInputRow(ctx, *join_, state, global.layout, in, prow, *state.stream_chunk);
@@ -602,7 +603,7 @@ OperatorResultType ExecHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChunk &
 		return OperatorResultType::FINISHED;
 	if (!state.eof_published) {
 		if (state.have_stream_input)
-			YAAP_ERROR("pg_yaap: hybrid EOF reached with resumable output pending");
+			YaapThrowInternalError("pg_yaap: hybrid EOF reached with resumable output pending");
 		PublishLocalDeferredProbeChains(ctx, state.writer_global, state.writer_local);
 		state.stream_join.reset();
 		state.stream_chunk.reset();
@@ -618,7 +619,7 @@ void ExecHashJoinProbe::OnPipelineShortCircuited(ExecCtx &ctx) {
 	if (!this->IsZeroOutputShortCircuited(ctx))
 		return;
 	if (auto *p = PayloadFromOp(ctx, *this); p != nullptr && !p->consumed) {
-		pg_atomic_write_u32(&p->abandoned, 1);
+		YaapAtomicWrite(&p->abandoned, 1);
 		p->stage_phase = HybridStagePhase::COMPLETE;
 	}
 }
@@ -663,9 +664,9 @@ std::unique_ptr<GlobalSourceState> ExecHashJoinSource::GetGlobalSourceState(Exec
 	global->build = BuildPayload(ctx, *join_);
 	if (global->payload == nullptr ||
 	    (!global->payload->consumed && global->build == nullptr))
-		YAAP_ERROR("pg_yaap: hybrid hash join source ran before probe state initialization");
-	global->layout = DsaPointerIsValid(global->payload->layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp))
+		YaapThrowInternalError("pg_yaap: hybrid hash join source ran before probe state initialization");
+	global->layout = ShmemPtrIsValid(global->payload->layout_dp)
+		? static_cast<const TupleDataLayout *>(YaapShmemGetAddress(ctx.dsa, global->payload->layout_dp))
 		: nullptr;
 	return global;
 }
@@ -674,10 +675,10 @@ std::unique_ptr<LocalSourceState>
 ExecHashJoinSource::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) {
 	auto &global = static_cast<ProbeSourceGlobal &>(state);
 	auto *p = global.payload;
-	const dsa_pointer build_arena_dp = global.build != nullptr
+	const YaapShmemPtr build_arena_dp = global.build != nullptr
 		? global.build->segment_arena_dp
-		: InvalidDsaPointer;
-	const dsa_pointer probe_arena_dp = p != nullptr ? p->arena_dp : InvalidDsaPointer;
+		: kInvalidShmemPtr;
+	const YaapShmemPtr probe_arena_dp = p != nullptr ? p->arena_dp : kInvalidShmemPtr;
 	auto local = MakePgUnique<ProbeSourceLocal>(ctx.mcxt, ctx, build_arena_dp, probe_arena_dp);
 	local->payload = p;
 	if (p == nullptr || !HybridLive(ctx, p))
@@ -702,14 +703,14 @@ ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 		return SourceResultType::FINISHED;
 
 	if (local.is_unmatched_scan) {
-		if (!DsaPointerIsValid(local.batch_dp) || local.join_state == nullptr)
+		if (!ShmemPtrIsValid(local.batch_dp) || local.join_state == nullptr)
 			return SourceResultType::FINISHED;
-		auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, local.batch_dp));
+		auto *batch = static_cast<HashJoinBatch *>(YaapShmemGetAddress(ctx.dsa, local.batch_dp));
 		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE) {
 			if (local.unmatched_cursor >= local.unmatched_end) {
 				if (!HybridLive(ctx, p))
 					break;
-				const uint32_t start = pg_atomic_fetch_add_u32(
+				const uint32_t start = YaapAtomicFetchAdd(
 					&batch->unmatched_cursor, PIPELINE_DEFAULT_CHUNK_SIZE);
 				if (start >= batch->row_count)
 					break;
@@ -747,7 +748,7 @@ ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 	} err_guard{&local, false};
 
 	for (;;) {
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+		YaapCheckForInterrupts();
 		if (!HybridLive(ctx, p))
 			break;
 		if (local.partition == UINT32_MAX) {
@@ -779,7 +780,7 @@ ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 
 void ExecHashJoinSource::OnPipelineShortCircuited(ExecCtx &ctx) {
 	if (auto *p = PayloadFromOp(ctx, *this); p != nullptr && !p->consumed) {
-		pg_atomic_write_u32(&p->abandoned, 1);
+		YaapAtomicWrite(&p->abandoned, 1);
 		p->stage_phase = HybridStagePhase::COMPLETE;
 	}
 }

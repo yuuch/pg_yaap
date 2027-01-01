@@ -18,6 +18,7 @@ extern "C" {
 #include <cstdint>
 
 #include "common/pipeline_types.hpp"
+#include "common/trace_probe.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
@@ -36,12 +37,12 @@ struct OutputSharedPayload {
 	uint32_t         ready_head;
 	uint32_t         ready_tail;
 	uint32_t         ready_count;
-	pg_atomic_uint32 waiting_workers;
+	YaapAtomicU32 waiting_workers;
 	uint8_t          ring_needed;
 	uint8_t          ring_initialized;
 	uint8_t          _pad0[2];
-	pg_atomic_uint32 ready_slots_approx;
-	pg_atomic_uint32 receiver_done;
+	YaapAtomicU32 ready_slots_approx;
+	YaapAtomicU32 receiver_done;
 	dsa_pointer      slot_tdcs[kMaxOutputRingSlots];
 	uint32_t         free_stack[kMaxOutputRingSlots];
 	uint32_t         ready_ring[kMaxOutputRingSlots];
@@ -100,5 +101,25 @@ void DiscardOutputRingLeasedSlot(OutputLocalState &local) noexcept;
 
 void ReleaseOutputRingSlots(ExecCtx &ctx,
                             OutputSharedPayload *payload);
+
+inline void
+YaapLWLockAcquireTraced(LWLock *lock,
+                        LWLockMode mode,
+                        YaapTraceLockSite site)
+{
+	if (YAAP_LIKELY(!YaapTraceIsDetailEnabled()))
+	{
+		LWLockAcquire(lock, mode);
+		return;
+	}
+	if (LWLockConditionalAcquire(lock, mode))
+		return;
+	YaapTraceWaitScope wait_scope = YaapTraceWaitBegin(
+		YaapTraceCategory::SYNC,
+		YaapTraceWaitKind::LWLOCK_CONTENDED,
+		static_cast<uint64_t>(site));
+	LWLockAcquire(lock, mode);
+	YaapTraceWaitEnd(&wait_scope);
+}
 
 }  // namespace pg_yaap::pipeline

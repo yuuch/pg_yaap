@@ -76,4 +76,44 @@ YaapThrowErrorWithDetail(int sqlstate, const char *msg, const char *detail)
 	throw YaapExecError(sqlstate, msg, detail, nullptr);
 }
 
+/*
+ * Exception-safe cleanup wrappers for standalone executor modules.
+ * Because all host callbacks in ExecHostRuntimeOps translate host errors into
+ * C++ exceptions, standard try/catch unwinds identically across standalone and
+ * PostgreSQL execution modes.
+ */
+template <typename BodyFn, typename CleanupFn>
+inline void
+RunWithErrorCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
+{
+	try
+	{
+		body();
+	}
+	catch (...)
+	{
+		try
+		{
+			on_error_cleanup();
+		}
+		catch (...)
+		{
+		}
+		throw;
+	}
+}
+
+template <typename Fn>
+inline void
+RunCleanupNoThrow(Fn &&fn) noexcept
+{
+	try
+	{
+		fn();
+	}
+	catch (...)
+	{
+	}
+}
+
 }  // namespace pg_yaap

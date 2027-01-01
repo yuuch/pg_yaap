@@ -1,11 +1,7 @@
 #pragma once
 
-extern "C" {
-#include "postgres.h"
-#include "port/atomics.h"
-#include "storage/lwlock.h"
-#include "utils/dsa.h"
-}
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
 
 #include <span>
 
@@ -19,25 +15,25 @@ namespace pipeline {
 struct OpDescriptor;
 
 struct CrossProductLocalBuildRegistryEntry {
-	dsa_pointer build_rows_dp;
+	YaapShmemPtr build_rows_dp;
 	uint64_t    charged_bytes;
 	uint32_t    row_count;
 	uint32_t    _pad;
 };
 
 struct CrossProductSharedPayload {
-	LWLock           mutex;
+	YaapSharedRwLock           mutex;
 	uint32_t         local_state_slot_count;
 	bool             finalized;
 	uint8_t          _pad0[3];
-	pg_atomic_uint32 release_state;
+	YaapAtomicU32 release_state;
 	uint32_t         combined_row_count;
-	dsa_pointer      local_build_registry_dp;
-	dsa_pointer      build_rows_dp;
+	YaapShmemPtr      local_build_registry_dp;
+	YaapShmemPtr      build_rows_dp;
 	uint64_t         build_rows_charged_bytes;
-	dsa_pointer      segment_arena_dp;
-	dsa_pointer      segment_first_desc_dp;
-	dsa_pointer      segment_desc_dp;
+	YaapShmemPtr      segment_arena_dp;
+	YaapShmemPtr      segment_first_desc_dp;
+	YaapShmemPtr      segment_desc_dp;
 	uint32_t         segment_id;
 	uint32_t         segment_generation;
 	uint32_t         segment_row_count;
@@ -47,9 +43,9 @@ struct CrossProductSharedPayload {
 
 class CrossProductGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area                  *dsa = nullptr;
-	dsa_pointer                right_layout_dp = InvalidDsaPointer;
-	dsa_pointer                shared_payload_dp = InvalidDsaPointer;
+	YaapShmemArea                  *dsa = nullptr;
+	YaapShmemPtr                right_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr                shared_payload_dp = kInvalidShmemPtr;
 	const TupleDataLayout     *right_layout = nullptr;
 	CrossProductSharedPayload *payload = nullptr;
 	TupleDataCollection       *build_rows = nullptr;
@@ -57,8 +53,8 @@ public:
 
 class CrossProductLocalSinkState final : public LocalSinkState {
 public:
-	dsa_pointer            build_layout_dp = InvalidDsaPointer;
-	dsa_pointer            build_rows_dp = InvalidDsaPointer;
+	YaapShmemPtr            build_layout_dp = kInvalidShmemPtr;
+	YaapShmemPtr            build_rows_dp = kInvalidShmemPtr;
 	uint64_t               charged_bytes = 0;
 	const TupleDataLayout *build_layout = nullptr;
 	TupleDataCollection   *build_rows = nullptr;
@@ -68,9 +64,9 @@ public:
 class ExecCrossProduct final : public ExecOperator {
 public:
 	ExecCrossProduct(const TupleDataLayout *right_payload_layout,
-	                     dsa_pointer right_payload_layout_dp,
+	                     YaapShmemPtr right_payload_layout_dp,
 	                     std::span<const HashJoinOutputColumnDesc> output_columns,
-	                     dsa_pointer shared_payload_dp,
+	                     YaapShmemPtr shared_payload_dp,
 	                     uint32_t max_rows = 1024)
 		: ExecOperator(ExecOperatorType::CROSS_PRODUCT)
 		, right_payload_layout_(right_payload_layout)
@@ -106,18 +102,18 @@ public:
 	void ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end);
 
 	const TupleDataLayout          *right_payload_layout() const { return right_payload_layout_; }
-	dsa_pointer                     right_payload_layout_dp() const { return right_payload_layout_dp_; }
+	YaapShmemPtr                     right_payload_layout_dp() const { return right_payload_layout_dp_; }
 	const HashJoinOutputColumnDesc *output_columns() const { return output_columns_; }
 	uint16_t                        output_column_count() const { return output_column_count_; }
-	dsa_pointer                     shared_payload_dp() const;
+	YaapShmemPtr                     shared_payload_dp() const;
 	uint32_t                        max_rows() const { return max_rows_; }
 
 private:
 	const TupleDataLayout          *right_payload_layout_ = nullptr;
-	dsa_pointer                     right_payload_layout_dp_;
+	YaapShmemPtr                     right_payload_layout_dp_;
 	const HashJoinOutputColumnDesc *output_columns_ = nullptr;
 	uint16_t                        output_column_count_;
-	dsa_pointer                     shared_payload_dp_;
+	YaapShmemPtr                     shared_payload_dp_;
 	uint32_t                        max_rows_;
 };
 

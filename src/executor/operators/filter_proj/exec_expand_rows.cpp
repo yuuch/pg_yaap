@@ -1,9 +1,8 @@
+#include "common/exec_error.hpp"
 #include "operators/filter_proj/exec_expand_rows.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include "postgres/compat/pg_cpp_guard.hpp"
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -31,7 +30,7 @@ ExecExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Ope
 
 	const uint16_t cslot = count_slot_;
 	if (cslot >= yaap::core::kDataChunkMaxSlots || st.schema == nullptr)
-		YAAP_ERROR("pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
+		YaapThrowInternalError("pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
 
 	if (st.cur_row == 0 && st.remaining == 0 && in.is_encoded())
 	{
@@ -174,7 +173,7 @@ ExecExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Ope
 					break;
 				}
 				default:
-					YAAP_ERROR("pg_yaap: unsupported physical bank %u in ExecExpandRows",
+					YaapThrowInternalError("pg_yaap: unsupported physical bank %u in ExecExpandRows",
 						 static_cast<unsigned>(cs.storage_phys));
 			}
 		}

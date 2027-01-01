@@ -1,3 +1,6 @@
+#include "common/exec_host_runtime.hpp"
+#include "common/yaap_atomics.hpp"
+#include "common/dsa_allocation.hpp"
 #include "operators/join/hash_join_runtime_filter.hpp"
 #include "operators/join/exec_hash_join_internal.hpp"
 
@@ -8,16 +11,16 @@ namespace {
 void
 FinalizeSingleRuntimeFilter(HashJoinRuntimeFilter *rf)
 {
-	if (rf == nullptr || pg_atomic_read_u32(&rf->ready) != 0)
+	if (rf == nullptr || YaapAtomicRead(&rf->ready) != 0)
 		return;
 	rf->empty_build = (rf->total_rows == 0) ? 1 : 0;
 	rf->has_minmax = (rf->total_rows > 0) ? 1 : 0;
 	rf->bloom_usable = (rf->total_rows > 0 &&
-	                    DsaPointerIsValid(rf->words_dp) &&
+	                    ShmemPtrIsValid(rf->words_dp) &&
 	                    rf->num_words > 0 &&
 	                    rf->total_rows <= static_cast<uint64_t>(rf->num_words) * 24u) ? 1 : 0;
-	pg_write_barrier();
-	pg_atomic_write_u32(&rf->ready, 1u);
+	YaapWriteBarrier();
+	YaapAtomicWrite(&rf->ready, 1u);
 }
 
 }  // namespace
@@ -25,16 +28,16 @@ FinalizeSingleRuntimeFilter(HashJoinRuntimeFilter *rf)
 void
 InitializeHashJoinRuntimeFilterStorage(ExecCtx &ctx, HashJoinRuntimeFilter *rf)
 {
-	if (rf == nullptr || DsaPointerIsValid(rf->words_dp))
+	if (rf == nullptr || ShmemPtrIsValid(rf->words_dp))
 		return;
 	const uint64_t est = std::max<uint64_t>(rf->estimated_rows, 1024u);
-	/* Target ~16 bits/key (est / 4 uint64 words), clamped to [2 KB, 8 MB]
+	/* Target ~16 bits/key (est / 4 uint64_t words), clamped to [2 KB, 8 MB]
 	 * and capped at hard_limit / 16 so tight-memory queries never OOM. */
 	uint64_t max_bytes = UINT64_C(8) * 1024 * 1024;
-	if (ctx.control != nullptr && DsaPointerIsValid(ctx.control->buffer_state_root))
+	if (ctx.control != nullptr && ShmemPtrIsValid(ctx.control->buffer_state_root))
 	{
 		const auto *budget = static_cast<const buffer::YaapBufferSharedState *>(
-			dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+			YaapShmemGetAddress(ctx.dsa, ctx.control->buffer_state_root));
 		if (budget != nullptr && budget->hard_limit > 0)
 			max_bytes = std::min(max_bytes, budget->hard_limit / 16u);
 	}
@@ -45,11 +48,11 @@ InitializeHashJoinRuntimeFilterStorage(ExecCtx &ctx, HashJoinRuntimeFilter *rf)
 	uint32_t words = 256u;
 	while (words < target_words && static_cast<uint64_t>(words) * 2u <= max_words)
 		words <<= 1;
-	dsa_pointer words_dp = dsa_allocate_extended(
+	YaapShmemPtr words_dp = YaapDsaAllocate(
 		ctx.dsa,
 		static_cast<size_t>(words) * sizeof(uint64_t),
-		DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-	if (!DsaPointerIsValid(words_dp))
+		kShmemAllocZero | kShmemAllocNoOom);
+	if (!ShmemPtrIsValid(words_dp))
 		return;
 	rf->words_dp = words_dp;
 	rf->num_words = words;
@@ -83,8 +86,8 @@ UpdateHashJoinBuildFiltersForChunk(ExecCtx &ctx,
 			const bool encoded = in.is_constant(slot) || in.has_any_dictionary_on_slot(slot);
 			const auto *vm = encoded ? nullptr : in.try_validity(slot);
 			const bool has_nulls = !encoded && (vm != nullptr && !vm->all_valid);
-			auto *words = DsaPointerIsValid(rf->words_dp)
-				? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
+			auto *words = ShmemPtrIsValid(rf->words_dp)
+				? static_cast<YaapAtomicU64 *>(YaapShmemGetAddress(ctx.dsa, rf->words_dp))
 				: nullptr;
 			const uint32_t wmask = rf->word_mask;
 			auto &lrfs = local.rf_states[rfi];
@@ -100,8 +103,8 @@ UpdateHashJoinBuildFiltersForChunk(ExecCtx &ctx,
 					const uint64_t h = RuntimeFilterHashKey(v);
 					const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
 					const uint64_t mask = RuntimeFilterWordMask(h);
-					if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
-						(void) pg_atomic_fetch_or_u64(&words[idx], mask);
+					if ((YaapAtomicRead(&words[idx]) & mask) != mask)
+						(void) YaapAtomicFetchOr(&words[idx], mask);
 				}
 			};
 			auto insert_rf_col = [&](const auto *vals, auto &&getter) {
@@ -207,13 +210,13 @@ PublishHashJoinLocalRuntimeFilters(HashJoinGlobalSinkState &global,
 		lrfs.published = true;
 		if (lrfs.rows == 0)
 			continue;
-		SpinLockAcquire(&rf->mutex);
+		YaapSpinLockAcquire(&rf->mutex);
 		if (lrfs.min_val < rf->min_val)
 			rf->min_val = lrfs.min_val;
 		if (lrfs.max_val > rf->max_val)
 			rf->max_val = lrfs.max_val;
 		rf->total_rows += lrfs.rows;
-		SpinLockRelease(&rf->mutex);
+		YaapSpinLockRelease(&rf->mutex);
 	}
 }
 
@@ -228,13 +231,13 @@ PublishHashJoinLocalKeyRange(HashJoinGlobalSinkState &global,
 	local.key_range_published = true;
 	if (local.local_non_null_key_rows == 0)
 		return;
-	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+	YaapRwLockAcquire(&global.payload->mutex, YaapRwLockMode::EXCLUSIVE);
 	if (local.local_key_min < global.payload->build_key_min)
 		global.payload->build_key_min = local.local_key_min;
 	if (local.local_key_max > global.payload->build_key_max)
 		global.payload->build_key_max = local.local_key_max;
 	global.payload->build_non_null_key_rows += local.local_non_null_key_rows;
-	LWLockRelease(&global.payload->mutex);
+	YaapRwLockRelease(&global.payload->mutex);
 }
 
 void

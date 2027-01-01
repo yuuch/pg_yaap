@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/exec_host_runtime.hpp"
+
 /*
  * operators/sort_window/window_partition.hpp
  *
@@ -7,10 +9,6 @@
  * collation-aware row/column comparisons, and typed row accessors for Window
  * execution.
  */
-
-extern "C" {
-#include "postgres.h"
-}
 
 #include <algorithm>
 #include <cmath>
@@ -20,7 +18,6 @@ extern "C" {
 #include "common/exec_host_ops.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "operators/sort_window/exec_window.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "types/temporal_compare.hpp"
 #include "types/varnumeric_compare.hpp"
@@ -28,17 +25,17 @@ extern "C" {
 namespace pg_yaap::pipeline::window_detail {
 
 struct WindowChainNode {
-	dsa_pointer data_desc;
-	dsa_pointer next;
+	YaapShmemPtr data_desc;
+	YaapShmemPtr next;
 };
 
 inline buffer::YaapBufferSharedState *
 ResolveWindowBufferState(const ExecCtx &ctx)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->buffer_state_root))
+	if (ctx.control == nullptr || !ShmemPtrIsValid(ctx.control->buffer_state_root))
 		return nullptr;
 	return static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+		YaapShmemGetAddress(ctx.dsa, ctx.control->buffer_state_root));
 }
 
 uint64_t HashChunkPartitionKeys(const TupleDataLayout *layout,
@@ -57,7 +54,7 @@ uint64_t HashTdcRowPartitionKeys(const TupleDataLayout *layout,
 void RepartitionOversizedWindowBucket(ExecCtx &ctx,
                                       const WindowGlobalSourceState &global,
                                       WindowLocalSourceState &local,
-                                      const PgVector<std::pair<dsa_pointer, dsa_pointer>> &input_chains,
+                                      const PgVector<std::pair<YaapShmemPtr, YaapShmemPtr>> &input_chains,
                                       uint32_t rehash_depth,
                                       PgVector<WindowPendingSubPart> &out_sub_parts);
 
@@ -65,7 +62,7 @@ buffer::YaapSpillStore *EnsureWindowSpillStore(ExecCtx &ctx,
                                                std::optional<buffer::YaapSpillStore> &slot);
 
 void AcquireWindowSegmentRead(ExecCtx &ctx,
-                              dsa_pointer arena_dp,
+                              YaapShmemPtr arena_dp,
                               buffer::YaapSharedSegmentDesc *segment,
                               buffer::YaapSharedSegmentReadLease *lease,
                               buffer::YaapSpillStore *shared_spill = nullptr);
@@ -74,7 +71,7 @@ void EnsureWindowWriterInitialized(ExecCtx &ctx,
                                    const WindowGlobalSinkState &global,
                                    WindowLocalSinkState &local,
                                    uint32_t part,
-                                   dsa_pointer arena_dp,
+                                   YaapShmemPtr arena_dp,
                                    uint32_t first_row_heap = 0);
 
 void AcquireWindowTdcAppendSlot(ExecCtx &ctx,

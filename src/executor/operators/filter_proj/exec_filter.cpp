@@ -1,9 +1,5 @@
+#include "common/exec_host_runtime.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
-
-extern "C" {
-#include "postgres.h"
-#include "utils/memutils.h"
-}
 
 #include <cstring>
 
@@ -13,7 +9,7 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 ExecFilter::GetOperatorState(ExecCtx &ctx)
 {
-	MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	YaapMemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : YaapCurrentMemoryContext();
 	auto st = MakePgUnique<FilterOperatorState>(parent);
 	st->eval_state.Init(parent, program_);
 	return st;

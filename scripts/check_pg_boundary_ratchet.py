@@ -55,6 +55,11 @@ OPAQUE_VOID_SCAN_DIRS = [
     "src/core/expression",
     "src/optimizer",
     "src/executor/compiler",
+    "src/executor/operators/source",
+    "src/executor/operators/filter_proj",
+    "src/executor/operators/join",
+    "src/executor/operators/aggregate",
+    "src/executor/operators/sort_window",
     "src/executor/runtime/plan",
 ]
 
@@ -65,6 +70,11 @@ STANDALONE_NO_EXTERN_C_DIRS = [
     "src/executor/buffer_manager",
     "src/executor/row_store",
     "src/executor/compiler",
+    "src/executor/operators/source",
+    "src/executor/operators/filter_proj",
+    "src/executor/operators/join",
+    "src/executor/operators/aggregate",
+    "src/executor/operators/sort_window",
     "src/executor/runtime/plan",
 ]
 
@@ -468,6 +478,8 @@ STANDALONE_ARCHIVE_SPECS = [
     ("libyaap_executor_compiler.a", "libyaap_executor_compiler.a", True),
     ("libyaap_executor_storage.a", "libyaap_executor_storage.a", True),
     ("libyaap_executor_storage_hot.a", "libyaap_executor_storage_hot.a", True),
+    ("libyaap_executor_operators.a", "libyaap_executor_operators.a", True),
+    ("libyaap_executor_operators_hot.a", "libyaap_executor_operators_hot.a", True),
     ("libyaap_llvmjit.a", "libyaap_llvmjit.a", False),
 ]
 
