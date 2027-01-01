@@ -1134,8 +1134,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 			{
 				if (fn->bound_fn.provider == FunctionProviderKind::HOST_ADAPTER &&
 					fn->bound_fn.properties.leakproof &&
-					!fn->bound_fn.properties.can_throw_on_active_row &&
-					!BoundFuncValidatesConstArgsOnNull(fn->bound_fn))
+					!fn->bound_fn.properties.can_throw_on_active_row)
 				{
 					for (const auto &ch : fn->children)
 						if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))

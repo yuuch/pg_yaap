@@ -2183,25 +2183,7 @@ TestSqlsmithRun52729176724Remediation()
 		return g;
 	};
 
-	struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
-		std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
-			const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
-			const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
-		bool HostFuncValidatesConstArgsOnNull(
-			const uint8_t *payload, uint32_t len) const noexcept override
-		{
-			return payload != nullptr && len > 0 && payload[0] != 0;
-		}
-	};
-	const MockProsupportBridge mock_bridge;
-	const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
-	yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
-	struct BridgeRestore {
-		const yaap::core::HostRuntimeBridge *prev;
-		~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
-	} restore_bridge{prev_bridge};
-
-	auto make_host_bool_fn = [](const char *name, bool can_throw, bool validates_const_on_null, bool leakproof = false) {
+	auto make_host_bool_fn = [](const char *name, bool can_throw, bool leakproof = false) {
 		BoundFunction bf{};
 		bf.provider = FunctionProviderKind::HOST_ADAPTER;
 		bf.native_kernel_id = NativeKernelId::kNone;
@@ -2213,31 +2195,27 @@ TestSqlsmithRun52729176724Remediation()
 		bf.properties.default_null_behavior = true;
 		bf.properties.can_throw_on_active_row = can_throw;
 		bf.properties.leakproof = leakproof;
-		if (validates_const_on_null)
-			bf.host_payload = {1};
 		return bf;
 	};
 
 	/* 1. IsGuaranteedNonThrowingExpr respects explicitly leakproof non-throwing
 	 *    HOST_ADAPTER functions (e.g. PG *_cmp_timestamptz) while failing closed on
-	 *    default-initialized, throwing, or prosupport-validated host functions. */
+	 *    default-initialized or throwing host functions. */
 	{
-		auto mk_call = [&](bool can_throw, bool validates_null, bool leakproof) {
+		auto mk_call = [&](bool can_throw, bool leakproof) {
 			auto fn = std::make_unique<BoundFunctionExpression>(
-				"host_cmp", make_host_bool_fn("host_cmp", can_throw, validates_null, leakproof), LogicalType::Boolean());
+				"host_cmp", make_host_bool_fn("host_cmp", can_throw, leakproof), LogicalType::Boolean());
 			fn->children.push_back(std::make_unique<BoundColumnRefExpression>(
 				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "t", "c0", LogicalType::Varchar()));
 			fn->children.push_back(std::make_unique<BoundConstantExpression>(Value::Varchar("x")));
 			return fn;
 		};
-		auto safe_call = mk_call(false, false, true);
-		auto default_non_leakproof = mk_call(false, false, false);
-		auto throwing_call = mk_call(true, false, true);
-		auto prosupport_call = mk_call(false, true, true);
+		auto safe_call = mk_call(false, true);
+		auto default_non_leakproof = mk_call(false, false);
+		auto throwing_call = mk_call(true, true);
 		assert(IsGuaranteedNonThrowingExpr(safe_call.get(), true, false));
 		assert(!IsGuaranteedNonThrowingExpr(default_non_leakproof.get(), true, false));
 		assert(!IsGuaranteedNonThrowingExpr(throwing_call.get(), true, false));
-		assert(!IsGuaranteedNonThrowingExpr(prosupport_call.get(), true, false));
 
 		auto case_expr = std::make_unique<BoundCaseExpression>(LogicalType::Integer());
 		case_expr->case_checks.push_back(CaseCheck{
@@ -2815,27 +2793,9 @@ TestPr323ThinQueryBinderReviewFixes()
 	/* 7. PropagateEmptySubtreesIfSafe empties uncorrelated JOIN_SEMI and JOIN_SINGLE
 	 *    inner subtrees (and enclosing LogicalFilter predicates) when the outer side is
 	 *    statically empty and guaranteed non-throwing (e.g. NOT NULL `id IS NULL` or
-	 *    self-comparison contradiction `id < id`), eliminating dead prosupport/throwing
-	 *    expressions before post-optimization PlanCapabilityValidator runs. */
+	 *    self-comparison contradiction `id < id`), eliminating dead throwing
+	 *    expressions cleanly. */
 	{
-		struct MockProsupportBridge final : yaap::core::HostRuntimeBridge {
-			std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
-				const uint8_t *, uint32_t, const yaap::core::FunctionSignature &,
-				const yaap::core::FunctionProperties &, void *) const override { return nullptr; }
-			bool HostFuncValidatesConstArgsOnNull(
-				const uint8_t *payload, uint32_t len) const noexcept override
-			{
-				return payload != nullptr && len > 0 && payload[0] != 0;
-			}
-		};
-		const MockProsupportBridge mock_bridge;
-		const yaap::core::HostRuntimeBridge *prev_bridge = yaap::core::GetHostRuntimeBridge();
-		yaap::core::RegisterHostRuntimeBridge(&mock_bridge);
-		struct BridgeRestore {
-			const yaap::core::HostRuntimeBridge *prev;
-			~BridgeRestore() { yaap::core::RegisterHostRuntimeBridge(prev); }
-		} restore_bridge{prev_bridge};
-
 		BoundFunction bad_interval_fn{};
 		bad_interval_fn.provider = FunctionProviderKind::HOST_ADAPTER;
 		bad_interval_fn.host_payload = {0x02};

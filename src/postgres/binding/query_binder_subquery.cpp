@@ -581,18 +581,17 @@ ContainsUnmaterializedAggOrWindow(const yaap::Expression *expr)
 }
 
 static bool
-IsStrictNonValidatingCast(const yaap::BoundCastExpression *cast) noexcept
+IsStrictCast(const yaap::BoundCastExpression *cast) noexcept
 {
 	if (!cast || cast->try_cast) return false;
 	if (!cast->bound_fn.IsValid()) return true;
-	const bool is_strict = cast->bound_fn.IsNative()
+	return cast->bound_fn.IsNative()
 		? !yaap::core::IsNativeNonStrictKernel(cast->bound_fn.native_kernel_id, cast->bound_fn.bind_data)
 		: cast->bound_fn.properties.default_null_behavior;
-	return is_strict && !yaap::core::BoundFuncValidatesConstArgsOnNull(cast->bound_fn);
 }
 
 static bool
-IsStrictNonValidatingFunction(const yaap::BoundFunctionExpression *fn) noexcept
+IsStrictNonVolatileFunction(const yaap::BoundFunctionExpression *fn) noexcept
 {
 	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr ||
 		!fn->bound_fn.IsValid() || fn->function_name.rfind("__", 0) == 0)
@@ -602,7 +601,7 @@ IsStrictNonValidatingFunction(const yaap::BoundFunctionExpression *fn) noexcept
 		: fn->bound_fn.properties.default_null_behavior;
 	const bool non_volatile = fn->bound_fn.properties.deterministic ||
 		(fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepSessionGuc) != 0;
-	return is_strict && non_volatile && !yaap::core::BoundFuncValidatesConstArgsOnNull(fn->bound_fn);
+	return is_strict && non_volatile;
 }
 
 static bool
@@ -664,13 +663,13 @@ IsGuaranteedZeroColNullExpr(const yaap::Expression *e, int depth = 0) noexcept
 		case yaap::ExpressionType::BOUND_CAST:
 		{
 			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-			return IsStrictNonValidatingCast(cast) &&
+			return IsStrictCast(cast) &&
 				   IsGuaranteedZeroColNullExpr(cast->child.get(), depth + 1);
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-			if (!IsStrictNonValidatingFunction(fn) || fn->children.empty()) return false;
+			if (!IsStrictNonVolatileFunction(fn) || fn->children.empty()) return false;
 			bool any_null_child = false;
 			for (const auto &ch : fn->children)
 			{
@@ -758,10 +757,10 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				return promoted;
 			}
 
-			const bool strict_non_val_fn = IsStrictNonValidatingFunction(fn);
+			const bool strict_non_vol_fn = IsStrictNonVolatileFunction(fn);
 			for (size_t i = 0; i < fn->children.size(); ++i)
 			{
-				if (strict_non_val_fn && ExpressionContainsSubquery(fn->children[i].get()))
+				if (strict_non_vol_fn && ExpressionContainsSubquery(fn->children[i].get()))
 				{
 					std::unique_ptr<yaap::Expression> child_guard =
 						active_guard ? active_guard->Copy() : nullptr;

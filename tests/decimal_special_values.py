@@ -929,10 +929,10 @@ def main():
            f"coalesce(trim_scale('NaN'::numeric), u) "
            f"from {fd} order by id")
 
-    # Regression: bare NUMERIC columns analyzed with trailing-zero dscale > 18
-    # (e.g., PostgreSQL numeric_div producing dscale=20 for -0.63000000000000000000)
-    # must stay on YAAP in bounded mode, while genuinely >18 significant fractional
-    # digits must still fall back to PostgreSQL.
+    # Bare NUMERIC admission is deterministic from column type + pg_yaap.numeric_mode
+    # without inspecting pg_statistic / ANALYZE samples: bounded mode maps bare
+    # NUMERIC to DECIMAL(18, 3) regardless of ANALYZE, while strict mode falls
+    # back to PostgreSQL for exact arbitrary-precision evaluation.
     tz = f'{SCHEMA}.bare_dscale20_zeros'
     sig = f'{SCHEMA}.bare_dscale20_sig'
     checked_sql(
@@ -954,14 +954,12 @@ def main():
     assert tz_stats_scale > 18, f'Expected trailing-zero dscale > 18 in pg_stats, got {tz_stats_scale}'
     parity('analyzed bare numeric with trailing-zero dscale=20 stays on YAAP',
            f"select count(*), min(v), max(v), sum(v) from {tz} where v <> 'NaN'")
-    parity('analyzed bare numeric with >18 significant fractional digits falls back to PG',
-           f"select count(*), min(v), max(v) from {sig}", any_planner=True)
-    CHECKS += 1
-    if yaap_plans(f"select count(*), min(v), max(v) from {sig}", 1):
-        report('analyzed bare numeric with >18 significant fractional digits rejected by YAAP',
-               False, 'expected fallback to PostgreSQL for >18 significant fractional digits')
-    else:
-        report('analyzed bare numeric with >18 significant fractional digits rejected by YAAP', True)
+    yaap_only('analyzed bare numeric with >18 fractional digits uses DECIMAL(18,3) on YAAP in bounded mode',
+              f"select count(*), min(v), max(v), sum(v) from {sig}",
+              '200\t0.123\t0.123\t24.600\n')
+    strict_extra = "SET pg_yaap.numeric_mode = 'strict';\n"
+    parity('analyzed bare numeric with >18 fractional digits preserves exact scale on YAAP in strict mode',
+           f"select count(*), min(v), max(v), sum(v), scale(min(v)) from {sig}", extra=strict_extra)
 
     print(f'\nchecks={CHECKS} pass={PASS} fail={len(FAILURES)}')
     if FAILURES:

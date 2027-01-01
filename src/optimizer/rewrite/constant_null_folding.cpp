@@ -33,47 +33,6 @@ IsNonVolatileFunction(const BoundFunctionExpression *fn)
 }
 
 bool
-MayValidateConstArgOnNull(const BoundFunctionExpression *fn)
-{
-	if (!fn || !fn->bound_fn.IsValid() || !core::BoundFuncValidatesConstArgsOnNull(fn->bound_fn))
-		return false;
-	auto unwrap_const = [](const Expression *e) -> const BoundConstantExpression * {
-		while (e && e->type == ExpressionType::BOUND_CAST)
-		{
-			const auto &cast = static_cast<const BoundCastExpression &>(*e);
-			if (cast.bound_fn.IsNative() &&
-				(cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret ||
-				 (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastIntToInt &&
-				  cast.child &&
-				  cast.child->return_type.StoragePhysicalType() <=
-					  cast.return_type.StoragePhysicalType())))
-			{
-				e = cast.child.get();
-			}
-			else
-			{
-				break;
-			}
-		}
-		if (e && e->type == ExpressionType::BOUND_CONSTANT)
-			return static_cast<const BoundConstantExpression *>(e);
-		return nullptr;
-	};
-	for (const auto &ch : fn->children)
-	{
-		const auto *c = unwrap_const(ch.get());
-		if (!c)
-			continue;
-		if (!c->IsNull() &&
-			(c->return_type.IsIntegral() || c->return_type.id == core::LogicalTypeId::BOOLEAN))
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-bool
 IsPureFoldableExpr(const Expression *expr)
 {
 	if (!expr)
@@ -110,7 +69,7 @@ IsPureFoldableExpr(const Expression *expr)
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->winref != 0 || fn->filter_expr != nullptr)
 				return false;
-			if (MayValidateConstArgOnNull(fn) || !IsNonVolatileFunction(fn))
+			if (!IsNonVolatileFunction(fn))
 				return false;
 			for (const auto &ch : fn->children)
 			{
@@ -139,12 +98,12 @@ IsStrictFoldableFunction(const BoundFunctionExpression *fn)
 	if (IsFunctionNonStrict(fn))
 		return false;
 	if (IsStrictComparisonName(fn->function_name))
-		return IsNonVolatileFunction(fn) && !MayValidateConstArgOnNull(fn);
+		return IsNonVolatileFunction(fn);
 	if (!fn->return_type.IsValid())
 		return false;
 	if (fn->bound_fn.IsValid())
 	{
-		return IsNonVolatileFunction(fn) && !MayValidateConstArgOnNull(fn);
+		return IsNonVolatileFunction(fn);
 	}
 	const std::string &n = fn->function_name;
 	return n == "+" || n == "-" || n == "*" || n == "/" || n == "%" ||
@@ -203,8 +162,6 @@ bool
 CanFoldConstantFunction(const BoundFunctionExpression *fn) noexcept
 {
 	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr || !fn->return_type.IsValid())
-		return false;
-	if (MayValidateConstArgOnNull(fn))
 		return false;
 	for (const auto &ch : fn->children)
 	{

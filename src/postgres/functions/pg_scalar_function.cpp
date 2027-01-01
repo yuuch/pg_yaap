@@ -958,17 +958,6 @@ PgHostRuntimeBridge::CompareTextCollation(const char *a,
 }
 
 bool
-PgHostRuntimeBridge::HostFuncValidatesConstArgsOnNull(const uint8_t *host_payload,
-													  uint32_t host_payload_len) const noexcept
-{
-	if (!IsPgScalarFuncPayload(host_payload, host_payload_len))
-		return false;
-	PgFuncBindingPayload payload{};
-	std::memcpy(&payload, host_payload, sizeof(payload));
-	return payload.has_pg_prosupport != 0;
-}
-
-bool
 PgHostRuntimeBridge::RunSandboxedConstantEval(
 	const std::function<bool(void *bind_memory_ctx, void *scratch_memory_ctx)> &fn,
 	bool *out_numeric_overflow) const

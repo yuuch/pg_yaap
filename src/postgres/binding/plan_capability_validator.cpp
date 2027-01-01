@@ -12,7 +12,6 @@ extern "C" {
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
 #include "postgres/functions/function_binder.hpp"
-#include "postgres/functions/prosupport_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 
@@ -31,84 +30,6 @@ inline CapabilityValidationResult
 Reject(std::string msg)
 {
 	return CapabilityValidationResult{false, std::move(msg)};
-}
-
-CapabilityValidationResult
-ValidateExprPgProsupport(const yaap::Expression *expr)
-{
-	if (expr == nullptr)
-		return {true, ""};
-	switch (expr->type)
-	{
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-			if (!VerifyBoundFuncProsupportSimplify(fn))
-				return Reject("PostgreSQL prosupport rejected constant arguments for: " + fn.function_name);
-			for (const auto &ch : fn.children)
-			{
-				auto r = ValidateExprPgProsupport(ch.get());
-				if (!r.supported)
-					return r;
-			}
-			return ValidateExprPgProsupport(fn.filter_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
-			for (const auto &ch : agg.children)
-			{
-				auto r = ValidateExprPgProsupport(ch.get());
-				if (!r.supported)
-					return r;
-			}
-			auto rf = ValidateExprPgProsupport(agg.filter_expr.get());
-			if (!rf.supported)
-				return rf;
-			for (const auto &ok : agg.order_by)
-			{
-				auto ro = ValidateExprPgProsupport(ok.expr.get());
-				if (!ro.supported)
-					return ro;
-			}
-			for (const auto &da : agg.direct_args)
-			{
-				auto rd = ValidateExprPgProsupport(da.get());
-				if (!rd.supported)
-					return rd;
-			}
-			return {true, ""};
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-		{
-			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression &>(*expr).children)
-			{
-				auto r = ValidateExprPgProsupport(ch.get());
-				if (!r.supported)
-					return r;
-			}
-			return {true, ""};
-		}
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
-			for (const auto &chk : c.case_checks)
-			{
-				auto rw = ValidateExprPgProsupport(chk.when_expr.get());
-				if (!rw.supported)
-					return rw;
-				auto rt = ValidateExprPgProsupport(chk.then_expr.get());
-				if (!rt.supported)
-					return rt;
-			}
-			return ValidateExprPgProsupport(c.else_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_CAST:
-			return ValidateExprPgProsupport(
-				static_cast<const yaap::BoundCastExpression &>(*expr).child.get());
-		default:
-			return {true, ""};
-	}
 }
 
 CapabilityValidationResult
@@ -176,12 +97,6 @@ ValidatePgTableScanCatalog(const yaap::PhysicalTableScan &scan)
 					if (kb.kind == yaap::IndexKeyBoundKind::IN_LIST &&
 					    !OidIsValid(static_cast<Oid>(hkb->array_type_oid)))
 						return Reject("index IN_LIST key bound missing array type OID");
-					for (const yaap::Expression *arg : kb.args)
-					{
-						auto ar = ValidateExprPgProsupport(arg);
-						if (!ar.supported)
-							return ar;
-					}
 				}
 			}
 			return {true, ""};
@@ -223,13 +138,6 @@ ValidatePgHostBindingsNode(const yaap::PhysicalOperator &op, const TypeRegistry 
 		}
 		return PgEdgeCodec::PgTypeOidForLogicalType(lt);
 	};
-
-	for (const auto &owned_expr : op.expression_storage)
-	{
-		auto er = ValidateExprPgProsupport(owned_expr.get());
-		if (!er.supported)
-			return er;
-	}
 
 	if (op.type == yaap::PhysicalOperatorType::TABLE_SCAN)
 	{

@@ -914,7 +914,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	const char propar = proc->proparallel;
 	const bool is_strict = proc->proisstrict;
 	const bool is_leakproof = proc->proleakproof;
-	const bool has_support = OidIsValid(proc->prosupport);
 	const Oid provariadic = proc->provariadic;
 	const int pronargs = proc->pronargs;
 	std::vector<Oid> proc_arg_oids(pronargs);
@@ -1006,7 +1005,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 	payload.fn_variadic = func_variadic ? 1 : 0;
 	payload.skip_acl_check = (force_cstring_return || skip_acl_check) ? 1 : 0;
-	payload.has_pg_prosupport = has_support ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
 	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
@@ -1027,7 +1025,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.properties.deterministic = (provol == PROVOLATILE_IMMUTABLE);
 	bf.properties.default_null_behavior = is_strict;
 	bf.properties.can_throw_on_active_row =
-		!(is_strict && !has_support && IsPgNonThrowingTemporalCmp(static_cast<Oid>(func_oid)));
+		!(is_strict && IsPgNonThrowingTemporalCmp(static_cast<Oid>(func_oid)));
 	bf.properties.leakproof = is_leakproof;
 	/* PostgreSQL parallel workers inherit the session execution environment. */
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;

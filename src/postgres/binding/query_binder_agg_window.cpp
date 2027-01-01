@@ -235,28 +235,20 @@ CollectWindowFuncsInNode(::Node *node,
 		std::rethrow_exception(ctx.cpp_exc);
 }
 
+}  // namespace
+
 bool
-ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
+QueryBinder::ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 {
-	if (!offset_node)
+	yaap::core::Value val;
+	if (!TryEvalImmutablePgConstExpr(offset_node, val) || val.IsNull() || !val.HasInt64())
 		return false;
-	ScopedScratchPgMemoryContext scratch("yaap_frame_offset_const");
-	::Node *folded = InvokePgKernelCall([&]() {
-		return PgEvalConstExprReadOnly(offset_node);
-	});
-	if (folded == nullptr || !IsA(folded, Const))
+	const LogicalTypeId tid = val.type().id;
+	if (tid != LogicalTypeId::SMALLINT &&
+		tid != LogicalTypeId::INTEGER &&
+		tid != LogicalTypeId::BIGINT)
 		return false;
-	auto *c = reinterpret_cast<Const *>(folded);
-	if (c->constisnull)
-		return false;
-	int64_t v = 0;
-	switch (c->consttype)
-	{
-		case INT2OID: v = DatumGetInt16(c->constvalue); break;
-		case INT4OID: v = DatumGetInt32(c->constvalue); break;
-		case INT8OID: v = DatumGetInt64(c->constvalue); break;
-		default:      return false;
-	}
+	const int64_t v = val.GetInt64();
 	if (v < 0)
 		return false;
 	out_val = v;
@@ -264,31 +256,30 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 }
 
 bool
-ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
+QueryBinder::ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 {
 	out = yaap::WindowRangeOffset{};
 	if (!offset_node)
 		return false;
 
-	ScopedScratchPgMemoryContext scratch("yaap_range_offset_const");
-	::Node *folded = InvokePgKernelCall([&]() {
-		return PgEvalConstExprReadOnly(offset_node);
-	});
-	if (folded == nullptr || !IsA(folded, Const))
+	yaap::core::Value val;
+	if (!TryEvalImmutablePgConstExpr(offset_node, val))
 		return false;
-
-	auto *c = reinterpret_cast<Const *>(folded);
-	if (c->constisnull)
+	if (val.IsNull())
 	{
 		out.is_null = true;
 		return false;
 	}
 
-	switch (c->consttype)
+	switch (val.type().id)
 	{
-		case INT2OID:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
 		{
-			const int64_t v = DatumGetInt16(c->constvalue);
+			if (!val.HasInt64())
+				return false;
+			const int64_t v = val.GetInt64();
 			if (v < 0)
 			{
 				out.is_negative = true;
@@ -298,36 +289,14 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 			out.i64_val = v;
 			return true;
 		}
-		case INT4OID:
+		case LogicalTypeId::REAL:
+		case LogicalTypeId::DOUBLE:
 		{
-			const int64_t v = DatumGetInt32(c->constvalue);
-			if (v < 0)
-			{
-				out.is_negative = true;
+			if (!val.HasFloat64())
 				return false;
-			}
-			out.kind = yaap::WindowRangeOffsetKind::INT64;
-			out.i64_val = v;
-			return true;
-		}
-		case INT8OID:
-		{
-			const int64_t v = DatumGetInt64(c->constvalue);
-			if (v < 0)
-			{
-				out.is_negative = true;
-				return false;
-			}
-			out.kind = yaap::WindowRangeOffsetKind::INT64;
-			out.i64_val = v;
-			return true;
-		}
-		case FLOAT4OID:
-		case FLOAT8OID:
-		{
-			const double v = (c->consttype == FLOAT4OID)
-				? static_cast<double>(DatumGetFloat4(c->constvalue))
-				: DatumGetFloat8(c->constvalue);
+			const double v = (val.type().id == LogicalTypeId::REAL)
+				? static_cast<double>(static_cast<float>(val.GetFloat64()))
+				: val.GetFloat64();
 			if (std::isnan(v))
 			{
 				out.is_nan = true;
@@ -344,19 +313,62 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 				out.inf_sign = 1;
 			return true;
 		}
-		case NUMERICOID:
+		case LogicalTypeId::DECIMAL:
 		{
-			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(c->constvalue));
-			if (raw_vl == nullptr)
+			const int8_t dscale = val.type().scale;
+			if (dscale < 0 || dscale > 18)
+				return false;
+			yaap::core::NumericWideInt cw = 0;
+			if (val.HasInt128())
+				cw = val.GetInt128();
+			else if (val.HasInt64())
+				cw = yaap::core::DecimalWiden(val.GetInt64());
+			else
+				return false;
+
+			if (yaap::core::IsDecimalSpecial(cw))
 			{
-				out.is_null = true;
+				const auto cls = yaap::core::DecimalClassify(cw);
+				if (cls == yaap::core::DecimalSpecial::kNaN)
+				{
+					out.is_nan = true;
+					return false;
+				}
+				if (cls == yaap::core::DecimalSpecial::kNegInf)
+				{
+					out.is_negative = true;
+					return false;
+				}
+				out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+				out.inf_sign = 1;
+				out.decimal_scale = 0;
+				return true;
+			}
+			if (!yaap::core::DecimalFitsBank128(cw))
+				return false;
+			if (cw < 0)
+			{
+				out.is_negative = true;
 				return false;
 			}
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
-				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(c->constvalue); })
-				: raw_vl;
-			ScopedPallocPtr<struct varlena> cleanup(packed_vl, raw_vl);
-
+			out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+			out.decimal_scale = dscale;
+			out.wide_val = cw;
+			return true;
+		}
+		case LogicalTypeId::VARNUMERIC:
+		{
+			if (!val.HasRawBytes())
+				return false;
+			const std::string &raw = val.GetRawBytes();
+			ScopedScratchPgMemoryContext scratch("yaap_range_varnum_offset");
+			struct varlena *packed_vl = InvokePgKernelCall([&]() {
+				auto *vl = static_cast<struct varlena *>(palloc(VARHDRSZ + raw.size()));
+				SET_VARSIZE(vl, static_cast<int32>(VARHDRSZ + raw.size()));
+				if (!raw.empty())
+					std::memcpy(VARDATA(vl), raw.data(), raw.size());
+				return vl;
+			});
 			if (PgNumericIsSpecial(packed_vl))
 			{
 				const int sign = PgNumericInfinitySign(packed_vl);
@@ -375,11 +387,9 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 				out.decimal_scale = 0;
 				return true;
 			}
-
 			const int dscale = PgNumericDscale(packed_vl);
 			if (dscale < 0 || dscale > 18)
 				return false;
-
 			yaap::core::NumericWideInt cw{};
 			if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed_vl), dscale, &cw) ||
 				!yaap::core::DecimalFitsBank128(cw))
@@ -394,13 +404,17 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 			out.wide_val = cw;
 			return true;
 		}
-		case INTERVALOID:
+		case LogicalTypeId::INTERVAL:
 		{
 			static_assert(sizeof(Interval) == 16);
+			if (!val.HasRawBytes() || val.GetRawBytes().size() != sizeof(Interval))
+				return false;
+			Interval iv{};
+			std::memcpy(&iv, val.GetRawBytes().data(), sizeof(Interval));
 			Interval zero_iv{};
 			const bool is_neg = InvokePgKernelCall([&]() {
 				return DatumGetBool(DirectFunctionCall2(
-					interval_lt, c->constvalue, IntervalPGetDatum(&zero_iv)));
+					interval_lt, IntervalPGetDatum(&iv), IntervalPGetDatum(&zero_iv)));
 			});
 			if (is_neg)
 			{
@@ -408,15 +422,13 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 				return false;
 			}
 			out.kind = yaap::WindowRangeOffsetKind::INTERVAL;
-			std::memcpy(out.interval_bytes, DatumGetIntervalP(c->constvalue), 16);
+			std::memcpy(out.interval_bytes, &iv, sizeof(Interval));
 			return true;
 		}
 		default:
 			return false;
 	}
 }
-
-}  // namespace
 
 namespace binder_detail {
 
