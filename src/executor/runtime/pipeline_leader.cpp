@@ -1128,6 +1128,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		DestroyRuntimeDsm(state);
 		state->plan_mode = PG_YAAP_PLAN_NONE;
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		return true;
 		});
 	}

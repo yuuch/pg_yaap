@@ -213,6 +213,8 @@ def verify_interrupt_hygiene(cluster: DisposablePGCluster, pg_bin: Path) -> None
     pq.PQconnectdb.restype = ctypes.c_void_p
     pq.PQstatus.argtypes = [ctypes.c_void_p]
     pq.PQstatus.restype = ctypes.c_int
+    pq.PQtransactionStatus.argtypes = [ctypes.c_void_p]
+    pq.PQtransactionStatus.restype = ctypes.c_int
     pq.PQexec.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     pq.PQexec.restype = ctypes.c_void_p
     pq.PQresultStatus.argtypes = [ctypes.c_void_p]
@@ -229,23 +231,66 @@ def verify_interrupt_hygiene(cluster: DisposablePGCluster, pg_bin: Path) -> None
         r = pq.PQexec(conn, b"SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force';")
         pq.PQclear(r)
 
-        heavy_q = (
+        # 1. Sweep across completion/cleanup boundaries on both fast Linux fork()
+        #    runners (~1-5ms) and macOS posix_spawn() hosts (~7-15ms) using an
+        #    implicit transaction block (`SET LOCAL statement_timeout = ...; SELECT ...`)
+        #    so statement_timeout applies strictly to the YAAP query and is always
+        #    disarmed and reset to 0 before the next command regardless of whether
+        #    the query timed out or completed just under the deadline.
+        boundary_queries = (
             "SELECT COUNT(*) FROM reg_t1 a, reg_t1 b, reg_t1 c, reg_t1 d, reg_t1 e, reg_t1 f "
-            "WHERE a.id + b.id + c.id + d.id + e.id + f.id > 0;"
+            "WHERE a.id + b.id + c.id + d.id + e.id + f.id > 0;",
+            "SELECT COUNT(*) FROM reg_t1 a, reg_t1 b, reg_t1 c, reg_t1 d, reg_t1 e, reg_t1 f, reg_t1 g "
+            "WHERE a.id + b.id + c.id + d.id + e.id + f.id + g.id > 0;",
+        )
+        for q_sql in boundary_queries:
+            for ms in (1, 2, 3, 4, 5, 6, 8, 10):
+                for _ in range(2):
+                    rq = pq.PQexec(
+                        conn,
+                        f"SET LOCAL statement_timeout = '{ms}ms'; {q_sql}".encode(),
+                    )
+                    pq.PQclear(rq)
+
+                    rf = pq.PQexec(conn, b"SELECT id FROM reg_t1 ORDER BY id;")
+                    stf = pq.PQresultStatus(rf)
+                    sqlstatef = pq.PQresultErrorField(rf, ord("C"))
+                    pq.PQclear(rf)
+                    if stf != 2:  # PGRES_TUPLES_OK
+                        raise AssertionError(
+                            f"[BUG-11] leaked interrupt into follow-up SELECT (sqlstate={sqlstatef})"
+                        )
+
+        # 2. Explicit BEGIN -> timed-out YAAP query (PQTRANS_INERROR, where PG
+        #    has already reverted SET LOCAL statement_timeout to 0) -> ROLLBACK -> SELECT.
+        #    Use a 10-way cross product (5^10 = 9,765,625 rows) so 1-3ms timeouts
+        #    deterministically abort the query instead of leaving an active 1ms
+        #    SET LOCAL statement_timeout armed on ROLLBACK itself.
+        long_q = (
+            "SELECT COUNT(*) FROM reg_t1 a, reg_t1 b, reg_t1 c, reg_t1 d, reg_t1 e, "
+            "reg_t1 f, reg_t1 g, reg_t1 h, reg_t1 i, reg_t1 j "
+            "WHERE a.id + b.id + c.id + d.id + e.id + f.id + g.id + h.id + i.id + j.id > 0;"
         ).encode()
 
-        for ms in (1, 2, 3, 4, 5, 6, 8, 10):
+        saw_aborted_tx = 0
+        for ms in (1, 2, 3):
             for _ in range(3):
                 r1 = pq.PQexec(conn, f"BEGIN; SET LOCAL statement_timeout = '{ms}ms';".encode())
                 pq.PQclear(r1)
-                r2 = pq.PQexec(conn, heavy_q)
+                r2 = pq.PQexec(conn, long_q)
                 pq.PQclear(r2)
+                tx_state = pq.PQtransactionStatus(conn)  # 3 == PQTRANS_INERROR
+                if tx_state == 3:
+                    saw_aborted_tx += 1
                 r3 = pq.PQexec(conn, b"ROLLBACK;")
                 st3 = pq.PQresultStatus(r3)
                 sqlstate3 = pq.PQresultErrorField(r3, ord("C"))
                 pq.PQclear(r3)
-                if st3 != 1:  # PGRES_COMMAND_OK
+                if tx_state == 3 and st3 != 1:  # PGRES_COMMAND_OK
                     raise AssertionError(f"[BUG-11] leaked interrupt into ROLLBACK (sqlstate={sqlstate3})")
+                elif st3 != 1:
+                    # Defensive recovery if a host completed 5^10 rows under 3ms and ROLLBACK hit the active SET LOCAL timer.
+                    pq.PQclear(pq.PQexec(conn, b"ROLLBACK;"))
 
                 r4 = pq.PQexec(conn, b"SELECT id FROM reg_t1 ORDER BY id;")
                 st4 = pq.PQresultStatus(r4)
@@ -253,6 +298,8 @@ def verify_interrupt_hygiene(cluster: DisposablePGCluster, pg_bin: Path) -> None
                 pq.PQclear(r4)
                 if st4 != 2:  # PGRES_TUPLES_OK
                     raise AssertionError(f"[BUG-11] leaked interrupt into follow-up SELECT (sqlstate={sqlstate4})")
+        if saw_aborted_tx == 0:
+            raise AssertionError("[BUG-11] long_q never triggered statement_timeout abort")
     finally:
         pq.PQfinish(conn)
 

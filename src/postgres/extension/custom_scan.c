@@ -204,6 +204,7 @@ yaap_materialize_query_to_tuplestore(YaapScanState *scan,
 		/* Release DSM/DSA shared memory immediately once tuples are buffered
 		 * in scan->store so incremental portals do not pin DSM across fetches. */
 		pg_yaap_delete_plan(state);
+		CHECK_FOR_INTERRUPTS();
 	}
 	PG_CATCH();
 	{
@@ -273,6 +274,7 @@ yaap_plan_exec_custom_scan(CustomScanState *node)
 			/* Release DSM/DSA shared memory immediately once streaming completes
 			 * so open cursors do not pin DSM across subsequent fetches. */
 			pg_yaap_delete_plan(state);
+			CHECK_FOR_INTERRUPTS();
 		}
 		PG_CATCH();
 		{
