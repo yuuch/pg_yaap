@@ -299,12 +299,12 @@ struct YaapTraceLocalState {
 };
 
 /*
- * Dual process-local pointers for zero-overhead gating:
+ * Dual thread-local pointers for zero-overhead gating:
  *   - g_yaap_trace_local:        non-null in BASIC and DETAIL modes.
  *   - g_yaap_trace_detail_local: non-null ONLY in DETAIL mode.
  */
-extern YaapTraceLocalState *g_yaap_trace_local;
-extern YaapTraceLocalState *g_yaap_trace_detail_local;
+extern thread_local YaapTraceLocalState *g_yaap_trace_local;
+extern thread_local YaapTraceLocalState *g_yaap_trace_detail_local;
 
 inline bool
 YaapTraceIsEnabled() noexcept

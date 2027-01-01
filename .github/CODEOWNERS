@@ -13,3 +13,4 @@
 /src/optimizer/partition_pruner.hpp             @yuuch
 /src/executor/common/exec_host_ops.hpp          @yuuch
 /src/executor/common/exec_host_runtime.hpp      @yuuch
+/src/executor/runtime/operator_factory.hpp      @yuuch
