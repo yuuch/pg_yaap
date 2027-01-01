@@ -15,13 +15,13 @@ pg_yaap 仍处于实验阶段，以单一源码树兼容 **PostgreSQL 15–19**�
 | **窗口函数** | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LAG`/`LEAD`、`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`、`NTILE`、`PERCENT_RANK`、`CUME_DIST` 及聚合窗口函数；`ROWS`、`RANGE`（含偏移与前向帧）与 `GROUPS` 帧；`EXCLUDE` 模式；窗口 `FILTER (WHERE ...)` |
 | **子句与表达式** | `DISTINCT`、`DISTINCT ON`、`ORDER BY`、`LIMIT`（含 `0`、`NULL`/`ALL`）、`OFFSET`、`FETCH FIRST ... WITH TIES`、`TABLESAMPLE SYSTEM \| BERNOULLI`（含常量 `REPEATABLE`）、`GREATEST`/`LEAST`、`SQLValueFunction`（如 `CURRENT_DATE`、`CURRENT_TIMESTAMP`）、`RowExpr`/`RowCompareExpr`、动态 `ArrayExpr` 与 `= ANY(array)` |
 | **表与存储** | PostgreSQL 原生堆表（顺序扫描、B-tree 索引扫描与位图堆扫描）、已填充的物化视图、声明式分区表与继承表（支持静态与动态分区裁剪及多分区并行扫描）、PostgreSQL 18+ `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
-| **数据类型与排序规则** | `bool`、`int2`/`int4`/`int8`/`oid`、`float4`/`float8`、`numeric`（精度最高 38 位、小数位 ≤ 18，支持 `NaN` 与 `±Infinity`）、`text`/`varchar`/`char(n)`（支持 `bpchar` 尾部空格语义及确定性排序规则下的 `MIN`/`MAX`/`ORDER BY`）、`date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`、`uuid`、`bytea`、枚举类型及一维数组 |
+| **数据类型与排序规则** | `bool`、`int2`/`int4`/`int8`/`oid`、`float4`/`float8`、`numeric`（`precision <= 38, 0 <= scale <= 18` 走定点 `DECIMAL`，`strict` 模式下任意精度走 `VARNUMERIC`，均支持 `NaN` 与 `±Infinity`）、`text`/`varchar`/`char(n)`（支持 `bpchar` 尾部空格语义及确定性排序规则下的 `MIN`/`MAX`/`ORDER BY`）、`date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`、`uuid`、`bytea`、枚举类型及一维数组 |
 
 ## 数值与执行说明
 
-- **有界 `NUMERIC` 精度与 `pg_yaap.numeric_mode`：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`（含 `NaN`、`Infinity` 和 `-Infinity`）。默认 `pg_yaap.numeric_mode = 'strict'` 下，无约束 `NUMERIC` 以及可能出现固定小数位截断或溢出的表达式仍走原生 PostgreSQL；显式设为 `'bounded'` 后，无约束 `NUMERIC` 会按 `(18, 3)` 处理并允许有界舍入。`precision <= 18` 在热路径用定标 `int64` 存储（算术溢出时自动升到 128 位），`SUM`/`AVG` 用 128 位累加器，19–38 位宽小数用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。
+- **`NUMERIC` 执行路径与 `pg_yaap.numeric_mode`：** 声明为 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`（含 `NaN`、`Infinity` 和 `-Infinity`）走定点 `DECIMAL` 快路径：`precision <= 18` 在热路径使用定标 `int64` 存储（支持内置 LLVM deform JIT，算术溢出时自动提升至 128 位），`SUM`/`AVG` 使用 128 位累加器，19–38 位宽小数使用 128 位存储（仅解释解码，不走 LLVM deform JIT）。默认 `pg_yaap.numeric_mode = 'strict'` 下，无约束 `NUMERIC`、超出 `(p <= 38, 0 <= s <= 18)` 的 `NUMERIC(p, s)`、`BIGINT` 的 `STDDEV_*`/`VAR_*`，以及无法在 128 位定点内证明精确无损的算术/除法，会在 YAAP 内自动绑定或提升为 `VARNUMERIC`（基于 PostgreSQL base-10000 变长载荷，原生支持比较、排序、哈希、分组与 Join，算术和聚合保持任意精度精确结果，但不享受定点数向量化与 deform JIT）。显式设为 `'bounded'` 后，无约束 `NUMERIC` 会按定点 `DECIMAL(18, 3)` 执行并允许有界舍入（`'bounded'` 模式下显式超出 `p <= 38, 0 <= s <= 18` 的 `NUMERIC(p, s)` 及无约束 generic 预编译参数仍走原生 PostgreSQL）。
 - **并行与串行阶段：** 会话 `TEMP TABLE` 自动退化为 leader 单进程执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。`ORDER BY` 的本地有序 Run 构建和 K-way Merge Path 归并均为并行，仅最终有序输出保持单流；无 `PARTITION BY` 但带 `ORDER BY` 的窗口会下推为并行排序后的流式窗口，两者都无的窗口则在单分区上串行执行。
-- **Join 枚举、游标与内存预算边界：** 基于代价的 Join 重排在关系数 `<= 24` 且连通子图对预算 `<= 10,000` 内使用精确 `DPhyp`，超出后切到贪心枚举。前向游标（`DECLARE ... CURSOR` / `FETCH n`）会在首次拉取时把完整结果物化到 `Tuplestore`（超出 `work_mem` 后落盘），不支持按批流式输出。`pg_yaap.memory_limit` 和 `pg_yaap.global_memory_limit` 仅统计共享算子载荷；进程私有 `MemoryContext` 与可选的 LLVM JIT 状态（另有 8 MiB 共享 `.o` 缓存环与 64 项 L1 缓存上限）不在该预算内。
+- **Join 枚举、游标与内存预算边界：** 基于代价的 Join 重排在关系数 `<= 24` 且连通子图对预算 `<= 10,000` 内使用精确 `DPhyp`，超出后切到贪心枚举。前向游标（`DECLARE ... CURSOR` / `FETCH n`）会在首次拉取时把完整结果物化到 `Tuplestore`（超出 `work_mem` 后落盘），不支持按批流式输出。`pg_yaap.memory_limit` 和 `pg_yaap.global_memory_limit` 仅统计共享算子载荷；进程私有 `MemoryContext` 与内置 LLVM JIT 状态（另有 8 MiB 共享 `.o` 缓存环与 64 项 L1 缓存上限）不在该预算内。
 - **`WITH RECURSIVE` 边界：** 支持 `UNION` 与 `UNION ALL` 递归 CTE；带 `SEARCH`/`CYCLE` 子句或引用外层 `LATERAL` 列的相关递归 CTE 仍走原生 PostgreSQL。
 - **覆盖范围：** 当前能力集中在分析查询，并未涵盖所有 PostgreSQL 扩展特性、冷门类型和用户自定义函数；上线前仍需结合实际业务验证 MVCC 快照、并发写入、权限与 worker 生命周期。
 
@@ -34,7 +34,7 @@ pg_yaap 仍处于实验阶段，以单一源码树兼容 **PostgreSQL 15–19**�
 - **非堆表与 MVCC 系统列：** 非堆表存储引擎（Table AM）、外部表（FDW）、未填充的物化视图、序列，以及 MVCC 系统列（`xmin`、`xmax`、`cmin`、`cmax`）。
 - **函数与表值函数（SRF）：** `VOLATILE` 与 `PARALLEL UNSAFE` / `PARALLEL RESTRICTED` 函数；通用集合返回函数（`SRF`、`FROM func(...)`、`LATERAL unnest(...)`）。
 - **特殊游标选项：** `SCROLL`、`NO SCROLL`、`INSENSITIVE`、`ASENSITIVE`、`WITH HOLD`、`BINARY`、`FAST_PLAN`，以及 `BACKWARD` / `REWIND` / `MARK-RESTORE` 扫描模式。
-- **超界类型、超大规模非内连接图与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale，以及默认 `pg_yaap.numeric_mode = 'strict'` 下的无约束 `NUMERIC`）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`、超过 63 个关系且包含非 `INNER` Join 的可重排连接图，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
+- **域类型、嵌套数组、超大规模非内连接图与排序规则：** 带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`、`pg_yaap.numeric_mode = 'bounded'` 下显式声明超出 `precision <= 38, 0 <= scale <= 18` 的 `NUMERIC(p, s)`（以及 `'bounded'` 模式下的无约束 `NUMERIC` generic 预编译参数和定点输出小数位超过 18 的 `DECIMAL` 乘法）、超过 63 个关系且包含非 `INNER` Join 的可重排连接图，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
 
 ## 查询接入与错误处理
 

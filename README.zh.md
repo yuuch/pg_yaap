@@ -147,7 +147,7 @@ SET pg_yaap.enabled = off; -- 切回原生 PostgreSQL
 | | 摘要 |
 |---|---|
 | ✅ **支持** | 全部 Join（含 `SEMI`/`ANTI`/`MARK`/`SINGLE`、范围连接）、`LATERAL`/相关子查询、递归与非递归 CTE、集合运算、`ROLLUP`/`CUBE`/`GROUPING SETS`、`DISTINCT`/有序集聚合、流式窗口（`ROWS`/`RANGE`/`GROUPS`）、`DISTINCT ON`、`TABLESAMPLE`、预编译语句、`EXPLAIN ANALYZE`、堆表/索引/位图扫描、已填充物化视图、分区/继承表与裁剪、PG 18+ 虚拟生成列、临时表、常见类型（numeric、确定性文本、日期时间、`uuid`、`bytea`、枚举、一维数组） |
-| ⚠️ **有限制** | `NUMERIC(p≤38, s≤18)` 含 `NaN`/`±Infinity`（默认 `strict` 拒绝无约束/易溢出表达式；`bounded` 按 `(18,3)` 处理；p>18 仅解释执行）、临时表仅 leader 单进程、前向游标首次拉取物化、`DPhyp` 超过 24 张表切贪心、递归 CTE 不支持 `SEARCH`/`CYCLE`、内存预算仅计共享算子载荷 |
+| ⚠️ **有限制** | `NUMERIC` 含 `NaN`/`±Infinity`（`p≤18` 走 64 位定点 + JIT，`p=19..38, s≤18` 走 128 位解释执行；默认 `strict` 下无约束/超宽/精确除法走任意精度 `VARNUMERIC`，`bounded` 下无约束 `NUMERIC` 按 `DECIMAL(18,3)` 定点加速）、临时表仅 leader 单进程、前向游标首次拉取物化、`DPhyp` 超过 24 张表切贪心、递归 CTE 不支持 `SEARCH`/`CYCLE`、内存预算仅计共享算子载荷 |
 | ❌ **走 PG** | DML（`INSERT`/`UPDATE`/`DELETE`/`MERGE`）、含查询 DDL/Utility、数据修改 CTE、`FOR UPDATE`/`SHARE`、RLS/`security_barrier` 视图、FDW/非堆表引擎、未填充物化视图、序列与 MVCC 系统列、`VOLATILE`/`PARALLEL UNSAFE`/SRF、`SCROLL`/`HOLD` 游标、带约束域、二维 `ARRAY_AGG`、非确定性 ICU 排序规则的哈希/分组/排序 |
 
 完整矩阵：[docs/compatibility.zh.md](docs/compatibility.zh.md)。
