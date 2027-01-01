@@ -1021,6 +1021,92 @@ TestOptimizerCorrectnessAuditFixes()
 		assert(outer_sum->bound_agg.Equals(
 			AggregateRegistry::Instance().Resolve("sum", {dec38_2}, false, dec38_2)));
 	}
+
+	/* 8. EagerAggregation skips selective INNER JOIN when FK n_distinct is PG-sample-saturated
+	 *    (TPC-H Q10 shape: filtered orders[573K/15M] INNER JOIN lineitem[15.2M], n_distinct=392K),
+	 *    while still pushing below unfiltered INNER JOIN (TPC-DS Q23 shape) and LEFT JOIN (Q13). */
+	{
+		struct Q10EagerStats final : yaap::StatsProvider {
+			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
+			{
+				const bool is_lineitem = (get.table_name == "lineitem_q10");
+				const size_t card = is_lineitem ? 60000000ULL : 15000000ULL;
+				out.cardinality = card;
+				for (size_t i = 0; i < get.output_names.size(); ++i)
+				{
+					yaap::ColumnStats cs{};
+					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+					cs.base_cardinality = card;
+					cs.base_table_index = get.table_index.index;
+					cs.SetHasCatalogStats();
+					const size_t ndv = is_lineitem ? 392722ULL : 15000000ULL;
+					cs.distinct.distinct_count = ndv;
+					cs.base_distinct_count = ndv;
+					cs.filtered_distinct_count = ndv;
+					cs.table_name = get.table_name;
+					cs.column_name = get.output_names[i];
+					out.column_stats[i] = cs;
+				}
+				return true;
+			}
+			double EstimateComparisonSelectivity(
+				const yaap::ColumnStats &col,
+				const yaap::BoundConstantExpression *,
+				const std::string &) const override
+			{
+				return (col.table_name == "orders_q10") ? 0.038 : 0.25;
+			}
+			double EstimateCombinedSelectivity(
+				const yaap::ColumnStats &, const std::vector<yaap::ColumnFilterConstraint> &) const override
+			{
+				return -1.0;
+			}
+		};
+
+		auto orders = make_get(1, "orders_q10", 2, 15000000);
+		orders->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+				"orders_q10", "c1", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+		auto lineitem = make_get(2, "lineitem_q10", 2, 60000000);
+		lineitem->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+				"lineitem_q10", "c1", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(2, "2"))));
+
+		auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		ij->conditions.push_back(make_native_eq(1, 0, 2, 0));
+		ij->children.push_back(std::move(orders));
+		ij->children.push_back(std::move(lineitem));
+
+		const auto sum_i64 = AggregateRegistry::Instance().Resolve(
+			"sum", {LogicalType::Integer()}, false, LogicalType::Bigint());
+		auto sum_expr = std::make_unique<yaap::BoundAggregateExpression>(
+			"sum", sum_i64, false, LogicalType::Bigint());
+		sum_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+			"lineitem_q10", "c1", LogicalType::Integer()));
+
+		auto agg = std::make_unique<yaap::LogicalAggregate>(yaap::TableIndex{3}, yaap::TableIndex{4});
+		agg->group_names = {"g"};
+		agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"orders_q10", "c1", LogicalType::Integer()));
+		agg->aggregate_names = {"s"};
+		agg->expressions.push_back(std::move(sum_expr));
+		agg->children.push_back(std::move(ij));
+
+		Q10EagerStats q10_stats;
+		yaap::EagerAggregation ea(&q10_stats);
+		auto out = ea.Optimize(std::move(agg));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+		assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(out->children[0]->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+	}
 }
 
 void

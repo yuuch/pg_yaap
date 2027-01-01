@@ -457,10 +457,12 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		return false;
 	if (cur == target)
 		return true;
+	if (IsSubtreeStaticallyEmpty(cur, /*check_contradictory_conjuncts=*/false))
+		return false;
 
-	auto is_safe_sibling = [&](const LogicalOperator *op) {
-		return op != nullptr &&
-			   DeriveCardinalityBounds(op).min_rows >= 1;
+	auto sibling_statically_empty = [](const LogicalOperator *op) noexcept {
+		return op == nullptr ||
+			   IsSubtreeStaticallyEmpty(op, /*check_contradictory_conjuncts=*/false);
 	};
 
 	switch (cur->type)
@@ -470,64 +472,98 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		case LogicalOperatorType::LOGICAL_DISTINCT:
 		case LogicalOperatorType::LOGICAL_ORDER:
 		case LogicalOperatorType::LOGICAL_WINDOW:
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			return cur->children.size() == 1 &&
 				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto *setop = static_cast<const LogicalSetOperation *>(cur);
-			if (setop->setop_type != SetOperationType::UNION || !setop->all)
+			if (cur->children.size() != 2)
 				return false;
-			for (const auto &ch : cur->children)
+			const bool in_left = IsAncestorOf(cur->children[0].get(), target);
+			const bool in_right = !in_left && IsAncestorOf(cur->children[1].get(), target);
+			if (!in_left && !in_right)
+				return false;
+			if (setop->setop_type == SetOperationType::INTERSECT)
 			{
-				if (IsAncestorOf(ch.get(), target))
-					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target);
+				const LogicalOperator *sib = in_left ? cur->children[1].get() : cur->children[0].get();
+				if (sibling_statically_empty(sib))
+					return false;
 			}
-			return false;
+			else if (setop->setop_type == SetOperationType::EXCEPT && in_right)
+			{
+				if (sibling_statically_empty(cur->children[0].get()))
+					return false;
+			}
+			return PathFromLcaIsUnconditionallyExecuted(
+				in_left ? cur->children[0].get() : cur->children[1].get(), target);
 		}
 		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 			if (cur->children.size() != 2)
 				return false;
 			if (IsAncestorOf(cur->children[0].get(), target))
 			{
-				return is_safe_sibling(cur->children[1].get()) &&
+				return !sibling_statically_empty(cur->children[1].get()) &&
 					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
 			}
 			if (IsAncestorOf(cur->children[1].get(), target))
 			{
-				return is_safe_sibling(cur->children[0].get()) &&
+				return !sibling_statically_empty(cur->children[0].get()) &&
 					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
 			}
 			return false;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 			const auto *join = static_cast<const LogicalComparisonJoin *>(cur);
-			if (join->IsCorrelated() || cur->children.size() != 2)
+			if (cur->children.size() != 2)
+				return false;
+			if (join->IsCorrelated())
+			{
+				/* Correlated joins (including decorrelated CASE/COALESCE-gated
+				 * subqueries) only evaluate RHS for surviving outer rows; never
+				 * hoist a throwing subplan out of a correlated RHS. */
+				return IsAncestorOf(cur->children[0].get(), target) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+			}
+			const bool in_left = IsAncestorOf(cur->children[0].get(), target);
+			const bool in_right = !in_left && IsAncestorOf(cur->children[1].get(), target);
+			if (!in_left && !in_right)
 				return false;
 			if (join->join_type == JOIN_INNER)
 			{
-				if (IsAncestorOf(cur->children[0].get(), target))
-				{
-					return is_safe_sibling(cur->children[1].get()) &&
-						   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
-				}
-				if (IsAncestorOf(cur->children[1].get(), target))
-				{
-					return is_safe_sibling(cur->children[0].get()) &&
-						   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
-				}
-				return false;
+				const LogicalOperator *sib = in_left ? cur->children[1].get() : cur->children[0].get();
+				return !sibling_statically_empty(sib) &&
+					   PathFromLcaIsUnconditionallyExecuted(
+						   in_left ? cur->children[0].get() : cur->children[1].get(), target);
+			}
+			if (join->join_type == JOIN_SEMI)
+			{
+				const LogicalOperator *sib = in_left ? cur->children[1].get() : cur->children[0].get();
+				return !sibling_statically_empty(sib) &&
+					   PathFromLcaIsUnconditionallyExecuted(
+						   in_left ? cur->children[0].get() : cur->children[1].get(), target);
 			}
 			if (join->join_type == JOIN_LEFT ||
-				join->join_type == JOIN_SEMI ||
 				join->join_type == JOIN_ANTI ||
 				join->join_type == JOIN_MARK ||
 				join->join_type == JOIN_SINGLE)
 			{
-				return IsAncestorOf(cur->children[0].get(), target) &&
-					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+				if (in_left)
+					return PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+				return !sibling_statically_empty(cur->children[0].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
 			}
 			if (join->join_type == JOIN_RIGHT)
 			{
-				return IsAncestorOf(cur->children[1].get(), target) &&
-					   PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
+				if (in_right)
+					return PathFromLcaIsUnconditionallyExecuted(cur->children[1].get(), target);
+				return !sibling_statically_empty(cur->children[1].get()) &&
+					   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+			}
+			if (join->join_type == JOIN_FULL)
+			{
+				return PathFromLcaIsUnconditionallyExecuted(
+					in_left ? cur->children[0].get() : cur->children[1].get(), target);
 			}
 			return false;
 		}
@@ -539,6 +575,14 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 				if (IsAncestorOf(ch.get(), target))
 					return PathFromLcaIsUnconditionallyExecuted(ch.get(), target);
 			}
+			return false;
+		case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+			if (cur->children.size() != 3)
+				return false;
+			if (IsAncestorOf(cur->children[0].get(), target))
+				return PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+			if (IsAncestorOf(cur->children[2].get(), target))
+				return PathFromLcaIsUnconditionallyExecuted(cur->children[2].get(), target);
 			return false;
 		default:
 			return false;

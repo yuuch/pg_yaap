@@ -1432,11 +1432,13 @@ TestOptimizerAuditReviews1And2Remediation()
 			   static_cast<const yaap::LogicalComparisonJoin *>(out->children[0].get())->join_type ==
 				   yaap::JOIN_INNER);
 
-		/* (b) CSE shares non-throwing agg subtrees freely while refusing to hoist
-		 *     throwing subtrees out of a potentially empty CROSS_PRODUCT sibling. */
+		/* (b) CSE shares both non-throwing and throwing agg subtrees across uncorrelated
+		 *     non-statically-empty CROSS_PRODUCT siblings (matching DuckDB and Invariant #8),
+		 *     while refusing to hoist throwing subtrees out of statically empty (Filter(false))
+		 *     siblings or correlated (CASE-gated) join RHS branches. */
 		const auto cnt_fn = AggregateRegistry::Instance().Resolve(
 			"count", {}, true, LogicalType::Bigint());
-		auto build_gated_agg_branch = [&](size_t base_tid, bool throwing_group) {
+		auto build_gated_agg_branch = [&](size_t base_tid, bool throwing_group, bool statically_empty_sib) {
 			auto g = make_int_get(base_tid, "big_tbl", 5000, /*ncols=*/1);
 			g->relid = 9988u;
 			auto agg = std::make_unique<yaap::LogicalAggregate>(
@@ -1465,8 +1467,12 @@ TestOptimizerAuditReviews1And2Remediation()
 			agg->children.push_back(std::move(g));
 
 			auto cond_sibling = make_int_get(base_tid + 4, "cond_gate", 1, /*ncols=*/1);
+			if (statically_empty_sib) {
+				cond_sibling->filters.push_back(
+					std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
+			}
 			auto gated_cp = std::make_unique<yaap::LogicalCrossProduct>();
-			gated_cp->estimated_cardinality = 100;
+			gated_cp->estimated_cardinality = statically_empty_sib ? 0 : 100;
 			gated_cp->children.push_back(std::move(agg));
 			gated_cp->children.push_back(std::move(cond_sibling));
 			auto gate_proj = std::make_unique<yaap::LogicalProjection>(
@@ -1475,7 +1481,7 @@ TestOptimizerAuditReviews1And2Remediation()
 			gate_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 				yaap::ColumnBinding{yaap::TableIndex{base_tid + 1}, yaap::ProjectionIndex{0}},
 				"grp", "c0", LogicalType::Integer()));
-			gate_proj->estimated_cardinality = 100;
+			gate_proj->estimated_cardinality = statically_empty_sib ? 0 : 100;
 			gate_proj->children.push_back(std::move(gated_cp));
 			return gate_proj;
 		};
@@ -1485,8 +1491,8 @@ TestOptimizerAuditReviews1And2Remediation()
 				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
 			u_safe->output_names = {"c0"};
 			u_safe->output_types = {LogicalType::Integer()};
-			u_safe->children.push_back(build_gated_agg_branch(100, false));
-			u_safe->children.push_back(build_gated_agg_branch(110, false));
+			u_safe->children.push_back(build_gated_agg_branch(100, false, false));
+			u_safe->children.push_back(build_gated_agg_branch(110, false, false));
 			size_t cse_next_tid = 130;
 			yaap::CommonSubplanElimination cse(&cse_next_tid);
 			auto cse_safe = cse.Optimize(std::move(u_safe));
@@ -1498,13 +1504,26 @@ TestOptimizerAuditReviews1And2Remediation()
 				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
 			u_throw->output_names = {"c0"};
 			u_throw->output_types = {LogicalType::Integer()};
-			u_throw->children.push_back(build_gated_agg_branch(100, true));
-			u_throw->children.push_back(build_gated_agg_branch(110, true));
+			u_throw->children.push_back(build_gated_agg_branch(100, true, false));
+			u_throw->children.push_back(build_gated_agg_branch(110, true, false));
 			size_t cse_next_tid = 130;
 			yaap::CommonSubplanElimination cse(&cse_next_tid);
 			auto cse_out = cse.Optimize(std::move(u_throw));
 			assert(cse_out != nullptr);
-			assert(cse_out->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+			assert(cse_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+		}
+		{
+			auto u_dead_throw = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_dead_throw->output_names = {"c0"};
+			u_dead_throw->output_types = {LogicalType::Integer()};
+			u_dead_throw->children.push_back(build_gated_agg_branch(100, true, true));
+			u_dead_throw->children.push_back(build_gated_agg_branch(110, true, true));
+			size_t cse_next_tid = 130;
+			yaap::CommonSubplanElimination cse(&cse_next_tid);
+			auto cse_dead = cse.Optimize(std::move(u_dead_throw));
+			assert(cse_dead != nullptr);
+			assert(cse_dead->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
 		}
 
 		/* (c) Out-of-scope CTE_SCAN & unbound DELIM_SCAN rejected by ValidatePhysicalPlanBindings */
