@@ -457,7 +457,7 @@ pg_yaap_register_gucs(void)
 							NULL);
 
 	DefineCustomEnumVariable("pg_yaap.numeric_mode",
-							 "NUMERIC precision compatibility policy ('strict' falls back to PostgreSQL when exact arbitrary-precision semantics cannot be proven; 'bounded' enables fixed-point DECIMAL acceleration on unconstrained NUMERIC).",
+							 "NUMERIC precision compatibility policy ('strict' preserves exact arbitrary-precision semantics via VARNUMERIC when fixed-point DECIMAL cannot prove exactness; 'bounded' maps unconstrained NUMERIC to fixed-point DECIMAL(18, 3)).",
 							 NULL,
 							 &pg_yaap_numeric_mode,
 							 YAAP_NUMERIC_STRICT,
