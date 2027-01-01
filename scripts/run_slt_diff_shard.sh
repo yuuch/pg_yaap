@@ -138,7 +138,8 @@ sparse_checkout_corpus() {
   git -C "$dest" checkout -q FETCH_HEAD
 }
 
-echo "[SLT-DIFF] Booting Vanilla PG 18 (port ${BASE_PORT}) and pg_yaap (port ${YAAP_PORT})..."
+PG_VER_LABEL="$("$PG_BIN/pg_config" --version 2>/dev/null || echo "PostgreSQL")"
+echo "[SLT-DIFF] Booting Vanilla ${PG_VER_LABEL} (port ${BASE_PORT}) and pg_yaap (port ${YAAP_PORT})..."
 init_and_start_pg "$BASE_PGDATA" "$BASE_PORT" "" "$OUT_DIR/pg_base.log"
 init_and_start_pg "$YAAP_PGDATA" "$YAAP_PORT" "shared_preload_libraries = '${YAAP_LIB}'
 pg_yaap.enabled = on

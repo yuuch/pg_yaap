@@ -1261,6 +1261,82 @@ MakeTempNumericDatumFromPayload(const char *ptr, uint32_t len, char *inline_buf,
 	return PointerGetDatum(buf);
 }
 
+/*
+ * Reusable TopMemoryContext-parented scratch MemoryContext for high-frequency
+ * per-row VARNUMERIC arithmetic in sliding window frames. Resetting a kept
+ * small AllocSet is an O(1) pointer bump and avoids per-row AllocSet creation
+ * and deletion; falls back to an isolated temporary child context on reentrancy.
+ */
+class ScopedReusableVarNumericScratch {
+public:
+	ScopedReusableVarNumericScratch()
+		: old_mcxt_(CurrentMemoryContext)
+	{
+		static MemoryContext s_reusable_mcxt = nullptr;
+		static int s_depth = 0;
+
+		if (s_depth == 0)
+		{
+			if (s_reusable_mcxt == nullptr)
+			{
+				s_reusable_mcxt = InvokePgKernelCall([]() {
+					return AllocSetContextCreate(
+						TopMemoryContext,
+						"yaap_varnum_reusable_scratch",
+						ALLOCSET_SMALL_SIZES);
+				});
+			}
+			active_mcxt_ = s_reusable_mcxt;
+			owns_temp_ = false;
+			depth_ptr_ = &s_depth;
+			++s_depth;
+		}
+		else
+		{
+			active_mcxt_ = InvokePgKernelCall([&]() {
+				return AllocSetContextCreate(
+					old_mcxt_,
+					"yaap_varnum_reentrant_scratch",
+					ALLOCSET_SMALL_SIZES);
+			});
+			owns_temp_ = true;
+		}
+		++TransientScratchContextDepth();
+		MemoryContextSwitchTo(active_mcxt_);
+	}
+
+	~ScopedReusableVarNumericScratch() noexcept
+	{
+		if (active_mcxt_ != nullptr)
+		{
+			MemoryContext mcxt = active_mcxt_;
+			MemoryContext prev = old_mcxt_;
+			const bool owns = owns_temp_;
+			int *dp = depth_ptr_;
+			active_mcxt_ = nullptr;
+			--TransientScratchContextDepth();
+			if (dp != nullptr)
+				--(*dp);
+			InvokePgCleanupNoThrow([mcxt, prev, owns]() {
+				MemoryContextSwitchTo(prev);
+				if (owns)
+					MemoryContextDelete(mcxt);
+				else
+					MemoryContextReset(mcxt);
+			});
+		}
+	}
+
+	ScopedReusableVarNumericScratch(const ScopedReusableVarNumericScratch &) = delete;
+	ScopedReusableVarNumericScratch &operator=(const ScopedReusableVarNumericScratch &) = delete;
+
+private:
+	MemoryContext old_mcxt_ = nullptr;
+	MemoryContext active_mcxt_ = nullptr;
+	int *depth_ptr_ = nullptr;
+	bool owns_temp_ = false;
+};
+
 }  // namespace
 
 void
@@ -1270,7 +1346,7 @@ PgEdgeCodec::AddVarNumericPayloads(const char *lhs_ptr,
 								   uint32_t rhs_len,
 								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	ScopedTempMemoryContext tmp_ctx("yaap_varnum_add");
+	ScopedReusableVarNumericScratch tmp_ctx;
 	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char lbuf[256];
 		alignas(8) char rbuf[256];
@@ -1291,7 +1367,7 @@ PgEdgeCodec::DivVarNumericPayloadByCount(const char *sum_ptr,
 										 int64_t count,
 										 yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	ScopedTempMemoryContext tmp_ctx("yaap_varnum_div");
+	ScopedReusableVarNumericScratch tmp_ctx;
 	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		alignas(8) char sbuf[256];
 		const Datum sd = MakeTempNumericDatumFromPayload(sum_ptr, sum_len, sbuf, sizeof(sbuf));

@@ -20,7 +20,9 @@ from .common import (
     compare_results,
     export_failure_bundle,
     has_yaap_engine_error_marker,
+    is_pg_nondet_collation_error,
     is_valid_invariant8_eval_order_error,
+    sql_has_case_guarding_nondet_op,
     yaap_explain_has_uncorrelated_subquery_join,
     yaap_explain_root_is_empty,
 )
@@ -389,6 +391,10 @@ def run_diff_case(
                         and ((not has_case_or_coalesce) or has_uncorr_subq_join)
                     )
                     or (has_uncorr_subq_join and not yaap_out.sqlstate.startswith("21"))
+                )
+                and (
+                    not is_pg_nondet_collation_error(yaap_out.sqlstate, yaap_out.stderr)
+                    or not sql_has_case_guarding_nondet_op(case.sql)
                 )
                 and is_valid_invariant8_eval_order_error(yaap_out.sqlstate, yaap_out.stderr)
             ):

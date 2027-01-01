@@ -3270,6 +3270,52 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
             STATUS_YAAP_ERROR_MISMATCH,
         )
 
+        # Guarded nondeterministic collation op inside dead CASE/COALESCE/NULLIF branch
+        # MUST ALSO fail in diff_runner even when an uncorrelated subquery join is present,
+        # while an unguarded nondet collation op on 0-row join with an unrelated CASE passes.
+        for bad_nondet_sql in (
+            sql_guarded_nondet,
+            "SELECT COALESCE('ok', CASE WHEN false THEN 'a' END, "
+            "(SELECT 'b' FROM rq.one_t WHERE id = 1 AND a.s_ci ~~* a.s_ci)) FROM rq.collation_nondet_t a",
+            "SELECT NULLIF(a.s_ci ~~* a.s_ci, (SELECT TRUE FROM rq.one_t WHERE id = 1)) FROM rq.collation_nondet_t a",
+        ):
+            dc_gn_fail = _MiniDiffCluster(
+                pg_out=QueryOutcome(ok=True, rows=[("t",)]),
+                yaap_out=QueryOutcome(
+                    ok=False,
+                    stderr="ERROR: nondeterministic collations are not supported for ILIKE",
+                    sqlstate="0A000",
+                ),
+                exp_txt="\n".join(r[0] for r in uncorr_single_exp),
+            )
+            self.assertEqual(
+                run_diff_case(dc_gn_fail, DiffCase("pr348_gn", "cat", bad_nondet_sql)).status,  # type: ignore[arg-type]
+                STATUS_YAAP_ERROR_MISMATCH,
+                bad_nondet_sql,
+            )
+
+        sql_unrelated_case_nondet = (
+            "SELECT CASE WHEN false THEN 1 ELSE (SELECT id FROM rq.one_t WHERE id = 1) END "
+            "FROM rq.orders ref_0 INNER JOIN rq.collation_nondet_t ref_1 "
+            "ON (ref_1.s_ci ~~* ref_1.s_ci) WHERE ref_0.o_orderstatus IS NULL"
+        )
+        dc_unguarded_ok = _MiniDiffCluster(
+            pg_out=QueryOutcome(ok=True, rows=[]),
+            yaap_out=QueryOutcome(
+                ok=False,
+                stderr="ERROR: nondeterministic collations are not supported for ILIKE",
+                sqlstate="0A000",
+            ),
+            exp_txt="\n".join(r[0] for r in uncorr_single_exp),
+        )
+        self.assertEqual(
+            run_diff_case(
+                dc_unguarded_ok,  # type: ignore[arg-type]
+                DiffCase("pr348_ug", "cat", sql_unrelated_case_nondet),
+            ).status,
+            STATUS_YAAP_PASS,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

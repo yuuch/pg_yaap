@@ -757,9 +757,163 @@ _KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS = (
     "timestamps cannot be binned into intervals containing months or years",
 )
 
+_NONDET_COLLATION_OP_WORDS = frozenset({
+    "ilike",
+    "like",
+    "starts_with",
+    "text_starts_with",
+    "strpos",
+    "position",
+    "replace",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "regexp_like",
+    "regexp_count",
+    "regexp_instr",
+    "regexp_substr",
+    "texticlike",
+    "texticnlike",
+    "bpchariclike",
+    "bpcharicnlike",
+    "nameiclike",
+    "nameicnlike",
+})
+
 
 def has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
+
+
+def is_pg_nondet_collation_error(sqlstate: str, error_msg: str) -> bool:
+    return (
+        sqlstate == "0A000"
+        and not has_yaap_engine_error_marker(error_msg)
+        and "nondeterministic collations are not supported" in (error_msg or "").lower()
+    )
+
+
+def _tokenize_sql_for_guard_check(sql: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("LIT", ""))
+            continue
+        if ch in ("(", ")", ",", ";"):
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] in "_$"):
+                i += 1
+            tokens.append(("WORD", sql[start:i].lower()))
+            continue
+        tokens.append(("OP", ch))
+        i += 1
+    return tokens
+
+
+def sql_has_case_guarding_nondet_op(sql: str) -> bool:
+    """Return True when a guarded CASE branch (THEN, ELSE, or 2nd+ WHEN),
+    a non-first COALESCE argument, or NULLIF wraps a pattern/regex operator
+    that can raise PG 0A000 nondeterministic-collation errors."""
+    tokens = _tokenize_sql_for_guard_check(sql or "")
+    ntok = len(tokens)
+    guard_stack: list[list[object]] = []
+    paren_depth = 0
+    for i, (kind, val) in enumerate(tokens):
+        if kind == "PUNCT" and val == "(":
+            paren_depth += 1
+            continue
+        if kind == "PUNCT" and val == ")":
+            if (
+                guard_stack
+                and guard_stack[-1][0] in ("coalesce", "nullif")
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack.pop()
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if kind == "PUNCT" and val == ",":
+            if (
+                guard_stack
+                and guard_stack[-1][0] == "coalesce"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack[-1][2] = True
+            continue
+        if kind == "WORD":
+            if val == "case":
+                guard_stack.append(["case", paren_depth, False, 0])
+                continue
+            if (
+                val == "when"
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                wcnt = int(guard_stack[-1][3]) + 1
+                guard_stack[-1][3] = wcnt
+                if wcnt >= 2:
+                    guard_stack[-1][2] = True
+                continue
+            if (
+                val in ("then", "else")
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack[-1][2] = True
+                continue
+            if (
+                val == "end"
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack.pop()
+                continue
+            if val == "coalesce" and i + 1 < ntok and tokens[i + 1] == ("PUNCT", "("):
+                guard_stack.append(["coalesce", paren_depth + 1, False, 0])
+                continue
+            if val == "nullif" and i + 1 < ntok and tokens[i + 1] == ("PUNCT", "("):
+                guard_stack.append(["nullif", paren_depth + 1, True, 0])
+                continue
+        if not any(bool(entry[2]) for entry in guard_stack):
+            continue
+        if kind == "OP":
+            if val == "~":
+                return True
+            if val == "^" and i + 1 < ntok and tokens[i + 1] == ("OP", "@"):
+                return True
+        elif kind == "WORD" and val in _NONDET_COLLATION_OP_WORDS:
+            return True
+    return False
 
 
 _UNCORR_SUBQUERY_JOIN_EXPLAIN_RE = re.compile(

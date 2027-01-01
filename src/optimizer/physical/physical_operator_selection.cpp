@@ -1914,6 +1914,22 @@ IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
 				}
 				cur = cur->children[0].get();
 				continue;
+			case PhysicalOperatorType::HASH_JOIN: {
+				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
+				if (hj->delim_join || hj->children.size() != 2 || hj->children[0] == nullptr) {
+					return false;
+				}
+				if (hj->join_type == JoinType::SEMI || hj->join_type == JoinType::ANTI) {
+					saw_filter_or_limit = true;
+					cur = hj->children[0].get();
+					continue;
+				}
+				if (hj->join_type == JoinType::SINGLE || hj->join_type == JoinType::MARK) {
+					cur = hj->children[0].get();
+					continue;
+				}
+				return false;
+			}
 			default:
 				return false;
 		}
