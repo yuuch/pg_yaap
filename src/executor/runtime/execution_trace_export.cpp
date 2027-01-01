@@ -1199,13 +1199,16 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 		}
 		else
 		{
-			char dir_clean[sizeof(cfg.trace_output_dir)];
-			std::snprintf(dir_clean, sizeof(dir_clean), "%s", cfg.trace_output_dir);
+			char dir_clean[kExecPathMaxLen];
+			static_assert(sizeof(dir_clean) == sizeof(cfg.trace_output_dir),
+			              "dir_clean must match ExecRuntimeConfig::trace_output_dir");
+			std::memcpy(dir_clean, cfg.trace_output_dir, sizeof(dir_clean));
+			dir_clean[sizeof(dir_clean) - 1] = '\0';
 			size_t dir_len = std::strlen(dir_clean);
 			while (dir_len > 1 && dir_clean[dir_len - 1] == '/')
 				dir_clean[--dir_len] = '\0';
 
-			char path[sizeof(dir_clean) + 128];
+			char path[kExecPathMaxLen + 128];
 			const int path_len = std::snprintf(
 				path, sizeof(path),
 				"%s/yaap_trace_%d_%llu_%llu.json",
