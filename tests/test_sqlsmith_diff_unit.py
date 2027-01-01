@@ -3316,6 +3316,85 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
             STATUS_YAAP_PASS,
         )
 
+        # 5. Dead-branch 42P22 indeterminate-collation leaks (=, NULLIF, IS DISTINCT FROM,
+        #    and double-quoted pg_catalog."texticlike"(...)) MUST fail in both diff_runner
+        #    and sqlsmith_diff even when an uncorrelated subquery join is present.
+        for bad_42p22_sql, err_detail in (
+            (
+                "SELECT CASE WHEN false THEN a.s_c = a.s_icu "
+                "ELSE (SELECT TRUE FROM rq.one_t WHERE id = 1) END FROM rq.collation_matrix a",
+                "could not determine which collation to use for string comparison",
+            ),
+            (
+                "SELECT CASE WHEN false THEN NULLIF(a.s_c, a.s_icu) "
+                "ELSE (SELECT 'ok' FROM rq.one_t WHERE id = 1) END FROM rq.collation_matrix a",
+                "could not determine which collation to use for string comparison",
+            ),
+            (
+                "SELECT COALESCE((SELECT TRUE FROM rq.one_t WHERE id = 1), "
+                "a.s_c IS DISTINCT FROM a.s_icu) FROM rq.collation_matrix a",
+                "could not determine which collation to use for string comparison",
+            ),
+            (
+                'SELECT CASE WHEN false THEN pg_catalog."texticlike"(a.s_c, a.s_icu) '
+                "ELSE (SELECT TRUE FROM rq.one_t WHERE id = 1) END FROM rq.collation_matrix a",
+                "could not determine which collation to use for ILIKE",
+            ),
+        ):
+            dc_42p22_fail = _MiniDiffCluster(
+                pg_out=QueryOutcome(ok=True, rows=[("t",)]),
+                yaap_out=QueryOutcome(ok=False, stderr=f"ERROR: {err_detail}", sqlstate="42P22"),
+                exp_txt="\n".join(r[0] for r in uncorr_single_exp),
+            )
+            self.assertEqual(
+                run_diff_case(dc_42p22_fail, DiffCase("pr351_42p22", "cat", bad_42p22_sql)).status,  # type: ignore[arg-type]
+                STATUS_YAAP_ERROR_MISMATCH,
+                bad_42p22_sql,
+            )
+            h_42p22_fail = self._make_harness(
+                pg_res=SessionResult(ok=True, rows=[("t",)]),
+                yaap_res=SessionResult(ok=False, sqlstate="42P22", error_msg=err_detail),
+                yaap_exp_rows=uncorr_single_exp,
+            )
+            self.assertEqual(
+                h_42p22_fail.evaluate_statement(
+                    bad_42p22_sql, analyze_sql_determinism(bad_42p22_sql), recover_on_crash=False
+                ).category,
+                BUG_ERROR_MISMATCH,
+                bad_42p22_sql,
+            )
+
+        # Unguarded 42P22 outside dead CASE branch (including when dead CASE text only
+        # appears inside nested block comments, dollar-quoted literals, or a quoted column
+        # identifier like a."replace") still passes cleanly on 0-row uncorrelated subquery join.
+        for unguarded_sql, ug_code, ug_msg in (
+            (
+                "/* outer /* CASE WHEN false THEN a.s_ci ~~* a.s_ci END */ still comment */ "
+                "SELECT $tag$CASE WHEN false THEN a.s_ci ~~* a.s_ci END$tag$, "
+                'CASE WHEN false THEN a."replace" ELSE (SELECT txt FROM rq.one_t WHERE id = 1) END '
+                "FROM rq.orders o INNER JOIN rq.collation_nondet_t a ON (a.s_ci ~~* a.s_ci) "
+                "WHERE o.o_orderstatus IS NULL",
+                "0A000",
+                "nondeterministic collations are not supported for ILIKE",
+            ),
+            (
+                "SELECT NULLIF(a.s_c, a.s_icu), (SELECT id FROM rq.one_t OFFSET 10) "
+                "FROM rq.collation_matrix a WHERE (SELECT id FROM rq.one_t OFFSET 10) IS NOT NULL",
+                "42P22",
+                "could not determine which collation to use for string comparison",
+            ),
+        ):
+            dc_ug_ok = _MiniDiffCluster(
+                pg_out=QueryOutcome(ok=True, rows=[]),
+                yaap_out=QueryOutcome(ok=False, stderr=f"ERROR: {ug_msg}", sqlstate=ug_code),
+                exp_txt="\n".join(r[0] for r in uncorr_single_exp),
+            )
+            self.assertEqual(
+                run_diff_case(dc_ug_ok, DiffCase("pr351_ug", "cat", unguarded_sql)).status,  # type: ignore[arg-type]
+                STATUS_YAAP_PASS,
+                unguarded_sql,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

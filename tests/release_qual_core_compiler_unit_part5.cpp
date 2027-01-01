@@ -3761,9 +3761,12 @@ TestPostBatch4ReviewRemediation()
 		assert(std::find(gates.begin(), gates.end(), cp_ch_id) != gates.end());
 	}
 
-	/* 1b. P1-1: IsPhysicalDelimGateSubtree traverses uncorrelated SINGLE/MARK/SEMI/ANTI
-	 *     subquery joins along children[0] down to PhysicalDelimScan while rejecting
-	 *     unfiltered SINGLE/MARK, delim_join=true, INNER joins, and TABLE_SCAN roots. */
+	/* 1b. P1-1 & PR #351 review: IsPhysicalDelimGateSubtree traverses uncorrelated
+	 *     SINGLE/MARK/SEMI/ANTI subquery joins (including SEMI/ANTI right_output=true),
+	 *     conditionless scalar-broadcast INNER joins, and CROSS_PRODUCT nodes with one
+	 *     ungrouped scalar aggregate arm down to PhysicalDelimScan, while rejecting
+	 *     unfiltered SINGLE/MARK/scalar-broadcast, delim_join=true, keyed/non-scalar
+	 *     INNER joins, non-scalar CROSS_PRODUCT, and TABLE_SCAN roots. */
 	{
 		auto make_hj_over_delim = [](JoinType jt, bool is_delim_join, bool table_root = false, size_t card = 1) {
 			auto hj = std::make_unique<PhysicalHashJoin>(
@@ -3783,6 +3786,15 @@ TestPostBatch4ReviewRemediation()
 			return hj;
 		};
 
+		auto make_scalar_agg_phys = [](size_t tid) {
+			auto agg = std::make_unique<PhysicalHashAggregate>(
+				TableIndex{tid}, TableIndex{tid + 1},
+				std::vector<Expression *>{}, std::vector<Expression *>{},
+				std::vector<std::string>{}, std::vector<std::string>{"m"}, 1);
+			agg->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{tid + 2}, 1));
+			return agg;
+		};
+
 		/* FILTER -> HASH_JOIN(SINGLE|MARK, delim_join=false) -> DELIM_SCAN => true */
 		for (JoinType jt : {JoinType::SINGLE, JoinType::MARK})
 		{
@@ -3798,7 +3810,8 @@ TestPostBatch4ReviewRemediation()
 			assert(!ChooseCrossProductBuildLeft(one_row_rhs, *flt));
 		}
 
-		/* HASH_JOIN(SEMI|ANTI, delim_join=false) -> DELIM_SCAN filters rows itself => true */
+		/* HASH_JOIN(SEMI|ANTI, delim_join=false) -> DELIM_SCAN filters rows itself => true,
+		 * including finalized right_output=true orientation (BUILD_SEMI with BUILD_RIGHT). */
 		for (JoinType jt : {JoinType::SEMI, JoinType::ANTI})
 		{
 			auto semi_hj = make_hj_over_delim(jt, /*is_delim_join=*/false);
@@ -3806,9 +3819,70 @@ TestPostBatch4ReviewRemediation()
 
 			auto bad_tbl_semi = make_hj_over_delim(jt, /*is_delim_join=*/false, /*table_root=*/true);
 			assert(!IsPhysicalDelimGateSubtree(bad_tbl_semi.get()));
+
+			auto ro_semi = std::make_unique<PhysicalHashJoin>(jt, std::vector<Expression *>{}, 1);
+			ro_semi->build_side = PhysicalJoinBuildSide::BUILD_RIGHT;
+			ro_semi->exec_mode = (jt == JoinType::SEMI)
+				? PhysicalHashJoinExecMode::BUILD_SEMI
+				: PhysicalHashJoinExecMode::BUILD_ANTI;
+			ro_semi->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			ro_semi->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			assert(IsPhysicalDelimGateSubtree(ro_semi.get()));
+
+			auto ro_semi_wrong_side = std::make_unique<PhysicalHashJoin>(
+				jt, std::vector<Expression *>{}, 1);
+			ro_semi_wrong_side->build_side = PhysicalJoinBuildSide::BUILD_RIGHT;
+			ro_semi_wrong_side->exec_mode = (jt == JoinType::SEMI)
+				? PhysicalHashJoinExecMode::BUILD_SEMI
+				: PhysicalHashJoinExecMode::BUILD_ANTI;
+			ro_semi_wrong_side->children.push_back(
+				std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			ro_semi_wrong_side->children.push_back(
+				std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			assert(!IsPhysicalDelimGateSubtree(ro_semi_wrong_side.get()));
 		}
 
-		/* delim_join=true and JoinType::INNER must return false even under FILTER */
+		/* Scalar-broadcast HASH_JOIN(INNER) & CROSS_PRODUCT with one IsScalarPhysicalNode arm */
+		for (bool scalar_on_right : {true, false})
+		{
+			auto sb_hj = std::make_unique<PhysicalHashJoin>(
+				JoinType::INNER, std::vector<Expression *>{}, 1);
+			if (scalar_on_right)
+			{
+				sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+				sb_hj->children.push_back(make_scalar_agg_phys(93));
+			}
+			else
+			{
+				sb_hj->children.push_back(make_scalar_agg_phys(93));
+				sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			}
+			/* Unfiltered scalar-broadcast INNER is NOT a filtering gate on its own */
+			assert(!IsPhysicalDelimGateSubtree(sb_hj.get()));
+
+			auto flt_sb = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_sb->children.push_back(std::move(sb_hj));
+			assert(IsPhysicalDelimGateSubtree(flt_sb.get()));
+
+			auto sb_cp = std::make_unique<PhysicalCrossProduct>(1);
+			if (scalar_on_right)
+			{
+				sb_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+				sb_cp->children.push_back(make_scalar_agg_phys(96));
+			}
+			else
+			{
+				sb_cp->children.push_back(make_scalar_agg_phys(96));
+				sb_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			}
+			assert(!IsPhysicalDelimGateSubtree(sb_cp.get()));
+			auto flt_cp = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_cp->children.push_back(std::move(sb_cp));
+			assert(IsPhysicalDelimGateSubtree(flt_cp.get()));
+		}
+
+		/* delim_join=true, non-scalar INNER, keyed scalar INNER, and non-scalar CROSS_PRODUCT
+		 * must return false even under FILTER */
 		{
 			auto flt_delim_hj = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
 			flt_delim_hj->children.push_back(
@@ -3819,6 +3893,168 @@ TestPostBatch4ReviewRemediation()
 			flt_inner_hj->children.push_back(
 				make_hj_over_delim(JoinType::INNER, /*is_delim_join=*/false));
 			assert(!IsPhysicalDelimGateSubtree(flt_inner_hj.get()));
+
+			auto eq_cond = make_native_eq(91, 0, 94, 0);
+			auto keyed_sb_hj = std::make_unique<PhysicalHashJoin>(
+				JoinType::INNER, std::vector<Expression *>{eq_cond.get()}, 1);
+			keyed_sb_hj->OwnExpression(std::move(eq_cond));
+			keyed_sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			keyed_sb_hj->children.push_back(make_scalar_agg_phys(93));
+			auto flt_keyed_sb = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_keyed_sb->children.push_back(std::move(keyed_sb_hj));
+			assert(!IsPhysicalDelimGateSubtree(flt_keyed_sb.get()));
+
+			auto non_scalar_cp = std::make_unique<PhysicalCrossProduct>(1);
+			non_scalar_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			non_scalar_cp->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			auto flt_non_scalar_cp = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_non_scalar_cp->children.push_back(std::move(non_scalar_cp));
+			assert(!IsPhysicalDelimGateSubtree(flt_non_scalar_cp.get()));
+		}
+
+		/* End-to-end PhysicalPlanner + PipelineCompiler gating when the branch guard
+		 * compares DELIM_GET against an ungrouped scalar aggregate subquery across both
+		 * delim_card == 1 (PhysicalCrossProduct) and delim_card == 8 (scalar-broadcast
+		 * PhysicalHashJoin(INNER)). */
+		for (size_t delim_card : {size_t{1}, size_t{8}})
+		{
+			auto gate_outer = make_get(1, "p1_sb_outer", 1, delim_card);
+			auto probe_base = make_get(2, "p1_sb_probe", 1, 10000);
+			auto inner_build = make_get(3, "p1_sb_build", 1, 64);
+			auto inner_hj = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			inner_hj->estimated_cardinality = 1000;
+			inner_hj->conditions.push_back(make_native_eq(2, 0, 3, 0));
+			inner_hj->children.push_back(std::move(probe_base));
+			inner_hj->children.push_back(std::move(inner_build));
+
+			auto delim_get = std::make_unique<LogicalDelimGet>(TableIndex{4});
+			delim_get->output_names = {"c0"};
+			delim_get->output_types = {LogicalType::Integer()};
+			delim_get->correlated_columns = {
+				ColumnBinding{TableIndex{4}, ProjectionIndex{0}}};
+			delim_get->outer_bindings = {
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+			delim_get->estimated_cardinality = delim_card;
+
+			auto agg_scan = make_get(5, "p1_sb_agg_src", 1, 32);
+			const auto min_i32 = AggregateRegistry::Instance().Resolve(
+				"min", {LogicalType::Integer()}, false, LogicalType::Integer());
+			auto min_expr = std::make_unique<BoundAggregateExpression>(
+				"min", min_i32, /*is_distinct=*/false, LogicalType::Integer());
+			min_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{5}, ProjectionIndex{0}},
+				"p1_sb_agg_src", "p1_sb_agg_src_c0", LogicalType::Integer()));
+			auto scalar_agg = std::make_unique<LogicalAggregate>(TableIndex{6}, TableIndex{7});
+			scalar_agg->estimated_cardinality = 1;
+			scalar_agg->aggregate_names = {"min_c0"};
+			scalar_agg->expressions.push_back(std::move(min_expr));
+			scalar_agg->children.push_back(std::move(agg_scan));
+
+			auto guard_cp = std::make_unique<LogicalCrossProduct>();
+			guard_cp->estimated_cardinality = delim_card;
+			guard_cp->children.push_back(std::move(delim_get));
+			guard_cp->children.push_back(std::move(scalar_agg));
+
+			auto guard_lt = MakeBoundComparison(
+				"<",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{4}, ProjectionIndex{0}},
+					"delim", "c0", LogicalType::Integer()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{7}, ProjectionIndex{0}},
+					"agg", "min_c0", LogicalType::Integer()));
+			guard_lt->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "<",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::LT));
+
+			auto gate_flt = std::make_unique<LogicalFilter>();
+			gate_flt->estimated_cardinality = delim_card;
+			gate_flt->expressions.push_back(std::move(guard_lt));
+			gate_flt->children.push_back(std::move(guard_cp));
+
+			auto outer_cp = std::make_unique<LogicalCrossProduct>();
+			outer_cp->estimated_cardinality = 1000;
+			outer_cp->children.push_back(std::move(gate_flt));
+			outer_cp->children.push_back(std::move(inner_hj));
+
+			auto delim_lj = std::make_unique<LogicalComparisonJoin>(
+				JOIN_LEFT, CorrelationMode::DELIM);
+			delim_lj->has_branch_guard = true;
+			delim_lj->null_keys_match = true;
+			delim_lj->estimated_cardinality = delim_card;
+			delim_lj->correlated_columns = {
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+			delim_lj->conditions.push_back(make_native_eq(1, 0, 4, 0));
+			delim_lj->children.push_back(std::move(gate_outer));
+			delim_lj->children.push_back(std::move(outer_cp));
+
+			PhysicalPlanner pp;
+			pg_yaap::OptimizerPlanBundle bundle;
+			bundle.physical_plan = pp.CreatePlan(
+				std::move(delim_lj), nullptr, {}, /*verify_plan=*/true);
+			assert(bundle.physical_plan && bundle.physical_plan.root != nullptr);
+			const auto *phys_cp = static_cast<const PhysicalCrossProduct *>(
+				bundle.physical_plan.root->children[1].get());
+			assert(phys_cp != nullptr && phys_cp->type == PhysicalOperatorType::CROSS_PRODUCT);
+			assert(phys_cp->build_left);
+			assert(IsPhysicalDelimGateSubtree(phys_cp->children[0].get()));
+			assert(!phys_cp->children[0]->children.empty());
+			assert(phys_cp->children[0]->children[0]->type ==
+			       (delim_card == 1
+			            ? PhysicalOperatorType::CROSS_PRODUCT
+			            : PhysicalOperatorType::HASH_JOIN));
+
+			std::vector<RuntimeParamSpec> pspecs;
+			auto frozen = pg_yaap::CompileOptimizerPlan(bundle, nullptr, pspecs);
+			assert(!frozen.empty());
+			const void *base = frozen.data();
+			const uint32_t bytes = frozen.size();
+			const auto *hdr = frozen.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+			const auto pipes = hdr->pipelines.ResolveSpan(base, bytes);
+			const auto stages = hdr->stages.ResolveSpan(base, bytes);
+			int32_t probe_pid = -1;
+			int32_t inner_build_pid = -1;
+			for (const auto &ps : pipes)
+			{
+				const auto &src = stages[ps.stage_offset];
+				const auto &snk = stages[ps.stage_offset + ps.stage_count - 1u];
+				if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				    src.body.seq_scan.relid == 13002u)
+				{
+					probe_pid = ps.pipeline_id;
+				}
+				else if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				         snk.kind == pg_yaap::pipeline::OpKind::HASH_JOIN &&
+				         src.body.seq_scan.relid == 13003u)
+				{
+					inner_build_pid = ps.pipeline_id;
+				}
+			}
+			assert(probe_pid >= 0 && inner_build_pid >= 0);
+			const auto probe_gates =
+				pipes[static_cast<uint32_t>(probe_pid)].gate_channels.ResolveSpan(base, bytes);
+			int32_t gate_build_pid = -1;
+			uint32_t cp_ch_id = pg_yaap::pipeline::kInvalidRuntimeId;
+			for (const auto &ps : pipes)
+			{
+				const auto &snk = stages[ps.stage_offset + ps.stage_count - 1u];
+				if (snk.kind == pg_yaap::pipeline::OpKind::CROSS_PRODUCT &&
+				    std::find(probe_gates.begin(), probe_gates.end(),
+				              snk.shared_channel_id) != probe_gates.end())
+				{
+					gate_build_pid = ps.pipeline_id;
+					cp_ch_id = snk.shared_channel_id;
+					break;
+				}
+			}
+			assert(gate_build_pid >= 0 && cp_ch_id != pg_yaap::pipeline::kInvalidRuntimeId);
+			const auto &inner_ps = pipes[static_cast<uint32_t>(inner_build_pid)];
+			const auto deps = inner_ps.depends_on.ResolveSpan(base, bytes);
+			const auto gates = inner_ps.gate_channels.ResolveSpan(base, bytes);
+			assert(std::find(deps.begin(), deps.end(),
+			                 static_cast<uint32_t>(gate_build_pid)) != deps.end());
+			assert(std::find(gates.begin(), gates.end(), cp_ch_id) != gates.end());
 		}
 	}
 
@@ -4089,5 +4325,12 @@ TestPostBatch4ReviewRemediation()
 		assert(mat_cost.startup >= prod_only.total);
 		assert(mat_cost.total > mat_cost.startup);
 	}
-}
 
+	/* 5. PR #351 review: IsWindowSumAvgSupportedArgType accepts VARNUMERIC so strict
+	 *    unconstrained NUMERIC window SUM/AVG executes on YAAP instead of falling back. */
+	{
+		assert(IsWindowSumAvgSupportedArgType(LogicalType::VarNumeric()));
+		assert(IsWindowSumAvgSupportedArgType(LogicalType::Decimal(38, 10)));
+		assert(!IsWindowSumAvgSupportedArgType(LogicalType::Varchar()));
+	}
+}

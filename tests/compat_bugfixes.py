@@ -7883,13 +7883,18 @@ INSERT INTO pb4_zero SELECT g, 0 FROM generate_series(1, 16) g;
 CREATE TABLE pb4_varnum_win (
   id int PRIMARY KEY,
   grp int NOT NULL,
-  v38 numeric(38, 10)
+  v38 numeric(38, 10),
+  v_unconstrained numeric
 );
 INSERT INTO pb4_varnum_win
 SELECT g,
        g % 3,
        CASE WHEN g % 7 = 0 THEN NULL
-            ELSE (g * 100000000000000000000000.1234567891)::numeric(38, 10) END
+            ELSE (g * 100000000000000000000000.1234567891)::numeric(38, 10) END,
+       CASE WHEN g % 11 = 0 THEN NULL
+            WHEN g = 19 THEN 'NaN'::numeric
+            ELSE ((g * 100000000000000000000000000000.0)::numeric
+                  + ('0.' || repeat('12345', 8))::numeric) END
 FROM generate_series(1, 40) g;
 ANALYZE pb4_outer;
 ANALYZE pb4_zero;
@@ -7900,10 +7905,11 @@ ANALYZE pb4_varnum_win;
         "SET pg_yaap.numeric_mode = 'strict';\n"
     )
 
-    # 1. P1-1: Multi-row outer table (100 rows > 1) with untaken correlated CASE branch
-    #    whose inner arm has 1-row LIMIT 1 / DISTINCT / aggregate pipeline breaker
-    #    containing a throwing expression must short-circuit cleanly on YAAP, including
-    #    when the CASE WHEN guard itself contains a scalar/IN subquery.
+    # 1. P1-1: Multi-row outer table (100 rows > 1) and 1-row outer table with untaken
+    #    correlated CASE branch whose inner arm has 1-row LIMIT 1 / DISTINCT / aggregate
+    #    pipeline breaker containing a throwing expression must short-circuit cleanly on
+    #    YAAP, including when the CASE WHEN guard compares against an ungrouped scalar
+    #    aggregate subquery while the THEN arm is an uncorrelated throwing EXISTS.
     assert_parity(
         'pb4_p1_1_multirow_correlated_case_exists_shortcircuit',
         'SELECT count(*) FROM pb4_outer a '
@@ -7919,6 +7925,16 @@ ANALYZE pb4_varnum_win;
         'SELECT count(*) FROM pb4_outer a '
         'WHERE CASE WHEN a.x < (SELECT min(x) - 100 FROM pb4_outer) '
         '           THEN (SELECT max(1 / z.zero) FROM pb4_zero z WHERE z.id <= a.id) > 0 '
+        '           ELSE true END;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pb4_p1_1_one_row_scalar_agg_when_guard_uncorrelated_throwing_exists',
+        'SELECT count(*) FROM (SELECT * FROM pb4_outer WHERE id = 1) a '
+        'WHERE CASE WHEN a.x < (SELECT min(x) - 100 FROM pb4_outer) '
+        '           THEN EXISTS (SELECT 1 FROM (SELECT DISTINCT 1 / z.zero AS q FROM pb4_zero z) d) '
         '           ELSE true END;',
         expect_yaap=True,
         extra_setup=verify_setup,
@@ -7992,14 +8008,34 @@ ANALYZE pb4_varnum_win;
             )
     print('[PASS] pb4_p2_5_prepare_param_window_offset', flush=True)
 
-    # 5. P3-6: Sliding-window strict VARNUMERIC SUM & AVG over wide DECIMAL(38, 10)
-    #    exercising ScopedReusableVarNumericScratch across multiple partitions & frames.
+    # 5. P3-6: Sliding-window, running-prefix, and grouped strict VARNUMERIC SUM / AVG / STDDEV_SAMP
+    #    over both wide DECIMAL(38, 10) and unconstrained NUMERIC (including NaN), exercising
+    #    ScopedReusableVarNumericScratch in AddVarNumericPayloads, DivVarNumericPayloadByCount,
+    #    and EvalVarNumericStatAgg across multiple partitions & frames.
     assert_parity(
         'pb4_p3_6_strict_varnumeric_sliding_window_sum_avg',
         'SELECT id, '
         '  SUM(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)::text, '
-        '  ROUND(AVG(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 12)::text '
+        '  ROUND(AVG(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::text, '
+        '  ROUND(AVG(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::text, '
+        '  ROUND(AVG(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)::text, '
+        '  ROUND(AVG(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), 12)::text '
         'FROM pb4_varnum_win ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pb4_p3_6_strict_varnumeric_grouped_stat_agg',
+        'SELECT grp, '
+        '  SUM(v_unconstrained)::text, '
+        '  ROUND(AVG(v_unconstrained), 12)::text, '
+        '  ROUND(STDDEV_SAMP(v_unconstrained), 10)::text, '
+        '  ROUND(STDDEV_SAMP(v38), 10)::text '
+        'FROM pb4_varnum_win GROUP BY grp ORDER BY grp;',
         expect_yaap=True,
         extra_setup=verify_setup,
         workers_list=(1, 2),

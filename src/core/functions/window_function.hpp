@@ -40,6 +40,7 @@ IsWindowSumAvgSupportedArgType(const core::LogicalType &lt) noexcept
 		case core::LogicalTypeId::REAL:
 		case core::LogicalTypeId::DOUBLE:
 		case core::LogicalTypeId::DECIMAL:
+		case core::LogicalTypeId::VARNUMERIC:
 			return true;
 		default:
 			return false;

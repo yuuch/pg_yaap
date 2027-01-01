@@ -403,9 +403,13 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						continue;
 					if (col.kind == TdcColumnKind::STRING_REF)
 					{
-						TdcStringRef ref{};
-						std::memcpy(&ref, rows[k].row + col.offset, sizeof(ref));
-						const char *heap = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
+						/* Resolve directly through the live in-row TdcStringRef so inline
+						 * payloads (len <= kInlineLength, e.g. short numerics and NaN)
+						 * point into the row buffer rather than a loop-local temporary. */
+						const TdcStringRef &ref =
+							*reinterpret_cast<const TdcStringRef *>(rows[k].row + col.offset);
+						const char *heap =
+							reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
 						ptrs.push_back(TdcStringRefDataPtr(ref, heap));
 						lens.push_back(ref.len);
 					}
@@ -749,9 +753,10 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					uint32_t one_len = 0;
 					if (col.kind == TdcColumnKind::STRING_REF)
 					{
-						TdcStringRef ref{};
-						std::memcpy(&ref, rows[k].row + col.offset, sizeof(ref));
-						const char *heap = reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
+						const TdcStringRef &ref =
+							*reinterpret_cast<const TdcStringRef *>(rows[k].row + col.offset);
+						const char *heap =
+							reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rows[k].tdc));
 						one_ptr = TdcStringRefDataPtr(ref, heap);
 						one_len = ref.len;
 					}
