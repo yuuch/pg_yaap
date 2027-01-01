@@ -94,11 +94,8 @@ ExpressionContainsUnloweredNode(const Expression *expression)
 		return false;
 	}
 	if (expression->type == ExpressionType::BOUND_SUBQUERY ||
-		expression->type == ExpressionType::BOUND_BINDER_DEFERRED) {
+		expression->type == ExpressionType::BOUND_LET) {
 		return true;
-	}
-	if (expression->type == ExpressionType::BOUND_PARAM) {
-		return static_cast<const BoundParamExpression *>(expression)->IsSublink();
 	}
 	if (expression->type == ExpressionType::BOUND_AGGREGATE) {
 		const auto *aggregate = static_cast<const BoundAggregateExpression *>(expression);

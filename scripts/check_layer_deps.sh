@@ -759,20 +759,28 @@ check_module_line_budget() {
 }
 
 check_module_line_budget "src/optimizer/planner/decorrelation/decorrelate_flatten_delim.cpp" 1300
+check_module_line_budget "src/optimizer/planner/lowering/subquery_plan_lowering.cpp" 1850
+check_module_line_budget "src/optimizer/planner/lowering/grouping_sets_lowering.cpp" 900
+check_module_line_budget "src/optimizer/planner/lowering/algebraic_plan_lowering.cpp" 500
 check_module_line_budget "src/optimizer/physical/physical_capability_validator.cpp" 1300
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
-check_module_line_budget "src/postgres/binding/query_binder.cpp" 1000
-check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder.cpp" 900
+check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1300
 check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
-check_module_line_budget "src/postgres/binding/query_binder_subquery.cpp" 1600
 check_module_line_budget "src/postgres/binding/query_binder_expr.cpp" 1600
-check_module_line_budget "src/postgres/binding/query_binder_expr_call.cpp" 1300
-check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 850
+check_module_line_budget "src/postgres/binding/query_binder_expr_call.cpp" 400
+check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 780
 check_module_line_budget "src/postgres/binding/query_binder_agg_window.cpp" 1000
-check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 1150
+check_module_line_budget "src/postgres/binding/query_binder_grouping_sets.cpp" 400
 check_module_line_budget "src/postgres/catalog/pg_access_path.cpp" 750
 check_module_line_budget "src/postgres/routing/query_router.cpp" 750
 check_module_line_budget "src/postgres/routing/query_router_oltp_index.cpp" 600
+
+check_zero_matches \
+  "Retired BOUND_BINDER_DEFERRED and ParamKind::SUBLINK host-leaky IR nodes must not reappear in src/" \
+  '\b(BOUND_BINDER_DEFERRED|ParamKind|MakeSublink|IsSublink)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/
 
 check_zero_matches \
   "src/optimizer/access_path.hpp must use opaque host_key_binding instead of mirroring PostgreSQL ScanKeyData fields" \

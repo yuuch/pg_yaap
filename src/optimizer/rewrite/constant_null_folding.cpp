@@ -7,6 +7,7 @@
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/rewrite/expression_rewriter.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -77,6 +78,41 @@ IsPureFoldableExpr(const Expression *expr)
 					return false;
 			}
 			return true;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+			{
+				if (!IsPureFoldableExpr(b.get()))
+					return false;
+			}
+			return IsPureFoldableExpr(let->body.get());
+		}
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subq = static_cast<const BoundSubqueryExpression *>(expr);
+			if (!subq->subquery_plan)
+				return false;
+			for (const auto &ch : subq->children)
+			{
+				if (!IsPureFoldableExpr(ch.get()) ||
+					!IsGuaranteedNonThrowingOptimizerExpr(ch.get()))
+				{
+					return false;
+				}
+			}
+			const bool needs_at_most_one =
+				(subq->subquery_kind == SubqueryKind::SCALAR ||
+				 subq->subquery_kind == SubqueryKind::MULTIEXPR ||
+				 subq->subquery_kind == SubqueryKind::ROWCOMPARE);
+			if (needs_at_most_one &&
+				!IsSubplanProvablyAtMostOneRow(subq->subquery_plan.get()))
+			{
+				return false;
+			}
+			return IsSubplanGuaranteedNonThrowing(
+				subq->subquery_plan.get(),
+				/*allow_single_join_if_at_most_one=*/true,
+				/*allow_setop_and_cte=*/true);
 		}
 		default:
 			return false;
@@ -340,6 +376,231 @@ TryReduceDateConstTimestampComparison(BoundFunctionExpression *fn)
 	out->children.push_back(
 		std::make_unique<BoundConstantExpression>(core::Value::Date(target_day)));
 	return out;
+}
+
+bool
+TryExtractConstInt64Value(const Expression *expr, int64_t &out_val) noexcept
+{
+	if (!expr || expr->type != ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto *c = static_cast<const BoundConstantExpression *>(expr);
+	if (c->IsNull() || !c->return_type.IsIntegral() || !c->val.HasInt64())
+		return false;
+	out_val = c->val.GetInt64();
+	return true;
+}
+
+bool
+TryCountValidUtf8Codepoints(std::string_view sv, int64_t &out_codepoints) noexcept
+{
+	out_codepoints = 0;
+	const auto *bytes = reinterpret_cast<const unsigned char *>(sv.data());
+	const size_t n = sv.size();
+	size_t i = 0;
+	while (i < n)
+	{
+		const unsigned char b0 = bytes[i];
+		if (b0 < 0x80u)
+		{
+			++i;
+			++out_codepoints;
+			continue;
+		}
+		if (b0 < 0xC2u || b0 > 0xF4u)
+			return false;
+		if (b0 < 0xE0u)
+		{
+			if (i + 2 > n || (bytes[i + 1] & 0xC0u) != 0x80u)
+				return false;
+			i += 2;
+		}
+		else if (b0 < 0xF0u)
+		{
+			if (i + 3 > n ||
+				(bytes[i + 1] & 0xC0u) != 0x80u ||
+				(bytes[i + 2] & 0xC0u) != 0x80u)
+				return false;
+			if ((b0 == 0xE0u && bytes[i + 1] < 0xA0u) ||
+				(b0 == 0xEDu && bytes[i + 1] >= 0xA0u))
+				return false;
+			i += 3;
+		}
+		else
+		{
+			if (i + 4 > n ||
+				(bytes[i + 1] & 0xC0u) != 0x80u ||
+				(bytes[i + 2] & 0xC0u) != 0x80u ||
+				(bytes[i + 3] & 0xC0u) != 0x80u)
+				return false;
+			if ((b0 == 0xF0u && bytes[i + 1] < 0x90u) ||
+				(b0 == 0xF4u && bytes[i + 1] >= 0x90u))
+				return false;
+			i += 4;
+		}
+		++out_codepoints;
+	}
+	return true;
+}
+
+const BoundColumnRefExpression *
+UnwrapTransparentPrefixBaseColumn(const Expression *expr) noexcept
+{
+	while (expr != nullptr)
+	{
+		if (expr->type == ExpressionType::BOUND_COLUMN_REF)
+			return static_cast<const BoundColumnRefExpression *>(expr);
+		if (expr->type == ExpressionType::BOUND_CAST)
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			/* Never strip kCastBpcharTrim: rewriting substring(char(n), 1, k) to
+			 * LIKE on the raw padded column would skip trailing-space trimming. */
+			if (cast->bound_fn.IsNative() &&
+				cast->bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret)
+			{
+				expr = cast->child.get();
+				continue;
+			}
+			return nullptr;
+		}
+		if (expr->type == ExpressionType::BOUND_FUNCTION)
+		{
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->children.size() == 1 &&
+				(fn->function_name == "text" || fn->function_name == "varchar"))
+			{
+				expr = fn->children[0].get();
+				continue;
+			}
+		}
+		return nullptr;
+	}
+	return nullptr;
+}
+
+std::unique_ptr<Expression>
+TrySimplifySubstringToPrefixSlice(BoundFunctionExpression *fn)
+{
+	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr ||
+		!fn->bound_fn.IsNative() ||
+		fn->bound_fn.native_kernel_id != core::NativeKernelId::kStrSubstring ||
+		fn->children.size() != 3 ||
+		!fn->children[0] || !fn->children[1] || !fn->children[2] ||
+		fn->children[0]->return_type.id != core::LogicalTypeId::VARCHAR)
+	{
+		return nullptr;
+	}
+	int64_t start_val = 0;
+	int64_t len_val = 0;
+	if (!TryExtractConstInt64Value(fn->children[1].get(), start_val) ||
+		!TryExtractConstInt64Value(fn->children[2].get(), len_val) ||
+		start_val != 1 || len_val <= 0 || len_val > std::numeric_limits<int32_t>::max())
+	{
+		return nullptr;
+	}
+	auto len_const = std::make_unique<BoundConstantExpression>(
+		core::Value::Integer(static_cast<int32_t>(len_val)));
+	core::BoundFunction bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		core::NativeKernelId::kStrPrefixSlice,
+		"prefix_slice",
+		{fn->children[0]->return_type, core::LogicalType::Integer()},
+		fn->return_type);
+	auto out = std::make_unique<BoundFunctionExpression>(
+		"prefix_slice", std::move(bf), fn->return_type);
+	out->children.push_back(std::move(fn->children[0]));
+	out->children.push_back(std::move(len_const));
+	return out;
+}
+
+std::unique_ptr<Expression>
+TrySimplifyPrefixSliceEqToLike(BoundFunctionExpression *fn)
+{
+	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr ||
+		fn->children.size() != 2 || !fn->children[0] || !fn->children[1] ||
+		fn->return_type.id != core::LogicalTypeId::BOOLEAN ||
+		!fn->bound_fn.IsNative() ||
+		fn->bound_fn.native_kernel_id != core::NativeKernelId::kCmpStrEqNe ||
+		fn->bound_fn.bind_data.AsCmpKind() != core::CmpKind::EQ)
+	{
+		return nullptr;
+	}
+
+	auto match_side = [](const Expression *slice_cand,
+						 const Expression *const_cand,
+						 const BoundColumnRefExpression *&out_col,
+						 std::string &out_prefix) -> bool {
+		if (!slice_cand || !const_cand ||
+			slice_cand->type != ExpressionType::BOUND_FUNCTION ||
+			const_cand->type != ExpressionType::BOUND_CONSTANT)
+		{
+			return false;
+		}
+		const auto *sfn = static_cast<const BoundFunctionExpression *>(slice_cand);
+		const bool is_prefix_slice =
+			(sfn->bound_fn.IsNative() &&
+			 sfn->bound_fn.native_kernel_id == core::NativeKernelId::kStrPrefixSlice) ||
+			(!sfn->bound_fn.IsValid() && sfn->function_name == "prefix_slice");
+		if (!is_prefix_slice || sfn->children.size() != 2)
+			return false;
+		const BoundColumnRefExpression *base_col =
+			UnwrapTransparentPrefixBaseColumn(sfn->children[0].get());
+		if (!base_col ||
+			base_col->return_type.id != core::LogicalTypeId::VARCHAR ||
+			!base_col->return_type.SupportsByteHashEq())
+		{
+			return false;
+		}
+		int64_t prefix_len = 0;
+		if (!TryExtractConstInt64Value(sfn->children[1].get(), prefix_len) ||
+			prefix_len <= 0 || prefix_len > std::numeric_limits<int32_t>::max())
+		{
+			return false;
+		}
+		const auto *lit = static_cast<const BoundConstantExpression *>(const_cand);
+		if (lit->IsNull() ||
+			!lit->return_type.IsStringLike() ||
+			!lit->return_type.SupportsByteHashEq())
+		{
+			return false;
+		}
+		const std::string &txt = lit->val.HasRawBytes() ? lit->val.GetRawBytes() : lit->Text();
+		int64_t cp_count = 0;
+		if (!TryCountValidUtf8Codepoints(txt, cp_count) || cp_count != prefix_len)
+			return false;
+		out_col = base_col;
+		out_prefix = txt;
+		return true;
+	};
+
+	const BoundColumnRefExpression *base_col = nullptr;
+	std::string prefix;
+	if (!match_side(fn->children[0].get(), fn->children[1].get(), base_col, prefix) &&
+		!match_side(fn->children[1].get(), fn->children[0].get(), base_col, prefix))
+	{
+		return nullptr;
+	}
+
+	const core::LogicalType pat_lt =
+		core::LogicalType::Varchar(0, core::LogicalType::kFullCaps);
+	core::BoundFunction bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		core::NativeKernelId::kStrLike,
+		"like",
+		{base_col->return_type, pat_lt},
+		core::LogicalType::Boolean());
+	auto like = std::make_unique<BoundFunctionExpression>(
+		"like", std::move(bf), core::LogicalType::Boolean());
+	like->children.push_back(base_col->Clone());
+	std::string pat;
+	pat.reserve(prefix.size() + 1);
+	for (char ch : prefix)
+	{
+		if (ch == '\\' || ch == '%' || ch == '_')
+			pat.push_back('\\');
+		pat.push_back(ch);
+	}
+	pat.push_back('%');
+	like->children.push_back(std::make_unique<BoundConstantExpression>(
+		core::Value::Varchar(std::move(pat), pat_lt)));
+	return like;
 }
 
 void
@@ -1001,12 +1262,85 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					expr, in_filter_truth_context, tables, allow_all_null_case_fold);
 				return;
 			}
+			if (auto prefix_slice = TrySimplifySubstringToPrefixSlice(fn))
+			{
+				expr = std::move(prefix_slice);
+				fn = static_cast<BoundFunctionExpression *>(expr.get());
+			}
+			if (auto prefix_like = TrySimplifyPrefixSliceEqToLike(fn))
+			{
+				expr = std::move(prefix_like);
+				return;
+			}
 			if (CanFoldConstantFunction(fn))
 			{
 				core::Value folded_val;
 				if (TryEvaluateConstantExpr(fn, folded_val))
 					expr = MakeFoldedConst(std::move(folded_val));
 			}
+			return;
+		}
+		case ExpressionType::BOUND_SUBQUERY: {
+			auto *subq = static_cast<BoundSubqueryExpression *>(expr.get());
+			for (auto &ch : subq->children)
+			{
+				FoldConstantNullExprImpl(
+					ch, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
+			}
+			if (subq->subquery_plan)
+				FoldConstantNullExpressionsInPlan(subq->subquery_plan.get());
+			return;
+		}
+		case ExpressionType::BOUND_LET: {
+			auto *let = static_cast<BoundLetExpression *>(expr.get());
+			std::map<BindingKey, Expression *> inline_repls;
+			for (size_t i = 0; i < let->bindings.size(); ++i)
+			{
+				FoldConstantNullExprImpl(
+					let->bindings[i],
+					/*in_filter_truth_context=*/false,
+					tables,
+					allow_all_null_case_fold);
+				if (let->bindings[i] &&
+					(let->bindings[i]->type == ExpressionType::BOUND_CONSTANT ||
+					 let->bindings[i]->type == ExpressionType::BOUND_COLUMN_REF))
+				{
+					inline_repls[{let->let_table_index.index, i}] = let->bindings[i].get();
+				}
+			}
+			if (!inline_repls.empty() && let->body)
+				ReplaceExpressionBindingsInPlace(let->body, inline_repls);
+			FoldConstantNullExprImpl(
+				let->body, /*in_filter_truth_context=*/false, tables, allow_all_null_case_fold);
+			if (!let->body)
+				return;
+			std::set<BindingKey> body_refs;
+			CollectExpressionBindings(let->body.get(), body_refs);
+			std::vector<std::unique_ptr<Expression>> kept_bindings;
+			std::map<BindingKey, ColumnBinding> remap_let;
+			for (size_t i = 0; i < let->bindings.size(); ++i)
+			{
+				const BindingKey bk{let->let_table_index.index, i};
+				if (body_refs.count(bk) == 0 &&
+					(inline_repls.count(bk) > 0 ||
+					 (IsPureFoldableExpr(let->bindings[i].get()) &&
+					  IsGuaranteedNonThrowingOptimizerExpr(let->bindings[i].get()))))
+				{
+					continue;
+				}
+				const size_t new_idx = kept_bindings.size();
+				if (new_idx != i)
+					remap_let[bk] = ColumnBinding{let->let_table_index, ProjectionIndex{new_idx}};
+				kept_bindings.push_back(std::move(let->bindings[i]));
+			}
+			if (!remap_let.empty())
+				RemapExpressionBindingsInPlace(let->body.get(), remap_let);
+			if (kept_bindings.empty())
+			{
+				expr = std::move(let->body);
+				return;
+			}
+			let->bindings = std::move(kept_bindings);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
@@ -1174,10 +1508,14 @@ FoldConstantNullExpressionsInSubtree(LogicalOperator *op,
 			for (auto &node : static_cast<LogicalOrder *>(op)->orders)
 				FoldConstantNullExprImpl(node.expression, /*in_filter_truth_context=*/false, tables);
 			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (auto &e : static_cast<LogicalDistinct *>(op)->expressions)
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			auto *dist = static_cast<LogicalDistinct *>(op);
+			for (auto &e : dist->expressions)
 				FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, tables);
+			for (auto &node : dist->distinct_on_orders)
+				FoldConstantNullExprImpl(node.expression, /*in_filter_truth_context=*/false, tables);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			auto *lim = static_cast<LogicalLimit *>(op);
 			FoldConstantNullExprImpl(lim->limit_count, /*in_filter_truth_context=*/false, tables);
@@ -1282,6 +1620,10 @@ CollectNullConstantWindowOutputs(
 		CollectNullConstantWindowOutputs(ch.get(), unsafe_single_tables, out);
 }
 
+bool ReplaceWindowColumnRefsInSubtree(
+	LogicalOperator *op,
+	const std::map<std::pair<size_t, size_t>, core::LogicalType> &null_win_outputs);
+
 bool
 ReplaceWindowColumnRefsInExpr(
 	std::unique_ptr<Expression> &expr,
@@ -1344,6 +1686,23 @@ ReplaceWindowColumnRefsInExpr(
 				changed |= ReplaceWindowColumnRefsInExpr(da, null_win_outputs);
 			return changed;
 		}
+		case ExpressionType::BOUND_SUBQUERY: {
+			auto *subq = static_cast<BoundSubqueryExpression *>(expr.get());
+			bool changed = false;
+			for (auto &ch : subq->children)
+				changed |= ReplaceWindowColumnRefsInExpr(ch, null_win_outputs);
+			if (subq->subquery_plan)
+				changed |= ReplaceWindowColumnRefsInSubtree(subq->subquery_plan.get(), null_win_outputs);
+			return changed;
+		}
+		case ExpressionType::BOUND_LET: {
+			auto *let = static_cast<BoundLetExpression *>(expr.get());
+			bool changed = false;
+			for (auto &b : let->bindings)
+				changed |= ReplaceWindowColumnRefsInExpr(b, null_win_outputs);
+			changed |= ReplaceWindowColumnRefsInExpr(let->body, null_win_outputs);
+			return changed;
+		}
 		default:
 			return false;
 	}
@@ -1387,10 +1746,14 @@ ReplaceWindowColumnRefsInSubtree(
 			for (auto &node : static_cast<LogicalOrder *>(op)->orders)
 				changed |= ReplaceWindowColumnRefsInExpr(node.expression, null_win_outputs);
 			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (auto &e : static_cast<LogicalDistinct *>(op)->expressions)
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			auto *dist = static_cast<LogicalDistinct *>(op);
+			for (auto &e : dist->expressions)
 				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			for (auto &node : dist->distinct_on_orders)
+				changed |= ReplaceWindowColumnRefsInExpr(node.expression, null_win_outputs);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			auto *win = static_cast<LogicalWindow *>(op);
 			for (auto &e : win->partitions)

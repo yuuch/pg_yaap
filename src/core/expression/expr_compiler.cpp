@@ -2829,9 +2829,6 @@ private:
 bool
 ExprCompiler::CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out)
 {
-	if (expr != nullptr && expr->type == ExpressionType::BOUND_PARAM &&
-		static_cast<const BoundParamExpression *>(expr)->IsSublink())
-		return false;
 	if (runtime_param_binder_ != nullptr && (*runtime_param_binder_))
 	{
 		uint32_t param_slot = 0;

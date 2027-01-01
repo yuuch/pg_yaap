@@ -190,6 +190,12 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 					case SetOperationType::UNION:
 						plan.estimated_cardinality = SaturatingCardinalityAdd(left_card, right_card);
 						break;
+					case SetOperationType::INTERSECT:
+						plan.estimated_cardinality = std::min(left_card, right_card);
+						break;
+					case SetOperationType::EXCEPT:
+						plan.estimated_cardinality = left_card;
+						break;
 				}
 				RelationStats stats = statistics_helper_.PropagateUnaryStats(plan, left_stats);
 				stats.min_delim_get_cardinality = stats_detail::MergeMinDelimCard(

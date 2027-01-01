@@ -4314,6 +4314,7 @@ def main():
         test_pr320_parse_tree_immutability()
         test_pr323_thin_query_binder_review_fixes()
         test_post_batch4_review_fixes()
+        test_pr355_batch5_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -5446,7 +5447,7 @@ ANALYZE r50510_inner;
         workers_list=(1, 2),
     )
     assert_parity(
-        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_delegates_cleanly',
+        'r50510_issue135_138_chained_uncorr_mark_joins_in_or_null_prunes_dead_col_yaap',
         'SELECT sub.id FROM ('
         '  SELECT r.id, r.v, '
         '    CASE WHEN (SELECT val FROM r50510_one) <> (SELECT i2 FROM r50510_ext WHERE id = 2) '
@@ -5462,6 +5463,18 @@ ANALYZE r50510_inner;
         '   AND EXISTS (SELECT WHERE (SELECT i2 FROM r50510_ext ORDER BY id LIMIT 1) <= '
         '                            (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
         '   OR NULL '
+        'ORDER BY sub.id;',
+        expect_yaap=True,
+        extra_setup=force_strict,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r50510_issue135_138_uncorr_mark_join_in_live_or_delegates_cleanly',
+        'SELECT sub.id FROM (SELECT r.id FROM r50510_outer r WHERE r.id IS NOT NULL) sub '
+        'WHERE (EXISTS (SELECT) '
+        '   AND EXISTS (SELECT WHERE (SELECT i2 FROM r50510_ext ORDER BY id LIMIT 1) > '
+        '                            (SELECT pg_catalog.max(i2) FROM r50510_ext))) '
+        '   OR sub.id = 2 '
         'ORDER BY sub.id;',
         expect_yaap=False,
         extra_setup=force_strict,
@@ -8040,6 +8053,231 @@ ANALYZE pb4_varnum_win;
         extra_setup=verify_setup,
         workers_list=(1, 2),
     )
+
+
+def test_pr355_batch5_review_fixes():
+    """Regression coverage for PR #355 (De-PG-ification Batch 5) review fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE DOMAIN pr355_num10_2 AS numeric(10, 2);
+CREATE DOMAIN pr355_num14_2 AS numeric(14, 2);
+CREATE TABLE pr355_outer (
+  id int PRIMARY KEY,
+  grp int,
+  a int,
+  d10_2 numeric(10, 2)
+);
+INSERT INTO pr355_outer VALUES
+  (1, 10, 0,  12.34),
+  (2, 10, 0,  56.78),
+  (3, 20, 5,  99.99),
+  (4, 20, NULL, -4.50);
+CREATE TABLE pr355_inner (
+  id int PRIMARY KEY,
+  k int,
+  v int,
+  d12_2 numeric(12, 2)
+);
+INSERT INTO pr355_inner VALUES
+  (1, 10, 0,   12.34),
+  (2, 10, 5,   56.78),
+  (3, 30, 99,  123456789.12);
+CREATE TABLE pr355_empty (
+  id int,
+  k int
+);
+CREATE TABLE pr355_many (id int PRIMARY KEY);
+INSERT INTO pr355_many SELECT g FROM generate_series(1, 200) g;
+ANALYZE pr355_outer;
+ANALYZE pr355_inner;
+ANALYZE pr355_empty;
+ANALYZE pr355_many;
+""")
+    verify_setup = (
+        "SET pg_yaap.verify_optimizer = on;\n"
+        "SET pg_yaap.numeric_mode = 'strict';\n"
+    )
+
+    # 1. P1-1: Correlated EXISTS / WHERE EXISTS / CASE EXISTS over 0-group, 0-agg
+    #    bare HAVING, GROUP BY (), and all-empty GROUPING SETS ((), ()) clears stale
+    #    outer correlations without leaving orphaned MaterializedCTEs or DELIM mark joins.
+    for qname, qsql, exp_yaap in (
+        (
+            'pr355_p1_1_where_exists_corr_bare_having',
+            'SELECT o.id FROM pr355_outer o '
+            'WHERE EXISTS (SELECT 1 FROM pr355_empty e WHERE e.k = o.grp HAVING 1 < 2) '
+            'ORDER BY o.id;',
+            True,
+        ),
+        (
+            'pr355_p1_1_where_exists_corr_bare_having_false',
+            'SELECT o.id FROM pr355_outer o '
+            'WHERE EXISTS (SELECT 1 FROM pr355_inner i WHERE i.k = o.grp HAVING 1 > 2) '
+            'ORDER BY o.id;',
+            True,
+        ),
+        (
+            'pr355_p1_1_select_exists_corr_bare_having',
+            'SELECT o.id, EXISTS (SELECT 1 FROM pr355_empty e WHERE e.k = o.grp HAVING 1 < 2) '
+            'FROM pr355_outer o ORDER BY o.id;',
+            None,
+        ),
+        (
+            'pr355_p1_1_where_exists_corr_empty_gsets',
+            'SELECT o.id FROM pr355_outer o '
+            'WHERE EXISTS ('
+            '  SELECT 1 FROM pr355_empty e WHERE e.k = o.grp GROUP BY GROUPING SETS ((), ())'
+            ') ORDER BY o.id;',
+            True,
+        ),
+        (
+            'pr355_p1_1_select_exists_corr_empty_gsets',
+            'SELECT o.id, EXISTS ('
+            '  SELECT 1 FROM pr355_empty e WHERE e.k = o.grp GROUP BY GROUPING SETS ((), ())'
+            ') FROM pr355_outer o ORDER BY o.id;',
+            None,
+        ),
+        (
+            'pr355_p1_1_top_empty_gsets_skips_dead_where',
+            'SELECT 1 AS one FROM (VALUES (0), (1)) d(x) '
+            'WHERE 1 / d.x = 1 GROUP BY GROUPING SETS ((), ());',
+            True,
+        ),
+    ):
+        assert_parity(
+            qname,
+            qsql,
+            expect_yaap=exp_yaap,
+            extra_setup=verify_setup,
+            workers_list=(1, 2),
+        )
+
+    # 2. P1-2: Scalar SubLink and ANY PARAM_SUBLINK DECIMAL precision mismatch
+    #    (narrowing DECIMAL(12,2) -> domain NUMERIC(10,2) enforces overflow check,
+    #     widening DECIMAL(12,2) -> domain NUMERIC(14,2) reinterprets cleanly).
+    assert_parity(
+        'pr355_p1_2_scalar_sublink_decimal_precision_narrow_and_widen',
+        'SELECT o.id, '
+        '  (SELECT i.d12_2 FROM pr355_inner i WHERE i.id = 1)::pr355_num10_2 AS n10, '
+        '  (SELECT i.d12_2 FROM pr355_inner i WHERE i.id = 1)::pr355_num14_2 AS n14, '
+        '  o.d10_2 = ANY (SELECT i.d12_2::pr355_num10_2 FROM pr355_inner i WHERE i.id <= 2) AS hit '
+        'FROM pr355_outer o ORDER BY o.id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'pr355_p1_2_scalar_sublink_decimal_precision_narrow_overflow',
+        'SELECT (SELECT i.d12_2 FROM pr355_inner i WHERE i.id = 3)::pr355_num10_2 '
+        'FROM pr355_outer o WHERE o.id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 3. P1-3: ANY / IN subquery whose root is positional LogicalLimit -> LogicalOrder
+    #    with an inner scalar subquery in ORDER BY remaps testexpr column bindings cleanly
+    #    when RestorePositionalOutputsIfNeeded wraps the subplan in a new LogicalProjection.
+    assert_parity(
+        'pr355_p1_3_where_in_limit_order_by_sublink',
+        'SELECT o.id FROM pr355_outer o '
+        'WHERE o.grp IN ('
+        '  SELECT i.k FROM pr355_inner i '
+        '  ORDER BY i.k + (SELECT 1), i.id LIMIT 2'
+        ') ORDER BY o.id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr355_p1_3_select_any_limit_order_by_sublink',
+        'SELECT o.id, o.grp = ANY ('
+        '  SELECT i.k FROM pr355_inner i '
+        '  ORDER BY i.k + (SELECT 1), i.id LIMIT 2'
+        ') AS matched FROM pr355_outer o ORDER BY o.id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 4. P2-4: RewriteToProducedBinding matches outer GROUP BY BoundLetExpression
+    #    (e.g. GROUP BY NULLIF(o.a, 0)) referenced inside a correlated subquery in
+    #    HAVING / SELECT, and handles nested ANY subqueries inside correlated subqueries.
+    assert_parity(
+        'pr355_p2_4_group_by_nullif_referenced_in_correlated_subquery',
+        'SELECT NULLIF(o.a, 0) AS g, COUNT(*), '
+        '  (SELECT COUNT(*) FROM pr355_inner i '
+        '   WHERE i.v IS NOT DISTINCT FROM NULLIF(o.a, 0) '
+        '     AND o.grp = ANY (SELECT i2.k FROM pr355_inner i2 WHERE i2.id = i.id)) AS sub_cnt '
+        'FROM pr355_outer o '
+        'GROUP BY NULLIF(o.a, 0), o.grp '
+        'HAVING EXISTS ('
+        '  SELECT 1 FROM pr355_inner i WHERE COALESCE(i.v, -1) = COALESCE(NULLIF(o.a, 0), -1)'
+        ') '
+        'ORDER BY g NULLS LAST, sub_cnt;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 5. P2-5: Multi-use BoundLetExpression with volatile function + subquery (e.g. simple
+    #    CASE / NULLIF / IS DISTINCT FROM over random() + (SELECT ...)) must never evaluate
+    #    random() twice (delegating cleanly to PG), whereas $1 + (SELECT ...) and
+    #    CURRENT_DATE + (SELECT ...) execute natively on YAAP.
+    vol_case_sql = (
+        "SELECT count(*) FILTER (WHERE tag = 'impossible') AS bad_cnt, count(*) AS total "
+        "FROM ("
+        "  SELECT CASE ((CASE WHEN pg_catalog.random() < 0.5 THEN 1 ELSE 2 END) + (SELECT 0)) "
+        "         WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'impossible' END AS tag "
+        "  FROM pr355_many"
+        ") s;"
+    )
+    assert_parity(
+        'pr355_p2_5_volatile_sublink_simple_case_single_eval',
+        vol_case_sql,
+        expect_yaap=False,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr355_p2_5_sqlvalue_sublink_nullif_runs_on_yaap',
+        "SELECT o.id, NULLIF(CURRENT_DATE + (SELECT 0), DATE '1999-01-01') IS NOT NULL "
+        "FROM pr355_outer o ORDER BY o.id;",
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    prep_let_sql = (
+        "SET plan_cache_mode = force_generic_plan;\n"
+        "PREPARE pr355_prep_let(int) AS "
+        "SELECT id, NULLIF($1 + (SELECT 1), 99) FROM pr355_outer ORDER BY id;\n"
+    )
+    exec_let_sql = (
+        "EXECUTE pr355_prep_let(98);\n"
+        "EXECUTE pr355_prep_let(10);\n"
+        "DEALLOCATE pr355_prep_let;\n"
+    )
+    pg_let_out = checked_sql(
+        setup_prefix(workers=1, enabled=False, extra=verify_setup) + prep_let_sql + exec_let_sql
+    )
+    for w in (1, 2):
+        exp_let = checked_sql(
+            setup_prefix(workers=w, enabled=True, extra=verify_setup)
+            + prep_let_sql
+            + "EXPLAIN (COSTS OFF) EXECUTE pr355_prep_let(98);\n"
+            + "DEALLOCATE pr355_prep_let;\n"
+        )
+        if 'Planner: YAAP optimizer' not in exp_let:
+            raise AssertionError(f'pr355_p2_5_param_sublink_nullif (w={w}) fell back:\n{exp_let}')
+        yaap_let_out = checked_sql(
+            setup_prefix(workers=w, enabled=True, extra=verify_setup) + prep_let_sql + exec_let_sql
+        )
+        if yaap_let_out != pg_let_out:
+            raise AssertionError(
+                f'pr355_p2_5_param_sublink_nullif (w={w}) mismatch:\nPG:\n{pg_let_out}\nYAAP:\n{yaap_let_out}'
+            )
+    print('[PASS] pr355_p2_5_param_sublink_nullif_generic_plan_yaap', flush=True)
 
 
 if __name__ == '__main__':

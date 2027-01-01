@@ -21,20 +21,78 @@ using namespace binder_detail;
 namespace {
 
 std::string
-SubLinkName(int sublink_type)
+CanonicalizePgSubselectSemanticKey(const char *raw)
+{
+	if (raw == nullptr)
+		return {};
+	static constexpr const char *kLocFields[] = {
+		"location ",
+		"list_start ",
+		"list_end ",
+		"rexpr_list_start ",
+		"rexpr_list_end ",
+		"stmt_location ",
+		"stmt_len ",
+		"name_location ",
+		"lsn_location ",
+	};
+	const size_t len = std::strlen(raw);
+	std::string out;
+	out.reserve(len);
+	bool escaped = false;
+	for (size_t i = 0; i < len;)
+	{
+		if (!escaped && raw[i] == ' ' && i + 2 < len && raw[i + 1] == ':')
+		{
+			size_t matched_end = 0;
+			for (const char *fld : kLocFields)
+			{
+				const size_t flen = std::strlen(fld);
+				if (i + 2 + flen < len && std::memcmp(raw + i + 2, fld, flen) == 0)
+				{
+					size_t p = i + 2 + flen;
+					if (p < len && raw[p] == '-')
+						++p;
+					const size_t digits_start = p;
+					while (p < len && raw[p] >= '0' && raw[p] <= '9')
+						++p;
+					if (p > digits_start &&
+						(p == len || raw[p] == ' ' || raw[p] == '}' || raw[p] == ')'))
+					{
+						matched_end = p;
+						break;
+					}
+				}
+			}
+			if (matched_end > i)
+			{
+				i = matched_end;
+				continue;
+			}
+		}
+		out.push_back(raw[i]);
+		escaped = (!escaped && raw[i] == '\\');
+		++i;
+	}
+	return out;
+}
+
+yaap::SubqueryKind
+MapPgSubLinkType(::SubLinkType sublink_type)
 {
 	switch (sublink_type)
 	{
-		case 0: return "EXISTS";
-		case 1: return "ALL";
-		case 2: return "ANY";
-		case 3: return "ROWCOMPARE";
-		case 4: return "EXPR";
-		case 5: return "MULTIEXPR";
-		case 6: return "ARRAY";
-		case 7: return "CTE";
-		default: return "SUBLINK";
+		case EXISTS_SUBLINK:     return yaap::SubqueryKind::EXISTS;
+		case ALL_SUBLINK:        return yaap::SubqueryKind::ALL;
+		case ANY_SUBLINK:        return yaap::SubqueryKind::ANY;
+		case ROWCOMPARE_SUBLINK: return yaap::SubqueryKind::ROWCOMPARE;
+		case EXPR_SUBLINK:       return yaap::SubqueryKind::SCALAR;
+		case MULTIEXPR_SUBLINK:  return yaap::SubqueryKind::MULTIEXPR;
+		case ARRAY_SUBLINK:      return yaap::SubqueryKind::ARRAY;
+		case CTE_SUBLINK:
+			throw yaap::UnsupportedQueryException("Unsupported SubLink type: CTE");
 	}
+	throw yaap::UnsupportedQueryException("Unsupported SubLink type");
 }
 
 const char *
@@ -197,13 +255,13 @@ ExpressionContainsSubquery(const yaap::Expression *expr)
 		case yaap::ExpressionType::BOUND_CAST:
 			return ExpressionContainsSubquery(
 				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
-		case yaap::ExpressionType::BOUND_BINDER_DEFERRED:
+		case yaap::ExpressionType::BOUND_LET:
 		{
-			const auto *def = static_cast<const BinderDeferredExpression *>(expr);
-			for (const auto &c : def->children)
-				if (ExpressionContainsSubquery(c.get()))
+			const auto *let = static_cast<const yaap::BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+				if (ExpressionContainsSubquery(b.get()))
 					return true;
-			return false;
+			return ExpressionContainsSubquery(let->body.get());
 		}
 		default:
 			return false;
@@ -1075,9 +1133,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, SubLink))
 	{
 		SubLink *sublink = reinterpret_cast<SubLink *>(pg_expr);
-		if (sublink->subLinkType == CTE_SUBLINK)
-			throw yaap::UnsupportedQueryException(
-				"Unsupported SubLink type: " + SubLinkName(static_cast<int>(sublink->subLinkType)));
+		const yaap::SubqueryKind subq_kind = MapPgSubLinkType(sublink->subLinkType);
 		LogicalType sublink_lt = LogicalType::Boolean();
 		if (sublink->subLinkType == EXPR_SUBLINK ||
 			sublink->subLinkType == ROWCOMPARE_SUBLINK ||
@@ -1090,9 +1146,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				static_cast<uint32_t>(SafeExprCollation(pg_expr)),
 				type_registry_).logical_type;
 		}
-		auto subquery_expr = std::make_unique<yaap::BoundSubqueryExpression>(
-			static_cast<int>(sublink->subLinkType),
-			SubLinkName(static_cast<int>(sublink->subLinkType)));
+		auto subquery_expr = std::make_unique<yaap::BoundSubqueryExpression>(subq_kind);
 		subquery_expr->return_type = sublink_lt;
 
 		if (sublink->subselect != nullptr && IsA(sublink->subselect, Query))
@@ -1102,7 +1156,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					return nodeToString(sublink->subselect);
 				}));
 				if (subq_str)
-					subquery_expr->subplan_semantic_key = subq_str.get();
+					subquery_expr->subplan_semantic_key =
+						CanonicalizePgSubselectSemanticKey(subq_str.get());
 			}
 			const ::Query *sub_q = reinterpret_cast<const ::Query *>(sublink->subselect);
 			BindQueryMode sub_mode = BindQueryMode::NORMAL;
@@ -1154,30 +1209,71 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto plan = child.BindQuery(sub_q, sub_mode);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
-			if (sublink->subLinkType == EXPR_SUBLINK &&
-				SafeExprTypmod(pg_expr) < VARHDRSZ &&
-				(sublink_lt.id == LogicalTypeId::DECIMAL ||
-				 sublink_lt.id == LogicalTypeId::VARNUMERIC))
+			if (sublink->subLinkType == EXPR_SUBLINK ||
+				sublink->subLinkType == MULTIEXPR_SUBLINK)
 			{
 				auto sub_outputs = CollectProducedOutputs(plan.get(), shared_state_.get());
-				if (sub_outputs.size() == 1 &&
+				if (sub_outputs.size() != 1)
+					throw yaap::UnsupportedQueryException("Scalar SubLink must return 1 column");
+				if (sublink->subLinkType == EXPR_SUBLINK &&
+					SafeExprTypmod(pg_expr) < VARHDRSZ &&
+					(sublink_lt.id == LogicalTypeId::DECIMAL ||
+					 sublink_lt.id == LogicalTypeId::VARNUMERIC) &&
 					(sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL ||
 					 sub_outputs[0].logical_type.id == LogicalTypeId::VARNUMERIC))
 				{
 					sublink_lt = sub_outputs[0].logical_type;
 					subquery_expr->return_type = sublink_lt;
 				}
+				else if (sublink_lt.IsValid() &&
+						 sublink_lt.id != LogicalTypeId::UNTYPED_NULL &&
+						 sub_outputs[0].logical_type.IsValid() &&
+						 (sub_outputs[0].logical_type.id != sublink_lt.id ||
+						  sub_outputs[0].logical_type.StoragePhysicalType() !=
+							  sublink_lt.StoragePhysicalType() ||
+						  (sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL &&
+						   (sub_outputs[0].logical_type.scale != sublink_lt.scale ||
+							sub_outputs[0].logical_type.precision != sublink_lt.precision))))
+				{
+					auto col_ref = std::make_unique<yaap::BoundColumnRefExpression>(
+						sub_outputs[0].binding,
+						"subquery",
+						sub_outputs[0].name,
+						sub_outputs[0].logical_type);
+					auto coerced = CastOrAdoptType(std::move(col_ref), sublink_lt, type_registry_);
+					auto coerce_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+					coerce_proj->output_names.push_back(sub_outputs[0].name);
+					coerce_proj->expressions.push_back(std::move(coerced));
+					coerce_proj->children.push_back(std::move(plan));
+					plan = std::move(coerce_proj);
+				}
 			}
-			if (sublink->subLinkType == ARRAY_SUBLINK)
+			else if (sublink->subLinkType == ARRAY_SUBLINK)
 			{
 				if (sublink->testexpr != nullptr)
 					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK with testexpr");
+				auto sub_outputs = CollectProducedOutputs(plan.get(), shared_state_.get());
+				if (sub_outputs.size() != 1 ||
+					!sub_outputs[0].logical_type.IsValid() ||
+					!sub_outputs[0].logical_type.IsPassThroughSafe())
+				{
+					throw yaap::UnsupportedQueryException(
+						"Unsupported ARRAY_SUBLINK element expression type");
+				}
 				const Oid arr_oid = SafeExprType(pg_expr);
 				const int32 arr_typmod = SafeExprTypmod(pg_expr);
 				const Oid arr_coll = SafeExprCollation(pg_expr);
 				const Oid elem_oid = InvokePgKernelCall([&]() { return get_element_type(arr_oid); });
-				if (!OidIsValid(elem_oid) || OidIsValid(InvokePgKernelCall([&]() { return get_element_type(elem_oid); })))
+				if (!OidIsValid(elem_oid) ||
+					OidIsValid(InvokePgKernelCall([&]() { return get_element_type(elem_oid); })))
+				{
 					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK element type");
+				}
+				bool found_arr_agg = false;
+				auto arr_agg_probe = yaap::core::AggregateRegistry::Instance().Resolve(
+					"array_agg", {sub_outputs[0].logical_type}, false, sublink_lt, &found_arr_agg);
+				if (!found_arr_agg || !arr_agg_probe.IsValid())
+					throw yaap::UnsupportedQueryException("Failed to resolve array_agg for ARRAY_SUBLINK");
 				ScopedPallocPtr<ArrayType> empty_arr(InvokePgKernelCall([&]() {
 					return construct_empty_array(elem_oid);
 				}));
@@ -1188,35 +1284,50 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					static_cast<uintptr_t>(PointerGetDatum(empty_arr.get())),
 					false);
 				empty_arr.Reset();
-				plan = WrapArraySublinkPlan(*this, std::move(plan), sublink_lt, std::move(empty_const));
+				subquery_expr->empty_array_const = std::move(empty_const);
 			}
 			subquery_expr->subquery_plan = std::move(plan);
 		}
 		if (sublink->testexpr != nullptr)
 		{
-			std::vector<LogicalType> sub_param_types;
+			SublinkParamScope scope;
 			if (subquery_expr->subquery_plan)
 			{
 				auto sub_outputs = CollectProducedOutputs(
 					subquery_expr->subquery_plan.get(), shared_state_.get());
-				sub_param_types.reserve(sub_outputs.size());
+				scope.outputs.reserve(sub_outputs.size());
+				subquery_expr->inner_output_bindings.reserve(sub_outputs.size());
 				for (const auto &out : sub_outputs)
-					sub_param_types.push_back(out.logical_type);
+				{
+					scope.outputs.push_back(SublinkParamOutput{
+						out.binding, out.name, out.logical_type});
+					subquery_expr->inner_output_bindings.push_back(out.binding);
+				}
 			}
-			struct SublinkParamTypesGuard {
-				std::vector<std::vector<LogicalType>> &stack;
-				SublinkParamTypesGuard(std::vector<std::vector<LogicalType>> &s,
-									   std::vector<LogicalType> types)
+			if (scope.outputs.empty())
+				throw yaap::UnsupportedQueryException("SubLink testexpr missing subquery outputs");
+
+			struct SublinkParamScopeGuard {
+				std::vector<SublinkParamScope> &stack;
+				SublinkParamScopeGuard(std::vector<SublinkParamScope> &s,
+									   SublinkParamScope sc)
 					: stack(s)
 				{
-					stack.push_back(std::move(types));
+					stack.push_back(std::move(sc));
 				}
-				~SublinkParamTypesGuard() { stack.pop_back(); }
-			} param_guard(sublink_param_types_stack_, std::move(sub_param_types));
+				~SublinkParamScopeGuard() { stack.pop_back(); }
+			} param_guard(sublink_param_stack_, std::move(scope));
 
 			auto testexpr = BindExpression(sublink->testexpr);
 			if (!testexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink test expression");
+			if (sublink->subLinkType == ROWCOMPARE_SUBLINK &&
+				sublink_param_stack_.back().matched_outputs.size() !=
+					sublink_param_stack_.back().outputs.size())
+			{
+				throw yaap::UnsupportedQueryException(
+					"ROWCOMPARE_SUBLINK did not reference all subquery columns");
+			}
 			subquery_expr->children.push_back(std::move(testexpr));
 		}
 		return subquery_expr;
@@ -1328,28 +1439,45 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		Param *param = reinterpret_cast<Param *>(pg_expr);
 		if (param->paramkind == PARAM_SUBLINK)
 		{
+			if (sublink_param_stack_.empty() ||
+				param->paramid < 1 ||
+				static_cast<size_t>(param->paramid) > sublink_param_stack_.back().outputs.size())
+			{
+				throw yaap::UnsupportedQueryException(
+					"Invalid SubLink PARAM_SUBLINK column reference");
+			}
+			auto &scope = sublink_param_stack_.back();
+			const size_t out_idx = static_cast<size_t>(param->paramid - 1);
+			scope.matched_outputs.insert(out_idx);
+			const auto &output = scope.outputs[out_idx];
+
 			LogicalType plt = TypeBinder::BindType(
 				static_cast<uint32_t>(param->paramtype),
 				param->paramtypmod,
 				static_cast<uint32_t>(param->paramcollid),
 				type_registry_).logical_type;
-			if (!sublink_param_types_stack_.empty() &&
-				param->paramid >= 1 &&
-				static_cast<size_t>(param->paramid) <= sublink_param_types_stack_.back().size() &&
-				param->paramtypmod < VARHDRSZ &&
-				(plt.id == LogicalTypeId::DECIMAL || plt.id == LogicalTypeId::VARNUMERIC))
+			if (param->paramtypmod < VARHDRSZ &&
+				(plt.id == LogicalTypeId::DECIMAL || plt.id == LogicalTypeId::VARNUMERIC) &&
+				(output.logical_type.id == LogicalTypeId::DECIMAL ||
+				 output.logical_type.id == LogicalTypeId::VARNUMERIC))
 			{
-				const LogicalType &sub_lt =
-					sublink_param_types_stack_.back()[static_cast<size_t>(param->paramid - 1)];
-				if (sub_lt.id == LogicalTypeId::DECIMAL || sub_lt.id == LogicalTypeId::VARNUMERIC)
-					plt = sub_lt;
+				plt = output.logical_type;
 			}
-			return yaap::BoundParamExpression::MakeSublink(
-				static_cast<uint32_t>(param->paramid),
-				static_cast<uint32_t>(param->paramtype),
-				param->paramtypmod,
-				static_cast<uint32_t>(param->paramcollid),
-				plt);
+			const LogicalType rt = output.logical_type.IsValid() ? output.logical_type : plt;
+			std::unique_ptr<yaap::Expression> col_ref =
+				std::make_unique<yaap::BoundColumnRefExpression>(
+					output.binding, "subquery", output.name, rt);
+			if (plt.IsValid() &&
+				plt.id != LogicalTypeId::UNTYPED_NULL &&
+				rt.IsValid() &&
+				(rt.id != plt.id ||
+				 rt.StoragePhysicalType() != plt.StoragePhysicalType() ||
+				 (rt.id == LogicalTypeId::DECIMAL &&
+				  (rt.scale != plt.scale || rt.precision != plt.precision))))
+			{
+				col_ref = CastOrAdoptType(std::move(col_ref), plt, type_registry_);
+			}
+			return col_ref;
 		}
 		if (param->paramkind == PARAM_EXTERN)
 		{

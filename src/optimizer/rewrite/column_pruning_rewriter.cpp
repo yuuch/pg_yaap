@@ -344,9 +344,10 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			std::set<BindingKey> child_required = required;
 			auto &distinct = static_cast<LogicalDistinct &>(op);
 			CollectExpressionListBindings(distinct.expressions, child_required);
+			CollectOrderBindings(distinct.distinct_on_orders, child_required);
 			PruneRequiredColumns(op.children[0],
 								 child_required,
-								 all_outputs_required || distinct.expressions.empty(),
+								 all_outputs_required || distinct.expressions.empty() || distinct.is_distinct_on,
 								 allow_unsafe_single_prune);
 			return;
 		}
@@ -631,16 +632,21 @@ CompactDeadProjectionColumns(LogicalOperator *op,
 				CompactDeadProjectionColumns(ch.get(), positional_outputs, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			const auto *dist = static_cast<const LogicalDistinct *>(op);
 			const bool child_pos =
 				positional_outputs ||
-				static_cast<const LogicalDistinct *>(op)->expressions.empty();
+				dist->expressions.empty() ||
+				dist->is_distinct_on;
 			for (auto &ch : op->children)
 				CompactDeadProjectionColumns(ch.get(), child_pos, allow_unsafe_single_prune, all_refs, remapped);
 			return;
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			auto *agg = static_cast<LogicalAggregate *>(op);
-			if (!positional_outputs && !agg->expressions.empty())
+			if (!positional_outputs &&
+				!agg->expressions.empty() &&
+				agg->grouping_sets.empty() &&
+				agg->grouping_functions.empty())
 			{
 				const size_t n = agg->expressions.size();
 				const bool sync_names = (agg->aggregate_names.size() == n);

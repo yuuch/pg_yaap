@@ -58,6 +58,9 @@ void CollectExpressionBindings(const Expression *expression, std::set<BindingKey
 void CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out);
 void CollectUniqueExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out);
 void CollectReferencedTables(const Expression *expression, std::set<size_t> &table_indexes);
+void CountLetBindingReferences(const Expression *expression,
+							   size_t let_table_index,
+							   std::vector<size_t> &counts) noexcept;
 
 void CollectSubtreeBindings(const LogicalOperator *op, std::set<BindingKey> &out);
 void CollectUniqueSubtreeColumnRefs(

@@ -747,6 +747,15 @@ ExprMayThrow(const Expression *expr) noexcept
 			}
 			return false;
 		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+			{
+				if (ExprMayThrow(b.get()))
+					return true;
+			}
+			return ExprMayThrow(let->body.get());
+		}
 		case ExpressionType::BOUND_SUBQUERY:
 			return true;
 		default:
@@ -885,6 +894,15 @@ ExprIsDeterministicForBoolShortCircuit(const Expression *e) noexcept
 					return false;
 			}
 			return ExprIsDeterministicForBoolShortCircuit(fn->filter_expr.get());
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(e);
+			for (const auto &b : let->bindings)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(b.get()))
+					return false;
+			}
+			return ExprIsDeterministicForBoolShortCircuit(let->body.get());
 		}
 		default:
 			return false;
@@ -1675,6 +1693,68 @@ ConstantDecimalExprOverflows128Bit(const Expression &expr)
 	}
 
 	return false;
+}
+
+bool
+IsSingleEvalSafeForDuplicateInlining(const Expression *e, int depth) noexcept
+{
+	if (!e || depth > 24)
+		return false;
+	switch (e->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_PARAM:
+		case ExpressionType::BOUND_SQL_VALUE:
+			return true;
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(e);
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic &&
+				(cast->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0)
+			{
+				return false;
+			}
+			return IsSingleEvalSafeForDuplicateInlining(cast->child.get(), depth + 1);
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			if (fn->winref != 0 ||
+				(fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic &&
+				 (fn->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) == 0))
+			{
+				return false;
+			}
+			for (const auto &ch : fn->children)
+			{
+				if (!IsSingleEvalSafeForDuplicateInlining(ch.get(), depth + 1))
+					return false;
+			}
+			return !fn->filter_expr ||
+				   IsSingleEvalSafeForDuplicateInlining(fn->filter_expr.get(), depth + 1);
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
+			{
+				if (!IsSingleEvalSafeForDuplicateInlining(ch.get(), depth + 1))
+					return false;
+			}
+			return true;
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsSingleEvalSafeForDuplicateInlining(chk.when_expr.get(), depth + 1) ||
+					!IsSingleEvalSafeForDuplicateInlining(chk.then_expr.get(), depth + 1))
+				{
+					return false;
+				}
+			}
+			return !c->else_expr ||
+				   IsSingleEvalSafeForDuplicateInlining(c->else_expr.get(), depth + 1);
+		}
+		default:
+			return false;
+	}
 }
 
 }  // namespace yaap

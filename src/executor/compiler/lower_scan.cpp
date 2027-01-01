@@ -1,6 +1,7 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace pg_yaap::compiler_detail {
@@ -424,10 +425,17 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 			const auto smode = (scan.tablesample.method == yaap::TableSampleMethod::SYSTEM)
 				? pg_yaap::pipeline::TableSampleModeDesc::SYSTEM
 				: pg_yaap::pipeline::TableSampleModeDesc::BERNOULLI;
+			const double pct = scan.tablesample.sample_percent;
+			uint64_t cutoff = 0;
+			if (pct >= 100.0)
+				cutoff = static_cast<uint64_t>(UINT32_MAX) + 1ULL;
+			else if (pct > 0.0)
+				cutoff = static_cast<uint64_t>(
+					std::rint((static_cast<double>(UINT32_MAX) + 1.0) * pct / 100.0));
 			scan_desc.body.seq_scan.sample_mode = static_cast<uint8_t>(smode);
 			scan_desc.body.seq_scan.sample_has_seed = scan.tablesample.has_repeat_seed ? 1 : 0;
 			scan_desc.body.seq_scan.sample_seed = scan.tablesample.repeat_seed;
-			scan_desc.body.seq_scan.sample_cutoff = scan.tablesample.sample_cutoff;
+			scan_desc.body.seq_scan.sample_cutoff = cutoff;
 		}
 		if (scan.emit_rowref)
 		{

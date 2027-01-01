@@ -210,6 +210,14 @@ HasLiveSubqueryPlan(const Expression *expr) noexcept
 		case ExpressionType::BOUND_CAST:
 			return HasLiveSubqueryPlan(
 				static_cast<const BoundCastExpression *>(expr)->child.get());
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings) {
+				if (HasLiveSubqueryPlan(b.get()))
+					return true;
+			}
+			return HasLiveSubqueryPlan(let->body.get());
+		}
 		default:
 			return false;
 	}
@@ -229,15 +237,25 @@ CloneDecorrelateExpr(const Expression *expr)
 	switch (expr->type) {
 		case ExpressionType::BOUND_SUBQUERY: {
 			const auto *src = static_cast<const BoundSubqueryExpression *>(expr);
-			auto dst = std::make_unique<BoundSubqueryExpression>(
-				src->sublink_type, src->sublink_name);
+			auto dst = std::make_unique<BoundSubqueryExpression>(src->subquery_kind);
 			dst->return_type = src->return_type;
 			dst->subplan_semantic_key = src->subplan_semantic_key;
+			if (src->empty_array_const != nullptr) {
+				dst->empty_array_const = src->empty_array_const->Clone();
+			}
 			dst->children = CloneDecorrelateExprList(src->children);
 			if (src->subquery_plan) {
 				dst->subquery_plan = CloneLogicalOperatorTree(src->subquery_plan.get());
 			}
 			return dst;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *src = static_cast<const BoundLetExpression *>(expr);
+			return std::make_unique<BoundLetExpression>(
+				src->let_table_index,
+				CloneDecorrelateExprList(src->bindings),
+				CloneDecorrelateExpr(src->body.get()),
+				src->return_type);
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *src = static_cast<const BoundFunctionExpression *>(expr);
@@ -347,17 +365,22 @@ CloneLogicalOperatorTree(const LogicalOperator *op)
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto *src = static_cast<const LogicalAggregate *>(op);
 			auto dst = std::make_unique<LogicalAggregate>(src->group_index, src->aggregate_index);
+			dst->grouping_func_index = src->grouping_func_index;
 			dst->groups = CloneDecorrelateExprList(src->groups);
 			dst->expressions = CloneDecorrelateExprList(src->expressions);
 			dst->group_names = src->group_names;
 			dst->aggregate_names = src->aggregate_names;
+			dst->grouping_sets = src->grouping_sets;
+			dst->grouping_functions = src->grouping_functions;
 			out = std::move(dst);
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			const auto *src = static_cast<const LogicalDistinct *>(op);
 			auto dst = std::make_unique<LogicalDistinct>();
+			dst->is_distinct_on = src->is_distinct_on;
 			dst->expressions = CloneDecorrelateExprList(src->expressions);
+			dst->distinct_on_orders = CloneDecorrelatedOrders(src->distinct_on_orders);
 			out = std::move(dst);
 			break;
 		}

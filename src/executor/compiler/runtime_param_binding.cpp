@@ -303,8 +303,6 @@ RuntimeParamCollector::Bind(const yaap::Expression &expr,
 	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
 	{
 		const auto *p = static_cast<const yaap::BoundParamExpression *>(&expr);
-		if (!p->IsExtern())
-			return false;
 		spec.kind = yaap::core::RuntimeParamSourceKind::PARAM_EXTERN;
 		spec.param_id_or_op = p->param_id;
 		spec.host_type_tag = p->type_tag;

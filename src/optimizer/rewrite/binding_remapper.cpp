@@ -43,10 +43,23 @@ RemapExpressionBindings(Expression *expression,
 			return;
 		case ExpressionType::BOUND_SUBQUERY: {
 			auto *sq = static_cast<BoundSubqueryExpression *>(expression);
+			for (auto &cb : sq->inner_output_bindings)
+			{
+				auto it = replacements.find(ToBindingKey(cb));
+				if (it != replacements.end())
+					cb = it->second;
+			}
 			for (auto &ch : sq->children)
 				RemapExpressionBindings(ch.get(), replacements);
 			if (sq->subquery_plan)
 				RemapPlanColumnBindings(sq->subquery_plan.get(), replacements);
+			return;
+		}
+		case ExpressionType::BOUND_LET: {
+			auto *let = static_cast<BoundLetExpression *>(expression);
+			for (auto &b : let->bindings)
+				RemapExpressionBindings(b.get(), replacements);
+			RemapExpressionBindings(let->body.get(), replacements);
 			return;
 		}
 		case ExpressionType::BOUND_CASE: {
@@ -124,10 +137,14 @@ RemapPlanColumnBindings(LogicalOperator *op,
 			for (auto &o : static_cast<LogicalOrder *>(op)->orders)
 				RemapExpressionBindings(o.expression.get(), replacements);
 			break;
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			for (auto &e : static_cast<LogicalDistinct *>(op)->expressions)
+		case LogicalOperatorType::LOGICAL_DISTINCT: {
+			auto *dist = static_cast<LogicalDistinct *>(op);
+			for (auto &e : dist->expressions)
 				RemapExpressionBindings(e.get(), replacements);
+			for (auto &o : dist->distinct_on_orders)
+				RemapExpressionBindings(o.expression.get(), replacements);
 			break;
+		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			auto *win = static_cast<LogicalWindow *>(op);
 			for (auto &e : win->partitions)

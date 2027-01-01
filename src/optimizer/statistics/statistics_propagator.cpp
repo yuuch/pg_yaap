@@ -1043,6 +1043,10 @@ RelationStatisticsHelper::ExtractImpl(const LogicalOperator &op, CteStatsMap &ct
 							: FindMinDelimGetCardFallback(op.children[i].get()));
 					if (setop.setop_type == SetOperationType::UNION)
 						total_card = SaturatingCardinalityAdd(total_card, branch_stats.cardinality);
+					else if (setop.setop_type == SetOperationType::INTERSECT)
+						total_card = (i == 0) ? branch_stats.cardinality : std::min(total_card, branch_stats.cardinality);
+					else if (setop.setop_type == SetOperationType::EXCEPT && i == 0)
+						total_card = branch_stats.cardinality;
 				}
 			}
 			stats.cardinality = op.estimated_cardinality > 0

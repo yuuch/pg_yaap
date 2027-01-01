@@ -110,7 +110,7 @@ IsGroundScalarFoldCandidate(const Expression *e) noexcept
 		case ExpressionType::BOUND_PARAM:
 		case ExpressionType::BOUND_SQL_VALUE:
 		case ExpressionType::BOUND_AGGREGATE:
-		case ExpressionType::BOUND_BINDER_DEFERRED:
+		case ExpressionType::BOUND_LET:
 			return false;
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
