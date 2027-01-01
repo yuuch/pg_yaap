@@ -2960,6 +2960,101 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
         self.assertEqual(out.bug_status, BUG_WRONG_RESULT)
         self.assertIn("ORDER BY", out.detail)
 
+    def test_run_52998601891_343_cross_where_42p22_and_344_date_bin_0a000(self) -> None:
+        # #343: cross-WHERE subquery/window pushdown without syntactic AND skips
+        # ONLY when disabling predicate_ordering reproduces 42P22 on YAAP itself.
+        sql_343 = (
+            "SELECT NULL AS c0 FROM ("
+            "SELECT pg_catalog.min(NULL) OVER () AS c3, ref_0.id AS c8 "
+            "FROM rq.collation_matrix AS ref_0 WHERE ref_0.s_icu !~ ref_0.s_c"
+            ") AS subq_0 WHERE subq_0.c8 IS NULL"
+        )
+        err_42p22_regex = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for regular expression",
+        )
+        h_343_ok = self._make_harness(
+            pg_res=err_42p22_regex,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        orig_yaap_343 = h_343_ok.yaap_session.execute
+        h_343_ok.yaap_session.execute = (  # type: ignore[method-assign]
+            lambda q, timeout_ms=5000, explain=False, _orig=orig_yaap_343: err_42p22_regex
+            if (not explain and "predicate_ordering" in q)
+            else _orig(q, timeout_ms=timeout_ms, explain=explain)
+        )
+        self.assertEqual(
+            h_343_ok.evaluate_statement(
+                sql_343, analyze_sql_determinism(sql_343), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        # Without predicate_ordering reproducing 42P22, #343 MUST still fail!
+        h_343_bad = self._make_harness(
+            pg_res=err_42p22_regex,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        self.assertEqual(
+            h_343_bad.evaluate_statement(
+                sql_343, analyze_sql_determinism(sql_343), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # #344: data-dependent date_bin 0A000 skips under OR / subquery eval-order
+        # short-circuiting, while standalone date_bin and generic 0A000 still fail.
+        err_0a000_date_bin = SessionResult(
+            ok=False,
+            sqlstate="0A000",
+            error_msg="timestamps cannot be binned into intervals containing months or years",
+        )
+        err_0a000_generic = SessionResult(
+            ok=False,
+            sqlstate="0A000",
+            error_msg="feature not supported",
+        )
+        sql_344_or = (
+            "SELECT NULL FROM rq.part_sales_def ref_0 "
+            "WHERE pg_catalog.date_bin((SELECT min(iv) FROM rq.type_matrix), "
+            "(SELECT min(ts) FROM rq.type_extremes), (SELECT max(ts) FROM rq.type_extremes)) <> "
+            "(SELECT max(ts) FROM rq.type_extremes) OR TRUE"
+        )
+        h_344_or = self._make_harness(
+            pg_res=err_0a000_date_bin,
+            yaap_res=SessionResult(ok=True, rows=[("",)] * 5),
+        )
+        self.assertEqual(
+            h_344_or.evaluate_statement(
+                sql_344_or, analyze_sql_determinism(sql_344_or), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+        h_344_gen = self._make_harness(
+            pg_res=err_0a000_generic,
+            yaap_res=SessionResult(ok=True, rows=[("",)] * 5),
+        )
+        self.assertEqual(
+            h_344_gen.evaluate_statement(
+                sql_344_or, analyze_sql_determinism(sql_344_or), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+        sql_344_standalone = (
+            "SELECT pg_catalog.date_bin(INTERVAL '1 month', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-01')"
+        )
+        h_344_st = self._make_harness(
+            pg_res=err_0a000_date_bin,
+            yaap_res=SessionResult(ok=True, rows=[]),
+        )
+        self.assertEqual(
+            h_344_st.evaluate_statement(
+                sql_344_standalone, analyze_sql_determinism(sql_344_standalone), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

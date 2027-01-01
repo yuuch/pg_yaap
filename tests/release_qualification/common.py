@@ -752,6 +752,11 @@ _KNOWN_PG_DATA_DEPENDENT_54000_SUBSTRINGS = (
     "null character not permitted",
 )
 
+_KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS = (
+    "nondeterministic collations are not supported",
+    "timestamps cannot be binned into intervals containing months or years",
+)
+
 
 def has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
@@ -784,7 +789,10 @@ def is_valid_invariant8_eval_order_error(sqlstate: str, error_msg: str) -> bool:
     if sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846"}:
         return True
     if sqlstate == "0A000":
-        return "nondeterministic collations are not supported" in low or "encoding conversion" in low
+        return (
+            any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS)
+            or "encoding conversion" in low
+        )
     if sqlstate == "42P22":
         return "could not determine which collation to use" in low
     if sqlstate == "42883":
