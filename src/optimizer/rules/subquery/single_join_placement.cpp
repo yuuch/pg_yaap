@@ -787,6 +787,8 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			 left_arm_non_empty);
 		size_t left_matches = 0;
 		size_t right_matches = 0;
+		size_t single_only_left_matches = 0;
+		size_t single_only_right_matches = 0;
 		for (const auto &f : keep_filters)
 		{
 			const bool f_safe = IsGuaranteedNonThrowingOptimizerExpr(f.get());
@@ -801,8 +803,25 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 				else
 					non_single.insert(t);
 			}
-			if (!touches_single || non_single.empty())
+			if (!touches_single)
 				continue;
+			if (non_single.empty())
+			{
+				/*
+				 * A non-volatile filter referencing only uncorrelated
+				 * JOIN_SINGLE outputs can be pushed onto an eligible join arm
+				 * (preferring the smaller arm so a false predicate filters it
+				 * to 0 rows before an expensive outer join / non-equi join).
+				 */
+				if (!chain_has_correlated && IsNonVolatileSingleFilterExpr(f.get()))
+				{
+					if (can_push_inner_left && (allow_throwing_on_left || f_safe))
+						++single_only_left_matches;
+					if (can_push_inner_right && (allow_throwing_on_right || f_safe))
+						++single_only_right_matches;
+				}
+				continue;
+			}
 			if (can_push_inner_left && (allow_throwing_on_left || f_safe) &&
 				IsSubset(non_single, inner_left_tables))
 			{
@@ -814,10 +833,24 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 				++right_matches;
 			}
 		}
-		if (left_matches > 0 || right_matches > 0)
+		if (left_matches > 0 || right_matches > 0 ||
+			single_only_left_matches > 0 || single_only_right_matches > 0)
 		{
-			const size_t target_side =
-				(left_matches >= right_matches && left_matches > 0) ? 0 : 1;
+			size_t target_side = 0;
+			if (left_matches > 0 || right_matches > 0)
+			{
+				target_side = (left_matches >= right_matches && left_matches > 0) ? 0 : 1;
+			}
+			else if (single_only_left_matches > 0 && single_only_right_matches > 0)
+			{
+				const size_t left_card = inner_op->children[0]->estimated_cardinality;
+				const size_t right_card = inner_op->children[1]->estimated_cardinality;
+				target_side = (right_card < left_card) ? 1 : 0;
+			}
+			else
+			{
+				target_side = (single_only_left_matches > 0) ? 0 : 1;
+			}
 			const bool allow_throwing =
 				(target_side == 0) ? allow_throwing_on_left : allow_throwing_on_right;
 			std::set<size_t> target_tables =
@@ -829,7 +862,10 @@ SingleJoinPlacement::PlaceFilterOverSingleJoinChain(
 			{
 				std::set<size_t> refs;
 				CollectReferencedTables(f.get(), refs);
+				const bool single_only_ref =
+					!refs.empty() && IsSubset(refs, chain_single_tables);
 				if (!refs.empty() && IsSubset(refs, target_tables) &&
+					(!single_only_ref || IsNonVolatileSingleFilterExpr(f.get())) &&
 					(allow_throwing || IsGuaranteedNonThrowingOptimizerExpr(f.get())))
 				{
 					pushed_filters.push_back(std::move(f));

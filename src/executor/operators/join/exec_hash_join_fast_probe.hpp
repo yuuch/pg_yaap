@@ -124,7 +124,8 @@ void CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				    uint16_t output_column_count,
 				    PipelineChunk &out,
 				    uint16_t out_row_base,
-				    uint16_t batch_count);
+				    uint16_t batch_count,
+				    bool uniform_right_row = false);
 
 void CopyUnmatchedBuildRow(const TupleDataCollection *right_tdc,
 				   const uint8_t *right_row,

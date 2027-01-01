@@ -1470,7 +1470,8 @@ TryExecuteEmptyBuildShortCircuit(ExecCtx &ctx,
 				op_state.fast_probe.output_column_count,
 				out,
 				0,
-				in_logical);
+				in_logical,
+				/*uniform_right_row=*/true);
 			out.count = in_logical;
 			if (join_mode == HashJoinMatchMode::MARK)
 			{
@@ -1555,7 +1556,8 @@ TryExecuteZeroKeySingleBroadcast(ExecCtx &ctx,
 			op_state.fast_probe.output_column_count,
 			out,
 			0,
-			in_logical);
+			in_logical,
+			/*uniform_right_row=*/true);
 		out.count = in_logical;
 	};
 	if (is_segmented)

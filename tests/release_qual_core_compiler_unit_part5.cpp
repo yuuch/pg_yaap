@@ -1999,6 +1999,78 @@ TestSqlsmithRun52562551095Remediation()
 		assert(inner_sj->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		assert(static_cast<const LogicalComparisonJoin *>(inner_sj->children[0].get())->join_type == JOIN_INNER);
 	}
+
+	/* 7. (#360) SingleJoinPlacement pushes an uncorrelated JOIN_SINGLE + non-volatile
+	 *    single-only filter (`dim.c0 IS NULL`, non_single.empty()) below an INNER JOIN
+	 *    onto the smaller estimated-cardinality arm, while rejecting volatile filters. */
+	{
+		auto make_case = [&](bool volatile_filter) {
+			auto left_t = make_int_get(60, "big_left", 2047, 1);
+			auto right_t = make_int_get(61, "small_right", 240, 1);
+			auto inner_join = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			inner_join->estimated_cardinality = 98256;
+			inner_join->conditions.push_back(MakeBoundComparison(
+				"<",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{60}, ProjectionIndex{0}}, "big_left", "c0", LogicalType::Integer()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{61}, ProjectionIndex{0}}, "small_right", "c0", LogicalType::Integer())));
+			inner_join->children.push_back(std::move(left_t));
+			inner_join->children.push_back(std::move(right_t));
+
+			auto dim_scan = make_int_get(62, "dim", 2049, 1);
+			auto dim_lim = std::make_unique<LogicalLimit>();
+			dim_lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(1, "1"));
+			dim_lim->children.push_back(std::move(dim_scan));
+			auto sj = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
+			sj->estimated_cardinality = 98256;
+			sj->children.push_back(std::move(inner_join));
+			sj->children.push_back(std::move(dim_lim));
+
+			auto flt = std::make_unique<LogicalFilter>();
+			auto pred = std::make_unique<BoundFunctionExpression>(volatile_filter ? "vol_check" : "is_null");
+			pred->return_type = LogicalType::Boolean();
+			pred->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kIsNull, volatile_filter ? "vol_check" : "is_null",
+				{LogicalType::Integer()}, LogicalType::Boolean());
+			if (volatile_filter)
+			{
+				pred->bound_fn.properties.deterministic = false;
+				pred->bound_fn.properties.env_deps = 0;
+			}
+			pred->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{62}, ProjectionIndex{0}}, "dim", "c0", LogicalType::Integer()));
+			flt->expressions.push_back(std::move(pred));
+			flt->children.push_back(std::move(sj));
+
+			auto top_proj = std::make_unique<LogicalProjection>(TableIndex{63});
+			top_proj->output_names = {"l_c0", "r_c0"};
+			top_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{60}, ProjectionIndex{0}}, "big_left", "c0", LogicalType::Integer()));
+			top_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{61}, ProjectionIndex{0}}, "small_right", "c0", LogicalType::Integer()));
+			top_proj->children.push_back(std::move(flt));
+			return top_proj;
+		};
+
+		SingleJoinPlacement sjp;
+		auto pushed = sjp.Optimize(make_case(/*volatile_filter=*/false));
+		assert(pushed != nullptr && pushed->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(pushed->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *top_ij = static_cast<const LogicalComparisonJoin *>(pushed->children[0].get());
+		assert(top_ij->join_type == JOIN_INNER);
+		/* Pushed onto the smaller arm (children[1], 240 rows), not the larger arm (children[0], 2047 rows). */
+		assert(top_ij->children[0]->type == LogicalOperatorType::LOGICAL_GET);
+		assert(top_ij->children[1]->type == LogicalOperatorType::LOGICAL_FILTER);
+		assert(top_ij->children[1]->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const LogicalComparisonJoin *>(top_ij->children[1]->children[0].get())->join_type == JOIN_SINGLE);
+
+		auto unpushed = sjp.Optimize(make_case(/*volatile_filter=*/true));
+		assert(unpushed != nullptr && unpushed->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		assert(unpushed->children[0]->type == LogicalOperatorType::LOGICAL_FILTER);
+		assert(unpushed->children[0]->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		assert(static_cast<const LogicalComparisonJoin *>(unpushed->children[0]->children[0].get())->join_type == JOIN_SINGLE);
+	}
 }
 
 void
