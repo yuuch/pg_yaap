@@ -924,27 +924,28 @@ QueryBinder::TryEvalImmutablePgConstExpr(::Node *pg_expr, yaap::core::Value &out
 {
 	if (pg_expr == nullptr)
 		return false;
-	if (InvokePgKernelCall([pg_expr]() { return PgExprContainsMutableReadOnly(pg_expr); }))
-		return false;
-
-	if (IsA(pg_expr, Const))
-	{
-		const auto *con = reinterpret_cast<const ::Const *>(pg_expr);
-		return PgEdgeCodec::DatumToValue(
-			con->consttype,
-			con->consttypmod,
-			con->constcollid,
-			con->constvalue,
-			con->constisnull,
-			type_registry_,
-			&type_registry_,
-			out_val,
-			nullptr);
-	}
 
 	try
 	{
-		QueryBinder const_binder(type_registry_, nullptr, nullptr);
+		if (InvokePgKernelCall([pg_expr]() { return PgExprContainsMutableReadOnly(pg_expr); }))
+			return false;
+
+		if (IsA(pg_expr, Const))
+		{
+			const auto *con = reinterpret_cast<const ::Const *>(pg_expr);
+			return PgEdgeCodec::DatumToValue(
+				con->consttype,
+				con->consttypmod,
+				con->constcollid,
+				con->constvalue,
+				con->constisnull,
+				type_registry_,
+				&type_registry_,
+				out_val,
+				nullptr);
+		}
+
+		QueryBinder const_binder(type_registry_, nullptr, bound_params_);
 		auto bound = const_binder.BindExpression(pg_expr);
 		if (!bound || !bound->return_type.IsValid())
 			return false;
@@ -965,6 +966,18 @@ QueryBinder::TryEvalImmutablePgConstExpr(::Node *pg_expr, yaap::core::Value &out
 		throw;
 	}
 	catch (const yaap::UnsupportedQueryException &)
+	{
+		return false;
+	}
+	catch (const yaap::core::CoreEvalError &)
+	{
+		return false;
+	}
+	catch (const PgKernelErrorException &)
+	{
+		return false;
+	}
+	catch (const YaapPgError &)
 	{
 		return false;
 	}

@@ -13,8 +13,13 @@ duckdb/test/sql/cte/materialized/materialized_cte_parallel_buffered.test
 duckdb/test/sql/progress/test_verify_progress.test
 duckdb/test/sql/sql_export/numbered_scan_results.test
 
-# 3. SQL-unspecified predicate evaluation order (invalid integer cast vs short-circuit filter)
+# 3. SQL-unspecified predicate evaluation order & PG plan-time eval_const_expressions
+#    (dead CASE/OR branch constant errors or 0-row scan constant errors where PG errors
+#    at plan time while standard runtime short-circuiting / DuckDB / pg_yaap succeed)
 duckdb/test/sql/join/mark/simplifier_results.test
+datafusion/sqllogictest/test_files/case.slt
+duckdb/test/sql/optimizer/plan/dense_or_filter_pushdown.test
+duckdb/test/sql/function/date/test_date_trunc.test
 
 # 4. Multi-connection aborted-append / UNIQUE constraint races and concurrent global schema races
 # (including DuckDB storage/attach/* tests whose skipped ATTACH statements fall through to leaked global schemas like a.tbl / b.tbl)

@@ -56,6 +56,7 @@
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_capability_validator.hpp"
 #include "optimizer/physical/physical_operator_selection.hpp"
+#include "optimizer/physical/physical_plan_cost.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
 #include "optimizer/physical/access_path_selection.hpp"
@@ -184,5 +185,6 @@ void TestCompiledPlanVerifierAndGraphInvariants();
 void TestSqlsmithRun52729176724Remediation();
 void TestSqlsmithRun52790298479Remediation();
 void TestPr323ThinQueryBinderReviewFixes();
+void TestPostBatch4ReviewRemediation();
 
 #endif  // RELEASE_QUAL_CORE_COMPILER_UNIT_COMMON_HPP

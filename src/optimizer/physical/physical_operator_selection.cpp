@@ -1914,6 +1914,83 @@ IsPhysicalDelimGateSubtree(const PhysicalOperator *op) noexcept
 				}
 				cur = cur->children[0].get();
 				continue;
+			case PhysicalOperatorType::HASH_JOIN: {
+				const auto *hj = static_cast<const PhysicalHashJoin *>(cur);
+				if (hj->delim_join || hj->children.size() != 2 ||
+				    hj->children[0] == nullptr || hj->children[1] == nullptr) {
+					return false;
+				}
+				if (hj->join_type == JoinType::SEMI || hj->join_type == JoinType::ANTI) {
+					bool right_output = false;
+					const bool prev_semi_mode =
+						hj->exec_mode == PhysicalHashJoinExecMode::SEMI ||
+						hj->exec_mode == PhysicalHashJoinExecMode::ANTI ||
+						hj->exec_mode == PhysicalHashJoinExecMode::BUILD_SEMI ||
+						hj->exec_mode == PhysicalHashJoinExecMode::BUILD_ANTI;
+					if (prev_semi_mode) {
+						right_output = (hj->BuildLeft() != hj->BuildOutput());
+					}
+					if (!hj->outputs.empty()) {
+						const bool match_l =
+							OutputBindingsExactMatch(hj->outputs, hj->children[0]->outputs);
+						const bool match_r =
+							OutputBindingsExactMatch(hj->outputs, hj->children[1]->outputs);
+						if (!match_l && match_r) {
+							right_output = true;
+						} else if (match_l && !match_r) {
+							right_output = false;
+						}
+					}
+					const size_t outer_idx = right_output ? 1u : 0u;
+					const size_t inner_idx = 1u - outer_idx;
+					if (PhysicalSubtreeContainsDelimScan(hj->children[inner_idx].get())) {
+						return false;
+					}
+					saw_filter_or_limit = true;
+					cur = hj->children[outer_idx].get();
+					continue;
+				}
+				if (hj->join_type == JoinType::SINGLE || hj->join_type == JoinType::MARK) {
+					if (PhysicalSubtreeContainsDelimScan(hj->children[1].get())) {
+						return false;
+					}
+					cur = hj->children[0].get();
+					continue;
+				}
+				if (hj->join_type == JoinType::INNER &&
+				    hj->conditions.empty() &&
+				    hj->left_key_projections.empty() &&
+				    hj->right_key_projections.empty()) {
+					if (IsScalarPhysicalNode(hj->children[1].get()) &&
+					    !PhysicalSubtreeContainsDelimScan(hj->children[1].get())) {
+						cur = hj->children[0].get();
+						continue;
+					}
+					if (IsScalarPhysicalNode(hj->children[0].get()) &&
+					    !PhysicalSubtreeContainsDelimScan(hj->children[0].get())) {
+						cur = hj->children[1].get();
+						continue;
+					}
+				}
+				return false;
+			}
+			case PhysicalOperatorType::CROSS_PRODUCT: {
+				if (cur->children.size() != 2 ||
+				    cur->children[0] == nullptr || cur->children[1] == nullptr) {
+					return false;
+				}
+				if (IsScalarPhysicalNode(cur->children[1].get()) &&
+				    !PhysicalSubtreeContainsDelimScan(cur->children[1].get())) {
+					cur = cur->children[0].get();
+					continue;
+				}
+				if (IsScalarPhysicalNode(cur->children[0].get()) &&
+				    !PhysicalSubtreeContainsDelimScan(cur->children[0].get())) {
+					cur = cur->children[1].get();
+					continue;
+				}
+				return false;
+			}
 			default:
 				return false;
 		}

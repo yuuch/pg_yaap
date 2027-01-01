@@ -4313,6 +4313,7 @@ def main():
         test_pr300_compat_review_followups()
         test_pr320_parse_tree_immutability()
         test_pr323_thin_query_binder_review_fixes()
+        test_post_batch4_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -7695,12 +7696,12 @@ ANALYZE pr323_t;
             workers_list=(1, 2),
         )
         assert_parity(
-            f'pr323_varnumeric_window_sum_delegates_{num_mode}',
+            f'pr323_varnumeric_window_sum_{num_mode}',
             f"SELECT id, (SUM(CASE WHEN id = 1 THEN {huge} ELSE 1 END) OVER (ORDER BY id))::text "
             f"FROM pr323_t ORDER BY id;",
-            expect_yaap=False,
+            expect_yaap=True,
             extra_setup=mode_setup,
-            workers_list=(1,),
+            workers_list=(1, 2),
         )
 
     # 2. Constant 128-bit DECIMAL overflow in bounded mode delegates cleanly to PG
@@ -7865,6 +7866,176 @@ ANALYZE pr323_t;
         'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
         'SELECT v + 1 AS v FROM a) SELECT v + 1 AS v FROM a) '
         'SELECT v + 1 AS v FROM a) SELECT v FROM a;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+
+def test_post_batch4_review_fixes():
+    """Regression coverage for Post-Batch4 architecture & correctness review fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pb4_outer (id int PRIMARY KEY, x int NOT NULL);
+INSERT INTO pb4_outer SELECT g, g FROM generate_series(1, 100) g;
+CREATE TABLE pb4_zero (id int PRIMARY KEY, zero int NOT NULL);
+INSERT INTO pb4_zero SELECT g, 0 FROM generate_series(1, 16) g;
+CREATE TABLE pb4_varnum_win (
+  id int PRIMARY KEY,
+  grp int NOT NULL,
+  v38 numeric(38, 10),
+  v_unconstrained numeric
+);
+INSERT INTO pb4_varnum_win
+SELECT g,
+       g % 3,
+       CASE WHEN g % 7 = 0 THEN NULL
+            ELSE (g * 100000000000000000000000.1234567891)::numeric(38, 10) END,
+       CASE WHEN g % 11 = 0 THEN NULL
+            WHEN g = 19 THEN 'NaN'::numeric
+            ELSE ((g * 100000000000000000000000000000.0)::numeric
+                  + ('0.' || repeat('12345', 8))::numeric) END
+FROM generate_series(1, 40) g;
+ANALYZE pb4_outer;
+ANALYZE pb4_zero;
+ANALYZE pb4_varnum_win;
+""")
+    verify_setup = (
+        "SET pg_yaap.verify_optimizer = on;\n"
+        "SET pg_yaap.numeric_mode = 'strict';\n"
+    )
+
+    # 1. P1-1: Multi-row outer table (100 rows > 1) and 1-row outer table with untaken
+    #    correlated CASE branch whose inner arm has 1-row LIMIT 1 / DISTINCT / aggregate
+    #    pipeline breaker containing a throwing expression must short-circuit cleanly on
+    #    YAAP, including when the CASE WHEN guard compares against an ungrouped scalar
+    #    aggregate subquery while the THEN arm is an uncorrelated throwing EXISTS.
+    assert_parity(
+        'pb4_p1_1_multirow_correlated_case_exists_shortcircuit',
+        'SELECT count(*) FROM pb4_outer a '
+        'WHERE CASE WHEN a.x < 0 '
+        '           THEN EXISTS (SELECT 1 FROM (SELECT DISTINCT 1 / z.zero AS q FROM pb4_zero z WHERE z.id <= a.id) d) '
+        '           ELSE true END;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pb4_p1_1_multirow_correlated_case_subquery_in_when_guard',
+        'SELECT count(*) FROM pb4_outer a '
+        'WHERE CASE WHEN a.x < (SELECT min(x) - 100 FROM pb4_outer) '
+        '           THEN (SELECT max(1 / z.zero) FROM pb4_zero z WHERE z.id <= a.id) > 0 '
+        '           ELSE true END;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pb4_p1_1_one_row_scalar_agg_when_guard_uncorrelated_throwing_exists',
+        'SELECT count(*) FROM (SELECT * FROM pb4_outer WHERE id = 1) a '
+        'WHERE CASE WHEN a.x < (SELECT min(x) - 100 FROM pb4_outer) '
+        '           THEN EXISTS (SELECT 1 FROM (SELECT DISTINCT 1 / z.zero AS q FROM pb4_zero z) d) '
+        '           ELSE true END;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 2. P1-2: PostgreSQL NUMERIC_DSCALE_MAX (16383) format overflow parity on runtime string->DECIMAL casts
+    #    (duckdb/test/sql/cast/string_to_integer_exponent_cast.test:335,340,345,360).
+    assert_parity(
+        'pb4_p1_2_numeric_dscale_16383_boundary_ok',
+        "SELECT ('0.' || repeat('0', 16382) || '5e0')::NUMERIC(38, 0) FROM pb4_outer WHERE id = 1;",
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    for zcnt in (16383, 32768):
+        q_ovf = f"SELECT ('0.' || repeat('0', {zcnt}) || '5e0')::NUMERIC(38, 0) FROM pb4_outer WHERE id = 1;"
+        pg_ovf = run_sql(setup_prefix(workers=1, enabled=False, extra=verify_setup) + q_ovf)
+        assert pg_ovf.returncode != 0 and 'overflows numeric format' in pg_ovf.stderr.lower(), pg_ovf.stderr
+        assert_error(
+            f'pb4_p1_2_numeric_dscale_{zcnt + 1}_overflows_format',
+            q_ovf,
+            'overflows numeric format',
+            expect_yaap=True,
+            extra_setup=verify_setup,
+            workers_list=(1, 2),
+        )
+
+    # 3. P2-3: 12-level multi-consumer MATERIALIZED CTE constant chain converges cleanly
+    #    under verify_optimizer=on.
+    mat_ctes = ['c0 AS MATERIALIZED (SELECT 0 AS v)']
+    for lvl in range(1, 13):
+        prev = f'c{lvl - 1}'
+        mat_ctes.append(
+            f'c{lvl} AS MATERIALIZED ('
+            f'SELECT (a.v - b.v) + a.v + 1 AS v FROM {prev} a CROSS JOIN {prev} b)'
+        )
+    assert_parity(
+        'pb4_p2_3_deep_materialized_multi_consumer_cte_convergence',
+        'WITH ' + ', '.join(mat_ctes) + ' SELECT a.v + b.v FROM c12 a CROSS JOIN c12 b;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+
+    # 4. P2-5: PREPARE custom plan forwarding bound_params_ ($1) into constant window frame offsets.
+    prep_win_sql = (
+        "SET plan_cache_mode = force_custom_plan;\n"
+        "PREPARE pb4_prep_win(int) AS "
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW) "
+        "FROM pb4_outer WHERE id <= 10 ORDER BY id;\n"
+    )
+    exec_win_sql = (
+        "EXECUTE pb4_prep_win(2);\n"
+        "DEALLOCATE pb4_prep_win;\n"
+    )
+    pg_prep_out = checked_sql(setup_prefix(workers=1, enabled=False, extra=verify_setup) + prep_win_sql + exec_win_sql)
+    for w in (1, 2):
+        exp_prep = checked_sql(
+            setup_prefix(workers=w, enabled=True, extra=verify_setup)
+            + prep_win_sql
+            + "EXPLAIN (COSTS OFF) EXECUTE pb4_prep_win(2);\n"
+            + "DEALLOCATE pb4_prep_win;\n"
+        )
+        if 'Planner: YAAP optimizer' not in exp_prep:
+            raise AssertionError(f'pb4_p2_5_prepare_param_window_offset (w={w}) fell back:\n{exp_prep}')
+        yaap_prep_out = checked_sql(setup_prefix(workers=w, enabled=True, extra=verify_setup) + prep_win_sql + exec_win_sql)
+        if yaap_prep_out != pg_prep_out:
+            raise AssertionError(
+                f'pb4_p2_5_prepare_param_window_offset (w={w}) mismatch:\nPG:\n{pg_prep_out}\nYAAP:\n{yaap_prep_out}'
+            )
+    print('[PASS] pb4_p2_5_prepare_param_window_offset', flush=True)
+
+    # 5. P3-6: Sliding-window, running-prefix, and grouped strict VARNUMERIC SUM / AVG / STDDEV_SAMP
+    #    over both wide DECIMAL(38, 10) and unconstrained NUMERIC (including NaN), exercising
+    #    ScopedReusableVarNumericScratch in AddVarNumericPayloads, DivVarNumericPayloadByCount,
+    #    and EvalVarNumericStatAgg across multiple partitions & frames.
+    assert_parity(
+        'pb4_p3_6_strict_varnumeric_sliding_window_sum_avg',
+        'SELECT id, '
+        '  SUM(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)::text, '
+        '  ROUND(AVG(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::text, '
+        '  ROUND(AVG(v38) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::text, '
+        '  ROUND(AVG(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 12)::text, '
+        '  SUM(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)::text, '
+        '  ROUND(AVG(v_unconstrained) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), 12)::text '
+        'FROM pb4_varnum_win ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pb4_p3_6_strict_varnumeric_grouped_stat_agg',
+        'SELECT grp, '
+        '  SUM(v_unconstrained)::text, '
+        '  ROUND(AVG(v_unconstrained), 12)::text, '
+        '  ROUND(STDDEV_SAMP(v_unconstrained), 10)::text, '
+        '  ROUND(STDDEV_SAMP(v38), 10)::text '
+        'FROM pb4_varnum_win GROUP BY grp ORDER BY grp;',
         expect_yaap=True,
         extra_setup=verify_setup,
         workers_list=(1, 2),

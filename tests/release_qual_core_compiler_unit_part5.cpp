@@ -3590,3 +3590,747 @@ TestPr323ThinQueryBinderReviewFixes()
 	}
 }
 
+void
+TestPostBatch4ReviewRemediation()
+{
+	using namespace yaap;
+	const auto &freg = FunctionRegistry::Instance();
+
+	auto make_get = [](size_t tid, const char *name, size_t ncols = 1, size_t card = 128) {
+		auto g = std::make_unique<LogicalGet>(
+			TableIndex{tid}, static_cast<unsigned int>(13000u + tid), name);
+		g->SetBaseCardinality(card);
+		g->estimated_cardinality = card;
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
+			g->output_types.push_back(ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(ProjectionIndex{c});
+		}
+		return g;
+	};
+
+	auto make_native_eq = [&](size_t l_tid, size_t l_col, size_t r_tid, size_t r_col) {
+		auto eq = MakeBoundComparison(
+			"=",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{l_tid}, ProjectionIndex{l_col}},
+				"l", "c", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{r_tid}, ProjectionIndex{r_col}},
+				"r", "c", LogicalType::Integer()));
+		eq->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ));
+		return eq;
+	};
+
+	/* 1. P1-1: Subquery-bearing branch-guard gate (FILTER -> JOIN_SINGLE(DELIM_SCAN, DUMMY))
+	 *    with estimated_cardinality == 1 against an inner HASH_JOIN arm must:
+	 *    (a) be recognized by IsPhysicalDelimGateSubtree across the uncorrelated JOIN_SINGLE,
+	 *    (b) choose the gate side as CROSS_PRODUCT build side regardless of child order,
+	 *    (c) attach depends_on + gate_channels to independent inner HASH_JOIN build pipelines
+	 *        inside PipelineCompiler. */
+	for (bool gate_on_left : {true, false})
+	{
+		auto gate_outer = make_get(1, "p1_outer", 1, 1);
+		auto probe_base = make_get(2, "p1_probe", 1, 10000);
+		auto inner_build = make_get(3, "p1_build", 1, 64);
+		auto inner_hj = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+		inner_hj->estimated_cardinality = 1000;
+		inner_hj->conditions.push_back(make_native_eq(2, 0, 3, 0));
+		inner_hj->children.push_back(std::move(probe_base));
+		inner_hj->children.push_back(std::move(inner_build));
+
+		auto delim_get = std::make_unique<LogicalDelimGet>(TableIndex{4});
+		delim_get->output_names = {"c0"};
+		delim_get->output_types = {LogicalType::Integer()};
+		delim_get->correlated_columns = {
+			ColumnBinding{TableIndex{4}, ProjectionIndex{0}}};
+		delim_get->outer_bindings = {
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+		delim_get->estimated_cardinality = 1;
+
+		/* Uncorrelated scalar subquery join (JOIN_SINGLE) inside the branch guard:
+		 * FILTER(c0 < sub.s0) -> JOIN_SINGLE(DELIM_GET, PROJECTION(DUMMY_SCAN)) */
+		auto sub_dummy = std::make_unique<LogicalDummyScan>(TableIndex{5});
+		auto sub_proj = std::make_unique<LogicalProjection>(TableIndex{6});
+		sub_proj->estimated_cardinality = 1;
+		sub_proj->output_names = {"s0"};
+		sub_proj->expressions.push_back(
+			std::make_unique<BoundConstantExpression>(Value::Integer(0, "0")));
+		sub_proj->children.push_back(std::move(sub_dummy));
+
+		auto guard_single = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
+		guard_single->estimated_cardinality = 1;
+		guard_single->children.push_back(std::move(delim_get));
+		guard_single->children.push_back(std::move(sub_proj));
+
+		auto guard_lt = MakeBoundComparison(
+			"<",
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{4}, ProjectionIndex{0}},
+				"delim", "c0", LogicalType::Integer()),
+			std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{6}, ProjectionIndex{0}},
+				"sub", "s0", LogicalType::Integer()));
+		guard_lt->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "<",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT));
+		auto gate_flt = std::make_unique<LogicalFilter>();
+		gate_flt->estimated_cardinality = 1;
+		gate_flt->expressions.push_back(std::move(guard_lt));
+		gate_flt->children.push_back(std::move(guard_single));
+
+		auto gate_cp = std::make_unique<LogicalCrossProduct>();
+		gate_cp->estimated_cardinality = 1000;
+		if (gate_on_left)
+		{
+			gate_cp->children.push_back(std::move(gate_flt));
+			gate_cp->children.push_back(std::move(inner_hj));
+		}
+		else
+		{
+			gate_cp->children.push_back(std::move(inner_hj));
+			gate_cp->children.push_back(std::move(gate_flt));
+		}
+
+		auto delim_lj = std::make_unique<LogicalComparisonJoin>(
+			JOIN_LEFT, CorrelationMode::DELIM);
+		delim_lj->has_branch_guard = true;
+		delim_lj->null_keys_match = true;
+		delim_lj->estimated_cardinality = 1;
+		delim_lj->correlated_columns = {
+			ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+		delim_lj->conditions.push_back(make_native_eq(1, 0, 4, 0));
+		delim_lj->children.push_back(std::move(gate_outer));
+		delim_lj->children.push_back(std::move(gate_cp));
+
+		PhysicalPlanner pp;
+		pg_yaap::OptimizerPlanBundle bundle;
+		bundle.physical_plan = pp.CreatePlan(
+			std::move(delim_lj), nullptr, {}, /*verify_plan=*/true);
+		assert(bundle.physical_plan && bundle.physical_plan.root != nullptr);
+		assert(bundle.physical_plan.root->type == PhysicalOperatorType::HASH_JOIN);
+		assert(bundle.physical_plan.root->children.size() == 2);
+		const PhysicalOperator *rhs_phys = bundle.physical_plan.root->children[1].get();
+		assert(rhs_phys != nullptr && rhs_phys->type == PhysicalOperatorType::CROSS_PRODUCT);
+		const auto *phys_cp = static_cast<const PhysicalCrossProduct *>(rhs_phys);
+		assert(phys_cp->build_left == gate_on_left);
+		const PhysicalOperator *gate_phys =
+			gate_on_left ? phys_cp->children[0].get() : phys_cp->children[1].get();
+		assert(IsPhysicalDelimGateSubtree(gate_phys));
+
+		std::vector<RuntimeParamSpec> pspecs;
+		auto frozen = pg_yaap::CompileOptimizerPlan(bundle, nullptr, pspecs);
+		assert(!frozen.empty());
+		const void *base = frozen.data();
+		const uint32_t bytes = frozen.size();
+		const auto *hdr = frozen.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+		const auto pipes = hdr->pipelines.ResolveSpan(base, bytes);
+		const auto stages = hdr->stages.ResolveSpan(base, bytes);
+		int32_t inner_build_pid = -1;
+		int32_t gate_build_pid = -1;
+		uint32_t cp_ch_id = pg_yaap::pipeline::kInvalidRuntimeId;
+		for (const auto &ps : pipes)
+		{
+			const auto &src = stages[ps.stage_offset];
+			const auto &snk = stages[ps.stage_offset + ps.stage_count - 1u];
+			if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+			    snk.kind == pg_yaap::pipeline::OpKind::HASH_JOIN &&
+			    src.body.seq_scan.relid == 13003u)
+			{
+				inner_build_pid = ps.pipeline_id;
+			}
+			else if (src.kind == pg_yaap::pipeline::OpKind::DELIM_SCAN &&
+			         snk.kind == pg_yaap::pipeline::OpKind::CROSS_PRODUCT)
+			{
+				gate_build_pid = ps.pipeline_id;
+				cp_ch_id = snk.shared_channel_id;
+			}
+		}
+		assert(inner_build_pid >= 0 && gate_build_pid >= 0 &&
+		       cp_ch_id != pg_yaap::pipeline::kInvalidRuntimeId);
+		const auto &inner_ps = pipes[static_cast<uint32_t>(inner_build_pid)];
+		const auto deps = inner_ps.depends_on.ResolveSpan(base, bytes);
+		const auto gates = inner_ps.gate_channels.ResolveSpan(base, bytes);
+		assert(std::find(deps.begin(), deps.end(),
+		                 static_cast<uint32_t>(gate_build_pid)) != deps.end());
+		assert(std::find(gates.begin(), gates.end(), cp_ch_id) != gates.end());
+	}
+
+	/* 1b. P1-1 & PR #351 review: IsPhysicalDelimGateSubtree traverses uncorrelated
+	 *     SINGLE/MARK/SEMI/ANTI subquery joins (including SEMI/ANTI right_output=true),
+	 *     conditionless scalar-broadcast INNER joins, and CROSS_PRODUCT nodes with one
+	 *     ungrouped scalar aggregate arm down to PhysicalDelimScan, while rejecting
+	 *     unfiltered SINGLE/MARK/scalar-broadcast, delim_join=true, keyed/non-scalar
+	 *     INNER joins, non-scalar CROSS_PRODUCT, and TABLE_SCAN roots. */
+	{
+		auto make_hj_over_delim = [](JoinType jt, bool is_delim_join, bool table_root = false, size_t card = 1) {
+			auto hj = std::make_unique<PhysicalHashJoin>(
+				jt, std::vector<Expression *>{}, card);
+			hj->delim_join = is_delim_join;
+			if (table_root)
+			{
+				hj->children.push_back(std::make_unique<PhysicalTableScan>(
+					TableIndex{90}, 13090u, "tbl", std::vector<ColumnTypeInfo>{},
+					std::vector<ProjectionIndex>{}, std::vector<Expression *>{}, card));
+			}
+			else
+			{
+				hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, card));
+			}
+			hj->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			return hj;
+		};
+
+		auto make_scalar_agg_phys = [](size_t tid) {
+			auto agg = std::make_unique<PhysicalHashAggregate>(
+				TableIndex{tid}, TableIndex{tid + 1},
+				std::vector<Expression *>{}, std::vector<Expression *>{},
+				std::vector<std::string>{}, std::vector<std::string>{"m"}, 1);
+			agg->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{tid + 2}, 1));
+			return agg;
+		};
+
+		/* FILTER -> HASH_JOIN(SINGLE|MARK, delim_join=false) -> DELIM_SCAN => true */
+		for (JoinType jt : {JoinType::SINGLE, JoinType::MARK})
+		{
+			auto bare_hj = make_hj_over_delim(jt, /*is_delim_join=*/false);
+			assert(!IsPhysicalDelimGateSubtree(bare_hj.get()));
+
+			auto flt = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt->children.push_back(std::move(bare_hj));
+			assert(IsPhysicalDelimGateSubtree(flt.get()));
+
+			PhysicalDummyScan one_row_rhs(TableIndex{99}, 1);
+			assert(ChooseCrossProductBuildLeft(*flt, one_row_rhs));
+			assert(!ChooseCrossProductBuildLeft(one_row_rhs, *flt));
+		}
+
+		/* HASH_JOIN(SEMI|ANTI, delim_join=false) -> DELIM_SCAN filters rows itself => true,
+		 * including finalized right_output=true orientation (BUILD_SEMI with BUILD_RIGHT). */
+		for (JoinType jt : {JoinType::SEMI, JoinType::ANTI})
+		{
+			auto semi_hj = make_hj_over_delim(jt, /*is_delim_join=*/false);
+			assert(IsPhysicalDelimGateSubtree(semi_hj.get()));
+
+			auto bad_tbl_semi = make_hj_over_delim(jt, /*is_delim_join=*/false, /*table_root=*/true);
+			assert(!IsPhysicalDelimGateSubtree(bad_tbl_semi.get()));
+
+			auto ro_semi = std::make_unique<PhysicalHashJoin>(jt, std::vector<Expression *>{}, 1);
+			ro_semi->build_side = PhysicalJoinBuildSide::BUILD_RIGHT;
+			ro_semi->exec_mode = (jt == JoinType::SEMI)
+				? PhysicalHashJoinExecMode::BUILD_SEMI
+				: PhysicalHashJoinExecMode::BUILD_ANTI;
+			ro_semi->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			ro_semi->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			assert(IsPhysicalDelimGateSubtree(ro_semi.get()));
+
+			auto ro_semi_wrong_side = std::make_unique<PhysicalHashJoin>(
+				jt, std::vector<Expression *>{}, 1);
+			ro_semi_wrong_side->build_side = PhysicalJoinBuildSide::BUILD_RIGHT;
+			ro_semi_wrong_side->exec_mode = (jt == JoinType::SEMI)
+				? PhysicalHashJoinExecMode::BUILD_SEMI
+				: PhysicalHashJoinExecMode::BUILD_ANTI;
+			ro_semi_wrong_side->children.push_back(
+				std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			ro_semi_wrong_side->children.push_back(
+				std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			assert(!IsPhysicalDelimGateSubtree(ro_semi_wrong_side.get()));
+		}
+
+		/* Scalar-broadcast HASH_JOIN(INNER) & CROSS_PRODUCT with one IsScalarPhysicalNode arm */
+		for (bool scalar_on_right : {true, false})
+		{
+			auto sb_hj = std::make_unique<PhysicalHashJoin>(
+				JoinType::INNER, std::vector<Expression *>{}, 1);
+			if (scalar_on_right)
+			{
+				sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+				sb_hj->children.push_back(make_scalar_agg_phys(93));
+			}
+			else
+			{
+				sb_hj->children.push_back(make_scalar_agg_phys(93));
+				sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			}
+			/* Unfiltered scalar-broadcast INNER is NOT a filtering gate on its own */
+			assert(!IsPhysicalDelimGateSubtree(sb_hj.get()));
+
+			auto flt_sb = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_sb->children.push_back(std::move(sb_hj));
+			assert(IsPhysicalDelimGateSubtree(flt_sb.get()));
+
+			auto sb_cp = std::make_unique<PhysicalCrossProduct>(1);
+			if (scalar_on_right)
+			{
+				sb_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+				sb_cp->children.push_back(make_scalar_agg_phys(96));
+			}
+			else
+			{
+				sb_cp->children.push_back(make_scalar_agg_phys(96));
+				sb_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			}
+			assert(!IsPhysicalDelimGateSubtree(sb_cp.get()));
+			auto flt_cp = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_cp->children.push_back(std::move(sb_cp));
+			assert(IsPhysicalDelimGateSubtree(flt_cp.get()));
+		}
+
+		/* delim_join=true, non-scalar INNER, keyed scalar INNER, and non-scalar CROSS_PRODUCT
+		 * must return false even under FILTER */
+		{
+			auto flt_delim_hj = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_delim_hj->children.push_back(
+				make_hj_over_delim(JoinType::SINGLE, /*is_delim_join=*/true));
+			assert(!IsPhysicalDelimGateSubtree(flt_delim_hj.get()));
+
+			auto flt_inner_hj = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_inner_hj->children.push_back(
+				make_hj_over_delim(JoinType::INNER, /*is_delim_join=*/false));
+			assert(!IsPhysicalDelimGateSubtree(flt_inner_hj.get()));
+
+			auto eq_cond = make_native_eq(91, 0, 94, 0);
+			auto keyed_sb_hj = std::make_unique<PhysicalHashJoin>(
+				JoinType::INNER, std::vector<Expression *>{eq_cond.get()}, 1);
+			keyed_sb_hj->OwnExpression(std::move(eq_cond));
+			keyed_sb_hj->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			keyed_sb_hj->children.push_back(make_scalar_agg_phys(93));
+			auto flt_keyed_sb = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_keyed_sb->children.push_back(std::move(keyed_sb_hj));
+			assert(!IsPhysicalDelimGateSubtree(flt_keyed_sb.get()));
+
+			auto non_scalar_cp = std::make_unique<PhysicalCrossProduct>(1);
+			non_scalar_cp->children.push_back(std::make_unique<PhysicalDelimScan>(TableIndex{91}, 1));
+			non_scalar_cp->children.push_back(std::make_unique<PhysicalDummyScan>(TableIndex{92}, 1));
+			auto flt_non_scalar_cp = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, 1);
+			flt_non_scalar_cp->children.push_back(std::move(non_scalar_cp));
+			assert(!IsPhysicalDelimGateSubtree(flt_non_scalar_cp.get()));
+		}
+
+		/* End-to-end PhysicalPlanner + PipelineCompiler gating when the branch guard
+		 * compares DELIM_GET against an ungrouped scalar aggregate subquery across both
+		 * delim_card == 1 (PhysicalCrossProduct) and delim_card == 8 (scalar-broadcast
+		 * PhysicalHashJoin(INNER)). */
+		for (size_t delim_card : {size_t{1}, size_t{8}})
+		{
+			auto gate_outer = make_get(1, "p1_sb_outer", 1, delim_card);
+			auto probe_base = make_get(2, "p1_sb_probe", 1, 10000);
+			auto inner_build = make_get(3, "p1_sb_build", 1, 64);
+			auto inner_hj = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			inner_hj->estimated_cardinality = 1000;
+			inner_hj->conditions.push_back(make_native_eq(2, 0, 3, 0));
+			inner_hj->children.push_back(std::move(probe_base));
+			inner_hj->children.push_back(std::move(inner_build));
+
+			auto delim_get = std::make_unique<LogicalDelimGet>(TableIndex{4});
+			delim_get->output_names = {"c0"};
+			delim_get->output_types = {LogicalType::Integer()};
+			delim_get->correlated_columns = {
+				ColumnBinding{TableIndex{4}, ProjectionIndex{0}}};
+			delim_get->outer_bindings = {
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+			delim_get->estimated_cardinality = delim_card;
+
+			auto agg_scan = make_get(5, "p1_sb_agg_src", 1, 32);
+			const auto min_i32 = AggregateRegistry::Instance().Resolve(
+				"min", {LogicalType::Integer()}, false, LogicalType::Integer());
+			auto min_expr = std::make_unique<BoundAggregateExpression>(
+				"min", min_i32, /*is_distinct=*/false, LogicalType::Integer());
+			min_expr->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{5}, ProjectionIndex{0}},
+				"p1_sb_agg_src", "p1_sb_agg_src_c0", LogicalType::Integer()));
+			auto scalar_agg = std::make_unique<LogicalAggregate>(TableIndex{6}, TableIndex{7});
+			scalar_agg->estimated_cardinality = 1;
+			scalar_agg->aggregate_names = {"min_c0"};
+			scalar_agg->expressions.push_back(std::move(min_expr));
+			scalar_agg->children.push_back(std::move(agg_scan));
+
+			auto guard_cp = std::make_unique<LogicalCrossProduct>();
+			guard_cp->estimated_cardinality = delim_card;
+			guard_cp->children.push_back(std::move(delim_get));
+			guard_cp->children.push_back(std::move(scalar_agg));
+
+			auto guard_lt = MakeBoundComparison(
+				"<",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{4}, ProjectionIndex{0}},
+					"delim", "c0", LogicalType::Integer()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{7}, ProjectionIndex{0}},
+					"agg", "min_c0", LogicalType::Integer()));
+			guard_lt->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "<",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::LT));
+
+			auto gate_flt = std::make_unique<LogicalFilter>();
+			gate_flt->estimated_cardinality = delim_card;
+			gate_flt->expressions.push_back(std::move(guard_lt));
+			gate_flt->children.push_back(std::move(guard_cp));
+
+			auto outer_cp = std::make_unique<LogicalCrossProduct>();
+			outer_cp->estimated_cardinality = 1000;
+			outer_cp->children.push_back(std::move(gate_flt));
+			outer_cp->children.push_back(std::move(inner_hj));
+
+			auto delim_lj = std::make_unique<LogicalComparisonJoin>(
+				JOIN_LEFT, CorrelationMode::DELIM);
+			delim_lj->has_branch_guard = true;
+			delim_lj->null_keys_match = true;
+			delim_lj->estimated_cardinality = delim_card;
+			delim_lj->correlated_columns = {
+				ColumnBinding{TableIndex{1}, ProjectionIndex{0}}};
+			delim_lj->conditions.push_back(make_native_eq(1, 0, 4, 0));
+			delim_lj->children.push_back(std::move(gate_outer));
+			delim_lj->children.push_back(std::move(outer_cp));
+
+			PhysicalPlanner pp;
+			pg_yaap::OptimizerPlanBundle bundle;
+			bundle.physical_plan = pp.CreatePlan(
+				std::move(delim_lj), nullptr, {}, /*verify_plan=*/true);
+			assert(bundle.physical_plan && bundle.physical_plan.root != nullptr);
+			const auto *phys_cp = static_cast<const PhysicalCrossProduct *>(
+				bundle.physical_plan.root->children[1].get());
+			assert(phys_cp != nullptr && phys_cp->type == PhysicalOperatorType::CROSS_PRODUCT);
+			assert(phys_cp->build_left);
+			assert(IsPhysicalDelimGateSubtree(phys_cp->children[0].get()));
+			assert(!phys_cp->children[0]->children.empty());
+			assert(phys_cp->children[0]->children[0]->type ==
+			       (delim_card == 1
+			            ? PhysicalOperatorType::CROSS_PRODUCT
+			            : PhysicalOperatorType::HASH_JOIN));
+
+			std::vector<RuntimeParamSpec> pspecs;
+			auto frozen = pg_yaap::CompileOptimizerPlan(bundle, nullptr, pspecs);
+			assert(!frozen.empty());
+			const void *base = frozen.data();
+			const uint32_t bytes = frozen.size();
+			const auto *hdr = frozen.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+			const auto pipes = hdr->pipelines.ResolveSpan(base, bytes);
+			const auto stages = hdr->stages.ResolveSpan(base, bytes);
+			int32_t probe_pid = -1;
+			int32_t inner_build_pid = -1;
+			for (const auto &ps : pipes)
+			{
+				const auto &src = stages[ps.stage_offset];
+				const auto &snk = stages[ps.stage_offset + ps.stage_count - 1u];
+				if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				    src.body.seq_scan.relid == 13002u)
+				{
+					probe_pid = ps.pipeline_id;
+				}
+				else if (src.kind == pg_yaap::pipeline::OpKind::SEQ_SCAN &&
+				         snk.kind == pg_yaap::pipeline::OpKind::HASH_JOIN &&
+				         src.body.seq_scan.relid == 13003u)
+				{
+					inner_build_pid = ps.pipeline_id;
+				}
+			}
+			assert(probe_pid >= 0 && inner_build_pid >= 0);
+			const auto probe_gates =
+				pipes[static_cast<uint32_t>(probe_pid)].gate_channels.ResolveSpan(base, bytes);
+			int32_t gate_build_pid = -1;
+			uint32_t cp_ch_id = pg_yaap::pipeline::kInvalidRuntimeId;
+			for (const auto &ps : pipes)
+			{
+				const auto &snk = stages[ps.stage_offset + ps.stage_count - 1u];
+				if (snk.kind == pg_yaap::pipeline::OpKind::CROSS_PRODUCT &&
+				    std::find(probe_gates.begin(), probe_gates.end(),
+				              snk.shared_channel_id) != probe_gates.end())
+				{
+					gate_build_pid = ps.pipeline_id;
+					cp_ch_id = snk.shared_channel_id;
+					break;
+				}
+			}
+			assert(gate_build_pid >= 0 && cp_ch_id != pg_yaap::pipeline::kInvalidRuntimeId);
+			const auto &inner_ps = pipes[static_cast<uint32_t>(inner_build_pid)];
+			const auto deps = inner_ps.depends_on.ResolveSpan(base, bytes);
+			const auto gates = inner_ps.gate_channels.ResolveSpan(base, bytes);
+			assert(std::find(deps.begin(), deps.end(),
+			                 static_cast<uint32_t>(gate_build_pid)) != deps.end());
+			assert(std::find(gates.begin(), gates.end(), cp_ch_id) != gates.end());
+		}
+	}
+
+	/* 2. P1-2: ParseDecimalStringScaled enforces PostgreSQL NUMERIC_DSCALE_MAX (16383)
+	 *    and INT32_MAX / 2 exponent cap so over-wide fractional strings raise 22003
+	 *    ("value overflows numeric format") matching PG numeric_in. */
+	{
+		auto parse_scaled0 = [](const std::string &txt, int64_t &out_i64, bool &ovf) {
+			int8_t out_scale = 0;
+			NumericWideInt out_wide = 0;
+			bool out_is_wide = false;
+			ovf = false;
+			return ParseDecimalStringScaled(
+				txt, /*target_scale=*/0, /*auto_scale=*/false,
+				out_scale, out_i64, out_wide, out_is_wide, &ovf);
+		};
+		int64_t out = -1;
+		bool ovf = false;
+
+		/* raw_dscale = 16383 succeeds */
+		const std::string ok_16383 = "0." + std::string(16382, '0') + "5e0";
+		assert(parse_scaled0(ok_16383, out, ovf));
+		assert(!ovf && out == 0);
+
+		/* raw_dscale = 16384 and 32769 overflow numeric format */
+		for (size_t zcnt : {size_t{16383}, size_t{32768}})
+		{
+			const std::string bad_frac = "0." + std::string(zcnt, '0') + "5e0";
+			assert(!parse_scaled0(bad_frac, out, ovf));
+			assert(ovf);
+		}
+
+		/* Negative exponent boundary: 5e-16383 ok, 5e-16384 overflows */
+		assert(parse_scaled0("5e-16383", out, ovf) && !ovf && out == 0);
+		assert(!parse_scaled0("5e-16384", out, ovf) && ovf);
+
+		/* Exponent cap INT32_MAX / 2 = 1073741823 */
+		assert(parse_scaled0("0e1073741823", out, ovf) && !ovf && out == 0);
+		assert(!parse_scaled0("0e1073741824", out, ovf) && ovf);
+		assert(!parse_scaled0("0e-1073741824", out, ovf) && ovf);
+	}
+
+	/* 3. P2-3: PropagateNonNullableProjectionConstants ground candidate filtering,
+	 *    accurate `changed` reporting on in-place child folding, and multi-consumer
+	 *    LogicalMaterializedCTE -> LogicalCTERef constant propagation. */
+	{
+		BoundFunction add_i32 = freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddI32Checked, "+",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+
+		/* (a) In-place child folding inside an opaque host function sets changed=true once,
+		 *     then changed=false on the second pass (idempotent). */
+		BoundFunction opaque_fn{};
+		opaque_fn.provider = FunctionProviderKind::HOST_ADAPTER;
+		opaque_fn.host_payload = {0x01};
+		opaque_fn.signature.name = "opaque_host_fn";
+		opaque_fn.signature.arg_types = {LogicalType::Integer()};
+		opaque_fn.signature.return_type = LogicalType::Varchar();
+		opaque_fn.properties.deterministic = true;
+		opaque_fn.properties.default_null_behavior = true;
+
+		auto sum_0_1 = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+		sum_0_1->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+		sum_0_1->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+		auto outer_host = std::make_unique<BoundFunctionExpression>(
+			"opaque_host_fn", opaque_fn, LogicalType::Varchar());
+		outer_host->children.push_back(std::move(sum_0_1));
+
+		auto proj_inplace = std::make_unique<LogicalProjection>(TableIndex{2});
+		proj_inplace->output_names = {"s"};
+		proj_inplace->expressions.push_back(std::move(outer_host));
+		proj_inplace->children.push_back(std::make_unique<LogicalDummyScan>(TableIndex{1}));
+
+		bool changed_pass1 = false;
+		(void) PropagateNonNullableProjectionConstants(proj_inplace.get(), changed_pass1);
+		assert(changed_pass1);
+		assert(proj_inplace->expressions[0]->type == ExpressionType::BOUND_FUNCTION);
+		const auto *folded_child =
+			static_cast<const BoundFunctionExpression *>(proj_inplace->expressions[0].get())
+				->children[0]
+				.get();
+		assert(folded_child != nullptr && folded_child->type == ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const BoundConstantExpression *>(folded_child)
+		           ->val.Equals(Value::Integer(1)));
+
+		bool changed_pass2 = false;
+		(void) PropagateNonNullableProjectionConstants(proj_inplace.get(), changed_pass2);
+		assert(!changed_pass2);
+
+		/* (b) BOUND_PARAM and BOUND_SQL_VALUE are not ground constant fold candidates. */
+		auto param_add = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+		param_add->children.push_back(std::make_unique<BoundParamExpression>(
+			1u, 23u, -1, 0u, "$1", LogicalType::Integer()));
+		param_add->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+		auto proj_param = std::make_unique<LogicalProjection>(TableIndex{4});
+		proj_param->output_names = {"p"};
+		proj_param->expressions.push_back(std::move(param_add));
+		proj_param->children.push_back(std::make_unique<LogicalDummyScan>(TableIndex{3}));
+		bool changed_param = false;
+		(void) PropagateNonNullableProjectionConstants(proj_param.get(), changed_param);
+		assert(!changed_param);
+
+		/* (c) 14-level multi-consumer LogicalMaterializedCTE -> LogicalCTERef chain
+		 *     converges cleanly inside LogicalPlanner::Normalize(verify=true). */
+		constexpr size_t kMatDepth = 14;
+		size_t next_ti = 10;
+		auto base_dummy = std::make_unique<LogicalDummyScan>(TableIndex{next_ti++});
+		const size_t p0_ti = next_ti++;
+		auto p0 = std::make_unique<LogicalProjection>(TableIndex{p0_ti});
+		p0->output_names = {"v"};
+		p0->expressions.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+		p0->children.push_back(std::move(base_dummy));
+
+		/* Build bottom-up or top-down: in LogicalMaterializedCTE, children[0] is the
+		 * producer of cte_ti, and children[1] is the consumer subtree referencing cte_ti. */
+		struct MatLevelSpec {
+			size_t cte_ti;
+			size_t prod_proj_ti;
+			std::unique_ptr<LogicalOperator> producer;
+		};
+		std::vector<MatLevelSpec> levels;
+		levels.push_back(MatLevelSpec{next_ti++, p0_ti, std::move(p0)});
+
+		for (size_t lvl = 1; lvl < kMatDepth; ++lvl)
+		{
+			const size_t prev_cte_ti = levels.back().cte_ti;
+			const size_t ref_l_ti = next_ti++;
+			const size_t ref_r_ti = next_ti++;
+			auto ref_l = std::make_unique<LogicalCTERef>(
+				TableIndex{ref_l_ti}, TableIndex{prev_cte_ti}, "cte");
+			ref_l->output_names = {"v"};
+			ref_l->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+			auto ref_r = std::make_unique<LogicalCTERef>(
+				TableIndex{ref_r_ti}, TableIndex{prev_cte_ti}, "cte");
+			ref_r->output_names = {"v"};
+			ref_r->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+
+			auto cp = std::make_unique<LogicalCrossProduct>();
+			cp->children.push_back(std::move(ref_l));
+			cp->children.push_back(std::move(ref_r));
+
+			/* (ref_l.v - ref_r.v) + (ref_l.v + 1) => 0 + (lvl) = lvl */
+			BoundFunction sub_i32 = freg.MakeNativeBoundFunction(
+				NativeKernelId::kSubI32Checked, "-",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			auto diff = std::make_unique<BoundFunctionExpression>("-", sub_i32, LogicalType::Integer());
+			diff->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{ref_l_ti}, ProjectionIndex{0}},
+				"l", "v", LogicalType::Integer()));
+			diff->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{ref_r_ti}, ProjectionIndex{0}},
+				"r", "v", LogicalType::Integer()));
+
+			auto inc = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+			inc->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{ref_l_ti}, ProjectionIndex{0}},
+				"l", "v", LogicalType::Integer()));
+			inc->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+
+			auto step_expr = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+			step_expr->children.push_back(std::move(diff));
+			step_expr->children.push_back(std::move(inc));
+
+			const size_t prod_ti = next_ti++;
+			auto prod_proj = std::make_unique<LogicalProjection>(TableIndex{prod_ti});
+			prod_proj->output_names = {"v"};
+			prod_proj->expressions.push_back(std::move(step_expr));
+			prod_proj->children.push_back(std::move(cp));
+
+			levels.push_back(MatLevelSpec{next_ti++, prod_ti, std::move(prod_proj)});
+		}
+
+		/* Final consumer of levels.back() */
+		const size_t last_cte_ti = levels.back().cte_ti;
+		const size_t final_ref_l_ti = next_ti++;
+		const size_t final_ref_r_ti = next_ti++;
+		auto final_l = std::make_unique<LogicalCTERef>(
+			TableIndex{final_ref_l_ti}, TableIndex{last_cte_ti}, "cte");
+		final_l->output_names = {"v"};
+		final_l->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		auto final_r = std::make_unique<LogicalCTERef>(
+			TableIndex{final_ref_r_ti}, TableIndex{last_cte_ti}, "cte");
+		final_r->output_names = {"v"};
+		final_r->output_types = {ColumnTypeInfo{LogicalType::Integer()}};
+		auto final_cp = std::make_unique<LogicalCrossProduct>();
+		final_cp->children.push_back(std::move(final_l));
+		final_cp->children.push_back(std::move(final_r));
+
+		auto final_add = std::make_unique<BoundFunctionExpression>("+", add_i32, LogicalType::Integer());
+		final_add->children.push_back(std::make_unique<BoundColumnRefExpression>(
+			ColumnBinding{TableIndex{final_ref_l_ti}, ProjectionIndex{0}},
+			"l", "v", LogicalType::Integer()));
+		final_add->children.push_back(std::make_unique<BoundConstantExpression>(Value::Integer(1)));
+		const size_t root_proj_ti = next_ti++;
+		auto consumer_tree = std::make_unique<LogicalProjection>(TableIndex{root_proj_ti});
+		consumer_tree->output_names = {"v"};
+		consumer_tree->expressions.push_back(std::move(final_add));
+		consumer_tree->children.push_back(std::move(final_cp));
+
+		std::unique_ptr<LogicalOperator> nested_mat = std::move(consumer_tree);
+		for (size_t idx = levels.size(); idx-- > 0;)
+		{
+			auto &lv = levels[idx];
+			auto mat = std::make_unique<LogicalMaterializedCTE>(TableIndex{lv.cte_ti}, "cte");
+			mat->output_names = {"v"};
+			mat->output_bindings = {ColumnBinding{TableIndex{lv.prod_proj_ti}, ProjectionIndex{0}}};
+			mat->children.push_back(std::move(lv.producer));
+			mat->children.push_back(std::move(nested_mat));
+			nested_mat = std::move(mat);
+		}
+
+		LogicalPlanner mat_planner(nullptr, /*verify=*/true);
+		auto norm_mat = mat_planner.Normalize(std::move(nested_mat));
+		assert(norm_mat != nullptr);
+		const LogicalOperator *leaf_cons = norm_mat.get();
+		while (leaf_cons && leaf_cons->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)
+			leaf_cons = leaf_cons->children[1].get();
+		assert(leaf_cons != nullptr && leaf_cons->type == LogicalOperatorType::LOGICAL_PROJECTION);
+		const auto *final_proj = static_cast<const LogicalProjection *>(leaf_cons);
+		assert(final_proj->expressions.size() == 1 &&
+		       final_proj->expressions[0]->type == ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const BoundConstantExpression *>(final_proj->expressions[0].get())
+		           ->val.Equals(Value::Integer(static_cast<int32_t>(kMatDepth))));
+	}
+
+	/* 4. P2-5: EstimatePhysicalOperatorCost accuracy for 0-row VALUES_SCAN, LIMIT 0,
+	 *    build_left joins, and MATERIALIZED_CTE startup barrier. */
+	{
+		PhysicalValuesScan empty_op(
+			TableIndex{1}, std::vector<std::string>{}, std::vector<ColumnTypeInfo>{},
+			std::vector<ProjectionIndex>{}, std::vector<std::vector<Expression *>>{}, 0);
+		const PhysicalPlanCost empty_cost = EstimatePhysicalOperatorCost(&empty_op);
+		assert(empty_cost.startup == 0.0 && empty_cost.total == 0.01);
+
+		auto make_phys_scan = [](size_t tid, size_t rows) {
+			return std::make_unique<PhysicalTableScan>(
+				TableIndex{tid}, static_cast<unsigned int>(14000u + tid), "cost_t",
+				std::vector<ColumnTypeInfo>{}, std::vector<ProjectionIndex>{},
+				std::vector<Expression *>{}, rows);
+		};
+
+		/* LIMIT 0 has frac = 0.0 -> total floors to 0.01 instead of charging child scan rows */
+		BoundConstantExpression lim_zero(Value::Bigint(0, "0"));
+		PhysicalLimit lim0(&lim_zero, nullptr, /*estimated_cardinality=*/0);
+		lim0.children.push_back(make_phys_scan(1, 100000));
+		const PhysicalPlanCost lim0_cost = EstimatePhysicalOperatorCost(&lim0);
+		assert(lim0_cost.startup == 0.0 && lim0_cost.total == 0.01);
+
+		/* build_left=true charges small left child (10 rows) into startup instead of huge right probe (100000 rows) */
+		auto hj_bl = std::make_unique<PhysicalHashJoin>(
+			JoinType::INNER, std::vector<Expression *>{}, 10);
+		hj_bl->build_side = PhysicalJoinBuildSide::BUILD_LEFT;
+		assert(hj_bl->BuildLeft());
+		hj_bl->children.push_back(make_phys_scan(2, 10));
+		hj_bl->children.push_back(make_phys_scan(3, 100000));
+		const PhysicalPlanCost hj_bl_cost = EstimatePhysicalOperatorCost(hj_bl.get());
+		assert(hj_bl_cost.startup < 1.0);
+		assert(hj_bl_cost.total > 400.0);
+
+		/* MATERIALIZED_CTE charges producer total into startup */
+		PhysicalMaterializedCTE mat_cte(
+			TableIndex{4}, "mcte", std::vector<ColumnBinding>{}, 10);
+		mat_cte.children.push_back(make_phys_scan(5, 50000));
+		mat_cte.children.push_back(std::make_unique<PhysicalCTEScan>(
+			TableIndex{6}, TableIndex{4}, "mcte", 10));
+		const PhysicalPlanCost prod_only = EstimatePhysicalOperatorCost(mat_cte.children[0].get());
+		const PhysicalPlanCost mat_cost = EstimatePhysicalOperatorCost(&mat_cte);
+		assert(mat_cost.startup >= prod_only.total);
+		assert(mat_cost.total > mat_cost.startup);
+	}
+
+	/* 5. PR #351 review: IsWindowSumAvgSupportedArgType accepts VARNUMERIC so strict
+	 *    unconstrained NUMERIC window SUM/AVG executes on YAAP instead of falling back. */
+	{
+		assert(IsWindowSumAvgSupportedArgType(LogicalType::VarNumeric()));
+		assert(IsWindowSumAvgSupportedArgType(LogicalType::Decimal(38, 10)));
+		assert(!IsWindowSumAvgSupportedArgType(LogicalType::Varchar()));
+	}
+}

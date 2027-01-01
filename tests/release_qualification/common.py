@@ -757,9 +757,252 @@ _KNOWN_PG_DATA_DEPENDENT_0A000_SUBSTRINGS = (
     "timestamps cannot be binned into intervals containing months or years",
 )
 
+_NONDET_COLLATION_OP_WORDS = frozenset({
+    "ilike",
+    "like",
+    "starts_with",
+    "text_starts_with",
+    "strpos",
+    "position",
+    "replace",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "regexp_like",
+    "regexp_count",
+    "regexp_instr",
+    "regexp_substr",
+    "texticlike",
+    "texticnlike",
+    "bpchariclike",
+    "bpcharicnlike",
+    "nameiclike",
+    "nameicnlike",
+})
+
 
 def has_yaap_engine_error_marker(error_msg: str) -> bool:
     return bool(re.search(r"\bpg_yaap\b|\byaap\b(?!_fuzz\b)", (error_msg or "").lower()))
+
+
+def is_pg_nondet_collation_error(sqlstate: str, error_msg: str) -> bool:
+    return (
+        sqlstate == "0A000"
+        and not has_yaap_engine_error_marker(error_msg)
+        and "nondeterministic collations are not supported" in (error_msg or "").lower()
+    )
+
+
+def is_pg_indeterminate_collation_error(sqlstate: str, error_msg: str) -> bool:
+    return (
+        sqlstate == "42P22"
+        and not has_yaap_engine_error_marker(error_msg)
+        and "could not determine which collation to use" in (error_msg or "").lower()
+    )
+
+
+def _match_dollar_tag(text: str, pos: int) -> Optional[str]:
+    if pos >= len(text) or text[pos] != "$":
+        return None
+    end = pos + 1
+    if end < len(text) and text[end] == "$":
+        return "$$"
+    if end < len(text) and (text[end].isalpha() or text[end] == "_"):
+        end += 1
+        while end < len(text) and (text[end].isalnum() or text[end] == "_"):
+            end += 1
+        if end < len(text) and text[end] == "$":
+            return text[pos : end + 1]
+    return None
+
+
+def _tokenize_sql_for_guard_check(sql: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif sql[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("LIT", ""))
+            continue
+        if ch == '"':
+            start = i + 1
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    closed = True
+                    i += 1
+                    break
+                i += 1
+            raw_ident = sql[start : i - 1] if closed else sql[start:i]
+            tokens.append(("QIDENT", raw_ident.replace('""', '"').lower()))
+            continue
+        if ch == "$":
+            tag = _match_dollar_tag(sql, i)
+            if tag:
+                end = sql.find(tag, i + len(tag))
+                tokens.append(("LIT", ""))
+                if end < 0:
+                    break
+                i = end + len(tag)
+                continue
+        if ch in ("(", ")", ",", ";"):
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] in "_$"):
+                i += 1
+            tokens.append(("WORD", sql[start:i].lower()))
+            continue
+        tokens.append(("OP", ch))
+        i += 1
+    return tokens
+
+
+def _has_case_branch_guarding_ops(
+    tokens: list[tuple[str, str]],
+    include_cmp_ops: bool,
+) -> bool:
+    ntok = len(tokens)
+    guard_stack: list[list[object]] = []
+    paren_depth = 0
+    for i, (kind, val) in enumerate(tokens):
+        if kind == "PUNCT" and val == "(":
+            paren_depth += 1
+            continue
+        if kind == "PUNCT" and val == ")":
+            if (
+                guard_stack
+                and guard_stack[-1][0] in ("coalesce", "nullif")
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack.pop()
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if kind == "PUNCT" and val == ",":
+            if (
+                guard_stack
+                and guard_stack[-1][0] == "coalesce"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack[-1][2] = True
+            continue
+        is_fn_call = (
+            (kind == "WORD" or kind == "QIDENT")
+            and i + 1 < ntok
+            and tokens[i + 1] == ("PUNCT", "(")
+        )
+        if kind == "WORD":
+            if val == "case":
+                guard_stack.append(["case", paren_depth, False, 0])
+                continue
+            if (
+                val == "when"
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                wcnt = int(guard_stack[-1][3]) + 1
+                guard_stack[-1][3] = wcnt
+                if wcnt >= 2:
+                    guard_stack[-1][2] = True
+                continue
+            if (
+                val in ("then", "else")
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack[-1][2] = True
+                continue
+            if (
+                val == "end"
+                and guard_stack
+                and guard_stack[-1][0] == "case"
+                and guard_stack[-1][1] == paren_depth
+            ):
+                guard_stack.pop()
+                continue
+        if is_fn_call and val == "coalesce":
+            guard_stack.append(["coalesce", paren_depth + 1, False, 0])
+            continue
+        if is_fn_call and val == "nullif":
+            if include_cmp_ops and any(bool(entry[2]) for entry in guard_stack):
+                return True
+            guard_stack.append(["nullif", paren_depth + 1, True, 0])
+            continue
+        if not any(bool(entry[2]) for entry in guard_stack):
+            continue
+        if kind == "OP":
+            if val == "~":
+                return True
+            if val == "^" and i + 1 < ntok and tokens[i + 1] == ("OP", "@"):
+                return True
+            if include_cmp_ops and val in ("=", "<", ">"):
+                return True
+        elif include_cmp_ops and kind == "WORD" and val == "is":
+            if (i + 1 < ntok and tokens[i + 1] == ("WORD", "distinct")) or (
+                i + 2 < ntok
+                and tokens[i + 1] == ("WORD", "not")
+                and tokens[i + 2] == ("WORD", "distinct")
+            ):
+                return True
+        elif (kind == "WORD" or is_fn_call) and val in _NONDET_COLLATION_OP_WORDS:
+            return True
+    return False
+
+
+def sql_has_case_guarding_nondet_op(sql: str) -> bool:
+    """Return True when a guarded CASE branch (THEN, ELSE, or 2nd+ WHEN),
+    a non-first COALESCE argument, or NULLIF wraps a pattern/regex operator
+    that can raise PG 0A000 nondeterministic-collation errors."""
+    tokens = _tokenize_sql_for_guard_check(sql or "")
+    return _has_case_branch_guarding_ops(tokens, include_cmp_ops=False)
+
+
+def sql_has_case_guarding_indet_collation_op(sql: str, error_msg: str) -> bool:
+    """Return True when a guarded CASE/COALESCE branch wraps a collation-sensitive
+    comparison/pattern operator that can raise PG 42P22 indeterminate-collation errors."""
+    low = (error_msg or "").lower()
+    tokens = _tokenize_sql_for_guard_check(sql or "")
+    if any(k in low for k in ("for regular expression", "for like", "for ilike")):
+        return _has_case_branch_guarding_ops(tokens, include_cmp_ops=False)
+    return _has_case_branch_guarding_ops(tokens, include_cmp_ops=True)
 
 
 _UNCORR_SUBQUERY_JOIN_EXPLAIN_RE = re.compile(

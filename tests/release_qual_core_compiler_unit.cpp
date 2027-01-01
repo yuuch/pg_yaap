@@ -45,6 +45,7 @@ main()
 	TestSqlsmithRun52790298479Remediation();
 	TestCompiledPlanVerifierAndGraphInvariants();
 	TestPr323ThinQueryBinderReviewFixes();
+	TestPostBatch4ReviewRemediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

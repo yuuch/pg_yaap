@@ -303,9 +303,8 @@ ParseDecimalStringScaled(const std::string &text,
 
 		bool exp_saw_digit = false;
 		bool exp_prev_underscore = false;
-		const uint64_t max_exp_mag = exp_neg
-			? (uint64_t{1} << 31)
-			: static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+		const uint64_t max_exp_mag =
+			static_cast<uint64_t>(std::numeric_limits<int32_t>::max() / 2);
 		while (pos < n)
 		{
 			const unsigned char uc = static_cast<unsigned char>(text[pos]);
@@ -354,6 +353,18 @@ ParseDecimalStringScaled(const std::string &text,
 		? -static_cast<int64_t>(uexp)
 		: static_cast<int64_t>(uexp);
 	const int64_t raw_frac = static_cast<int64_t>(frac_digits.size());
+	/* PostgreSQL Numeric format (NUMERIC_DSCALE_MAX = 0x3FFF = 16383): inputs
+	 * whose uncompressed display scale exceeds 16383 overflow numeric_in with
+	 * ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE ("value overflows numeric format")
+	 * even when subsequently rounded to a smaller typmod scale. */
+	static constexpr int64_t kPgNumericDscaleMax = 0x3FFF;
+	const int64_t raw_dscale = std::max<int64_t>(0, raw_frac - exp_val);
+	if (raw_dscale > kPgNumericDscaleMax)
+	{
+		if (out_overflow != nullptr)
+			*out_overflow = true;
+		return false;
+	}
 	const size_t int_len = int_digits.size();
 	const size_t total_raw = int_len + frac_digits.size();
 	auto raw_digit_at = [&](size_t idx) -> char {

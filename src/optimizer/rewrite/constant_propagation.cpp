@@ -4,11 +4,15 @@
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
 
+#include <map>
 #include <utility>
+#include <vector>
 
 namespace yaap {
 
 namespace {
+
+using CteConstantMap = std::map<size_t, std::vector<const BoundConstantExpression *>>;
 
 void
 RewriteExprWithConstMap(std::unique_ptr<Expression> &expr_ptr,
@@ -93,92 +97,79 @@ IsPureConstantOrderExpr(const Expression *e)
 }
 
 bool
-ExprHasColumnRefOrSubquery(const Expression *e) noexcept
+IsGroundScalarFoldCandidate(const Expression *e) noexcept
 {
 	if (!e)
 		return false;
 	switch (e->type)
 	{
+		case ExpressionType::BOUND_CONSTANT:
+			return true;
 		case ExpressionType::BOUND_COLUMN_REF:
 		case ExpressionType::BOUND_SUBQUERY:
-			return true;
+		case ExpressionType::BOUND_PARAM:
+		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_AGGREGATE:
+		case ExpressionType::BOUND_BINDER_DEFERRED:
+			return false;
 		case ExpressionType::BOUND_FUNCTION: {
 			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return false;
 			for (const auto &ch : fn->children)
 			{
-				if (ExprHasColumnRefOrSubquery(ch.get()))
-					return true;
+				if (!IsGroundScalarFoldCandidate(ch.get()))
+					return false;
 			}
-			return ExprHasColumnRefOrSubquery(fn->filter_expr.get());
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			const auto *agg = static_cast<const BoundAggregateExpression *>(e);
-			for (const auto &ch : agg->children)
-			{
-				if (ExprHasColumnRefOrSubquery(ch.get()))
-					return true;
-			}
-			if (ExprHasColumnRefOrSubquery(agg->filter_expr.get()))
-				return true;
-			for (const auto &ok : agg->order_by)
-			{
-				if (ExprHasColumnRefOrSubquery(ok.expr.get()))
-					return true;
-			}
-			for (const auto &da : agg->direct_args)
-			{
-				if (ExprHasColumnRefOrSubquery(da.get()))
-					return true;
-			}
-			return false;
+			return true;
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
 			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
 			{
-				if (ExprHasColumnRefOrSubquery(ch.get()))
-					return true;
+				if (!IsGroundScalarFoldCandidate(ch.get()))
+					return false;
 			}
-			return false;
+			return true;
 		}
 		case ExpressionType::BOUND_CASE: {
 			const auto *c = static_cast<const BoundCaseExpression *>(e);
 			for (const auto &chk : c->case_checks)
 			{
-				if (ExprHasColumnRefOrSubquery(chk.when_expr.get()) ||
-					ExprHasColumnRefOrSubquery(chk.then_expr.get()))
+				if (!IsGroundScalarFoldCandidate(chk.when_expr.get()) ||
+					!IsGroundScalarFoldCandidate(chk.then_expr.get()))
 				{
-					return true;
+					return false;
 				}
 			}
-			return ExprHasColumnRefOrSubquery(c->else_expr.get());
+			return c->else_expr == nullptr ||
+				   IsGroundScalarFoldCandidate(c->else_expr.get());
 		}
 		case ExpressionType::BOUND_CAST:
-			return ExprHasColumnRefOrSubquery(static_cast<const BoundCastExpression *>(e)->child.get());
-		default:
-			return false;
+			return IsGroundScalarFoldCandidate(
+				static_cast<const BoundCastExpression *>(e)->child.get());
 	}
+	return false;
 }
 
 void
 TryFoldGroundConstantExpr(std::unique_ptr<Expression> &expr_ptr, bool &changed)
 {
 	if (!expr_ptr || expr_ptr->type == ExpressionType::BOUND_CONSTANT ||
-		ExprHasColumnRefOrSubquery(expr_ptr.get()))
+		!IsGroundScalarFoldCandidate(expr_ptr.get()))
 	{
 		return;
 	}
-	const Expression *before = expr_ptr.get();
+	auto snapshot = expr_ptr->Copy();
 	FoldConstantNullExpr(expr_ptr, /*in_filter_truth_context=*/false);
-	if (expr_ptr.get() != before)
+	if (!expr_ptr || !snapshot || !snapshot->Equals(*expr_ptr))
 		changed = true;
 }
 
-}  // namespace
-
 ProjectionConstantMap
-PropagateNonNullableProjectionConstants(LogicalOperator *op,
-										bool &changed,
-										bool under_limit_with_ties)
+PropagateConstantsImpl(LogicalOperator *op,
+					   bool &changed,
+					   bool under_limit_with_ties,
+					   CteConstantMap &cte_consts)
 {
 	if (!op)
 		return {};
@@ -188,8 +179,8 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			auto *proj = static_cast<LogicalProjection *>(op);
 			ProjectionConstantMap child_map = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(
-					  op->children[0].get(), changed, under_limit_with_ties)
+				? PropagateConstantsImpl(
+					  op->children[0].get(), changed, under_limit_with_ties, cte_consts)
 				: ProjectionConstantMap{};
 			for (auto &e : proj->expressions)
 			{
@@ -212,7 +203,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_FILTER: {
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			for (auto &e : static_cast<LogicalFilter *>(op)->expressions)
 				RewriteExprWithConstMap(e, m, changed);
@@ -220,7 +211,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_ORDER: {
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			auto *ord = static_cast<LogicalOrder *>(op);
 			bool preserve_one_col_ref = false;
@@ -256,7 +247,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			for (auto &e : static_cast<LogicalDistinct *>(op)->expressions)
 			{
@@ -267,7 +258,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW: {
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			auto *win = static_cast<LogicalWindow *>(op);
 			for (auto &p : win->partitions)
@@ -285,8 +276,8 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			auto *lim = static_cast<LogicalLimit *>(op);
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(
-					  op->children[0].get(), changed, lim->limit_with_ties)
+				? PropagateConstantsImpl(
+					  op->children[0].get(), changed, lim->limit_with_ties, cte_consts)
 				: ProjectionConstantMap{};
 			RewriteExprWithConstMap(lim->limit_count, m, changed);
 			RewriteExprWithConstMap(lim->limit_offset, m, changed);
@@ -294,7 +285,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		}
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
 			ProjectionConstantMap m = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			RewriteExprWithConstMap(
 				static_cast<LogicalExpandRows *>(op)->repeat_count, m, changed);
@@ -304,9 +295,9 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 			if (op->children.size() != 2)
 				return {};
 			ProjectionConstantMap lm =
-				PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false);
+				PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts);
 			ProjectionConstantMap rm =
-				PropagateNonNullableProjectionConstants(op->children[1].get(), changed, false);
+				PropagateConstantsImpl(op->children[1].get(), changed, false, cte_consts);
 			lm.insert(rm.begin(), rm.end());
 			return lm;
 		}
@@ -315,9 +306,9 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				return {};
 			auto *j = static_cast<LogicalComparisonJoin *>(op);
 			ProjectionConstantMap lm =
-				PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false);
+				PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts);
 			ProjectionConstantMap rm =
-				PropagateNonNullableProjectionConstants(op->children[1].get(), changed, false);
+				PropagateConstantsImpl(op->children[1].get(), changed, false, cte_consts);
 			ProjectionConstantMap cond_map = lm;
 			cond_map.insert(rm.begin(), rm.end());
 			if (!j->null_keys_match)
@@ -348,8 +339,8 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			auto *agg = static_cast<LogicalAggregate *>(op);
 			ProjectionConstantMap child_map = !op->children.empty()
-				? PropagateNonNullableProjectionConstants(
-					  op->children[0].get(), changed, false)
+				? PropagateConstantsImpl(
+					  op->children[0].get(), changed, false, cte_consts)
 				: ProjectionConstantMap{};
 			for (auto &g : agg->groups)
 			{
@@ -387,11 +378,90 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 			}
 			return out;
 		}
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+			if (op->children.size() != 2 || !op->children[0] || !op->children[1])
+			{
+				for (auto &ch : op->children)
+					(void) PropagateConstantsImpl(ch.get(), changed, false, cte_consts);
+				return {};
+			}
+			const auto *mat_cte = static_cast<const LogicalMaterializedCTE *>(op);
+			ProjectionConstantMap prod_map =
+				PropagateConstantsImpl(op->children[0].get(), changed, false, cte_consts);
+			std::vector<const BoundConstantExpression *> exported(
+				mat_cte->output_bindings.size(), nullptr);
+			bool any_const = false;
+			for (size_t idx = 0; idx < mat_cte->output_bindings.size(); ++idx)
+			{
+				auto it = prod_map.find(ToBindingKey(mat_cte->output_bindings[idx]));
+				if (it != prod_map.end() && it->second.expr != nullptr &&
+					it->second.expr->return_type.IsValid())
+				{
+					exported[idx] = it->second.expr;
+					any_const = true;
+				}
+			}
+			const size_t cte_key = mat_cte->table_index.index;
+			bool had_prev = false;
+			std::vector<const BoundConstantExpression *> prev_exported;
+			if (any_const)
+			{
+				auto prev_it = cte_consts.find(cte_key);
+				if (prev_it != cte_consts.end())
+				{
+					had_prev = true;
+					prev_exported = std::move(prev_it->second);
+				}
+				cte_consts[cte_key] = std::move(exported);
+			}
+			ProjectionConstantMap cons_map = PropagateConstantsImpl(
+				op->children[1].get(), changed, under_limit_with_ties, cte_consts);
+			if (any_const)
+			{
+				if (had_prev)
+					cte_consts[cte_key] = std::move(prev_exported);
+				else
+					cte_consts.erase(cte_key);
+			}
+			return cons_map;
+		}
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			const auto *cte_ref = static_cast<const LogicalCTERef *>(op);
+			auto it = cte_consts.find(cte_ref->cte_index.index);
+			if (it == cte_consts.end())
+				return {};
+			ProjectionConstantMap out;
+			for (size_t idx = 0; idx < it->second.size(); ++idx)
+			{
+				const BoundConstantExpression *c = it->second[idx];
+				if (c == nullptr || !c->return_type.IsValid())
+					continue;
+				if (idx < cte_ref->output_types.size() &&
+					cte_ref->output_types[idx].logical_type.IsValid() &&
+					!c->return_type.ExactEquals(cte_ref->output_types[idx].logical_type))
+				{
+					continue;
+				}
+				out[{cte_ref->table_index.index, idx}] = PropagatedConstant{c};
+			}
+			return out;
+		}
 		default:
 			for (auto &ch : op->children)
-				(void) PropagateNonNullableProjectionConstants(ch.get(), changed, false);
+				(void) PropagateConstantsImpl(ch.get(), changed, false, cte_consts);
 			return {};
 	}
+}
+
+}  // namespace
+
+ProjectionConstantMap
+PropagateNonNullableProjectionConstants(LogicalOperator *op,
+										bool &changed,
+										bool under_limit_with_ties)
+{
+	CteConstantMap cte_consts;
+	return PropagateConstantsImpl(op, changed, under_limit_with_ties, cte_consts);
 }
 
 }  // namespace yaap

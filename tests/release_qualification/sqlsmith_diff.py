@@ -636,6 +636,16 @@ def _has_case_branch_guarding_ops(
             ):
                 guard_stack[-1][2] = True
             continue
+        is_fn_call = (
+            (kind == "WORD" or kind == "QIDENT")
+            and i + 1 < ntok
+            and tokens[i + 1] == ("PUNCT", "(")
+        )
+        fn_name = (
+            val[1:-1].replace('""', '"').lower()
+            if kind == "QIDENT"
+            else val
+        )
         if kind == "WORD":
             if val == "case":
                 guard_stack.append(["case", paren_depth, False, 0])
@@ -667,12 +677,14 @@ def _has_case_branch_guarding_ops(
             ):
                 guard_stack.pop()
                 continue
-            if val == "coalesce" and i + 1 < ntok and tokens[i + 1] == ("PUNCT", "("):
-                guard_stack.append(["coalesce", paren_depth + 1, False, 0])
-                continue
-            if val == "nullif" and i + 1 < ntok and tokens[i + 1] == ("PUNCT", "("):
-                guard_stack.append(["nullif", paren_depth + 1, True, 0])
-                continue
+        if is_fn_call and fn_name == "coalesce":
+            guard_stack.append(["coalesce", paren_depth + 1, False, 0])
+            continue
+        if is_fn_call and fn_name == "nullif":
+            if include_cmp_ops and any(bool(entry[2]) for entry in guard_stack):
+                return True
+            guard_stack.append(["nullif", paren_depth + 1, True, 0])
+            continue
         if not any(bool(entry[2]) for entry in guard_stack):
             continue
         if kind == "OP":
@@ -682,7 +694,14 @@ def _has_case_branch_guarding_ops(
                 return True
             if include_cmp_ops and val in ("=", "<", ">"):
                 return True
-        elif kind == "WORD" and val in _NONDET_COLLATION_OP_WORDS:
+        elif include_cmp_ops and kind == "WORD" and val == "is":
+            if (i + 1 < ntok and tokens[i + 1] == ("WORD", "distinct")) or (
+                i + 2 < ntok
+                and tokens[i + 1] == ("WORD", "not")
+                and tokens[i + 2] == ("WORD", "distinct")
+            ):
+                return True
+        elif (kind == "WORD" or is_fn_call) and fn_name in _NONDET_COLLATION_OP_WORDS:
             return True
     return False
 

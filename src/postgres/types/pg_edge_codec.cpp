@@ -1261,6 +1261,84 @@ MakeTempNumericDatumFromPayload(const char *ptr, uint32_t len, char *inline_buf,
 	return PointerGetDatum(buf);
 }
 
+/*
+ * Reusable TopMemoryContext-parented scratch MemoryContext for high-frequency
+ * per-row and per-group VARNUMERIC arithmetic/aggregate calls (sliding window
+ * frames and EvalVarNumericStatAgg). AllocSetReset frees any non-keeper blocks
+ * and retains only the 1 KiB small keeper block, avoiding per-call AllocSet
+ * creation and deletion; falls back to an isolated temporary child context on
+ * reentrancy.
+ */
+class ScopedReusableVarNumericScratch {
+public:
+	ScopedReusableVarNumericScratch()
+		: old_mcxt_(CurrentMemoryContext)
+	{
+		static MemoryContext s_reusable_mcxt = nullptr;
+		static int s_depth = 0;
+
+		if (s_depth == 0)
+		{
+			if (s_reusable_mcxt == nullptr)
+			{
+				s_reusable_mcxt = InvokePgKernelCall([]() {
+					return AllocSetContextCreate(
+						TopMemoryContext,
+						"yaap_varnum_reusable_scratch",
+						ALLOCSET_SMALL_SIZES);
+				});
+			}
+			active_mcxt_ = s_reusable_mcxt;
+			owns_temp_ = false;
+			depth_ptr_ = &s_depth;
+			++s_depth;
+		}
+		else
+		{
+			active_mcxt_ = InvokePgKernelCall([&]() {
+				return AllocSetContextCreate(
+					old_mcxt_,
+					"yaap_varnum_reentrant_scratch",
+					ALLOCSET_SMALL_SIZES);
+			});
+			owns_temp_ = true;
+		}
+		++TransientScratchContextDepth();
+		MemoryContextSwitchTo(active_mcxt_);
+	}
+
+	~ScopedReusableVarNumericScratch() noexcept
+	{
+		if (active_mcxt_ != nullptr)
+		{
+			MemoryContext mcxt = active_mcxt_;
+			MemoryContext prev = old_mcxt_;
+			const bool owns = owns_temp_;
+			int *dp = depth_ptr_;
+			active_mcxt_ = nullptr;
+			--TransientScratchContextDepth();
+			if (dp != nullptr)
+				--(*dp);
+			InvokePgCleanupNoThrow([mcxt, prev, owns]() {
+				MemoryContextSwitchTo(prev);
+				if (owns)
+					MemoryContextDelete(mcxt);
+				else
+					MemoryContextReset(mcxt);
+			});
+		}
+	}
+
+	ScopedReusableVarNumericScratch(const ScopedReusableVarNumericScratch &) = delete;
+	ScopedReusableVarNumericScratch &operator=(const ScopedReusableVarNumericScratch &) = delete;
+
+private:
+	MemoryContext old_mcxt_ = nullptr;
+	MemoryContext active_mcxt_ = nullptr;
+	int *depth_ptr_ = nullptr;
+	bool owns_temp_ = false;
+};
+
 }  // namespace
 
 void
@@ -1270,10 +1348,10 @@ PgEdgeCodec::AddVarNumericPayloads(const char *lhs_ptr,
 								   uint32_t rhs_len,
 								   yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	ScopedTempMemoryContext tmp_ctx("yaap_varnum_add");
+	ScopedReusableVarNumericScratch tmp_ctx;
+	alignas(8) char lbuf[256];
+	alignas(8) char rbuf[256];
 	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
-		alignas(8) char lbuf[256];
-		alignas(8) char rbuf[256];
 		const Datum ld = MakeTempNumericDatumFromPayload(lhs_ptr, lhs_len, lbuf, sizeof(lbuf));
 		const Datum rd = MakeTempNumericDatumFromPayload(rhs_ptr, rhs_len, rbuf, sizeof(rbuf));
 		const Datum sum_d = DirectFunctionCall2(numeric_add, ld, rd);
@@ -1291,9 +1369,9 @@ PgEdgeCodec::DivVarNumericPayloadByCount(const char *sum_ptr,
 										 int64_t count,
 										 yaap::core::CoreHostVector<char> &out_varlena_body)
 {
-	ScopedTempMemoryContext tmp_ctx("yaap_varnum_div");
+	ScopedReusableVarNumericScratch tmp_ctx;
+	alignas(8) char sbuf[256];
 	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
-		alignas(8) char sbuf[256];
 		const Datum sd = MakeTempNumericDatumFromPayload(sum_ptr, sum_len, sbuf, sizeof(sbuf));
 		if (PgNumericIsSpecial(DatumGetPointer(sd)))
 			return TempNumericSlice{sum_ptr, static_cast<size_t>(sum_len), true};
@@ -1328,7 +1406,7 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 	dec_spec.kind = PgCodecKind::kNumericScaled;
 	dec_spec.scale = static_cast<int8_t>(input_scale);
 
-	ScopedTempMemoryContext tmp_ctx("yaap_varnum_stat");
+	ScopedReusableVarNumericScratch tmp_ctx;
 	const TempNumericSlice slice = InvokePgKernelCall([&]() -> TempNumericSlice {
 		auto elem_to_numeric = [&](size_t idx, char *sbuf, size_t scap) -> Datum {
 			const void *p = ptrs[idx];
@@ -1391,6 +1469,16 @@ PgEdgeCodec::EvalVarNumericStatAgg(VarNumericAggOp op,
 				alignas(8) char ibuf[256];
 				const Datum item_d = elem_to_numeric(i, ibuf, sizeof(ibuf));
 				sum_d = DirectFunctionCall2(numeric_add, sum_d, item_d);
+				/* PostgreSQL's numeric_add returns num2 directly without allocating
+				 * when num2 is NaN/special; promote stack-backed ibuf into the
+				 * scratch MemoryContext before the next iteration or return. */
+				if (DatumGetPointer(sum_d) == static_cast<const void *>(ibuf))
+				{
+					const size_t sz = VARSIZE(ibuf);
+					void *copy = palloc(sz);
+					std::memcpy(copy, ibuf, sz);
+					sum_d = PointerGetDatum(copy);
+				}
 			}
 			if (op == VarNumericAggOp::kAvg && !PgNumericIsSpecial(DatumGetPointer(sum_d)))
 			{

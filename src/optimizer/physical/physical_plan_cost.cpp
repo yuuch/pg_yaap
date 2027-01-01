@@ -12,7 +12,8 @@ EstimatePhysicalOperatorCost(const PhysicalOperator *op) noexcept
 	if (op == nullptr)
 		return {0.0, 0.01};
 
-	const double est_rows = std::max(1.0, static_cast<double>(op->estimated_cardinality));
+	const double raw_rows = static_cast<double>(op->estimated_cardinality);
+	const double est_rows = std::max(1.0, raw_rows);
 	auto child_cost = [&](size_t idx) noexcept -> PhysicalPlanCost {
 		return (idx < op->children.size() && op->children[idx] != nullptr)
 			? EstimatePhysicalOperatorCost(op->children[idx].get())
@@ -48,7 +49,7 @@ EstimatePhysicalOperatorCost(const PhysicalOperator *op) noexcept
 		case PhysicalOperatorType::CTE_SCAN:
 		{
 			res.startup = 0.0;
-			res.total = est_rows * 0.002;
+			res.total = raw_rows * 0.002;
 			break;
 		}
 		case PhysicalOperatorType::PROJECTION:
@@ -62,7 +63,7 @@ EstimatePhysicalOperatorCost(const PhysicalOperator *op) noexcept
 		case PhysicalOperatorType::LIMIT:
 		{
 			const auto c = child_cost(0);
-			const double frac = std::min(1.0, est_rows / child_rows(0));
+			const double frac = std::clamp(raw_rows / child_rows(0), 0.0, 1.0);
 			res.startup = c.startup;
 			res.total = c.startup + (c.total - c.startup) * frac;
 			break;
@@ -93,12 +94,40 @@ EstimatePhysicalOperatorCost(const PhysicalOperator *op) noexcept
 		case PhysicalOperatorType::RANGE_JOIN:
 		case PhysicalOperatorType::CROSS_PRODUCT:
 		{
-			const auto lc = child_cost(0);
-			const auto rc = child_cost(1);
-			const double lrows = child_rows(0);
-			const double rrows = child_rows(1);
-			res.startup = rc.total + rrows * 0.003 + lc.startup;
-			res.total = res.startup + (lc.total - lc.startup) + lrows * 0.002 + est_rows * 0.001;
+			bool build_left = false;
+			if (op->type == PhysicalOperatorType::HASH_JOIN)
+				build_left = static_cast<const PhysicalHashJoin *>(op)->BuildLeft();
+			else if (op->type == PhysicalOperatorType::RANGE_JOIN)
+				build_left = static_cast<const PhysicalRangeJoin *>(op)->build_left;
+			else
+				build_left = static_cast<const PhysicalCrossProduct *>(op)->build_left;
+
+			const size_t build_idx = build_left ? 0u : 1u;
+			const size_t probe_idx = build_left ? 1u : 0u;
+			const auto bc = child_cost(build_idx);
+			const auto pc = child_cost(probe_idx);
+			const double brows = child_rows(build_idx);
+			const double prows = child_rows(probe_idx);
+			res.startup = bc.total + brows * 0.003 + pc.startup;
+			res.total = res.startup + (pc.total - pc.startup) + prows * 0.002 + raw_rows * 0.001;
+			break;
+		}
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+		{
+			const auto prod = child_cost(0);
+			const auto cons = child_cost(1);
+			res.startup = prod.total + cons.startup;
+			res.total = prod.total + cons.total;
+			break;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			const auto seed = child_cost(0);
+			const auto step = child_cost(1);
+			const auto cons = child_cost(2);
+			const double work_total = seed.total + 4.0 * step.total;
+			res.startup = work_total + cons.startup;
+			res.total = work_total + cons.total;
 			break;
 		}
 		default:
