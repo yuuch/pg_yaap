@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.util
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -170,12 +174,41 @@ def assert_yaap_error(
         )
 
 
+def _load_libpq(pg_bin: Path) -> ctypes.CDLL:
+    """Locate and load libpq across macOS (.dylib) and Linux multi-arch (.so.5/.so)."""
+    search_dirs: list[Path] = []
+    pg_cfg = pg_bin / "pg_config"
+    if pg_cfg.is_file() and os.access(pg_cfg, os.X_OK):
+        try:
+            libdir = subprocess.check_output([str(pg_cfg), "--libdir"], text=True).strip()
+            if libdir:
+                search_dirs.append(Path(libdir))
+        except Exception:
+            pass
+    search_dirs.append(pg_bin.parent / "lib")
+
+    lib_names = ("libpq.5.dylib", "libpq.dylib", "libpq.so.5", "libpq.so")
+    for d in search_dirs:
+        for name in lib_names:
+            cand = d / name
+            if cand.exists():
+                return ctypes.CDLL(str(cand))
+
+    found = ctypes.util.find_library("pq")
+    if found:
+        return ctypes.CDLL(found)
+
+    for name in lib_names:
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    raise RuntimeError(f"Could not locate libpq shared library for pg_bin={pg_bin}")
+
+
 def verify_interrupt_hygiene(cluster: DisposablePGCluster, pg_bin: Path) -> None:
     """Verify BUG-11: statement_timeout firing during cleanup never leaks 57014 into next query."""
-    libpq_path = pg_bin.parent / "lib" / "libpq.5.dylib"
-    if not libpq_path.exists():
-        libpq_path = pg_bin.parent / "lib" / "libpq.dylib"
-    pq = ctypes.CDLL(str(libpq_path))
+    pq = _load_libpq(pg_bin)
     pq.PQconnectdb.argtypes = [ctypes.c_char_p]
     pq.PQconnectdb.restype = ctypes.c_void_p
     pq.PQstatus.argtypes = [ctypes.c_void_p]
@@ -230,14 +263,31 @@ def main() -> int:
     parser.add_argument("--yaap-lib", default="")
     args = parser.parse_args()
 
-    pg_bin = discover_pg_bin(args.pg_bin or None)
-    yaap_lib = discover_yaap_lib(args.yaap_lib or None, repo_root=REPO_ROOT)
+    explicit_pg_bin = args.pg_bin or os.environ.get("PG_BIN") or None
+    if explicit_pg_bin is None and os.environ.get("PSQL"):
+        psql_env = os.environ["PSQL"]
+        psql_path = Path(psql_env)
+        if psql_path.is_file():
+            explicit_pg_bin = str(psql_path.resolve().parent)
+        else:
+            which_psql = shutil.which(psql_env)
+            if which_psql:
+                explicit_pg_bin = str(Path(which_psql).resolve().parent)
+
+    explicit_yaap_lib = (
+        args.yaap_lib
+        or os.environ.get("PG_YAAP_LIB")
+        or os.environ.get("YAAP_LIBRARY")
+        or None
+    )
+
+    pg_bin = discover_pg_bin(explicit_pg_bin)
+    yaap_lib = discover_yaap_lib(explicit_yaap_lib, repo_root=REPO_ROOT)
 
     with DisposablePGCluster(
         pg_bin=pg_bin,
         yaap_lib=yaap_lib,
         shared_preload=True,
-        extra_pg_opts=[f"-c pg_yaap.bgworker_library_path='{yaap_lib}'"],
     ) as cluster:
         init = cluster.exec_sql(SCHEMA_SQL)
         if not init.ok:
@@ -549,11 +599,19 @@ def main() -> int:
             "SELECT grp, COUNT(*) FROM reg_t1 t GROUP BY grp "
             "HAVING COUNT(*) > 100 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = t.grp / 10) > 0;",
         )
-        assert_yaap_error(
+        # Without retired OnetimeGateExtraction dummy-scan pullup (PR #348 / Invariant #8),
+        # 0-row outer scan short-circuits HASH_JOIN [type=SINGLE] cleanly to 0 rows, while
+        # a non-empty outer scan probes HASH_JOIN [type=SINGLE] and raises 21000.
+        assert_yaap_result(
             cluster,
-            "REVIEW-3_where_onetime_subquery_21000",
+            "REVIEW-3_where_onetime_subquery_0row_outer_short_circuits",
             "SELECT id FROM reg_t1 WHERE id > 999 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
-            "more than one row returned by a subquery",
+            "",
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_where_onetime_subquery_nonempty_outer_21000",
+            "SELECT id FROM reg_t1 WHERE id > 0 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
         )
         assert_diff_equal(
             cluster,

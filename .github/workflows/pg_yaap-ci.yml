@@ -44,7 +44,7 @@ jobs:
         echo "Changed files vs origin/${BASE_REF}:"
         echo "${CHANGED_FILES}"
 
-        COMPAT_REGEX='^(src/postgres/|src/executor/|tests/|meson\.build$|meson_options\.txt$|src/meson\.build$|scripts/check_layer_deps\.sh$|scripts/run_integration_tests\.py$|\.github/workflows/pg_yaap-ci\.yml$)'
+        COMPAT_REGEX='^(src/postgres/|src/executor/|tests/|meson\.build$|meson_options\.txt$|src/meson\.build$|scripts/check_layer_deps\.sh$|scripts/run_integration_tests\.py$|scripts/report_rq_issues\.py$|scripts/report_sqlsmith_issues\.py$|\.github/workflows/pg_yaap-ci\.yml$)'
 
         if printf '%s\n' "${CHANGED_FILES}" | grep -qE "${COMPAT_REGEX}"; then
           echo "Matched PG-host/build/CI paths:"
@@ -157,7 +157,7 @@ jobs:
         export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
         meson test -C build --print-errorlogs
 
-    - name: Run smoke, JIT provider, and Python integration tests
+    - name: Run smoke, JIT provider, Python unit/integration suites, and RQ smoke gate
       run: |
         set -euo pipefail
         export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
@@ -417,3 +417,4 @@ jobs:
           "-Dllvm_config=${LLVM_CONFIG}"
         ninja -C build-clang
         meson test -C build-clang --print-errorlogs
+        python3 scripts/run_integration_tests.py --suite unit
