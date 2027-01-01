@@ -2,6 +2,7 @@
 
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/rewrite/constant_null_folding.hpp"
 
 #include <utility>
 
@@ -91,6 +92,87 @@ IsPureConstantOrderExpr(const Expression *e)
 	return e != nullptr && e->type == ExpressionType::BOUND_CONSTANT;
 }
 
+bool
+ExprHasColumnRefOrSubquery(const Expression *e) noexcept
+{
+	if (!e)
+		return false;
+	switch (e->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+		case ExpressionType::BOUND_SUBQUERY:
+			return true;
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			for (const auto &ch : fn->children)
+			{
+				if (ExprHasColumnRefOrSubquery(ch.get()))
+					return true;
+			}
+			return ExprHasColumnRefOrSubquery(fn->filter_expr.get());
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(e);
+			for (const auto &ch : agg->children)
+			{
+				if (ExprHasColumnRefOrSubquery(ch.get()))
+					return true;
+			}
+			if (ExprHasColumnRefOrSubquery(agg->filter_expr.get()))
+				return true;
+			for (const auto &ok : agg->order_by)
+			{
+				if (ExprHasColumnRefOrSubquery(ok.expr.get()))
+					return true;
+			}
+			for (const auto &da : agg->direct_args)
+			{
+				if (ExprHasColumnRefOrSubquery(da.get()))
+					return true;
+			}
+			return false;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(e)->children)
+			{
+				if (ExprHasColumnRefOrSubquery(ch.get()))
+					return true;
+			}
+			return false;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				if (ExprHasColumnRefOrSubquery(chk.when_expr.get()) ||
+					ExprHasColumnRefOrSubquery(chk.then_expr.get()))
+				{
+					return true;
+				}
+			}
+			return ExprHasColumnRefOrSubquery(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_CAST:
+			return ExprHasColumnRefOrSubquery(static_cast<const BoundCastExpression *>(e)->child.get());
+		default:
+			return false;
+	}
+}
+
+void
+TryFoldGroundConstantExpr(std::unique_ptr<Expression> &expr_ptr, bool &changed)
+{
+	if (!expr_ptr || expr_ptr->type == ExpressionType::BOUND_CONSTANT ||
+		ExprHasColumnRefOrSubquery(expr_ptr.get()))
+	{
+		return;
+	}
+	const Expression *before = expr_ptr.get();
+	FoldConstantNullExpr(expr_ptr, /*in_filter_truth_context=*/false);
+	if (expr_ptr.get() != before)
+		changed = true;
+}
+
 }  // namespace
 
 ProjectionConstantMap
@@ -110,7 +192,10 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 					  op->children[0].get(), changed, under_limit_with_ties)
 				: ProjectionConstantMap{};
 			for (auto &e : proj->expressions)
+			{
 				RewriteExprWithConstMap(e, child_map, changed);
+				TryFoldGroundConstantExpr(e, changed);
+			}
 			ProjectionConstantMap out;
 			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 			{
@@ -269,7 +354,10 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 			for (auto &g : agg->groups)
 			{
 				if (g && g->type != ExpressionType::BOUND_COLUMN_REF)
+				{
 					RewriteExprWithConstMap(g, child_map, changed);
+					TryFoldGroundConstantExpr(g, changed);
+				}
 			}
 			for (auto &e : agg->expressions)
 				RewriteExprWithConstMap(e, child_map, changed);
