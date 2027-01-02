@@ -1782,6 +1782,8 @@ ExpressionUsesOnlyInjectiveEqualityColumns(const Expression *expr) noexcept
 	switch (expr->type)
 	{
 		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_PARAM:
+		case ExpressionType::BOUND_SQL_VALUE:
 			return true;
 		case ExpressionType::BOUND_COLUMN_REF:
 			return HasInjectiveSetopEquality(expr->return_type);
@@ -1866,7 +1868,9 @@ IsSafeSetopPushFilter(const Expression *expr)
 	auto is_leaf_col_or_const = [](const Expression *op) -> bool {
 		if (!op)
 			return false;
-		if (op->type == ExpressionType::BOUND_CONSTANT)
+		if (op->type == ExpressionType::BOUND_CONSTANT ||
+			op->type == ExpressionType::BOUND_PARAM ||
+			op->type == ExpressionType::BOUND_SQL_VALUE)
 			return true;
 		if (op->type == ExpressionType::BOUND_COLUMN_REF)
 		{

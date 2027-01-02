@@ -722,13 +722,16 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 				lc.distinct.distinct_count = unified_distinct;
 				rc.distinct.distinct_count = unified_distinct;
 			}
-			if (lc.base_distinct_count > 0 && rc.base_distinct_count > 0)
+			const size_t lc_orig_base = lc.base_distinct_count;
+			const size_t rc_orig_base = rc.base_distinct_count;
+			if (lc_orig_base > 0 && rc_orig_base > 0)
 			{
-				const bool left_had_min_base = (lc.base_distinct_count <= rc.base_distinct_count);
-				const size_t unified_base =
-					left_had_min_base ? lc.base_distinct_count : rc.base_distinct_count;
-				const size_t unified_sample =
-					left_had_min_base ? lc.stats_sample_rows : rc.stats_sample_rows;
+				const bool left_had_min_base = (lc_orig_base <= rc_orig_base);
+				const ColumnStats &min_col = left_had_min_base ? lc : rc;
+				const ColumnStats &max_col = left_had_min_base ? rc : lc;
+				const ColumnStats &ref_col = min_col.IsSampleNdvSaturated() ? max_col : min_col;
+				const size_t unified_base = ref_col.base_distinct_count;
+				const size_t unified_sample = ref_col.stats_sample_rows;
 				lc.base_distinct_count = unified_base;
 				rc.base_distinct_count = unified_base;
 				lc.stats_sample_rows = unified_sample;
@@ -736,8 +739,23 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 			}
 			if (lc.filtered_distinct_count > 0 && rc.filtered_distinct_count > 0)
 			{
-				const size_t unified_filt =
-					std::min(lc.filtered_distinct_count, rc.filtered_distinct_count);
+				auto scale_filt = [](size_t filt, size_t orig_base, size_t cur_base) noexcept -> size_t {
+					if (cur_base == 0)
+						return filt;
+					if (orig_base == 0 || filt >= orig_base)
+						return cur_base;
+					if (cur_base > orig_base)
+					{
+						const double ratio = static_cast<double>(filt) / static_cast<double>(orig_base);
+						return std::clamp<size_t>(
+							static_cast<size_t>(std::ceil(static_cast<double>(cur_base) * ratio)),
+							1, cur_base);
+					}
+					return std::min(filt, cur_base);
+				};
+				const size_t unified_filt = std::min(
+					scale_filt(lc.filtered_distinct_count, lc_orig_base, lc.base_distinct_count),
+					scale_filt(rc.filtered_distinct_count, rc_orig_base, rc.base_distinct_count));
 				lc.filtered_distinct_count = unified_filt;
 				rc.filtered_distinct_count = unified_filt;
 			}

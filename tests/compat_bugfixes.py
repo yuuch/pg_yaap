@@ -8769,6 +8769,207 @@ def test_post_pr375_depgify_audit_fixes():
         workers_list=(1, 2),
     )
 
+    # 4a. PR #376 review fix 1: Single-byte database (LATIN1) BPCHAR(1) CollateExpr,
+    #     RelabelType, CoerceToDomain, and BoundLetExpression across INT8 ("C") <-> STRING
+    #     (deterministic ICU) storage banks under verify_optimizer = on.
+    latin1_db = f'yaap_latin1_376_{os.getpid()}'
+    checked_sql(f'DROP DATABASE IF EXISTS {latin1_db};')
+    checked_sql(
+        f"CREATE DATABASE {latin1_db} ENCODING 'LATIN1' "
+        f"LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;"
+    )
+    try:
+        latin1_base = [
+            PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', latin1_db,
+            '-qAtF', '\t', '-R', '\x1e', '-P', 'null=<<NULL>>', '-P', 'pager=off',
+            '-v', 'ON_ERROR_STOP=1',
+        ]
+
+        def latin1_sql(sql_txt):
+            r = subprocess.run(latin1_base, input=sql_txt, text=True, capture_output=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError(f'latin1_db psql failed:\n{r.stderr}\nSQL:\n{sql_txt}')
+            return r.stdout
+
+        latin1_sql("""
+            CREATE COLLATION det_icu_376 (provider = icu, locale = 'und', deterministic = true);
+            CREATE DOMAIN dom_c1_c AS char(1) COLLATE "C";
+            CREATE DOMAIN dom_c1_icu AS char(1) COLLATE det_icu_376;
+            CREATE TABLE sb_bp1 (
+                id int,
+                c_c char(1) COLLATE "C",
+                c_icu char(1) COLLATE det_icu_376,
+                d_icu dom_c1_icu
+            );
+            INSERT INTO sb_bp1 VALUES
+                (1, 'a', 'A', 'A'),
+                (2, 'B', 'b', 'b'),
+                (3, ' ', ' ', ' '),
+                (4, 'z', 'z', 'z'),
+                (5, NULL, 'x', 'x');
+            ANALYZE sb_bp1;
+        """)
+        for qname, qsql in (
+            (
+                'pr376_sb_bpchar1_col_c_to_icu_and_back',
+                'SELECT id, '
+                '       (c_c COLLATE det_icu_376) AS to_icu, '
+                '       (c_icu COLLATE "C") AS to_c, '
+                '       ((c_icu COLLATE "C") = c_c) AS eq_c, '
+                '       ((c_c COLLATE det_icu_376) < c_icu) AS lt_icu, '
+                '       ((c_icu)::dom_c1_c) AS via_dom, '
+                '       ((d_icu)::char(1) COLLATE "C") AS relabel_to_c '
+                'FROM sb_bp1 ORDER BY id;',
+            ),
+            (
+                'pr376_sb_bpchar1_bound_let_both_collate_directions',
+                'SELECT id, '
+                '       (NULLIF((SELECT c_c FROM sb_bp1 WHERE id = 1), \'!\'::char(1)) COLLATE det_icu_376) AS let_to_icu, '
+                '       (NULLIF((SELECT c_icu FROM sb_bp1 WHERE id = 2), \'!\'::char(1)) COLLATE "C") AS let_to_c, '
+                '       (\'m\'::char(1) COLLATE det_icu_376) AS const_to_icu '
+                'FROM sb_bp1 ORDER BY id;',
+            ),
+        ):
+            pg_pref = f"LOAD {quote(LIBRARY)};\nSET pg_yaap.enabled = off;\n"
+            pg_out = latin1_sql(pg_pref + qsql)
+            for w in (1, 2):
+                pref = (
+                    f"LOAD {quote(LIBRARY)};\n"
+                    "SET pg_yaap.enabled = on;\n"
+                    "SET pg_yaap.routing_mode = 'force';\n"
+                    "SET pg_yaap.verify_optimizer = on;\n"
+                    f"SET pg_yaap.parallel_max_workers = {w};\n"
+                )
+                exp_a = latin1_sql(pref + 'EXPLAIN (COSTS OFF) ' + qsql)
+                if 'Planner: YAAP optimizer' not in exp_a:
+                    raise AssertionError(f'{qname} (workers={w}) fell back to PG:\n{exp_a}')
+                act_a = latin1_sql(pref + qsql)
+                if act_a != pg_out:
+                    raise AssertionError(
+                        f'{qname} (workers={w}) mismatch:\nPG:\n{pg_out}\nYAAP:\n{act_a}'
+                    )
+            print(f'[PASS] {qname}', flush=True)
+    finally:
+        checked_sql(f'DROP DATABASE IF EXISTS {latin1_db};')
+
+    # 4b. PR #376 review fix 2: Mixed-typmod BPCHAR OR / SAOP index scan ($1::char(2) OR
+    #     'abcdef'::char(6), $1::char(2) OR $2::char(6), $1::bpchar OR $2::char(6)) under
+    #     both custom and force_generic_plan without spurious 22001 truncation or wrong keys.
+    checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        DROP TABLE IF EXISTS depg376_idx_bp CASCADE;
+        CREATE TABLE depg376_idx_bp (id int, ch char(8), pad text);
+        INSERT INTO depg376_idx_bp
+        SELECT g,
+               CASE
+                   WHEN g = 7 THEN 'ab'::char(8)
+                   WHEN g = 19 THEN 'abcdef'::char(8)
+                   WHEN g = 31 THEN 'xy'::char(8)
+                   WHEN g = 43 THEN 'longval'::char(8)
+                   ELSE ('k' || lpad(g::text, 5, '0'))::char(8)
+               END,
+               repeat('p', 220)
+        FROM generate_series(1, 1200) AS g;
+        CREATE INDEX depg376_idx_bp_ch_idx ON depg376_idx_bp (ch);
+        VACUUM ANALYZE depg376_idx_bp;
+    """)
+    for plan_mode in ('force_custom_plan', 'force_generic_plan'):
+        mode_setup = verify_setup + f'SET plan_cache_mode = {plan_mode};\n'
+        prep_bp_idx_sql = (
+            "PREPARE p376_bp_const(char(2)) AS "
+            "SELECT id, rtrim(ch) FROM depg376_idx_bp "
+            "WHERE ch = $1 OR ch = 'abcdef'::char(6) ORDER BY id;\n"
+            "PREPARE p376_bp_two(char(2), char(6)) AS "
+            "SELECT id, rtrim(ch) FROM depg376_idx_bp "
+            "WHERE ch = $1 OR ch = $2 ORDER BY id;\n"
+            "PREPARE p376_bp_unc(bpchar, char(6)) AS "
+            "SELECT id, rtrim(ch) FROM depg376_idx_bp "
+            "WHERE ch = $1 OR ch = $2 ORDER BY id;\n"
+        )
+        exec_bp_idx_sql = (
+            "EXECUTE p376_bp_const('ab');\n"
+            "EXECUTE p376_bp_two('xy', 'abcdef');\n"
+            "EXECUTE p376_bp_unc('longval', 'ab');\n"
+            "DEALLOCATE ALL;\n"
+        )
+        pg_bp_out = checked_sql(
+            setup_prefix(workers=1, enabled=False, extra=f'SET plan_cache_mode = {plan_mode};\n')
+            + prep_bp_idx_sql + exec_bp_idx_sql
+        )
+        exp_bp = checked_sql(
+            setup_prefix(workers=1, enabled=True, extra=mode_setup)
+            + prep_bp_idx_sql
+            + "EXPLAIN (COSTS OFF) EXECUTE p376_bp_const('ab');\n"
+            + "EXPLAIN (COSTS OFF) EXECUTE p376_bp_two('xy', 'abcdef');\n"
+            + "EXPLAIN (COSTS OFF) EXECUTE p376_bp_unc('longval', 'ab');\n"
+            + "DEALLOCATE ALL;\n"
+        )
+        if exp_bp.count('Planner: YAAP optimizer') != 3:
+            raise AssertionError(f'pr376_mixed_typmod_bpchar_idx ({plan_mode}) fell back:\n{exp_bp}')
+        if 'INDEX_SCAN' not in exp_bp and 'BITMAP_HEAP_SCAN' not in exp_bp:
+            raise AssertionError(
+                f'pr376_mixed_typmod_bpchar_idx ({plan_mode}) did not choose index path:\n{exp_bp}'
+            )
+        yaap_bp_out = checked_sql(
+            setup_prefix(workers=2, enabled=True, extra=mode_setup)
+            + prep_bp_idx_sql + exec_bp_idx_sql
+        )
+        if yaap_bp_out != pg_bp_out:
+            raise AssertionError(
+                f'pr376_mixed_typmod_bpchar_idx ({plan_mode}) mismatch:\n'
+                f'PG:\n{pg_bp_out}\nYAAP:\n{yaap_bp_out}'
+            )
+        print(f'[PASS] pr376_mixed_typmod_bpchar_idx_{plan_mode}', flush=True)
+
+    # 4c. PR #376 review fix 4: Parameterized INTERSECT / EXCEPT filter pushdown under
+    #     force_generic_plan pushes $1 and SQLValueFunction below set-op join while keeping
+    #     representation-inspecting predicates on non-injective types above DISTINCT.
+    generic_setup = verify_setup + 'SET plan_cache_mode = force_generic_plan;\n'
+    prep_setop_param_sql = (
+        "PREPARE p376_setop_push(int, text) AS "
+        "SELECT id, s FROM ("
+        "  SELECT id, s FROM depg375_set1 "
+        "  INTERSECT "
+        "  SELECT id, s FROM depg375_set2"
+        ") u "
+        "WHERE id >= $1 AND s <> $2 AND current_user IS NOT NULL "
+        "ORDER BY id;\n"
+        "PREPARE p376_setop_iv_repr(int) AS "
+        "SELECT count(*) FROM ("
+        "  SELECT iv FROM depg375_repr1 EXCEPT SELECT iv FROM depg375_repr2"
+        ") u WHERE extract(month from iv) = $1;\n"
+    )
+    exec_setop_param_sql = (
+        "EXECUTE p376_setop_push(2, 'none');\n"
+        "EXECUTE p376_setop_iv_repr(0);\n"
+        "DEALLOCATE ALL;\n"
+    )
+    pg_sp_out = checked_sql(
+        setup_prefix(workers=1, enabled=False, extra='SET plan_cache_mode = force_generic_plan;\n')
+        + prep_setop_param_sql + exec_setop_param_sql
+    )
+    exp_sp_push = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=generic_setup)
+        + prep_setop_param_sql
+        + "EXPLAIN (COSTS OFF) EXECUTE p376_setop_push(2, 'none');\n"
+        + "DEALLOCATE ALL;\n"
+    )
+    if 'Planner: YAAP optimizer' not in exp_sp_push:
+        raise AssertionError(f'pr376_setop_generic_param_push fell back:\n{exp_sp_push}')
+    if 'FILTER [' in exp_sp_push.split('HASH_JOIN')[0]:
+        raise AssertionError(
+            f'pr376_setop_generic_param_push expected $1/$2/current_user pushed below INTERSECT:\n{exp_sp_push}'
+        )
+    yaap_sp_out = checked_sql(
+        setup_prefix(workers=2, enabled=True, extra=generic_setup)
+        + prep_setop_param_sql + exec_setop_param_sql
+    )
+    if yaap_sp_out != pg_sp_out:
+        raise AssertionError(
+            f'pr376_setop_generic_param_push mismatch:\nPG:\n{pg_sp_out}\nYAAP:\n{yaap_sp_out}'
+        )
+    print('[PASS] pr376_setop_generic_param_pushdown_and_repr_safety', flush=True)
+
 
 if __name__ == '__main__':
     main()

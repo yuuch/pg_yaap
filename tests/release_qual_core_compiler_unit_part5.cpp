@@ -1,5 +1,6 @@
 #include "release_qual_core_compiler_unit_common.hpp"
 #include "common/dsa_allocation.hpp"
+#include "common/exec_host_ops.hpp"
 
 void
 TestOptimizerCorrectnessAuditFixes()
@@ -5985,6 +5986,456 @@ TestPostPr375DepgifyAuditFixes()
 			}
 			assert(seq_scans_with_rf == 1 && seq_scans_without_rf == 1);
 		}
+
+		/* (7a) PR #376 review fix 1: Single-byte BPCHAR(1) StoragePhysicalType transitions
+		 *      (INT8 "C" <-> STRING non-"C", and STRING non-"C" -> STRING "C" without
+		 *      re-enabling kFlagBpcharSingleByte) preserve column-ref & BoundLet invariants. */
+		{
+			const LogicalType bp1_c_i8 =
+				LogicalType::Bpchar(1, 0u, LogicalType::kFullCaps, /*single_byte_encoding=*/true);
+			const LogicalType bp1_loc_str =
+				LogicalType::Bpchar(1, 200u, core::kCapPassThroughSafe, /*single_byte_encoding=*/true);
+			LogicalType bp1_c_str = bp1_c_i8;
+			bp1_c_str.flags &= ~core::kFlagBpcharSingleByte;
+			assert(bp1_c_i8.IsSingleByteChar() &&
+			       bp1_c_i8.StoragePhysicalType() == core::PhysicalType::INT8);
+			assert(!bp1_loc_str.IsSingleByteChar() &&
+			       bp1_loc_str.StoragePhysicalType() == core::PhysicalType::STRING);
+			assert(!bp1_c_str.IsSingleByteChar() &&
+			       bp1_c_str.StoragePhysicalType() == core::PhysicalType::STRING &&
+			       bp1_c_str.SupportsByteOrder());
+
+			/* Direction 1: INT8 single-byte BPCHAR(1) ("C") -> STRING BPCHAR(1) (locale) via kChar1ByteToStr */
+			{
+				const BoundFunction char1_to_str = freg.MakeNativeBoundFunction(
+					NativeKernelId::kChar1ByteToStr, "cast", {bp1_c_i8}, bp1_loc_str);
+
+				auto g1 = make_get(130, "sb_c_tbl", 1, 8, bp1_c_i8);
+				auto col_cast = std::make_unique<BoundCastExpression>(
+					std::make_unique<BoundColumnRefExpression>(
+						ColumnBinding{TableIndex{130}, ProjectionIndex{0}},
+						"sb_c_tbl", "sb_c_tbl_c0", bp1_c_i8),
+					bp1_loc_str, char1_to_str, false);
+
+				std::vector<std::unique_ptr<Expression>> lb;
+				lb.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{130}, ProjectionIndex{0}},
+					"sb_c_tbl", "sb_c_tbl_c0", bp1_c_i8));
+				auto let_body = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{131}, ProjectionIndex{0}},
+					"let", "a", bp1_c_i8);
+				auto let_e = std::make_unique<BoundLetExpression>(
+					TableIndex{131}, std::move(lb), std::move(let_body));
+				auto let_cast = std::make_unique<BoundCastExpression>(
+					std::move(let_e), bp1_loc_str, char1_to_str, false);
+
+				auto proj = std::make_unique<LogicalProjection>(TableIndex{132});
+				proj->output_names = {"c_col", "c_let"};
+				proj->expressions.push_back(std::move(col_cast));
+				proj->expressions.push_back(std::move(let_cast));
+				proj->children.push_back(std::move(g1));
+
+				LogicalPlanner lp(nullptr, /*verify=*/true);
+				auto norm = lp.Normalize(std::move(proj));
+				LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+				auto opt = lopt.Optimize(std::move(norm));
+				assert(opt != nullptr);
+				LogicalPlanVerifyOptions exec_opts{};
+				exec_opts.level = InvariantLevel::Executable;
+				VerifyLogicalPlan(*opt, "pr376_bpchar1_i8_to_str_collate", exec_opts);
+				const LogicalRootSchema out_s = CaptureLogicalRootSchema(*opt);
+				assert(out_s.types.size() == 2);
+				assert(out_s.types[0].StoragePhysicalType() == core::PhysicalType::STRING);
+				assert(out_s.types[1].StoragePhysicalType() == core::PhysicalType::STRING);
+			}
+
+			/* Direction 2: STRING BPCHAR(1) (locale) -> STRING BPCHAR(1) ("C", kFlagBpcharSingleByte cleared) */
+			{
+				const BoundFunction reinterp_c = freg.MakeNativeBoundFunction(
+					NativeKernelId::kCastReinterpret, "cast", {bp1_loc_str}, bp1_c_str);
+
+				auto g2 = make_get(135, "sb_loc_tbl", 1, 8, bp1_loc_str);
+				auto col_ref = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{135}, ProjectionIndex{0}},
+					"sb_loc_tbl", "sb_loc_tbl_c0", bp1_c_str);
+
+				std::vector<std::unique_ptr<Expression>> lb;
+				lb.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{135}, ProjectionIndex{0}},
+					"sb_loc_tbl", "sb_loc_tbl_c0", bp1_loc_str));
+				auto let_body = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{136}, ProjectionIndex{0}},
+					"let", "a", bp1_loc_str);
+				auto let_e = std::make_unique<BoundLetExpression>(
+					TableIndex{136}, std::move(lb), std::move(let_body));
+				auto let_cast = std::make_unique<BoundCastExpression>(
+					std::move(let_e), bp1_c_str, reinterp_c, false);
+
+				auto proj = std::make_unique<LogicalProjection>(TableIndex{137});
+				proj->output_names = {"loc_col", "loc_let"};
+				proj->expressions.push_back(std::move(col_ref));
+				proj->expressions.push_back(std::move(let_cast));
+				proj->children.push_back(std::move(g2));
+
+				LogicalPlanner lp(nullptr, /*verify=*/true);
+				auto norm = lp.Normalize(std::move(proj));
+				LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+				auto opt = lopt.Optimize(std::move(norm));
+				assert(opt != nullptr);
+				LogicalPlanVerifyOptions exec_opts{};
+				exec_opts.level = InvariantLevel::Executable;
+				VerifyLogicalPlan(*opt, "pr376_bpchar1_str_to_c_str_collate", exec_opts);
+				const LogicalRootSchema out_s = CaptureLogicalRootSchema(*opt);
+				assert(out_s.types.size() == 2);
+				assert(out_s.types[0].StoragePhysicalType() == core::PhysicalType::STRING);
+				assert(out_s.types[1].StoragePhysicalType() == core::PhysicalType::STRING);
+			}
+		}
+
+		/* (7b) PR #376 review fix 2: Mixed-typmod IN_LIST index scan key lowering preserves
+		 *      each parameter's own typmod while keeping wider constants untruncated. */
+		{
+			struct ScopedHostOpsRestore {
+				pg_yaap::ExecHostTypeOps prev = pg_yaap::GetExecHostTypeOps();
+				~ScopedHostOpsRestore() { pg_yaap::RegisterExecHostTypeOps(prev); }
+			} restore_ops;
+
+			pg_yaap::ExecHostTypeOps mock_ops = pg_yaap::GetExecHostTypeOps();
+			mock_ops.unpack_index_key_binding =
+				[](const void *ptr, pg_yaap::HostIndexKeyBindingInfo &out) noexcept -> bool {
+					if (!ptr)
+						return false;
+					out = *static_cast<const pg_yaap::HostIndexKeyBindingInfo *>(ptr);
+					return true;
+				};
+			mock_ops.encode_index_key_const =
+				[](const core::Value &val,
+				   uint32_t /*rhs_oid*/,
+				   int32_t rhs_tm,
+				   int16_t /*typlen*/,
+				   bool /*typbyval*/,
+				   const core::TypeRegistry &,
+				   bool &out_isnull,
+				   uint64_t &out_inline,
+				   core::CoreHostVector<uint8_t> &out_bytes) -> bool {
+					out_isnull = val.IsNull();
+					out_inline = 0;
+					out_bytes.clear();
+					if (out_isnull)
+						return true;
+					std::string s = val.HasRawBytes() ? val.GetRawBytes() : val.Text();
+					/* Mirror bpcharin(22001): non-space chars beyond (rhs_tm - 4) fail,
+					 * while shorter strings are blank-padded to (rhs_tm - 4). */
+					if (rhs_tm >= 4)
+					{
+						const size_t max_len = static_cast<size_t>(rhs_tm - 4);
+						if (s.size() > max_len)
+							return false;
+						if (s.size() < max_len)
+							s.append(max_len - s.size(), ' ');
+					}
+					out_bytes.assign(reinterpret_cast<const uint8_t *>(s.data()),
+					                 reinterpret_cast<const uint8_t *>(s.data()) + s.size());
+					return true;
+				};
+			pg_yaap::RegisterExecHostTypeOps(mock_ops);
+
+			const LogicalType bp8 = LogicalType::Bpchar(8, 0u, LogicalType::kFullCaps);
+			const LogicalType bp2 = LogicalType::Bpchar(2, 0u, LogicalType::kFullCaps);
+			const LogicalType bp6 = LogicalType::Bpchar(6, 0u, LogicalType::kFullCaps);
+			const LogicalType bp_unc = LogicalType::Bpchar(0, 0u, LogicalType::kFullCaps);
+
+			auto p1 = std::make_unique<BoundParamExpression>(1u, 1042u, 6, 0u, "$1", bp2);
+			auto p2 = std::make_unique<BoundParamExpression>(2u, 1042u, 10, 0u, "$2", bp6);
+			auto p3 = std::make_unique<BoundParamExpression>(3u, 1042u, -1, 0u, "$3", bp_unc);
+			auto c6 = std::make_unique<BoundConstantExpression>(Value::Varchar("abcdef", bp6));
+
+			auto host_bind = std::make_shared<pg_yaap::HostIndexKeyBindingInfo>();
+			host_bind->strategy_num = 3;
+			host_bind->op_func_oid = 1054u;
+			host_bind->rhs_type_oid = 1042u;
+			host_bind->rhs_typmod = -1; /* mixed IN_LIST: per-arg typmods differ */
+			host_bind->rhs_typlen = -1;
+			host_bind->rhs_typbyval = false;
+			host_bind->rhs_typalign = 'i';
+			host_bind->array_type_oid = 1014u;
+
+			IndexScanKeyBound kb{};
+			kb.kind = IndexKeyBoundKind::IN_LIST;
+			kb.index_attno = 1;
+			kb.table_col_idx = 0;
+			kb.args = {p1.get(), p2.get(), p3.get(), c6.get()};
+			kb.host_key_binding = host_bind;
+
+			auto build_idx_bundle = [&]() {
+				auto scan = std::make_unique<PhysicalTableScan>(
+					TableIndex{1}, 19501u, "idx_bp_t",
+					std::vector<ColumnTypeInfo>{ColumnTypeInfo{bp8}},
+					std::vector<ProjectionIndex>{ProjectionIndex{0}},
+					std::vector<Expression *>{}, 16);
+				scan->outputs.push_back(PhysicalOperator::OutputColumn{
+					ColumnBinding{TableIndex{1}, ProjectionIndex{0}}, "idx_bp_t", "ch", bp8});
+				scan->access_path.method = TableAccessMethod::INDEX_SCAN;
+				scan->access_path.index_id = 19502u;
+				scan->access_path.estimated_heap_pages = 4;
+				scan->access_path.estimated_index_rows = 4;
+				scan->access_path.index_keys = {kb};
+				pg_yaap::OptimizerPlanBundle b;
+				b.physical_plan.root = std::move(scan);
+				return b;
+			};
+
+			/* Generic parameterized lowering: each param slot retains its own host_type_mod,
+			 * and the 6-byte constant 'abcdef' compiles cleanly without truncation failure. */
+			{
+				auto b = build_idx_bundle();
+				std::vector<core::RuntimeParamSpec> pspecs;
+				std::string reason;
+				auto frozen = pg_yaap::CompileOptimizerPlan(b, nullptr, pspecs, &reason);
+				assert(!frozen.empty());
+				assert(pspecs.size() == 3);
+				const auto *hdr = frozen.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+				const auto *stages = hdr->stages.Resolve(hdr, hdr->total_bytes);
+				bool checked_idx = false;
+				for (uint32_t s = 0; s < hdr->num_stages; ++s)
+				{
+					if (stages[s].kind != pg_yaap::pipeline::OpKind::INDEX_SCAN)
+						continue;
+					const auto keys =
+						stages[s].body.index_scan.index_keys.ResolveSpan(hdr, hdr->total_bytes);
+					assert(keys.size() == 1);
+					const auto args = keys[0].args.ResolveSpan(hdr, hdr->total_bytes);
+					assert(args.size() == 4);
+					assert(args[0].param_slot == 0 && args[0].codec.host_type_mod == 6);
+					assert(args[1].param_slot == 1 && args[1].codec.host_type_mod == 10);
+					assert(args[2].param_slot == 2 && args[2].codec.host_type_mod == -1);
+					assert(args[3].param_slot == UINT16_MAX && args[3].datum_len == 6u);
+					checked_idx = true;
+				}
+				assert(checked_idx);
+			}
+
+			/* PreCompileOptimizerPlan preserves distinct RuntimeParamSpec::typmod entries,
+			 * whereas forcing a narrow uniform rhs_typmod=6 rejects the wider 'abcdef' constant. */
+			{
+				auto b = build_idx_bundle();
+				std::string reason;
+				assert(pg_yaap::PreCompileOptimizerPlan(b, &reason));
+				const auto cached_specs = pg_yaap::GetPrecompiledParamSpecs(b);
+				assert(cached_specs.size() == 3);
+				assert(cached_specs[0].typmod == 6);
+				assert(cached_specs[1].typmod == 10);
+				assert(cached_specs[2].typmod == -1);
+
+				host_bind->rhs_typmod = 6; /* simulated old buggy first-element typmod */
+				auto bad_b = build_idx_bundle();
+				assert(!pg_yaap::PreCompileOptimizerPlan(bad_b, &reason));
+				host_bind->rhs_typmod = -1;
+			}
+		}
+
+		/* (7c) PR #376 review fix 3: ApplyJoinStatsPropagation preserves the true domain
+		 *      base_distinct_count (and scaled filtered_distinct_count) when one join side
+		 *      is sample-NDV-saturated, while taking min() when unsaturated. */
+		{
+			RelationStatisticsHelper helper(nullptr);
+
+			auto run_join_prop = [&](size_t fk_base_ndv,
+			                         size_t fk_filt_ndv,
+			                         size_t fk_sample_rows,
+			                         size_t pk_base_ndv) {
+				RelationStats l_stats;
+				l_stats.cardinality = 60000000ULL;
+				l_stats.stats_initialized = true;
+				ColumnStats lc{};
+				lc.binding = ColumnBinding{TableIndex{1}, ProjectionIndex{0}};
+				lc.SetHasCatalogStats();
+				lc.base_cardinality = 60000000ULL;
+				lc.base_table_index = 1;
+				lc.distinct.distinct_count = fk_filt_ndv;
+				lc.base_distinct_count = fk_base_ndv;
+				lc.filtered_distinct_count = fk_filt_ndv;
+				lc.stats_sample_rows = fk_sample_rows;
+				l_stats.column_stats[MakeColumnBindingKey(lc.binding)] = lc;
+
+				RelationStats r_stats;
+				r_stats.cardinality = pk_base_ndv;
+				r_stats.stats_initialized = true;
+				ColumnStats rc{};
+				rc.binding = ColumnBinding{TableIndex{2}, ProjectionIndex{0}};
+				rc.SetHasCatalogStats();
+				rc.base_cardinality = pk_base_ndv;
+				rc.base_table_index = 2;
+				rc.distinct.distinct_count = pk_base_ndv;
+				rc.base_distinct_count = pk_base_ndv;
+				rc.filtered_distinct_count = pk_base_ndv;
+				rc.stats_sample_rows = 30000ULL;
+				r_stats.column_stats[MakeColumnBindingKey(rc.binding)] = rc;
+
+				auto eq = make_native_eq(1, 0, 2, 0);
+				std::vector<Expression *> conds{eq.get()};
+				const size_t joined_card = helper.EstimateJoinCardinality(l_stats, r_stats, conds);
+				RelationStats combined = helper.CombineReorderableStats(l_stats, r_stats, joined_card);
+				helper.ApplyJoinStatsPropagation(combined, l_stats, r_stats, conds, JOIN_INNER);
+				return combined;
+			};
+
+			/* Unfiltered saturated FK (392,722 > 30,000 sample) JOIN PK (15,000,000):
+			 * both base_distinct_count and filtered_distinct_count preserve 15,000,000. */
+			const RelationStats sat_unfilt =
+				run_join_prop(392722ULL, 392722ULL, 30000ULL, 15000000ULL);
+			const auto &sat_lc =
+				sat_unfilt.column_stats.at(MakeColumnBindingKey(ColumnBinding{TableIndex{1}, ProjectionIndex{0}}));
+			const auto &sat_rc =
+				sat_unfilt.column_stats.at(MakeColumnBindingKey(ColumnBinding{TableIndex{2}, ProjectionIndex{0}}));
+			assert(sat_lc.base_distinct_count == 15000000ULL);
+			assert(sat_rc.base_distinct_count == 15000000ULL);
+			assert(sat_lc.filtered_distinct_count == 15000000ULL);
+			assert(sat_rc.filtered_distinct_count == 15000000ULL);
+
+			/* Filtered saturated FK (20% direct key filter: 78,544 / 392,722) scales
+			 * filtered_distinct_count proportionally against the 15M unified base (~3M). */
+			const RelationStats sat_filt =
+				run_join_prop(392722ULL, 78544ULL, 30000ULL, 15000000ULL);
+			const auto &filt_lc =
+				sat_filt.column_stats.at(MakeColumnBindingKey(ColumnBinding{TableIndex{1}, ProjectionIndex{0}}));
+			assert(filt_lc.base_distinct_count == 15000000ULL);
+			assert(filt_lc.filtered_distinct_count >= 2999000ULL &&
+			       filt_lc.filtered_distinct_count <= 3001000ULL);
+
+			/* Unsaturated FK (50,000 <= 1,500,000 sample rows) keeps true min base 50,000. */
+			const RelationStats unsat =
+				run_join_prop(50000ULL, 50000ULL, 1500000ULL, 15000000ULL);
+			const auto &unsat_lc =
+				unsat.column_stats.at(MakeColumnBindingKey(ColumnBinding{TableIndex{1}, ProjectionIndex{0}}));
+			assert(unsat_lc.base_distinct_count == 50000ULL);
+			assert(unsat_lc.filtered_distinct_count == 50000ULL);
+		}
+
+		/* (7d) PR #376 review fix 4: IsSafeSetopPushFilter & FilterPushdown push predicates
+		 *      containing BOUND_PARAM and BOUND_SQL_VALUE across INTERSECT / EXCEPT while
+		 *      continuing to block representation-sensitive expressions on non-injective types. */
+		{
+			const LogicalType iv_lt = LogicalType::Interval(core::kCapPassThroughSafe);
+			const LogicalType bp4_lt = LogicalType::Bpchar(4, 0u, LogicalType::kFullCaps);
+
+			/* Injective column + BOUND_PARAM + BOUND_SQL_VALUE -> safe */
+			auto id_ge_param = MakeBoundComparison(
+				">=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{50}, ProjectionIndex{0}},
+					"u", "id", LogicalType::Integer()),
+				std::make_unique<BoundParamExpression>(
+					1u, 23u, -1, 0u, "$1", LogicalType::Integer()));
+			assert(IsSafeSetopPushFilter(id_ge_param.get()));
+
+			auto dt_eq_svf = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{50}, ProjectionIndex{1}},
+					"u", "dt", LogicalType::Date()),
+				std::make_unique<BoundSqlValueExpression>(
+					0u, 1082u, -1, "CURRENT_DATE", LogicalType::Date()));
+			assert(IsSafeSetopPushFilter(dt_eq_svf.get()));
+
+			/* Leaf BPCHAR native "=" against BOUND_PARAM -> safe */
+			auto bp_eq_param = MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{50}, ProjectionIndex{2}},
+					"u", "ch", bp4_lt),
+				std::make_unique<BoundParamExpression>(
+					2u, 1042u, 8, 0u, "$2", bp4_lt));
+			assert(IsSafeSetopPushFilter(bp_eq_param.get()));
+
+			/* Non-injective INTERVAL inside representation-inspecting function = $1 -> blocked */
+			BoundFunction fake_extract;
+			fake_extract.provider = FunctionProviderKind::HOST_ADAPTER;
+			fake_extract.host_payload = {1};
+			fake_extract.signature.name = "extract_month_iv";
+			fake_extract.signature.arg_types = {iv_lt};
+			fake_extract.signature.return_type = LogicalType::Integer();
+			fake_extract.properties.deterministic = true;
+			fake_extract.properties.default_null_behavior = true;
+			fake_extract.properties.leakproof = true;
+			fake_extract.properties.can_throw_on_active_row = false;
+
+			auto ext_fn = std::make_unique<BoundFunctionExpression>(
+				"extract_month_iv", fake_extract, LogicalType::Integer());
+			ext_fn->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{50}, ProjectionIndex{0}}, "u", "iv", iv_lt));
+			auto ext_eq_param = MakeBoundComparison(
+				"=", std::move(ext_fn),
+				std::make_unique<BoundParamExpression>(
+					1u, 23u, -1, 0u, "$1", LogicalType::Integer()));
+			assert(!IsSafeSetopPushFilter(ext_eq_param.get()));
+
+			/* End-to-end EXCEPT pushdown with BOUND_PARAM pushes filter into both leaf scans. */
+			auto exc_p = std::make_unique<LogicalSetOperation>(
+				TableIndex{60}, SetOperationType::EXCEPT, /*all=*/false);
+			exc_p->output_names = {"id"};
+			exc_p->output_types = {LogicalType::Integer()};
+			exc_p->children.push_back(make_get(51, "excp_l", 1, 32, LogicalType::Integer()));
+			exc_p->children.push_back(make_get(52, "excp_r", 1, 32, LogicalType::Integer()));
+
+			auto flt_p = std::make_unique<LogicalFilter>();
+			flt_p->expressions.push_back(MakeBoundComparison(
+				">=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{60}, ProjectionIndex{0}},
+					"u", "id", LogicalType::Integer()),
+				std::make_unique<BoundParamExpression>(
+					1u, 23u, -1, 0u, "$1", LogicalType::Integer())));
+			flt_p->children.push_back(std::move(exc_p));
+
+			auto norm_p = setop_planner.Normalize(std::move(flt_p));
+			LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto opt_p = lopt.Optimize(std::move(norm_p));
+			assert(opt_p != nullptr);
+
+			size_t scans_with_param_filter = 0;
+			auto walk_scans = [&](auto &self, const LogicalOperator *op) -> void {
+				if (!op)
+					return;
+				assert(op->type != LogicalOperatorType::LOGICAL_FILTER);
+				if (op->type == LogicalOperatorType::LOGICAL_GET)
+				{
+					const auto *g = static_cast<const LogicalGet *>(op);
+					if (!g->filters.empty())
+						++scans_with_param_filter;
+				}
+				for (const auto &ch : op->children)
+					self(self, ch.get());
+			};
+			walk_scans(walk_scans, opt_p.get());
+			assert(scans_with_param_filter == 1);
+
+			/* DISTINCT UNION pushes the BOUND_PARAM filter into both leaf scans. */
+			auto uni_p = std::make_unique<LogicalSetOperation>(
+				TableIndex{65}, SetOperationType::UNION, /*all=*/false);
+			uni_p->output_names = {"id"};
+			uni_p->output_types = {LogicalType::Integer()};
+			uni_p->children.push_back(make_get(61, "unip_l", 1, 32, LogicalType::Integer()));
+			uni_p->children.push_back(make_get(62, "unip_r", 1, 32, LogicalType::Integer()));
+
+			auto flt_u = std::make_unique<LogicalFilter>();
+			flt_u->expressions.push_back(MakeBoundComparison(
+				">=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{65}, ProjectionIndex{0}},
+					"u", "id", LogicalType::Integer()),
+				std::make_unique<BoundParamExpression>(
+					1u, 23u, -1, 0u, "$1", LogicalType::Integer())));
+			flt_u->children.push_back(std::move(uni_p));
+
+			auto norm_u = setop_planner.Normalize(std::move(flt_u));
+			auto opt_u = lopt.Optimize(std::move(norm_u));
+			assert(opt_u != nullptr);
+			scans_with_param_filter = 0;
+			walk_scans(walk_scans, opt_u.get());
+			assert(scans_with_param_filter == 2);
+		}
 	}
 }
+
 

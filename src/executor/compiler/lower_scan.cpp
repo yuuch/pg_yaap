@@ -192,6 +192,10 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 				else if (arg_expr->type == ExpressionType::BOUND_PARAM ||
 						 arg_expr->type == ExpressionType::BOUND_SQL_VALUE)
 				{
+					const int32_t arg_tm = (arg_expr->type == ExpressionType::BOUND_PARAM)
+						? static_cast<const yaap::BoundParamExpression *>(arg_expr)->typmod
+						: static_cast<const yaap::BoundSqlValueExpression *>(arg_expr)->typmod;
+					const int32_t eff_tm = (arg_tm >= 0) ? arg_tm : hinfo.rhs_typmod;
 					if (lctx.runtime_param_binder != nullptr && (*lctx.runtime_param_binder))
 					{
 						uint32_t slot = 0;
@@ -203,15 +207,15 @@ PackIndexScanKeyBounds(const std::vector<yaap::IndexScanKeyBound> &bounds,
 						as.decimal_scale = bound_lt.scale;
 						as.codec = pg_yaap::host_ops::BuildColumnCodecSpec(bound_lt, lctx.type_registry);
 						as.codec.host_type_tag = static_cast<uint32_t>(ks.rhs_type_oid);
-						if (hinfo.rhs_typmod >= 0)
-							as.codec.host_type_mod = hinfo.rhs_typmod;
+						if (eff_tm >= 0)
+							as.codec.host_type_mod = eff_tm;
 					}
 					else if (lctx.runtime_resolver != nullptr && (*lctx.runtime_resolver))
 					{
 						yaap::core::Value rval;
 						if (!(*lctx.runtime_resolver)(*arg_expr, rval) ||
 							!PackConstValueToKeyArg(
-								rval, ks.rhs_type_oid, hinfo.rhs_typmod, hinfo.rhs_typlen, hinfo.rhs_typbyval, lctx.type_registry, arena, as))
+								rval, ks.rhs_type_oid, eff_tm, hinfo.rhs_typlen, hinfo.rhs_typbyval, lctx.type_registry, arena, as))
 							return false;
 					}
 					else
