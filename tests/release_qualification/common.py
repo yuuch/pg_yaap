@@ -816,6 +816,11 @@ def _match_dollar_tag(text: str, pos: int) -> Optional[str]:
     return None
 
 
+_PG_MULTI_OP_CHARS = frozenset("~!@#^&|?<>=")
+_NONDET_COLLATION_OP_STRINGS = frozenset({"~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "^@"})
+_CMP_OP_STRINGS = frozenset({"=", "<>", "!=", "<", "<=", ">", ">="})
+
+
 def _tokenize_sql_for_guard_check(sql: str) -> list[tuple[str, str]]:
     tokens: list[tuple[str, str]] = []
     i = 0
@@ -888,6 +893,15 @@ def _tokenize_sql_for_guard_check(sql: str) -> list[tuple[str, str]]:
             while i < n and (sql[i].isalnum() or sql[i] in "_$"):
                 i += 1
             tokens.append(("WORD", sql[start:i].lower()))
+            continue
+        if ch in _PG_MULTI_OP_CHARS:
+            start = i
+            while i < n and (
+                sql[i] in _PG_MULTI_OP_CHARS
+                or (sql[i] == "*" and i > start and sql[i - 1] == "~")
+            ):
+                i += 1
+            tokens.append(("OP", sql[start:i]))
             continue
         tokens.append(("OP", ch))
         i += 1
@@ -969,11 +983,9 @@ def _has_case_branch_guarding_ops(
         if not any(bool(entry[2]) for entry in guard_stack):
             continue
         if kind == "OP":
-            if val == "~":
+            if val in _NONDET_COLLATION_OP_STRINGS:
                 return True
-            if val == "^" and i + 1 < ntok and tokens[i + 1] == ("OP", "@"):
-                return True
-            if include_cmp_ops and val in ("=", "<", ">"):
+            if include_cmp_ops and val in _CMP_OP_STRINGS:
                 return True
         elif include_cmp_ops and kind == "WORD" and val == "is":
             if (i + 1 < ntok and tokens[i + 1] == ("WORD", "distinct")) or (

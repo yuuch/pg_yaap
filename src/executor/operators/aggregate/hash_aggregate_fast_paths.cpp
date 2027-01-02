@@ -1678,15 +1678,42 @@ EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
 		req_heap = RequiredHeapBytesForChunkRows(layout, chunk, row_indices, count);
 		heap_computed = true;
 	}
+	auto *budget = ResolveBufferState(ctx);
+	const uint64_t projected =
+		ProjectedLocalGrowBytes(layout, tdc, req_heap, count, track_aht_grow);
+	const bool budget_pressure =
+		budget != nullptr && budget->hard_limit > 0 &&
+		(buffer::YaapBufferOverSoftLimit(budget) ||
+		 buffer::YaapBufferResidentBytes(budget) + projected > budget->hard_limit);
 	if (YaapAtomicRead(&tdc->row_count) > 0u &&
-		ProjectedLocalGrowBytes(layout, tdc, req_heap, count, track_aht_grow) > local_flush_budget)
+		(projected > local_flush_budget || budget_pressure))
 	{
 		if (clear_topn_on_flush)
 			local.topn_can_record = false;
-		FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
+		FlushLocalPartitionToGlobal(ctx, global, local, part_idx,
+			budget_pressure ? 0u : local_flush_budget);
 		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
 			YaapThrowInternalError("pg_yaap: %s TDC missing after flush", missing_err_context);
+	}
+
+	if (needs_grow(tdc) && budget != nullptr && budget->hard_limit > 0)
+	{
+		const uint64_t needed =
+			ProjectedLocalGrowBytes(layout, tdc, req_heap, count, track_aht_grow);
+		const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
+		if (buffer::YaapBufferOverSoftLimit(budget) || resident + needed > budget->hard_limit)
+		{
+			const uint64_t headroom_target =
+				budget->hard_limit > needed ? budget->hard_limit - needed : 0u;
+			const uint64_t target_resident =
+				std::min<uint64_t>(budget->soft_limit, headroom_target);
+			FlushWorkerLocalPartitionsUnderPressure(ctx, global, local, part_idx,
+				target_resident, local_flush_budget, clear_topn_on_flush);
+			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			if (tdc == nullptr)
+				YaapThrowInternalError("pg_yaap: %s TDC missing after pressure flush", missing_err_context);
+		}
 	}
 
 	while (needs_grow(tdc))
@@ -1822,35 +1849,70 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 			continue;
 
 		HashAggPartition &part = local.local_partitions[part_idx];
-		TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
-			ctx, global, local, part_idx, part,
-			local.distinct_layout, local.distinct_layout_dp,
-			in, part_rows, probe_count,
-			local_flush_budget, true, false,
-			"local distinct hash aggregate");
-		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
-		for (uint16_t i = 0; i < probe_count; ++i)
+		const bool has_strings = TdcLayoutHasAnyString(local.distinct_layout);
+		const uint64_t sub_heap_cap = local_flush_budget == UINT64_MAX
+			? UINT64_MAX
+			: std::max<uint64_t>(64u * 1024u, local_flush_budget / 2u);
+		uint16_t done = 0;
+		while (done < probe_count)
 		{
-			const uint16_t row_idx = part_rows[i];
-			probe_inputs[i].row_idx = row_idx;
-			probe_inputs[i].hash = distinct_hashes[row_idx];
-		}
-		AggregateHashTableFindOrInsertBatch(aht,
-			tdc,
-			local.distinct_layout,
-			in,
-			probe_inputs.data(),
-			probe_count,
-			probe_results.data());
-		if (AggregateHashTableShouldResize(aht, tdc))
-		{
-			ResizeAhtForTdc(ctx,
-				part.tdc_dp,
+			uint16_t sub_count = static_cast<uint16_t>(probe_count - done);
+			if (has_strings && sub_count > 1 && sub_heap_cap != UINT64_MAX)
+			{
+				const TupleDataCollection *cur_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				const uint32_t total_req = RequiredHeapBytesForChunkRows(
+					local.distinct_layout, in, part_rows + done, sub_count);
+				const bool fits_now = cur_tdc != nullptr &&
+					static_cast<uint64_t>(YaapAtomicRead(&cur_tdc->row_count)) + sub_count <= cur_tdc->row_capacity &&
+					TupleDataCollectionHasSpaceForAppend(cur_tdc, total_req);
+				if (!fits_now && total_req > sub_heap_cap)
+				{
+					uint64_t acc_heap = 0;
+					uint16_t take = 0;
+					while (take < sub_count)
+					{
+						const uint32_t row_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+							local.distinct_layout, in, part_rows[done + take]);
+						if (take > 0 && acc_heap + row_heap > sub_heap_cap)
+							break;
+						acc_heap += row_heap;
+						++take;
+					}
+					sub_count = take;
+				}
+			}
+			const uint16_t *sub_rows = part_rows + done;
+			TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
+				ctx, global, local, part_idx, part,
+				local.distinct_layout, local.distinct_layout_dp,
+				in, sub_rows, sub_count,
+				local_flush_budget, true, false,
+				"local distinct hash aggregate");
+			AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+			for (uint16_t i = 0; i < sub_count; ++i)
+			{
+				const uint16_t row_idx = sub_rows[i];
+				probe_inputs[i].row_idx = row_idx;
+				probe_inputs[i].hash = distinct_hashes[row_idx];
+			}
+			AggregateHashTableFindOrInsertBatch(aht,
 				tdc,
 				local.distinct_layout,
-				&part.aht_dp,
-				0,
-				part.segment_arena_dp);
+				in,
+				probe_inputs.data(),
+				sub_count,
+				probe_results.data());
+			if (AggregateHashTableShouldResize(aht, tdc))
+			{
+				ResizeAhtForTdc(ctx,
+					part.tdc_dp,
+					tdc,
+					local.distinct_layout,
+					&part.aht_dp,
+					0,
+					part.segment_arena_dp);
+			}
+			done = static_cast<uint16_t>(done + sub_count);
 		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -2584,12 +2646,20 @@ TrySinkChunkDirectShortString(ExecCtx &ctx,
 			const bool need_tdc_grow =
 				(static_cast<uint64_t>(rc) + 1u > tdc->row_capacity) ||
 				!TupleDataCollectionHasSpaceForAppend(tdc, req_heap_1);
-			if (need_tdc_grow && rc > 0u &&
-				ProjectedLocalGrowBytes(local.layout, tdc, req_heap_1, 1u, true) >
-					local_flush_budget)
+			if (need_tdc_grow)
 			{
-				disable_fast_path();
-				return false;
+				const uint64_t projected =
+					ProjectedLocalGrowBytes(local.layout, tdc, req_heap_1, 1u, true);
+				auto *budget = ResolveBufferState(ctx);
+				const bool budget_pressure =
+					budget != nullptr && budget->hard_limit > 0 &&
+					(buffer::YaapBufferOverSoftLimit(budget) ||
+					 buffer::YaapBufferResidentBytes(budget) + projected > budget->hard_limit);
+				if ((rc > 0u && projected > local_flush_budget) || budget_pressure)
+				{
+					disable_fast_path();
+					return false;
+				}
 			}
 			while (static_cast<uint64_t>(YaapAtomicRead(&tdc->row_count)) + 1u >
 			           tdc->row_capacity ||

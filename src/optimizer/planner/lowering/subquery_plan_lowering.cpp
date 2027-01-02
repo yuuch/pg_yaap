@@ -1006,10 +1006,28 @@ LowerExpressionSubqueries(std::unique_ptr<Expression> &expression,
 				}
 				repl_map[{let->let_table_index.index, i}] = let->bindings[i].get();
 			}
+			const core::LogicalType let_ret_lt = let->return_type;
 			auto expanded_body = std::move(let->body);
 			ReplaceExpressionBindingsInPlace(expanded_body, repl_map);
 			promoted = LowerExpressionSubqueries(
 				expanded_body, plan, next_table_index, active_guard) || promoted;
+			if (let_ret_lt.IsValid() &&
+				let_ret_lt.id != core::LogicalTypeId::UNTYPED_NULL &&
+				expanded_body &&
+				expanded_body->return_type.IsValid() &&
+				!expanded_body->return_type.ExactEquals(let_ret_lt) &&
+				expanded_body->return_type.SameLogicalKind(let_ret_lt) &&
+				expanded_body->return_type.StoragePhysicalType() == let_ret_lt.StoragePhysicalType() &&
+				(let_ret_lt.id != core::LogicalTypeId::DECIMAL ||
+				 (expanded_body->return_type.precision == let_ret_lt.precision &&
+				  expanded_body->return_type.scale == let_ret_lt.scale)))
+			{
+				auto bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+					core::NativeKernelId::kCastReinterpret, "cast",
+					{expanded_body->return_type}, let_ret_lt);
+				expanded_body = std::make_unique<BoundCastExpression>(
+					std::move(expanded_body), let_ret_lt, std::move(bf), false);
+			}
 			expression = std::move(expanded_body);
 			return promoted;
 		}

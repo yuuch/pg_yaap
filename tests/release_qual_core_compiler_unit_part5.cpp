@@ -5043,5 +5043,88 @@ TestDepgifyBatch5ThinBinderAndOptimizerLowering()
 			assert(ok_multi_param != nullptr);
 			VerifyLogicalPlan(*ok_multi_param, "batch5_multi_use_param_let", exec_opts);
 		}
+
+		/* (i) Regression for #366 / #367: BoundLetExpression whose return_type is
+		 *     unconstrained BPCHAR (fixed_byte_len=0) over a BPCHAR(10) body (from
+		 *     RelabelType over NULLIF(subquery, NULL)) must preserve the root output
+		 *     BPCHAR type across both constant-null folding and subquery lowering. */
+		{
+			const LogicalType bpchar_unconstrained =
+				LogicalType::Bpchar(0, 100u, LogicalType::kFullCaps);
+			const LogicalType bpchar10 =
+				LogicalType::Bpchar(10, 100u, LogicalType::kFullCaps);
+
+			auto make_bpchar_get = [&](size_t tid, const std::string &name) {
+				auto g = std::make_unique<LogicalGet>(
+					TableIndex{tid}, static_cast<uint32_t>(9800 + tid), name);
+				g->estimated_cardinality = 4;
+				g->output_names = {"p_brand"};
+				g->output_types = {ColumnTypeInfo{bpchar10}};
+				g->projected_columns = {ProjectionIndex{0}};
+				return g;
+			};
+
+			/* Case 1: BoundLet binding is a scalar subquery (lowered via LowerSubqueriesInPlan). */
+			{
+				auto sub_get = make_bpchar_get(120, "bp_part");
+				auto sub_proj = std::make_unique<LogicalProjection>(TableIndex{121});
+				sub_proj->output_names = {"p_brand"};
+				sub_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{120}, ProjectionIndex{0}},
+					"bp_part", "p_brand", bpchar10));
+				sub_proj->children.push_back(std::move(sub_get));
+
+				auto sq = std::make_unique<BoundSubqueryExpression>(SubqueryKind::SCALAR);
+				sq->return_type = bpchar10;
+				sq->subquery_plan = std::move(sub_proj);
+
+				std::vector<std::unique_ptr<Expression>> lb;
+				lb.push_back(std::move(sq));
+				auto body = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{122}, ProjectionIndex{0}},
+					"let", "a", bpchar10);
+				auto let_e = std::make_unique<BoundLetExpression>(
+					TableIndex{122}, std::move(lb), std::move(body), bpchar_unconstrained);
+
+				auto root_p = std::make_unique<LogicalProjection>(TableIndex{123});
+				root_p->output_names = {"c0"};
+				root_p->expressions.push_back(std::move(let_e));
+				root_p->children.push_back(std::make_unique<LogicalDummyScan>(TableIndex{124}));
+
+				auto norm = planner.Normalize(std::move(root_p));
+				assert(norm != nullptr);
+				VerifyLogicalPlan(*norm, "ss53165_366_let_subquery_bpchar_typmod", exec_opts);
+				const LogicalRootSchema out_schema = CaptureLogicalRootSchema(*norm);
+				assert(out_schema.types.size() == 1);
+				assert(out_schema.types[0].id == LogicalTypeId::BPCHAR);
+				assert(out_schema.types[0].fixed_byte_len == 0);
+			}
+
+			/* Case 2: BoundLet binding is a column ref (inlined via FoldConstantNullExpressionsInPlan). */
+			{
+				std::vector<std::unique_ptr<Expression>> lb;
+				lb.push_back(std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{125}, ProjectionIndex{0}},
+					"bp_reg", "p_brand", bpchar10));
+				auto body = std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{126}, ProjectionIndex{0}},
+					"let", "a", bpchar10);
+				auto let_e = std::make_unique<BoundLetExpression>(
+					TableIndex{126}, std::move(lb), std::move(body), bpchar_unconstrained);
+
+				auto root_p = std::make_unique<LogicalProjection>(TableIndex{127});
+				root_p->output_names = {"c0"};
+				root_p->expressions.push_back(std::move(let_e));
+				root_p->children.push_back(make_bpchar_get(125, "bp_reg"));
+
+				auto norm = planner.Normalize(std::move(root_p));
+				assert(norm != nullptr);
+				VerifyLogicalPlan(*norm, "ss53165_367_let_fold_bpchar_typmod", exec_opts);
+				const LogicalRootSchema out_schema = CaptureLogicalRootSchema(*norm);
+				assert(out_schema.types.size() == 1);
+				assert(out_schema.types[0].id == LogicalTypeId::BPCHAR);
+				assert(out_schema.types[0].fixed_byte_len == 0);
+			}
+		}
 	}
 }

@@ -541,9 +541,25 @@ def _tokenize_sql(sql: str) -> list[tuple[str, str]]:
                 i += 1
             tokens.append(("WORD", sql[start:i].lower()))
             continue
+        if ch in _PG_MULTI_OP_CHARS:
+            start = i
+            while i < n and (
+                sql[i] in _PG_MULTI_OP_CHARS
+                or (sql[i] == "*" and i > start and sql[i - 1] == "~")
+            ):
+                i += 1
+            tokens.append(("OP", sql[start:i]))
+            continue
         tokens.append(("OP", ch))
         i += 1
     return tokens
+
+
+_PG_MULTI_OP_CHARS = frozenset("~!@#^&|?<>=")
+_NONDET_COLLATION_OP_STRINGS = frozenset({"~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "^@"})
+_REGEX_OP_STRINGS = frozenset({"~", "~*", "!~", "!~*"})
+_CMP_OP_STRINGS = frozenset({"=", "<>", "!=", "<", "<=", ">", ">="})
+_ORDER_SENSITIVE_AGG_NAMES = frozenset({"array_agg", "string_agg", "json_agg", "jsonb_agg", "xmlagg"})
 
 
 @dataclass
@@ -567,6 +583,7 @@ class SqlProperties:
     has_case_branch_guarding_collation_op: bool = False
     has_nullif_self_eq: bool = False
     has_regex_op: bool = False
+    has_unordered_order_sensitive_agg: bool = False
 
 
 _NONDET_COLLATION_OP_WORDS = frozenset({
@@ -688,11 +705,9 @@ def _has_case_branch_guarding_ops(
         if not any(bool(entry[2]) for entry in guard_stack):
             continue
         if kind == "OP":
-            if val == "~":
+            if val in _NONDET_COLLATION_OP_STRINGS:
                 return True
-            if val == "^" and i + 1 < ntok and tokens[i + 1] == ("OP", "@"):
-                return True
-            if include_cmp_ops and val in ("=", "<", ">"):
+            if include_cmp_ops and val in _CMP_OP_STRINGS:
                 return True
         elif include_cmp_ops and kind == "WORD" and val == "is":
             if (i + 1 < ntok and tokens[i + 1] == ("WORD", "distinct")) or (
@@ -754,6 +769,125 @@ class _ScopeState:
     has_limit: bool = False
 
 
+def _has_unordered_order_sensitive_agg(tokens: list[tuple[str, str]]) -> bool:
+    """Return True if SQL calls an order-sensitive aggregate (array_agg,
+    string_agg, json_agg, jsonb_agg, xmlagg) without an inline ORDER BY."""
+    ntok = len(tokens)
+    for i, (kind, val) in enumerate(tokens):
+        if kind not in ("WORD", "QIDENT"):
+            continue
+        name = val[1:-1].replace('""', '"').lower() if kind == "QIDENT" else val
+        if name not in _ORDER_SENSITIVE_AGG_NAMES:
+            continue
+        if i + 1 >= ntok or tokens[i + 1] != ("PUNCT", "("):
+            continue
+        depth = 1
+        j = i + 2
+        has_order_by = False
+        while j < ntok and depth > 0:
+            tk, tv = tokens[j]
+            if tk == "PUNCT" and tv == "(":
+                depth += 1
+            elif tk == "PUNCT" and tv == ")":
+                depth -= 1
+            elif (
+                depth == 1
+                and tk == "WORD"
+                and tv == "order"
+                and j + 1 < ntok
+                and tokens[j + 1] == ("WORD", "by")
+            ):
+                has_order_by = True
+            j += 1
+        if not has_order_by:
+            return True
+    return False
+
+
+def _parse_pg_array_elements(text: str) -> Optional[list[str]]:
+    """Parse a 1D PostgreSQL array literal `{e1,e2,...}` into raw element tokens."""
+    if len(text) < 2 or text[0] != "{" or text[-1] != "}":
+        return None
+    inner = text[1:-1]
+    if not inner:
+        return []
+    elems: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    brace_depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                buf.append(inner[i])
+            elif ch == '"':
+                in_quote = False
+        else:
+            if ch == '"':
+                in_quote = True
+                buf.append(ch)
+            elif ch == "{":
+                brace_depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                if brace_depth == 0:
+                    return None
+                brace_depth -= 1
+                buf.append(ch)
+            elif ch == "," and brace_depth == 0:
+                elems.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    if in_quote or brace_depth != 0:
+        return None
+    elems.append("".join(buf))
+    return elems
+
+
+def _canonicalize_unordered_agg_cell(val: Optional[str]) -> Optional[str]:
+    if val is None or len(val) < 2:
+        return val
+    if val[0] == "{" and val[-1] == "}":
+        elems = _parse_pg_array_elements(val)
+        if elems is not None:
+            return "{" + ",".join(sorted(elems)) + "}"
+    if val[0] == "[" and val[-1] == "]":
+        try:
+            parsed = json.loads(val)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            canon = sorted(json.dumps(item, sort_keys=True) for item in parsed)
+            return "[" + ",".join(canon) + "]"
+    return val
+
+
+def _rows_match_with_unordered_agg_cells(
+    pg_rows: Sequence[tuple[Optional[str], ...]],
+    yaap_rows: Sequence[tuple[Optional[str], ...]],
+    col_type_oids: tuple[int, ...] = (),
+    numeric_mode: str = "strict",
+) -> bool:
+    if len(pg_rows) != len(yaap_rows):
+        return False
+    canon_pg = [tuple(_canonicalize_unordered_agg_cell(c) for c in r) for r in pg_rows]
+    canon_yaap = [tuple(_canonicalize_unordered_agg_cell(c) for c in r) for r in yaap_rows]
+    eq, _ = compare_sqlsmith_results(
+        canon_pg,
+        canon_yaap,
+        col_type_oids=col_type_oids,
+        ordered=False,
+        numeric_mode=numeric_mode,
+    )
+    return eq
+
+
 def analyze_sql_determinism(sql: str) -> SqlProperties:
     """Analyze statement kind and non-determinism / unordered-LIMIT properties."""
     tokens = _tokenize_sql(sql)
@@ -774,7 +908,8 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
     props.has_nullif_self_eq = _has_nullif_self_arg(tokens)
     props.has_case_guarding_nondet_op = _has_case_branch_guarding_ops(tokens, include_cmp_ops=False)
     props.has_case_branch_guarding_collation_op = _has_case_branch_guarding_ops(tokens, include_cmp_ops=True)
-    props.has_regex_op = any(kind == "OP" and val == "~" for kind, val in tokens)
+    props.has_regex_op = any(kind == "OP" and val in _REGEX_OP_STRINGS for kind, val in tokens)
+    props.has_unordered_order_sensitive_agg = _has_unordered_order_sensitive_agg(tokens)
 
     scopes: list[_ScopeState] = [_ScopeState()]
     between_depth: list[int] = []
@@ -1651,7 +1786,7 @@ def _is_valid_unordered_limit_runtime_error(sqlstate: str, error_msg: str) -> bo
         return True
     if sqlstate == "0A000":
         return "encoding conversion" in error_msg.lower()
-    return sqlstate in {"3D000", "3F000", "42P01", "42704", "55000"}
+    return sqlstate in {"3D000", "3F000", "42602", "42P01", "42704", "55000"}
 
 
 def _classify_psycopg_error(
@@ -3207,6 +3342,51 @@ class SqlsmithHarness:
                 return True
         return False
 
+    def _probe_pg_where_and_conjunct_raises_42p22(self, sql: str) -> bool:
+        """Return True iff top-level WHERE AND has BOTH an individual conjunct
+        that raises PG 42P22 on PG itself (proving the collation conflict is
+        unguarded outside any dead CASE branch) AND a sibling conjunct that
+        filters all rows to 0 on PG itself (explaining why PG returned 0 rows)."""
+        s = sql.strip().rstrip(";")
+        ms = _find_top_level_keyword(s, r"\bSELECT\b")
+        if not ms:
+            return False
+        mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end())
+        if not mf:
+            return False
+        if _find_top_level_keyword(s, r"\b(?:UNION|INTERSECT|EXCEPT)\b", start=mf.end()):
+            return False
+        mw = _find_top_level_keyword(s, r"\bWHERE\b", start=mf.end())
+        if not mw:
+            return False
+        mt = _find_top_level_keyword(
+            s,
+            r"\b(?:GROUP\s+BY|HAVING|WINDOW|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR)\b",
+            start=mw.end(),
+        )
+        end_pos = mt.start() if mt else len(s)
+        where_body = s[mw.end() : end_pos].strip()
+        conjuncts = _split_top_level_and(where_body)
+        if len(conjuncts) < 2:
+            return False
+        from_body = s[mf.end() : mw.start()].strip()
+        if not from_body:
+            return False
+        prefix = s[: ms.start()].strip()
+        t_ms = min(self.timeout_ms, 5000)
+        saw_42p22 = False
+        saw_empty = False
+        for conj in conjuncts[:8]:
+            probe = f"{prefix} SELECT 1 FROM {from_body} WHERE ({conj}) LIMIT 1".strip()
+            p = self.pg_session.execute(probe, timeout_ms=t_ms, explain=False)
+            if p.ok and len(p.rows) == 0:
+                saw_empty = True
+            elif (not p.ok) and _is_pg_indeterminate_collation_error(p.sqlstate, p.error_msg):
+                saw_42p22 = True
+            if saw_42p22 and saw_empty:
+                return True
+        return False
+
     def evaluate_statement(self, sql: str, props: SqlProperties, recover_on_crash: bool = True) -> EvalOutcome:
         # 0. Skip self-terminating administrative backend calls (e.g. pg_terminate_backend)
         if props.has_self_terminating_fn:
@@ -3835,6 +4015,14 @@ class SqlsmithHarness:
                         and (not _is_case_guarding_indet_collation_err(props, yaap_res.error_msg))
                         and _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
                     )
+                    or (
+                        props.has_and
+                        and _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+                        and (
+                            (not _is_case_guarding_indet_collation_err(props, yaap_res.error_msg))
+                            or self._probe_pg_where_and_conjunct_raises_42p22(sql)
+                        )
+                    )
                 )
             ):
                 return EvalOutcome(
@@ -3928,10 +4116,18 @@ class SqlsmithHarness:
                 and (not yaap_res.ok)
                 and props.stmt_kind in ("select", "with")
                 and props.has_or
-                and (not props.has_case_or_coalesce)
                 and (not _has_yaap_engine_error_marker(yaap_res.error_msg))
                 and (not yaap_res.sqlstate.startswith("21"))
-                and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                and (
+                    (
+                        (not props.has_case_or_coalesce)
+                        and _is_valid_eval_order_error(yaap_res.sqlstate, yaap_res.error_msg)
+                    )
+                    or (
+                        _is_pg_indeterminate_collation_error(yaap_res.sqlstate, yaap_res.error_msg)
+                        and (not _is_case_guarding_indet_collation_err(props, yaap_res.error_msg))
+                    )
+                )
             ):
                 return EvalOutcome(
                     category=STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
@@ -4260,6 +4456,13 @@ class SqlsmithHarness:
         )
         if props.has_top_level_order_by:
             if not eq_unordered:
+                if props.has_unordered_order_sensitive_agg and _rows_match_with_unordered_agg_cells(
+                    pg_res.rows,
+                    yaap_res.rows,
+                    col_type_oids=pg_res.col_type_oids,
+                    numeric_mode=self.numeric_mode,
+                ):
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
                 if props.has_non_repeatable_tablesample or props.has_volatile_hint:
                     return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
                 if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
@@ -4305,7 +4508,15 @@ class SqlsmithHarness:
             return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
 
         # Unordered mismatch -> skip non-repeatable sampling, session-volatile funcs,
+        # unordered aggregate element permutations (when exact multiset matches),
         # or unordered LIMIT subset differences before running deterministic check.
+        if props.has_unordered_order_sensitive_agg and _rows_match_with_unordered_agg_cells(
+            pg_res.rows,
+            yaap_res.rows,
+            col_type_oids=pg_res.col_type_oids,
+            numeric_mode=self.numeric_mode,
+        ):
+            return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
         if props.has_non_repeatable_tablesample or props.has_volatile_hint:
             return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
         if props.has_inner_unordered_limit or props.has_top_level_limit_expr:

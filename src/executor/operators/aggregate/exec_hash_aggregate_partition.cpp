@@ -1461,6 +1461,32 @@ GrowLocalTdc(ExecCtx &ctx,
 		old_tdc,
 		new_capacity,
 		required_heap_bytes);
+
+	/* When the partition is empty (e.g. immediately after FlushLocalPartitionToGlobal),
+	 * release the old TDC/AHT before allocating the larger backing so tight
+	 * query memory budgets never double-charge old and new flat buffers. */
+	if (old_count == 0)
+	{
+		part.tdc_dp = kInvalidShmemPtr;
+		part.aht_dp = kInvalidShmemPtr;
+		if (ShmemPtrIsValid(old_aht_dp))
+			DestroyAht(ctx, old_aht_dp);
+		if (old_segment_backed)
+		{
+			RetireSegmentBackingAfterGrow(ctx, old_segment_arena_dp,
+				old_segment_id, old_segment_generation);
+			part.segment_arena_dp = kInvalidShmemPtr;
+			part.segment_backed = false;
+		}
+		else if (ShmemPtrIsValid(old_tdc_dp))
+		{
+			FreeChargedTdc(ctx, old_tdc_dp);
+		}
+		old_tdc_dp = kInvalidShmemPtr;
+		old_aht_dp = kInvalidShmemPtr;
+		old_tdc = nullptr;
+	}
+
 	YaapShmemPtr new_tdc_dp = AllocateChargedTdc(ctx,
 		new_capacity,
 		layout->row_width,
@@ -1476,7 +1502,7 @@ GrowLocalTdc(ExecCtx &ctx,
 			static_cast<size_t>(old_count) * layout->row_width);
 		YaapAtomicWrite(&new_tdc->row_count, old_count);
 	}
-	else
+	else if (old_count > 0)
 	{
 		for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
 		{
@@ -1503,19 +1529,24 @@ GrowLocalTdc(ExecCtx &ctx,
 		AggregateHashTable *new_aht = nullptr;
 		AllocateChargedAht(ctx, capacity, new_tdc_dp, "local aggregate hash table",
 			&new_aht_dp, &new_aht);
-		AggregateHashTableRehash(new_aht, new_tdc, layout);
+		if (old_count > 0)
+			AggregateHashTableRehash(new_aht, new_tdc, layout);
 		part.aht_dp = new_aht_dp;
-		DestroyAht(ctx, old_aht_dp);
+		if (ShmemPtrIsValid(old_aht_dp))
+			DestroyAht(ctx, old_aht_dp);
 	}
-	if (old_segment_backed)
+	if (ShmemPtrIsValid(old_tdc_dp))
 	{
-		RetireSegmentBackingAfterGrow(ctx, old_segment_arena_dp,
-			old_segment_id, old_segment_generation);
-		part.segment_arena_dp = kInvalidShmemPtr;
-		part.segment_backed = false;
+		if (old_segment_backed)
+		{
+			RetireSegmentBackingAfterGrow(ctx, old_segment_arena_dp,
+				old_segment_id, old_segment_generation);
+			part.segment_arena_dp = kInvalidShmemPtr;
+			part.segment_backed = false;
+		}
+		else
+			FreeChargedTdc(ctx, old_tdc_dp);
 	}
-	else
-		FreeChargedTdc(ctx, old_tdc_dp);
 }
 
 void
@@ -2465,6 +2496,115 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	{
 		AggregateHashTable *fresh_aht = nullptr;
 		AllocAhtForTdc(ctx, local_part.tdc_dp, init_rows, &local_part.aht_dp, &fresh_aht);
+	}
+}
+
+void
+FlushWorkerLocalPartitionsUnderPressure(ExecCtx &ctx,
+                                        HashAggGlobalSinkState &global,
+                                        HashAggLocalSinkState &local,
+                                        uint32_t exclude_part_idx,
+                                        uint64_t target_resident,
+                                        uint64_t local_flush_budget,
+                                        bool clear_topn_on_flush)
+{
+	auto *budget = ResolveBufferState(ctx);
+	if (budget == nullptr || budget->hard_limit == 0 || local.local_partitions == nullptr)
+		return;
+	if (buffer::YaapBufferResidentBytes(budget) <= target_resident)
+		return;
+
+	const bool distinct_local_mode = IsSingleCountDistinctFastPath(local.layout);
+	const TupleDataLayout *local_layout = distinct_local_mode ? local.distinct_layout : local.layout;
+	const YaapShmemPtr local_layout_dp = distinct_local_mode ? global.distinct_layout_dp : global.layout_dp;
+
+	for (uint32_t p = 0; p < local.partition_count; ++p)
+	{
+		if (buffer::YaapBufferResidentBytes(budget) <= target_resident)
+			return;
+		if (p == exclude_part_idx)
+			continue;
+		HashAggPartition &other = local.local_partitions[p];
+		if (other.segment_backed)
+		{
+			FlushSegmentedLocalPartitionToSpill(ctx, global, local, p, target_resident);
+			continue;
+		}
+		if (other.local_mode == HashAggLocalMode::FROZEN_AHT)
+			continue;
+		TupleDataCollection *other_tdc = ResolveTdc(ctx.dsa, other.tdc_dp);
+		if (other_tdc == nullptr)
+			continue;
+		const uint32_t rows = YaapAtomicRead(&other_tdc->row_count);
+		if (rows > 0u)
+		{
+			if (clear_topn_on_flush)
+				local.topn_can_record = false;
+			/* Pass budget_bytes = 0 so oversized flat local partitions shrink back
+			 * to initial_partition_rows and release surplus DSA immediately. */
+			FlushLocalPartitionToGlobal(ctx, global, local, p, 0u);
+		}
+		else if (local_layout != nullptr)
+		{
+			const AggregateHashTable *other_aht = ResolveAht(ctx.dsa, other.aht_dp);
+			const uint64_t cur_bytes =
+				TupleDataCollectionAllocSize(other_tdc->row_capacity, other_tdc->row_width, other_tdc->heap_capacity) +
+				(other_aht != nullptr ? AggregateHashTableAllocSize(other_aht->capacity) : 0ULL);
+			const uint32_t init_rows = local.initial_partition_rows > 0 ? local.initial_partition_rows : 256u;
+			const uint32_t init_heap = TupleDataCollectionDefaultHeapCapacity(local_layout, init_rows);
+			const uint64_t fresh_bytes =
+				TupleDataCollectionAllocSize(init_rows, local_layout->row_width, init_heap) +
+				(other.local_mode != HashAggLocalMode::BYPASS_AHT
+					? AggregateHashTableAllocSize(AggregateHashTableChooseCapacity(init_rows))
+					: 0ULL);
+			if (cur_bytes > std::max(local_flush_budget, fresh_bytes * 2u))
+			{
+				const HashAggLocalMode keep_mode = other.local_mode == HashAggLocalMode::BYPASS_AHT
+					? HashAggLocalMode::BYPASS_AHT
+					: HashAggLocalMode::PREAGGREGATE;
+				ReleasePartitionBacking(ctx, other);
+				other.local_mode = keep_mode;
+				other.tdc_dp = AllocateChargedTdc(ctx, init_rows,
+					local_layout->row_width, local_layout_dp, init_heap,
+					"local hash aggregate fresh TDC");
+				if (keep_mode != HashAggLocalMode::BYPASS_AHT)
+				{
+					AggregateHashTable *fresh_aht = nullptr;
+					AllocAhtForTdc(ctx, other.tdc_dp, init_rows, &other.aht_dp, &fresh_aht);
+				}
+			}
+		}
+	}
+
+	if (buffer::YaapBufferResidentBytes(budget) > target_resident && ctx.control != nullptr)
+	{
+		if (ShmemPtrIsValid(ctx.control->shared_segment_arena_root))
+			buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
+				ctx.control->shared_segment_arena_root);
+		if (ShmemPtrIsValid(ctx.control->large_shared_segment_arena_root))
+			buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
+				ctx.control->large_shared_segment_arena_root);
+		const uint64_t resident_after = buffer::YaapBufferResidentBytes(budget);
+		if (resident_after > target_resident)
+		{
+			const uint64_t want_free = resident_after - target_resident;
+			YaapSpillFileSet *spill_fs = ctx.control->spill_fileset_initialized != 0
+				? ctx.control->spill_fileset_ptr()
+				: nullptr;
+			uint64_t freed = 0;
+			if (ShmemPtrIsValid(ctx.control->large_shared_segment_arena_root))
+			{
+				freed += buffer::YaapSharedSegmentArenaEvictPublished(
+					ctx.dsa, budget, ctx.control->large_shared_segment_arena_root,
+					spill_fs, ctx.mcxt, want_free);
+			}
+			if (freed < want_free && ShmemPtrIsValid(ctx.control->shared_segment_arena_root))
+			{
+				(void) buffer::YaapSharedSegmentArenaEvictPublished(
+					ctx.dsa, budget, ctx.control->shared_segment_arena_root,
+					spill_fs, ctx.mcxt, want_free - freed);
+			}
+		}
 	}
 }
 

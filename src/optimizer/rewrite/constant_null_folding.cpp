@@ -1337,7 +1337,21 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				RemapExpressionBindingsInPlace(let->body.get(), remap_let);
 			if (kept_bindings.empty())
 			{
-				expr = std::move(let->body);
+				const core::LogicalType let_ret_lt = let->return_type;
+				auto folded_body = std::move(let->body);
+				if (let_ret_lt.IsValid() &&
+					folded_body &&
+					folded_body->return_type.IsValid() &&
+					!folded_body->return_type.ExactEquals(let_ret_lt) &&
+					folded_body->return_type.SameLogicalKind(let_ret_lt) &&
+					folded_body->return_type.StoragePhysicalType() == let_ret_lt.StoragePhysicalType() &&
+					(let_ret_lt.id != core::LogicalTypeId::DECIMAL ||
+					 (folded_body->return_type.precision == let_ret_lt.precision &&
+					  folded_body->return_type.scale == let_ret_lt.scale)))
+				{
+					AdoptFoldedReturnType(folded_body, let_ret_lt);
+				}
+				expr = std::move(folded_body);
 				return;
 			}
 			let->bindings = std::move(kept_bindings);
