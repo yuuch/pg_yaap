@@ -90,4 +90,15 @@ bool ConstantDecimalExprOverflows128Bit(const Expression &expr);
  */
 bool IsSingleEvalSafeForDuplicateInlining(const Expression *expr, int depth = 0) noexcept;
 
+/*
+ * Return true when `expr` is a pure scalar expression tree whose referenced
+ * columns all have representation-injective SQL equality (a = b under IS NOT
+ * DISTINCT FROM implies identical underlying value bytes, ruling out floating
+ * point -0.0/+0.0, trailing-space-trimmed BPCHAR, variable-scale VARNUMERIC,
+ * multi-field INTERVAL, non-binary collations, and opaque external/nested
+ * types). Any deterministic predicate over such columns is well-defined on
+ * set-operation (INTERSECT / EXCEPT) equivalence classes.
+ */
+bool ExpressionUsesOnlyInjectiveEqualityColumns(const Expression *expr) noexcept;
+
 }  // namespace yaap

@@ -27,6 +27,7 @@ extern "C" {
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
+#include "postgres/compat/pg_compat.h"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "types/external_type.hpp"
@@ -578,6 +579,12 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelatio
 			column.distinct.distinct_count = DistinctFromPG(pg_stats->stadistinct, base_cardinality);
 			column.base_distinct_count = column.distinct.distinct_count;
 			column.null_fraction = pg_stats->stanullfrac;
+			const int stat_target = InvokePgKernelCall([&]() {
+				return pg_yaap_compat_rel_att_stattarget(
+					static_cast<Oid>(get.relid), attr, static_cast<int16>(attno));
+			});
+			if (stat_target > 0)
+				column.stats_sample_rows = static_cast<size_t>(stat_target) * 300ULL;
 
 			ExtractedStatsSlot mcv_slot;
 			if (LoadStatsSlot(tuple.get(), STATISTIC_KIND_MCV, InvalidOid,

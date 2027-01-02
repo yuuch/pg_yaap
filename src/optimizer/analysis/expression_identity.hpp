@@ -71,4 +71,9 @@ std::string CanonicalSingleGetFilterKey(const Expression *expr,
 
 bool SameLogicalGetFilters(const LogicalGet &a, const LogicalGet &b);
 
+/* Clone an expression tree while preserving BoundSubqueryExpression semantic
+ * metadata (subplan_semantic_key, inner_output_bindings, empty_array_const,
+ * children) without cloning any attached subquery_plan operator subtree. */
+std::unique_ptr<Expression> CloneSemanticKeyExpression(const Expression *expr);
+
 }  // namespace yaap

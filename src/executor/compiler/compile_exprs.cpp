@@ -18,19 +18,10 @@ using yaap::core::PhysicalType;
 LogicalType
 SchemaLogicalType(const ColumnSchema &col)
 {
-	if (col.logical_type.IsValid())
-	{
-		LogicalType lt = col.logical_type;
-		if (col.storage_phys == PhysicalType::STRING && lt.IsSingleByteChar())
-			lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
-		return lt;
-	}
-	return pg_yaap::host_ops::BindLogicalTypeFallback(
-		col.host_type_tag(),
-		col.host_type_mod(),
-		col.storage_phys,
-		pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col),
-		pg_yaap::pipeline::ColumnSchemaIsDecimal(col));
+	LogicalType lt = col.logical_type;
+	if (col.storage_phys == PhysicalType::STRING && lt.IsSingleByteChar())
+		lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
+	return lt;
 }
 
 namespace {

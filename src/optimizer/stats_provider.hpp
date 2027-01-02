@@ -27,6 +27,7 @@ struct ColumnStats {
 	DistinctCount distinct{};
 	size_t base_distinct_count = 0;
 	size_t filtered_distinct_count = 0;
+	size_t stats_sample_rows = 0;
 	size_t base_cardinality = 0;
 	size_t base_table_index = SIZE_MAX;
 	double null_fraction = 0.0;
@@ -40,6 +41,10 @@ struct ColumnStats {
 	bool HasStats() const noexcept { return stats_tier >= ColumnStatsTier::ESTIMATED; }
 	bool HasCatalogStats() const noexcept { return stats_tier >= ColumnStatsTier::CATALOG; }
 	bool HasScalarBounds() const noexcept { return stats_tier == ColumnStatsTier::CATALOG_WITH_BOUNDS; }
+	bool IsSampleNdvSaturated() const noexcept
+	{
+		return stats_sample_rows > 0 && base_distinct_count > stats_sample_rows;
+	}
 	void SetHasStats() noexcept
 	{
 		if (stats_tier < ColumnStatsTier::ESTIMATED)

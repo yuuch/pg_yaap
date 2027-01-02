@@ -66,17 +66,6 @@ HostElementOidForArrayOid(uint32_t array_oid)
 		yaap::postgres::PgEdgeCodec::PgElementOidForArrayOid(static_cast<Oid>(array_oid)));
 }
 
-yaap::core::LogicalType
-HostBindLogicalTypeFallback(uint32_t type_oid,
-                            int32_t typmod,
-                            yaap::core::PhysicalType storage_phys,
-                            bool is_single_byte_char,
-                            bool is_decimal) noexcept
-{
-	return yaap::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
-		static_cast<Oid>(type_oid), typmod, storage_phys, is_single_byte_char, is_decimal);
-}
-
 bool
 HostUnpackIndexKeyBinding(const void *host_key_binding,
                           pg_yaap::HostIndexKeyBindingInfo &out_info) noexcept
@@ -262,7 +251,6 @@ pg_yaap_init_host_adapter(void)
 	host_ops.trace_log = HostExecTraceLog;
 	host_ops.build_column_codec_spec = yaap::postgres::BuildColumnCodecSpec;
 	host_ops.element_oid_for_array_oid = HostElementOidForArrayOid;
-	host_ops.bind_logical_type_fallback = HostBindLogicalTypeFallback;
 	host_ops.unpack_index_key_binding = HostUnpackIndexKeyBinding;
 	host_ops.encode_index_key_const = HostEncodeIndexKeyConst;
 	host_ops.compare_text_collation = HostCompareTextCollation;

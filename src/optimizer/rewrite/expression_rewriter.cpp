@@ -192,8 +192,12 @@ CloneExpressionWithLeafRewrite(
 				let->body.get(), col_fn, reject_window_func, reject_subquery, ok);
 			if (!ok)
 				return nullptr;
+			const core::LogicalType cloned_ret =
+				(cloned_body && cloned_body->return_type.IsValid())
+					? cloned_body->return_type
+					: let->return_type;
 			return std::make_unique<BoundLetExpression>(
-				let->let_table_index, std::move(cloned_bindings), std::move(cloned_body), let->return_type);
+				let->let_table_index, std::move(cloned_bindings), std::move(cloned_body), cloned_ret);
 		}
 		default:
 			ok = false;
@@ -503,6 +507,8 @@ ReplaceExpressionBindingsInPlace(
 			for (auto &b : let->bindings)
 				ReplaceExpressionBindingsInPlace(b, replacements);
 			ReplaceExpressionBindingsInPlace(let->body, replacements);
+			if (let->body && let->body->return_type.IsValid())
+				let->return_type = let->body->return_type;
 			return;
 		}
 		default:

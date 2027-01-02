@@ -48,13 +48,6 @@ struct ExecHostTypeOps {
 
 	uint32_t (*element_oid_for_array_oid)(uint32_t array_oid) = nullptr;
 
-	yaap::core::LogicalType (*bind_logical_type_fallback)(
-		uint32_t type_oid,
-		int32_t typmod,
-		yaap::core::PhysicalType storage_phys,
-		bool is_single_byte_char,
-		bool is_decimal) noexcept = nullptr;
-
 	bool (*unpack_index_key_binding)(
 		const void *host_key_binding,
 		HostIndexKeyBindingInfo &out_info) noexcept = nullptr;
@@ -180,19 +173,6 @@ ElementOidForArrayOid(uint32_t array_oid)
 {
 	const auto fn = GetExecHostTypeOps().element_oid_for_array_oid;
 	return fn != nullptr ? fn(array_oid) : 0u;
-}
-
-inline yaap::core::LogicalType
-BindLogicalTypeFallback(uint32_t type_oid,
-                        int32_t typmod,
-                        yaap::core::PhysicalType storage_phys,
-                        bool is_single_byte_char,
-                        bool is_decimal) noexcept
-{
-	const auto fn = GetExecHostTypeOps().bind_logical_type_fallback;
-	return fn != nullptr
-		? fn(type_oid, typmod, storage_phys, is_single_byte_char, is_decimal)
-		: yaap::core::LogicalType::Invalid();
 }
 
 inline bool

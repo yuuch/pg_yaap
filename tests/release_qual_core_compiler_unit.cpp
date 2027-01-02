@@ -47,6 +47,7 @@ main()
 	TestPr323ThinQueryBinderReviewFixes();
 	TestPostBatch4ReviewRemediation();
 	TestDepgifyBatch5ThinBinderAndOptimizerLowering();
+	TestPostPr375DepgifyAuditFixes();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

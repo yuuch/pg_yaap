@@ -79,5 +79,6 @@ bool IsSubset(const std::set<size_t> &candidate, const std::set<size_t> &contain
 const LogicalOperator *UnwrapPositionalOutputProducer(const LogicalOperator *op) noexcept;
 void CollectOperatorAncestorTables(const LogicalOperator &op, std::set<size_t> &ancestor_tables);
 std::set<size_t> CollectRootPositionalAncestorTables(const LogicalOperator *root);
+void CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &table_indexes);
 
 }  // namespace yaap

@@ -166,6 +166,14 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 	if (!expr->return_type.IsValid() ||
 		expr->return_type.id == LogicalTypeId::UNTYPED_NULL)
 	{
+		if (expr->type == yaap::ExpressionType::BOUND_LET)
+		{
+			auto *let = static_cast<yaap::BoundLetExpression *>(expr.get());
+			if (let->body)
+				let->body = CastOrAdoptType(std::move(let->body), target, reg);
+			expr->return_type = let->body ? let->body->return_type : target;
+			return expr;
+		}
 		expr->return_type = target;
 		if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
 			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
@@ -296,6 +304,11 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 		 static_cast<const yaap::BoundConstantExpression *>(args[2].get())->val.IsNull());
 	if (!a2.IsValid() || a2.id == LogicalTypeId::UNTYPED_NULL || a2_is_null_const)
 	{
+		if (args[2]->type == yaap::ExpressionType::BOUND_LET)
+		{
+			args[2] = CastOrAdoptType(std::move(args[2]), a0, reg);
+			return;
+		}
 		args[2]->return_type = a0;
 		if (args[2]->type == yaap::ExpressionType::BOUND_CONSTANT)
 			static_cast<yaap::BoundConstantExpression *>(args[2].get())->val = core::Value::Null(a0);
@@ -712,6 +725,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (inner->return_type.id == dst.id &&
 			inner->return_type.physical_type == dst.physical_type)
 		{
+			if (inner->return_type.ExactEquals(dst))
+				return inner;
+			if (inner->type == yaap::ExpressionType::BOUND_LET)
+			{
+				const LogicalType src = inner->return_type;
+				BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCastReinterpret, "cast", {src}, dst, core::KernelBindData::None());
+				return std::make_unique<yaap::BoundCastExpression>(
+					std::move(inner), dst, std::move(bf), false);
+			}
 			inner->return_type = dst;
 			if (inner->type == yaap::ExpressionType::BOUND_CONSTANT)
 				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);

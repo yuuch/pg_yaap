@@ -416,10 +416,16 @@ check_zero_matches \
   src/optimizer/physical/
 
 check_zero_matches \
-  "src/optimizer/ must remain strictly host-neutral (no pg_*, PG_*, or Pg* identifiers)" \
-  '\b(pg_[A-Za-z0-9_]*|PG_[A-Za-z0-9_]*|Pg[A-Z][A-Za-z0-9_]*)' \
+  "src/optimizer/ must remain strictly host-neutral (no pg_*, PG_*, Pg*, kPg*, or kPostgres* identifiers)" \
+  '\b(pg_[A-Za-z0-9_]*|PG_[A-Za-z0-9_]*|k?Pg[A-Z][A-Za-z0-9_]*|k?Postgres[A-Za-z0-9_]*)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/
+
+check_zero_matches \
+  "src/executor/ must not declare PG-prefixed constants (kPg*, kYaapPg*, kPostgres*)" \
+  '\b(kPg[A-Z][A-Za-z0-9_]*|kYaapPg[A-Z][A-Za-z0-9_]*|kPostgres[A-Za-z0-9_]*)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/
 
 check_zero_matches \
   "src/core/ must remain host-neutral (no Pg*/PG_* identifiers or pg_*_ snake_case identifiers; pg_yaap product name and single-word pg_ locals are exempt)" \
@@ -760,7 +766,7 @@ check_module_line_budget "src/optimizer/physical/physical_capability_validator.c
 check_module_line_budget "src/postgres/binding/plan_capability_validator.cpp" 400
 check_module_line_budget "src/postgres/binding/query_binder.cpp" 900
 check_module_line_budget "src/postgres/binding/query_binder_from.cpp" 1300
-check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1550
+check_module_line_budget "src/postgres/binding/query_binder_output_rewrite.cpp" 1300
 check_module_line_budget "src/postgres/binding/query_binder_expr.cpp" 1600
 check_module_line_budget "src/postgres/binding/query_binder_expr_call.cpp" 400
 check_module_line_budget "src/postgres/binding/query_binder_array_row.cpp" 780

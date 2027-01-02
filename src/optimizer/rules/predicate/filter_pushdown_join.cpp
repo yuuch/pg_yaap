@@ -20,8 +20,13 @@ namespace {
 bool
 IsSafeSetopPushFilter(const Expression *expr)
 {
-	if (!expr || ExprMayThrow(expr))
+	if (!expr || !IsGuaranteedNonThrowingOptimizerExpr(expr) ||
+		!IsSingleEvalSafeForDuplicateInlining(expr))
+	{
 		return false;
+	}
+	if (ExpressionUsesOnlyInjectiveEqualityColumns(expr))
+		return true;
 	if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 	{
 		const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
@@ -35,8 +40,11 @@ IsSafeSetopPushFilter(const Expression *expr)
 	if (expr->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-	if (fn->winref != 0 || fn->filter_expr != nullptr)
+	if (fn->winref != 0 || fn->filter_expr != nullptr ||
+		(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative()))
+	{
 		return false;
+	}
 	auto is_leaf_col_or_const = [](const Expression *op) -> bool {
 		if (!op)
 			return false;

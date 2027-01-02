@@ -71,13 +71,6 @@ public:
 							 Datum &out_datum,
 							 bool &out_isnull);
 
-	static yaap::core::LogicalType TryBindLogicalTypeFallback(
-		Oid type_oid,
-		int32 typmod,
-		yaap::core::PhysicalType storage_phys,
-		bool is_single_byte_char,
-		bool is_decimal) noexcept;
-
 	static Datum EncodeUInt8SlotDatum(const PgColumnCodecSpec &spec, uint8_t val);
 	static Datum EncodeInt16SlotDatum(const PgColumnCodecSpec &spec, int16_t val);
 	static Datum EncodeInt32SlotDatum(const PgColumnCodecSpec &spec, int32_t val);

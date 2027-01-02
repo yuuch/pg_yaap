@@ -13,9 +13,11 @@ extern "C" {
 #if PG_VERSION_NUM >= 180000
 #include "rewrite/rewriteHandler.h"
 #endif
+#include "catalog/pg_attribute_d.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_inherits.h"
+#include "commands/vacuum.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
@@ -697,6 +699,43 @@ pg_yaap_compat_append_flat_rte_perm(List **rtable,
 		*rtable = lappend(*rtable, flat_rte);
 	}
 #endif
+}
+
+static inline int
+pg_yaap_compat_rel_att_stattarget(Oid relid,
+								  const FormData_pg_attribute *attr,
+								  int16 attno)
+{
+	int target = -1;
+
+#if PG_VERSION_NUM >= 170000
+	(void) attr;
+	if (OidIsValid(relid) && attno > 0)
+	{
+		HeapTuple tup = SearchSysCache2(pg_yaap_compat_syscache_id(ATTNUM),
+										ObjectIdGetDatum(relid),
+										Int16GetDatum(attno));
+		if (HeapTupleIsValid(tup))
+		{
+			bool isnull = false;
+			Datum d = SysCacheGetAttr(pg_yaap_compat_syscache_id(ATTNUM),
+									  tup,
+									  Anum_pg_attribute_attstattarget,
+									  &isnull);
+			if (!isnull)
+				target = (int) DatumGetInt16(d);
+			ReleaseSysCache(tup);
+		}
+	}
+#else
+	(void) relid;
+	(void) attno;
+	if (attr != NULL)
+		target = attr->attstattarget;
+#endif
+	if (target < 0)
+		target = default_statistics_target > 0 ? default_statistics_target : 100;
+	return target;
 }
 
 #ifdef __cplusplus
