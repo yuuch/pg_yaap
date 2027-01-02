@@ -364,6 +364,23 @@ IsSubtreeStaticallyEmpty(const LogicalOperator *op, bool check_contradictory_con
 }
 
 bool
+IsLimitProvablyNonEmptyNonParam(const LogicalLimit &lim) noexcept
+{
+	uint64_t parsed = 0;
+	if (!IsNullNonParamLimitExpr(lim.limit_count.get()))
+	{
+		if (!TryParseNonParamLimitUInt64(lim.limit_count.get(), parsed) || parsed == 0)
+			return false;
+	}
+	if (!IsNullNonParamLimitExpr(lim.limit_offset.get()))
+	{
+		if (!TryParseNonParamLimitUInt64(lim.limit_offset.get(), parsed))
+			return false;
+	}
+	return true;
+}
+
+bool
 SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *sub) noexcept
 {
 	while (sub != nullptr)

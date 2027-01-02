@@ -27,7 +27,9 @@ extern "C" {
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_catalog_raii.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
+#include "types/external_type.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -127,6 +129,39 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 {
 	if (!constant || constant->IsNull() || !OidIsValid(target_type))
 		return false;
+
+	/* Prefer direct typed conversion from core::Value so optimizer-folded constants
+	 * (such as Value::Date/Timestamp/Timestamptz/Time whose Text() stores raw epoch
+	 * days/microseconds) convert cleanly without failing PostgreSQL text input parsers. */
+	try
+	{
+		const yaap::core::TypeRegistry empty_type_registry;
+		Datum typed_datum = 0;
+		bool is_null = false;
+		if (PgEdgeCodec::ValueToDatum(
+				constant->val,
+				target_type,
+				-1,
+				empty_type_registry,
+				typed_datum,
+				is_null))
+		{
+			if (is_null)
+				return false;
+			value = typed_datum;
+			return true;
+		}
+	}
+	catch (const PgKernelErrorException &e)
+	{
+		const int err = e.sqlstate();
+		if (err == ERRCODE_QUERY_CANCELED ||
+			err == ERRCODE_ADMIN_SHUTDOWN ||
+			err == ERRCODE_OUT_OF_MEMORY)
+		{
+			throw;
+		}
+	}
 
 	const char *volatile cstr = constant->Text().c_str();
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;

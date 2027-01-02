@@ -4315,6 +4315,7 @@ def main():
         test_pr323_thin_query_binder_review_fixes()
         test_post_batch4_review_fixes()
         test_pr355_batch5_review_fixes()
+        test_pr364_cse_eager_agg_stats_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -8363,6 +8364,102 @@ ANALYZE pr355_many;
             f'sqlsmith_53124_360 expected JOIN_SINGLE pushed below INNER JOIN:\n{exp_360}'
         )
     print('[PASS] sqlsmith_53124_360_explain_single_pushed_below_inner', flush=True)
+
+
+def test_pr364_cse_eager_agg_stats_fixes():
+    """PR #364 regressions: folded date+interval selectivity, CSE hoisting, and LIMIT $1 guard."""
+    import re
+    verify_setup = "SET pg_yaap.verify_optimizer = on;\n"
+    checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        DROP TABLE IF EXISTS pr364_orders, pr364_div CASCADE;
+        CREATE TABLE pr364_orders (id int, o_orderdate date, val numeric(10, 2));
+        INSERT INTO pr364_orders
+        SELECT g, date '1993-01-01' + ((g % 1825) * interval '1 day')::interval,
+               ((g % 100) + 1)::numeric(10, 2)
+        FROM generate_series(1, 10000) AS g;
+        CREATE TABLE pr364_div (id int, k int);
+        INSERT INTO pr364_div VALUES (0, 1), (1, 1), (2, 2);
+        ANALYZE pr364_orders, pr364_div;
+    """)
+
+    # 1. Folded date + interval range filter must use PG histogram CDF instead of 0.20 fallback.
+    date_range_sql = (
+        "SELECT sum(val) FROM pr364_orders "
+        "WHERE o_orderdate >= date '1993-10-01' "
+        "  AND o_orderdate < date '1993-10-01' + interval '3' month;"
+    )
+    assert_parity(
+        'pr364_folded_date_interval_range_parity',
+        date_range_sql,
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    exp_date = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=verify_setup)
+        + "EXPLAIN (COSTS OFF) " + date_range_sql
+    )
+    m_rows = re.search(r'TABLE_SCAN \[rows=(\d+),[^\]]*table=pr364_orders', exp_date)
+    if not m_rows:
+        raise AssertionError(f'pr364_folded_date_interval expected TABLE_SCAN rows:\n{exp_date}')
+    est_rows = int(m_rows.group(1))
+    # Actual count is ~504 / 10000 (3 months out of 5 years); broken 0.20 fallback estimates ~1700.
+    if not (200 <= est_rows <= 900):
+        raise AssertionError(
+            f'pr364_folded_date_interval expected histogram est_rows in [200, 900], got {est_rows}:\n{exp_date}'
+        )
+    print(f'[PASS] pr364_folded_date_interval_histogram_selectivity (est_rows={est_rows})', flush=True)
+
+    # 2. CSE hoists shared arithmetic/aggregate subplan across INNER + SINGLE join (Q15 shape).
+    q15_shape_sql = (
+        "WITH rev AS ("
+        "  SELECT id % 50 AS k, sum(val * (1 - 0.10)) AS total_rev "
+        "  FROM pr364_orders "
+        "  WHERE o_orderdate >= date '1993-10-01' "
+        "    AND o_orderdate < date '1993-10-01' + interval '3' month "
+        "  GROUP BY id % 50"
+        ") "
+        "SELECT r1.k, r1.total_rev "
+        "FROM rev r1 "
+        "WHERE r1.total_rev = (SELECT max(r2.total_rev) FROM rev r2) "
+        "ORDER BY r1.k;"
+    )
+    assert_parity(
+        'pr364_cse_q15_shape_parity',
+        q15_shape_sql,
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    exp_q15 = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=verify_setup)
+        + "EXPLAIN (COSTS OFF) " + q15_shape_sql
+    )
+    if 'MATERIALIZED_CTE' not in exp_q15 or exp_q15.count('table=pr364_orders') != 1:
+        raise AssertionError(
+            f'pr364_cse_q15_shape expected single scan via MATERIALIZED_CTE:\n{exp_q15}'
+        )
+    print('[PASS] pr364_cse_q15_shape_single_scan_cte', flush=True)
+
+    # 3. Parameterized LIMIT $1 must NOT hoist a throwing common subplan above LIMIT $1.
+    prep_lim_union_sql = (
+        "SET plan_cache_mode = force_generic_plan;\n"
+        "PREPARE p_pr364_lim_u(int) AS "
+        "(SELECT k FROM (SELECT k, sum(100 / id) AS s FROM pr364_div GROUP BY k) a LIMIT $1) "
+        "UNION ALL "
+        "(SELECT k FROM (SELECT k, sum(100 / id) AS s FROM pr364_div GROUP BY k) b LIMIT $1);\n"
+        "EXPLAIN (COSTS OFF) EXECUTE p_pr364_lim_u(0);\n"
+        "DEALLOCATE p_pr364_lim_u;\n"
+    )
+    exp_lim_u = checked_sql(
+        setup_prefix(workers=1, enabled=True, extra=verify_setup) + prep_lim_union_sql
+    )
+    if 'MATERIALIZED_CTE' in exp_lim_u:
+        raise AssertionError(
+            f'pr364_param_limit_no_hoist unexpectedly hoisted throwing subplan above LIMIT $1:\n{exp_lim_u}'
+        )
+    print('[PASS] pr364_param_limit_no_throwing_cse_hoist', flush=True)
 
 
 if __name__ == '__main__':

@@ -55,6 +55,7 @@ bool IsSubplanProvablyAtMostOneRow(const LogicalOperator *op);
 
 bool IsSubtreeStaticallyEmpty(const LogicalOperator *op,
 							  bool check_contradictory_conjuncts = true);
+bool IsLimitProvablyNonEmptyNonParam(const LogicalLimit &lim) noexcept;
 
 bool SubtreeHasCardinalityOrScopeBarrier(const LogicalOperator *op) noexcept;
 bool IsUncorrelatedSingleJoinLink(const LogicalOperator *op) noexcept;

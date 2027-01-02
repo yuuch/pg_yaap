@@ -1779,12 +1779,34 @@ TestKernelReviewOptimizerFixes()
 			/*is_deterministic=*/false, NativeKernelId::kCoalesce));
 		assert(nondet_out != nullptr && nondet_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
 
-		/* M2: Throwing subplan under JOIN_INNER with potentially-empty sibling (min_rows == 0)
-		 * must NOT be hoisted even when heuristic estimated_cardinality != 0. */
+		/* Uncorrelated JOIN_INNER with checked arithmetic IS hoisted into a MaterializedCTE
+		 * (matching DuckDB and Invariant #8; e.g. TPC-H Q15 / TPC-DS Q23 / Q14), while a
+		 * statically empty sibling (WHERE false) still blocks hoisting throwing subplans. */
 		auto throwing_out = cse.Optimize(build_self_join_with_filter(
 			/*is_deterministic=*/true, NativeKernelId::kAddI32Checked));
 		assert(throwing_out != nullptr &&
-			   throwing_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+			   throwing_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		{
+			auto dead_wrap = [&](std::unique_ptr<yaap::LogicalOperator> branch, size_t dead_tid) {
+				auto empty_g = make_int_get(dead_tid, "dead_tbl", 1);
+				empty_g->filters.push_back(
+					std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false)));
+				auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+				cp->children.push_back(std::move(branch));
+				cp->children.push_back(std::move(empty_g));
+				return cp;
+			};
+			auto base_ij = build_self_join_with_filter(
+				/*is_deterministic=*/true, NativeKernelId::kAddI32Checked);
+			auto dead_ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			dead_ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 10, 0, "g1", 20, 0, "g2"));
+			dead_ij->children.push_back(dead_wrap(std::move(base_ij->children[0]), 30));
+			dead_ij->children.push_back(dead_wrap(std::move(base_ij->children[1]), 31));
+			auto dead_out = cse.Optimize(std::move(dead_ij));
+			assert(dead_out != nullptr &&
+				   dead_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+		}
 
 		/* M2 positive: Throwing subplan under JOIN_INNER with provably non-empty sibling
 		 * (ungrouped aggregate has min_rows == 1) IS safe to hoist. */
