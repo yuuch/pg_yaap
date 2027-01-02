@@ -1012,92 +1012,127 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			}
 			continue;
 		}
-		TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
-			ctx, global, local, part_idx, part,
-			local.layout, local.layout_dp,
-			in, part_rows, probe_count,
-			local_flush_budget, part.local_mode != HashAggLocalMode::BYPASS_AHT, true,
-			"local hash aggregate partition");
-		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
-		for (uint16_t i = 0; i < probe_count; ++i)
+		const bool has_strings = TdcLayoutHasAnyString(local.layout);
+		const uint64_t sub_heap_cap = local_flush_budget == UINT64_MAX
+			? UINT64_MAX
+			: std::max<uint64_t>(64u * 1024u, local_flush_budget / 2u);
+		uint16_t done = 0;
+		while (done < probe_count)
 		{
-			const uint16_t row_idx = part_rows[i];
-			probe_inputs[i].row_idx = row_idx;
-			probe_inputs[i].hash = hashes[row_idx];
-		}
-
-		AggregateHashTableFindOrInsertBatch(aht,
-			tdc,
-			local.layout,
-			in,
-			probe_inputs.data(),
-			probe_count,
-			probe_results.data());
-		if (topn_filter_.enabled != 0 &&
-		    topn_filter_.group_col_idx < local.layout->column_count)
-		{
-			const uint16_t tf_slot = local.layout->columns[topn_filter_.group_col_idx].src_col_idx;
-			for (uint16_t i = 0; i < probe_count; ++i)
+			uint16_t sub_count = static_cast<uint16_t>(probe_count - done);
+			if (has_strings && sub_count > 1 && sub_heap_cap != UINT64_MAX)
 			{
-				if (probe_results[i].inserted)
-					RecordInsertedHashAggTopNKey(topn_filter_, global, local, in, tf_slot, probe_results[i].row_idx);
+				const TupleDataCollection *cur_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				const uint32_t total_req = RequiredHeapBytesForChunkRows(
+					local.layout, in, part_rows + done, sub_count);
+				const bool fits_now = cur_tdc != nullptr &&
+					static_cast<uint64_t>(YaapAtomicRead(&cur_tdc->row_count)) + sub_count <= cur_tdc->row_capacity &&
+					TupleDataCollectionHasSpaceForAppend(cur_tdc, total_req);
+				if (!fits_now && total_req > sub_heap_cap)
+				{
+					uint64_t acc_heap = 0;
+					uint16_t take = 0;
+					while (take < sub_count)
+					{
+						const uint32_t row_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+							local.layout, in, part_rows[done + take]);
+						if (take > 0 && acc_heap + row_heap > sub_heap_cap)
+							break;
+						acc_heap += row_heap;
+						++take;
+					}
+					sub_count = take;
+				}
 			}
-		}
-		if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED)
-		{
-			local.local_probe_count += probe_count;
-			for (uint16_t i = 0; i < probe_count; ++i)
-				local.local_insert_count += probe_results[i].inserted ? 1u : 0u;
-		}
-		if (AggregateHashTableShouldResize(aht, tdc))
-		{
-			ResizeAhtForTdc(ctx,
-				part.tdc_dp,
+			const uint16_t *sub_rows = part_rows + done;
+			TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
+				ctx, global, local, part_idx, part,
+				local.layout, local.layout_dp,
+				in, sub_rows, sub_count,
+				local_flush_budget, part.local_mode != HashAggLocalMode::BYPASS_AHT, true,
+				"local hash aggregate partition");
+			AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+			for (uint16_t i = 0; i < sub_count; ++i)
+			{
+				const uint16_t row_idx = sub_rows[i];
+				probe_inputs[i].row_idx = row_idx;
+				probe_inputs[i].hash = hashes[row_idx];
+			}
+
+			AggregateHashTableFindOrInsertBatch(aht,
 				tdc,
 				local.layout,
-				&part.aht_dp,
-				0,
-				part.segment_arena_dp);
-			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			if (tdc == nullptr)
-				YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing");
-		}
+				in,
+				probe_inputs.data(),
+				sub_count,
+				probe_results.data());
+			if (topn_filter_.enabled != 0 &&
+			    topn_filter_.group_col_idx < local.layout->column_count)
+			{
+				const uint16_t tf_slot = local.layout->columns[topn_filter_.group_col_idx].src_col_idx;
+				for (uint16_t i = 0; i < sub_count; ++i)
+				{
+					if (probe_results[i].inserted)
+						RecordInsertedHashAggTopNKey(topn_filter_, global, local, in, tf_slot, probe_results[i].row_idx);
+				}
+			}
+			if (local.local_aht_state == HashAggLocalSinkState::HashAggLocalAdaptiveState::UNDECIDED)
+			{
+				local.local_probe_count += sub_count;
+				for (uint16_t i = 0; i < sub_count; ++i)
+					local.local_insert_count += probe_results[i].inserted ? 1u : 0u;
+			}
+			if (AggregateHashTableShouldResize(aht, tdc))
+			{
+				ResizeAhtForTdc(ctx,
+					part.tdc_dp,
+					tdc,
+					local.layout,
+					&part.aht_dp,
+					0,
+					part.segment_arena_dp);
+				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				if (tdc == nullptr)
+					YaapThrowInternalError("pg_yaap: local hash aggregate partition TDC missing");
+			}
 
-		if (local.layout->aggregate_count > 0)
-		{
-			for (uint16_t i = 0; i < probe_count; ++i)
+			if (local.layout->aggregate_count > 0)
 			{
-				update_row_indices[i] = probe_results[i].row_idx;
-				update_canonical_rows[i] = probe_results[i].canonical_row_idx;
+				for (uint16_t i = 0; i < sub_count; ++i)
+				{
+					update_row_indices[i] = probe_results[i].row_idx;
+					update_canonical_rows[i] = probe_results[i].canonical_row_idx;
+				}
+				const uint32_t distinct = YaapAtomicRead(&tdc->row_count);
+				if (sub_count > 128 && distinct <= 64u)
+				{
+					UpdateAggregatesGatherDenseSmall(local.layout,
+						tdc->rows,
+						tdc->row_width,
+						update_canonical_rows.data(),
+						in,
+						update_row_indices.data(),
+						sub_count,
+						distinct,
+						tdc,
+						ctx.dsa,
+						ResolveBufferState(ctx));
+				}
+				else
+				{
+					UpdateAggregatesGather(local.layout,
+						tdc->rows,
+						tdc->row_width,
+						update_canonical_rows.data(),
+						in,
+						update_row_indices.data(),
+						sub_count,
+						tdc,
+						ctx.dsa,
+						ResolveBufferState(ctx));
+				}
 			}
-			const uint32_t distinct = YaapAtomicRead(&tdc->row_count);
-			if (probe_count > 128 && distinct <= 64u)
-			{
-				UpdateAggregatesGatherDenseSmall(local.layout,
-					tdc->rows,
-					tdc->row_width,
-					update_canonical_rows.data(),
-					in,
-					update_row_indices.data(),
-					probe_count,
-					distinct,
-					tdc,
-					ctx.dsa,
-					ResolveBufferState(ctx));
-			}
-			else
-			{
-				UpdateAggregatesGather(local.layout,
-					tdc->rows,
-					tdc->row_width,
-					update_canonical_rows.data(),
-					in,
-					update_row_indices.data(),
-					probe_count,
-					tdc,
-					ctx.dsa,
-					ResolveBufferState(ctx));
-			}
+			done = static_cast<uint16_t>(done + sub_count);
 		}
 	}
 

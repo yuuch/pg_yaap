@@ -787,6 +787,33 @@ TestBoundedSpinLock()
 	}
 }
 
+void
+TestZeroWidthTupleDataCollection()
+{
+	/* Regression for #365: 0-key / 0-payload hash joins legitimately build a
+	 * TupleDataCollection with row_width == 0.  Allocation must be at least
+	 * sizeof(TupleDataCollection) and Init/AppendRow/GetRow must succeed
+	 * without tripping debug assertions. */
+	const uint32_t cap = TupleDataCollectionClampRowCapacity(1024u, 0u, 0u, 1u);
+	assert(cap == 1024u);
+	const size_t alloc_bytes = TupleDataCollectionAllocSize(cap, 0u, 0u);
+	assert(alloc_bytes >= sizeof(TupleDataCollection));
+	std::vector<uint8_t> storage(alloc_bytes, 0xCCu);
+	auto *tdc = reinterpret_cast<TupleDataCollection *>(storage.data());
+	TupleDataCollectionInit(tdc, cap, 0u, kInvalidShmemPtr, 0u);
+	assert(tdc->row_width == 0u);
+	assert(tdc->row_capacity == cap);
+	assert(YaapAtomicRead(&tdc->row_count) == 0u);
+	uint8_t *row0 = nullptr;
+	uint8_t *row1 = nullptr;
+	assert(TupleDataCollectionAppendRow(tdc, &row0) == 0u);
+	assert(TupleDataCollectionAppendRow(tdc, &row1) == 1u);
+	assert(row0 == &tdc->rows[0]);
+	assert(row1 == &tdc->rows[0]);
+	assert(TupleDataCollectionGetRowConst(tdc, 1u) == &tdc->rows[0]);
+	assert(YaapAtomicRead(&tdc->row_count) == 2u);
+}
+
 }  // namespace
 
 int
@@ -800,6 +827,7 @@ main()
 	TestStandaloneBufferSpillAndAggregateHashTable();
 	TestStandaloneMemoryContextHierarchyAndFifoFree();
 	TestBoundedSpinLock();
+	TestZeroWidthTupleDataCollection();
 	std::puts("executor_infra_unit: ALL TESTS PASSED");
 	return 0;
 }

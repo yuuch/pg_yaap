@@ -3551,6 +3551,224 @@ class TestDePgificationOracleInvariant8(unittest.TestCase):
             BUG_ERROR_MISMATCH,
         )
 
+    def test_run_53165054078_oracle_classifications(self) -> None:
+        # 1. #368: unordered array_agg(sale_id) over partitioned table returns identical
+        #    element multiset in parallel partition completion order -> skip non-det.
+        sql_368 = (
+            "SELECT (SELECT pg_catalog.array_agg(sale_id) FROM rq.part_sales) AS c0, "
+            "ref_0.id AS c1 FROM rq.collation_matrix AS ref_0"
+        )
+        h_368_ok = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("{1,5,2,3,4,9}", "1")]),
+            yaap_res=SessionResult(ok=True, rows=[("{1,5,4,9,2,3}", "1")]),
+        )
+        self.assertEqual(
+            h_368_ok.evaluate_statement(
+                sql_368, analyze_sql_determinism(sql_368), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_NON_DETERMINISTIC,
+        )
+        # Negative: corrupted/missing element in unordered array_agg MUST still fail!
+        h_368_bad_elem = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("{1,5,2,3,4,9}", "1")]),
+            yaap_res=SessionResult(ok=True, rows=[("{1,5,4,9,2,999}", "1")]),
+        )
+        self.assertEqual(
+            h_368_bad_elem.evaluate_statement(
+                sql_368, analyze_sql_determinism(sql_368), recover_on_crash=False
+            ).category,
+            BUG_WRONG_RESULT,
+        )
+        # Negative: ordered array_agg(sale_id ORDER BY sale_id) MUST still fail on order mismatch!
+        sql_368_ordered = (
+            "SELECT (SELECT pg_catalog.array_agg(sale_id ORDER BY sale_id) FROM rq.part_sales) AS c0 "
+            "FROM rq.collation_matrix AS ref_0"
+        )
+        h_368_ord = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("{1,2,3}",)]),
+            yaap_res=SessionResult(ok=True, rows=[("{3,2,1}",)]),
+        )
+        self.assertEqual(
+            h_368_ord.evaluate_statement(
+                sql_368_ordered, analyze_sql_determinism(sql_368_ordered), recover_on_crash=False
+            ).category,
+            BUG_WRONG_RESULT,
+        )
+
+        # 2. #369: empty FROM subquery (`WHERE FALSE LIMIT 60`) statically empty root
+        #    short-circuits PG 42602 (`regclass('')` invalid name syntax).
+        sql_369 = (
+            "SELECT subq_1.c0 FROM ("
+            "SELECT ref_0.k AS c0 FROM rq.j_third AS ref_0 WHERE FALSE LIMIT 60"
+            ") AS subq_1 "
+            "WHERE pg_catalog.regclass(CAST((SELECT pg_catalog.min(s_c) FROM rq.collation_matrix) AS text)) IS NULL "
+            "LIMIT 39"
+        )
+        empty_root_exp = [
+            ("Planner: YAAP optimizer",),
+            ("YAAP Physical Plan:",),
+            ("LIMIT [rows=0, cols=1]",),
+            ("`- TABLE_SCAN [rows=0, cols=1, table=ref_0, filters=1]",),
+        ]
+        h_369_ok = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42602", error_msg="invalid name syntax"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=empty_root_exp,
+        )
+        self.assertEqual(
+            h_369_ok.evaluate_statement(
+                sql_369, analyze_sql_determinism(sql_369), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_UNORDERED_LIMIT,
+        )
+        # Also verify 42602 on an empty YAAP root WITHOUT unordered LIMIT hits STATUS_SKIP_EMPTY_SHORT_CIRCUIT.
+        sql_369_no_limit = (
+            "SELECT subq_1.c0 FROM ("
+            "SELECT ref_0.k AS c0 FROM rq.j_third AS ref_0 WHERE FALSE"
+            ") AS subq_1 "
+            "WHERE pg_catalog.regclass(CAST((SELECT pg_catalog.min(s_c) FROM rq.collation_matrix) AS text)) IS NULL"
+        )
+        self.assertEqual(
+            h_369_ok.evaluate_statement(
+                sql_369_no_limit,
+                analyze_sql_determinism(sql_369_no_limit),
+                recover_on_crash=False,
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+        # Negative: PG 42501 ACL bypass on empty root MUST NEVER be excused!
+        h_369_acl = self._make_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied"),
+            yaap_res=SessionResult(ok=True, rows=[]),
+            yaap_exp_rows=empty_root_exp,
+        )
+        self.assertEqual(
+            h_369_acl.evaluate_statement(
+                sql_369, analyze_sql_determinism(sql_369), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # 3. #370: pg=OK (0 rows) vs yaap=42P22 under WHERE AND (DuckDB == YAAP != PG).
+        #    (a) Minimized query has geometric `<<` inside CASE ELSE — must NOT be
+        #        misparsed as string `<` comparison guarding 42P22.
+        err_42p22_cmp = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for string comparison",
+        )
+        sql_370_min = (
+            "SELECT NULL AS c0 FROM rq.collation_matrix AS ref_0 "
+            "WHERE ref_0.s_c < ref_0.s_icu AND "
+            "CASE WHEN (SELECT pg_catalog.min(sale_ts) FROM rq.part_sales_p0) > "
+            "(SELECT ts FROM rq.type_extremes LIMIT 1) THEN NULL "
+            "ELSE CASE WHEN NULL << CAST(NULL AS point) THEN "
+            "(SELECT dt FROM rq.type_extremes LIMIT 1 OFFSET 2) ELSE CAST(NULL AS date) END END "
+            "> (SELECT sale_ts FROM rq.part_sales_p1 LIMIT 1 OFFSET 3)"
+        )
+        props_370_min = analyze_sql_determinism(sql_370_min)
+        self.assertFalse(props_370_min.has_case_branch_guarding_collation_op)
+        h_370_min = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=err_42p22_cmp,
+        )
+        self.assertEqual(
+            h_370_min.evaluate_statement(
+                sql_370_min, props_370_min, recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        #    (b) Original query has unrelated date/timestamp `>` inside NULLIF/CASE in
+        #        the sibling conjunct: runtime probe proves conjunct 1 raises 42P22 on PG
+        #        itself while conjunct 2 filters to 0 rows on PG itself.
+        sql_370_orig = (
+            "SELECT ref_0.s_icu AS c0 FROM rq.collation_matrix AS ref_0 "
+            "WHERE (CASE WHEN ref_0.id < ref_0.id THEN ref_0.s_c ELSE ref_0.s_c END < ref_0.s_icu) "
+            "AND (CAST(NULLIF(DATE '2026-01-01', CASE WHEN DATE '2026-01-01' > DATE '2026-01-02' "
+            "THEN DATE '2026-01-01' ELSE NULL END) AS date) > DATE '2099-01-01')"
+        )
+        h_370_orig = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=err_42p22_cmp,
+            pg_probe_map={
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((CASE": err_42p22_cmp,
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((CAST(NULLIF": SessionResult(ok=True, rows=[]),
+            },
+        )
+        self.assertEqual(
+            h_370_orig.evaluate_statement(
+                sql_370_orig, analyze_sql_determinism(sql_370_orig), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        #    (c) Negative: genuine broken CASE short-circuit (42P22 inside dead THEN branch)
+        #        does NOT raise 42P22 when probed on PG -> MUST still fail!
+        sql_370_broken_case = (
+            "SELECT NULL FROM rq.collation_matrix AS ref_0 "
+            "WHERE (CASE WHEN FALSE THEN ref_0.s_c < ref_0.s_icu ELSE TRUE END) "
+            "AND (ref_0.id < 0)"
+        )
+        h_370_broken = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=err_42p22_cmp,
+            pg_probe_map={
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((CASE WHEN FALSE": SessionResult(ok=True, rows=[("1",)]),
+                "SELECT 1 FROM rq.collation_matrix AS ref_0 WHERE ((ref_0.id < 0": SessionResult(ok=True, rows=[]),
+            },
+        )
+        self.assertEqual(
+            h_370_broken.evaluate_statement(
+                sql_370_broken_case,
+                analyze_sql_determinism(sql_370_broken_case),
+                recover_on_crash=False,
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
+        # 4. #372: EXISTS (... WHERE inner_pred OR outer_col !~* outer_col) — pg=OK (rows>0)
+        #    via NestLoop Semi short-circuit on row 1 vs yaap=42P22 (and DuckDB ERROR)
+        #    via vectorized DELIM SEMI HASH JOIN.
+        err_42p22_regex = SessionResult(
+            ok=False,
+            sqlstate="42P22",
+            error_msg="could not determine which collation to use for regular expression",
+        )
+        sql_372_orig = (
+            "SELECT ref_0.grp AS c0 FROM rq.collation_matrix AS ref_0 "
+            "WHERE EXISTS (SELECT 1 FROM rq.part_sales_p0 AS ref_1 "
+            "WHERE (ref_1.sale_id <= ref_1.region_id) "
+            "OR (CASE WHEN CAST(NULL AS float8) <> (SELECT pg_catalog.min(f4) FROM rq.type_matrix) "
+            "THEN ref_0.s_icu ELSE ref_0.s_icu END !~* ref_0.s_c))"
+        )
+        h_372_ok = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("g1",)]),
+            yaap_res=err_42p22_regex,
+        )
+        self.assertEqual(
+            h_372_ok.evaluate_statement(
+                sql_372_orig, analyze_sql_determinism(sql_372_orig), recover_on_crash=False
+            ).category,
+            STATUS_SKIP_EMPTY_SHORT_CIRCUIT,
+        )
+
+        #    Negative: `!~*` guarded inside a dead CASE branch under OR MUST still fail!
+        sql_372_guarded = (
+            "SELECT ref_0.grp AS c0 FROM rq.collation_matrix AS ref_0 "
+            "WHERE (ref_0.id > 0) OR (CASE WHEN FALSE THEN ref_0.s_icu !~* ref_0.s_c ELSE FALSE END)"
+        )
+        h_372_bad = self._make_harness(
+            pg_res=SessionResult(ok=True, rows=[("g1",)]),
+            yaap_res=err_42p22_regex,
+        )
+        self.assertEqual(
+            h_372_bad.evaluate_statement(
+                sql_372_guarded, analyze_sql_determinism(sql_372_guarded), recover_on_crash=False
+            ).category,
+            BUG_ERROR_MISMATCH,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

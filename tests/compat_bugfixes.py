@@ -8365,6 +8365,78 @@ ANALYZE pr355_many;
         )
     print('[PASS] sqlsmith_53124_360_explain_single_pushed_below_inner', flush=True)
 
+    # Nightly SQLsmith run 53165054078 (#365, #366, #367, #371):
+    # - #365: zero-width TupleDataCollection (0-key SINGLE hash join) must not trip
+    #   debug YAAP_ASSERT(row_width > 0).
+    # - #366 / #367: RelabelType over BoundLetExpression (CAST(NULLIF(subq_bpchar_n, NULL) AS bpchar))
+    #   must preserve unconstrained BPCHAR root output schema across LogicalPlanner::Normalize.
+    # - #371: local hash aggregate TDC grow under tight 16MB spill budget with wide TOAST
+    #   strings + LATERAL fanout must sub-batch and flush/spill instead of hitting 53200 OOM.
+    run_sql("""
+        DROP TABLE IF EXISTS ss53165_bp, ss53165_toast, ss53165_fan;
+        CREATE TABLE ss53165_bp (id int, b10 char(10), b25 char(25));
+        INSERT INTO ss53165_bp VALUES
+          (1, 'Brand#12', 'AFRICA'),
+          (2, 'Brand#34', 'AMERICA'),
+          (3, NULL, 'ASIA');
+        CREATE TABLE ss53165_toast (k int, big_txt text);
+        INSERT INTO ss53165_toast
+        SELECT g,
+               CASE WHEN g % 5 = 0 THEN NULL
+                    ELSE repeat('toast_row_' || g::text || '_', 350)
+               END
+        FROM generate_series(1, 200) AS g;
+        CREATE TABLE ss53165_fan (val int);
+        INSERT INTO ss53165_fan SELECT generate_series(1, 200);
+        ANALYZE ss53165_bp, ss53165_toast, ss53165_fan;
+    """)
+
+    assert_parity(
+        'sqlsmith_53165_365_zero_key_single_hash_join_scalar_null',
+        'SELECT (SELECT NULL) AS c0;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'sqlsmith_53165_365_zero_key_single_hash_join_avg_over_table',
+        'SELECT (SELECT pg_catalog.avg(id) FROM ss53165_bp WHERE id < 0) AS c0 '
+        'FROM ss53165_bp ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'sqlsmith_53165_366_relabel_nullif_subquery_bpchar_typmod',
+        'SELECT CAST(NULLIF((SELECT b10 FROM ss53165_bp ORDER BY id LIMIT 1), NULL) AS bpchar) AS c0;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'sqlsmith_53165_367_relabel_nullif_case_subquery_bpchar_typmod',
+        'SELECT id, CAST(NULLIF(CASE WHEN (SELECT NULL) >= NULL THEN b25 ELSE b25 END, NULL) AS bpchar) AS c1 '
+        'FROM ss53165_bp ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    spill_16mb_setup = verify_setup + "SET pg_yaap.memory_limit = '16';\n"
+    assert_parity(
+        'sqlsmith_53165_371_wide_toast_distinct_lateral_16mb_spill',
+        'SELECT DISTINCT ref_0.k, ref_0.big_txt '
+        'FROM ss53165_toast AS ref_0, '
+        '     LATERAL (SELECT ref_1.val, ref_0.big_txt AS c2 '
+        '              FROM ss53165_fan AS ref_1 '
+        '              WHERE ref_0.big_txt IS NOT NULL '
+        '              LIMIT 93) AS subq_0 '
+        'WHERE subq_0.c2 IS NOT NULL '
+        'ORDER BY ref_0.k;',
+        expect_yaap=True,
+        extra_setup=spill_16mb_setup,
+        workers_list=(1, 2, 4),
+    )
+
 
 def test_pr364_cse_eager_agg_stats_fixes():
     """PR #364 regressions: folded date+interval selectivity, CSE hoisting, and LIMIT $1 guard."""

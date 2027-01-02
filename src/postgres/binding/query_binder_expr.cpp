@@ -195,6 +195,17 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 			return std::make_unique<yaap::BoundCastExpression>(
 				std::move(expr), target, std::move(bf), false);
 		}
+		if (target.id == LogicalTypeId::BPCHAR &&
+			expr->return_type.fixed_byte_len != target.fixed_byte_len)
+		{
+			if (target.fixed_byte_len != 0)
+				return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
+			const LogicalType src = expr->return_type;
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCastReinterpret, "cast", {src}, target, core::KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(
+				std::move(expr), target, std::move(bf), false);
+		}
 		return expr;
 	}
 	return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
@@ -622,11 +633,28 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (IsPlanTimeNullBoundExpr(inner.get()) && dst.IsValid())
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
 		if (inner->return_type.SameLogicalKind(dst) &&
-			inner->return_type.physical_type == dst.physical_type)
+			inner->return_type.physical_type == dst.physical_type &&
+			inner->return_type.StoragePhysicalType() == dst.StoragePhysicalType())
 		{
-			inner->return_type = dst;
+			if (inner->return_type.ExactEquals(dst))
+				return inner;
 			if (inner->type == yaap::ExpressionType::BOUND_CONSTANT)
+			{
+				inner->return_type = dst;
 				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
+				return inner;
+			}
+			if (inner->type == yaap::ExpressionType::BOUND_LET ||
+				(dst.id == LogicalTypeId::BPCHAR &&
+				 inner->return_type.fixed_byte_len != dst.fixed_byte_len))
+			{
+				const LogicalType src = inner->return_type;
+				BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCastReinterpret, "cast", {src}, dst, core::KernelBindData::None());
+				return std::make_unique<yaap::BoundCastExpression>(
+					std::move(inner), dst, std::move(bf), false);
+			}
+			inner->return_type = dst;
 			return inner;
 		}
 		return FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);

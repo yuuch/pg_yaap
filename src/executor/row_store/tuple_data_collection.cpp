@@ -37,7 +37,9 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 	if (tdc == nullptr)
 		YaapThrowInternalError("pg_yaap: TupleDataCollectionInit called with null pointer");
 	YAAP_ASSERT(row_capacity > 0);
-	YAAP_ASSERT(row_width > 0);
+	/* Zero-width layouts (row_width == 0) are legitimate for 0-key/0-payload
+	 * joins (see TupleDataCollectionClampRowCapacity); still require 8-byte
+	 * alignment from TupleDataLayoutSeal. */
 	YAAP_ASSERT(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
 
 	std::memset(static_cast<void *>(tdc), 0, offsetof(TupleDataCollection, rows));

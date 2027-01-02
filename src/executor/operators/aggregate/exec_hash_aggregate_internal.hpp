@@ -296,6 +296,13 @@ void FlushLocalPartitionToGlobal(ExecCtx &ctx,
     HashAggLocalSinkState &local,
     uint32_t part_idx,
     uint64_t budget_bytes);
+void FlushWorkerLocalPartitionsUnderPressure(ExecCtx &ctx,
+    HashAggGlobalSinkState &global,
+    HashAggLocalSinkState &local,
+    uint32_t exclude_part_idx,
+    uint64_t target_resident,
+    uint64_t local_flush_budget,
+    bool clear_topn_on_flush);
 void FlushSegmentedLocalPartitionToSpill(ExecCtx &ctx,
     HashAggGlobalSinkState &global,
     HashAggLocalSinkState &local,

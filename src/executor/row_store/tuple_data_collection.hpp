@@ -66,9 +66,10 @@ TupleDataCollectionAllocSize(uint32_t row_capacity,
                              uint32_t row_width,
                              uint32_t heap_capacity = 0)
 {
-	return offsetof(TupleDataCollection, rows) +
-	       TupleDataCollectionRowBytes(row_capacity, row_width) +
-	       heap_capacity;
+	const size_t total = offsetof(TupleDataCollection, rows) +
+	                     TupleDataCollectionRowBytes(row_capacity, row_width) +
+	                     heap_capacity;
+	return total < sizeof(TupleDataCollection) ? sizeof(TupleDataCollection) : total;
 }
 
 void TupleDataCollectionCheckFlatAllocSize(uint32_t row_capacity,

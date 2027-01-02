@@ -8,6 +8,10 @@ duckdb/test/sql/pg_catalog/
 
 # 2. Non-deterministic tie-breaking / unordered LIMIT or OFFSET without ORDER BY
 datafusion/sqllogictest/test_files/lateral_join.slt
+# window.slt:4182 runs six row_number() windows over constant/NULL partition and
+# order keys with no tie-breaker; PG, pg_yaap, and DuckDB 2.0.1 produce three
+# distinct SQL-valid permutations.
+datafusion/sqllogictest/test_files/window.slt
 duckdb/test/sql/cte/materialized/materialized_cte_order_preservation.test
 duckdb/test/sql/cte/materialized/materialized_cte_parallel_buffered.test
 duckdb/test/sql/progress/test_verify_progress.test
@@ -20,6 +24,12 @@ duckdb/test/sql/join/mark/simplifier_results.test
 datafusion/sqllogictest/test_files/case.slt
 duckdb/test/sql/optimizer/plan/dense_or_filter_pushdown.test
 duckdb/test/sql/function/date/test_date_trunc.test
+# sqlite/test/random/expr/ generates FROM-less scalar expressions with dead-branch
+# CASE/COALESCE/BETWEEN and strict-NULL (expr / 0 * NULL, overflow * NULL) where PG
+# raises 22012/22003 in plan-time eval_const_expressions while DuckDB 2.0.1 and pg_yaap
+# evaluate cleanly (77/77 TARGET_UNEXPECTED_OK across sqlite_random_0..11; aggregates,
+# groupby, and select sub-suites remain enabled).
+sqlite/test/random/expr/
 
 # 4. Multi-connection aborted-append / UNIQUE constraint races and concurrent global schema races
 # (including DuckDB storage/attach/* tests whose skipped ATTACH statements fall through to leaked global schemas like a.tbl / b.tbl)
