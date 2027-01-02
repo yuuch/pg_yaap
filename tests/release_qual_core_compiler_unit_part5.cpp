@@ -1106,6 +1106,104 @@ TestOptimizerCorrectnessAuditFixes()
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
 		assert(out->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		assert(out->children[0]->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+
+		/* Positive cases: unfiltered INNER JOIN (TPC-DS Q23: customer[500K] JOIN store_sales[28.8M],
+		 * ss_customer_sk n_distinct=122K > 30K) and LEFT JOIN (TPC-H Q13: customer[1.5M] LEFT JOIN
+		 * orders[15M], o_custkey n_distinct=859K > 30K) still push down eager aggregation. */
+		auto run_positive_case = [&](int join_type,
+									 size_t dim_card,
+									 size_t fact_card,
+									 size_t fact_ndv,
+									 bool direct_key_filter,
+									 double key_filter_sel) {
+			struct PosStats final : yaap::StatsProvider {
+				size_t dim_card;
+				size_t fact_card;
+				size_t fact_ndv;
+				double key_filter_sel;
+				PosStats(size_t dc, size_t fc, size_t fn, double kfs)
+					: dim_card(dc), fact_card(fc), fact_ndv(fn), key_filter_sel(kfs) {}
+				bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
+				{
+					const bool is_fact = (get.table_name == "fact_pos");
+					const size_t card = is_fact ? fact_card : dim_card;
+					const size_t ndv = is_fact ? fact_ndv : dim_card;
+					out.cardinality = card;
+					for (size_t i = 0; i < get.output_names.size(); ++i)
+					{
+						yaap::ColumnStats cs{};
+						cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+						cs.base_cardinality = card;
+						cs.base_table_index = get.table_index.index;
+						cs.SetHasCatalogStats();
+						cs.distinct.distinct_count = ndv;
+						cs.base_distinct_count = ndv;
+						cs.filtered_distinct_count = ndv;
+						cs.table_name = get.table_name;
+						cs.column_name = get.output_names[i];
+						out.column_stats[i] = cs;
+					}
+					return true;
+				}
+				double EstimateComparisonSelectivity(
+					const yaap::ColumnStats &,
+					const yaap::BoundConstantExpression *,
+					const std::string &) const override
+				{
+					return key_filter_sel;
+				}
+				double EstimateCombinedSelectivity(
+					const yaap::ColumnStats &,
+					const std::vector<yaap::ColumnFilterConstraint> &) const override
+				{
+					return key_filter_sel;
+				}
+			};
+			auto dim = make_get(1, "dim_pos", 2, dim_card);
+			auto fact = make_get(2, "fact_pos", 2, fact_card);
+			if (direct_key_filter)
+			{
+				fact->filters.push_back(yaap::MakeBoundComparison(
+					"<",
+					std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+						"fact_pos", "c0", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(500, "500"))));
+			}
+			auto j = std::make_unique<yaap::LogicalComparisonJoin>(join_type);
+			j->conditions.push_back(make_native_eq(1, 0, 2, 0));
+			j->children.push_back(std::move(dim));
+			j->children.push_back(std::move(fact));
+
+			auto se = std::make_unique<yaap::BoundAggregateExpression>(
+				"sum", sum_i64, false, LogicalType::Bigint());
+			se->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+				"fact_pos", "c1", LogicalType::Integer()));
+			auto a = std::make_unique<yaap::LogicalAggregate>(yaap::TableIndex{3}, yaap::TableIndex{4});
+			a->group_names = {"g"};
+			a->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+				"dim_pos", "c1", LogicalType::Integer()));
+			a->aggregate_names = {"s"};
+			a->expressions.push_back(std::move(se));
+			a->children.push_back(std::move(j));
+
+			PosStats ps(dim_card, fact_card, fact_ndv, key_filter_sel);
+			yaap::EagerAggregation ea_pos(&ps);
+			auto res = ea_pos.Optimize(std::move(a));
+			assert(res != nullptr && res->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+			assert(res->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+			assert(res->children[0]->children[1]->type ==
+				   yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+		};
+
+		/* Q23 unfiltered INNER JOIN shape */
+		run_positive_case(yaap::JOIN_INNER, 500000ULL, 28800000ULL, 122103ULL, false, 1.0);
+		/* Q13 LEFT JOIN shape */
+		run_positive_case(yaap::JOIN_LEFT, 1500000ULL, 15000000ULL, 859459ULL, false, 1.0);
+		/* Direct range filter on agg_join_col scales FK-NDV saturation domain */
+		run_positive_case(yaap::JOIN_INNER, 15000000ULL, 60000000ULL, 392722ULL, true, 0.002);
 	}
 }
 

@@ -1525,6 +1525,100 @@ TestOptimizerAuditReviews1And2Remediation()
 			assert(cse_dead != nullptr);
 			assert(cse_dead->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
 		}
+		{
+			/* Correlated (CASE-gated) join RHS must NOT allow hoisting a throwing subplan. */
+			auto build_corr_rhs_branch = [&](size_t base_tid) {
+				auto outer_g = make_int_get(base_tid + 4, "outer_tbl", 10, /*ncols=*/1);
+				auto g = make_int_get(base_tid, "big_tbl", 5000, /*ncols=*/1);
+				g->relid = 9988u;
+				auto agg = std::make_unique<yaap::LogicalAggregate>(
+					yaap::TableIndex{base_tid + 1}, yaap::TableIndex{base_tid + 2});
+				agg->group_names = {"c0"};
+				auto div_bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kDivI32Checked, "/",
+					{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+				auto div_e = std::make_unique<yaap::BoundFunctionExpression>(
+					"/", std::move(div_bf), LogicalType::Integer());
+				div_e->children.push_back(
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(100)));
+				div_e->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{base_tid}, yaap::ProjectionIndex{0}},
+					"big_tbl", "c0", LogicalType::Integer()));
+				agg->groups.push_back(std::move(div_e));
+				agg->aggregate_names = {"cnt"};
+				agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+					"count", cnt_fn, false, LogicalType::Bigint()));
+				agg->estimated_cardinality = 100;
+				agg->children.push_back(std::move(g));
+
+				auto corr_join = std::make_unique<yaap::LogicalComparisonJoin>(
+					yaap::JOIN_SINGLE, yaap::CorrelationMode::DELIM);
+				corr_join->estimated_cardinality = 10;
+				corr_join->children.push_back(std::move(outer_g));
+				corr_join->children.push_back(std::move(agg));
+				auto proj = std::make_unique<yaap::LogicalProjection>(
+					yaap::TableIndex{base_tid + 3});
+				proj->output_names = {"c0"};
+				proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{base_tid + 1}, yaap::ProjectionIndex{0}},
+					"grp", "c0", LogicalType::Integer()));
+				proj->estimated_cardinality = 10;
+				proj->children.push_back(std::move(corr_join));
+				return proj;
+			};
+			auto u_corr = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_corr->output_names = {"c0"};
+			u_corr->output_types = {LogicalType::Integer()};
+			u_corr->children.push_back(build_corr_rhs_branch(100));
+			u_corr->children.push_back(build_corr_rhs_branch(110));
+			size_t cse_next_tid = 130;
+			yaap::CommonSubplanElimination cse(&cse_next_tid);
+			auto cse_corr = cse.Optimize(std::move(u_corr));
+			assert(cse_corr != nullptr);
+			assert(cse_corr->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+		}
+		{
+			/* Parameterized LIMIT $1 blocks hoisting throwing subplans; positive constant LIMIT 10 allows it. */
+			auto wrap_limit = [&](std::unique_ptr<yaap::LogicalOperator> ch,
+								  std::unique_ptr<yaap::Expression> lim_expr) {
+				auto lim = std::make_unique<yaap::LogicalLimit>();
+				lim->limit_count = std::move(lim_expr);
+				lim->estimated_cardinality = 10;
+				lim->children.push_back(std::move(ch));
+				return lim;
+			};
+			auto u_param_lim = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_param_lim->output_names = {"c0"};
+			u_param_lim->output_types = {LogicalType::Integer()};
+			u_param_lim->children.push_back(wrap_limit(
+				build_gated_agg_branch(100, true, false),
+				std::make_unique<yaap::BoundParamExpression>(1, 0, -1, 0, "$1", LogicalType::Bigint())));
+			u_param_lim->children.push_back(wrap_limit(
+				build_gated_agg_branch(110, true, false),
+				std::make_unique<yaap::BoundParamExpression>(1, 0, -1, 0, "$1", LogicalType::Bigint())));
+			size_t cse_next_tid = 130;
+			yaap::CommonSubplanElimination cse(&cse_next_tid);
+			auto cse_param_lim = cse.Optimize(std::move(u_param_lim));
+			assert(cse_param_lim != nullptr);
+			assert(cse_param_lim->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION);
+
+			auto u_const_lim = std::make_unique<yaap::LogicalSetOperation>(
+				yaap::TableIndex{120}, yaap::SetOperationType::UNION, /*all=*/true);
+			u_const_lim->output_names = {"c0"};
+			u_const_lim->output_types = {LogicalType::Integer()};
+			u_const_lim->children.push_back(wrap_limit(
+				build_gated_agg_branch(100, true, false),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(10, "10"))));
+			u_const_lim->children.push_back(wrap_limit(
+				build_gated_agg_branch(110, true, false),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(10, "10"))));
+			cse_next_tid = 130;
+			auto cse_const_lim = cse.Optimize(std::move(u_const_lim));
+			assert(cse_const_lim != nullptr);
+			assert(cse_const_lim->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+		}
 
 		/* (c) Out-of-scope CTE_SCAN & unbound DELIM_SCAN rejected by ValidatePhysicalPlanBindings */
 		yaap::PhysicalPlanGenerator ppg;

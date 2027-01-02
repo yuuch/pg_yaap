@@ -457,12 +457,12 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		return false;
 	if (cur == target)
 		return true;
-	if (IsSubtreeStaticallyEmpty(cur, /*check_contradictory_conjuncts=*/false))
+	if (IsSubtreeStaticallyEmpty(cur, /*check_contradictory_conjuncts=*/true))
 		return false;
 
 	auto sibling_statically_empty = [](const LogicalOperator *op) noexcept {
 		return op == nullptr ||
-			   IsSubtreeStaticallyEmpty(op, /*check_contradictory_conjuncts=*/false);
+			   IsSubtreeStaticallyEmpty(op, /*check_contradictory_conjuncts=*/true);
 	};
 
 	switch (cur->type)
@@ -473,9 +473,12 @@ PathFromLcaIsUnconditionallyExecuted(const LogicalOperator *cur,
 		case LogicalOperatorType::LOGICAL_ORDER:
 		case LogicalOperatorType::LOGICAL_WINDOW:
 		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_LIMIT:
 		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
 			return cur->children.size() == 1 &&
+				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
+		case LogicalOperatorType::LOGICAL_LIMIT:
+			return cur->children.size() == 1 &&
+				   IsLimitProvablyNonEmptyNonParam(*static_cast<const LogicalLimit *>(cur)) &&
 				   PathFromLcaIsUnconditionallyExecuted(cur->children[0].get(), target);
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto *setop = static_cast<const LogicalSetOperation *>(cur);

@@ -207,15 +207,24 @@ TryPushAggregateBelowJoin(LogicalAggregate &agg,
 		/* PostgreSQL's 30k-row ANALYZE sample can severely underestimate n_distinct on
 		 * large foreign-key tables (e.g. lineitem.l_orderkey = 392k vs orders.o_orderkey = 15M).
 		 * Mirror join_cardinality.cpp's saturation guard using Cardenas occupancy
-		 * D * (1 - exp(-m / D)) when the joined key domain is much larger. */
+		 * D * (1 - exp(-m / D)) when the joined key domain is much larger, scaled by any
+		 * direct filter selectivity already applied to agg_join_col. */
 		static constexpr size_t kPgAnalyzeSampleRows = 30000;
 		if (key_stats.HasStats() && group_key_stats.HasStats() &&
+			key_stats.distinct.distinct_count > 1 &&
 			key_stats.base_distinct_count > kPgAnalyzeSampleRows &&
 			group_key_stats.base_distinct_count > key_stats.base_distinct_count)
 		{
-			const double d = static_cast<double>(group_key_stats.base_distinct_count);
+			double d_eff = static_cast<double>(group_key_stats.base_distinct_count);
+			if (key_stats.filtered_distinct_count > 0 &&
+				key_stats.filtered_distinct_count < key_stats.base_distinct_count)
+			{
+				d_eff *= static_cast<double>(key_stats.filtered_distinct_count) /
+						 static_cast<double>(key_stats.base_distinct_count);
+			}
+			d_eff = std::max(1.0, d_eff);
 			const double m = static_cast<double>(agg_stats.cardinality);
-			const double expected = d * (1.0 - std::exp(-m / d));
+			const double expected = d_eff * (-std::expm1(-m / d_eff));
 			const size_t ref_groups = static_cast<size_t>(std::ceil(std::max(1.0, expected)));
 			est_groups = std::min(agg_stats.cardinality, std::max(est_groups, ref_groups));
 		}
