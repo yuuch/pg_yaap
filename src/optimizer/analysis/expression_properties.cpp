@@ -1835,4 +1835,62 @@ ExpressionUsesOnlyInjectiveEqualityColumns(const Expression *expr) noexcept
 	}
 }
 
+bool
+IsSafeSetopPushFilter(const Expression *expr)
+{
+	if (!expr || !IsGuaranteedNonThrowingOptimizerExpr(expr) ||
+		!IsSingleEvalSafeForDuplicateInlining(expr))
+	{
+		return false;
+	}
+	if (ExpressionUsesOnlyInjectiveEqualityColumns(expr))
+		return true;
+	if (expr->type == ExpressionType::BOUND_CONJUNCTION)
+	{
+		const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+		for (const auto &ch : conj->children)
+		{
+			if (!IsSafeSetopPushFilter(ch.get()))
+				return false;
+		}
+		return !conj->children.empty();
+	}
+	if (expr->type != ExpressionType::BOUND_FUNCTION)
+		return false;
+	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+	if (fn->winref != 0 || fn->filter_expr != nullptr ||
+		(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative()))
+	{
+		return false;
+	}
+	auto is_leaf_col_or_const = [](const Expression *op) -> bool {
+		if (!op)
+			return false;
+		if (op->type == ExpressionType::BOUND_CONSTANT)
+			return true;
+		if (op->type == ExpressionType::BOUND_COLUMN_REF)
+		{
+			const auto &lt = op->return_type;
+			if (lt.IsStringLike() && !lt.SupportsByteHashEq())
+				return false;
+			return true;
+		}
+		return false;
+	};
+	if (fn->children.size() == 1 &&
+		(fn->function_name == "is_null" || fn->function_name == "is_not_null"))
+	{
+		return is_leaf_col_or_const(fn->children[0].get());
+	}
+	if (fn->children.size() == 2 &&
+		(fn->function_name == "=" || fn->function_name == "<>" || fn->function_name == "!=" ||
+		 fn->function_name == "<" || fn->function_name == "<=" ||
+		 fn->function_name == ">" || fn->function_name == ">="))
+	{
+		return is_leaf_col_or_const(fn->children[0].get()) &&
+			   is_leaf_col_or_const(fn->children[1].get());
+	}
+	return false;
+}
+
 }  // namespace yaap

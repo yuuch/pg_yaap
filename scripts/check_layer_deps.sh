@@ -788,6 +788,12 @@ check_zero_matches \
   src/optimizer/access_path.hpp
 
 check_zero_matches \
+  "src/optimizer/ must use TableIndex + 0-based column indices (no PG rhs_typmod, target_scan_relid, or 1-based target_scan_attno)" \
+  '\b(rhs_typmod|ResolveScalarOperandTypmod|target_scan_relid|target_scan_attno)\b' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/
+
+check_zero_matches \
   "pg_yaap.numeric_mode must remain sealed at src/postgres/ bind/plan entry" \
   '(pg_yaap_numeric_mode|YAAP_NUMERIC_(STRICT|BOUNDED))' \
   --glob '*.{h,hpp,c,cpp}' \

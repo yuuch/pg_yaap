@@ -26,11 +26,13 @@ namespace pg_yaap::compiler_detail {
 inline constexpr uint32_t kInvalidDraftPipeline = UINT32_MAX;
 
 struct DraftPipeline {
-	bool                                    has_source    = false;
-	bool                                    has_sink      = false;
-	uint32_t                                draft_meta_id = UINT32_MAX;
-	uint32_t                                max_workers   = 0;
-	uint8_t                                 flags         = 0;
+	bool                                    has_source       = false;
+	bool                                    has_sink         = false;
+	bool                                    has_source_table = false;
+	uint32_t                                draft_meta_id    = UINT32_MAX;
+	uint32_t                                max_workers      = 0;
+	uint8_t                                 flags            = 0;
+	yaap::TableIndex                        source_table_index{};
 	pipeline::OpDescriptor                  source{};
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};

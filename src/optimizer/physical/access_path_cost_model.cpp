@@ -90,21 +90,6 @@ IsIndexScalarOperand(const Expression *expr) noexcept
 	return expr->type == ExpressionType::BOUND_SQL_VALUE;
 }
 
-int32_t
-ResolveScalarOperandTypmod(const Expression *expr) noexcept
-{
-	if (expr == nullptr) {
-		return -1;
-	}
-	if (expr->type == ExpressionType::BOUND_PARAM) {
-		return static_cast<const BoundParamExpression *>(expr)->typmod;
-	}
-	if (expr->type == ExpressionType::BOUND_SQL_VALUE) {
-		return static_cast<const BoundSqlValueExpression *>(expr)->typmod;
-	}
-	return -1;
-}
-
 /* Only unwrap lossless widening integer casts or identical-type reinterpret casts
  * on the indexed column side; never unwrap fixed-char-to-text or narrowing casts. */
 const BoundColumnRefExpression *
@@ -281,7 +266,6 @@ ParseFilterAtom(
 			out.strategy = OrderedStrategyForOpName(out.op_name);
 			out.pred_collation_tag = adapter.ResolveComparisonCollationTag(fn, *col, *val);
 			out.rhs_type_tag = rhs_tag;
-			out.rhs_typmod = ResolveScalarOperandTypmod(val);
 			out.args.push_back(val);
 			return out;
 		}
@@ -297,7 +281,6 @@ ParseFilterAtom(
 			bool have_common = false;
 			uint16_t common_col = 0;
 			uint32_t common_rhs_tag = 0;
-			int32_t common_typmod = -1;
 			uint32_t common_coll = 0;
 			std::vector<const Expression *> elems;
 			elems.reserve(conj.children.size());
@@ -316,7 +299,6 @@ ParseFilterAtom(
 				if (!have_common) {
 					common_col = sub.table_col_idx;
 					common_rhs_tag = sub.rhs_type_tag;
-					common_typmod = sub.rhs_typmod;
 					common_coll = sub.pred_collation_tag;
 					have_common = true;
 				} else {
@@ -341,7 +323,6 @@ ParseFilterAtom(
 			out.strategy = AccessCompareStrategy::EQUAL;
 			out.pred_collation_tag = common_coll;
 			out.rhs_type_tag = common_rhs_tag;
-			out.rhs_typmod = common_typmod;
 			out.args = std::move(elems);
 			return out;
 		}

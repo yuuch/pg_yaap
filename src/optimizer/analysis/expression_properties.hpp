@@ -101,4 +101,12 @@ bool IsSingleEvalSafeForDuplicateInlining(const Expression *expr, int depth = 0)
  */
 bool ExpressionUsesOnlyInjectiveEqualityColumns(const Expression *expr) noexcept;
 
+/*
+ * Return true when `expr` is deterministic, guaranteed non-throwing, and
+ * congruence-invariant across SQL set-operation equivalence classes (either
+ * referencing only representation-injective equality columns or applying
+ * native leaf comparisons / IS [NOT] NULL over hash/order-compatible columns).
+ */
+bool IsSafeSetopPushFilter(const Expression *expr);
+
 }  // namespace yaap

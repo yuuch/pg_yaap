@@ -5740,5 +5740,251 @@ TestPostPr375DepgifyAuditFixes()
 		for (size_t expected_ti : {10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL, 16ULL})
 			assert(defs.count(expected_ti) == 1);
 	}
+
+	/* 6. Post-PR376 de-PG-ify & set-op pushdown invariants:
+	 *    (a) Lowered EXCEPT (LogicalProjection -> LogicalDistinct -> JOIN_ANTI[null_keys_match])
+	 *        keeps representation-sensitive predicates on INTERVAL/DOUBLE above LogicalDistinct
+	 *        (never wedging them between LogicalDistinct and JOIN_ANTI), while pushing injective
+	 *        INTEGER predicates all the way into the left scan.
+	 *    (b) Lowered EXCEPT ALL (LogicalProjection -> LogicalExpandRows -> ... -> JOIN_LEFT[null_keys_match])
+	 *        keeps throwing predicates above LogicalExpandRows (repeat_count == 0 safety) and
+	 *        keeps representation-sensitive predicates above JOIN_LEFT.
+	 *    (c) PhysicalJoinRuntimeFilter and PhysicalTopNDynamicFilterSpec identify target scans
+	 *        via optimizer TableIndex + 0-based column index (with zero PG relid/attno in
+	 *        src/optimizer/), disambiguating self-joins even when both scans share relid == 0. */
+	{
+		LogicalPlanner setop_planner(nullptr, /*verify=*/true);
+		const LogicalType iv_lt = LogicalType::Interval();
+
+		/* (6a) Lowered EXCEPT on INTERVAL with outer non-leaf predicate stays above LogicalDistinct */
+		{
+			auto exc = std::make_unique<LogicalSetOperation>(
+				TableIndex{30}, SetOperationType::EXCEPT, /*all=*/false);
+			exc->output_names = {"iv"};
+			exc->output_types = {iv_lt};
+			exc->children.push_back(make_get(21, "exc_l", 1, 16, iv_lt));
+			exc->children.push_back(make_get(22, "exc_r", 1, 16, iv_lt));
+
+			BoundFunction fake_extract{};
+			fake_extract.provider = FunctionProviderKind::HOST_ADAPTER;
+			fake_extract.host_payload = {0x42};
+			fake_extract.signature.name = "extract_month_iv";
+			fake_extract.signature.arg_types = {iv_lt};
+			fake_extract.signature.return_type = LogicalType::Integer();
+			fake_extract.properties.deterministic = true;
+			fake_extract.properties.default_null_behavior = true;
+			fake_extract.properties.can_throw_on_active_row = false;
+
+			auto ext_call = std::make_unique<BoundFunctionExpression>(
+				"extract_month_iv", fake_extract, LogicalType::Integer());
+			ext_call->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{30}, ProjectionIndex{0}}, "u", "iv", iv_lt));
+			auto eq_zero = MakeBoundComparison(
+				"=", std::move(ext_call),
+				std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+
+			auto outer_flt = std::make_unique<LogicalFilter>();
+			outer_flt->expressions.push_back(std::move(eq_zero));
+			outer_flt->children.push_back(std::move(exc));
+
+			auto norm_exc = setop_planner.Normalize(std::move(outer_flt));
+			LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto opt_exc = lopt.Optimize(std::move(norm_exc));
+			assert(opt_exc != nullptr);
+
+			/* Walk down past any root projection: LogicalFilter MUST appear ABOVE LogicalDistinct,
+			 * and LogicalDistinct's direct child MUST be JOIN_ANTI (no filter wedged in between). */
+			const LogicalOperator *cur = opt_exc.get();
+			bool saw_filter_above_distinct = false;
+			const LogicalDistinct *found_distinct = nullptr;
+			while (cur != nullptr && cur->children.size() == 1)
+			{
+				if (cur->type == LogicalOperatorType::LOGICAL_FILTER)
+					saw_filter_above_distinct = true;
+				if (cur->type == LogicalOperatorType::LOGICAL_DISTINCT)
+				{
+					found_distinct = static_cast<const LogicalDistinct *>(cur);
+					break;
+				}
+				cur = cur->children[0].get();
+			}
+			assert(found_distinct != nullptr);
+			assert(saw_filter_above_distinct);
+			assert(found_distinct->children.size() == 1 &&
+			       found_distinct->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		}
+
+		/* (6b) Lowered EXCEPT ALL holds throwing filter above LogicalExpandRows, and holds
+		 *      representation-sensitive filter above JOIN_LEFT[null_keys_match]. */
+		{
+			BoundFunction div_i32 = freg.MakeNativeBoundFunction(
+				NativeKernelId::kDivI32Checked, "/",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+
+			auto exc_all = std::make_unique<LogicalSetOperation>(
+				TableIndex{40}, SetOperationType::EXCEPT, /*all=*/true);
+			exc_all->output_names = {"k"};
+			exc_all->output_types = {LogicalType::Integer()};
+			exc_all->children.push_back(make_get(31, "exca_l", 1, 16, LogicalType::Integer()));
+			exc_all->children.push_back(make_get(32, "exca_r", 1, 16, LogicalType::Integer()));
+
+			auto div_call = std::make_unique<BoundFunctionExpression>(
+				"/", div_i32, LogicalType::Integer());
+			div_call->children.push_back(
+				std::make_unique<BoundConstantExpression>(Value::Integer(100)));
+			div_call->children.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{40}, ProjectionIndex{0}},
+				"u", "k", LogicalType::Integer()));
+			auto gt_zero = MakeBoundComparison(
+				">", std::move(div_call),
+				std::make_unique<BoundConstantExpression>(Value::Integer(0)));
+
+			auto outer_flt = std::make_unique<LogicalFilter>();
+			outer_flt->expressions.push_back(std::move(gt_zero));
+			outer_flt->children.push_back(std::move(exc_all));
+
+			auto norm_exca = setop_planner.Normalize(std::move(outer_flt));
+			LogicalOptimizer lopt(nullptr, nullptr, 0, /*verify_plan=*/true);
+			auto opt_exca = lopt.Optimize(std::move(norm_exca));
+			assert(opt_exca != nullptr);
+
+			const LogicalOperator *cur = opt_exca.get();
+			bool saw_filter_above_expand = false;
+			bool found_expand = false;
+			while (cur != nullptr && cur->children.size() == 1)
+			{
+				if (cur->type == LogicalOperatorType::LOGICAL_FILTER)
+					saw_filter_above_expand = true;
+				if (cur->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS)
+				{
+					found_expand = true;
+					break;
+				}
+				cur = cur->children[0].get();
+			}
+			assert(found_expand && saw_filter_above_expand);
+		}
+
+		/* (6c) Self-join with identical relid == 0 attaches runtime filter and TopN dynamic
+		 *      filter strictly to the probe scan's TableIndex with 0-based col_idx -> 1-based attno. */
+		{
+			auto make_zero_relid_get = [](size_t tid, const char *name, size_t card) {
+				auto g = std::make_unique<LogicalGet>(TableIndex{tid}, /*relid=*/0u, name);
+				g->SetBaseCardinality(card);
+				g->estimated_cardinality = card;
+				g->output_names = {"c0", "c1"};
+				g->output_types = {
+					ColumnTypeInfo{LogicalType::Integer()},
+					ColumnTypeInfo{LogicalType::Bigint()}};
+				g->projected_columns = {ProjectionIndex{0}, ProjectionIndex{1}};
+				return g;
+			};
+
+			auto probe_get = make_zero_relid_get(1, "self_probe", 50000);
+			auto build_get = make_zero_relid_get(2, "self_build", 16);
+			auto join_op = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+			join_op->conditions.push_back(MakeBoundComparison(
+				"=",
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{1}},
+					"self_probe", "c1", LogicalType::Bigint()),
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{2}, ProjectionIndex{1}},
+					"self_build", "c1", LogicalType::Bigint())));
+			join_op->estimated_cardinality = 500;
+			join_op->children.push_back(std::move(probe_get));
+			join_op->children.push_back(std::move(build_get));
+
+			auto ord = std::make_unique<LogicalOrder>();
+			ord->orders.push_back(OrderByNode{
+				std::make_unique<BoundColumnRefExpression>(
+					ColumnBinding{TableIndex{1}, ProjectionIndex{1}},
+					"self_probe", "c1", LogicalType::Bigint()),
+				/*ascending=*/true,
+				/*nulls_first=*/false});
+			ord->estimated_cardinality = 500;
+			ord->children.push_back(std::move(join_op));
+
+			auto lim = std::make_unique<LogicalLimit>();
+			lim->limit_count = std::make_unique<BoundConstantExpression>(Value::Bigint(5));
+			lim->estimated_cardinality = 5;
+			lim->children.push_back(std::move(ord));
+
+			auto proj = std::make_unique<LogicalProjection>(TableIndex{3});
+			proj->output_names = {"k"};
+			proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+				ColumnBinding{TableIndex{1}, ProjectionIndex{1}},
+				"self_probe", "c1", LogicalType::Bigint()));
+			proj->estimated_cardinality = 5;
+			proj->children.push_back(std::move(lim));
+
+			PhysicalPlanner phys_planner;
+			pg_yaap::OptimizerPlanBundle bundle{};
+			bundle.physical_plan = phys_planner.CreatePlan(
+				std::move(proj),
+				/*access_path_provider=*/nullptr,
+				core::TypeRegistry{},
+				/*verify_plan=*/true,
+				/*enable_join_runtime_filters=*/true);
+			assert(bundle.physical_plan.root != nullptr);
+
+			/* Find PhysicalTopN and PhysicalHashJoin in physical plan */
+			const PhysicalTopN *found_topn = nullptr;
+			const PhysicalHashJoin *found_hj = nullptr;
+			auto walk_phys = [&](auto &self, const PhysicalOperator *op) -> void {
+				if (!op)
+					return;
+				if (op->type == PhysicalOperatorType::TOP_N)
+					found_topn = static_cast<const PhysicalTopN *>(op);
+				if (op->type == PhysicalOperatorType::HASH_JOIN)
+					found_hj = static_cast<const PhysicalHashJoin *>(op);
+				for (const auto &ch : op->children)
+					self(self, ch.get());
+			};
+			walk_phys(walk_phys, bundle.physical_plan.root.get());
+			assert(found_topn != nullptr && found_hj != nullptr);
+			assert(found_hj->runtime_filters.size() == 1);
+			assert(found_hj->runtime_filters[0].has_target_scan);
+			assert(found_hj->runtime_filters[0].target_scan_table_index == TableIndex{1});
+			assert(found_hj->runtime_filters[0].target_scan_col_idx == 1u);
+
+			assert(found_topn->dynamic_filter.kind == PhysicalTopNDynamicFilterKind::SCAN_BOUND);
+			assert(found_topn->dynamic_filter.has_scan_pushdown);
+			assert(found_topn->dynamic_filter.target_scan_table_index == TableIndex{1});
+			assert(found_topn->dynamic_filter.target_scan_col_idx == 1u);
+
+			std::vector<core::RuntimeParamSpec> param_specs;
+			std::string fail_reason;
+			auto frozen = pg_yaap::CompileOptimizerPlan(
+				bundle, nullptr, param_specs, &fail_reason);
+			assert(!frozen.empty());
+			pg_yaap::VerifyCompiledPlanInvariants(frozen, /*expected_output_cols=*/1);
+
+			const auto *hdr = frozen.Header<pg_yaap::pipeline::CompiledPlanHeader>();
+			const auto *stages = hdr->stages.Resolve(hdr, hdr->total_bytes);
+			size_t seq_scans_with_rf = 0;
+			size_t seq_scans_without_rf = 0;
+			for (uint32_t s = 0; s < hdr->num_stages; ++s)
+			{
+				if (stages[s].kind != pg_yaap::pipeline::OpKind::SEQ_SCAN)
+					continue;
+				const auto &ss = stages[s].body.seq_scan;
+				if (ss.n_runtime_filters > 0)
+				{
+					assert(ss.n_runtime_filters == 1);
+					assert(ss.runtime_filters[0].attno == 2u);
+					assert(ss.topn_filter.enabled == 1u);
+					assert(ss.topn_filter.attno == 2u);
+					++seq_scans_with_rf;
+				}
+				else
+				{
+					assert(ss.topn_filter.enabled == 0u);
+					++seq_scans_without_rf;
+				}
+			}
+			assert(seq_scans_with_rf == 1 && seq_scans_without_rf == 1);
+		}
+	}
 }
 

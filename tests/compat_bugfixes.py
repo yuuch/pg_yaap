@@ -8736,6 +8736,38 @@ def test_post_pr375_depgify_audit_fixes():
         extra_setup=verify_setup,
         workers_list=(1, 2),
     )
+    assert_parity(
+        'depg375_setop_except_all_interval_repr_safety',
+        'SELECT count(*) FROM ('
+        '  SELECT iv FROM depg375_repr1 EXCEPT ALL SELECT iv FROM depg375_repr2'
+        ') u WHERE extract(month from iv) = 0;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'depg375_setop_except_all_throwing_filter_zero_repeat_safety',
+        'SELECT k FROM ('
+        '  SELECT k FROM depg375_a WHERE id <= 60 '
+        '  EXCEPT ALL '
+        '  SELECT k FROM depg375_b WHERE k = 0'
+        ') u WHERE (100 / k) > 2 ORDER BY k LIMIT 10;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'depg375_self_join_table_index_runtime_and_topn_filter',
+        'SELECT a1.id, a1.k, a2.s '
+        'FROM depg375_a a1 '
+        'INNER JOIN depg375_a a2 ON a1.k = a2.id '
+        'WHERE a2.id <= 12 '
+        'ORDER BY a1.id ASC '
+        'LIMIT 8;',
+        expect_yaap=True,
+        extra_setup=verify_setup,
+        workers_list=(1, 2),
+    )
 
 
 if __name__ == '__main__':

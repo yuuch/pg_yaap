@@ -707,6 +707,11 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 	}
 
 	out.pipeline_id = lctx.builder->EmitLeafSource(scan_desc);
+	{
+		DraftPipeline &scan_pipe = lctx.builder->Pipeline(out.pipeline_id);
+		scan_pipe.has_source_table = true;
+		scan_pipe.source_table_index = scan.table_index;
+	}
 	out.cols = std::move(visible_cols);
 	out.schema = std::move(visible_schema);
 	out.outputs.clear();

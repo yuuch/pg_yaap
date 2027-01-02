@@ -83,8 +83,9 @@ struct PhysicalJoinRuntimeFilter {
     uint16_t plan_filter_id = 0;
     ColumnBinding probe_key_binding{};
     ColumnBinding build_key_binding{};
-    uint32_t target_scan_relid = 0;
-    uint16_t target_scan_attno = 0;
+    TableIndex target_scan_table_index{};
+    uint16_t target_scan_col_idx = 0;
+    bool has_target_scan = false;
     core::PhysicalType storage_phys = core::PhysicalType::INVALID;
     uint64_t estimated_build_rows = 0;
 };
@@ -103,8 +104,8 @@ enum class PhysicalTopNDynamicFilterKind : uint8_t {
 
 struct PhysicalTopNDynamicFilterSpec {
     PhysicalTopNDynamicFilterKind kind = PhysicalTopNDynamicFilterKind::NONE;
-    uint32_t target_scan_relid = 0;
-    uint16_t target_scan_attno = 0;
+    TableIndex target_scan_table_index{};
+    uint16_t target_scan_col_idx = 0;
     uint16_t target_group_col_idx = 0;
     core::PhysicalType lead_bank = core::PhysicalType::INVALID;
     bool has_scan_pushdown = false;

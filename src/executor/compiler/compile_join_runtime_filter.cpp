@@ -30,6 +30,7 @@ AttachHashJoinRuntimeFilters(
 
 	DraftPipeline &probe_pipe = lctx.builder->Pipeline(probe_pid);
 	bool probe_pipe_safe = probe_pipe.has_source &&
+		probe_pipe.has_source_table &&
 		(probe_pipe.source.kind == pipeline::OpKind::SEQ_SCAN ||
 		 probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN ||
 		 probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
@@ -76,7 +77,9 @@ AttachHashJoinRuntimeFilters(
 		if (hj_desc.body.hash_join.n_runtime_filters >= pg_yaap::pipeline::MAX_HASH_JOIN_RUNTIME_FILTERS ||
 		    src_n_rfs >= pg_yaap::pipeline::MAX_SEQ_SCAN_RUNTIME_FILTERS)
 			break;
-		if (src_relid != planned_rf.target_scan_relid || planned_rf.target_scan_attno == 0)
+		if (!planned_rf.has_target_scan ||
+		    probe_pipe.source_table_index != planned_rf.target_scan_table_index ||
+		    planned_rf.target_scan_col_idx >= std::numeric_limits<uint16_t>::max())
 			continue;
 
 		size_t matched_key_idx = std::numeric_limits<size_t>::max();
@@ -118,7 +121,7 @@ AttachHashJoinRuntimeFilters(
 
 		pg_yaap::pipeline::SeqScanRuntimeFilterSpec desc{};
 		desc.filter_id = rf_id;
-		desc.attno = planned_rf.target_scan_attno;
+		desc.attno = static_cast<uint16_t>(planned_rf.target_scan_col_idx + 1u);
 		desc.storage_phys = planned_rf.storage_phys;
 		src_rfs[src_n_rfs++] = desc;
 		const uint8_t hj_rf_idx = hj_desc.body.hash_join.n_runtime_filters++;

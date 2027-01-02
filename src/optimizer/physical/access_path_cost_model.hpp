@@ -81,7 +81,6 @@ struct AccessAtomPredicate {
 	AccessCompareStrategy           strategy = AccessCompareStrategy::INVALID;
 	uint32_t                        pred_collation_tag = 0;
 	uint32_t                        rhs_type_tag = 0;
-	int32_t                         rhs_typmod = -1;
 	std::vector<const Expression *> args;
 };
 

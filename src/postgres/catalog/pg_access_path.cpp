@@ -410,7 +410,15 @@ public:
 		host_binding->collation_oid = static_cast<uint32_t>(opm.collation);
 		host_binding->op_func_oid = static_cast<uint32_t>(opfunc);
 		host_binding->rhs_type_oid = static_cast<uint32_t>(rhs_type_oid);
-		host_binding->rhs_typmod = atom.rhs_typmod;
+		int32_t rhs_typmod = -1;
+		if (!atom.args.empty() && atom.args[0] != nullptr)
+		{
+			if (atom.args[0]->type == yaap::ExpressionType::BOUND_PARAM)
+				rhs_typmod = static_cast<const yaap::BoundParamExpression *>(atom.args[0])->typmod;
+			else if (atom.args[0]->type == yaap::ExpressionType::BOUND_SQL_VALUE)
+				rhs_typmod = static_cast<const yaap::BoundSqlValueExpression *>(atom.args[0])->typmod;
+		}
+		host_binding->rhs_typmod = rhs_typmod;
 		host_binding->rhs_typlen = rhs_typlen;
 		host_binding->rhs_typbyval = rhs_typbyval;
 		host_binding->rhs_typalign = rhs_typalign;
