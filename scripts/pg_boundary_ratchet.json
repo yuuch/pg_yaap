@@ -72,7 +72,6 @@
         "void(*trace_log) (const char *msg) noexcept = nullptr",
         "ColumnCodecSpec(*build_column_codec_spec) (const yaap::core::LogicalType &type, const yaap::core::TypeRegistry &reg) noexcept = nullptr",
         "uint32_t(*element_oid_for_array_oid) (uint32_t array_oid) = nullptr",
-        "yaap::core::LogicalType(*bind_logical_type_fallback) (uint32_t type_oid, int32_t typmod, yaap::core::PhysicalType storage_phys, bool is_single_byte_char, bool is_decimal) noexcept = nullptr",
         "bool(*unpack_index_key_binding) (const void *host_key_binding, HostIndexKeyBindingInfo &out_info) noexcept = nullptr",
         "bool(*encode_index_key_const) (const yaap::core::Value &val, uint32_t rhs_type_oid, int32_t rhs_typmod, int16_t typlen, bool typbyval, const yaap::core::TypeRegistry &reg, bool &out_isnull, uint64_t &out_inline_datum, yaap::core::CoreHostVector<uint8_t> &out_raw_bytes) = nullptr",
         "int(*compare_text_collation) (const char *a, uint32_t alen, const char *b, uint32_t blen, uint32_t collation_oid) = nullptr",

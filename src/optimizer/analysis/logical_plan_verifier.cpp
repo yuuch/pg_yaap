@@ -354,6 +354,15 @@ VerifyExpression(const Expression *expr,
 			}
 			VerifyExpression(let->body.get(), let_avail, outer_avail, ctx, op_label,
 							 allow_aggregate, /*required=*/true, nullptr);
+			if (ctx.opts.check_types && let->body != nullptr &&
+				let->return_type.IsValid() && let->body->return_type.IsValid() &&
+				!let->return_type.ExactEquals(let->body->return_type))
+			{
+				ThrowInvariant(
+					ctx.stage_name,
+					std::string("BoundLetExpression return_type does not match body return_type in ") +
+						op_label);
+			}
 			return;
 		}
 		default:

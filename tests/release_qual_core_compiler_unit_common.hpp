@@ -47,6 +47,7 @@
 #include "optimizer/physical/access_path_cost_model.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/expression_rewriter.hpp"
+#include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
@@ -190,5 +191,6 @@ void TestSqlsmithRun52790298479Remediation();
 void TestPr323ThinQueryBinderReviewFixes();
 void TestPostBatch4ReviewRemediation();
 void TestDepgifyBatch5ThinBinderAndOptimizerLowering();
+void TestPostPr375DepgifyAuditFixes();
 
 #endif  // RELEASE_QUAL_CORE_COMPILER_UNIT_COMMON_HPP

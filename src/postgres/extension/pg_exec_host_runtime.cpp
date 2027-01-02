@@ -20,6 +20,7 @@ extern "C" {
 #include "utils/wait_event.h"
 }
 
+#include "common/dsa_allocation.hpp"
 #include "common/exec_host_runtime.hpp"
 #include "common/yaap_atomics.hpp"
 #include "pg_exec_host_runtime.hpp"
@@ -200,15 +201,32 @@ ToPgDsaFlags(uint32_t flags) noexcept
 	return pg_flags;
 }
 
+/* PostgreSQL's dsa.c::make_new_segment() odd-sized segment branch allocates
+ * pagemap space for `usable_pages` entries instead of `metadata_pages + usable_pages`
+ * entries. Whenever `metadata_pages * sizeof(dsa_pointer)` exceeds the 4 KiB
+ * page-rounding slack of `metadata_bytes`, the tail of pagemap[] overlaps the
+ * first usable data page and corrupts dsa_free(). Enforce 2 MiB safe rounding
+ * and the 700 MiB odd-segment upper bound directly at the PG DSA boundary. */
 ::pg_yaap::YaapShmemPtr
 PgShmemAlloc(::pg_yaap::YaapShmemArea *area, size_t bytes, uint32_t flags)
 {
+	const size_t safe_bytes = ::pg_yaap::YaapDsaSafeAllocBytes(bytes);
+	if (safe_bytes > ::pg_yaap::kYaapMaxSafeDsaOddSegmentBytes)
+	{
+		if ((flags & ::pg_yaap::kShmemAllocNoOom) != 0)
+			return ::pg_yaap::kInvalidShmemPtr;
+		::pg_yaap::YaapThrowError(
+			::pg_yaap::YaapSqlState::kProgramLimitExceeded,
+			"pg_yaap: single DSA allocation (%zu bytes) exceeds safe odd-segment pagemap limit (%zu bytes)",
+			safe_bytes,
+			::pg_yaap::kYaapMaxSafeDsaOddSegmentBytes);
+	}
 	int pg_flags = ToPgDsaFlags(flags);
-	if (!AllocSizeIsValid(bytes))
+	if (!AllocSizeIsValid(safe_bytes))
 		pg_flags |= DSA_ALLOC_HUGE;
 	return InvokePgKernelCall([&]() -> ::pg_yaap::YaapShmemPtr {
 		return static_cast<::pg_yaap::YaapShmemPtr>(
-			dsa_allocate_extended(area, bytes, pg_flags));
+			dsa_allocate_extended(area, safe_bytes, pg_flags));
 	});
 }
 

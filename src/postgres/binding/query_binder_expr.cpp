@@ -166,6 +166,14 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 	if (!expr->return_type.IsValid() ||
 		expr->return_type.id == LogicalTypeId::UNTYPED_NULL)
 	{
+		if (expr->type == yaap::ExpressionType::BOUND_LET)
+		{
+			auto *let = static_cast<yaap::BoundLetExpression *>(expr.get());
+			if (let->body)
+				let->body = CastOrAdoptType(std::move(let->body), target, reg);
+			expr->return_type = let->body ? let->body->return_type : target;
+			return expr;
+		}
 		expr->return_type = target;
 		if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
 			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
@@ -296,6 +304,11 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 		 static_cast<const yaap::BoundConstantExpression *>(args[2].get())->val.IsNull());
 	if (!a2.IsValid() || a2.id == LogicalTypeId::UNTYPED_NULL || a2_is_null_const)
 	{
+		if (args[2]->type == yaap::ExpressionType::BOUND_LET)
+		{
+			args[2] = CastOrAdoptType(std::move(args[2]), a0, reg);
+			return;
+		}
 		args[2]->return_type = a0;
 		if (args[2]->type == yaap::ExpressionType::BOUND_CONSTANT)
 			static_cast<yaap::BoundConstantExpression *>(args[2].get())->val = core::Value::Null(a0);
@@ -530,7 +543,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		return bool_expr;
 	}
 
-
 	if (IsA(pg_expr, NullTest))
 	{
 		NullTest *test = reinterpret_cast<NullTest *>(pg_expr);
@@ -601,27 +613,23 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 	}
 
-
 	if (IsA(pg_expr, RelabelType))
 	{
 		RelabelType *relabel = reinterpret_cast<RelabelType *>(pg_expr);
 		auto inner = BindExpression(reinterpret_cast<::Node *>(relabel->arg));
 		if (!inner)
 			return nullptr;
-		const LogicalType dst = TypeBinder::BindType(
+		LogicalType dst = TypeBinder::BindType(
 			static_cast<uint32_t>(relabel->resulttype),
 			relabel->resulttypmod,
 			static_cast<uint32_t>(relabel->resultcollid),
 			type_registry_).logical_type;
+		if (!inner->return_type.IsSingleByteChar() && dst.IsSingleByteChar())
+			dst.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		/*
-		 * A RelabelType is a no-op on the value.  The parser wraps every domain
-		 * column passed where its base type is expected in one, so a domain over
-		 * NUMERIC(p,s) arrives as DECIMAL(p,s) relabelled to the unconstrained
-		 * NUMERIC.  PostgreSQL keeps the value's digits, so keep the operand's
-		 * own type and let the column behave exactly like a plain NUMERIC(p,s)
-		 * column: retagging it as DECIMAL(18,3) used to reinterpret the scaled
-		 * integer at another scale (values off by a power of ten), and rescaling
-		 * would round away digits beyond scale 3.
+		 * RelabelType is a no-op on the value. Domains over NUMERIC(p,s) arrive as
+		 * DECIMAL(p,s) relabelled to unconstrained NUMERIC; keep the operand's own
+		 * type so scaled integers are never reinterpreted at scale 3 or rounded.
 		 */
 		if ((inner->return_type.id == LogicalTypeId::DECIMAL &&
 			 (dst.id == LogicalTypeId::DECIMAL ||
@@ -685,11 +693,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(ctd->arg));
 		if (!inner)
 			return nullptr;
-		const LogicalType dst = TypeBinder::BindType(
+		LogicalType dst = TypeBinder::BindType(
 			static_cast<uint32_t>(ctd->resulttype),
 			ctd->resulttypmod,
 			static_cast<uint32_t>(ctd->resultcollid),
 			type_registry_).logical_type;
+		if (!inner->return_type.IsSingleByteChar() && dst.IsSingleByteChar())
+			dst.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		if ((inner->return_type.id == LogicalTypeId::DECIMAL ||
 			 inner->return_type.id == LogicalTypeId::VARNUMERIC) &&
 			ctd->resulttypmod < VARHDRSZ &&
@@ -704,7 +714,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(collate->arg));
 		if (!inner)
 			return nullptr;
-		const LogicalType dst = TypeBinder::BindType(
+		LogicalType dst = TypeBinder::BindType(
 			static_cast<uint32_t>(SafeExprType(pg_expr)),
 			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(collate->collOid),
@@ -712,6 +722,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (inner->return_type.id == dst.id &&
 			inner->return_type.physical_type == dst.physical_type)
 		{
+			if (!inner->return_type.IsSingleByteChar() && dst.IsSingleByteChar())
+				dst.flags &= ~yaap::core::kFlagBpcharSingleByte;
+			if (inner->return_type.ExactEquals(dst))
+				return inner;
+			if (inner->return_type.StoragePhysicalType() != dst.StoragePhysicalType())
+				return FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
+			if (inner->type == yaap::ExpressionType::BOUND_LET)
+			{
+				const LogicalType src = inner->return_type;
+				BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCastReinterpret, "cast", {src}, dst, core::KernelBindData::None());
+				return std::make_unique<yaap::BoundCastExpression>(
+					std::move(inner), dst, std::move(bf), false);
+			}
 			inner->return_type = dst;
 			if (inner->type == yaap::ExpressionType::BOUND_CONSTANT)
 				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
@@ -748,9 +772,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (raw_children.size() == 1)
 			return CastOrAdoptType(std::move(raw_children[0]), ret_lt, type_registry_);
 
-		std::vector<LogicalTypeId> arg_ids;
 		std::vector<std::unique_ptr<yaap::Expression>> children;
-		arg_ids.reserve(raw_children.size());
 		std::vector<LogicalType> arg_lts;
 		arg_lts.reserve(raw_children.size());
 		children.reserve(raw_children.size());

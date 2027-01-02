@@ -414,7 +414,9 @@ FilterPushdown::PushIntoSetOperation(std::unique_ptr<LogicalOperator> filter_pla
 	{
 		std::set<size_t> referenced_tables;
 		CollectReferencedTables(expression.get(), referenced_tables);
-		if (!referenced_tables.empty() && IsSubset(referenced_tables, setop_table))
+		if (!referenced_tables.empty() &&
+			IsSubset(referenced_tables, setop_table) &&
+			IsNonVolatileScalarProjectionExpr(expression.get()))
 			push_filters.push_back(std::move(expression));
 		else
 			keep_filters.push_back(std::move(expression));
@@ -554,7 +556,12 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 
 		std::set<BindingKey> distinct_bindings;
 		bool check_distinct_keys = false;
-		if (wrapper_plan->type == LogicalOperatorType::LOGICAL_DISTINCT)
+		const bool is_distinct =
+			(wrapper_plan->type == LogicalOperatorType::LOGICAL_DISTINCT);
+		const bool is_expand_rows =
+			(wrapper_plan->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS);
+		bool is_setop_distinct = false;
+		if (is_distinct)
 		{
 			const auto &distinct = static_cast<const LogicalDistinct &>(*wrapper_plan);
 			if (!distinct.expressions.empty())
@@ -567,6 +574,24 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 						distinct_bindings.insert(ToBindingKey(
 							static_cast<const BoundColumnRefExpression *>(de.get())->binding));
 					}
+				}
+			}
+			const LogicalOperator *under_distinct = wrapper_plan->children[0].get();
+			while (under_distinct != nullptr &&
+				   under_distinct->type == LogicalOperatorType::LOGICAL_FILTER &&
+				   under_distinct->children.size() == 1)
+			{
+				under_distinct = under_distinct->children[0].get();
+			}
+			if (under_distinct != nullptr &&
+				under_distinct->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+			{
+				const auto &uj = static_cast<const LogicalComparisonJoin &>(*under_distinct);
+				if (!uj.IsCorrelated() &&
+					uj.null_keys_match &&
+					(uj.join_type == JOIN_ANTI || uj.join_type == JOIN_SEMI))
+				{
+					is_setop_distinct = true;
 				}
 			}
 		}
@@ -588,8 +613,15 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 		{
 			std::set<size_t> referenced_tables;
 			CollectReferencedTables(expression.get(), referenced_tables);
-			const bool distinct_ok = !check_distinct_keys || cols_in_distinct(expression.get());
-			if (distinct_ok && !referenced_tables.empty() &&
+			const bool distinct_ok =
+				(!check_distinct_keys || cols_in_distinct(expression.get())) &&
+				(!is_distinct || IsNonVolatileScalarProjectionExpr(expression.get())) &&
+				(!is_setop_distinct || IsSafeSetopPushFilter(expression.get()));
+			const bool expand_ok =
+				!is_expand_rows ||
+				(IsGuaranteedNonThrowingOptimizerExpr(expression.get()) &&
+				 IsSingleEvalSafeForDuplicateInlining(expression.get()));
+			if (distinct_ok && expand_ok && !referenced_tables.empty() &&
 				IsSubset(referenced_tables, child_tables))
 			{
 				push_filters.push_back(std::move(expression));

@@ -535,4 +535,113 @@ SameLogicalGetFilters(const LogicalGet &a, const LogicalGet &b)
 	return fa == fb;
 }
 
+std::unique_ptr<Expression>
+CloneSemanticKeyExpression(const Expression *expr)
+{
+	if (expr == nullptr)
+		return nullptr;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_SUBQUERY:
+		{
+			const auto *sub = static_cast<const BoundSubqueryExpression *>(expr);
+			auto copy = std::make_unique<BoundSubqueryExpression>(sub->subquery_kind);
+			copy->return_type = sub->return_type;
+			copy->subplan_semantic_key = sub->subplan_semantic_key;
+			copy->inner_output_bindings = sub->inner_output_bindings;
+			if (sub->empty_array_const != nullptr)
+				copy->empty_array_const = sub->empty_array_const->Clone();
+			copy->children.reserve(sub->children.size());
+			for (const auto &ch : sub->children)
+				copy->children.push_back(CloneSemanticKeyExpression(ch.get()));
+			return copy;
+		}
+		case ExpressionType::BOUND_LET:
+		{
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			std::vector<std::unique_ptr<Expression>> bindings_copy;
+			bindings_copy.reserve(let->bindings.size());
+			for (const auto &b : let->bindings)
+				bindings_copy.push_back(CloneSemanticKeyExpression(b.get()));
+			return std::make_unique<BoundLetExpression>(
+				let->let_table_index,
+				std::move(bindings_copy),
+				CloneSemanticKeyExpression(let->body.get()),
+				let->return_type);
+		}
+		case ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			auto copy = fn->CloneHeader();
+			copy->children.reserve(fn->children.size());
+			for (const auto &ch : fn->children)
+				copy->children.push_back(CloneSemanticKeyExpression(ch.get()));
+			if (fn->filter_expr)
+				copy->filter_expr = CloneSemanticKeyExpression(fn->filter_expr.get());
+			return copy;
+		}
+		case ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			auto copy = agg->CloneHeader();
+			copy->children.reserve(agg->children.size());
+			for (const auto &ch : agg->children)
+				copy->children.push_back(CloneSemanticKeyExpression(ch.get()));
+			if (agg->filter_expr)
+				copy->filter_expr = CloneSemanticKeyExpression(agg->filter_expr.get());
+			copy->order_by.reserve(agg->order_by.size());
+			for (const auto &ok : agg->order_by)
+			{
+				copy->order_by.push_back(AggregateOrderKey{
+					CloneSemanticKeyExpression(ok.expr.get()),
+					ok.ascending,
+					ok.nulls_first,
+					ok.collation_tag,
+					ok.byte_orderable});
+			}
+			copy->direct_args.reserve(agg->direct_args.size());
+			for (const auto &da : agg->direct_args)
+				copy->direct_args.push_back(CloneSemanticKeyExpression(da.get()));
+			return copy;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			auto copy = std::make_unique<BoundConjunctionExpression>(conj->conjunction_kind);
+			copy->return_type = conj->return_type;
+			copy->children.reserve(conj->children.size());
+			for (const auto &ch : conj->children)
+				copy->children.push_back(CloneSemanticKeyExpression(ch.get()));
+			return copy;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			auto copy = std::make_unique<BoundCaseExpression>(c->return_type);
+			copy->case_checks.reserve(c->case_checks.size());
+			for (const auto &chk : c->case_checks)
+			{
+				CaseCheck cc;
+				cc.when_expr = CloneSemanticKeyExpression(chk.when_expr.get());
+				cc.then_expr = CloneSemanticKeyExpression(chk.then_expr.get());
+				copy->case_checks.push_back(std::move(cc));
+			}
+			if (c->else_expr)
+				copy->else_expr = CloneSemanticKeyExpression(c->else_expr.get());
+			return copy;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			return std::make_unique<BoundCastExpression>(
+				CloneSemanticKeyExpression(cast->child.get()),
+				cast->return_type,
+				cast->bound_fn,
+				cast->try_cast);
+		}
+		default:
+			return expr->Copy();
+	}
+}
+
 }  // namespace yaap

@@ -1049,6 +1049,10 @@ PushInnerJoinsBelowLeftJoins(
 		bool refs_a = false;
 		bool refs_c = false;
 		for (const auto &cond : inner->conditions) {
+			/* When wrap_filter eliminates LEFT JOIN rows (e.g. anti-join `b.id IS NULL`),
+			 * evaluating a throwing inner-join predicate before wrap_filter would raise on
+			 * excluded rows (violating both DuckDB and SQL semantics); when wrap_filter is
+			 * absent, LEFT JOIN preserves every row of A so pushing is unconditionally safe. */
 			if (!cond ||
 				(wrap_filter != nullptr && !IsGuaranteedNonThrowingOptimizerExpr(cond.get()))) {
 				conds_valid = false;

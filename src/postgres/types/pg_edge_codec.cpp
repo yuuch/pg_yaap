@@ -893,65 +893,6 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 	}
 }
 
-LogicalType
-PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
-										int32 typmod,
-										PhysicalType storage_phys,
-										bool is_single_byte_char,
-										bool is_decimal) noexcept
-{
-	switch (CanonicalBankType(storage_phys))
-	{
-		case PhysicalType::INT8:
-			if (is_single_byte_char)
-				return (type_oid == CHAROID)
-					? LogicalType::SingleByteChar()
-					: LogicalType::Bpchar(1, 0, LogicalType::kFullCaps, true);
-			return (type_oid == CHAROID) ? LogicalType::SingleByteChar() : LogicalType::Boolean();
-		case PhysicalType::INT16:
-			return LogicalType::Smallint();
-		case PhysicalType::INT32:
-			return (type_oid == DATEOID) ? LogicalType::Date() : LogicalType::Integer();
-		case PhysicalType::UINT32:
-			return LogicalType::UInteger();
-		case PhysicalType::INT64:
-			if (is_decimal)
-				return LogicalType::Decimal(18, static_cast<int8_t>(PgGetNumericScaleFromTypmod(typmod)));
-			if (type_oid == TIMESTAMPOID) return LogicalType::Timestamp();
-			if (type_oid == TIMESTAMPTZOID) return LogicalType::Timestamptz();
-			if (type_oid == TIMEOID) return LogicalType::Time();
-			return LogicalType::Bigint();
-		case PhysicalType::INT128:
-			if (is_decimal)
-				return LogicalType::Decimal(38, static_cast<int8_t>(PgGetNumericScaleFromTypmod(typmod)));
-			return LogicalType::Hugeint();
-		case PhysicalType::FLOAT32:
-			return LogicalType::Real();
-		case PhysicalType::FLOAT64:
-			return LogicalType::Double();
-		case PhysicalType::STRING:
-			if (type_oid == NUMERICOID)
-				return LogicalType::VarNumeric();
-			if (type_oid == BPCHAROID)
-				return LogicalType::Bpchar(typmod >= VARHDRSZ ? static_cast<uint16_t>(typmod - VARHDRSZ) : 0);
-			if (type_oid == UUIDOID)
-				return LogicalType::Uuid();
-			if (type_oid == BYTEAOID)
-				return LogicalType::Varbinary();
-			return LogicalType::Varchar();
-		case PhysicalType::FIXED_BYTES:
-			if (type_oid == INTERVALOID)
-				return LogicalType::Interval(yaap::core::kCapPassThroughSafe);
-			if (type_oid == TIMETZOID)
-				return LogicalType::Timetz(yaap::core::kCapPassThroughSafe | yaap::core::kCapByteHashEq);
-			if (type_oid == UUIDOID)
-				return LogicalType::Uuid();
-			return LogicalType::Invalid();
-		default:
-			return LogicalType::Invalid();
-	}
-}
-
 Datum
 PgEdgeCodec::EncodeUInt8SlotDatum(const PgColumnCodecSpec &spec, uint8_t val)
 {

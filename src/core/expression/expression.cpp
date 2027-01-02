@@ -1565,6 +1565,39 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 						return false;
 					break;
 				}
+				case NativeKernelId::kStrLike:
+				case NativeKernelId::kStrNotLike:
+				case NativeKernelId::kStrILike:
+				case NativeKernelId::kStrNotILike:
+				{
+					if (fn->children.size() != 2 || !fn->children[1] ||
+						fn->children[1]->type != yaap::ExpressionType::BOUND_CONSTANT)
+						return false;
+					const auto *rhs =
+						static_cast<const yaap::BoundConstantExpression *>(fn->children[1].get());
+					if (!rhs->IsNull())
+					{
+						const std::string &raw_pat =
+							rhs->val.HasRawBytes() ? rhs->val.GetRawBytes() : rhs->Text();
+						size_t pat_len = raw_pat.size();
+						if (fn->bound_fn.native_kernel_id == NativeKernelId::kStrILike ||
+							fn->bound_fn.native_kernel_id == NativeKernelId::kStrNotILike)
+						{
+							const size_t nul_pos = raw_pat.find('\0');
+							if (nul_pos != std::string::npos)
+								pat_len = nul_pos;
+						}
+						size_t trailing_bs = 0;
+						while (trailing_bs < pat_len &&
+							   raw_pat[pat_len - 1 - trailing_bs] == '\\')
+						{
+							++trailing_bs;
+						}
+						if ((trailing_bs & 1u) != 0u)
+							return false;
+					}
+					break;
+				}
 				default:
 					return false;
 			}

@@ -388,7 +388,10 @@ public:
 					   std::vector<std::unique_ptr<Expression>> bindings,
 					   std::unique_ptr<Expression> body,
 					   core::LogicalType ret_type = core::LogicalType::Invalid())
-		: Expression(ExpressionType::BOUND_LET, ret_type),
+		: Expression(ExpressionType::BOUND_LET,
+					 ret_type.IsValid()
+						 ? ret_type
+						 : (body != nullptr ? body->return_type : core::LogicalType::Invalid())),
 		  let_table_index(let_table_index),
 		  bindings(std::move(bindings)),
 		  body(std::move(body)) {}

@@ -339,6 +339,33 @@ PushExistsStyleMarkFilterThroughWrapper(
 	std::set<size_t> child_tables;
 	CollectOutputTables(wrapper_plan->children[0].get(), child_tables);
 
+	const bool is_distinct =
+		(wrapper_plan->type == LogicalOperatorType::LOGICAL_DISTINCT);
+	const bool is_expand_rows =
+		(wrapper_plan->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS);
+	bool is_setop_distinct = false;
+	if (is_distinct)
+	{
+		const LogicalOperator *under_distinct = wrapper_plan->children[0].get();
+		while (under_distinct != nullptr &&
+			   under_distinct->type == LogicalOperatorType::LOGICAL_FILTER &&
+			   under_distinct->children.size() == 1)
+		{
+			under_distinct = under_distinct->children[0].get();
+		}
+		if (under_distinct != nullptr &&
+			under_distinct->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		{
+			const auto &uj = static_cast<const LogicalComparisonJoin &>(*under_distinct);
+			if (!uj.IsCorrelated() &&
+				uj.null_keys_match &&
+				(uj.join_type == JOIN_ANTI || uj.join_type == JOIN_SEMI))
+			{
+				is_setop_distinct = true;
+			}
+		}
+	}
+
 	std::vector<std::unique_ptr<Expression>> keep_filters;
 	std::vector<std::unique_ptr<Expression>> push_filters;
 	for (auto &expression : filter->expressions)
@@ -346,10 +373,17 @@ PushExistsStyleMarkFilterThroughWrapper(
 		std::set<size_t> referenced_tables;
 		CollectReferencedTables(expression.get(), referenced_tables);
 		const bool distinct_ok =
-			wrapper_plan->type != LogicalOperatorType::LOGICAL_DISTINCT ||
-			FilterReferencesOnlyDistinctKeys(
-				expression.get(), static_cast<const LogicalDistinct &>(*wrapper_plan));
-		if (distinct_ok && !referenced_tables.empty() && IsSubset(referenced_tables, child_tables))
+			!is_distinct ||
+			(FilterReferencesOnlyDistinctKeys(
+				 expression.get(), static_cast<const LogicalDistinct &>(*wrapper_plan)) &&
+			 IsSingleEvalSafeForDuplicateInlining(expression.get()) &&
+			 (!is_setop_distinct || IsSafeSetopPushFilter(expression.get())));
+		const bool expand_ok =
+			!is_expand_rows ||
+			(IsGuaranteedNonThrowingOptimizerExpr(expression.get()) &&
+			 IsSingleEvalSafeForDuplicateInlining(expression.get()));
+		if (distinct_ok && expand_ok && !referenced_tables.empty() &&
+			IsSubset(referenced_tables, child_tables))
 			push_filters.push_back(std::move(expression));
 		else
 			keep_filters.push_back(std::move(expression));
@@ -443,8 +477,12 @@ NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan, bool *cha
 			join->children[0] &&
 			join->join_type != JOIN_RIGHT &&
 			join->join_type != JOIN_FULL &&
-			!(join->null_keys_match &&
-			  (join->join_type == JOIN_ANTI || join->join_type == JOIN_SEMI)))
+			!(!join->IsCorrelated() &&
+			  join->null_keys_match &&
+			  (join->join_type == JOIN_ANTI ||
+			   join->join_type == JOIN_SEMI ||
+			   join->join_type == JOIN_LEFT ||
+			   join->join_type == JOIN_INNER)))
 		{
 			std::set<size_t> left_tables;
 			CollectOutputTables(join->children[0].get(), left_tables);

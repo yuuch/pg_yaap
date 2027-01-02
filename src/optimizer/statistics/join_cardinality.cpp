@@ -126,12 +126,14 @@ RelationStatisticsHelper::EstimateCompositeJoinDivisor(const std::vector<JoinKey
 		if (div >= base_div)
 		{
 			size_t eff_ndv = std::max(k.left_distinct, k.right_distinct);
-			static constexpr size_t kPgAnalyzeSampleRows = 30000;
 			if (k.left_base_distinct > 0 && k.right_base_distinct > 0)
 			{
-				const size_t min_base = std::min(k.left_base_distinct, k.right_base_distinct);
-				const size_t max_base = std::max(k.left_base_distinct, k.right_base_distinct);
-				const size_t ref_base = (min_base > kPgAnalyzeSampleRows) ? max_base : min_base;
+				const bool left_is_min = (k.left_base_distinct <= k.right_base_distinct);
+				const size_t min_base = left_is_min ? k.left_base_distinct : k.right_base_distinct;
+				const size_t max_base = left_is_min ? k.right_base_distinct : k.left_base_distinct;
+				const size_t min_sample_rows = left_is_min ? k.left_sample_rows : k.right_sample_rows;
+				const bool min_saturated = (min_sample_rows > 0 && min_base > min_sample_rows);
+				const size_t ref_base = min_saturated ? max_base : min_base;
 				eff_ndv = std::max(eff_ndv, ref_base);
 			}
 			if (k.right_base_distinct > k.right_distinct && eff_ndv == k.right_distinct)
@@ -202,6 +204,41 @@ RelationStatisticsHelper::EstimateCompositeJoinDivisor(const std::vector<JoinKey
 	if (cap <= 0.0)
 		return raw;
 	return std::max(key_ndvs[0], std::min(raw, cap));
+}
+
+size_t
+RelationStatisticsHelper::EstimatePreJoinGroupCount(
+	size_t input_cardinality,
+	const ColumnStats &agg_key_stats,
+	const ColumnStats &joined_domain_key_stats) noexcept
+{
+	size_t est_groups = input_cardinality;
+	if (agg_key_stats.HasStats() && agg_key_stats.distinct.distinct_count > 0)
+		est_groups = std::min(input_cardinality, agg_key_stats.distinct.distinct_count);
+
+	/* Sample-based catalog NDV estimators saturate when distinct counts exceed
+	 * the sampled row count on large foreign-key tables. Estimate expected
+	 * distinct groups via Cardenas occupancy D * (1 - exp(-m / D)) against the
+	 * joined domain's NDV, scaled by any direct filter selectivity on the key. */
+	if (agg_key_stats.HasStats() && joined_domain_key_stats.HasStats() &&
+		agg_key_stats.distinct.distinct_count > 1 &&
+		agg_key_stats.IsSampleNdvSaturated() &&
+		joined_domain_key_stats.base_distinct_count > agg_key_stats.base_distinct_count)
+	{
+		double d_eff = static_cast<double>(joined_domain_key_stats.base_distinct_count);
+		if (agg_key_stats.filtered_distinct_count > 0 &&
+			agg_key_stats.filtered_distinct_count < agg_key_stats.base_distinct_count)
+		{
+			d_eff *= static_cast<double>(agg_key_stats.filtered_distinct_count) /
+					 static_cast<double>(agg_key_stats.base_distinct_count);
+		}
+		d_eff = std::max(1.0, d_eff);
+		const double m = static_cast<double>(input_cardinality);
+		const double expected = d_eff * (-std::expm1(-m / d_eff));
+		const size_t ref_groups = static_cast<size_t>(std::ceil(std::max(1.0, expected)));
+		est_groups = std::min(input_cardinality, std::max(est_groups, ref_groups));
+	}
+	return est_groups;
 }
 
 size_t
@@ -308,7 +345,9 @@ RelationStatisticsHelper::EstimateJoinCardinality(
 					right_tid,
 					eff_div,
 					left_column.base_distinct_count,
-					right_column.base_distinct_count};
+					right_column.base_distinct_count,
+					left_column.stats_sample_rows,
+					right_column.stats_sample_rows};
 				const double single_div = EstimateCompositeJoinDivisor(
 					{jks}, left_stats.cardinality, right_stats.cardinality);
 				join_key_stats.push_back(jks);
@@ -683,17 +722,40 @@ RelationStatisticsHelper::ApplyJoinStatsPropagation(
 				lc.distinct.distinct_count = unified_distinct;
 				rc.distinct.distinct_count = unified_distinct;
 			}
-			if (lc.base_distinct_count > 0 && rc.base_distinct_count > 0)
+			const size_t lc_orig_base = lc.base_distinct_count;
+			const size_t rc_orig_base = rc.base_distinct_count;
+			if (lc_orig_base > 0 && rc_orig_base > 0)
 			{
-				const size_t unified_base =
-					std::min(lc.base_distinct_count, rc.base_distinct_count);
+				const bool left_had_min_base = (lc_orig_base <= rc_orig_base);
+				const ColumnStats &min_col = left_had_min_base ? lc : rc;
+				const ColumnStats &max_col = left_had_min_base ? rc : lc;
+				const ColumnStats &ref_col = min_col.IsSampleNdvSaturated() ? max_col : min_col;
+				const size_t unified_base = ref_col.base_distinct_count;
+				const size_t unified_sample = ref_col.stats_sample_rows;
 				lc.base_distinct_count = unified_base;
 				rc.base_distinct_count = unified_base;
+				lc.stats_sample_rows = unified_sample;
+				rc.stats_sample_rows = unified_sample;
 			}
 			if (lc.filtered_distinct_count > 0 && rc.filtered_distinct_count > 0)
 			{
-				const size_t unified_filt =
-					std::min(lc.filtered_distinct_count, rc.filtered_distinct_count);
+				auto scale_filt = [](size_t filt, size_t orig_base, size_t cur_base) noexcept -> size_t {
+					if (cur_base == 0)
+						return filt;
+					if (orig_base == 0 || filt >= orig_base)
+						return cur_base;
+					if (cur_base > orig_base)
+					{
+						const double ratio = static_cast<double>(filt) / static_cast<double>(orig_base);
+						return std::clamp<size_t>(
+							static_cast<size_t>(std::ceil(static_cast<double>(cur_base) * ratio)),
+							1, cur_base);
+					}
+					return std::min(filt, cur_base);
+				};
+				const size_t unified_filt = std::min(
+					scale_filt(lc.filtered_distinct_count, lc_orig_base, lc.base_distinct_count),
+					scale_filt(rc.filtered_distinct_count, rc_orig_base, rc.base_distinct_count));
 				lc.filtered_distinct_count = unified_filt;
 				rc.filtered_distinct_count = unified_filt;
 			}

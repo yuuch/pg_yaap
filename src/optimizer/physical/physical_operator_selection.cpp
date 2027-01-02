@@ -1563,8 +1563,9 @@ PlanHashJoinRuntimeFilters(PhysicalHashJoin &join, uint16_t &next_rf_id)
 			rf_plan_id,
 			probe_key,
 			build_key,
-			target_scan->relid,
-			static_cast<uint16_t>(col_idx + 1u),
+			target_scan->table_index,
+			col_idx,
+			true,
 			phys,
 			build_est_rows});
 	}
@@ -1606,9 +1607,10 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 			/*require_seq_scan_only=*/true,
 			scan_col_idx)) {
 		topn.dynamic_filter.kind = PhysicalTopNDynamicFilterKind::SCAN_BOUND;
-		topn.dynamic_filter.target_scan_relid = scan->relid;
-		topn.dynamic_filter.target_scan_attno = static_cast<uint16_t>(scan_col_idx + 1u);
+		topn.dynamic_filter.target_scan_table_index = scan->table_index;
+		topn.dynamic_filter.target_scan_col_idx = scan_col_idx;
 		topn.dynamic_filter.lead_bank = lead_bank;
+		topn.dynamic_filter.has_scan_pushdown = true;
 		scan->has_topn_dynamic_filter = true;
 		return;
 	}
@@ -1700,8 +1702,8 @@ PlanTopNDynamicFilter(PhysicalTopN &topn)
 			agg_scan_col_idx);
 		if (agg_scan != nullptr && !agg_scan->has_topn_dynamic_filter) {
 			topn.dynamic_filter.has_scan_pushdown = true;
-			topn.dynamic_filter.target_scan_relid = agg_scan->relid;
-			topn.dynamic_filter.target_scan_attno = static_cast<uint16_t>(agg_scan_col_idx + 1u);
+			topn.dynamic_filter.target_scan_table_index = agg_scan->table_index;
+			topn.dynamic_filter.target_scan_col_idx = agg_scan_col_idx;
 			agg_scan->has_topn_dynamic_filter = true;
 		}
 	}

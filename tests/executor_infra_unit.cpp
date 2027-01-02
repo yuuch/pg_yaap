@@ -415,12 +415,14 @@ TestDsaSafeAllocBounds()
 		assert(safe >= req);
 		if (safe > 8192u && safe <= kYaapMaxSafeDsaOddSegmentBytes)
 		{
-			const size_t npages = (safe + kYaapPgFpmPageSize - 1u) / kYaapPgFpmPageSize;
-			const size_t rem = (npages * sizeof(YaapShmemPtr)) % kYaapPgFpmPageSize;
+			const size_t npages = (safe + kYaapShmemPageBytes - 1u) / kYaapShmemPageBytes;
+			const size_t rem = (npages * sizeof(YaapShmemPtr)) % kYaapShmemPageBytes;
 			const size_t max_meta =
-				(kYaapPgDsaHeaderReserve + npages * sizeof(YaapShmemPtr) + kYaapPgFpmPageSize - 1u) /
-				kYaapPgFpmPageSize;
-			assert(kYaapPgDsaHeaderReserve + rem + max_meta * sizeof(YaapShmemPtr) <= kYaapPgFpmPageSize);
+				(kYaapShmemSegmentHeaderReserveBytes + npages * sizeof(YaapShmemPtr) +
+				 kYaapShmemPageBytes - 1u) /
+				kYaapShmemPageBytes;
+			assert(kYaapShmemSegmentHeaderReserveBytes + rem + max_meta * sizeof(YaapShmemPtr) <=
+			       kYaapShmemPageBytes);
 		}
 	};
 	check_safe(4096u);

@@ -1757,4 +1757,144 @@ IsSingleEvalSafeForDuplicateInlining(const Expression *e, int depth) noexcept
 	}
 }
 
+namespace {
+
+bool
+HasInjectiveSetopEquality(const core::LogicalType &lt) noexcept
+{
+	return lt.IsValid() &&
+		   lt.SupportsByteHashEq() &&
+		   !lt.TrimsTrailingSpaces() &&
+		   !lt.IsFloatingPoint() &&
+		   lt.id != core::LogicalTypeId::VARNUMERIC &&
+		   lt.id != core::LogicalTypeId::INTERVAL &&
+		   lt.id != core::LogicalTypeId::EXTERNAL &&
+		   !lt.IsNested();
+}
+
+}  // namespace
+
+bool
+ExpressionUsesOnlyInjectiveEqualityColumns(const Expression *expr) noexcept
+{
+	if (!expr)
+		return false;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_PARAM:
+		case ExpressionType::BOUND_SQL_VALUE:
+			return true;
+		case ExpressionType::BOUND_COLUMN_REF:
+			return HasInjectiveSetopEquality(expr->return_type);
+		case ExpressionType::BOUND_CAST:
+			return ExpressionUsesOnlyInjectiveEqualityColumns(
+				static_cast<const BoundCastExpression *>(expr)->child.get());
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			for (const auto &ch : conj->children)
+			{
+				if (!ExpressionUsesOnlyInjectiveEqualityColumns(ch.get()))
+					return false;
+			}
+			return !conj->children.empty();
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!ExpressionUsesOnlyInjectiveEqualityColumns(chk.when_expr.get()) ||
+					!ExpressionUsesOnlyInjectiveEqualityColumns(chk.then_expr.get()))
+				{
+					return false;
+				}
+			}
+			return !c->else_expr ||
+				   ExpressionUsesOnlyInjectiveEqualityColumns(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return false;
+			for (const auto &ch : fn->children)
+			{
+				if (!ExpressionUsesOnlyInjectiveEqualityColumns(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_LET: {
+			const auto *let = static_cast<const BoundLetExpression *>(expr);
+			for (const auto &b : let->bindings)
+			{
+				if (!ExpressionUsesOnlyInjectiveEqualityColumns(b.get()))
+					return false;
+			}
+			return ExpressionUsesOnlyInjectiveEqualityColumns(let->body.get());
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+IsSafeSetopPushFilter(const Expression *expr)
+{
+	if (!expr || !IsGuaranteedNonThrowingOptimizerExpr(expr) ||
+		!IsSingleEvalSafeForDuplicateInlining(expr))
+	{
+		return false;
+	}
+	if (ExpressionUsesOnlyInjectiveEqualityColumns(expr))
+		return true;
+	if (expr->type == ExpressionType::BOUND_CONJUNCTION)
+	{
+		const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+		for (const auto &ch : conj->children)
+		{
+			if (!IsSafeSetopPushFilter(ch.get()))
+				return false;
+		}
+		return !conj->children.empty();
+	}
+	if (expr->type != ExpressionType::BOUND_FUNCTION)
+		return false;
+	const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+	if (fn->winref != 0 || fn->filter_expr != nullptr ||
+		(fn->bound_fn.IsValid() && !fn->bound_fn.IsNative()))
+	{
+		return false;
+	}
+	auto is_leaf_col_or_const = [](const Expression *op) -> bool {
+		if (!op)
+			return false;
+		if (op->type == ExpressionType::BOUND_CONSTANT ||
+			op->type == ExpressionType::BOUND_PARAM ||
+			op->type == ExpressionType::BOUND_SQL_VALUE)
+			return true;
+		if (op->type == ExpressionType::BOUND_COLUMN_REF)
+		{
+			const auto &lt = op->return_type;
+			if (lt.IsStringLike() && !lt.SupportsByteHashEq())
+				return false;
+			return true;
+		}
+		return false;
+	};
+	if (fn->children.size() == 1 &&
+		(fn->function_name == "is_null" || fn->function_name == "is_not_null"))
+	{
+		return is_leaf_col_or_const(fn->children[0].get());
+	}
+	if (fn->children.size() == 2 &&
+		(fn->function_name == "=" || fn->function_name == "<>" || fn->function_name == "!=" ||
+		 fn->function_name == "<" || fn->function_name == "<=" ||
+		 fn->function_name == ">" || fn->function_name == ">="))
+	{
+		return is_leaf_col_or_const(fn->children[0].get()) &&
+			   is_leaf_col_or_const(fn->children[1].get());
+	}
+	return false;
+}
+
 }  // namespace yaap

@@ -38,6 +38,8 @@ struct JoinKeyStats {
 	double effective_divisor = 0.0;
 	size_t left_base_distinct = 0;
 	size_t right_base_distinct = 0;
+	size_t left_sample_rows = 0;
+	size_t right_sample_rows = 0;
 };
 
 class RelationStatisticsHelper {
@@ -57,6 +59,10 @@ public:
 	static double EstimateCompositeJoinDivisor(const std::vector<JoinKeyStats> &keys,
 											   size_t left_fallback_card,
 											   size_t right_fallback_card);
+
+	static size_t EstimatePreJoinGroupCount(size_t input_cardinality,
+											const ColumnStats &agg_key_stats,
+											const ColumnStats &joined_domain_key_stats) noexcept;
 
 	struct CteStatsEntry {
 		RelationStats stats;

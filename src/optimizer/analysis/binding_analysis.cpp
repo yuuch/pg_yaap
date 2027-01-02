@@ -78,8 +78,6 @@ CollectExpressionBindings(const Expression *expression, std::set<BindingKey> &ou
 
 namespace {
 
-void CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defined);
-
 void
 CollectDefinedTablesInExpr(const Expression *expr, std::set<size_t> &defined)
 {
@@ -144,6 +142,8 @@ CollectDefinedTablesInExpr(const Expression *expr, std::set<size_t> &defined)
 	}
 }
 
+}  // namespace
+
 void
 CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defined)
 {
@@ -187,7 +187,7 @@ CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defin
 			const auto *agg = static_cast<const LogicalAggregate *>(op);
 			defined.insert(agg->group_index.index);
 			defined.insert(agg->aggregate_index.index);
-			if (!agg->grouping_functions.empty())
+			if (!agg->grouping_functions.empty() || agg->grouping_func_index.index != 0)
 				defined.insert(agg->grouping_func_index.index);
 			walk_list(agg->groups);
 			walk_list(agg->expressions);
@@ -255,8 +255,6 @@ CollectDefinedTablesInSubtree(const LogicalOperator *op, std::set<size_t> &defin
 	for (const auto &ch : op->children)
 		CollectDefinedTablesInSubtree(ch.get(), defined);
 }
-
-}  // namespace
 
 void
 CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out)

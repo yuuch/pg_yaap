@@ -1,6 +1,7 @@
 #include "compiler/topn_pipeline_opt.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace pg_yaap::compiler_detail {
 
@@ -54,7 +55,8 @@ TryAttachSamePipelineTopNFilter(const PhysicalTopN &topn,
                                 LoweringContext &lctx)
 {
 	if (topn.dynamic_filter.kind != yaap::PhysicalTopNDynamicFilterKind::SCAN_BOUND ||
-	    topn.dynamic_filter.target_scan_attno == 0 ||
+	    !topn.dynamic_filter.has_scan_pushdown ||
+	    topn.dynamic_filter.target_scan_col_idx >= std::numeric_limits<uint16_t>::max() ||
 	    sort_keys.empty() || sort_keys[0].col_idx >= child.cols.size() ||
 	    sort_keys[0].col_idx >= child.schema.size())
 		return;
@@ -65,8 +67,9 @@ TryAttachSamePipelineTopNFilter(const PhysicalTopN &topn,
 
 	DraftPipeline &src_pipe = lctx.builder->Pipeline(producer_pid);
 	if (!src_pipe.has_source ||
+	    !src_pipe.has_source_table ||
 	    src_pipe.source.kind != pipeline::OpKind::SEQ_SCAN ||
-	    src_pipe.source.body.seq_scan.relid != topn.dynamic_filter.target_scan_relid ||
+	    src_pipe.source_table_index != topn.dynamic_filter.target_scan_table_index ||
 	    !src_pipe.has_sink ||
 	    src_pipe.sink.kind != pipeline::OpKind::TOP_N ||
 	    src_pipe.sink.shared_channel_id == pipeline::kInvalidRuntimeId ||
@@ -75,7 +78,7 @@ TryAttachSamePipelineTopNFilter(const PhysicalTopN &topn,
 
 	auto &tf = src_pipe.source.body.seq_scan.topn_filter;
 	tf.topn_channel_id = src_pipe.sink.shared_channel_id;
-	tf.attno = topn.dynamic_filter.target_scan_attno;
+	tf.attno = static_cast<uint16_t>(topn.dynamic_filter.target_scan_col_idx + 1u);
 	tf.storage_phys = lead_bank;
 	tf.asc = sort_keys[0].asc ? 1 : 0;
 	tf.nulls_first = sort_keys[0].nulls_first ? 1 : 0;
@@ -162,17 +165,18 @@ TryAttachHashAggTopNPrefixPruning(const PhysicalTopN &topn,
 		prod_pipe.sink.body.hash_agg.topn_filter = agg_tf;
 
 		if (!topn.dynamic_filter.has_scan_pushdown ||
-		    topn.dynamic_filter.target_scan_attno == 0 ||
+		    topn.dynamic_filter.target_scan_col_idx >= std::numeric_limits<uint16_t>::max() ||
 		    !prod_pipe.has_source ||
+		    !prod_pipe.has_source_table ||
 		    prod_pipe.source.kind != pipeline::OpKind::SEQ_SCAN ||
-		    prod_pipe.source.body.seq_scan.relid != topn.dynamic_filter.target_scan_relid ||
+		    prod_pipe.source_table_index != topn.dynamic_filter.target_scan_table_index ||
 		    prod_pipe.source.body.seq_scan.topn_filter.enabled != 0 ||
 		    !PipelineMidOpsSafeForTopNScanPushdown(prod_pipe))
 			continue;
 
 		auto &stf = prod_pipe.source.body.seq_scan.topn_filter;
 		stf.topn_channel_id = agg_ch_id;
-		stf.attno = topn.dynamic_filter.target_scan_attno;
+		stf.attno = static_cast<uint16_t>(topn.dynamic_filter.target_scan_col_idx + 1u);
 		stf.storage_phys = lead_bank;
 		stf.asc = agg_tf.asc;
 		stf.nulls_first = agg_tf.nulls_first;
